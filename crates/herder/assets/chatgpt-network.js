@@ -4,6 +4,7 @@
 //   conversation {conversationId, startedAt}        as soon as the stream names the chat
 //   done         {conversationId, reason, ...}      once per answer, when it has ended
 //   stream_end   {conversationId, reason:"aborted"} the page cut its own stream; done follows
+//   prompt       {conversationId, messageId, part, parts, text}   the prompt of the turn with the id the page gave it
 //   answer       {conversationId, messageId, channel, status, endTurn, complete, part, parts, text}
 //                                                    the assistant's final-channel text built from the stream's delta
 //                                                    patches, in chunks of at most CHUNK characters, once per stream end
@@ -95,22 +96,34 @@
   // An answer is complete only when the message itself says so: end_turn true and finished_successfully
   // (an empty "thinking" message is finished_successfully too, with end_turn false).
   const CHUNK = 12000;
+  // Pure: a text in numbered pieces of at most CHUNK characters, never splitting a surrogate pair.
+  const pieces = text => {
+    const out = [];
+    for (let at = 0; at < text.length;) {
+      let cut = Math.min(at + CHUNK, text.length);
+      const last = text.charCodeAt(cut - 1);
+      if (cut < text.length && last >= 0xd800 && last <= 0xdbff) cut -= 1;
+      out.push(text.slice(at, cut)); at = cut;
+    }
+    return out;
+  };
   // Pure: the assistant messages of the final channel with text, as the events to emit (chunks of at most CHUNK).
   const answerEvents = (conversationId, state) => state.order.map(id => state.byId[id])
     .filter(m => m.role === 'assistant' && m.channel === 'final' && m.text)
     .flatMap(m => {
       const complete = m.endTurn === true && m.status === 'finished_successfully';
-      const pieces = [];
-      for (let at = 0; at < m.text.length;) {
-        let cut = Math.min(at + CHUNK, m.text.length);
-        const last = m.text.charCodeAt(cut - 1);
-        if (cut < m.text.length && last >= 0xd800 && last <= 0xdbff) cut -= 1;
-        pieces.push(m.text.slice(at, cut)); at = cut;
-      }
-      return pieces.map((text, index) => ['answer', { conversationId, messageId: m.id, channel: m.channel, status: m.status, endTurn: m.endTurn, complete,
-        part: index + 1, parts: pieces.length, text }]);
+      const texts = pieces(m.text);
+      return texts.map((text, index) => ['answer', { conversationId, messageId: m.id, channel: m.channel, status: m.status, endTurn: m.endTurn, complete,
+        part: index + 1, parts: texts.length, text }]);
     });
-  Object.defineProperty(root, '__bezbrowserChatgptNetworkAnswers', { value: { emptyAnswers, reduceAnswers, answerEvents, wsTurnMessages } });
+  // Pure: the prompt of the turn as the stream names it: the newest user message with text (the id the page gave it).
+  const promptEvents = (conversationId, state) => {
+    const prompt = state.order.map(id => state.byId[id]).filter(m => m.role === 'user' && m.text).pop();
+    if (!prompt) return [];
+    const texts = pieces(prompt.text);
+    return texts.map((text, index) => ['prompt', { conversationId, messageId: prompt.id, part: index + 1, parts: texts.length, text }]);
+  };
+  Object.defineProperty(root, '__bezbrowserChatgptNetworkAnswers', { value: { emptyAnswers, reduceAnswers, answerEvents, promptEvents, wsTurnMessages } });
 
   // Pure: is this fetch call a new ChatGPT answer request?
   const watched = (href, method, base) => {
@@ -154,7 +167,7 @@
     } catch { state = { ...state, reason: 'aborted' }; }
     const { conversationId, reason } = state;
     // The text of the answer, before `done` can announce its end: whatever the stream carried, complete or not.
-    if (conversationId) for (const [name, data] of answerEvents(conversationId, answers)) bezbrowser.emit(name, data);
+    if (conversationId) for (const [name, data] of [...promptEvents(conversationId, answers), ...answerEvents(conversationId, answers)]) bezbrowser.emit(name, data);
     if (reason !== 'aborted') { finish(answer, { reason, status: response.status }); return; }
     bezbrowser.emit('stream_end', { conversationId, reason });
     if (!answer.finished) setTimeout(() => finish(answer, { reason, status: response.status, uncertain: true }), ABORT_GRACE_MS);

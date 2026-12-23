@@ -17,7 +17,7 @@ fn chat_of(event: &Value) -> Option<&str> {
 
 /// Pure: the answers of the latest turn of `chat` whose chunks all arrived and whose message says it ended, in order of
 /// arrival. A chunk numbered 1 starts its message anew (a resumed stream sends the text again).
-fn assembled(events: &[&Value]) -> Vec<(String, Answer)> {
+fn assembled(events: &[&Value], name: &str, need_complete: bool) -> Vec<(String, Answer)> {
     struct Group {
         parts: usize,
         chunks: BTreeMap<usize, String>,
@@ -25,7 +25,7 @@ fn assembled(events: &[&Value]) -> Vec<(String, Answer)> {
     }
     let mut groups: BTreeMap<String, Group> = BTreeMap::new();
     let mut order: Vec<String> = Vec::new();
-    for event in events.iter().filter(|event| event["name"] == "answer") {
+    for event in events.iter().filter(|event| event["name"] == name) {
         let data = &event["data"];
         let (Some(id), Some(part), Some(parts), Some(text)) =
             (data["messageId"].as_str(), data["part"].as_u64(), data["parts"].as_u64(), data["text"].as_str())
@@ -40,7 +40,7 @@ fn assembled(events: &[&Value]) -> Vec<(String, Answer)> {
             *group = Group { parts: parts as usize, chunks: BTreeMap::new(), complete: false };
         }
         group.chunks.insert(part as usize, text.to_owned());
-        group.complete = data["complete"] == true;
+        group.complete = !need_complete || data["complete"] == true;
         order.retain(|known| known != id);
         order.push(id.to_owned());
     }
@@ -57,26 +57,36 @@ fn assembled(events: &[&Value]) -> Vec<(String, Answer)> {
         .collect()
 }
 
+/// What the stream says of the latest turn: the prompt the page sent (when the stream named it) and the answer that ended it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Confirmed {
+    pub prompt: Option<Answer>,
+    pub answer: Answer,
+}
+
 /// Pure: the answer that ended the latest turn of `chat`, from the events of the browser's ring.
 /// - The turn is the one after the chat's latest `conversation` event.
 /// - It must have ended: a `done` after it, not uncertain.
 /// - A `done` that names the message (`currentMessageId`, the page's `conversation-turn-complete`) must name the answer
 ///   that was assembled; a `done` without a name (the stream's own end) takes the last whole answer.
-pub fn confirmed(items: &[Value], chat: &str) -> Option<Answer> {
+pub fn confirmed(items: &[Value], chat: &str) -> Option<Confirmed> {
     let mine: Vec<&Value> = items.iter().filter(|event| chat_of(event) == Some(chat)).collect();
     let start = mine.iter().rposition(|event| event["name"] == "conversation")?;
     let turn = &mine[start + 1..];
     let done = turn.iter().rev().find(|event| event["name"] == "done" && event["data"]["uncertain"] != true)?;
-    let answers = assembled(turn);
-    match done["data"]["currentMessageId"].as_str() {
+    let answers = assembled(turn, "answer", true);
+    let answer = match done["data"]["currentMessageId"].as_str() {
         Some(id) => answers.into_iter().find(|(known, _)| known == id).map(|(_, answer)| answer),
         None => answers.into_iter().last().map(|(_, answer)| answer),
-    }
+    }?;
+    let prompt = assembled(turn, "prompt", false).into_iter().last().map(|(_, prompt)| prompt);
+    Some(Confirmed { prompt, answer })
 }
 
-/// Pure: lay the answer over the rows: the row of that message gets the whole text and the end of the turn; a cache that
-/// does not have the message yet gets a row for it.
-pub fn overlay(rows: &mut Vec<NormalizedMessage>, answer: &Answer) {
+/// Pure: lay the turn over the rows: the row of the answer gets the whole text and the end of the turn; a cache that does
+/// not know the answer (or the prompt) yet gets rows for them, the prompt before the answer, never twice by id.
+pub fn overlay(rows: &mut Vec<NormalizedMessage>, confirmed: &Confirmed) {
+    let Confirmed { prompt, answer } = confirmed;
     match rows.iter_mut().find(|row| row.id == answer.message_id && row.role == Role::Assistant) {
         Some(row) => {
             row.text = answer.text.clone();
@@ -96,12 +106,26 @@ pub fn overlay(rows: &mut Vec<NormalizedMessage>, answer: &Answer) {
             end_turn: Some(true),
         }),
     }
+    if let Some(prompt) = prompt.as_ref().filter(|prompt| !rows.iter().any(|row| row.id == prompt.message_id)) {
+        let at = rows.iter().position(|row| row.id == answer.message_id).unwrap_or(rows.len());
+        rows.insert(at, NormalizedMessage {
+            id: prompt.message_id.clone(),
+            role: Role::User,
+            text: prompt.text.clone(),
+            attachments: Vec::new(),
+            create_time: None,
+            model: None,
+            phase: None,
+            completion_status: None,
+            end_turn: None,
+        });
+    }
 }
 
 impl super::ChatGptReader {
     /// The answer that ended the latest turn of the chat, from the stream of the page's own script; `None` when the
     /// stream said nothing whole about it (no script, an aborted stream, a turn with no named end).
-    pub(crate) async fn confirmed_answer(&mut self, chat: &str) -> Option<Answer> {
+    pub(crate) async fn confirmed_answer(&mut self, chat: &str) -> Option<Confirmed> {
         let items = self.cdp.ring_events(chat).await?;
         confirmed(&items, chat)
     }
@@ -131,8 +155,8 @@ mod tests {
         }
         json!({"name": "done", "data": data})
     }
-    fn text_of(found: Option<Answer>) -> Option<(String, String)> {
-        found.map(|answer| (answer.message_id, answer.text))
+    fn text_of(found: Option<Confirmed>) -> Option<(String, String)> {
+        found.map(|found| (found.answer.message_id, found.answer.text))
     }
 
     #[test]
@@ -196,12 +220,54 @@ mod tests {
     fn the_stream_text_replaces_the_part_a_lagging_cache_shows_and_adds_the_end() {
         let (partial, whole) = ("a".repeat(84), "b".repeat(2573));
         let mut rows = vec![row("u1", "prompt"), row("a1", &partial)];
-        overlay(&mut rows, &Answer { message_id: "a1".into(), text: whole.clone() });
+        overlay(&mut rows, &Confirmed { prompt: None, answer: Answer { message_id: "a1".into(), text: whole.clone() } });
         assert_eq!((rows[1].text.len(), rows[1].end_turn, rows[1].completion_status.as_deref(), rows[1].phase.as_deref()), (2573, Some(true), Some("finished_successfully"), Some("final")));
         assert_eq!(rows[0].text, "prompt");
         // A cache that does not have the message at all gets a row for it.
         let mut rows = vec![row("u1", "prompt")];
-        overlay(&mut rows, &Answer { message_id: "a1".into(), text: whole });
+        overlay(&mut rows, &Confirmed { prompt: None, answer: Answer { message_id: "a1".into(), text: whole } });
         assert_eq!((rows.len(), rows[1].id.as_str(), rows[1].end_turn), (2, "a1", Some(true)));
+    }
+
+    fn prompt_event(chat: &str, id: &str, text: &str) -> Value {
+        json!({"name": "prompt", "data": {"conversationId": chat, "messageId": id, "part": 1, "parts": 1, "text": text}})
+    }
+    fn user_row(id: &str, text: &str) -> NormalizedMessage {
+        NormalizedMessage { role: Role::User, ..row(id, text) }
+    }
+
+    /// The commonest case: the held tab's data stops at the previous answer (`ГРУША`); the stream carries the new prompt
+    /// and its answer. Both rows appear, in order, once; when the page has caught up nothing is added twice.
+    #[test]
+    fn a_cache_that_stops_at_the_previous_answer_gets_the_new_prompt_and_answer_in_order() {
+        let items = [
+            conversation(CHAT), prompt_event(CHAT, "u2", "second prompt"), answer(CHAT, "a2", 1, 1, "second answer", true), done(CHAT, "turn_complete", Some("a2"), false),
+        ];
+        let confirmed = confirmed(&items, CHAT).unwrap();
+        assert_eq!(confirmed.prompt.as_ref().map(|prompt| (prompt.message_id.as_str(), prompt.text.as_str())), Some(("u2", "second prompt")));
+        let mut rows = vec![user_row("u1", "first prompt"), row("a1", "ГРУША")];
+        overlay(&mut rows, &confirmed);
+        let shown: Vec<_> = rows.iter().map(|row| (row.id.as_str(), row.text.as_str())).collect();
+        assert_eq!(shown, [("u1", "first prompt"), ("a1", "ГРУША"), ("u2", "second prompt"), ("a2", "second answer")]);
+        // The page catches up with the prompt only, then with both: no row twice, the order stays.
+        let mut caught = vec![user_row("u1", "first prompt"), row("a1", "ГРУША"), user_row("u2", "second prompt")];
+        overlay(&mut caught, &confirmed);
+        assert_eq!(caught.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(), ["u1", "a1", "u2", "a2"]);
+        let mut both = vec![user_row("u1", "first prompt"), row("a1", "ГРУША"), user_row("u2", "second prompt"), row("a2", "second ans")];
+        overlay(&mut both, &confirmed);
+        assert_eq!((both.len(), both[3].text.as_str(), both[3].end_turn), (4, "second answer", Some(true)));
+        // What the ask side reads: the rows say that the answer ended, in the words `remote_answer` takes.
+        let last = serde_json::to_value(&rows[3]).unwrap();
+        assert_eq!((last["endTurn"].as_bool(), last["completionStatus"].as_str(), last["role"].as_str()), (Some(true), Some("finished_successfully"), Some("assistant")));
+    }
+
+    #[test]
+    fn a_prompt_the_stream_did_not_name_adds_no_row() {
+        let items = [conversation(CHAT), answer(CHAT, "a2", 1, 1, "text", true), done(CHAT, "done", None, false)];
+        let confirmed = confirmed(&items, CHAT).unwrap();
+        assert!(confirmed.prompt.is_none());
+        let mut rows = vec![user_row("u1", "p")];
+        overlay(&mut rows, &confirmed);
+        assert_eq!(rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(), ["u1", "a2"]);
     }
 }

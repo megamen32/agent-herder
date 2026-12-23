@@ -53,6 +53,17 @@ test('a recorded turn with a tool (code, tool output, reasoning, final text) giv
   assert.equal(data.text, '121932631112635269 ГОТОВО');
 });
 
+test('the prompt of the turn comes with the id the page gave it, in the same numbered chunks', () => {
+  const { api } = load();
+  const [[name, data]] = api.promptEvents(CHAT, reduce(api, SSE));
+  assert.equal(name, 'prompt');
+  same([data.messageId, data.text, data.part, data.parts], ['8bc6a739-b08b-46cf-ba72-aa246f48c12d', 'prompt', 1, 1]);
+  const long = 'p'.repeat(25000);
+  const events = api.promptEvents(CHAT, reduce(api, sse(announce('u1', 'user', null, { text: 'old', status: 'finished_successfully' }), announce('u2', 'user', null, { text: long, status: 'finished_successfully' }))));
+  same(events.map(([, d]) => [d.messageId, d.part, d.parts]), [['u2', 1, 3], ['u2', 2, 3], ['u2', 3, 3]]);
+  same(api.promptEvents(CHAT, api.emptyAnswers()), []);
+});
+
 test('a stream cut before the end of the answer is not complete', () => {
   const { api } = load();
   const cut = lines(SSE).filter(line => !line.includes('/message/status') && !line.includes('/message/end_turn')).join('\n');
