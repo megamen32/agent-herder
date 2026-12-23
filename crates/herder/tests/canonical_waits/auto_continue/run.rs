@@ -1,6 +1,11 @@
 use super::*;
 
+/// The autopilot holds are process-wide and name the same session in every case of this file, so the
+/// cases run one at a time.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 pub(super) async fn run(case: Case) {
+    let _serial = SERIAL.lock().await;
     let mut o = Owner::new("auto");
     o.source = Arc::new(DependencySource::new(
         o.store.authority(),
@@ -161,6 +166,9 @@ pub(super) async fn run(case: Case) {
         let state: String = Connection::open(&o.store.db).unwrap().query_row("SELECT value_json FROM settings WHERE scope LIKE '%stall%' AND setting_key='session-auto'", [], |r| r.get(0)).unwrap();
         serde_json::from_str::<Value>(&state).unwrap()["auto"].clone()
     };
+    if case == Case::AutopilotHeld {
+        herder::application::autopilot_hold::publish(vec![("held-profile".into(), vec![o.session.clone()])]);
+    }
     if case == Case::Held {
         o.store
             .authority()
@@ -324,6 +332,11 @@ pub(super) async fn run(case: Case) {
                 .unwrap();
             assert_eq!(rows, vec![("stop".to_owned(), "E2E-OK 42".to_owned())]);
             assert!(requests().is_empty(), "no question to a person");
+        }
+        // The autopilot holds the session: nothing is sent, and no question reaches a person.
+        Case::AutopilotHeld => {
+            assert!(sent().is_empty(), "held session was continued");
+            assert!(requests().is_empty());
         }
         Case::RepeatedFailure => {
             for expected in [2, 3] {
@@ -501,5 +514,8 @@ pub(super) async fn run(case: Case) {
         "{case:?}"
     );
     // A finished turn is never interrupted.
+    if case == Case::AutopilotHeld {
+        herder::application::autopilot_hold::publish(vec![]);
+    }
     assert_eq!(browser.interrupts.load(Ordering::SeqCst), 0, "{case:?}");
 }

@@ -24,7 +24,7 @@ use super::{
 };
 use crate::adapters::cdp::CdpTargetIdentity;
 use crate::adapters::chatgpt::passive::{ConversationSnapshot, PassiveError};
-use crate::application::browser_chat_parent::BrowserMcp;
+use crate::application::{autopilot_hold, browser_chat_parent::BrowserMcp};
 use crate::workflows::{WorkflowApplication, WorkflowDefinition, WorkflowRepository};
 use serde_json::{Value, json};
 use std::{io, sync::Arc};
@@ -164,11 +164,14 @@ pub fn run_chat(app: &WorkflowApplication, args: &Value) -> Result<Value, String
 /// Effect: the native `autopilot.tick` call. Returns before any read or write when autopilot is off.
 /// The settings warnings come back in every answer, so a disabled run still reports them.
 pub async fn run_native(app: &WorkflowApplication, now_ms: u64) -> Result<Value, String> {
-    let settings = settings::load()?;
+    // The holds are published before anything is read: a set that cannot be read holds nothing.
+    let settings = settings::load().inspect_err(|_| autopilot_hold::publish(vec![]))?;
     if !settings.enabled {
+        autopilot_hold::publish(vec![]);
         return Ok(disabled_answer(&settings.warnings));
     }
     let accounts = settings.accounts;
+    publish_holds(app, &accounts);
     if accounts.is_empty() {
         return Ok(json!({"chats": 0, "warnings": settings.warnings}));
     }
@@ -328,6 +331,20 @@ pub(super) fn active_chats(repository: &WorkflowRepository, profile: &str) -> io
         .map(|state| state.value.clone())
         .collect();
     Ok(cron::active_chats(profile, &records))
+}
+
+/// Effect: publishes what this tick holds for the stall watchdog of the process: the role sessions of each
+/// account and the chats with a run (a paused run included). The watchdog never continues them.
+fn publish_holds(app: &WorkflowApplication, accounts: &[Account]) {
+    let holds = accounts
+        .iter()
+        .map(|account| {
+            let roles = [account.summarizer.clone(), account.leader.clone()];
+            let runs = protected_chats(&app.workflows, &account.profile).unwrap_or_default();
+            (account.profile.clone(), autopilot_hold::profile_holds(&roles, &runs))
+        })
+        .collect();
+    autopilot_hold::publish(holds);
 }
 
 /// Effect: the chats of one profile the autopilot still needs open, from the stored chat records.
