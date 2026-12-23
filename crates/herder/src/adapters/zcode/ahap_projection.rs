@@ -407,8 +407,8 @@ impl Observer {
         raw_transcript::export(&bytes, "native-file", &self.native.to_string_lossy())
     }
 
-    /// Cold Queue read. One persisted proof, one existing-only probe, and a fresh
-    /// proof that must match before the cold state is reported. Never activates.
+    /// Queue admission read. The live runtime answers first; an unloaded session is reported
+    /// cold only when the persisted proof matches before and after it. Never activates.
     async fn cold_state(
         &self,
         call: &Call,
@@ -420,29 +420,32 @@ impl Observer {
         if session.is_null() || cold_continuation::already_loaded(&session) {
             return Ok(session);
         }
-        let Ok(before) = cold_read::preflight(&self.native, &id) else {
-            // Unavailable emits no observedAtMs, so no clock is read here.
-            return Ok(cold_continuation::annotate(
-                session,
-                &Continuation::Unavailable,
-                &id,
-                0,
-            ));
+        let before = cold_read::preflight(&self.native, &id);
+        // A draft has no stored row until its first input, so a failed proof still asks the
+        // runtime, in the directory the task index names.
+        let workspace = match &before {
+            Ok(proof) => proof.workspace_path.as_str(),
+            Err(_) => session["cwd"].as_str().ok_or(BAD)?,
         };
-        let probe = cold_read::probe_live(self.instance.clone(), &before.workspace_path, &id).await;
+        let live = cold_read::read_live(self.instance.clone(), workspace, &id).await;
+        let probe = match &live {
+            Ok(payload) => cold_continuation::probe_from_payload(&id, payload),
+            Err(message) => cold_continuation::probe_from_remote_error(message),
+        };
         let held = match probe {
             Probe::RuntimeNotReady => (cold.held)(&id),
             Probe::Loaded | Probe::Unavailable => None,
         };
-        let outcome = match cold_continuation::probe_step(probe, held) {
-            Step::Loaded => {
+        let outcome = match (cold_continuation::probe_step(probe, held), &before) {
+            (Step::Loaded, _) => {
                 let fresh = json!(self.session_rows(call, lifecycle)?.into_iter().next());
-                return Ok(cold_continuation::mark_loaded(fresh));
+                let status = live.as_ref().ok().and_then(cold_continuation::live_status);
+                return Ok(cold_continuation::mark_loaded(fresh, status));
             }
-            Step::Unavailable => Continuation::Unavailable,
-            Step::HumanStop => Continuation::HumanStop,
-            Step::CompareFresh => {
-                cold_continuation::verdict(&before, &cold_read::preflight(&self.native, &id))
+            (Step::Unavailable, _) | (Step::CompareFresh, Err(_)) => Continuation::Unavailable,
+            (Step::HumanStop, _) => Continuation::HumanStop,
+            (Step::CompareFresh, Ok(before)) => {
+                cold_continuation::verdict(before, &cold_read::preflight(&self.native, &id))
             }
         };
         // Stamped after the fresh proof, right before annotate: the consumer trusts this time.

@@ -141,11 +141,7 @@ fn first_send_into_a_new_draft_and_a_queue_send_into_another_directory_reach_nat
     move_session(&fixture, FREE, &app);
     let requests = [
         create(10, &app, "draft"),
-        send(
-            11,
-            FIRST,
-            json!({"queue": true, "inputId": "d1", "message": "first"}),
-        ),
+        send(11, FIRST, json!({"queue": true, "inputId": "d1", "message": "first"})),
         send(
             12,
             FREE,
@@ -167,6 +163,61 @@ fn first_send_into_a_new_draft_and_a_queue_send_into_another_directory_reach_nat
         "{:?}",
         fake.sent()
     );
+}
+
+/// The task index row the native rename leaves for a session; a draft has no native store row.
+fn index_task(fixture: &Fixture, session: &str, dir: &Path) {
+    let path = fixture.home.join(".zcode/v2/tasks-index.sqlite");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let db = rusqlite::Connection::open(path).unwrap();
+    db.execute_batch(
+        "create table tasks(task_id,workspace_path,title,task_status,created_at,updated_at,model,deleted,archived);",
+    )
+    .unwrap();
+    db.execute(
+        "insert into tasks(task_id,workspace_path,title,deleted,archived) values(?1,?2,'draft',0,0)",
+        params![session, dir.to_str().unwrap()],
+    )
+    .unwrap();
+}
+
+/// The owner reads this state before the first send and refuses an unobserved session.
+#[test]
+fn a_new_draft_without_a_native_row_is_observed_as_loaded_and_idle() {
+    let (fixture, app) = projects();
+    let _fake = Fake::spawn(&fixture.server_root(), Scenario::default());
+    index_task(&fixture, FIRST, &app);
+    let (_, replies) = run_writer(
+        &fixture,
+        &[
+            create(10, &app, "draft"),
+            rpc(11, "getQueuedContinuationState", json!({"id": FIRST})),
+        ],
+    );
+    assert_eq!(replies[0]["result"]["id"], FIRST, "{}", replies[0]);
+    let state = &replies[1]["result"];
+    assert_eq!(state["status"], "idle", "{state}");
+    assert_eq!(state["meta"]["nativeLoaded"], true, "{state}");
+    assert_ne!(state["meta"]["nativeStateObserved"], false, "{state}");
+}
+
+/// After the first turn the task index says `completed`; the loaded runtime still takes input.
+#[test]
+fn a_loaded_session_with_a_finished_turn_is_idle_for_the_queue() {
+    let (fixture, app) = projects();
+    let _fake = Fake::spawn(&fixture.server_root(), Scenario::default());
+    index_task(&fixture, FREE, &app);
+    rusqlite::Connection::open(fixture.home.join(".zcode/v2/tasks-index.sqlite"))
+        .unwrap()
+        .execute("update tasks set task_status='completed'", [])
+        .unwrap();
+    let (_, replies) = run_writer(
+        &fixture,
+        &[rpc(11, "getQueuedContinuationState", json!({"id": FREE}))],
+    );
+    let state = &replies[0]["result"];
+    assert_eq!(state["status"], "idle", "{}", replies[0]);
+    assert_eq!(state["meta"]["nativeLoaded"], true, "{state}");
 }
 
 #[test]
