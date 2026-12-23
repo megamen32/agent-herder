@@ -271,6 +271,9 @@ jobs:
               cargo test --locked --manifest-path "$m" --test canonical_waits
               # Runs unprivileged (GitHub runner user): root skips default native exec.
               cargo test --locked --manifest-path "$m" --test launcher_scoped_profile owner_exec_cwd
+              # Parity with the removed TS ZCode runner (zcode_ts_parity).
+              cargo test --locked --manifest-path "$m" --test zcode_ts_parity
+              cargo test --locked --manifest-path "$m" --test zcode_create_stdio
             fi
             echo "::endgroup::"
           done

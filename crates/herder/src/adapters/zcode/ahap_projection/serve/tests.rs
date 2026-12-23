@@ -76,7 +76,7 @@ fn writer_methods_join_the_profile_with_queue_and_steer_delivery() {
     let writes = profile(false, write_serve::METHODS).initialize_result();
     assert_eq!(
         writes["capabilities"]["deliveryModes"],
-        json!(["queue", "steer"])
+        json!(["queue", "sync", "steer"])
     );
     // Without the cold read the continuation is declared unsupported, as the TS runner does;
     // only the process that wires the cold handoff declares the cold contract.

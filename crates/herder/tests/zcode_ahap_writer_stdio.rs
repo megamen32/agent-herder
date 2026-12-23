@@ -44,7 +44,7 @@ fn writer_methods_are_advertised_and_denied_without_a_rust_lease() {
 
     let init = call(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"harness":"zcode","ahapVersion":"0.1"}}));
     let caps = &init["result"]["capabilities"];
-    assert_eq!(caps["deliveryModes"], json!(["queue", "steer"]));
+    assert_eq!(caps["deliveryModes"], json!(["queue", "sync", "steer"]));
     let methods = caps["methods"].as_array().unwrap();
     for method in ["sendMessage", "cancelTurn", "getMessageAdmission", "createSession", "listSessions"] {
         assert!(methods.contains(&json!(method)), "{method}");

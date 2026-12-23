@@ -72,7 +72,7 @@ fn a_sync_send_reports_the_native_turn_and_user_message() {
     );
     // The native command is the normalized automation id; the user message is anchored to it.
     add_user_message(&fixture, FREE, "agent-herder:auto:s1");
-    let (_, replies) = run_writer(&fixture, &[send_request(FREE, json!({"inputId": "s1", "message": "hi"}))]);
+    let (_, replies) = run_writer(&fixture, &[send_request(FREE, json!({"inputId": "s1", "message": "hi", "queue": false}))]);
     let reply = &replies[0]["result"];
     assert_eq!(reply["ok"], true, "{}", replies[0]);
     assert_eq!(reply["turnId"], "turn-1", "{}", replies[0]);
@@ -88,7 +88,7 @@ fn a_turn_that_fails_after_admission_is_reported_and_never_sent_again() {
         &fixture.server_root(),
         Scenario { turn_event: Some("turn.failed"), ..Scenario::default() },
     );
-    let (_, replies) = run_writer(&fixture, &[send_request(FREE, json!({"inputId": "s2", "message": "hi"}))]);
+    let (_, replies) = run_writer(&fixture, &[send_request(FREE, json!({"inputId": "s2", "message": "hi", "queue": false}))]);
     let error = &replies[0]["error"];
     assert_eq!(error["data"]["admitted"], true, "{}", replies[0]);
     assert_eq!(error["data"]["nonRetryable"], true, "{}", replies[0]);

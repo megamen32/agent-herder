@@ -104,6 +104,12 @@ pub enum Step {
         input: String,
         receipt: String,
     },
+    /// Closes the pending key of a create whose outcome stayed unknown. The key stays recorded,
+    /// so it is never repeated, and stops blocking the lease. Only `create:` keys take it.
+    Closed {
+        input: String,
+        receipt: String,
+    },
 }
 
 enum Action {
@@ -135,6 +141,16 @@ fn decide(current: &Journal, expected: &Journal, action: Action) -> io::Result<J
             next.pending = None;
             return Ok(next);
         }
+        if let Observe(Closed { input, receipt }) = &action
+            && id == input
+            && input.starts_with("create:")
+            && !receipt.trim().is_empty()
+        {
+            next.receipts.insert(input.clone(), receipt.clone());
+            next.pending = None;
+            return Ok(next);
+        }
+
         if let Observe(Reconciled { input, receipt }) = action
             && id == &input
             && !receipt.trim().is_empty()

@@ -46,6 +46,8 @@ pub struct Profile<'a> {
     launcher_caps: &'a [&'a str],
     quota_retry_429: bool,
     native_continuation: Option<&'static str>,
+    delivery_modes: Option<&'static [&'static str]>,
+    quota_wait: bool,
     harness: &'a str,
     methods: Vec<&'static MethodSpec>,
 }
@@ -72,6 +74,8 @@ impl<'a> Profile<'a> {
             launcher_caps: &[],
             quota_retry_429: false,
             native_continuation: None,
+            delivery_modes: None,
+            quota_wait: false,
         })
     }
 
@@ -92,6 +96,18 @@ impl<'a> Profile<'a> {
 
     pub fn with_launcher_caps(mut self, caps: &'a [&'a str]) -> Self {
         self.launcher_caps = caps;
+        self
+    }
+
+    /// Declares the delivery modes a writer serves (the synthetic queue is only the default).
+    pub fn with_delivery_modes(mut self, modes: &'static [&'static str]) -> Self {
+        self.delivery_modes = Some(modes);
+        self
+    }
+
+    /// Declares that a writer waits for a native quota reset instead of falling back.
+    pub(crate) fn with_quota_wait(mut self) -> Self {
+        self.quota_wait = true;
         self
     }
 
@@ -119,6 +135,12 @@ impl<'a> Profile<'a> {
             if self.native_continuation.is_none() {
                 caps["nativeAutomaticContinuation"] = json!("synthetic-queue-v1");
             }
+        }
+        if let Some(modes) = self.delivery_modes {
+            caps["deliveryModes"] = json!(modes);
+        }
+        if self.quota_wait {
+            caps["quotaWait"] = json!(true);
         }
         for name in self.launcher_caps {
             caps[*name] = json!(true);
