@@ -48,7 +48,7 @@
 | codex | `herder_codex_cli_ahap` | `CODEX_BIN`, `CODEX_HOME`, `AGENT_HERDER_HUMAN_STOP_STORE`, `CODEX_QUOTA_POLICY` (все абсолютные) | Без аргументов. Альтернатива `codex_ahap` требует 5 позиционных аргументов и один инстанс; для реестра на харнесс неудобна. |
 | claude | `herder_claude_ahap` | `ENABLE_CLAUDE_SDK` = `false` (или `0`/`no`) | Значение инвертировано: `cli_selected` принимает только `0`/`false`/`no`. Иначе кандидат не создаётся (`InvalidConfig`), и `serve()` отказывает. Прочее окружение не проверено. |
 | opencode | `herder_ahap_opencode` | `AHAP_HOST_ID`, `AHAP_INSTANCE_ID`, `OPENCODE_URL` (обязательны); `OPENCODE_SERVER_PASSWORD`, `OPENCODE_SERVER_USERNAME`, `AHAP_EVENT_DELIVERY` (опционально) | `OPENCODE_URL` — адрес уже запущенного сервера OpenCode. |
-| zcode | **нет launchable Rust AHAP-бинаря** | — | В `crates/herder/src/bin/` нет бинаря для zcode. Есть `ahap_projection` внутри `adapters/zcode`, но без точки входа. В `src/ahap-zcode-runner.ts` есть TS-раннер. Запись в реестр не создавать, пока бинарь не появится. |
+| zcode | `herder_zcode_ahap` | `AHAP_ZCODE_TRANSPORT=official-server`, `AHAP_ZCODE_CWD` (абсолютный); `AHAP_ZCODE_CREATE_MODEL` (опционально) | В реестр не вносить: запускается профилем владельца, см. «Переключение ZCode». |
 | hermes | `herder_hermes_ahap` | `HERMES_AHAP_STATE` (путь); `HERMES_AHAP_MODE`, `AGENT_RESUME_HERMES_ENDPOINT` (по умолчанию `http://127.0.0.1:18791`), `AGENT_RESUME_HERMES_TOKEN`, `HERDER_HOST_ID` | Токен — только через окружение сервиса, не в репозитории. |
 | qoder | `herder_qoder_ahap` | `HOME` или `<DIR>` каталога сессий; `QODER_MODEL` (опционально); `HERDER_HOST_ID` (опционально) | Точные имена `dir`/`bin_key` зависят от режима (`qoder_port/runtime.rs`); не проверено на стенде. |
 | minimax-code | `herder_ahap_minimax` | `MINIMAX_DATA_DIR` (или `MAVIS_DATA_DIR`, или `$HOME/.minimax`); `MINIMAX_CODE_CONTROL_MANIFEST`, `MINIMAX_CODE_RUNTIME_DB` (опционально); `HERDER_HOST_ID` | Бинарь — read-порт (`minimax_code/read/port.rs`). Отправка сообщений у него не заявлена (см. `adapter_profile.rs` тесты). |
@@ -70,7 +70,22 @@
 ]
 ```
 
-Харнессы без launchable Rust AHAP-бинаря в этом checkout: **zcode**. Остальные девять имеют бинарь (`herder_claude_ahap`, `herder_codex_cli_ahap`, `herder_ahap_opencode`, `herder_hermes_ahap`, `herder_qoder_ahap`, `herder_ahap_minimax`, `herder_fast_agent_ahap`, `herder_acp_ahap`; Codex — через `herder_codex_cli_ahap`). Ни один бинарь в этой работе не собирался и не запускался; сведения взяты из `serve()` и чтения окружения в коде (**не проверено на стенде**).
+Rust AHAP-бинарь есть у всех харнессов таблицы (`herder_zcode_ahap`, `herder_claude_ahap`, `herder_codex_cli_ahap`, `herder_ahap_opencode`, `herder_hermes_ahap`, `herder_qoder_ahap`, `herder_ahap_minimax`, `herder_fast_agent_ahap`, `herder_acp_ahap`; Codex — через `herder_codex_cli_ahap`). Ни один бинарь в этой работе не собирался и не запускался; сведения взяты из `serve()` и чтения окружения в коде (**не проверено на стенде**).
+
+### Переключение ZCode с TS-раннера на Rust
+
+Бинарь `herder_zcode_ahap` лежит в релизном архиве CI рядом с `herder_native_stdio`. Положи его в неизменяемый каталог релиза: путь канонический, каталоги-предки не доступны на запись группе и остальным.
+
+В защищённом профиле владельца ZCode (сначала копия файла для отката):
+
+1. `owner.executable` = путь к `herder_zcode_ahap`; ключ `owner.ahap_script` удалить.
+2. Из `owner.ahap_env` удалить `AHAP_ZCODE_SERVER_NODE` и `AHAP_ZCODE_SERVER_ENTRY`: в режиме `official-server` раннер их отвергает.
+3. Не добавлять `AHAP_ZCODE_STATE_DIR`, `AHAP_ZCODE_LEASE_GENERATION`, `AHAP_HOST_ID`: их задаёт владелец при каждом старте, профиль с ними не откроется.
+4. Остальные поля не менять. Перезапустить сервис.
+
+Проверка в журнале: `owner writer lease claimed generation=N`, затем `owner writer lease ready generation=N`. Строка `serving reads only` или `sends stay closed` называет причину, по которой запись закрыта; чтение при этом работает.
+
+Откат: вернуть копию профиля и перезапустить сервис. Каталог `adapter-lease` рядом с базой профиля оставить: в нём журнал отправок.
 
 ## 4. Проверка, что регистрация сработала
 
