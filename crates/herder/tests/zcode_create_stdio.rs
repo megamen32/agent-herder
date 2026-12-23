@@ -109,6 +109,15 @@ fn assert_not_submitted(reply: &Value) {
 }
 
 #[test]
+fn the_fake_names_a_directory_by_its_registered_root() {
+    let tree = json!({"projects": [{"roots": [{"rootPath": "/w/"}]}, {"roots": [{"rootPath": "/x"}]}]});
+    for (cwd, root) in [("/w", Some("/w/")), ("/w/", Some("/w/")), ("/x/", Some("/x")), ("/w/sub", None)] {
+        assert_eq!(registered_root(&tree, cwd).as_deref(), root, "{cwd}");
+    }
+    assert_eq!(registered_root(&json!({}), "/w"), None);
+}
+
+#[test]
 fn create_in_another_project_uses_its_project_id_and_is_renamed() {
     let (fixture, app) = projects();
     let fake = Fake::spawn(&fixture.server_root(), Scenario::default());

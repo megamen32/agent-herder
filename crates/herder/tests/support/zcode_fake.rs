@@ -202,9 +202,9 @@ fn project_tree(root: &Path) -> Value {
 
 /// The registered root of a directory as its project spells it: the native tree keeps a trailing
 /// slash, and the native snapshot of a session repeats that spelling.
-fn registered_root(root: &Path, cwd: &str) -> Option<String> {
+pub fn registered_root(tree: &Value, cwd: &str) -> Option<String> {
     let bare = |path: &str| path.trim_end_matches('/').to_owned();
-    project_tree(root)["projects"].as_array()?.iter().find_map(|project| {
+    tree["projects"].as_array()?.iter().find_map(|project| {
         project["roots"][0]["rootPath"].as_str().filter(|path| bare(path) == bare(cwd)).map(str::to_owned)
     })
 }
@@ -291,7 +291,7 @@ fn answer(shared: &Shared, method: &str, args: &Value) -> Answer {
             let trace = created.as_ref().map(|a| a["sessionTraceId"].clone());
             // The native session knows its own directory, whatever the request names.
             let cwd = created.as_ref().map_or(cwd.clone(), |a| a["workspacePath"].as_str().unwrap_or_default().to_owned());
-            let cwd = registered_root(&shared.root, &cwd).unwrap_or(cwd);
+            let cwd = registered_root(&project_tree(&shared.root), &cwd).unwrap_or(cwd);
             let nth = counters.reads.fetch_add(1, Ordering::SeqCst) + 1;
             if shared.scenario.refuse_read_any_at == Some(nth) {
                 return fail("fixture read refused");
@@ -397,7 +397,7 @@ fn answer(shared: &Shared, method: &str, args: &Value) -> Answer {
                 return fail("project.remote-project-required");
             }
             // It also compares the path with the registered root literally, slash included.
-            if registered_root(&shared.root, &cwd).as_ref() != Some(&cwd) {
+            if registered_root(&project_tree(&shared.root), &cwd).as_ref() != Some(&cwd) {
                 return fail("project.cwd-not-in-roots");
             }
             let mut accepted = counters.created.lock().unwrap();
