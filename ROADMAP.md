@@ -1,7 +1,5 @@
 # Roadmap
 
-- [ ] Idle load ([details](docs/idle-load.md)): create the optional index `intents_target` at owner start and let the stall watchdog's `registered_candidates` and `latest_input` use it. Only after a release that accepts the index (`OPTIONAL_INDEXES`) is the rollback target.
-
 - [ ] Web UI on Rust herder-http (#761): these UI features answer "unavailable" because no Rust backend exists yet: autopilot goal control and choice resume; auto-compact runner; session labels; single queue item read/edit; minimax herder exec policy; permission mode change and session permission state (and `permission_respond` has no core handler); codex→opencode conversion; interactive visualization graph; quota-recovery wait state; human-stop row of state separation; adapter events, enable/disable, project-launch, RAG reindex/clear. `discover_instance` attaches capabilities only on the AHAP OpenCode owner, so attach buttons stay hidden for other owners. zcode queue resume answers synchronously while the UI expects a job id. Session target to another host is declared without probing the directory.
 
 - [ ] #504: [Move authority storage to PostgreSQL](docs/authority-storage.md) when a second writer host or sustained queue saturation justifies it. Move SQL behind domain operations before switching adapters.

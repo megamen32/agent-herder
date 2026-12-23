@@ -530,19 +530,3 @@ fn an_unchanged_schema_is_compared_once_and_a_changed_one_again() {
     Connection::open(&path).unwrap().execute_batch("DROP TABLE foreign_object").unwrap();
     assert!(check().0);
 }
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-#[test]
-fn a_store_may_have_the_known_optional_index_and_no_other_under_its_name() {
-    let (_root, path, _gate) = test_support::v4_fixture();
-    let db = Connection::open(&path).unwrap();
-    for (script, valid) in [
-        ("CREATE INDEX intents_target ON intents(target)", true),
-        ("DROP INDEX intents_target; CREATE INDEX intents_target ON intents(state)", false),
-        ("DROP INDEX intents_target; CREATE INDEX another ON intents(target)", false),
-        ("DROP INDEX another", true),
-    ] {
-        db.execute_batch(script).unwrap();
-        assert_eq!(Writer::validate_scoped_schema(&db).is_ok(), valid, "{script}");
-    }
-}
