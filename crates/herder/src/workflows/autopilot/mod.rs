@@ -291,3 +291,5 @@ mod sequential_read_tests;
 mod last_stop_tests;
 #[cfg(test)]
 mod e2e_chain_tests;
+#[cfg(test)]
+mod chatgpt_e2e_tests;
