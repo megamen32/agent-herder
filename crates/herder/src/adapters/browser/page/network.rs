@@ -153,9 +153,9 @@ impl PageConnection {
     /// Save the script into this tab. A page that is already loaded keeps its own reference to
     /// `fetch`, so the caller reloads once when this is not done before the first navigation.
     pub(in crate::adapters::browser) async fn install_network_script(&mut self) -> bool {
-        let Self::Bezbrowser { mcp, browser_id, tab, lease, .. } = self else { return false };
+        let Self::Bezbrowser { mcp, browser_id, tab, .. } = self else { return false };
         let args = json!({"name": script_name(*tab), "code": SCRIPT, "matches": ["https://chatgpt.com/*"],
-            "runAt": "document_start", "world": "MAIN", "scope": {"leaseId": lease.id}, "browserId": browser_id});
+            "runAt": "document_start", "world": "MAIN", "scope": {"tabId": tab, "browserId": browser_id}, "browserId": browser_id});
         call_mcp(mcp.clone(), "browser_script_save", args).await.is_ok_and(|reply| armed(&reply))
     }
 

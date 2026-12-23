@@ -31,7 +31,7 @@ async fn pending_answer_hint_does_not_block_cancel_on_the_same_ahap_connection()
         impl BrowserMcp for Browser {
             fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
                 // A script saved into one of our own leases is the network script; anything else is global.
-                self.calls.lock().unwrap().push(if tool == "browser_script_save" && !args["scope"]["leaseId"].is_null() { "browser_script_save_scoped".to_owned() } else { tool.to_owned() });
+                self.calls.lock().unwrap().push(if tool == "browser_script_save" && (!args["scope"]["leaseId"].is_null() || !args["scope"]["tabId"].is_null()) { "browser_script_save_scoped".to_owned() } else { tool.to_owned() });
                 let value = match tool {
                     "browser_tabs" if args["action"] == "create" => json!({"tab":{"tabId":1},"lease":{"leaseId":"lease-1"}}),
                     "browser_tabs" | "browser_tab_release" => if args["action"] == "list" { json!({"tabs":[],"leases":[]}) } else { Value::Null },

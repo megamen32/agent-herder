@@ -546,7 +546,7 @@ async fn a_tab_that_cannot_enter_the_chat_is_closed_not_left_blank() {
 }
 
 #[tokio::test]
-async fn the_network_script_is_saved_into_our_lease_only_and_read_by_cursor() {
+async fn the_network_script_is_saved_for_our_tab_so_that_it_outlives_the_lease_and_read_by_cursor() {
     let fake = Arc::new(FakeMcp::default());
     let mut page = PageConnection::claim_bezbrowser(
         fake.clone(), "browser".into(), identity(), None, "https://chatgpt.com", None, None,
@@ -561,7 +561,10 @@ async fn the_network_script_is_saved_into_our_lease_only_and_read_by_cursor() {
     let save = calls.iter().find(|(tool, _)| tool == "browser_script_save").unwrap();
     assert_eq!(save.1["name"], "herder-chatgpt-network-41");
     assert_eq!((save.1["world"].as_str(), save.1["runAt"].as_str()), (Some("MAIN"), Some("document_start")));
-    assert_eq!(save.1["scope"]["leaseId"], "lease-1");
+    // Bound to the tab, not to the lease: a script bound to a lease stops (and its events are dropped) when the runner
+    // releases the tab, and every turn after the first one is then unseen (live 23.12).
+    assert_eq!((save.1["scope"]["tabId"].as_u64(), save.1["scope"]["browserId"].as_str()), (Some(41), Some("browser")));
+    assert!(save.1["scope"]["leaseId"].is_null(), "{:?}", save.1["scope"]);
     assert_eq!(save.1["browserId"], "browser");
     assert!(save.1["code"].as_str().is_some_and(|code| code.contains("backend-api")));
     let read = calls.iter().find(|(tool, args)| tool == "browser_script_events" && args["since"] == 3).unwrap();
