@@ -9,6 +9,21 @@ pub(super) fn delivery_suffix(principal: &str, session_ref: &str, request_key: &
         .collect()
 }
 
+/// The cloud queues every message itself, so `start` and `queue` are the same
+/// send; it cannot steer the running turn. `extras` (attachments, settings, an
+/// expected turn) have no cloud counterpart.
+pub(super) fn cloud_request_accepted(
+    message: &str,
+    request_key: &str,
+    mode: &catalog::DeliveryMode,
+    extras: bool,
+) -> bool {
+    let key_ok = !request_key.is_empty()
+        && request_key.len() <= 4096
+        && !request_key.chars().any(char::is_control);
+    key_ok && !message.is_empty() && !extras && *mode != catalog::DeliveryMode::Current
+}
+
 pub(super) fn cloud_delivery_child(principal: &str, session: &str) -> SessionRef {
     let identity = serde_json::to_vec(&(principal, session)).expect("string tuple serializes");
     SessionRef(format!(

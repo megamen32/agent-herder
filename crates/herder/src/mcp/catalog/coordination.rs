@@ -237,7 +237,8 @@ pub(super) struct MailboxJoin {
     topic: String,
     me: String,
     about: Option<String>,
-    /// Your herder session_ref (session_context shows it). Herder then sends a
+    /// Your herder session_ref (session_context shows it); in a claude.ai cloud
+    /// session it is `claude-web:session_…` with your own id. Herder then sends a
     /// notice there when a letter names you in `to` or answers yours. Empty
     /// string stops the notices.
     session: Option<String>,
