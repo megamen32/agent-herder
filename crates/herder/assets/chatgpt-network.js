@@ -197,6 +197,7 @@
     };
     // A stream that does not end is said so, with the state of the page, instead of silence.
     const stalled = setTimeout(() => { if (!answer.finished) bezbrowser.emit('stream_stalled', { conversationId: state.conversationId, after_ms: STALL_MS, visibility: root.document?.visibilityState ?? null }); }, STALL_MS);
+    let failure = null;
     try {
       for (;;) {
         const { value, done } = await reader.read();
@@ -208,14 +209,19 @@
       if (buffer) feed(buffer);
     } catch (error) {
       state = { ...state, reason: 'aborted' };
-      // Why the stream ended: a silent abort looks like a lost turn (live 23.12, leader chat).
-      bezbrowser.emit('stream_error', { conversationId: state.conversationId, name: String(error?.name ?? 'Error').slice(0, 40), message: String(error?.message ?? error).slice(0, 120), visibility: root.document?.visibilityState ?? null });
+      failure = error;
     }
     clearTimeout(stalled);
     const { conversationId, reason } = state;
     // The text of the answer, before `done` can announce its end: whatever the stream carried, complete or not.
     sendPrompt();
-    if (conversationId) for (const [name, data] of answerEvents(conversationId, answers)) bezbrowser.emit(name, data);
+    const events = conversationId ? answerEvents(conversationId, answers) : [];
+    for (const [name, data] of events) bezbrowser.emit(name, data);
+    // Why the stream ended, when it ended badly. The page cancels its clone of the stream after `[DONE]` in every turn (an
+    // AbortError, live 23.12): with a whole answer in hand that is the normal end, not a failure.
+    if (failure && !events.some(([, data]) => data.complete)) {
+      bezbrowser.emit('stream_error', { conversationId, name: String(failure?.name ?? 'Error').slice(0, 40), message: String(failure?.message ?? failure).slice(0, 120), visibility: root.document?.visibilityState ?? null });
+    }
     if (conversationId) { const quiet = silentMessages(answers); if (quiet.length) bezbrowser.emit('silent', { conversationId, ids: quiet }); }
     if (reason !== 'aborted') { finish(answer, { reason, status: response.status }); return; }
     bezbrowser.emit('stream_end', { conversationId, reason });
