@@ -585,8 +585,7 @@ experimental_bearer_token = "{fallback_token}"
 
             try:
                 # The owner scans every 30s. Release of its native subscription
-                # can span two scans, followed by a scan to confirm the receipt.
-                # The fallback follows two minutes after the primary attempt.
+                # can span two scans. The fallback follows two minutes after the primary.
                 rows = wait_for("staged primary and cold fallback did not complete", completed, seconds=285)
             except TimeoutError as error:
                 states = [(key, state) for key, state, _ in staged_rows(database, thread)]
@@ -1100,7 +1099,6 @@ experimental_bearer_token = "{cold_token}"
             expected_requests = {model: (3 if model == persistent else 2)
                                  for model in recoverable_models}
             try:
-                # A second attempt follows two minutes after the first one.
                 wait_for("missing same-route recovery", lambda: all(
                     len(requests[m]) >= expected_requests[m] for m in recoverable_models), seconds=240)
             except TimeoutError as error:
