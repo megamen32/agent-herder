@@ -102,7 +102,7 @@ pub(crate) fn serve(native: Arc<ScopedTaskServer>, readers: &[crate::preflight::
     let listener = match service::bind(&path) {
         Ok(listener) => listener,
         Err(error) => {
-            eprintln!("[agent-herder] warning: meshd service socket {} unavailable ({error}); peers fall back to their explicit routes", path.display());
+            herder::qlog!("[agent-herder] warning: meshd service socket {} unavailable ({error}); peers fall back to their explicit routes", path.display());
             return;
         }
     };
@@ -128,7 +128,7 @@ pub(crate) fn serve(native: Arc<ScopedTaskServer>, readers: &[crate::preflight::
         })
         .collect();
     let dispatch = compose(owners, panel(native));
-    eprintln!(
+    herder::qlog!(
         "[agent-herder] meshd service listening on {}",
         path.display()
     );

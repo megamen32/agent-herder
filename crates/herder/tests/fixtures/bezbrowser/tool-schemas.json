@@ -1,0 +1,710 @@
+{
+ "bezbrowser_version": "0.8.3",
+ "source": "tools/list inputSchema of the installed bezbrowser (/var/lib/bezbrowser/roomhacker/current)",
+ "tools": {
+  "browser_cdp": {
+   "additionalProperties": false,
+   "properties": {
+    "browserId": {
+     "description": "Exact browser/profile ID from browser_status. Optional only when exactly one browser is connected.",
+     "type": "string"
+    },
+    "leaseId": {
+     "description": "Optional for tab actions. Reuse the selected tab even if its coordination label is stale or missing. Never create a replacement just because of a lease.",
+     "type": "string"
+    },
+    "method": {
+     "type": "string"
+    },
+    "params": {
+     "additionalProperties": true,
+     "type": "object"
+    },
+    "requestId": {
+     "description": "Optional stable idempotency key. Reusing it does not replay an uncertain command.",
+     "type": "string"
+    },
+    "sessionId": {
+     "type": "string"
+    },
+    "tabId": {
+     "description": "Exact tab ID returned by browser_tabs.",
+     "minimum": 0,
+     "type": "integer"
+    },
+    "timeoutMs": {
+     "description": "Execution deadline in milliseconds.",
+     "minimum": 1,
+     "type": "integer"
+    }
+   },
+   "required": [
+    "tabId",
+    "method"
+   ],
+   "type": "object"
+  },
+  "browser_evaluate": {
+   "additionalProperties": false,
+   "properties": {
+    "awaitPromise": {
+     "default": true,
+     "type": "boolean"
+    },
+    "browserId": {
+     "description": "Exact browser/profile ID from browser_status. Optional only when exactly one browser is connected.",
+     "type": "string"
+    },
+    "expression": {
+     "type": "string"
+    },
+    "leaseId": {
+     "description": "Optional for tab actions. Reuse the selected tab even if its coordination label is stale or missing. Never create a replacement just because of a lease.",
+     "type": "string"
+    },
+    "requestId": {
+     "description": "Optional stable idempotency key. Reusing it does not replay an uncertain command.",
+     "type": "string"
+    },
+    "tabId": {
+     "description": "Exact tab ID returned by browser_tabs.",
+     "minimum": 0,
+     "type": "integer"
+    },
+    "timeoutMs": {
+     "description": "Execution deadline in milliseconds.",
+     "minimum": 1,
+     "type": "integer"
+    }
+   },
+   "required": [
+    "tabId",
+    "expression"
+   ],
+   "type": "object"
+  },
+  "browser_events": {
+   "additionalProperties": false,
+   "properties": {
+    "browserId": {
+     "description": "Exact browser/profile ID from browser_status. Optional only when exactly one browser is connected.",
+     "type": "string"
+    },
+    "cursor": {
+     "minimum": 0,
+     "type": "integer"
+    },
+    "domains": {
+     "items": {
+      "enum": [
+       "Page",
+       "Runtime",
+       "Log",
+       "Network"
+      ],
+      "type": "string"
+     },
+     "maxItems": 4,
+     "type": "array",
+     "uniqueItems": true
+    },
+    "epoch": {
+     "type": "string"
+    },
+    "frameSessionId": {
+     "description": "Optional CDP flat child session, distinct from the agent session.",
+     "minLength": 1,
+     "type": "string"
+    },
+    "generation": {
+     "type": "string"
+    },
+    "leaseId": {
+     "description": "Optional for tab actions. Reuse the selected tab even if its coordination label is stale or missing. Never create a replacement just because of a lease.",
+     "type": "string"
+    },
+    "limit": {
+     "default": 100,
+     "maximum": 256,
+     "minimum": 1,
+     "type": "integer"
+    },
+    "methods": {
+     "items": {
+      "maxLength": 128,
+      "type": "string"
+     },
+     "maxItems": 32,
+     "type": "array"
+    },
+    "requestId": {
+     "description": "Optional stable idempotency key. Reusing it does not replay an uncertain command.",
+     "type": "string"
+    },
+    "tabId": {
+     "description": "Exact tab ID returned by browser_tabs.",
+     "minimum": 0,
+     "type": "integer"
+    },
+    "timeoutMs": {
+     "description": "Execution deadline in milliseconds.",
+     "minimum": 1,
+     "type": "integer"
+    },
+    "waitMs": {
+     "default": 0,
+     "description": "Wait only for an already initiated browser action. Arm, perform the action, then wait. Do not queue a wait before the action on the same tab.",
+     "maximum": 30000,
+     "minimum": 0,
+     "type": "integer"
+    }
+   },
+   "required": [
+    "tabId"
+   ],
+   "type": "object"
+  },
+  "browser_files_upload": {
+   "additionalProperties": false,
+   "properties": {
+    "backendNodeId": {
+     "minimum": 1,
+     "type": "integer"
+    },
+    "browserId": {
+     "description": "Exact browser/profile ID from browser_status. Optional only when exactly one browser is connected.",
+     "type": "string"
+    },
+    "chooserId": {
+     "type": "string"
+    },
+    "files": {
+     "items": {
+      "additionalProperties": false,
+      "properties": {
+       "data": {
+        "maxLength": 11184812,
+        "type": "string"
+       },
+       "mimeType": {
+        "maxLength": 128,
+        "type": "string"
+       },
+       "name": {
+        "maxLength": 255,
+        "minLength": 1,
+        "type": "string"
+       }
+      },
+      "required": [
+       "name",
+       "data"
+      ],
+      "type": "object"
+     },
+     "maxItems": 32,
+     "minItems": 1,
+     "type": "array"
+    },
+    "frameSessionId": {
+     "description": "Optional CDP flat child session, distinct from the agent session.",
+     "minLength": 1,
+     "type": "string"
+    },
+    "generation": {
+     "type": "string"
+    },
+    "leaseId": {
+     "description": "Optional for tab actions. Reuse the selected tab even if its coordination label is stale or missing. Never create a replacement just because of a lease.",
+     "type": "string"
+    },
+    "paths": {
+     "items": {
+      "maxLength": 4096,
+      "minLength": 1,
+      "type": "string"
+     },
+     "maxItems": 32,
+     "minItems": 1,
+     "type": "array"
+    },
+    "requestId": {
+     "description": "Optional stable idempotency key. Reusing it does not replay an uncertain command.",
+     "type": "string"
+    },
+    "selector": {
+     "type": "string"
+    },
+    "tabId": {
+     "description": "Exact tab ID returned by browser_tabs.",
+     "minimum": 0,
+     "type": "integer"
+    },
+    "timeoutMs": {
+     "description": "Execution deadline in milliseconds.",
+     "minimum": 1,
+     "type": "integer"
+    }
+   },
+   "required": [
+    "tabId"
+   ],
+   "type": "object"
+  },
+  "browser_key": {
+   "additionalProperties": false,
+   "properties": {
+    "browserId": {
+     "description": "Exact browser/profile ID from browser_status. Optional only when exactly one browser is connected.",
+     "type": "string"
+    },
+    "code": {
+     "type": "string"
+    },
+    "key": {
+     "type": "string"
+    },
+    "leaseId": {
+     "description": "Optional for tab actions. Reuse the selected tab even if its coordination label is stale or missing. Never create a replacement just because of a lease.",
+     "type": "string"
+    },
+    "modifiers": {
+     "minimum": 0,
+     "type": "integer"
+    },
+    "requestId": {
+     "description": "Optional stable idempotency key. Reusing it does not replay an uncertain command.",
+     "type": "string"
+    },
+    "selector": {
+     "description": "Focus this element before the key.",
+     "type": "string"
+    },
+    "tabId": {
+     "description": "Exact tab ID returned by browser_tabs.",
+     "minimum": 0,
+     "type": "integer"
+    },
+    "timeoutMs": {
+     "description": "Execution deadline in milliseconds.",
+     "minimum": 1,
+     "type": "integer"
+    }
+   },
+   "required": [
+    "tabId",
+    "key"
+   ],
+   "type": "object"
+  },
+  "browser_profiles": {
+   "additionalProperties": false,
+   "properties": {
+    "action": {
+     "default": "list",
+     "enum": [
+      "list",
+      "probe"
+     ],
+     "type": "string"
+    },
+    "browserId": {
+     "description": "Exact browser/profile ID from browser_status. Optional only when exactly one browser is connected.",
+     "type": "string"
+    },
+    "profileId": {
+     "type": "string"
+    },
+    "timeoutMs": {
+     "minimum": 1,
+     "type": "integer"
+    }
+   },
+   "required": [],
+   "type": "object"
+  },
+  "browser_script_delete": {
+   "additionalProperties": false,
+   "properties": {
+    "name": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "name"
+   ],
+   "type": "object"
+  },
+  "browser_script_events": {
+   "additionalProperties": false,
+   "properties": {
+    "browserId": {
+     "type": "string"
+    },
+    "limit": {
+     "maximum": 500,
+     "minimum": 1,
+     "type": "integer"
+    },
+    "name": {
+     "type": "string"
+    },
+    "script": {
+     "type": "string"
+    },
+    "since": {
+     "minimum": 0,
+     "type": "integer"
+    },
+    "tabId": {
+     "minimum": 0,
+     "type": "integer"
+    },
+    "waitMs": {
+     "maximum": 60000,
+     "minimum": 0,
+     "type": "integer"
+    }
+   },
+   "required": [],
+   "type": "object"
+  },
+  "browser_script_list": {
+   "additionalProperties": false,
+   "properties": {},
+   "required": [],
+   "type": "object"
+  },
+  "browser_script_save": {
+   "additionalProperties": false,
+   "properties": {
+    "allFrames": {
+     "type": "boolean"
+    },
+    "browserId": {
+     "description": "Exact browser/profile ID from browser_status. Optional only when exactly one browser is connected.",
+     "type": "string"
+    },
+    "code": {
+     "maxLength": 262144,
+     "type": "string"
+    },
+    "enabled": {
+     "type": "boolean"
+    },
+    "excludeMatches": {
+     "items": {
+      "type": "string"
+     },
+     "type": "array"
+    },
+    "matches": {
+     "items": {
+      "type": "string"
+     },
+     "minItems": 1,
+     "type": "array"
+    },
+    "name": {
+     "pattern": "^[a-z0-9._-]{1,64}$",
+     "type": "string"
+    },
+    "profiles": {
+     "items": {
+      "type": "string"
+     },
+     "minItems": 1,
+     "type": "array"
+    },
+    "runAt": {
+     "enum": [
+      "document_start",
+      "document_end",
+      "document_idle"
+     ],
+     "type": "string"
+    },
+    "scope": {
+     "additionalProperties": false,
+     "description": "Bind to {leaseId} (a live lease you hold) or {tabId} (in browserId). profiles is ignored for scoped scripts.",
+     "properties": {
+      "leaseId": {
+       "minLength": 1,
+       "type": "string"
+      },
+      "tabId": {
+       "minimum": 0,
+       "type": "integer"
+      }
+     },
+     "type": "object"
+    },
+    "webhook": {
+     "type": "string"
+    },
+    "world": {
+     "description": "Execution world. Default USER_SCRIPT. MAIN shares globals with the page.",
+     "enum": [
+      "USER_SCRIPT",
+      "MAIN"
+     ],
+     "type": "string"
+    }
+   },
+   "required": [
+    "name",
+    "code",
+    "matches"
+   ],
+   "type": "object"
+  },
+  "browser_status": {
+   "additionalProperties": false,
+   "properties": {},
+   "required": [],
+   "type": "object"
+  },
+  "browser_tab_claim": {
+   "additionalProperties": false,
+   "properties": {
+    "browserId": {
+     "description": "Exact browser/profile ID from browser_status. Optional only when exactly one browser is connected.",
+     "type": "string"
+    },
+    "expectedRoute": {
+     "additionalProperties": false,
+     "properties": {
+      "routeKey": {
+       "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}$",
+       "type": "string"
+      },
+      "windowId": {
+       "minimum": 0,
+       "type": "integer"
+      }
+     },
+     "required": [
+      "windowId",
+      "routeKey"
+     ],
+     "type": "object"
+    },
+    "force": {
+     "default": false,
+     "type": "boolean"
+    },
+    "leaseId": {
+     "type": "string"
+    },
+    "owner": {
+     "type": "string"
+    },
+    "sessionId": {
+     "description": "Session for tab leases. Reuse the sessionId returned by the first claim or create through a shared gateway. On list, supply it to see only this session\u2019s live tabs.",
+     "maxLength": 256,
+     "minLength": 1,
+     "type": "string"
+    },
+    "tabId": {
+     "minimum": 0,
+     "type": "integer"
+    },
+    "timeoutMs": {
+     "description": "Total waiting deadline, including profile admission and tab verification.",
+     "minimum": 1,
+     "type": "integer"
+    },
+    "ttlMs": {
+     "minimum": 1000,
+     "type": "integer"
+    }
+   },
+   "required": [
+    "tabId"
+   ],
+   "type": "object"
+  },
+  "browser_tab_label_set": {
+   "additionalProperties": false,
+   "properties": {
+    "browserId": {
+     "description": "Exact browser/profile ID from browser_status. Optional only when exactly one browser is connected.",
+     "type": "string"
+    },
+    "leaseId": {
+     "minLength": 1,
+     "type": "string"
+    },
+    "routeKey": {
+     "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}$",
+     "type": "string"
+    },
+    "tabId": {
+     "minimum": 0,
+     "type": "integer"
+    },
+    "windowId": {
+     "minimum": 0,
+     "type": "integer"
+    }
+   },
+   "required": [
+    "tabId",
+    "windowId",
+    "leaseId",
+    "routeKey"
+   ],
+   "type": "object"
+  },
+  "browser_tab_release": {
+   "additionalProperties": false,
+   "properties": {
+    "browserId": {
+     "description": "Exact browser/profile ID from browser_status. Optional only when exactly one browser is connected.",
+     "type": "string"
+    },
+    "leaseId": {
+     "description": "Optional for tab actions. Reuse the selected tab even if its coordination label is stale or missing. Never create a replacement just because of a lease.",
+     "type": "string"
+    },
+    "requestId": {
+     "description": "Optional stable idempotency key. Reusing it does not replay an uncertain command.",
+     "type": "string"
+    },
+    "tabId": {
+     "description": "Exact tab ID returned by browser_tabs.",
+     "minimum": 0,
+     "type": "integer"
+    },
+    "timeoutMs": {
+     "description": "Execution deadline in milliseconds.",
+     "minimum": 1,
+     "type": "integer"
+    }
+   },
+   "required": [
+    "tabId"
+   ],
+   "type": "object"
+  },
+  "browser_tabs": {
+   "additionalProperties": false,
+   "properties": {
+    "action": {
+     "default": "list",
+     "enum": [
+      "list",
+      "create",
+      "update",
+      "close"
+     ],
+     "type": "string"
+    },
+    "active": {
+     "default": false,
+     "type": "boolean"
+    },
+    "browserId": {
+     "description": "Exact browser/profile ID from browser_status. Optional only when exactly one browser is connected.",
+     "type": "string"
+    },
+    "leaseId": {
+     "description": "Optional for tab actions. Reuse the selected tab even if its coordination label is stale or missing. Never create a replacement just because of a lease.",
+     "type": "string"
+    },
+    "owner": {
+     "description": "Optional human-readable agent/run label for the tab group and lease.",
+     "type": "string"
+    },
+    "requestId": {
+     "description": "Optional stable idempotency key. Reusing it does not replay an uncertain command.",
+     "type": "string"
+    },
+    "sessionId": {
+     "description": "Session for tab leases. Reuse the sessionId returned by the first claim or create through a shared gateway. On list, supply it to see only this session\u2019s live tabs.",
+     "maxLength": 256,
+     "minLength": 1,
+     "type": "string"
+    },
+    "tabId": {
+     "description": "Exact tab ID returned by browser_tabs.",
+     "minimum": 0,
+     "type": "integer"
+    },
+    "timeoutMs": {
+     "description": "Execution deadline in milliseconds.",
+     "minimum": 1,
+     "type": "integer"
+    },
+    "ttlMs": {
+     "minimum": 1000,
+     "type": "integer"
+    },
+    "update": {
+     "additionalProperties": true,
+     "type": "object"
+    },
+    "url": {
+     "type": "string"
+    },
+    "windowId": {
+     "type": "integer"
+    }
+   },
+   "required": [],
+   "type": "object"
+  },
+  "browser_type": {
+   "additionalProperties": false,
+   "properties": {
+    "browserId": {
+     "description": "Exact browser/profile ID from browser_status. Optional only when exactly one browser is connected.",
+     "type": "string"
+    },
+    "clear": {
+     "default": false,
+     "type": "boolean"
+    },
+    "confirmationSelector": {
+     "description": "Page elements representing accepted messages. A new matching element containing the submitted text confirms acceptance.",
+     "minLength": 1,
+     "type": "string"
+    },
+    "leaseId": {
+     "description": "Optional for tab actions. Reuse the selected tab even if its coordination label is stale or missing. Never create a replacement just because of a lease.",
+     "type": "string"
+    },
+    "requestId": {
+     "description": "Optional stable idempotency key. Reusing it does not replay an uncertain command.",
+     "type": "string"
+    },
+    "selector": {
+     "type": "string"
+    },
+    "submit": {
+     "default": false,
+     "description": "Submit after typing: the form's submit button, else Enter.",
+     "type": "boolean"
+    },
+    "tabId": {
+     "description": "Exact tab ID returned by browser_tabs.",
+     "minimum": 0,
+     "type": "integer"
+    },
+    "text": {
+     "type": "string"
+    },
+    "timeoutMs": {
+     "description": "Execution deadline in milliseconds.",
+     "minimum": 1,
+     "type": "integer"
+    }
+   },
+   "required": [
+    "tabId",
+    "text"
+   ],
+   "type": "object"
+  }
+ }
+}

@@ -4,6 +4,8 @@ tokio::task_local! {
     /// Where a tab that is created inside this scope enters: the chat itself instead of the entry route, so that opening a
     /// chat is one load of the site, not two (the entry route, then the chat).
     pub(in crate::adapters::browser) static LANDING: String;
+    /// Set around a claim of a tab that herder's own record names: the script stays with that tab, not with the lease.
+    pub(in crate::adapters::browser) static OURS: bool;
 }
 
 /// A plain `/` is sent by ChatGPT to the account's remembered home, which is `/dots/home` on some
@@ -104,6 +106,8 @@ impl PageConnection {
         expected: Option<Value>,
     ) -> Result<Self, CdpError> {
         let owner = owner.unwrap_or(BEZBROWSER_OWNER).to_owned();
+        // A tab we opened, or one that carries our route label: ours. Others (a mounted chat found for a read) are not.
+        let labelled = expected.is_some() || OURS.try_with(|ours| *ours).unwrap_or(false);
         let (tab, lease_value, session_id, created) = match target {
             Some(target) => {
                 let tab = parse_bezbrowser_tab(target).ok_or(CdpError::InvalidIdentity)?;
@@ -164,7 +168,7 @@ impl PageConnection {
             if created {
                 connection.report_network_script().await;
             } else {
-                connection.ensure_network_script(origin).await;
+                connection.ensure_network_script(origin, labelled).await;
             }
         }
         match ready {

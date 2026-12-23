@@ -312,3 +312,51 @@ fn a_fork_in_flight_does_not_make_the_lease_look_held() {
     forker.join().unwrap();
     assert_eq!(failures, 0);
 }
+
+#[test]
+fn writer_ready_opens_sends_only_for_the_starting_rust_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let lease = Store::new(dir.path(), "host", "zcode-official").unwrap();
+    let fresh = lease.load().unwrap();
+    let fresh = lease.lifecycle(&fresh, || Ok(FreshReader)).unwrap();
+    let starting = lease.start(&fresh, Rust, |_| Ok(())).unwrap();
+    assert!(lease.send(&starting, "s1", "i0", || Ok("r0".into())).is_err(), "Starting refuses sends");
+    let active = lease.lifecycle(&starting, || Ok(WriterReady)).unwrap();
+    assert_eq!(active.phase, Phase::Active);
+    assert!(lease.lifecycle(&active, || Ok(WriterReady)).is_err(), "ready is reported once");
+    let settled = lease.send(&active, "s1", "i1", || Ok("r1".into())).unwrap();
+    assert_eq!(settled.receipts.get("i1").map(String::as_str), Some("r1"));
+
+    let other = tempfile::tempdir().unwrap();
+    let ts = Store::new(other.path(), "host", "zcode-official").unwrap();
+    let fresh = ts.load().unwrap();
+    let fresh = ts.lifecycle(&fresh, || Ok(FreshReader)).unwrap();
+    let ts_starting = ts.start(&fresh, Ts, |_| Ok(())).unwrap();
+    assert!(ts.lifecycle(&ts_starting, || Ok(WriterReady)).is_err());
+}
+
+#[test]
+fn writer_exit_is_proven_only_for_a_rust_writer_that_is_not_pending() {
+    let dir = tempfile::tempdir().unwrap();
+    let lease = Store::new(dir.path(), "host", "zcode-official").unwrap();
+    let fresh = lease.load().unwrap();
+    let fresh = lease.lifecycle(&fresh, || Ok(FreshReader)).unwrap();
+    let starting = lease.start(&fresh, Rust, |_| Ok(())).unwrap();
+    let stopped = lease.lifecycle(&starting, || Ok(WriterExited)).unwrap();
+    assert_eq!(stopped.phase, Phase::Stopped);
+    assert!(lease.lifecycle(&stopped, || Ok(WriterExited)).is_err());
+    let again = lease.start(&stopped, Rust, |_| Ok(())).unwrap();
+    assert_eq!(again.generation, 2);
+    let active = lease.lifecycle(&again, || Ok(READY)).unwrap();
+    assert!(lease.send(&active, "s1", "i1", || Err(io::Error::other("unknown outcome"))).is_err());
+    let pending = lease.load().unwrap();
+    assert_eq!(pending.pending.as_deref(), Some("i1"));
+    assert!(lease.lifecycle(&pending, || Ok(WriterExited)).is_err());
+
+    let other = tempfile::tempdir().unwrap();
+    let ts = Store::new(other.path(), "host", "zcode-official").unwrap();
+    let fresh = ts.load().unwrap();
+    let fresh = ts.lifecycle(&fresh, || Ok(FreshReader)).unwrap();
+    let ts_starting = ts.start(&fresh, Ts, |_| Ok(())).unwrap();
+    assert!(ts.lifecycle(&ts_starting, || Ok(WriterExited)).is_err());
+}

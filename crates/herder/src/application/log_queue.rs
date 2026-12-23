@@ -20,12 +20,21 @@ impl Queue {
     /// Start a writer thread that calls `write` for every queued line, in order.
     pub fn start(capacity: usize, mut write: impl FnMut(String) + Send + 'static) -> Self {
         let (tx, rx) = sync_channel::<String>(capacity);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let lost = dropped.clone();
         let _ = std::thread::Builder::new().name("log-queue".into()).spawn(move || {
+            let mut reported = 0;
             for line in rx {
                 write(line);
+                // Say how much was lost as soon as the sink takes lines again.
+                let total = lost.load(Ordering::Relaxed);
+                if total > reported {
+                    write(format!("log_queue: dropped {} line(s) while the sink was blocked", total - reported));
+                    reported = total;
+                }
             }
         });
-        Self { tx, dropped: Arc::new(AtomicU64::new(0)) }
+        Self { tx, dropped }
     }
 
     /// Queue one line; `false` when it was dropped because the queue is full.
@@ -42,6 +51,15 @@ impl Queue {
     pub fn dropped(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
     }
+}
+
+/// `eprintln!` that never waits: the service's stderr is the journal, and a journal that stops taking
+/// records must not stop the service (2026-12-23: start and stop waited on their own log lines).
+#[macro_export]
+macro_rules! qlog {
+    ($($arg:tt)*) => {
+        $crate::application::log_queue::line(format!($($arg)*))
+    };
 }
 
 /// Write one line to stderr without ever waiting for it.
@@ -68,6 +86,36 @@ mod tests {
         assert!((8..=10).contains(&accepted), "{accepted}");
         assert_eq!(queue.dropped(), 1000 - accepted as u64);
         drop(stuck_tx);
+    }
+
+    #[test]
+    fn dropped_lines_are_counted_in_a_line_after_the_sink_recovers() {
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let (tx, rx) = mpsc::channel();
+        let first = std::sync::Mutex::new(Some(go_rx));
+        let queue = Queue::start(4, move |line| {
+            // The first line the writer takes stalls until the test lets it go.
+            if let Some(go) = first.lock().unwrap().take() {
+                let _ = go.recv();
+            }
+            tx.send(line).unwrap();
+        });
+        let accepted = (0..100).filter(|n| queue.offer(format!("line {n}"))).count();
+        let dropped = 100 - accepted;
+        assert!(dropped > 0);
+        go_tx.send(()).unwrap();
+        // After the writer has drained what it accepted, one more offer carries the news of the loss.
+        let mut seen: Vec<String> = Vec::new();
+        for _ in 0..accepted {
+            seen.push(rx.recv_timeout(Duration::from_secs(2)).unwrap());
+        }
+        assert!(queue.offer("after".into()));
+        seen.push(rx.recv_timeout(Duration::from_secs(2)).unwrap());
+        seen.push(rx.recv_timeout(Duration::from_secs(2)).unwrap());
+        assert!(
+            seen.iter().any(|l| l.contains(&format!("dropped {dropped} line"))),
+            "the writer never reported the {dropped} lost lines: {seen:?}"
+        );
     }
 
     #[test]

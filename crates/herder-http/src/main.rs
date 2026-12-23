@@ -589,7 +589,7 @@ async fn serve_http<H: ServerHandler + 'static>(
     if let Some(store) = mailbox {
         herder_http::mailbox::spawn_waker(store, wake_owners);
     }
-    eprintln!("herder-http: listening on {address}");
+    herder::qlog!("herder-http: listening on {address}");
     ownership.drain.serve(listener, app, shutdown).await?;
     Ok(())
 }

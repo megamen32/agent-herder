@@ -96,7 +96,7 @@ pub(super) fn observe(turn: &Value, provider: &str, config: impl FnOnce() -> Opt
                             return;
                         };
                         let record = diagnostic(&turn_id, &provider, &endpoint, proxy_env_set);
-                        eprintln!("codex capacity route {record}");
+                        crate::qlog!("codex capacity route {record}");
                     })
                     .map(|_| ())
             },

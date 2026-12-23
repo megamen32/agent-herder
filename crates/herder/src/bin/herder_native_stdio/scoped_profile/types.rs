@@ -88,9 +88,17 @@ impl OwnerProfile {
         adapter(&self.kind).reader != Reader::None
     }
 
+    /// The writer lease this adapter's runner declares; `None` when it writes without one.
+    pub fn lease_writer(&self) -> Option<super::super::owner_enroll::profiles::LeaseWriter> {
+        adapter(&self.kind).lease_writer
+    }
+
     /// The protected profile has already selected and validated the child.
     pub fn has_ahap_runner(&self) -> bool {
-        self.ahap_script.is_some() || adapter(&self.kind).browser || adapter(&self.kind).native_runner
+        self.ahap_script.is_some()
+            || adapter(&self.kind).browser
+            || adapter(&self.kind).native_runner
+            || adapter(&self.kind).lease_writer.is_some()
     }
 
     pub fn has_native_codex_binding(&self) -> bool {

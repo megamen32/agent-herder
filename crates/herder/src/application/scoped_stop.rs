@@ -132,7 +132,7 @@ fn scope_unsettled(c: &rusqlite::Connection, b: &ReceiptBinding<'_>) -> Result<b
     let stale = count(false)?;
     if stale > 0 {
         // Fail open: an interrupted dispatch must not block the session forever.
-        eprintln!("[deliver {}] ignoring {stale} unsettled dispatch(es) older than {UNSETTLED_STALE_SECS}s", b.target_ref);
+        crate::qlog!("[deliver {}] ignoring {stale} unsettled dispatch(es) older than {UNSETTLED_STALE_SECS}s", b.target_ref);
     }
     Ok(count(true)? > 0)
 }

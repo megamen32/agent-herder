@@ -156,7 +156,7 @@ pub fn transport(config: BrowserChatConfig) -> BrowserChatSender<AnyBrowserMcp> 
     let mut routes = config.routes;
     if routes.remove(WILDCARD).is_some() && !WILDCARD_WARNING_EMITTED.swap(true, Ordering::Relaxed)
     {
-        eprintln!(
+        crate::qlog!(
             "herder: browser chat wildcard route is deprecated and ignored; configure an exact session or project route"
         );
     }

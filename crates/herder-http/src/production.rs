@@ -70,7 +70,7 @@ impl Ownership {
         if let Err(e) = &outcome
             && fail_open_claim(explicit)
         {
-            eprintln!("herder-http: Rust owner not claimed, keeping the existing owner: {e}");
+            herder::qlog!("herder-http: Rust owner not claimed, keeping the existing owner: {e}");
             for (o, script) in profiles.iter_mut().zip(scripts) {
                 o.owner.ahap_script = script;
             }
@@ -204,7 +204,7 @@ impl Ownership {
                 b.journal.pending.is_some(),
             ) {
                 b.journal = b.store.lifecycle(&b.journal, || Ok(Step::PanelExited))?;
-                eprintln!(
+                herder::qlog!(
                     "herder-http: reconciled exited panel generation {}",
                     b.journal.generation
                 );

@@ -202,7 +202,7 @@ fn error(error: RegistrationError, registration_key: Option<&str>) -> CallToolRe
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect();
-        eprintln!(
+        herder::qlog!(
             "herder registration_failure {}",
             json!({
                 "tool":"session_register", "request_key_sha256":fingerprint,
