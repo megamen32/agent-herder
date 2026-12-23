@@ -456,11 +456,19 @@ fn observe_turn(
     }
 }
 
+/// Pure: the leader's review of the run's last result.
+fn ask_leader(run: &Run, hint: Option<&str>, goal: &str, result_id: String) -> Effect {
+    let sent: Vec<_> = run.state.corrections.iter().filter(|c| c.confirmed).map(|c| c.text.as_str()).collect();
+    let human = (!run.human.is_empty()).then(|| run.human.join("\n"));
+    let prompt = review_context(Some(goal), Some(&run.result), &sent, hint, human.as_deref());
+    Effect::AskLeader { result_id, session: run.reservation.leader.clone(), prompt }
+}
+
 fn receive(chat: &mut ChatRecord, effect: Effect, body: String, at: u64) -> Option<Vec<Effect>> {
     let run = chat.runtime.run.as_mut().unwrap();
     match effect {
         Effect::AskSummarizer { result_id, .. } => {
-            if body.trim().is_empty() {
+            let Some(goal) = prompts::goal_of(&body) else {
                 return Some(apply(
                     chat,
                     Event::VerdictReceived {
@@ -469,29 +477,11 @@ fn receive(chat: &mut ChatRecord, effect: Effect, body: String, at: u64) -> Opti
                         at,
                     },
                 ));
-            }
-            let goal = run.goal.get_or_insert(body);
+            };
+            let goal = run.goal.get_or_insert(goal).clone();
             run.state.last_progress_at = at;
-            let sent: Vec<_> = run
-                .state
-                .corrections
-                .iter()
-                .filter(|c| c.confirmed)
-                .map(|c| c.text.as_str())
-                .collect();
-            let human = (!run.human.is_empty()).then(|| run.human.join("\n"));
-            let prompt = review_context(
-                Some(goal),
-                Some(&run.result),
-                &sent,
-                chat.active.as_ref().unwrap().start.hint.as_deref(),
-                human.as_deref(),
-            );
-            Some(vec![Effect::AskLeader {
-                result_id,
-                session: run.reservation.leader.clone(),
-                prompt,
-            }])
+            let hint = chat.active.as_ref().unwrap().start.hint.as_deref();
+            Some(vec![ask_leader(run, hint, &goal, result_id)])
         }
         Effect::AskLeader { result_id, .. } => Some(match parse_verdict(&body) {
             Ok(verdict) => apply(
@@ -559,8 +549,12 @@ fn apply(chat: &mut ChatRecord, event: Event) -> Vec<Effect> {
     match action {
         Action::RequestReview { result_id } => {
             let start = &chat.active.as_ref().unwrap().start;
+            // The goal does not change during a run: once it is known, the result goes straight to the leader.
+            if let Some(goal) = run.goal.clone() {
+                return vec![ask_leader(run, start.hint.as_deref(), &goal, result_id)];
+            }
             let owner = (!run.human.is_empty()).then(|| run.human.join("\n"));
-            let prompt = prompts::goal_prompt(&start.preceding, start.hint.as_deref(), owner.as_deref(), &run.result, run.goal.as_deref());
+            let prompt = prompts::goal_prompt(&start.preceding, start.hint.as_deref(), owner.as_deref(), &run.result);
             vec![Effect::AskSummarizer {
                 session: run.reservation.summarizer.clone(),
                 result_id,

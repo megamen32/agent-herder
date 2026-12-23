@@ -350,8 +350,9 @@ fn command_run_reaches_done(page_size: usize) {
         "Owner: стоп\n\nШАГ 2 ГОТОВ".to_owned(),
         "Реки: Нил, Амазонка, Волга.\n\nШАГ 3 ГОТОВ\n\nГОТОВО".to_owned(),
     ]);
-    // Summarizer and leader answer every ask in order.
-    let mut summarizer = VecDeque::from([GOAL.to_owned(), GOAL.to_owned(), GOAL.to_owned()]);
+    // The summarizer is asked once: the goal does not change after that, so its later answers decide nothing.
+    // Live run 23.12: asked again after step 3 it answered with an empty text, and the run hung on that ask.
+    let mut summarizer = VecDeque::from([GOAL.to_owned()]);
     let mut leader = VecDeque::from([CONTINUE.to_owned(), CONTINUE.to_owned(), DONE.to_owned()]);
     let mut prompts_seen: Vec<(String, String)> = Vec::new();
     // The first correction's delivery loses its answer once: the message is accepted, the receipt is not.
@@ -425,7 +426,7 @@ fn session_e2e_off_after_an_unconfirmed_correction_sends_nothing() {
     herder.put(WORK, "user", COMMAND, T0 + 10_000, false, "idle");
     herder.put(WORK, "assistant", "Меркурий, Венера, Земля.\n\nШАГ 1 ГОТОВ", T0 + 10_100, true, "idle");
     *herder.replies.lock().unwrap() = VecDeque::from(["Owner: стоп\n\nШАГ 2 ГОТОВ".to_owned()]);
-    let mut summarizer = VecDeque::from([GOAL.to_owned(), GOAL.to_owned()]);
+    let mut summarizer = VecDeque::from([GOAL.to_owned()]);
     let mut leader = VecDeque::from([CONTINUE.to_owned(), CONTINUE.to_owned()]);
     let mut prompts_seen: Vec<(String, String)> = Vec::new();
     // The first correction is handed out, and its answer is lost: the chat holds it without a receipt.

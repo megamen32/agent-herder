@@ -79,7 +79,7 @@ fn autopilot_busy_start_and_stale_review() {
         assert!(e.is_empty() && next.runtime.pending.is_empty());
         branch.push(msg("r3", "fresh"));
         let (_, e) = step(next, &branch, reply(&c, verdict), 40);
-        assert!(matches!(e.as_slice(),[Effect::AskSummarizer{result_id,..}] if result_id=="r3"));
+        assert!(matches!(e.as_slice(),[Effect::AskLeader{result_id,..}] if result_id=="r3"));
     }
     h.remove(2);
     let (_, e) = step(c, &h, None, 30);
@@ -184,16 +184,15 @@ fn autopilot_correction_receipt_order_preserves_count_and_latest_input() {
             c = next;
         }
         let (c, e) = step(c, &h, ack.clone(), 20);
-        assert!(matches!(&e[..], [Effect::AskSummarizer{result_id,..}] if result_id == "r2"));
+        assert!(matches!(&e[..], [Effect::AskLeader{result_id,..}] if result_id == "r2"));
         let run = c.runtime.run.as_ref().unwrap();
         assert_eq!(run.human, ["clarification"]);
         assert_eq!(run.state.correction_count, 1);
-        let (c, e) = step(c, &h, ack, 30);
-        assert!(e.is_empty());
-        let (_, e) = step(c.clone(), &h, reply(&c, "goal"), 40);
         assert!(
             matches!(&e[..], [Effect::AskLeader{prompt,..}] if prompt.contains(r#""sent_corrections":["fix"]"#))
         );
+        let (_, e) = step(c, &h, ack, 30);
+        assert!(e.is_empty());
     }
 }
 
@@ -220,7 +219,7 @@ fn autopilot_pending_notice_cannot_resume_pause() {
     ));
     h.extend([msg("human", "answer"), msg("r2", "real result")]);
     let (next, e) = step(next, &h, None, 30);
-    assert!(matches!(&e[..],[Effect::AskSummarizer{result_id,..}] if result_id=="r2"));
+    assert!(matches!(&e[..],[Effect::AskLeader{result_id,..}] if result_id=="r2"));
     assert_eq!(next.runtime.run.unwrap().human, ["answer"]);
 }
 
@@ -236,7 +235,7 @@ fn autopilot_queued_command_fences_turn_across_snapshots() {
         h.push(msg("b", "/autopilot another"));
         let (c, e) = step(c.clone(), &h, reply(&c, "u"), 10);
         if completed {
-            assert!(matches!(&e[..],[Effect::AskSummarizer{result_id,..}] if result_id=="r1"));
+            assert!(matches!(&e[..],[Effect::AskLeader{result_id,..}] if result_id=="r1"));
         } else {
             assert!(e.is_empty());
         }
@@ -288,13 +287,21 @@ fn autopilot_recovery_roundtrip_and_two_corrections() {
     let mut h = history();
     let (mut c, mut effects) = step(record(), &h, None, 0);
     for (i, id, text) in [(0, "r", "original"), (1, "r1", "second"), (2, "r2", "third")] {
-        assert!(matches!(&effects[..],[Effect::AskSummarizer{result_id,..}] if result_id==id));
+        // Only the first review asks for the goal; the later ones go straight to the leader.
+        if i == 0 {
+            assert!(matches!(&effects[..],[Effect::AskSummarizer{result_id,..}] if result_id==id));
+        }
+        let asked = effects;
         let pending = c.runtime.pending.clone();
         (c, effects) = step(c, &h, None, 1 + i * 10);
         assert!(effects.is_empty());
         assert_eq!(c.runtime.pending, pending);
-        let summary = reply(&c, "goal");
-        (c, effects) = step(c, &h, summary, 2 + i * 10);
+        if i == 0 {
+            let summary = reply(&c, "goal");
+            (c, effects) = step(c, &h, summary, 2 + i * 10);
+        } else {
+            effects = asked;
+        }
         assert!(
             matches!(&effects[..],[Effect::AskLeader{prompt,..}] if prompt.contains(text) && prompt.contains("hint"))
         );
@@ -359,7 +366,7 @@ fn autopilot_tick_pause_deadline_and_manual_resume() {
         if expired {
             assert!(matches!(&e[..],[Effect::StopRun{reason,..}, Effect::CallbackFinish{..}] if reason=="pause expired"));
         } else {
-            assert!(matches!(&e[..],[Effect::AskSummarizer{result_id,..}] if result_id=="r2"));
+            assert!(matches!(&e[..],[Effect::AskLeader{result_id,..}] if result_id=="r2"));
             assert_eq!(c.runtime.run.unwrap().human, ["one", "two"]);
         }
     }

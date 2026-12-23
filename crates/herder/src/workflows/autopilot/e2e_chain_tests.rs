@@ -205,7 +205,7 @@ fn drive_to_done(store: &Store, world: &World) {
 #[test]
 fn autopilot_chain_from_leader_answer_to_done_is_reported_once() {
     let (store, world) = started_chat();
-    world.script(&[GOAL, CONTINUE, GOAL, CONTINUE, GOAL, DONE]);
+    world.script(&[GOAL, CONTINUE, CONTINUE, DONE]);
     let key = run_key();
 
     tick(&store, &world, 1_000);
@@ -215,6 +215,9 @@ fn autopilot_chain_from_leader_answer_to_done_is_reported_once() {
     drive_to_done(&store, &world);
 
     let log = world.log.borrow().clone();
+    // The goal is asked once; every later result goes straight to the leader.
+    let asks: Vec<&str> = log.iter().map(String::as_str).filter(|line| line.starts_with("enqueue:")).collect();
+    assert_eq!(asks, ["enqueue:Summarizer", "enqueue:Leader", "enqueue:Leader", "enqueue:Leader"]);
     let deliveries: Vec<&String> = log.iter().filter(|line| line.starts_with("deliver:")).collect();
     assert_eq!(deliveries.len(), 2, "log: {log:?}");
     // The first correction of the run carries the owner preamble; the second is the plain text.
@@ -269,7 +272,7 @@ fn autopilot_chain_blocked_leader_pauses_once_and_a_human_reply_resumes() {
     tick(&store, &world, 5_000);
     tick(&store, &world, 6_000);
     let log = world.log.borrow().clone();
-    assert_eq!(log.last().map(String::as_str), Some("enqueue:Summarizer"), "log: {log:?}");
+    assert_eq!(log.last().map(String::as_str), Some("enqueue:Leader"), "log: {log:?}");
     assert!(!log.iter().any(|line| line.starts_with("stop:")), "run continues: {log:?}");
     assert_eq!(log.iter().filter(|line| line.starts_with("callback:")).count(), 1);
     assert!(store.stored.borrow().active.as_ref().is_some_and(|active| active.start.manual_key == key));
@@ -278,7 +281,7 @@ fn autopilot_chain_blocked_leader_pauses_once_and_a_human_reply_resumes() {
 #[test]
 fn autopilot_chain_failed_callback_is_retried_with_the_same_key() {
     let (store, world) = started_chat();
-    world.script(&[GOAL, CONTINUE, GOAL, CONTINUE, GOAL, DONE]);
+    world.script(&[GOAL, CONTINUE, CONTINUE, DONE]);
     world.callback_failures.set(1);
     let key = run_key();
     drive_to_done(&store, &world);
@@ -295,7 +298,7 @@ fn autopilot_chain_failed_callback_is_retried_with_the_same_key() {
 #[test]
 fn autopilot_chain_owed_callback_does_not_block_the_next_run() {
     let (store, world) = started_chat();
-    world.script(&[GOAL, CONTINUE, GOAL, CONTINUE, GOAL, DONE, GOAL]);
+    world.script(&[GOAL, CONTINUE, CONTINUE, DONE, GOAL]);
     world.callback_failures.set(usize::MAX);
     let first = run_key();
     drive_to_done(&store, &world);

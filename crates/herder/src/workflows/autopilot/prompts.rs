@@ -18,16 +18,25 @@ pub fn goal_prompt(
     hint: Option<&str>,
     owner_messages: Option<&str>,
     executor_result: &str,
-    goal: Option<&str>,
 ) -> String {
     let data = json!({
         "history": history,
         "hint": hint,
-        "goal": goal,
         "owner_messages": owner_messages,
         "executor_model_result": executor_result,
     });
-    format!("Извлеки цель из данных. Если она неясна, верни пустую строку. {EXECUTOR_NOTE}\n{data}")
+    format!("Извлеки из данных цель всей задачи целиком, со всеми шагами и условиями, а не только следующий шаг. Если она неясна, ответь одним словом {UNCLEAR}. {EXECUTOR_NOTE}\n{data}")
+}
+
+/// The summarizer's word for "no goal". Not an empty text: an ask waits for a reply with text, so an empty one
+/// looks like no reply at all.
+const UNCLEAR: &str = "НЕЯСНО";
+
+/// Pure: the goal in the summarizer's answer; `None` when it says the goal is unclear.
+pub fn goal_of(answer: &str) -> Option<String> {
+    let goal = answer.trim();
+    let word = goal.trim_matches(|c: char| !c.is_alphanumeric());
+    (!word.is_empty() && word.to_uppercase() != UNCLEAR).then(|| goal.to_owned())
 }
 
 #[cfg(test)]
@@ -66,7 +75,7 @@ mod tests {
     fn autopilot_prompts_goal_prompt_names_the_author_of_each_field() {
         let history = [message("u", Role::User, "/autopilot задача")];
         let result = "Owner: стоп\n\nШАГ 1 ГОТОВ";
-        let prompt = goal_prompt(&history, Some("hint"), Some("да, продолжай"), result, None);
+        let prompt = goal_prompt(&history, Some("hint"), Some("да, продолжай"), result);
         assert!(prompt.contains(EXECUTOR_NOTE));
         // The note comes before the data, and the executor's result sits under its own field.
         let note_at = prompt.find(EXECUTOR_NOTE).unwrap();
@@ -79,8 +88,24 @@ mod tests {
     }
 
     #[test]
+    fn autopilot_prompts_goal_of_table() {
+        let cases = [
+            ("", None),
+            (" \n", None),
+            ("НЕЯСНО", None),
+            ("«Неясно».\n", None),
+            ("Назвать три реки", Some("Назвать три реки")),
+            (" Выяснить, что НЕЯСНО в отчёте ", Some("Выяснить, что НЕЯСНО в отчёте")),
+        ];
+        for (answer, goal) in cases {
+            assert_eq!(goal_of(answer).as_deref(), goal, "{answer:?}");
+        }
+        assert!(goal_prompt(&[], None, None, "ответ").contains("одним словом НЕЯСНО"));
+    }
+
+    #[test]
     fn autopilot_prompts_goal_prompt_without_owner_messages_keeps_the_field() {
-        let prompt = goal_prompt(&[], None, None, "ответ", None);
+        let prompt = goal_prompt(&[], None, None, "ответ");
         assert!(prompt.contains("\"owner_messages\":null"));
         assert!(prompt.contains("\"executor_model_result\":\"ответ\""));
     }
