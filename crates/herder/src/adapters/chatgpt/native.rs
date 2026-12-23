@@ -75,9 +75,9 @@ impl ChatGptReader {
             return rendered::cache_miss(self, &args).await;
         }
         if result["warning"] == "chatgpt_baseline_unavailable" {
-            eprintln!("warning: chatgpt_baseline_unavailable; first send using text and time receipt");
+            crate::qlog!("warning: chatgpt_baseline_unavailable; first send using text and time receipt");
             if result["status"] == 429 && let Some(file) = gate {
-                if super::throttle::block(file, result["retryAfter"].as_str(), "baseline").is_err() { eprintln!("warning: could not persist ChatGPT cooldown"); }
+                if super::throttle::block(file, result["retryAfter"].as_str(), "baseline").is_err() { crate::qlog!("warning: could not persist ChatGPT cooldown"); }
             }
         } else if result["error"].is_null() && result["network"] == true && let Some(file) = gate {
             super::throttle::success(file).map_err(|_| ChatGptReadError::InvalidResponse)?;

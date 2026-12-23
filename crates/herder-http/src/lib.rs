@@ -189,7 +189,7 @@ impl ServerHandler for HttpServer {
         let raw_input = Value::Object(request.arguments.clone().unwrap_or_default());
         let deprecated = catalog::legacy_deprecation(&request.name, &raw_input);
         if let Some(deprecated) = &deprecated {
-            eprintln!(
+            herder::qlog!(
                 "deprecated herder MCP tool caller=oauth tool={} use={} removed_after={}",
                 request.name,
                 deprecated["use"].as_str().unwrap_or("unknown"),

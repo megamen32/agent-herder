@@ -75,7 +75,7 @@ pub fn log_once(record: &Value) {
     let mut seen = LOGGED.lock().unwrap_or_else(|e| e.into_inner());
     if should_log(&seen, harness) {
         seen.insert(harness.to_owned());
-        eprintln!("adapter backend resolved: {record}");
+        crate::qlog!("adapter backend resolved: {record}");
     }
 }
 

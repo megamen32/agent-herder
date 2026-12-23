@@ -358,7 +358,7 @@ impl AhapClient {
             cmd.process_group(0);
         }
         let mut child = cmd.spawn().map_err(|e| {
-            eprintln!("AHAP runner process could not start: {e}");
+            crate::qlog!("AHAP runner process could not start: {e}");
             AhapError::BeforeSend
         })?;
         let input = child.stdin.take().ok_or(AhapError::BeforeSend)?;

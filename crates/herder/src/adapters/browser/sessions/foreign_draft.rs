@@ -52,7 +52,7 @@ fn archive_warning(
 fn record_warning(slot: &mut Option<Value>, value: Value) {
     // Keep earlier warnings when the restore produces a more important one.
     // Never log the foreign draft text.
-    eprintln!(
+    crate::qlog!(
         "{}",
         json!({"code":value["code"],"path":value["path"],"request_id":value["request_id"]})
     );

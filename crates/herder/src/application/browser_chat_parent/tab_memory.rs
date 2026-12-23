@@ -42,14 +42,14 @@ pub(super) fn read_tab_memory(path: &Path) -> BTreeMap<String, TabMemory> {
         Ok(memory) => memory,
         Err(_) if !path.exists() => BTreeMap::new(),
         Err(error) => {
-            eprintln!(
+            crate::qlog!(
                 "herder: browser chat tab memory {} unreadable: {error}",
                 path.display()
             );
             let mut bad = path.as_os_str().to_owned();
             bad.push(".bad");
             if let Err(error) = std::fs::copy(path, PathBuf::from(bad)) {
-                eprintln!(
+                crate::qlog!(
                     "herder: browser chat tab memory {} backup failed: {error}",
                     path.display()
                 );
@@ -74,7 +74,7 @@ pub(super) fn with_tab_memory_lock<T>(
         Ok(Some(guard)) => guard,
         Ok(None) => return None,
         Err(error) => {
-            eprintln!(
+            crate::qlog!(
                 "herder: browser chat tab memory lock {} unavailable: {error}",
                 lock_path.display()
             );
@@ -97,7 +97,7 @@ pub(super) fn write_tab_memory(path: &Path, memory: &BTreeMap<String, TabMemory>
         let mut bad = path.as_os_str().to_owned();
         bad.push(".bad");
         if let Err(error) = std::fs::copy(path, PathBuf::from(bad)) {
-            eprintln!(
+            crate::qlog!(
                 "herder: browser chat tab memory {} not saved: backup failed: {error}",
                 path.display()
             );
@@ -117,7 +117,7 @@ pub(super) fn write_tab_memory(path: &Path, memory: &BTreeMap<String, TabMemory>
         .and_then(|bytes| std::fs::write(&staged, bytes).ok())
         .and_then(|()| std::fs::rename(&staged, path).ok());
     if written.is_none() {
-        eprintln!(
+        crate::qlog!(
             "herder: browser chat tab memory {} not saved",
             path.display()
         );
