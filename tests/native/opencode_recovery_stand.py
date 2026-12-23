@@ -430,6 +430,13 @@ def main():
 
             route["omniroute"]["database"] = str(exact)
             private_write(profile, json.dumps(data))
+            # The fallback waits two minutes, long enough for the exhausted chat to use the
+            # now verified quota too. This phase checks the chained chat alone.
+            private_write(root / "session-autostart.json", json.dumps({
+                "version": 8, "enabled": True, "waitForQuota": True, "fallbackForQuota": True, "sessions": [
+                    {"harness": "opencode", "sessionId": exhausted, "enabled": False,
+                     "updatedAt": "2026-01-01T00:00:00Z"}],
+            }))
             with owner_client(args.core, profile, env) as active:
                 def chained_done():
                     rows = durable(database, chained)
@@ -460,7 +467,8 @@ def main():
                     require(not projection.get("isError") and module.ANSWER in json.dumps(projection["structuredContent"]),
                             "the owner did not read back the fallback response")
                     return inputs[1]["id"]
-                fallback_receipt = wait_for("failed primary did not reach configured fallback", chained_done, seconds=60)
+                # The fallback follows two minutes after the primary attempt.
+                fallback_receipt = wait_for("failed primary did not reach configured fallback", chained_done, seconds=180)
             with owner_client(args.core, profile, env) as reopened:
                 time.sleep(3)
                 require(verified(reopened, endpoint, database, throttled, refs[throttled], throttled_input,

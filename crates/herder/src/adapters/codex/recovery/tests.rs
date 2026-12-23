@@ -51,6 +51,21 @@ fn disconnected_interrupted_thread_is_recoverable_without_an_active_turn() {
 }
 
 #[test]
+fn a_refused_account_or_model_is_not_a_passing_failure() {
+    use RecoveryFailure::{Refused, Retryable, Throttled};
+    for (info, expected) in [
+        (json!("unauthorized"), Refused),
+        (json!({"httpConnectionFailed":{"httpStatusCode":401}}), Refused),
+        (json!({"responseStreamConnectionFailed":{"httpStatusCode":404}}), Refused),
+        (json!({"responseTooManyFailedAttempts":{"httpStatusCode":429}}), Throttled),
+        (json!({"httpConnectionFailed":{"httpStatusCode":502}}), Retryable),
+        (json!({"httpConnectionFailed":{}}), Retryable),
+    ] {
+        assert_eq!(classify_terminal_error(&info), expected, "{info}");
+    }
+}
+
+#[test]
 fn terminal_errors_outside_the_typed_allowlist_are_recoverable() {
     for (status, error) in [
         (

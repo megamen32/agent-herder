@@ -115,6 +115,7 @@ impl Autostart {
                 .all(|ancestor| self.enabled(harness, &ancestor.address.native_session_id))
             && match boundary.failure {
                 RecoveryFailure::Interrupted => self.recover_on_disconnect,
+                RecoveryFailure::Refused => false,
                 _ => self.recover_on_failure,
             }
     }

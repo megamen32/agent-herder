@@ -168,6 +168,13 @@ attempt is not work, so a session that keeps failing also ages out. The owner
 reads the setting before every start and before every send; no restart is needed.
 `PUT /api/session-autostart` with only this field changes it.
 
+At most three attempts follow one piece of work: at once, then after 2 and 10
+minutes. A human message or agent output starts a new count. A refused account
+or model (HTTP 401, 403 or 404, `provider.auth`, Codex `unauthorized`) is not
+retried at all, because only a person can repair it. An overloaded Codex service
+keeps its own growing pause instead of this limit. ChatGPT gets neither rule yet:
+its adapter reports no HTTP status and dates the last work by the failed turn.
+
 Recovery requires observed native turn identity and durable failure evidence.
 Normal completion supersedes that evidence. Running sessions, pending human
 input or approvals, human-stop holds, non-retryable admissions, and native
