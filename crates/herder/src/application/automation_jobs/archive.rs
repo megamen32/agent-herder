@@ -49,8 +49,8 @@ pub(super) fn merge(archived: Vec<JobRecord>, live: Vec<JobRecord>) -> Vec<JobRe
     all
 }
 
-/// Append and sync. The caller holds the store lock and drops the jobs from
-/// the live store only after this returned.
+/// The caller holds the store lock, drops the jobs from the live store only
+/// after this returned, and syncs this file once the lock is free.
 pub(super) fn append(store: &Path, jobs: &[JobRecord]) -> io::Result<()> {
     let mut options = OpenOptions::new();
     options.read(true).append(true).create(true);
@@ -71,8 +71,7 @@ pub(super) fn append(store: &Path, jobs: &[JobRecord]) -> io::Result<()> {
         serde_json::to_writer(&mut bytes, job)?;
         bytes.push(b'\n');
     }
-    file.write_all(&bytes)?;
-    file.sync_all()
+    file.write_all(&bytes)
 }
 
 /// Complete lines from `from` on, as `(offset, line)`. A line without its end

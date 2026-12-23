@@ -1,7 +1,7 @@
 use super::*;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(super) fn v4_fixture() -> (
+pub(crate) fn v4_fixture() -> (
     tempfile::TempDir,
     std::path::PathBuf,
     crate::application::target_gate::PinnedTargetGateGuard,

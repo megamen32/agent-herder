@@ -54,9 +54,9 @@ unsafe extern "C" fn open(
 }
 
 /// Every file opened under `directory` from now on; one test at a time.
-struct SlowDisk(#[allow(dead_code)] MutexGuard<'static, ()>);
+pub(crate) struct SlowDisk(#[allow(dead_code)] MutexGuard<'static, ()>);
 impl SlowDisk {
-    fn under(directory: &Path) -> Self {
+    pub(crate) fn under(directory: &Path) -> Self {
         static ONE: Mutex<()> = Mutex::new(());
         static REGISTER: Once = Once::new();
         let guard = ONE.lock().unwrap_or_else(|e| e.into_inner());
@@ -73,7 +73,7 @@ impl SlowDisk {
         *DIRECTORY.lock().unwrap() = Some(directory.into());
         Self(guard)
     }
-    fn delay(&self, delay: Duration) {
+    pub(crate) fn delay(&self, delay: Duration) {
         DELAY_MS.store(delay.as_millis() as u64, Ordering::SeqCst);
     }
 }
@@ -84,7 +84,7 @@ impl Drop for SlowDisk {
     }
 }
 
-fn owner_store(path: &Path) {
+pub(crate) fn owner_store(path: &Path) {
     use std::os::unix::fs::MetadataExt;
     let mode: String = Connection::open(path).unwrap().query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0)).unwrap();
     assert_eq!(mode, "wal");
@@ -100,7 +100,7 @@ fn held(path: &Path, write: impl FnOnce(&mut Writer)) -> Duration {
     start.elapsed()
 }
 
-const SLOW: Duration = Duration::from_secs(1);
+pub(crate) const SLOW: Duration = Duration::from_secs(1);
 
 /// One writer serves the whole owner: a note of the watchdog must not keep
 /// every other write waiting for the disk, and a claim must still reach it.

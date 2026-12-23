@@ -26,6 +26,7 @@ struct Reference {
     expected: i64,
 }
 
+pub(crate) mod durability;
 mod lifecycle;
 mod migrate;
 mod validate;
@@ -34,7 +35,9 @@ mod test_support;
 #[cfg(test)]
 pub(crate) use test_support::{count_steps, unfenced_schema};
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
-mod slow_disk;
+pub(crate) use test_support::v4_fixture;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+pub(crate) mod slow_disk;
 #[cfg(test)]
 mod tests;
 

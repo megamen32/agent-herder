@@ -165,8 +165,8 @@ concurrency beyond that limit. Restart is required to apply changes. The journal
 request number. They contain method, owner, principal, timestamp/elapsed time
 and end reason only. A start without an end in the current process normally
 still holds capacity; a caller timeout alone does not release it. Lines are
-dropped while the journal does not accept them, so if other lines are missing
-around that time, a missing end proves nothing.
+dropped silently while the journal does not accept them, so a missing end alone
+never proves a held permit.
 
 In a private HTTP fixture, set one Codex owner to a limit of 1 and hold an
 authorized native read at the fixture adapter. Send one `session_create` with
