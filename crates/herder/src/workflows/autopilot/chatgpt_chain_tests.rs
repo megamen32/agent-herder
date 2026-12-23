@@ -13,7 +13,7 @@ use super::{
     roles::Reservation,
     session_pages, session_source,
     tick::{Effect, Observation, Receipt},
-    tick_loop::status_of,
+    tick_loop::{Account, status_of},
 };
 use crate::adapters::chatgpt::autopilot_loop::delivery_key;
 use crate::search::observation::{final_message_ids, message_observations};
@@ -272,6 +272,11 @@ fn role_receipt(record: &ChatRecord, leader_rounds: &Cell<usize>) -> Option<Rece
 
 /// One minute tick: the work chat as it reads now (the production page translation), observed and settled.
 fn tick(store: &Store, world: &World, leader_rounds: &Cell<usize>, now_ms: u64) -> Settled {
+    tick_among(store, world, leader_rounds, now_ms, &roles(), &[])
+}
+
+/// The same tick with the roles of this chat and the roles other chats of the account hold.
+fn tick_among(store: &Store, world: &World, leader_rounds: &Cell<usize>, now_ms: u64, roles: &Reservation, others: &[Reservation]) -> Settled {
     // The chat's clock: rows made by the ticks and by the owner come after the recorded rows at T0.
     world.now.set(T0 + now_ms);
     // The window is read as the session transport reads it: the cursors the stored record and its run need.
@@ -280,12 +285,11 @@ fn tick(store: &Store, world: &World, leader_rounds: &Cell<usize>, now_ms: u64) 
     let page = json!({"messages": world.rows.borrow().clone(), "complete": false, "next_cursor": null});
     let mut snapshot = session_source::translate(WORK, &page, &work_status()).snapshot;
     snapshot.contiguous_tail_start = session_pages::contiguous_tail(&needed, &page, &snapshot);
-    let roles = roles();
     block(run_once(true, store, world, PROFILE, CHAT, now_ms, |record| Observation::View {
         snapshot: &snapshot,
         status: status_of(&snapshot.messages),
-        roles: &roles,
-        others: &[],
+        roles,
+        others,
         callback: Some(THREAD),
         receipt: role_receipt(record, leader_rounds),
         entry_cursor: None, declared: None,
@@ -355,4 +359,18 @@ fn recorded_chatgpt_answers_drive_three_steps_to_done_with_one_callback() {
     let before = world.log.borrow().len();
     tick(&store, &world, &rounds, 11_000);
     assert_eq!(world.log.borrow().len(), before, "a tick after the end sends nothing");
+}
+
+/// Two chats of one ChatGPT account: the second starts while the first still runs (23.12: it waited for it).
+#[test]
+fn a_second_chat_of_the_account_starts_while_the_first_runs() {
+    let account = Account {
+        profile: PROFILE.into(), account: "a".into(), worker: "w".into(), summarizer: "s".into(), leader: "l".into(),
+        callback: None, instance: None,
+    };
+    let (store, world) = started();
+    let first = account.chat_reservation("first-chat");
+    tick_among(&store, &world, &Cell::new(0), 1_000, &account.chat_reservation(CHAT), &[first]);
+    assert!(store.stored.borrow().active.is_some(), "the second chat runs too");
+    assert_eq!(world.log.borrow().as_slice(), ["enqueue:Summarizer"]);
 }

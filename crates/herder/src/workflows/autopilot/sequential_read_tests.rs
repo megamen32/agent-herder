@@ -6,7 +6,7 @@ use super::{
     backoff::Backoff,
     cron::{self, Outcome},
     cron_state::PaceStore,
-    pace::{Pace, READ_GAP_MS},
+    pace::{BASE_MS, Pace, READ_GAP_MS},
 };
 use crate::adapters::cdp::CdpTargetIdentity;
 use crate::application::browser_chat_parent::BrowserMcp;
@@ -216,7 +216,7 @@ fn autopilot_sequential_one_read_per_tick_visits_every_chat_stalest_first() {
     let mut per_tick = Vec::new();
     for tick in 0..7u64 {
         let before = bridge.reads().len();
-        tick_at(&store, &bridge, tick * READ_GAP_MS);
+        tick_at(&store, &bridge, tick * 60_000);
         per_tick.push(bridge.reads()[before..].iter().map(|(_, chat)| chat.clone()).collect::<Vec<_>>());
     }
     let expected: Vec<Vec<String>> = ["a", "b", "c", "d", "e", "f", "a"].iter().map(|chat| vec![(*chat).to_owned()]).collect();
@@ -307,8 +307,8 @@ fn autopilot_sequential_a_dead_tab_is_penalised_and_the_next_chat_is_read_in_the
     let Outcome::Swept(_) = tick_at(&store, &bridge, 0) else { panic!("the sweep runs") };
     let claimed: Vec<String> = bridge.reads().into_iter().map(|(_, chat)| chat).collect();
     assert_eq!(claimed, chats(&["a", "b"]), "the dead chat is tried, then the next chat is read in the same tick");
-    // The failed "a" holds neither the read gap nor its chat slot beyond its penalty.
-    let Outcome::Swept(_) = tick_at(&store, &bridge, READ_GAP_MS) else { panic!("the sweep runs") };
+    // The failed "a" holds neither the read gap nor its chat slot beyond its penalty: the first minute's pause.
+    let Outcome::Swept(_) = tick_at(&store, &bridge, BASE_MS) else { panic!("the sweep runs") };
     // "b" was refused while the dead tab paused the account: it was not processed, so it is not stamped
     // as read and is the stalest chat again. The dead chat "a" keeps its penalty and waits at the end.
     assert_eq!(bridge.reads()[2].1, "b", "the unprocessed chat is not stamped, so it is read again before the others");
