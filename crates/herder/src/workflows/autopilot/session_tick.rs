@@ -12,7 +12,6 @@ use super::{
     declared::{self, Brief, Declared}, facts,
     live, live_run,
     production_ask,
-    roles::Reservation,
     session_edge::{self, SessionChat},
     session_pages, session_source,
     tick_edge,
@@ -184,7 +183,7 @@ async fn settle(
         .map(|key| format!("autopilot chat {chat}: callback {key} not confirmed after its attempts; dropped"))
         .collect();
     let _ = live::execute(&edges, &tick_loop::redrive(&record, runs, now_ms)).await;
-    let roles = Reservation { worker: chat.to_owned(), summarizer: account.summarizer.clone(), leader: account.leader.clone() };
+    let roles = account.chat_reservation(chat);
     let others = tick_edge::other_reservations(&app.workflows, &edge::key(&account.profile, chat)).map_err(|error| error.to_string())?;
     let callback = account.callback.as_deref();
     let settled = live_run::run_once_with(true, &edge, &edges, &account.profile, chat, now_ms, true, |record| {

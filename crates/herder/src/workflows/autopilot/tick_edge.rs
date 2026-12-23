@@ -229,10 +229,11 @@ pub async fn run_native(app: &WorkflowApplication, now_ms: u64) -> Result<Value,
         // `active` is read before the sweep turn is waited for, so it can be a little stale: a run that starts
         // while this tick waits is seen by the next sweep. It only picks the per-chat interval of this sweep
         // (the shorter one for an open run), so a stale list delays or shortens one read at most.
-        let active = active_chats(&app.workflows, &account.profile).map_err(|error| error.to_string())?;
-        // The tabs of the chats this account still works through are not closed to make room for another tab.
-        crate::adapters::browser::tab_pins::publish(&binding.browser_id, &protected_chats(&app.workflows, &account.profile).unwrap_or_default(), crate::workflows::util::unix_ms());
-        let outcome = cron::tick(true, &store, crate::workflows::util::unix_ms, &cron::SWEEP_TURN, binding.mcp.clone(), identity.clone(), &account.profile, &account.account, &active)
+        // The chats this account still works through, queued starts included: they are read first, and their
+        // tabs are not closed to make room for another tab.
+        let working = protected_chats(&app.workflows, &account.profile).map_err(|error| error.to_string())?;
+        crate::adapters::browser::tab_pins::publish(&binding.browser_id, &working, crate::workflows::util::unix_ms());
+        let outcome = cron::tick(true, &store, crate::workflows::util::unix_ms, &cron::SWEEP_TURN, binding.mcp.clone(), identity.clone(), &account.profile, &account.account, &working)
             .await
             .map_err(|error| error.to_string())?;
         let sweep = match outcome {
@@ -484,7 +485,7 @@ async fn settle(
     let _ = live::execute(&production, &tick_loop::redrive(&record, runs, now_ms)).await;
     let others = other_reservations(&app.workflows, &edge::key(&account.profile, chat))
         .map_err(|error| error.to_string())?;
-    let candidate = account.reservation();
+    let candidate = account.chat_reservation(chat);
     let callback = account.callback.as_deref();
     let settled = live_run::run_once(true, &edge, &production, &account.profile, chat, now_ms, |record| {
         tick_loop::observe(record, reading, &candidate, &others, callback, runs, 0, entry.clone(), None)

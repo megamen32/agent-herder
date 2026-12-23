@@ -40,6 +40,12 @@ impl Account {
             leader: self.leader.clone(),
         }
     }
+
+    /// Pure: the roles of one chat. The chat is its own worker, so the chats of an account run side by side:
+    /// they share only the summarizer and the leader, whose questions queue per session.
+    pub fn chat_reservation(&self, chat: &str) -> Reservation {
+        Reservation { worker: chat.to_owned(), ..self.reservation() }
+    }
 }
 
 /// Pure: `Running` while the newest assistant message is still streaming; everything else is
@@ -244,6 +250,28 @@ mod tests {
             keys(redrive_asks(&pending, &[], 0)),
             vec!["ask-behind", "ask-open", "ask-done", "ask-ended", "ask-not-sent", "ask-unknown"],
         );
+    }
+
+    #[test]
+    fn autopilot_tick_loop_redrive_stops_with_the_run() {
+        use crate::workflows::autopilot::{Active, Start};
+        let start = Start { command_id: "c".into(), manual_key: "k".into(), hint: None, goal: None, preceding: Vec::new(), previous_answer: None, blocked_reason: None };
+        let runs = [refused("ask", ask_run::Phase::Ended, json!({"code": "adapter_refused", "effect": "none"}))];
+        for (off_requested, expected) in [(false, 1), (true, 0)] {
+            let mut record = ChatRecord::new("p", "c");
+            record.active = Some(Active { start: start.clone(), off_requested, run_id: None });
+            record.runtime.pending = vec![intent("ask", ask_effect("s"), None)];
+            assert_eq!(redrive(&record, &runs, 0).len(), expected, "off_requested={off_requested}");
+        }
+    }
+
+    #[test]
+    fn autopilot_tick_loop_chats_of_an_account_have_their_own_worker() {
+        let account = Account {
+            profile: "p".into(), account: "a".into(), worker: "w".into(), summarizer: "sum".into(), leader: "lead".into(),
+            callback: None, instance: None,
+        };
+        assert_eq!(account.chat_reservation("chat"), reservation("chat"));
     }
 
     #[test]
