@@ -177,10 +177,14 @@ impl Sessions {
                 }
             }
         };
-        let writer = self
-            .writer_for(config, remote, target)
-            .await
-            .map_err(|_| BeforeSend)?;
+        let writer = match self.writer_for(config, remote, target).await {
+            Ok(writer) => writer,
+            Err(error) => {
+                // The refusal stays `browser_before_send`; the exact cause goes to the diag, not into a guess.
+                crate::adapters::chatgpt::diag_emit(&format!("chatgpt send not started: no writer for the chat, cause={}", writer_cause(error)));
+                return Err(BeforeSend);
+            }
+        };
         completed::invalidate(config, remote).map_err(|_| BeforeSend)?;
         let sent_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
         writer.set_model(model);
@@ -195,5 +199,37 @@ impl Sessions {
             return Err(Unknown);
         }
         observed::record(config, remote, BrowserActivity::Busy, observed::Kind::Sent); Ok(message)
+    }
+}
+
+/// Pure: why no tab could take a send, named for the diag (the refusal itself stays `browser_before_send`).
+pub(super) fn writer_cause(error: RpcError) -> &'static str {
+    match error {
+        RpcError::TabAsk | RpcError::TabLimit(_) => "tab_capacity",
+        RpcError::Unavailable => "browser_unavailable",
+        RpcError::Identity => "tab_identity",
+        RpcError::Missing => "chat_missing",
+        RpcError::RateLimited(_) => "rate_limited",
+        _ => "other",
+    }
+}
+
+#[cfg(test)]
+mod cause_tests {
+    use super::{RpcError, writer_cause};
+
+    #[test]
+    fn table_the_cause_of_a_send_without_a_writer_is_named() {
+        for (error, cause) in [
+            (RpcError::TabAsk, "tab_capacity"),
+            (RpcError::TabLimit([0; 8]), "tab_capacity"),
+            (RpcError::Unavailable, "browser_unavailable"),
+            (RpcError::Identity, "tab_identity"),
+            (RpcError::Missing, "chat_missing"),
+            (RpcError::RateLimited(Some(1)), "rate_limited"),
+            (RpcError::Parse, "other"),
+        ] {
+            assert_eq!(writer_cause(error), cause, "{error:?}");
+        }
     }
 }
