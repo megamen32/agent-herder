@@ -1,5 +1,5 @@
 //! Pure autopilot transition and delivery-intent logic; timestamps are supplied by the caller.
-use super::autopilot_review::Verdict;
+use super::autopilot_review::{Verdict, is_owner_message};
 use sha2::{Digest, Sha256};
 
 #[cfg(test)]
@@ -12,6 +12,10 @@ pub const PAUSE_SECONDS: u64 = 24 * 60 * 60;
 pub const MAX_CORRECTIONS: usize = 20;
 /// Results in a row that change nothing before the run pauses and asks.
 pub const MAX_SAME_RESULTS: usize = 3;
+/// Done or blocked claims of the executor the leader returns before the run pauses and asks.
+pub const MAX_RETURNED_CLAIMS: usize = 5;
+/// The stop reason of a run the owner ended with a message in the session.
+pub const OWNER_STOP: &str = "остановлено владельцем";
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Phase {
@@ -41,6 +45,12 @@ pub struct State {
     /// Where the results after the last human input start: older ones do not count as repeated.
     #[serde(default)]
     pub series_from: usize,
+    /// Done or blocked claims of the executor the leader has returned since the last human input.
+    #[serde(default)]
+    pub returned_claims: usize,
+    /// The leader has named a stop by the owner that no message of the owner backs, for the current result.
+    #[serde(default)]
+    pub owner_stop_refused: bool,
     pub last_progress_at: u64,
     pub pause_started_at: Option<u64>,
     pub pause_deadline: Option<u64>,
@@ -49,7 +59,7 @@ pub struct State {
 impl State {
     pub fn new(run_key: String, at: u64) -> Self {
         Self { run_key, phase: Phase::Waiting, corrections: Vec::new(), results: Vec::new(),
-            correction_count: 0, repeats: 0, series_from: 0, last_progress_at: at, pause_started_at: None, pause_deadline: None }
+            correction_count: 0, repeats: 0, series_from: 0, returned_claims: 0, owner_stop_refused: false, last_progress_at: at, pause_started_at: None, pause_deadline: None }
     }
 }
 
@@ -57,7 +67,9 @@ impl State {
 pub enum Event {
     StartBlocked { reason: String, at: u64 },
     ResultCompleted { id: String, fingerprint: String, at: u64 },
-    VerdictReceived { result_id: String, verdict: Verdict, at: u64 },
+    /// `claimed`: the executor had called its goal done or blocked.
+    VerdictReceived { result_id: String, verdict: Verdict, claimed: bool, at: u64 },
+    OwnerStopRefused { result_id: String, at: u64 },
     CorrectionConfirmed { result_id: String, at: u64 },
     HumanInput { at: u64 },
     CommandOff,
@@ -74,6 +86,15 @@ pub enum Action {
     NotifyPaused { reason: String },
     Stop { reason: String },
     Noop,
+}
+
+/// Pure: what the leader's verdict means for the run. A stop by the owner counts only with the id of a
+/// message the owner has really written.
+pub fn review_event(result_id: String, verdict: Verdict, owner_messages: usize, claimed: bool, at: u64) -> Event {
+    match &verdict {
+        Verdict::OwnerStop(id) if !is_owner_message(id, owner_messages) => Event::OwnerStopRefused { result_id, at },
+        _ => Event::VerdictReceived { result_id, verdict, claimed, at },
+    }
 }
 
 pub fn delivery_key(run_key: &str, result_id: &str) -> String {
@@ -119,6 +140,7 @@ pub fn advance(mut state: State, event: Event) -> (State, Action) {
             state.pause_deadline = None;
             state.correction_count = 0;
             state.repeats = 0;
+            state.returned_claims = 0;
             state.series_from = state.results.len();
             state.phase = Phase::Waiting;
         }
@@ -130,6 +152,7 @@ pub fn advance(mut state: State, event: Event) -> (State, Action) {
             let fingerprint = digest(&fingerprint);
             let seen = state.results.iter().skip(state.series_from).any(|(_, seen)| *seen == fingerprint);
             state.repeats = if seen { state.repeats + 1 } else { 0 };
+            state.owner_stop_refused = false;
             state.results.push((id.clone(), fingerprint));
             state.last_progress_at = at;
             if state.repeats + 1 >= MAX_SAME_RESULTS {
@@ -138,11 +161,12 @@ pub fn advance(mut state: State, event: Event) -> (State, Action) {
             state.phase = Phase::Reviewing { result_id: id.clone() };
             return (state, Action::RequestReview { result_id: id });
         }
-        Event::VerdictReceived { result_id, verdict, at }
+        Event::VerdictReceived { result_id, verdict, claimed, at }
             if state.phase == (Phase::Reviewing { result_id: result_id.clone() }) => {
             state.last_progress_at = at;
             match verdict {
                 Verdict::Done => return stop(state, "done"),
+                Verdict::OwnerStop(_) => return stop(state, OWNER_STOP),
                 Verdict::Blocked(reason) => {
                     return pause(state, reason, at);
                 }
@@ -150,12 +174,25 @@ pub fn advance(mut state: State, event: Event) -> (State, Action) {
                     if state.correction_count >= MAX_CORRECTIONS {
                         return pause(state, format!("{MAX_CORRECTIONS} продолжений подряд, цель не достигнута; напишите в сессию, что делать дальше"), at);
                     }
+                    if claimed && state.returned_claims >= MAX_RETURNED_CLAIMS {
+                        return pause(state, format!("исполнитель {MAX_RETURNED_CLAIMS} раз заявил, что закончил, и каждый раз не всё сделано; последнее: {text}"), at);
+                    }
+                    state.returned_claims += usize::from(claimed);
                     let key = delivery_key(&state.run_key, &result_id);
                     state.corrections.push(Correction { result_id, text: text.clone(), confirmed: false });
                     state.phase = Phase::Waiting;
                     return (state, Action::SendCorrection { text, delivery_key: key });
                 }
             }
+        }
+        Event::OwnerStopRefused { result_id, at }
+            if state.phase == (Phase::Reviewing { result_id: result_id.clone() }) => {
+            state.last_progress_at = at;
+            if state.owner_stop_refused {
+                return pause(state, "лидер дважды сообщил, что работу остановил владелец, но такого сообщения нет".into(), at);
+            }
+            state.owner_stop_refused = true;
+            return (state, Action::RequestReview { result_id });
         }
         Event::CorrectionConfirmed { result_id, at } => {
             if let Some(c) = state.corrections.iter_mut().find(|c| c.result_id == result_id && !c.confirmed) {
