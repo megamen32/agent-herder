@@ -37,6 +37,36 @@ pub(in crate::adapters::browser) fn orphaned(scripts: &Value, live_tabs: &std::c
         .collect()
 }
 
+/// How long a tab that was reloaded for its script is left alone, whatever its script does.
+const RELOAD_AGAIN_MS: u64 = 600_000;
+
+/// A page where nothing is going on: no stop button, an empty composer (the page's own suggestion widget is not text),
+/// every prompt of the list answered by a final response. A page that cannot tell is not calm.
+const CALM_JS: &str = r#"(() => { try { const q = s => document.querySelectorAll(s);
+  const stop = [...q('button')].some(b => b.getAttribute('data-testid') === 'stop-button' || /^(Stop generating|Stop response|Остановить)/i.test(b.getAttribute('aria-label') || ''));
+  const editor = q('[contenteditable="true"]')[0]; if (!editor) return false;
+  const copy = editor.cloneNode(true); copy.querySelectorAll('.ProseMirror-widget,[data-cumberbatch],[inert]').forEach(node => node.remove());
+  return !stop && !copy.textContent.trim() && q('main [data-accepted-prompt-id]').length === q('main [data-final-response]').length;
+} catch { return false; } })()"#;
+
+/// Pure: whether a tab whose script is not ready is loaded once more.
+pub(in crate::adapters::browser) fn needs_reload(ready: bool, calm: bool, reloaded_ms_ago: Option<u64>) -> bool {
+    !ready && calm && reloaded_ms_ago.is_none_or(|ago| ago >= RELOAD_AGAIN_MS)
+}
+
+#[test]
+fn a_tab_without_its_script_is_reloaded_only_when_calm_and_not_again_for_a_while() {
+    for (ready, calm, ago, expected) in [
+        (false, true, None, true),
+        (false, true, Some(RELOAD_AGAIN_MS), true),
+        (false, true, Some(RELOAD_AGAIN_MS - 1), false),
+        (false, false, None, false),
+        (true, true, None, false),
+    ] {
+        assert_eq!(needs_reload(ready, calm, ago), expected, "{ready} {calm} {ago:?}");
+    }
+}
+
 /// Pure: a `ready` event at or after `since_ms` is in the list.
 fn ready_since(events: &[Value], since_ms: u64) -> bool {
     events.iter().any(|event| event["name"] == "ready" && event["ts"].as_u64().is_some_and(|ts| ts >= since_ms))
@@ -108,6 +138,71 @@ impl PageConnection {
             "since": since, "waitMs": 0, "limit": EVENT_LIMIT});
         let reply = call_mcp(mcp.clone(), "browser_script_events", args).await.ok()?;
         Some((reply["events"].as_array()?.clone(), reply["next"].as_u64().unwrap_or(since)))
+    }
+
+    /// A blank tab of ours: save the script, then enter the chat. The script is in place before the first byte of the
+    /// chat loads, so one load is enough (no reload). Fail open: without the script the tab is entered all the same.
+    pub(in crate::adapters::browser) async fn enter_with_script(&mut self, origin: &str) {
+        self.sweep_network_scripts().await;
+        let armed = self.install_network_script().await;
+        let url = super::claim::entry_url(origin);
+        let _ = self.evaluate(&format!("location.assign({}), 0", serde_json::Value::String(url))).await;
+        if !armed {
+            crate::adapters::chatgpt::diag_emit("chatgpt network script armed=false (the tab is entered without it)");
+        }
+    }
+
+    /// Say in the log whether the script runs in the document that is loaded now.
+    pub(in crate::adapters::browser) async fn report_network_script(&mut self) {
+        let origin_ms = self.document_start_ms().await;
+        let ready = self.network_script_ready(origin_ms).await;
+        crate::adapters::chatgpt::diag_emit(&format!("chatgpt network script ready={ready}"));
+    }
+
+    /// When the loaded document began (epoch ms); 0 when the page cannot say.
+    async fn document_start_ms(&mut self) -> u64 {
+        self.evaluate("Math.round(performance.timeOrigin)").await.ok().and_then(|value| value.as_u64().or_else(|| value.as_f64().map(|ms| ms as u64))).unwrap_or(0)
+    }
+
+    /// A tab that was loaded before its script (a tab of the runner that lives for days): when the script did not run in
+    /// the document that is loaded now, save it and load the chat once more, so that it runs in front of the page's own
+    /// code. Only when nothing is happening in the tab (no running turn, no draft, every prompt answered) and not again
+    /// within `RELOAD_AGAIN_MS`: a reload is a request of ours to the site. Fail open: the send goes on either way.
+    pub(in crate::adapters::browser) async fn ensure_network_script(&mut self, origin: &str) {
+        use std::{collections::HashMap, sync::{Mutex, OnceLock}, time::Instant};
+        static RELOADED: OnceLock<Mutex<HashMap<(String, u64), Instant>>> = OnceLock::new();
+        let Self::Bezbrowser { browser_id, tab, .. } = &*self else { return };
+        let key = (browser_id.clone(), *tab);
+        let started = self.document_start_ms().await;
+        if self.network_script_ready(started).await {
+            return;
+        }
+        let calm = self.evaluate(CALM_JS).await.ok().and_then(|value| value.as_bool()).unwrap_or(false);
+        let ago = RELOADED.get_or_init(Default::default).lock().ok().and_then(|map| map.get(&key).map(|at| at.elapsed().as_millis() as u64));
+        if !needs_reload(false, calm, ago) {
+            crate::adapters::chatgpt::diag_emit(&format!("chatgpt network script ready=false (not reloaded: calm={calm} reloaded_ms_ago={ago:?})"));
+            return;
+        }
+        if let Ok(mut map) = RELOADED.get_or_init(Default::default).lock() {
+            map.insert(key, Instant::now());
+        }
+        if !self.install_network_script().await {
+            crate::adapters::chatgpt::diag_emit("chatgpt network script armed=false (not reloaded)");
+            return;
+        }
+        let _ = self.evaluate("window.__herderBoot = true").await;
+        let _ = self.evaluate("location.reload()").await;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+        while std::time::Instant::now() < deadline {
+            // `false` only while the old document is still there.
+            match self.evaluate("typeof window.__herderBoot === 'undefined'").await {
+                Ok(done) if done.as_bool() != Some(false) => break,
+                _ => tokio::time::sleep(std::time::Duration::from_millis(250)).await,
+            }
+        }
+        let _ = self.wait_for_origin(origin).await;
+        self.wait_for_root().await;
+        self.report_network_script().await;
     }
 
     /// Whether the script of this tab announced itself (`ready`) since `since_ms`. The record of the script is not

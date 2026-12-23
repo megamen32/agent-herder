@@ -85,6 +85,8 @@ impl BrowserMcp for ActivityBrowser {
             "browser_cdp" => Ok(json!({})),
             // The network script of a created tab; it is not armed in these fixtures.
             "browser_script_save" | "browser_script_delete" => Ok(json!({"armed": false})),
+            "browser_script_list" => Ok(json!([])),
+            "browser_script_events" => Ok(json!({"events": [], "next": 0})),
             _ => panic!("unexpected operation: {tool}"),
         }
     }
@@ -193,7 +195,7 @@ async fn owned_answer_hint_rechecks_native_state_and_unavailable_is_cached() {
     assert!(
         !calls
             .iter()
-            .any(|(tool, args)| tool.starts_with("browser_script_") && args["scope"]["leaseId"].is_null() && tool != "browser_script_delete")
+            .any(|(tool, args)| tool == "browser_script_save" && args["scope"]["leaseId"].is_null())
     );
     let probes = |calls: &[(String, Value)]| {
         calls

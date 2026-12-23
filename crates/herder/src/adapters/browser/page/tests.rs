@@ -114,16 +114,14 @@ async fn bezbrowser_claim_evaluate_and_list_are_identity_bound() {
     let calls = fake.calls.lock().unwrap();
     assert_eq!(calls[0].0, "browser_tabs");
     assert_eq!(calls[0].1["active"], false);
-    // Entered through /chat (a plain `/` lands on /dots/home on some accounts); extra evaluates watch
-    // the entry route settle and the page load again once the network script is armed.
-    assert_eq!(calls[0].1["url"], "https://chatgpt.com/chat");
-    assert_eq!(
-        calls
-            .iter()
-            .filter(|(tool, _)| tool == "browser_cdp")
-            .count(),
-        12
-    );
+    // A blank tab first: the network script is saved BEFORE the chat loads (one load, the script runs in it). The chat
+    // is then entered through /chat (a plain `/` lands on /dots/home on some accounts).
+    assert_eq!(calls[0].1["url"], "about:blank");
+    let position = |wanted: &dyn Fn(&(String, Value)) -> bool| calls.iter().position(|call| wanted(call));
+    let saved = position(&|(tool, _)| tool == "browser_script_save").expect("the script is saved");
+    let entered = position(&|(tool, args)| tool == "browser_cdp" && args["params"]["expression"].as_str().is_some_and(|expression| expression.contains("location.assign") && expression.contains("https://chatgpt.com/chat"))).expect("the chat is entered");
+    assert!(saved < entered, "the script is saved before the chat is entered: {saved} < {entered}");
+    assert!(!calls.iter().any(|(_, args)| args["params"]["expression"].as_str().is_some_and(|expression| expression.contains("location.reload"))), "one load is enough: no reload");
     assert!(
         calls
             .iter()
@@ -506,6 +504,25 @@ async fn direct_and_extension_sites_never_issue_bezbrowser_cdp_commands() {
     }));
 }
 
+
+/// A tab that was opened blank for the script and cannot enter the chat is closed, never left on `about:blank` to fill
+/// the profile (the limit of tabs counts it).
+#[tokio::test]
+async fn a_tab_that_cannot_enter_the_chat_is_closed_not_left_blank() {
+    let fake = Arc::new(FakeMcp::default());
+    fake.drop_cdp.store(true, Ordering::Relaxed);
+    let result = PageConnection::claim_bezbrowser(
+        fake.clone(), "browser".into(), identity(), None, "https://chatgpt.com", None, None,
+    )
+    .await;
+    assert!(result.is_err());
+    let calls = fake.calls.lock().unwrap();
+    assert_eq!(calls[0].1["url"], "about:blank");
+    assert!(
+        calls.iter().any(|(tool, args)| tool == "browser_tabs" && args["action"] == "close" && args["tabId"] == 41),
+        "the blank tab is closed: {calls:?}"
+    );
+}
 
 #[tokio::test]
 async fn the_network_script_is_saved_into_our_lease_only_and_read_by_cursor() {
