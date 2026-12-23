@@ -332,6 +332,8 @@ fn recorded_chatgpt_answers_drive_three_steps_to_done_with_one_callback() {
     tick(&store, &world, &rounds, 10_000);
 
     let log = world.log.borrow().clone();
+    let asks: Vec<&str> = log.iter().map(String::as_str).filter(|line| line.starts_with("enqueue:")).collect();
+    assert_eq!(asks, ["enqueue:Summarizer", "enqueue:Leader", "enqueue:Leader", "enqueue:Leader"]);
     let deliveries: Vec<&String> = log.iter().filter(|line| line.starts_with("deliver:")).collect();
     assert_eq!(deliveries.len(), 2, "log: {log:?}");
     let first = prompts::correction_text(true, "Выполни только шаг 2: назови три реки. Не переходи к шагу 3.");
