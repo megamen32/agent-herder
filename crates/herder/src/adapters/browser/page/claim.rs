@@ -39,7 +39,7 @@ fn chatgpt_tabs_enter_through_chat_and_other_providers_through_the_root() {
 impl PageConnection {
     /// Wait while the page is still on the entry route (up to 12 s). Wherever it settles, `/` or
     /// not, the checks that follow decide whether it is a classic home.
-    async fn wait_for_root(&mut self) {
+    pub(super) async fn wait_for_root(&mut self) {
         let deadline = Instant::now() + Duration::from_secs(12);
         while Instant::now() < deadline {
             match self.evaluate("location.pathname").await {
@@ -47,31 +47,6 @@ impl PageConnection {
                 Ok(_) | Err(_) => tokio::time::sleep(Duration::from_millis(250)).await,
             }
         }
-    }
-
-    /// Arm the network script of a tab we created, then load the page again so that the script
-    /// runs before page code (the page keeps its own reference to `fetch`). Fail open.
-    async fn arm_network_script(&mut self, origin: &str) {
-        self.sweep_network_scripts().await;
-        if origin != "https://chatgpt.com" || !self.install_network_script().await {
-            return;
-        }
-        let armed_at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |at| at.as_millis() as u64);
-        let _ = self.evaluate("window.__herderBoot = true").await;
-        let _ = self.evaluate("location.reload()").await;
-        let deadline = Instant::now() + Duration::from_secs(12);
-        while Instant::now() < deadline {
-            // `false` only while the old document is still there.
-            match self.evaluate("typeof window.__herderBoot === 'undefined'").await {
-                Ok(done) if done.as_bool() != Some(false) => break,
-                _ => tokio::time::sleep(Duration::from_millis(250)).await,
-            }
-        }
-        let _ = self.wait_for_origin(origin).await;
-        self.wait_for_root().await;
-        // Fail open: the send goes on either way, but a tab without interception is named in the log.
-        let ready = self.network_script_ready(armed_at).await;
-        crate::adapters::chatgpt::diag_emit(&format!("chatgpt network script ready={ready}"));
     }
 
     pub(in crate::adapters::browser) fn anchor(
@@ -138,7 +113,9 @@ impl PageConnection {
                 let result = call_mcp(
                     mcp.clone(),
                     "browser_tabs",
-                    json!({"action": "create", "browserId": browser_id, "url": entry_url(origin),
+                    // ChatGPT: a blank tab first, so that the network script is saved BEFORE the chat loads (one load,
+                    // the script runs in it); the entry route is entered below.
+                    json!({"action": "create", "browserId": browser_id, "url": if origin == "https://chatgpt.com" { "about:blank".to_owned() } else { entry_url(origin) },
                            "active": false, "owner": owner, "ttlMs": LEASE_TTL.as_millis()}),
                 )
                 .await?;
@@ -165,6 +142,9 @@ impl PageConnection {
             identity,
         };
         let ready = if created {
+            if origin == "https://chatgpt.com" {
+                connection.enter_with_script(origin).await;
+            }
             let ready = connection.wait_for_origin(origin).await;
             if matches!(ready, Ok(true)) && entry_url(origin) != format!("{origin}/") {
                 connection.wait_for_root().await;
@@ -173,8 +153,12 @@ impl PageConnection {
         } else {
             Ok(true)
         };
-        if created && matches!(ready, Ok(true)) {
-            connection.arm_network_script(origin).await;
+        if matches!(ready, Ok(true)) && origin == "https://chatgpt.com" {
+            if created {
+                connection.report_network_script().await;
+            } else {
+                connection.ensure_network_script(origin).await;
+            }
         }
         match ready {
             Ok(true) => match connection.prepare_background_tab().await {
