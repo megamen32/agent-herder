@@ -4,7 +4,8 @@
 // Usage: node world.mjs <state dir>. Flag files in the state dir: drop-events (the end of a turn is lost),
 // drop-notice (and the bridge says that it dropped events),
 // stale (the page's query cache no longer gets new turns), busy (tab ids another program holds). stdin: {"tab":103,"js":"..."} evaluates in a tab,
-// {"open":url} opens a tab nobody leases, {"close":103} closes one.
+// {"open":url} opens a tab nobody leases, {"close":103} closes one,
+// {"lease_over":103} the script of the tab belongs to a lease that is over (another process read the chat).
 // README.md describes the chain run.
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID, X509Certificate } from "node:crypto";
@@ -188,6 +189,7 @@ async function call(name, a, client) {
   if (name === "browser_status") return ok({ browsers: [{ browserId: "fixture-browser", connected: true, userScripts: "available" }] });
   if (name === "browser_profiles") return ok({ profiles: [{ browserId: "fixture-browser" }] });
   if (name === "browser_script_list") return ok([...scripts.values()].map(({ code, ...s }) => s));
+  if (name === "browser_script_get") return scripts.has(a.name) ? ok(scripts.get(a.name)) : bad("SCRIPT_NOT_FOUND");
   if (name === "browser_script_delete") { scripts.delete(a.name); for (const t of tabs.values()) { const i = t.inject.get(a.name); if (i) { t.inject.delete(a.name); await t.cdp.send("Page.removeScriptToEvaluateOnNewDocument", { identifier: i }).catch(() => {}); } } return ok({ deleted: true }); }
   if (name === "browser_script_events") {
     const limit = a.limit ?? 100; const hit = events.filter(e => e.seq > (a.since ?? 0) && (!a.script || e.script === a.script) && (a.tabId === undefined || e.tabId === a.tabId)).slice(0, limit);
@@ -245,6 +247,7 @@ const bridge = net(socket => {
 });
 createInterface({ input: process.stdin }).on("line", async l => { const m = JSON.parse(l);
   if (m.open) { const t = await addTab(await context.newPage()); await t.page.goto(m.open); return console.log(JSON.stringify(t.id)); } // a tab somebody else opened
+  if (m.lease_over) { const own = scripts.get(`herder-chatgpt-network-${m.lease_over}`); own.scope.leaseId = "over"; tabs.get(m.lease_over).lease = null; return console.log("true"); }
   if (m.close) { await tabs.get(m.close).page.close(); return console.log("true"); }
   const t = tabs.get(m.tab); console.log(JSON.stringify((await t.page.evaluate(m.js).catch(e => String(e))) ?? null)); });
 const sock = join(dir, "bridge.sock"); rmSync(sock, { force: true });
