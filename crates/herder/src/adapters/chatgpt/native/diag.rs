@@ -13,7 +13,7 @@ fn needs_trim(len: u64) -> bool {
 
 pub(super) fn emit(line: &str) {
     use std::io::Write;
-    eprintln!("{line}");
+    crate::qlog!("{line}");
     let trim = std::fs::metadata(FILE).is_ok_and(|m| needs_trim(m.len()));
     let mut options = std::fs::OpenOptions::new();
     options.create(true).write(true);

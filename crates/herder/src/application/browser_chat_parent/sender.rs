@@ -59,7 +59,7 @@ impl<M: BrowserMcp> BrowserChatSender<M> {
         if let Some(path) = &self.tab_file
             && let Err(error) = remember_route(path, session, key, route)
         {
-            eprintln!("herder: {}", error.message);
+            crate::qlog!("herder: {}", error.message);
         }
         Ok((key, route))
     }

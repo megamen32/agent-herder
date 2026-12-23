@@ -326,7 +326,7 @@ pub async fn serve(opened: OpenedOwner) -> Result<(), Box<dyn std::error::Error>
         Ok(binding) => binding,
         Err(error) => {
             let reason = error.to_string();
-            eprintln!("owner adapter startup unavailable cause={reason}");
+            herder::qlog!("owner adapter startup unavailable cause={reason}");
             super::owner_unavailable::build_with_reason(fallback, registry.clone(), reason)?
         }
     };

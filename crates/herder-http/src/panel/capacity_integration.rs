@@ -128,7 +128,7 @@ async fn panel_list_does_not_exhaust_node_for_unrelated_reads() {
         tokio::task::yield_now().await;
     }
     let load = measure(client, format!("{base}/ordinary")).await;
-    eprintln!(
+    herder::qlog!(
         "ordinary 10 reads: baseline errors={} total={:?} max={:?}; concurrent errors={} total={:?} max={:?} code={}",
         baseline.0, baseline.1, baseline.2, load.0, load.1, load.2, load.3
     );

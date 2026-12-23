@@ -88,7 +88,7 @@ impl ChatGptReader {
         match self.dots_op("dotList", json!({"gateDenied": denied, "reuseMs": DOT_LIST_REUSE_MS}), file).await {
             Ok(list) => dots::sessions(&list),
             Err(error) => {
-                eprintln!("warning: chatgpt Dots not listed: {error:?}");
+                crate::qlog!("warning: chatgpt Dots not listed: {error:?}");
                 Vec::new()
             }
         }
@@ -139,7 +139,7 @@ impl ChatGptReader {
                 if !cleared.is_ok_and(|v| v["cleared"] == true) {
                     return Err(Refused(Refusal::ForeignDraftSaveFailed));
                 }
-                eprintln!("warning: chatgpt Dot draft saved for the send; it is put back afterwards");
+                crate::qlog!("warning: chatgpt Dot draft saved for the send; it is put back afterwards");
                 Some(draft)
             }
         };
@@ -147,7 +147,7 @@ impl ChatGptReader {
         if let Some(draft) = draft
             && !self.restore_dot_draft(&tbo, &draft).await
         {
-            eprintln!("warning: chatgpt Dot draft was not put back: {} chars", draft.chars().count());
+            crate::qlog!("warning: chatgpt Dot draft was not put back: {} chars", draft.chars().count());
         }
         outcome.map(|id| (remote.to_owned(), id))
     }
@@ -183,7 +183,7 @@ impl ChatGptReader {
             _ => Unknown,
         })?;
         if click["clicked"] != true {
-            eprintln!("warning: chatgpt Dot send not clicked: {}", click["reason"]);
+            crate::qlog!("warning: chatgpt Dot send not clicked: {}", click["reason"]);
             return Err(BeforeSend);
         }
         let deadline = Instant::now() + RECEIPT_WINDOW;

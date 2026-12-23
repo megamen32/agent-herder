@@ -153,7 +153,7 @@ impl Waker {
             };
             let outcome = deliver(args).await;
             if let Err(reason) = &outcome {
-                eprintln!(
+                herder::qlog!(
                     "mailbox wake failed topic={} member={} reason={reason}",
                     id.0, id.1
                 );
@@ -241,7 +241,7 @@ pub fn spawn_waker(store: ChannelStore, owners: Owners) {
         for round in 0u64.. {
             let full = round.is_multiple_of(FULL_SCAN_TICKS);
             if let Err(error) = waker.round(&store, full, &deliver).await {
-                eprintln!("mailbox wake round failed: {error}");
+                herder::qlog!("mailbox wake round failed: {error}");
                 waker = Waker::default();
             }
             tokio::time::sleep(WAKE_TICK).await;

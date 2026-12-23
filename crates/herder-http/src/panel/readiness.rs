@@ -128,7 +128,7 @@ pub(super) async fn guard(
             Ok(grant) => {
                 request.headers_mut().remove(header::AUTHORIZATION);
                 let result = next.run(request).await;
-                eprintln!("herder-http readiness subject={} grant_id={} status={}", grant.subject, grant.grant_id, result.status().as_u16());
+                herder::qlog!("herder-http readiness subject={} grant_id={} status={}", grant.subject, grant.grant_id, result.status().as_u16());
                 result
             }
             Err(code) => code.into_response(),

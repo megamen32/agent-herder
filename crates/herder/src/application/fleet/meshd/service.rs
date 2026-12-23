@@ -34,7 +34,7 @@ pub fn bind(path: &Path) -> std::io::Result<UnixListener> {
 /// Serves until the listener fails. Every connection is independent.
 pub async fn serve(listener: UnixListener, allowed: BTreeSet<String>, dispatch: Dispatch) {
     if allowed.is_empty() {
-        eprintln!("[agent-herder] warning: meshd service admits every verified roster member; set AGENT_HERDER_MESHD_ALLOWED_PEERS to narrow it");
+        crate::qlog!("[agent-herder] warning: meshd service admits every verified roster member; set AGENT_HERDER_MESHD_ALLOWED_PEERS to narrow it");
     }
     let allowed = Arc::new(allowed);
     loop {

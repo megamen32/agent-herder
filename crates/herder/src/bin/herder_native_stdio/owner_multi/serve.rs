@@ -74,7 +74,7 @@ pub(super) async fn build_bindings(
                     Ok(binding) => Ok(binding),
                     Err(error) => {
                         let reason = error.to_string();
-                        eprintln!(
+                        herder::qlog!(
                             "owner adapter startup unavailable harness={} instance={} cause={reason}",
                             harness, instance
                         );

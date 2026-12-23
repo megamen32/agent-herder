@@ -39,7 +39,7 @@ where
     };
     match wire::after_failure(host, tool, failure, fallback_name) {
         AfterFailure::Fallback(warning) => {
-            eprintln!("{warning}");
+            crate::qlog!("{warning}");
             fallback().await
         }
         AfterFailure::Fail(code) => Err(code),

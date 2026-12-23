@@ -99,7 +99,7 @@ impl HttpBody for ResponseBody {
 
 impl Counts {
     fn report(&self, event: &str, tasks: usize) {
-        eprintln!(
+        herder::qlog!(
             "herder-http: shutdown {event} handlers={} response_bodies={} tokio_tasks={tasks}",
             self.handlers.load(Ordering::Relaxed),
             self.bodies.load(Ordering::Relaxed)

@@ -23,7 +23,7 @@ impl Default for CloudCallbackSender<AnyBrowserMcp> {
                     ..config
                 }),
                 Err(error) => {
-                    eprintln!("herder: {error}; browser chat callbacks are off");
+                    crate::qlog!("herder: {error}; browser chat callbacks are off");
                     None
                 }
             })

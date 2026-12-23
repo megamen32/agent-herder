@@ -51,7 +51,7 @@ pub(super) fn open_or_degrade(
         open_strict(selection, runtime, owner, authority, identity),
     );
     if let Some(warning) = warning {
-        eprintln!("{warning}");
+        herder::qlog!("{warning}");
     }
     native
 }

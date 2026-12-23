@@ -310,7 +310,7 @@ async fn request(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .map(Json)
         .map_err(|e| {
-            eprintln!("{e}");
+            herder::qlog!("{e}");
             StatusCode::CONFLICT
         })
 }

@@ -15,7 +15,7 @@ pub(super) fn finish(
     let settled = Writer::for_settlement(database)
         .and_then(|mut writer| settle(&mut writer, target, key, ticket, outcome));
     if !matches!(settled, Ok(true)) {
-        eprintln!("authority operation=queued_settlement result=unconfirmed");
+        herder::qlog!("authority operation=queued_settlement result=unconfirmed");
     }
 }
 

@@ -73,7 +73,7 @@ pub(super) fn open_own_tab(
     let chosen = match decision {
         TabDecision::UseTab(id) | TabDecision::ReclaimTab(id) => Some(id),
         TabDecision::Ambiguous(ids) => {
-            eprintln!("herder: multiple owned browser chat tabs {ids:?}; using lowest id");
+            crate::qlog!("herder: multiple owned browser chat tabs {ids:?}; using lowest id");
             pick_ambiguous(&ids)
         }
         TabDecision::CreateTab => None,

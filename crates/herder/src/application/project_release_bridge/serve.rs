@@ -51,7 +51,7 @@ pub fn serve_json_lines(
             });
         let result = match result {
             Err(BridgeError("io_unavailable")) => {
-                eprintln!("release lease unavailable_proceeding");
+                crate::qlog!("release lease unavailable_proceeding");
                 Ok(json!({"lease":"unavailable_proceeding"}))
             }
             other => other,
