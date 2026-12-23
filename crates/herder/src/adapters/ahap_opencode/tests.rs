@@ -88,6 +88,7 @@ fn browser_recovery_composes_but_does_not_infer_failure_or_absence() {
                 provider: harness.into(),
                 model: None,
                 started_at_ms: 1,
+                last_work_at_ms: Some(1),
                 failure: crate::domain::recovery::RecoveryFailure::Retryable,
                 ancestors: vec![],
             },

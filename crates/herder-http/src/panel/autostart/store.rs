@@ -111,6 +111,7 @@ mod tests {
                     enabled: Some(false),
                     wait_for_quota: None,
                     fallback_for_quota: None,
+                    recover_within_minutes: None,
                 },
             ))
         })

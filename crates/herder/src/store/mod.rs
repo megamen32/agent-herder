@@ -32,5 +32,7 @@ mod validate;
 #[cfg(test)]
 mod test_support;
 #[cfg(test)]
+pub(crate) use test_support::{count_steps, unfenced_schema};
+#[cfg(test)]
 mod tests;
 

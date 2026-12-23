@@ -1,7 +1,5 @@
 # Roadmap
 
-- [ ] Idle load ([details](docs/idle-load.md)): create the optional index `intents_target` at owner start and let the stall watchdog's `registered_candidates` and `latest_input` use it. Only after a release that accepts the index (`OPTIONAL_INDEXES`) is the rollback target.
-
 - [ ] Web UI on Rust herder-http (#761): these UI features answer "unavailable" because no Rust backend exists yet: autopilot goal control and choice resume; auto-compact runner; session labels; single queue item read/edit; minimax herder exec policy; permission mode change and session permission state (and `permission_respond` has no core handler); codex→opencode conversion; interactive visualization graph; quota-recovery wait state; human-stop row of state separation; adapter events, enable/disable, project-launch, RAG reindex/clear. `discover_instance` attaches capabilities only on the AHAP OpenCode owner, so attach buttons stay hidden for other owners. zcode queue resume answers synchronously while the UI expects a job id. Session target to another host is declared without probing the directory.
 
 - [ ] #504: [Move authority storage to PostgreSQL](docs/authority-storage.md) when a second writer host or sustained queue saturation justifies it. Move SQL behind domain operations before switching adapters.
@@ -200,3 +198,8 @@
 - ChatGPT profile tab limit is 12 (was 8): at eight, a chat created for the autopilot lost its tab to capacity eviction before the autopilot's one-chat-per-sweep read reached it (maha -8, `tab-capacity.log` 06:12:45Z `close … (Unread)`).
 - Done (22.12): the autopilot publishes the chats it still works through (open run, queued start or run state) as a pin set per browser in the shared runtime directory (`adapters/browser/tab_pins.rs`, ten-minute deadline, refreshed every tick); capacity eviction never closes a pinned tab and asks the owner when only pinned tabs remain.
 - Proposed (B): discovery reads a bound chat that has no tab through a short-lived read tab (as the ask does), not only the chats open in the profile; needed after a browser restart, which loses every tab. Watch the 429 budget (`read_gap`).
+
+### Экран «начато, но не закончено» (22.12)
+- [ ] Источники незавершённой работы (`crates/herder/src/adapters/unfinished/`) читают файлы харнессов напрямую. Внешний адаптер отдать свои цели и дела пока не может: нужен метод в AHAP.
+- [ ] Цели Claude Code снаружи не видны, Hermes, Qoder и MiniMax не подключены. Дела проекта из OpenChamber (`context.json`) на экран не выводятся.
+- [ ] Экран видит хранилища только той машины, где работает herder-http.

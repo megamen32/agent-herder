@@ -1,11 +1,5 @@
 use super::*;
 
-/// Indexes a store may have without another version: they change no meaning,
-/// only the cost of a read. This release accepts them and does not create them,
-/// so the release that does can be rolled back to this one.
-pub(super) const OPTIONAL_INDEXES: &[(&str, &str)] =
-    &[("intents_target", "CREATE INDEX intents_target ON intents(target)")];
-
 /// Device, inode, birth, schema cookie, store version.
 type SchemaStamp = (u64, u64, std::time::SystemTime, i64, i32);
 
@@ -80,12 +74,7 @@ impl Writer {
         }
         let count_sql = "SELECT count(*) FROM sqlite_schema WHERE type IN ('table','index','trigger','view') AND name NOT LIKE 'sqlite_%'";
         let actual: i64 = connection.query_row(count_sql, [], |r| r.get(0))?;
-        let known = "SELECT count(*) FROM sqlite_schema WHERE type='index' AND name=?1 AND sql=?2";
-        let mut allowed = reference.expected;
-        for (name, sql) in OPTIONAL_INDEXES {
-            allowed += connection.query_row(known, params![name, sql], |r| r.get::<_, i64>(0))?;
-        }
-        if allowed != actual {
+        if reference.expected != actual {
             return Err(rusqlite::Error::SqliteFailure(
                 rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_SCHEMA),
                 Some("unexpected v2 schema objects".into()),

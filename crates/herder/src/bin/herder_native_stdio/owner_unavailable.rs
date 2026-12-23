@@ -162,9 +162,9 @@ impl ApplicationPort for App {
                                 if let Some(expected) = &revision {
                                     super::owner_reads::observe_messages_at(identity, &self.policy, &reference, &rows, message_page_complete(&self.policy.harness, &page), expected);
                                 }
-                                // The private evidence leaves the public page: name the replies it proves final first.
+                                // The private evidence leaves the public page: name the replies the index holds final first.
                                 let mut page = page;
-                                page["ended_message_ids"] = json!(herder::search::observation::ended_message_ids(&page));
+                                page["ended_message_ids"] = json!(herder::search::observation::final_message_ids(&rows));
                                 json!({"session_ref":reference.0,"page":herder::search::observation::public_page(page)})
                             })
                             .map_err(|_| "source_unavailable")

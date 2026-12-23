@@ -27,21 +27,10 @@ pub(super) fn native_fields(row: &Value) -> Cow<'_, Value> {
     Cow::Owned(value)
 }
 
-/// Pure: the ids of the assistant messages of a page whose own evidence says the turn finished. The evidence
-/// (`_herder_index`) is private and leaves the public page; a reader that cannot ask for it (an ask waiting on a
-/// chat that has no tab of ours) learns only which replies are final, never the evidence itself.
-pub fn ended_message_ids(page: &Value) -> Vec<String> {
-    page["messages"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|row| row["role"] == "assistant")
-        .filter(|row| {
-            let evidence = native_fields(row);
-            evidence["completionStatus"] == "finished_successfully" && evidence["endTurn"] == true
-        })
-        .filter_map(|row| row["id"].as_str().map(str::to_owned))
-        .collect()
+/// Pure: the ids of the observed messages the index itself holds final (an assistant reply whose evidence says the
+/// turn finished). The page names them next to the rows, so a reader without the private evidence still knows.
+pub fn final_message_ids(rows: &[ObservedMessage]) -> Vec<String> {
+    rows.iter().filter(|row| row.message.is_final).map(|row| row.message.message_id.clone()).collect()
 }
 
 /// Internal adapter evidence is consumed before presenting the unchanged legacy page.
@@ -134,23 +123,19 @@ pub(super) fn message_time(value: &Value, row: &Value) -> Option<i64> {
 }
 
 #[cfg(test)]
-mod ended_tests {
+mod final_tests {
     use super::*;
     use serde_json::json;
 
     #[test]
-    fn table_only_a_finished_assistant_reply_is_named_ended() {
-        let page = |evidence: Value, role: &str| json!({"messages": [{"id": "m", "role": role, "text": "x", "_herder_index": evidence}]});
-        for (evidence, role, expected) in [
-            (json!({"completionStatus": "finished_successfully", "endTurn": true}), "assistant", vec!["m"]),
-            (json!({"completionStatus": "finished_successfully", "endTurn": true}), "user", vec![]),
-            (json!({"completionStatus": "in_progress", "endTurn": true}), "assistant", vec![]),
-            (json!({"completionStatus": "finished_successfully", "endTurn": false}), "assistant", vec![]),
-            (json!({"completionStatus": "finished_successfully"}), "assistant", vec![]),
-            (Value::Null, "assistant", vec![]),
-        ] {
-            assert_eq!(ended_message_ids(&page(evidence.clone(), role)), expected, "{evidence} {role}");
-        }
-        assert!(ended_message_ids(&json!({"messages": "x"})).is_empty());
+    fn only_a_reply_with_finished_evidence_is_named_final() {
+        let finished = json!({"completionStatus": "finished_successfully", "endTurn": true});
+        let rows = [
+            json!({"id": "u", "role": "user", "text": "q", "_herder_index": finished}),
+            json!({"id": "a1", "role": "assistant", "text": "partial", "_herder_index": {"completionStatus": "in_progress", "endTurn": false}}),
+            json!({"id": "a2", "role": "assistant", "text": "no evidence"}),
+            json!({"id": "a3", "role": "assistant", "text": "done", "_herder_index": finished}),
+        ];
+        assert_eq!(final_message_ids(&crate::search::observation::message_observations(&rows)), vec!["a3".to_owned()]);
     }
 }

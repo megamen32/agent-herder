@@ -259,11 +259,18 @@ pub(crate) fn latest_input(tx: &Connection, session: &str) -> Result<Option<Inpu
     // older intent long after a later handoff. Only receipt-only legacy deliveries
     // need intent insertion order as a fallback. A newer possible handoff with no
     // usable receipt (including another principal's input) blocks older receipts.
+    // The input may be another principal's, and the key of `intents` starts with
+    // the principal: name each one (they are few) to seek instead of a full scan.
     tx.query_row(
-        "WITH candidates AS (
+        "WITH RECURSIVE principals(id) AS (
+            SELECT min(principal) FROM intents
+            UNION ALL
+            SELECT (SELECT min(principal) FROM intents WHERE principal>id) FROM principals WHERE id IS NOT NULL
+         ), candidates AS (
             SELECT i.intent_id,i.request_key,i.principal,i.rowid AS intent_order,
                    d.scope_generation,d.rowid AS dispatch_order
-            FROM intents i LEFT JOIN humanstop_dispatches d ON d.intent_id=i.intent_id
+            FROM principals CROSS JOIN intents i ON i.principal=principals.id
+            LEFT JOIN humanstop_dispatches d ON d.intent_id=i.intent_id
             WHERE i.target=?1 AND i.state IN ('dispatching','admitted','confirmed','unknown')
               AND (d.phase IN ('handing_off','finished')
                    OR (d.intent_id IS NULL AND i.payload_hash LIKE 'sha256-dispatch-v1:%'))
@@ -276,4 +283,28 @@ pub(crate) fn latest_input(tx: &Connection, session: &str) -> Result<Option<Inpu
     )
     .optional()
     .map_err(|_| GateError::Store)
+}
+
+/// Asked by every stall check: the cost is the session's own sends.
+#[test]
+fn the_latest_input_is_found_without_reading_every_intent() {
+    let db = crate::store::unfenced_schema();
+    db.execute_batch(
+        "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<20000),
+         sent(id,principal,target,state,hash) AS (SELECT 'old'||x,'p','gone'||(x%500),'confirmed','sha256-dispatch-v1:' FROM n
+           UNION ALL VALUES('a','p','s','confirmed',''),('b','q','s','confirmed',''),('c','p','s','rejected',''),
+             ('d','p','t','confirmed',''),('e','r','t','confirmed','sha256-dispatch-v1:'),('f','p','t','confirmed',''))
+         INSERT INTO intents SELECT id,id,principal,target,'k'||id,hash,state,NULL,'','','' FROM sent;
+         INSERT INTO humanstop_dispatches VALUES('a','g','finished',''),('b','g','finished',''),('c','g','finished',''),('d','g','finished','');",
+    )
+    .unwrap();
+    let steps = crate::store::count_steps(&db);
+    let latest = |session| latest_input(&db, session).unwrap().map(|input| (input.0, input.2));
+    // Another principal's later input is the latest one; a refused one is not.
+    assert_eq!(latest("s"), Some(("b".into(), "q".into())));
+    // A receipt-only legacy delivery counts by insertion order.
+    assert_eq!(latest("t"), Some(("e".into(), "r".into())));
+    assert_eq!(latest("none"), None);
+    let steps = steps.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(steps < 2000, "three looks took {steps} steps over the whole store");
 }

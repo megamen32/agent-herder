@@ -130,6 +130,7 @@ pub(super) fn read_observation(
     else {
         return Ok(None);
     };
+    let last_work_at_ms = last_work::read_last_work(connection, &thread, turn, deadline)?;
     Ok(Some(RecoveryObservation {
         boundary: RecoveryBoundary {
             turn_id: turn_id.to_owned(),
@@ -138,6 +139,7 @@ pub(super) fn read_observation(
             provider: provider.to_owned(),
             model: model.map(str::to_owned),
             started_at_ms,
+            last_work_at_ms,
             failure,
             ancestors,
         },

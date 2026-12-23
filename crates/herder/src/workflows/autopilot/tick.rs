@@ -122,10 +122,11 @@ pub fn tick(
     let Some(version) = chat.version.checked_add(1) else {
         return (chat, vec![]);
     };
+    let task = chat.active.as_ref().and_then(|active| active.start.task());
     let effects = decide(&mut chat, observation, now_ms);
     chat.version = version;
     if let Some(stop) = super::last_stop_of(&effects, now_ms / 1000) {
-        chat.last_stop = Some(stop);
+        chat.last_stop = Some(super::LastStop { task, ..stop });
     }
     for (index, effect) in effects.iter().enumerate() {
         // Backoff is a deadline in the record, not a delivery to acknowledge.
