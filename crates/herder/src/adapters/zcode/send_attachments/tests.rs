@@ -54,3 +54,19 @@ fn each_refusal_names_what_is_wrong() {
     assert!(refusal_reason(&Error::Images(Fault::NotAList)).contains("списком"));
     assert!(refusal_reason(&Error::NoPayload).contains("payload"));
 }
+
+#[test]
+fn the_pre_send_check_agrees_with_the_envelope_seam() {
+    let cases = [
+        (Value::Null, Ok(())),
+        (json!([]), Ok(())),
+        (json!([{"path": "/a.png"}]), Ok(())),
+        (json!([{"path": "/a.png"}, {}]), Err(Error::Images(send_plan::Fault::Attachment(1)))),
+        (json!([{}]), Err(Error::Images(send_plan::Fault::Attachment(0)))),
+        (json!("x"), Err(Error::Images(send_plan::Fault::NotAList))),
+    ];
+    for (images, expected) in cases {
+        assert_eq!(check(&images), expected, "{images}");
+        assert_eq!(check(&images).is_ok(), with_attachments(envelope(), &images).is_ok(), "{images}");
+    }
+}

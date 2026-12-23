@@ -15,6 +15,7 @@ use super::connection::queue::QueueSubscription;
 use super::connection::queue::delivery::{Crash, Drafts, Writer, cold_key, hash, key};
 use super::connection::{ZcodeConnection, ZcodeConnectionError, ZcodeInstance};
 use super::create::ZcodeCreateTransport;
+use super::send_attachments;
 use super::send_sync::{self, Gate, Outcome};
 use super::write_route::{self, Live, Plan, Reject, Residency, Settle};
 use crate::adapters::ahap_dispatch::{Call, Fault};
@@ -241,6 +242,8 @@ impl Writes {
             self.generation,
         )
         .map_err(|reason| refused(&reason))?;
+        // Attachments are checked before the mark and the boundary: a refusal here is proven.
+        send_attachments::check(&options["images"]).map_err(|error| refused(&send_attachments::refusal_reason(&error)))?;
         let mark = cold_key(options, session, &self.cwd).ok_or_else(|| refused(COLD_ENVELOPE))?;
         let mut outcome = None;
         let fenced = self.store.send(journal, session, &mark, || {
@@ -322,6 +325,7 @@ impl Writes {
                 session,
                 command,
                 content,
+                send_sync::TURN_START_BUDGET,
             ));
             let settle = write_route::settle(&outcome);
             result = Some(outcome);

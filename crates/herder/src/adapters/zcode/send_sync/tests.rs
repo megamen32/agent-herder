@@ -1,6 +1,7 @@
 use super::*;
 use serde_json::json;
 use std::collections::VecDeque;
+use std::time::Duration;
 
 const WORKSPACE_ID: &str = "/w";
 
@@ -191,4 +192,111 @@ async fn pending_permission_in_resume_snapshot_refuses_the_second_prompt() {
     let outcome = send(&mut fake, &Gate { held: false, permission: None }, &|_: &str| false, &workspace(), "s1", "i1", "hi").await;
     assert_eq!(outcome, Outcome::Refused(PENDING_PERMISSION.into()));
     assert_eq!(methods(&fake), vec!["sendPrompt", "resumeSession"]);
+}
+
+/// A fake whose every call waits for its method's delay before it answers, so the budget is
+/// exercised in real time with a few hundred milliseconds.
+struct Slow {
+    replies: VecDeque<Result<Value, ZcodeConnectionError>>,
+    calls: Vec<String>,
+    delay: fn(&str) -> Duration,
+}
+
+impl SyncTransport for Slow {
+    async fn call(
+        &mut self,
+        _service: &str,
+        method: &str,
+        _params: Value,
+    ) -> Result<Value, ZcodeConnectionError> {
+        self.calls.push(method.into());
+        tokio::time::sleep((self.delay)(method)).await;
+        self.replies.pop_front().unwrap_or(Err(ZcodeConnectionError::ProtocolError))
+    }
+}
+
+fn baseline() -> Result<Value, ZcodeConnectionError> {
+    Ok(json!({"runtime": {"eventSeq": 5}}))
+}
+
+fn ms(millis: u64) -> Duration {
+    Duration::from_millis(millis)
+}
+
+async fn await_with(fake: &mut Slow, budget: Duration) -> (Outcome, Duration) {
+    let started = std::time::Instant::now();
+    let outcome = send_and_await(
+        fake,
+        &Gate { held: false, permission: None },
+        &|_: &str| false,
+        &workspace(),
+        "s1",
+        "i1",
+        "hi",
+        budget,
+    )
+    .await;
+    (outcome, started.elapsed())
+}
+
+#[tokio::test]
+async fn the_budget_covers_baseline_send_and_wait() {
+    // 150 ms baseline + 150 ms send leave 100 ms of a 400 ms budget. The one event read that
+    // follows is cut at the deadline, and the admitted input is reported pending: 400 ms, not 15 s.
+    let mut fake = Slow {
+        replies: vec![baseline(), Ok(ack("s1"))].into(),
+        calls: Vec::new(),
+        delay: |method| if method == "readSessionEvents" { ms(200) } else { ms(150) },
+    };
+    let (outcome, elapsed) = await_with(&mut fake, ms(400)).await;
+    assert_eq!(
+        outcome,
+        Outcome::Pending(Admitted { turn_id: Some("t1".into()), state_revision: Some(3) })
+    );
+    assert!(elapsed < ms(550), "{elapsed:?}");
+    assert_eq!(fake.calls.first().map(String::as_str), Some("readSession"));
+}
+
+#[tokio::test]
+async fn an_admitted_input_with_the_budget_spent_is_pending_and_not_failed() {
+    // The prompt is acknowledged at 200 ms of 250 ms: the wait gets only the remainder.
+    let mut fake = Slow {
+        replies: vec![baseline(), Ok(ack("s1"))].into(),
+        calls: Vec::new(),
+        delay: |method| if method == "sendPrompt" { ms(200) } else { ms(0) },
+    };
+    let (outcome, elapsed) = await_with(&mut fake, ms(250)).await;
+    assert!(matches!(outcome, Outcome::Pending(_)), "{outcome:?}");
+    assert!(elapsed < ms(400), "{elapsed:?}");
+    assert!(fake.calls.iter().filter(|m| *m == "readSessionEvents").count() <= 1, "{:?}", fake.calls);
+}
+
+#[tokio::test]
+async fn a_send_that_outlives_the_deadline_is_unknown_not_refused() {
+    // The prompt would be acknowledged after the deadline: its outcome is unknown, so the
+    // journal keeps the input pending (Failed(OUTCOME_UNKNOWN) settles as pending), and nothing
+    // is sent again.
+    let mut fake = Slow {
+        replies: vec![baseline(), Ok(ack("s1"))].into(),
+        calls: Vec::new(),
+        delay: |method| if method == "sendPrompt" { ms(1000) } else { ms(0) },
+    };
+    let (outcome, elapsed) = await_with(&mut fake, ms(200)).await;
+    assert_eq!(outcome, Outcome::Failed(OUTCOME_UNKNOWN.into()));
+    assert!(elapsed < ms(500), "{elapsed:?}");
+    assert_eq!(fake.calls, vec!["readSession", "sendPrompt"]);
+}
+
+#[tokio::test]
+async fn a_baseline_that_spends_the_budget_refuses_before_any_prompt() {
+    // Nothing was sent, so the refusal is proven and the input is not left unknown.
+    let mut fake = Slow {
+        replies: vec![baseline(), Ok(ack("s1"))].into(),
+        calls: Vec::new(),
+        delay: |method| if method == "readSession" { ms(300) } else { ms(0) },
+    };
+    let (outcome, elapsed) = await_with(&mut fake, ms(200)).await;
+    assert_eq!(outcome, Outcome::Refused(BUDGET_SPENT.into()));
+    assert!(elapsed < ms(400), "{elapsed:?}");
+    assert_eq!(fake.calls, vec!["readSession"]);
 }

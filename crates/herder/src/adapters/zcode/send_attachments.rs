@@ -25,6 +25,13 @@ pub fn refusal_reason(error: &Error) -> String {
     }
 }
 
+/// Pure check of the attachment list before the journal is written or the session is restored.
+/// It applies the same rule as `with_attachments`, so a list that passes here cannot be refused
+/// by the envelope seam later.
+pub fn check(images: &Value) -> Result<(), Error> {
+    send_plan::attachment_payload(images).map(|_| ()).map_err(Error::Images)
+}
+
 /// Adds `payload.attachments` when `images` holds at least one entry. Empty or absent
 /// images leave the envelope untouched.
 pub fn with_attachments(mut envelope: Value, images: &Value) -> Result<Value, Error> {
