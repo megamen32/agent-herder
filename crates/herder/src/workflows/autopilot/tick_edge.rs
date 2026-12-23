@@ -16,7 +16,7 @@ use super::{
     role_chats,
     role_guard,
     roles::{self, Reservation},
-    session_tick,
+    session_source, session_tick,
     settings,
     stale_active::{self, RunLookup},
     tick_loop::{self, Account},
@@ -287,6 +287,7 @@ pub async fn run_native(app: &WorkflowApplication, now_ms: u64) -> Result<Value,
         let discovered = listed_chats(&sweep);
         let (to_settle, guard_warnings) = role_chats::settle_chats(&discovered, &role_ids);
         warnings.extend(guard_warnings);
+        let mut done: Vec<String> = Vec::new();
         for found in &sweep.found {
             let Some(chat) = &found.chat else { continue };
             if !to_settle.contains(chat) || !cron::settles(paused, &found.result) {
@@ -295,6 +296,7 @@ pub async fn run_native(app: &WorkflowApplication, now_ms: u64) -> Result<Value,
             let (_, chat_warnings) =
                 settle(app, &definition, account, &binding.mcp, &identity, chat, &found.result, &runs, now_ms, known.as_ref()).await?;
             warnings.extend(chat_warnings);
+            done.push(chat.clone());
             settled += 1;
         }
         // A chat left for a later tick settles from its stored record alone: no observation, so its run
@@ -306,6 +308,16 @@ pub async fn run_native(app: &WorkflowApplication, now_ms: u64) -> Result<Value,
             }
             let (_, chat_warnings) =
                 settle(app, &definition, account, &binding.mcp, &identity, chat, &unobserved, &runs, now_ms, known.as_ref()).await?;
+            warnings.extend(chat_warnings);
+            done.push(chat.clone());
+            settled += 1;
+        }
+        // A chat that owes a callback and was not settled above (its tab may be closed) gets the callback from
+        // its record alone, without a read, as the session transport does (`session_tick::run_account`).
+        let records = session_tick::chat_records(&app.workflows, &account.profile).map_err(|error| error.to_string())?;
+        for chat in session_source::owed_callback_chats(&account.profile, &records, &done) {
+            let (_, chat_warnings) =
+                settle(app, &definition, account, &binding.mcp, &identity, &chat, &unobserved, &runs, now_ms, known.as_ref()).await?;
             warnings.extend(chat_warnings);
             settled += 1;
         }

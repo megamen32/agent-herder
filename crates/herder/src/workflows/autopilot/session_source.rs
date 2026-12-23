@@ -84,6 +84,18 @@ pub fn owed_chats(profile: &str, records: &[ChatRecord]) -> Vec<String> {
         .collect()
 }
 
+/// Pure: the chats of one profile that owe a callback (not a delivery), except the ones already settled
+/// in this tick, in record order. A closed tab does not hold such a callback: it is handed out from the
+/// record alone, and a callback that is confirmed leaves the record.
+pub fn owed_callback_chats(profile: &str, records: &[ChatRecord], settled: &[String]) -> Vec<String> {
+    records
+        .iter()
+        .filter(|record| record.profile == profile && !record.runtime.callbacks.is_empty())
+        .map(|record| record.chat.clone())
+        .filter(|chat| !settled.contains(chat))
+        .collect()
+}
+
 /// Pure: whether a session status is still running.
 pub fn is_running(status: &Value) -> bool {
     matches!(status["status"].as_str(), Some("running" | "active"))
@@ -446,5 +458,41 @@ mod tests {
         ];
         assert_eq!(owed_chats("oc", &records), vec!["callback-owed".to_owned(), "delivery-unconfirmed".to_owned()]);
         assert!(owed_chats("oc", &[]).is_empty());
+    }
+
+    #[test]
+    fn session_source_owed_callback_chats_table() {
+        let with_callback = |chat: &str, profile: &str| {
+            let mut value = ChatRecord::new(profile, chat);
+            value.runtime.callbacks = vec![Intent { key: "k".into(), effect: Effect::NotifyPaused("x".into()), receipt: None, attempts: 0 }];
+            value
+        };
+        let with_delivery = |chat: &str, profile: &str| {
+            let mut value = ChatRecord::new(profile, chat);
+            value.runtime.pending = vec![Intent {
+                key: "d".into(),
+                effect: Effect::SendCorrection { text: "t".into(), delivery_key: "d".into() },
+                receipt: None,
+                attempts: 0,
+            }];
+            value
+        };
+        let records = vec![
+            with_callback("callback-owed", "oc"),
+            with_delivery("delivery-unconfirmed", "oc"),
+            with_callback("settled-already", "oc"),
+            ChatRecord::new("oc", "nothing"),
+            with_callback("other-profile", "other"),
+        ];
+        let cases: Vec<(Vec<String>, Vec<&str>)> = vec![
+            (vec![], vec!["callback-owed", "settled-already"]),
+            (vec!["settled-already".to_owned()], vec!["callback-owed"]),
+            (vec!["callback-owed".to_owned(), "settled-already".to_owned()], vec![]),
+        ];
+        for (settled, expected) in cases {
+            assert_eq!(owed_callback_chats("oc", &records, &settled), expected, "settled={settled:?}");
+        }
+        assert!(owed_callback_chats("oc", &[], &[]).is_empty());
+        assert_eq!(owed_callback_chats("other", &records, &[]), vec!["other-profile".to_owned()]);
     }
 }
