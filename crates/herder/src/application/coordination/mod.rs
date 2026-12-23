@@ -12,6 +12,7 @@ pub mod channel;
 pub mod channel_store;
 pub mod coordinator;
 pub mod goals;
+pub mod harness_lists;
 pub mod mailbox;
 #[cfg(unix)]
 pub mod mailbox_page;

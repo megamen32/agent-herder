@@ -1,12 +1,16 @@
 //! Reads the unfinished work each local harness stores. One module per harness knows
 //! its file format; callers see only `Source`. Every read is read-only: no harness is
 //! started and no session gets a message.
+mod claude;
 mod codex;
+mod openchamber;
 mod opencode;
+mod shelf;
 mod sqlite;
 mod zcode;
 
 use crate::domain::unfinished::{Evidence, Unfinished, row};
+pub use shelf::here;
 use std::path::Path;
 
 pub type Read = Result<Vec<Evidence>, &'static str>;
@@ -34,10 +38,14 @@ pub fn local(home: &Path) -> Vec<Source> {
     let codex_home = home.join(".codex");
     let zcode_db = home.join(".zcode/cli/db/db.sqlite");
     let opencode_db = home.join(".local/share/opencode/opencode.db");
-    let objectives = home.join(".config/openchamber/goals");
+    let openchamber = home.join(".config/openchamber");
+    let objectives = openchamber.join("goals");
+    let home = home.to_owned();
     vec![
         Source::new("codex", move || codex::read(&codex_home)),
         Source::new("zcode", move || zcode::read(&zcode_db)),
         Source::new("opencode", move || opencode::read(&opencode_db, &objectives)),
+        Source::new("claude", move || claude::read(&home)),
+        Source::new("openchamber", move || openchamber::read(&openchamber)),
     ]
 }

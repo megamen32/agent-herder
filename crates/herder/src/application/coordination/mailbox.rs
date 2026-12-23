@@ -10,6 +10,7 @@ use super::channel::{
 };
 #[cfg(unix)]
 use super::channel_store::ChannelStore;
+use crate::domain::unfinished::Listing;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -40,6 +41,8 @@ pub struct Context {
     pub via: String,
     /// Public origin for topic links, e.g. `https://agent.bezrabotnyi.com`.
     pub public_base: String,
+    /// Reads the lists other harnesses keep; called only when a caller asks for goals.
+    pub harnesses: fn() -> Listing,
 }
 
 impl Context {
@@ -55,6 +58,7 @@ impl Context {
             via,
             public_base: std::env::var("AGENT_HERDER_PUBLIC_URL")
                 .unwrap_or_else(|_| "https://agent.bezrabotnyi.com".into()),
+            harnesses: crate::adapters::unfinished::here,
         })
     }
 }

@@ -439,6 +439,7 @@ for line in sys.stdin:
             .arg(&fixture.profile)
             .env("AGENT_HERDER_COORDINATION_DB", &database)
             .env("AGENT_HERDER_CHANNEL_DIR", database.with_extension("channels"))
+            .env("HOME", &a.root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -487,6 +488,27 @@ for line in sys.stdin:
     );
     assert_eq!(read[0]["notes"], json!([written[0]["note"]]));
     assert_eq!(read[1]["records"][0]["text"], "saved");
+
+    // The lists other harnesses keep in their own files are seen by the project name.
+    let transcript = a.root.join(".claude-work/projects/-work-coord/s-1.jsonl");
+    fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    fs::write(
+        &transcript,
+        json!({"type":"assistant","sessionId":"s-1","cwd":"/work/coord","message":{"content":[
+            {"type":"tool_use","id":"t","name":"TodoWrite","input":{"todos":[{"content":"draw","status":"pending"}]}}
+        ]}})
+        .to_string(),
+    )
+    .unwrap();
+    fs::create_dir_all(a.root.join(".zcode/cli/db")).unwrap();
+    fs::write(a.root.join(".zcode/cli/db/db.sqlite"), "only a broken file, not a database").unwrap();
+    let topic = database.with_extension("channels").join("topics/coord.jsonl");
+    let before = fs::read(&topic).unwrap();
+    let listed = &run(&a, &[("goal_list", json!({"topic":"coord"}))])[0]["harnesses"];
+    assert_eq!(listed["sessions"][0]["harness"], "claude", "{listed}");
+    assert_eq!(listed["sessions"][0]["remaining"], json!(["draw"]));
+    assert_eq!(listed["unavailable"][0]["harness"], "zcode");
+    assert_eq!(fs::read(&topic).unwrap(), before, "nothing is copied into the topic");
 }
 
 #[test]

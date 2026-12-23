@@ -9,11 +9,11 @@ use herder::{
         chatgpt::unfinished as chatgpt,
         unfinished::{self, Source},
     },
-    domain::unfinished::{Unfinished, newest_first, row},
+    domain::unfinished::{Failed, Good, Unfinished, newest_first, row, settle},
 };
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -24,7 +24,6 @@ const READ_LIMIT: Duration = Duration::from_secs(5);
 const CHATGPT: &str = "chatgpt";
 
 type Read = Result<Vec<Unfinished>, &'static str>;
-type Good = HashMap<&'static str, (i64, Vec<Unfinished>)>;
 
 #[derive(Default)]
 struct Cache {
@@ -47,26 +46,8 @@ impl Reader {
     }
 }
 
-/// Takes the good reads and names the failed ones; a failed harness shows its last good rows.
-fn settle(good: &mut Good, reads: Vec<(&'static str, Read)>, now_ms: i64) -> Vec<Value> {
-    let mut degraded = Vec::new();
-    for (harness, read) in reads {
-        match read {
-            Ok(rows) => {
-                good.insert(harness, (now_ms, rows));
-            }
-            Err(error) => degraded.push(json!({
-                "harness": harness,
-                "error": error,
-                "lastReadAtMs": good.get(harness).map(|(at, _)| *at),
-            })),
-        }
-    }
-    degraded
-}
-
 /// The answer without the sessions that work right now.
-fn body(good: &Good, busy: &HashSet<(String, String)>, degraded: Vec<Value>, now_ms: i64) -> Value {
+fn body(good: &Good, busy: &HashSet<(String, String)>, degraded: Vec<Failed>, now_ms: i64) -> Value {
     let rows = good
         .values()
         .flat_map(|(_, rows)| rows.iter().cloned())
