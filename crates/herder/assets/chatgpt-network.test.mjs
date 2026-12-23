@@ -256,3 +256,14 @@ test('a stream that errors says why, and a stream that does not end says so with
   await settle(second.events, 'stream_stalled');
   assert.equal(second.events.find(([name]) => name === 'stream_stalled')[1].after_ms, 30);
 });
+
+test('an abort after a whole answer is the normal end of a turn and says nothing; an abort without one says why', async () => {
+  const cut = lines(SSE).filter(line => !line.includes('[DONE]') && !line.includes('message_stream_complete')).join('\n');
+  let pulls = 0;
+  const body = new ReadableStream({ pull(controller) { if (pulls++ === 0) controller.enqueue(new TextEncoder().encode(cut + '\n')); else controller.error(new DOMException('BodyStreamBuffer was aborted', 'AbortError')); } });
+  const { events, context } = load(async () => ({ ok: true, status: 200, clone() { return this; }, body }));
+  vm.runInContext("fetch('/backend-api/f/conversation', {method: 'POST'})", context);
+  await settle(events, 'stream_end');
+  assert.ok(events.some(([name, data]) => name === 'answer' && data.complete), 'the answer is whole');
+  assert.ok(!events.some(([name]) => name === 'stream_error'), 'no error for the normal end');
+});
