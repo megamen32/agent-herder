@@ -254,6 +254,64 @@ pub(super) struct MailboxShare {
 #[allow(dead_code)]
 pub(super) struct MailboxInvite {}
 
+#[derive(JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[allow(dead_code)]
+pub(super) struct GoalSet {
+    /// Project name, e.g. `agent-herder`. In a git worktree pass the project's
+    /// name, not the worktree folder.
+    topic: Option<String>,
+    /// Project folder; its last path component is the topic.
+    cwd: Option<String>,
+    /// Your own id, the same as in the mailbox.
+    me: String,
+    /// The goal. Required the first time.
+    text: Option<String>,
+    /// How anyone can check that it is reached.
+    check: Option<String>,
+    state: Option<GoalStateArg>,
+    /// For blocked: the reason and what you already tried. For done: the proof.
+    note: Option<String>,
+    /// The whole list, not only the changes.
+    todos: Option<Vec<GoalTodo>>,
+    /// Your herder session_ref, if you know it.
+    session: Option<String>,
+}
+#[derive(JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[allow(dead_code)]
+pub(super) enum GoalStateArg {
+    Active,
+    Blocked,
+    Done,
+    Cancelled,
+}
+#[derive(JsonSchema)]
+#[allow(dead_code)]
+pub(super) struct GoalTodo {
+    text: String,
+    /// `pending` when omitted.
+    state: Option<GoalTodoState>,
+}
+#[derive(JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[allow(dead_code)]
+pub(super) enum GoalTodoState {
+    Pending,
+    InProgress,
+    Completed,
+    Cancelled,
+}
+#[derive(JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[allow(dead_code)]
+pub(super) struct GoalList {
+    topic: Option<String>,
+    cwd: Option<String>,
+    /// Also done and cancelled goals.
+    all: Option<bool>,
+}
+
 pub(super) fn coordination_schema(name: &str) -> Option<serde_json::Value> {
     Some(match name {
         "coordination_note_create" => {
@@ -313,6 +371,8 @@ pub(super) fn coordination_schema(name: &str) -> Option<serde_json::Value> {
         "mailbox_join" => serde_json::to_value(schemars::schema_for!(MailboxJoin)).ok()?,
         "mailbox_share" => serde_json::to_value(schemars::schema_for!(MailboxShare)).ok()?,
         "mailbox_invite" => serde_json::to_value(schemars::schema_for!(MailboxInvite)).ok()?,
+        "goal_set" => serde_json::to_value(schemars::schema_for!(GoalSet)).ok()?,
+        "goal_list" => serde_json::to_value(schemars::schema_for!(GoalList)).ok()?,
         _ => return None,
     })
 }

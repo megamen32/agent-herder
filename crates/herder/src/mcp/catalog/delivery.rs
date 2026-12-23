@@ -1,6 +1,5 @@
 use super::*;
 
-
 /// The public cross-host delivery identity. The sender is attribution only;
 /// the owner path rechecks the target against its trusted profile and ACL.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -85,6 +84,8 @@ pub const COORDINATION_TOOLS: &[&str] = &[
     "mailbox_join",
     "mailbox_share",
     "mailbox_invite",
+    "goal_set",
+    "goal_list",
     // Multiplexed names remain internal dispatch aliases until the removal deadline.
     "coordination_note",
 ];
@@ -101,7 +102,7 @@ pub(super) fn object_input_schema(mut schema: serde_json::Value) -> serde_json::
 pub fn coordination_is_read(name: &str, args: &serde_json::Value) -> bool {
     match name {
         "coordination_note_get" | "coordination_note_list" | "human_messages" => true,
-        "mailbox_read" | "mailbox_list" => true,
+        "mailbox_read" | "mailbox_list" | "goal_list" => true,
         "coordination_note" => matches!(args["action"].as_str(), Some("list" | "get")),
         "project_memory" => args["action"] == "read",
         "worker" => args["action"] == "list",

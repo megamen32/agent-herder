@@ -176,3 +176,60 @@ async fn a_letter_wakes_its_addressee_once_even_when_written_by_hand() {
         "{text}"
     );
 }
+
+#[tokio::test]
+async fn a_goal_is_seen_by_project_name_without_a_letter() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ChannelStore::new(dir.path());
+    let context = Context::now("mcp:test".into()).unwrap();
+    let call = |name: &str, args| mailbox::call(&store, name, args, &context).unwrap();
+    let set = serde_json::json!({
+        "cwd": "/home/x/Agent-Herder", "me": "opencode-1", "text": "ship goals", "check": "CI is green",
+        "todos": [{"text":"code","state":"completed"},{"text":"tests","state":"in_progress"},{"text":"deploy"}],
+    });
+    assert_eq!(call("goal_set", set.clone())["changed"], true);
+    assert_eq!(
+        call("goal_set", set)["changed"],
+        false,
+        "a retry writes nothing"
+    );
+
+    let listed = call("goal_list", serde_json::json!({"topic": "agent-herder"}));
+    assert_eq!(listed["goals"][0]["text"], "ship goals");
+    assert_eq!(listed["goals"][0]["todos"].as_array().unwrap().len(), 3);
+    assert_eq!(listed["goals"][0]["left"], 2);
+    let mail = call(
+        "mailbox_read",
+        serde_json::json!({"topic": "agent-herder", "me": "codex-1"}),
+    );
+    assert_eq!(
+        mail["posts"],
+        serde_json::json!([]),
+        "a goal is not a letter"
+    );
+
+    // An agent with only the link sees the same, also what was written by hand.
+    let (base, _server) = serve(store.clone()).await;
+    let share = call(
+        "mailbox_share",
+        serde_json::json!({"topic": "agent-herder"}),
+    );
+    let link = share["link"].as_str().unwrap();
+    let link = link.replace("https://agent.bezrabotnyi.com", &base);
+    let path = store.topic_path("agent-herder").unwrap();
+    let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+    let line = "{\"type\":\"goal\",\"from\":\"opencode-1\",\"state\":\"blocked\",\"note\":\"no access\"}\n";
+    std::io::Write::write_all(&mut file, line.as_bytes()).unwrap();
+    let (status, text) = get(&format!("{link}/goals"), &[]).await;
+    assert_eq!(status, 200);
+    for part in [
+        "opencode-1 [blocked]",
+        "> ship goals",
+        "> no access",
+        "> [pending] deploy",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    let (_, letters) = get(&link, &[]).await;
+    assert!(letters.contains("(no new letters)") && letters.contains("/goals"));
+}
