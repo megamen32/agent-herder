@@ -57,6 +57,30 @@ async fn auto_continue_leaves_a_session_the_autopilot_holds_alone() {
     run(Case::AutopilotHeld).await;
 }
 
+/// The holds live in the process, so a restart is a new process: the test runs itself again with the
+/// runtime settings the operator saved.
+#[tokio::test]
+async fn auto_continue_leaves_an_autopilot_role_alone_right_after_a_restart() {
+    const CHILD: &str = "HERDER_TEST_AUTOPILOT_RESTART";
+    if std::env::var_os(CHILD).is_some() {
+        return run(Case::AutopilotRestarted).await;
+    }
+    let role = Owner::new("auto").session.clone();
+    let dir = tempfile::tempdir().unwrap();
+    let settings = dir.path().join("harness-runtime-settings.json");
+    let account = serde_json::json!({"profile": "p", "account": "a", "worker": "w", "summarizer": role, "leader": "l"});
+    let document = serde_json::json!({"autopilot": {"enabled": true, "accounts": [account]}});
+    std::fs::write(&settings, document.to_string()).unwrap();
+    let restarted = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["auto_continue_leaves_an_autopilot_role_alone_right_after_a_restart", "--nocapture"])
+        .env(CHILD, "1")
+        .env("AGENT_HERDER_RUNTIME_SETTINGS_PATH", &settings)
+        .output()
+        .unwrap();
+    let output = String::from_utf8_lossy(&restarted.stdout) + String::from_utf8_lossy(&restarted.stderr);
+    assert!(restarted.status.success() && output.contains("1 passed"), "{output}");
+}
+
 #[tokio::test]
 async fn auto_continue_continues_a_claude_ai_parents_run() {
     run(Case::CloudParent).await;

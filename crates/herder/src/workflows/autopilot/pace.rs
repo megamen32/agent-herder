@@ -9,6 +9,9 @@ use std::collections::BTreeMap;
 pub const BASE_MS: u64 = 60_000;
 /// Longest pause of the exponential schedule.
 pub const CAP_MS: u64 = 1_800_000;
+/// Longest pause after sweeps that could not read at all (the bridge or its tabs did not answer). Such a sweep
+/// asked the provider for nothing, so a long outage must not keep the account unread after it ends.
+pub const UNREAD_CAP_MS: u64 = 120_000;
 /// Fewest milliseconds between two reads of the same idle chat. Interim throttle: reads hit the
 /// provider until the reader is served from the page cache.
 pub const CHAT_INTERVAL_MS: u64 = 300_000;
@@ -86,7 +89,7 @@ fn cooldown_until(now_ms: u64, retry_after_ms: u64) -> u64 {
 }
 
 /// Pure: the pause after one sweep. A rate limit, or a transport failure in a sweep that read nothing,
-/// escalates the exponential schedule; an unreadable chat next to a read one does not. A
+/// escalates the exponential schedule (up to `CAP_MS` and `UNREAD_CAP_MS`); an unreadable chat next to a read one does not. A
 /// cooldown with a known retry pauses until that retry (the longest one of the sweep). When both
 /// occur, the later of the two instants wins, but only the former counts as a failure. A sweep with a
 /// read and no failure of the account resets the pause; anything else keeps the stored pause.
@@ -100,8 +103,10 @@ pub fn after_sweep(state: &Pace, now_ms: u64, readings: &[Reading]) -> Backoff {
         })
         .max();
     let unread = readings.contains(&Reading::Unread) && !readings.contains(&Reading::Read);
-    if unread || readings.contains(&Reading::Pressure) {
-        let step = super::backoff::rate_limited(current, now_ms, BASE_MS, CAP_MS, 0);
+    let pressure = readings.contains(&Reading::Pressure);
+    if unread || pressure {
+        let cap_ms = if pressure { CAP_MS } else { UNREAD_CAP_MS };
+        let step = super::backoff::rate_limited(current, now_ms, BASE_MS, cap_ms, 0);
         return Backoff { failures: step.failures, until_ms: cooled_until.map_or(step.until_ms, |until| until.max(step.until_ms)) };
     }
     if let Some(until_ms) = cooled_until {

@@ -28,6 +28,10 @@ fn autopilot_pace_after_sweep_table() {
         // A sweep that read nothing at all is pressure: the browser itself may be gone.
         (pace(0, 0), 0, vec![Unread], Backoff { failures: 1, until_ms: 60_000 }),
         (pace(1, 60_000), 60_000, vec![Unread, Failed], Backoff { failures: 2, until_ms: 180_000 }),
+        // A bridge that answers nothing sends no request to the provider: its pause stays short however long
+        // it lasted, so the account is read soon after the bridge is back. A rate limit still counts in full.
+        (pace(5, 0), 0, vec![Unread], Backoff { failures: 6, until_ms: UNREAD_CAP_MS }),
+        (pace(5, 0), 0, vec![Unread, Pressure], Backoff { failures: 6, until_ms: CAP_MS }),
         // A rate limit in the sweep escalates, even next to successful reads.
         (pace(1, 60_000), 60_000, vec![Read, Pressure], Backoff { failures: 2, until_ms: 180_000 }),
         // A cooldown with a known retry pauses until that retry and does not count as a failure.
