@@ -1,0 +1,122 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+const same = (actual, expected, message) => assert.equal(JSON.stringify(actual), JSON.stringify(expected), message);
+import vm from 'node:vm';
+import { readFile } from 'node:fs/promises';
+
+const SCRIPT = await readFile(new URL('./chatgpt-network.js', import.meta.url), 'utf8');
+const SSE = await readFile(new URL('../tests/fixtures/chatgpt-stream/answer_turn.sse', import.meta.url), 'utf8');
+const CHAT = '6b2b8c27-fab0-83e8-84e9-782dd4d8bd0c';
+
+// The script in a fake page: the events it emits, and the pure functions it exposes.
+function load(fetchImpl = async () => new Response('')) {
+  const events = [];
+  const sockets = [];
+  class FakeSocket { constructor() { this.listeners = []; sockets.push(this); } addEventListener(_, fn) { this.listeners.push(fn); } }
+  const context = vm.createContext({
+    bezbrowser: { emit: (name, data) => events.push([name, data]) },
+    location: { href: 'https://chatgpt.com/', origin: 'https://chatgpt.com' },
+    fetch: fetchImpl, WebSocket: FakeSocket, Response, TextDecoder, URL, setTimeout, clearTimeout, Reflect, Object, Date, JSON,
+  });
+  vm.runInContext(SCRIPT, context);
+  return { events, sockets, context, api: context.__bezbrowserChatgptNetworkAnswers };
+}
+const lines = text => text.split('\n');
+const reduce = (api, text) => lines(text).reduce((state, line) => api.reduceAnswers(state, line), api.emptyAnswers());
+const sse = (...messages) => messages.map(m => `data: ${JSON.stringify(m)}`).join('\n\n');
+const announce = (id, role, channel, extra = {}) => ({ v: { message: { id, author: { role }, channel, content: { content_type: 'text', parts: [extra.text ?? ''] }, status: extra.status ?? 'in_progress', end_turn: extra.endTurn ?? null } } });
+const append = v => ({ v: [{ p: '/message/content/parts/0', o: 'append', v }] });
+const finish = { v: [{ p: '/message/status', o: 'replace', v: 'finished_successfully' }, { p: '/message/end_turn', o: 'replace', v: true }] };
+
+test('the recorded turn builds one complete final answer from its patches', () => {
+  const { api } = load();
+  const state = reduce(api, SSE);
+  const events = api.answerEvents(CHAT, state);
+  assert.equal(events.length, 1);
+  const [name, data] = events[0];
+  assert.equal(name, 'answer');
+  same([data.complete, data.status, data.endTurn, data.part, data.parts, data.channel], [true, 'finished_successfully', true, 1, 1, 'final']);
+  assert.equal(data.text.length, 655);
+  assert.ok(data.text.startsWith('1. строка 1 — '), data.text.slice(0, 30));
+  assert.ok(data.text.endsWith('30. строка 30 — космос\n\nГОТОВО'));
+  // The copy of the text in the metadata paths is not appended to it.
+  assert.equal(data.text.split('ГОТОВО').length, 2);
+});
+
+test('a stream cut before the end of the answer is not complete', () => {
+  const { api } = load();
+  const cut = lines(SSE).filter(line => !line.includes('/message/status') && !line.includes('/message/end_turn')).join('\n');
+  const [[, data]] = api.answerEvents(CHAT, reduce(api, cut));
+  assert.equal(data.complete, false);
+  assert.ok(data.text.length > 100);
+});
+
+test('finished_successfully alone is not the end: an empty thinking message has it with end_turn false', () => {
+  const { api } = load();
+  const thinking = sse(announce('t1', 'assistant', 'final', { status: 'finished_successfully', endTurn: false }));
+  same(api.answerEvents(CHAT, reduce(api, thinking)), [], 'no text, nothing to say');
+  const answer = sse(announce('a1', 'assistant', 'final', { text: 'x', status: 'finished_successfully', endTurn: false }));
+  assert.equal(api.answerEvents(CHAT, reduce(api, answer))[0][1].complete, false);
+});
+
+test('a turn with tools keeps every assistant message by its id and ignores other channels and roles', () => {
+  const { api } = load();
+  const stream = sse(
+    announce('u1', 'user', null, { text: 'prompt', status: 'finished_successfully' }),
+    announce('c1', 'assistant', 'commentary'), append('looking'), finish,
+    announce('tool1', 'tool', null), append('tool output'), finish,
+    announce('f1', 'assistant', 'final'), { o: 'patch', v: [{ p: '/message/content/parts/0', o: 'append', v: 'part ' }] }, { v: 'one' }, finish,
+  );
+  const events = api.answerEvents(CHAT, reduce(api, stream));
+  same(events.map(([, data]) => [data.messageId, data.text, data.complete]), [['f1', 'part one', true]]);
+  const two = stream + '\n\n' + sse(announce('f2', 'assistant', 'final'), append('second'), finish);
+  same(api.answerEvents(CHAT, reduce(api, two)).map(([, data]) => data.messageId), ['f1', 'f2']);
+});
+
+test('the short form continues the last path of the same message, and only that path', () => {
+  const { api } = load();
+  const stream = sse(
+    announce('f1', 'assistant', 'final'),
+    { v: [{ p: '/message/metadata/fallbackMarkdown', o: 'append', v: 'copy' }] }, { v: 'more copy' },
+    { p: '/message/content/parts/0', o: 'append', v: 'text' }, { v: ' goes on' }, finish,
+  );
+  assert.equal(api.answerEvents(CHAT, reduce(api, stream))[0][1].text, 'text goes on');
+});
+
+test('a long answer comes in numbered chunks that join into the whole text, never splitting a surrogate pair', () => {
+  const { api } = load();
+  const text = 'a'.repeat(11999) + '😀' + 'b'.repeat(30000);
+  const events = api.answerEvents(CHAT, reduce(api, sse(announce('f1', 'assistant', 'final'), append(text), finish)));
+  assert.ok(events.length >= 4);
+  same(events.map(([, data]) => [data.part, data.parts]), events.map((_, i) => [i + 1, events.length]));
+  assert.equal(events.map(([, data]) => data.text).join(''), text);
+  for (const [, data] of events) assert.ok(data.text.length <= 12000);
+  assert.ok(events.every(([, data]) => !/[\ud800-\udbff]$/.test(data.text)));
+});
+
+const settle = async (events, name) => { for (let i = 0; i < 200 && !events.some(([n]) => n === name); i++) await new Promise(resolve => setTimeout(resolve, 5)); };
+
+test('the page script emits the answer before done when the stream ends normally', async () => {
+  const { events, context } = load(async () => new Response(SSE, { status: 200 }));
+  vm.runInContext("fetch('/backend-api/f/conversation', {method: 'POST'})", context);
+  await settle(events, 'done');
+  const names = events.map(([name]) => name);
+  assert.ok(names.indexOf('answer') > names.indexOf('conversation') && names.indexOf('answer') < names.indexOf('done'), names.join());
+  assert.equal(events.find(([name]) => name === 'answer')[1].complete, true);
+});
+
+test('after an aborted stream the turn-complete frame ends the turn and names the message', async () => {
+  const cut = lines(SSE).filter(line => !line.includes('[DONE]') && !line.includes('message_stream_complete')).join('\n');
+  let pulls = 0;
+  const body = new ReadableStream({ pull(controller) { if (pulls++ === 0) controller.enqueue(new TextEncoder().encode(cut + '\n')); else controller.error(new Error('aborted')); } });
+  const { events, context, sockets } = load(async () => ({ ok: true, status: 200, clone() { return this; }, body }));
+  vm.runInContext("new WebSocket('wss://ws.chatgpt.com/x')", context);
+  vm.runInContext("fetch('/backend-api/f/conversation', {method: 'POST'})", context);
+  await settle(events, 'stream_end');
+  const answer = events.find(([name]) => name === 'answer')[1];
+  assert.equal(answer.complete, true);
+  const frame = JSON.stringify([{ topic_id: 'conversations', payload: { type: 'conversation-turn-complete', payload: { conversation_id: CHAT, current_message_id: answer.messageId } } }]);
+  for (const listener of sockets[0].listeners) listener({ data: frame });
+  const done = events.find(([name]) => name === 'done')[1];
+  same([done.reason, done.currentMessageId], ['turn_complete', answer.messageId]);
+});
