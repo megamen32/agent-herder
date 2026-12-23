@@ -26,6 +26,8 @@ mod protocol;
 mod ring_turn;
 #[cfg(unix)]
 mod sessions;
+#[cfg(unix)]
+mod stream_rows;
 
 use crate::adapters::cdp::CdpTargetIdentity;
 pub use crate::domain::attachment::{
