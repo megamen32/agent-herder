@@ -40,8 +40,14 @@ pub(super) fn reuse(entry: &Entry, now_ms: u64, ring: Option<(&str, u64)>) -> bo
 /// Our own send into the chat (or anything else that changes it from here): the kept read no longer stands.
 pub(in crate::adapters::browser) fn forget(chat: &str) {
     if let Some(map) = LAST.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).as_mut() {
-        map.remove(chat);
+        map.remove(&key(chat, true));
+        map.remove(&key(chat, false));
     }
+}
+
+/// The two shapes of a status answer (the display one with the text, the sample one for the watchdog) are kept apart.
+pub(super) fn key(chat: &str, display: bool) -> String {
+    if display { format!("{chat}#display") } else { chat.to_owned() }
 }
 
 pub(super) fn recall(chat: &str) -> Option<Entry> {
@@ -106,10 +112,12 @@ mod tests {
 
     #[test]
     fn a_send_into_the_chat_drops_the_kept_read_at_once() {
-        remember("quiet-send", &idle(5), 10);
-        assert!(recall("quiet-send").is_some());
+        remember(&key("quiet-send", false), &idle(5), 10);
+        remember(&key("quiet-send", true), &idle(5), 10);
+        assert!(recall(&key("quiet-send", false)).is_some() && recall(&key("quiet-send", true)).is_some());
         forget("quiet-send");
-        assert!(recall("quiet-send").is_none(), "after our send the old idle must not be given");
+        assert!(recall(&key("quiet-send", false)).is_none() && recall(&key("quiet-send", true)).is_none(), "after our send the old idle must not be given");
+        assert_ne!(key("c", true), key("c", false), "the display answer and the sample are different answers");
         forget("quiet-never-kept");
     }
 

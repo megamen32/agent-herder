@@ -62,10 +62,11 @@ async fn observe_with(
     let mut sessions = sessions;
     let route = session_id(params).and_then(|session| super::Sessions::cached_route(config, session)).ok();
     let chat = route.as_deref().and_then(watchdog_id);
+    let quiet_key = chat.map(|chat| super::quiet_poll::key(chat, params["statusOnly"] == true));
     let now = chrono::Utc::now().timestamp_millis().max(0) as u64;
     // A chat whose turn ended and that the ring says nothing happened to since: the last real read answers, no claim.
     if let (Some(chat), Some(mcp), Some(browser)) = (chat, config.bezbrowser.clone(), config.browser_id.as_deref())
-        && let Some(entry) = super::quiet_poll::recall(chat)
+        && let Some(entry) = quiet_key.as_deref().and_then(super::quiet_poll::recall)
         && now.saturating_sub(entry.at_ms) < super::quiet_poll::QUIET_FOR_MS
         && super::quiet_poll::reuse(&entry, now, super::super::ring_turn::of(mcp, browser, chat).await)
     {
@@ -73,8 +74,8 @@ async fn observe_with(
     }
     let result = observe_inner(config, params, sessions.as_deref_mut()).await;
     let settled = super::stuck_turn::settle(config, params, chat, sessions, result, cooling).await;
-    if let (Some(chat), Ok(value)) = (chat, &settled) {
-        super::quiet_poll::remember(chat, value, now);
+    if let (Some(key), Ok(value)) = (quiet_key.as_deref(), &settled) {
+        super::quiet_poll::remember(key, value, now);
     }
     shape(settled, cooling)
 }
