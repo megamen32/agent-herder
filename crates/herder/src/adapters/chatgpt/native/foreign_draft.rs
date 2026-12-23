@@ -32,8 +32,28 @@ fn room(captured: &Value) -> Room {
     }
 }
 
-/// How long a draft may take to go back after the send is confirmed.
+/// What follows the clearing of the box.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Next {
+    /// The box is free: send again, then put this text back.
+    Send(Option<String>),
+    /// The page did not confirm the clearing. The text may already be gone: put it back and keep the refusal.
+    Refuse(Option<String>),
+}
+
+/// Pure: a person's text is carried by both outcomes, so that neither can lose it.
+fn next(plan: Room, cleared: bool) -> Next {
+    match (plan, cleared) {
+        (Room::Empty, _) | (Room::Drop, true) => Next::Send(None),
+        (Room::Move(text), true) => Next::Send(Some(text)),
+        (Room::Move(text), false) => Next::Refuse(Some(text)),
+        (Room::Drop | Room::Keep, _) => Next::Refuse(None),
+    }
+}
+
+/// How long a draft may take to go back.
 const RESTORE_WAIT: Duration = Duration::from_secs(8);
+const RESTORE_PAUSE: Duration = Duration::from_millis(500);
 
 impl ChatGptReader {
     /// One send. In an open conversation, text already in the box is no reason to refuse: herder's own
@@ -50,9 +70,14 @@ impl ChatGptReader {
         let mut sent = self.submit_guarded_with_attempt(conversation_id, text, attachments, recovery, request_key, None, None).await;
         let Some(id) = conversation_id else { return sent };
         let mut taken = None;
-        if matches!(sent, Err(Refused(Refusal::Draft))) && let Ok(room) = self.make_room(id, text).await {
-            taken = room;
-            sent = self.submit_guarded_with_attempt(conversation_id, text, attachments, recovery, request_key, None, None).await;
+        if matches!(sent, Err(Refused(Refusal::Draft))) {
+            match self.make_room(id, text).await {
+                Next::Send(draft) => {
+                    taken = draft;
+                    sent = self.submit_guarded_with_attempt(conversation_id, text, attachments, recovery, request_key, None, None).await;
+                }
+                Next::Refuse(draft) => taken = draft,
+            }
         }
         if matches!(sent, Err(Refused(Refusal::Fill | Refusal::Click))) { self.drop_leftover(id, text).await; }
         if let Some(draft) = taken { self.give_back(id, &draft, text).await; }
@@ -63,25 +88,23 @@ impl ChatGptReader {
         self.native("foreignDraft", json!({"id":id,"action":action,"text":text,"prior":prior})).await.unwrap_or(Value::Null)
     }
 
-    /// Empties the box of an open conversation. Err keeps the refusal; Ok carries a person's text to put back.
-    async fn make_room(&mut self, id: &str, prompt: &str) -> Result<Option<String>, ()> {
+    /// Empties the box of an open conversation.
+    async fn make_room(&mut self, id: &str, prompt: &str) -> Next {
         let nonce = RandomState::new().hash_one(()).to_string();
         let captured = self.draft_step(id, "capture", Some(prompt), Some(&nonce)).await;
         let plan = room(&captured);
         let cleared = match (&plan, captured["status"].as_str()) {
-            (Room::Empty, _) => return Ok(None),
+            (Room::Empty, _) => return next(plan, true),
             (Room::Keep, _) => {
                 diag::emit(&format!("chatgpt draft kept status={} reason={}", captured["status"], captured["reason"]));
-                return Err(());
+                return next(plan, false);
             }
             (_, Some("ask")) => self.draft_step(id, "discard", Some("unreadable"), Some(&nonce)).await,
             _ => self.draft_step(id, "clear", captured["text"].as_str(), Some(&nonce)).await,
         };
-        diag::emit(&format!("chatgpt draft in the box own={} cleared={}", plan == Room::Drop, cleared["status"] == "cleared"));
-        if cleared["status"] != "cleared" {
-            return Err(());
-        }
-        Ok(if let Room::Move(text) = plan { Some(text) } else { None })
+        let cleared = cleared["status"] == "cleared";
+        diag::emit(&format!("chatgpt draft in the box own={} cleared={cleared}", plan == Room::Drop));
+        next(plan, cleared)
     }
 
     /// Drops the text a refused send left in the box, so that it is neither sent by hand nor in the way later.
@@ -94,10 +117,16 @@ impl ChatGptReader {
         }
     }
 
-    /// Puts a person's text back. The send is already settled: a failure here is only a diagnostic line.
+    /// Puts a person's text back, again until the page confirms it (its box may be away for a moment). The send is
+    /// already settled: a failure here is only a diagnostic line.
     async fn give_back(&mut self, id: &str, text: &str, prompt: &str) {
-        let restored = timeout(RESTORE_WAIT, self.draft_step(id, "restore", Some(text), Some(prompt))).await;
-        diag::emit(&format!("chatgpt draft put back={}", restored.is_ok_and(|value| value["status"] == "restored")));
+        let restored = timeout(RESTORE_WAIT, async {
+            while self.draft_step(id, "restore", Some(text), Some(prompt)).await["status"] != "restored" {
+                tokio::time::sleep(RESTORE_PAUSE).await;
+            }
+        })
+        .await;
+        diag::emit(&format!("chatgpt draft put back={}", restored.is_ok()));
     }
 
     pub(crate) async fn foreign_draft(
@@ -132,6 +161,21 @@ mod tests {
         ];
         for (captured, expected) in cases {
             assert_eq!(room(&captured), expected, "{captured}");
+        }
+    }
+
+    #[test]
+    fn a_persons_text_is_put_back_whether_the_clearing_was_confirmed_or_not() {
+        let draft = || Room::Move("черновик".into());
+        for (plan, cleared, expected) in [
+            (Room::Empty, true, Next::Send(None)),
+            (Room::Drop, true, Next::Send(None)),
+            (Room::Drop, false, Next::Refuse(None)),
+            (draft(), true, Next::Send(Some("черновик".into()))),
+            (draft(), false, Next::Refuse(Some("черновик".into()))),
+            (Room::Keep, false, Next::Refuse(None)),
+        ] {
+            assert_eq!(next(plan.clone(), cleared), expected, "{plan:?} {cleared}");
         }
     }
 }

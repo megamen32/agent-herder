@@ -15,7 +15,7 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE / "chatgpt_stand"))
 from ahap_opencode_stand import RpcProcess, persist_evidence  # noqa: E402
-from bezbrowser_smoke import mutate  # noqa: E402
+from bezbrowser_smoke import mutate, owner_task  # noqa: E402
 from browser_adapter_smoke import exact  # noqa: E402
 from stand import CHATGPT, World, base_env, bridge_config, owner_profiles, wait_for  # noqa: E402
 
@@ -24,6 +24,13 @@ DRAFT = "черновик человека\nвторая строка"
 CASES = (("own leftover", LEFTOVER, LEFTOVER, ""), ("draft of a person", DRAFT, "Выполни шаг 3.", DRAFT))
 BOX = 'document.querySelector("#prompt-textarea")'
 READ = f'[...{BOX}.childNodes].map(node => node.textContent).join("\\n")'
+
+
+# The box goes away for a while the moment it is emptied, as when the page reloads its composer.
+BLINK = f"""(() => {{ const run = document.execCommand.bind(document); document.execCommand = (name, ...rest) => {{
+  const done = run(name, ...rest); if (name === "delete") {{ document.execCommand = run;
+    {BOX}.setAttribute("aria-disabled", "true"); setTimeout(() => {BOX}.removeAttribute("aria-disabled"), 3500); }}
+  return done; }}; }})()"""
 
 
 def typed(text):
@@ -58,7 +65,14 @@ def run(stack, bins, root):
                                         "request_key": f"case-{number}"})
         exact([row["text"] for row in world.rows("send")][number + 1:], [message], f"{name}: sent text")
         exact(wait_for(lambda: world.page(tab, READ) == after, 10), True, f"{name}: box after the send")
-    return {"cases": [name for name, *_ in CASES]}
+    # The box was emptied, but the page could not confirm it: nothing is sent, and the draft is not lost.
+    world.page(tab, BLINK)
+    before = len(world.rows("send"))
+    task, _ = owner_task(rpc, "deliver_message", {"session_ref": session, "mode": "start", "message": "Выполни шаг 4.",
+                                                  "request_key": "blink"})
+    exact(wait_for(lambda: world.page(tab, READ) == DRAFT, 15), True, "the draft is back after an unconfirmed clear")
+    exact(len(world.rows("send")), before, f"nothing was sent: {task['status']}")
+    return {"cases": [name for name, *_ in CASES] + ["unconfirmed clear"]}
 
 
 def main(run=run, about=__doc__):
