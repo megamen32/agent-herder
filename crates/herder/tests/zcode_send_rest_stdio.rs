@@ -70,12 +70,13 @@ fn a_sync_send_reports_the_native_turn_and_user_message() {
         &fixture.server_root(),
         Scenario { turn_event: Some("turn.started"), ..Scenario::default() },
     );
-    add_user_message(&fixture, FREE, "s1");
+    // The native command is the normalized automation id; the user message is anchored to it.
+    add_user_message(&fixture, FREE, "agent-herder:auto:s1");
     let (_, replies) = run_writer(&fixture, &[send_request(FREE, json!({"inputId": "s1", "message": "hi"}))]);
     let reply = &replies[0]["result"];
     assert_eq!(reply["ok"], true, "{}", replies[0]);
     assert_eq!(reply["turnId"], "turn-1", "{}", replies[0]);
-    assert_eq!(reply["nativeInputMessageId"], "msg-s1", "{}", replies[0]);
+    assert_eq!(reply["nativeInputMessageId"], "msg-agent-herder:auto:s1", "{}", replies[0]);
     assert_eq!(fake.prompts(), 1);
     assert!(fixture.journal().pending.is_none());
 }

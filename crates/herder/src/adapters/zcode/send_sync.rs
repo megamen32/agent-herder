@@ -16,8 +16,10 @@ mod tests;
 
 const SERVICE: &str = "zcode-agent";
 const IO: Duration = Duration::from_secs(5);
-/// TS `turnStartTimeoutMs` default: how long an admitted input may wait for its turn.
-const TURN_START_TIMEOUT: Duration = Duration::from_secs(30);
+/// Budget of the turn wait, counted from the start of the synchronous send. It stays inside the
+/// 30 s external RPC deadline: a wait that outlived it would kill the runner before the admission
+/// is journaled, and the input would stay pending. TS allows 30 s; the RPC bounds it here.
+const TURN_START_BUDGET: Duration = Duration::from_secs(15);
 const TURN_POLL: Duration = Duration::from_millis(250);
 
 pub const PENDING_PERMISSION: &str = "ZCode ожидает вашего разрешения. Ответьте на запрос в этой сессии, затем продолжите работу.";
@@ -208,10 +210,11 @@ pub async fn send_and_await<T: SyncTransport>(
     if let Some(refusal) = admit_gate(gate) {
         return Outcome::Refused(refusal);
     }
+    let deadline = tokio::time::Instant::now() + TURN_START_BUDGET;
     let baseline = event_baseline(transport, workspace, session).await;
     match send(transport, gate, held_now, workspace, session, input_id, content).await {
         Outcome::Admitted(admitted) => {
-            match await_turn(transport, workspace, session, input_id, baseline).await {
+            match await_turn(transport, workspace, session, input_id, baseline, deadline).await {
                 TurnStart::Started(turn) => Outcome::Admitted(Admitted {
                     turn_id: turn.or(admitted.turn_id.clone()),
                     ..admitted
@@ -246,8 +249,8 @@ async fn await_turn<T: SyncTransport>(
     session: &str,
     input_id: &str,
     baseline: Option<u64>,
+    deadline: tokio::time::Instant,
 ) -> TurnStart {
-    let deadline = tokio::time::Instant::now() + TURN_START_TIMEOUT;
     loop {
         let mut args = workspace.as_object().cloned().unwrap_or_default();
         args.insert("sessionId".into(), json!(session));

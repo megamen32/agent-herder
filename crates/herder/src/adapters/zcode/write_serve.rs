@@ -333,7 +333,8 @@ impl Writes {
         let _ = rt.block_on(conn.close());
         match (settled.is_ok(), result) {
             (true, Some(outcome)) => {
-                sync_reply(outcome, input, send_sync::native::user_message(&self.native, session, input))
+                // The native command is the normalized one that `sendPrompt` carried.
+                sync_reply(outcome, input, send_sync::native::user_message(&self.native, session, command))
             }
             (false, Some(_)) => Err(UNKNOWN),
             (_, None) => Err(DENIED),
