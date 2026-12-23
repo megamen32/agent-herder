@@ -115,7 +115,7 @@ async fn full_profile_fails_open_by_evicting_the_oldest_read_tab_or_asking() {
                 }
             }
             if tool == "browser_tabs" && args["action"] == "list" {
-                let tabs: Vec<_> = (1..=super::super::tab_capacity::LIMIT as u64).filter(|id| *id != 7 || self.0.3.load(Ordering::SeqCst)==0)
+                let tabs: Vec<_> = (1..=super::super::tab_open::HARD_CEILING as u64).filter(|id| *id != 7 || self.0.3.load(Ordering::SeqCst)==0)
                     .map(|id| json!({"tabId":id,"leased":id==7 && self.2.load(Ordering::SeqCst),"windowId":1,"url":format!("https://chatgpt.com/c/c0010000-0000-4000-8000-{id:012}")})).collect();
                 return Ok(json!({"tabs":tabs,"leases":[]}));
             }

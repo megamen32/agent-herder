@@ -15,7 +15,7 @@ struct Full(Arc<Browser>);
 impl BrowserMcp for Full {
     fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
         if tool == "browser_tabs" && args["action"] == "list" {
-            let tabs: Vec<_> = (1..=super::super::tab_capacity::LIMIT as u64)
+            let tabs: Vec<_> = (1..=super::super::tab_open::HARD_CEILING as u64)
                 .filter(|id| *id != 7 || self.0.3.load(Ordering::SeqCst) == 0)
                 .map(|id| {
                     let url = if id == 7 { DOT_URL.to_owned() } else { format!("https://chatgpt.com/c/c0010000-0000-4000-8000-{id:012}") };

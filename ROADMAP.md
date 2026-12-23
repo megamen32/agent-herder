@@ -212,3 +212,6 @@
 ### Изоляция теста role_chats (23.12)
 - `workflows::autopilot::role_chats::tests::autopilot_role_chats_sent_draft_route_is_the_chat_the_autopilot_holds` стабильно красный локально в рабочих деревьях на server-100 (route_of_draft возвращает None), в CI зелёный. Вероятно зависит от окружения разработчика (HOME / каталоги draft-хранилища). Воспроизвести, изолировать tempdir-ом.
 
+
+- Tab labels and the lanes of a runner (found 2026-12-23 on pro100): read tabs (`with_opened_tab`) and tabs opened to send into a chat nobody has open (`open_chat_tab`) are created without a route label, so a runner that dies between "open" and "close" leaves them for good; they count only toward the ceiling now. Give them a label (kind read) at creation, make the label principal the same for the main and the `-quick` lane of one profile, and let a restarted runner close its own unleased orphans. Nothing unlabeled is closed automatically.
+- A create that fails before the message is sent must answer `not_submitted` with a reason, never `outcome_unknown` (pro100 at the tab limit answered `outcome_unknown` in 4-6 s). The `chatgpt rpc method=… error=…` line in native-diag shows which step it is; add a stand test at that step.
