@@ -2,14 +2,15 @@
 
 use super::resolver::*;
 use super::types::*;
+use crate::mcp::catalog_watch;
 use rmcp::{
     ErrorData, RoleServer, ServerHandler,
     model::{
         CallToolRequestParams, CallToolResponse, CallToolResult, CreateTaskResult, GetTaskParams,
         GetTaskResult, ListToolsResult, PaginatedRequestParams, ProtocolVersion,
-        ServerCapabilities, ServerConfig, Tool,
+        ServerCapabilities, ServerConfig, SubscriptionFilter, Tool,
     },
-    service::RequestContext,
+    service::{RequestContext, SubscriptionContext},
 };
 use serde_json::{Value, json};
 use std::borrow::Cow;
@@ -17,11 +18,16 @@ use std::borrow::Cow;
 impl ServerHandler for ScopedTaskServer {
     fn get_info(&self) -> ServerConfig {
         let mut info = self.inner.get_info();
-        info.capabilities = ServerCapabilities::builder()
-            .enable_tools()
-            .enable_tasks()
-            .build();
+        info.capabilities = catalog_watch::announce(
+            ServerCapabilities::builder().enable_tools().enable_tasks().build(),
+        );
         info
+    }
+    fn accepted_subscription_filter(&self, _: &SubscriptionFilter) -> Option<SubscriptionFilter> {
+        catalog_watch::accepted()
+    }
+    async fn listen(&self, subscription: SubscriptionContext) -> Result<(), ErrorData> {
+        catalog_watch::listen(subscription).await
     }
     fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
         self.inner.supported_protocol_versions()

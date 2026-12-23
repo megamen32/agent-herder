@@ -1,4 +1,6 @@
 use super::*;
+use herder::mcp::catalog_watch;
+use rmcp::{model::SubscriptionFilter, service::SubscriptionContext};
 
 impl ServerHandler for MultiOwner {
     fn get_tool(&self, name: &str) -> Option<rmcp::model::Tool> {
@@ -6,6 +8,12 @@ impl ServerHandler for MultiOwner {
     }
     fn get_info(&self) -> ServerConfig {
         self.primary().server.get_info()
+    }
+    fn accepted_subscription_filter(&self, _: &SubscriptionFilter) -> Option<SubscriptionFilter> {
+        catalog_watch::accepted()
+    }
+    async fn listen(&self, subscription: SubscriptionContext) -> Result<(), ErrorData> {
+        catalog_watch::listen(subscription).await
     }
     fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
         self.primary().server.supported_protocol_versions()

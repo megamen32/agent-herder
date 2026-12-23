@@ -1,6 +1,6 @@
 //! Serve one protected native owner profile over HTTP.
 use axum::{
-    Router,
+    Extension, Router,
     extract::Request,
     http::{StatusCode, header},
     middleware::{self, Next},
@@ -26,6 +26,8 @@ mod preflight;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod production;
 use herder_http::fleet_api;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use herder::mcp::catalog_watch::Closing;
 #[cfg(unix)]
 mod meshd_service;
 use rmcp::ServerHandler;
@@ -562,6 +564,8 @@ async fn serve_http<H: ServerHandler + 'static>(
         Some(store) => protected.merge(herder_http::mailbox::router(store)),
         None => protected,
     };
+    // Clients that watch the tool list keep a request open: it ends with the signal.
+    let (close, closing) = tokio::sync::watch::channel(false);
     let app = protected
         .merge(oauth.routes())
         .merge(hooks::router(hooks::HookState {
@@ -573,8 +577,13 @@ async fn serve_http<H: ServerHandler + 'static>(
                 .transpose()?
                 .map(Arc::new),
         }))
+        .layer(Extension(Closing(closing)))
         .layer(middleware::from_fn(auth_trace::request_id));
     let shutdown = production::shutdown(ownership.enabled())?;
+    let shutdown = async move {
+        shutdown.await;
+        let _ = close.send(true);
+    };
     ownership.activate()?;
     #[cfg(unix)]
     if let Some(store) = mailbox {
