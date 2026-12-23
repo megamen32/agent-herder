@@ -10,6 +10,7 @@ mod error;
 mod methods;
 mod model;
 mod options;
+mod outcome_line;
 mod request;
 mod retry;
 mod runner;

@@ -41,7 +41,11 @@ impl Dispatcher for Runner {
         busy_read(config, method, params)
     }
     async fn dispatch(&mut self, method: &str, params: &Value) -> Result<Value, RpcError> {
-        Runner::dispatch(self, method, params).await
+        let result = Runner::dispatch(self, method, params).await;
+        if let Some(line) = super::outcome_line::of(method, &result) {
+            crate::adapters::chatgpt::diag_emit(&line);
+        }
+        result
     }
     async fn tab_ask(&self, id: &Value) -> Value {
         Runner::tab_ask(self, id).await

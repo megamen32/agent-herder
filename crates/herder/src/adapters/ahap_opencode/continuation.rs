@@ -36,6 +36,24 @@ pub(super) fn chatgpt_cold_openable(value: &Value, harness: &str) -> bool {
         && value.pointer("/meta/noOpenTab").and_then(Value::as_bool) == Some(true)
 }
 
+/// The status of a browser chat that could not be read (the runner's own pause between reads, a stalled read):
+/// the same answer as for a chat without an open tab, so a queued send stays possible. The runner's preflight
+/// on the page still refuses a chat whose turn is running; no idle state is guessed.
+pub(super) fn unreadable_chatgpt_status(harness: &str, id: &str) -> Option<Value> {
+    (harness == "chatgpt").then(|| serde_json::json!({"id": id, "harness": harness, "status": "unknown", "meta": {"noOpenTab": true, "statusUnreadable": true}}))
+}
+
+#[test]
+fn only_a_browser_chat_is_opened_without_its_status() {
+    for (harness, opens) in [("chatgpt", true), ("opencode", false), ("zcode", false), ("zai", false)] {
+        let value = unreadable_chatgpt_status(harness, "c");
+        assert_eq!(value.is_some(), opens, "{harness}");
+        if let Some(value) = value {
+            assert!(chatgpt_cold_openable(&value, harness));
+        }
+    }
+}
+
 #[test]
 fn table_only_a_closed_chatgpt_chat_is_cold_openable() {
     use serde_json::json;
