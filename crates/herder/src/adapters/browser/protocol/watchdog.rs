@@ -67,8 +67,7 @@ async fn observe_with(
     if let (Some(chat), Some(mcp), Some(browser)) = (chat, config.bezbrowser.clone(), config.browser_id.as_deref())
         && let Some(entry) = super::quiet_poll::recall(chat)
         && now.saturating_sub(entry.at_ms) < super::quiet_poll::QUIET_FOR_MS
-        && let Some(ring) = super::super::ring_turn::of(mcp, browser, chat).await
-        && super::quiet_poll::reuse(&entry, now, Some((ring.0, ring.1)))
+        && super::quiet_poll::reuse(&entry, now, super::super::ring_turn::of(mcp, browser, chat).await)
     {
         return Ok(entry.value);
     }

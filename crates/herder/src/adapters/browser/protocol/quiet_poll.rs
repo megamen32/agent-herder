@@ -15,15 +15,33 @@ pub(super) struct Entry {
 
 static LAST: Mutex<Option<HashMap<String, Entry>>> = Mutex::new(None);
 
-/// Pure: a settled read worth keeping: idle, its turn ended, and the time of that end is known.
+/// Pure: a settled read worth keeping: idle, and either its turn ended at a known time, or the ring knows nothing of the chat.
+/// The silence of the ring proves little (a tab without the script, events lost), so such a read stands only for the hard
+/// limit of `QUIET_FOR_MS`, and a send of ours drops it at once (`forget`).
 pub(super) fn storable(value: &Value) -> bool {
-    value["status"] == "idle" && value["turn"] == "ended" && value["turn_at_ms"].as_u64().is_some() && value.get("cacheMiss").is_none()
+    let ended = value["turn"] == "ended" && value["turn_at_ms"].as_u64().is_some();
+    value["status"] == "idle" && value.get("cacheMiss").is_none() && (ended || value.get("turn").is_none_or(Value::is_null))
 }
 
 /// Pure: the kept read still stands for a poll now: young enough, and the ring's latest word on the chat is still the same
 /// end of turn (nothing newer happened).
 pub(super) fn reuse(entry: &Entry, now_ms: u64, ring: Option<(&str, u64)>) -> bool {
-    now_ms.saturating_sub(entry.at_ms) < QUIET_FOR_MS && ring.is_some_and(|(label, at)| label == "ended" && entry.value["turn_at_ms"].as_u64() == Some(at))
+    if now_ms.saturating_sub(entry.at_ms) >= QUIET_FOR_MS {
+        return false;
+    }
+    match (entry.value["turn_at_ms"].as_u64(), ring) {
+        (Some(kept), Some((label, at))) => label == "ended" && kept == at,
+        // Kept with no word of the ring about the chat: it stands while the ring still has none.
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// Our own send into the chat (or anything else that changes it from here): the kept read no longer stands.
+pub(in crate::adapters::browser) fn forget(chat: &str) {
+    if let Some(map) = LAST.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).as_mut() {
+        map.remove(chat);
+    }
 }
 
 pub(super) fn recall(chat: &str) -> Option<Entry> {
@@ -54,6 +72,7 @@ mod tests {
         for (value, expected) in [
             (idle(5), true),
             (json!({"status": "idle", "turn": "ended"}), false),
+            (json!({"status": "idle", "assistant": "x"}), true),
             (json!({"status": "running", "turn": "running", "turn_at_ms": 5}), false),
             (json!({"status": "unknown", "cacheMiss": "no_mounted_tab", "turn": "ended", "turn_at_ms": 5}), false),
             (json!({"status": "idle", "turn": "ended", "turn_at_ms": 5, "cacheMiss": "x"}), false),
@@ -74,6 +93,24 @@ mod tests {
         ] {
             assert_eq!(reuse(&entry, now, ring), expected, "{now} {ring:?}");
         }
+    }
+
+    #[test]
+    fn a_kept_read_of_a_chat_the_ring_never_mentioned_stands_while_the_ring_stays_silent_and_for_thirty_seconds_at_most() {
+        let entry = Entry { value: json!({"id": "c", "status": "idle", "assistant": "x"}), at_ms: 1_000 };
+        assert!(reuse(&entry, 2_000, None));
+        assert!(!reuse(&entry, 2_000, Some(("running", 1_900))), "the chat had a turn since");
+        assert!(!reuse(&entry, 2_000, Some(("ended", 1_900))), "the chat had a turn since");
+        assert!(!reuse(&entry, 1_000 + QUIET_FOR_MS, None), "a human in a tab without the script shows within the limit");
+    }
+
+    #[test]
+    fn a_send_into_the_chat_drops_the_kept_read_at_once() {
+        remember("quiet-send", &idle(5), 10);
+        assert!(recall("quiet-send").is_some());
+        forget("quiet-send");
+        assert!(recall("quiet-send").is_none(), "after our send the old idle must not be given");
+        forget("quiet-never-kept");
     }
 
     #[test]

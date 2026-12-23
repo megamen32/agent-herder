@@ -186,6 +186,8 @@ impl Sessions {
             }
         };
         completed::invalidate(config, remote).map_err(|_| BeforeSend)?;
+        // A status poll must not hand out the idle read that was kept before this send.
+        super::super::protocol::quiet_poll::forget(remote);
         let sent_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
         writer.set_model(model);
         let submitted = writer.submit(Some(remote), text, files, recovery, input).await;
