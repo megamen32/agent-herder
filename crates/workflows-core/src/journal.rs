@@ -198,7 +198,6 @@ pub fn stamp_journal(journal: &mut Journal, call: &PendingCall, value: JournalVa
 mod tests {
     use super::*;
     use crate::exec_receipt::PreparedExec;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn durable_variants_round_trip_and_sequence() {

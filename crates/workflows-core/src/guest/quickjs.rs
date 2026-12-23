@@ -1,48 +1,17 @@
-use super::super::*;
-use super::prelude::PRELUDE;
-use workflows_core::reducer::{Call, ReplayState};
+use super::{PRELUDE, ReplayControls, ReplayInput};
+use crate::digest::digest;
+use crate::model::StepResult;
+use crate::reducer::{Call, ReplayState, finish};
 use rquickjs::{Context, Runtime, Value as JsValue, function::Func};
+use serde_json::Value;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
-/// One replay step: `args` is what `main` receives; a missing journal entry suspends the step.
-pub fn run_step(source: &str, journal: &Journal, args: &Value) -> StepResult {
-    run_step_with_ask_keys(source, journal, args, true)
-}
-
-pub(in crate::workflows) fn run_step_with_ask_keys(
-    source: &str,
-    journal: &Journal,
-    args: &Value,
-    stable_ask_keys: bool,
-) -> StepResult {
-    run_step_interruptible(
-        source,
-        journal,
-        args,
-        stable_ask_keys,
-        Arc::new(AtomicBool::new(false)),
-        None,
-        None,
-        #[cfg(test)]
-        None,
-    )
-}
-pub(in crate::workflows) fn run_step_interruptible(
-    source: &str,
-    journal: &Journal,
-    args: &Value,
-    stable_ask_keys: bool,
-    cancelled: Arc<AtomicBool>,
-    cpu: Option<(u64, Arc<AtomicU64>)>,
-    native_loader: Option<native_exec::ReplayLoader>,
-    #[cfg(test)] synchronous_test_gate: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
-) -> StepResult {
-    run_replay(ReplayInput { source, journal, args, stable_ask_keys }, ReplayControls { cancelled, cpu, native_loader, #[cfg(test)] synchronous_test_gate })
-}
-struct ReplayInput<'a> { source: &'a str, journal: &'a Journal, args: &'a Value, stable_ask_keys: bool }
-struct ReplayControls { cancelled: Arc<AtomicBool>, cpu: Option<(u64, Arc<AtomicU64>)>, native_loader: Option<native_exec::ReplayLoader>, #[cfg(test)] synchronous_test_gate: Option<Arc<dyn Fn() -> bool + Send + Sync>> }
-fn run_replay(input: ReplayInput<'_>, controls: ReplayControls) -> StepResult {
-    let ReplayInput { source, journal, args, stable_ask_keys } = input;
-    let ReplayControls { cancelled, cpu, native_loader, #[cfg(test)] synchronous_test_gate } = controls;
+/// One replay step: runs `main(args)` against the journal; a missing entry suspends the step.
+pub fn run_replay(input: ReplayInput<'_>, controls: ReplayControls) -> StepResult {
+    let ReplayInput { source, journal, args, stable_ask_keys, tool_owners } = input;
+    let ReplayControls { cancelled, cpu, native_loader, synchronous_test_gate } = controls;
     let runtime = match Runtime::new() {
         Ok(runtime) => runtime,
         Err(error) => return StepResult::Failed(error.to_string()),
@@ -92,7 +61,6 @@ fn run_replay(input: ReplayInput<'_>, controls: ReplayControls) -> StepResult {
     });
 
     let result = context.with(|ctx| {
-        #[cfg(test)]
         if let Some(gate) = synchronous_test_gate {
             ctx.globals()
                 .set("__testGate", Func::from(move || gate()))
@@ -127,7 +95,7 @@ fn run_replay(input: ReplayInput<'_>, controls: ReplayControls) -> StepResult {
         };
         ctx.eval::<(), _>(format!(
             "{}\n{{\n{}\nglobalThis.__args = {args_literal};\n{}\n}}",
-            PRELUDE.replace("__TOOL_OWNERS__", &serde_json::json!(crate::adapters::profiles::TOOL_OWNERS).to_string()),
+            PRELUDE.replace("__TOOL_OWNERS__", &serde_json::json!(tool_owners).to_string()),
             source,
             r#"
 globalThis.__result = undefined;
@@ -182,5 +150,5 @@ if (typeof limits !== "undefined" && limits && Number.isSafeInteger(limits.cpuMs
     let pending = if matches!(result, Ok((None, None))) {
         state.lock().expect("workflow host state is not poisoned").pending().to_vec()
     } else { Vec::new() };
-    workflows_core::reducer::finish(result, pending)
+    finish(result, pending)
 }

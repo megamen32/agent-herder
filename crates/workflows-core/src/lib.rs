@@ -21,3 +21,5 @@ pub mod graph;
 pub mod schedule;
 pub mod state_write;
 pub mod reducer;
+#[cfg(feature = "quickjs")]
+pub mod guest;

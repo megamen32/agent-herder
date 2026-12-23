@@ -34,7 +34,7 @@ name = "herder_zcode_ahap"
 path = "src/bin/herder_zcode_ahap.rs"
 
 [dependencies]
-workflows-core = { path = "../workflows-core" }
+workflows-core = { path = "../workflows-core", features = ["quickjs"] }
 chrono = { version = "0.4.45", default-features = false, features = ["std"] }
 base64 = "0.22"
 libc = "0.2"
@@ -42,7 +42,6 @@ futures-util = { version = "0.3", features = ["sink"] }
 http = "1"
 tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "handshake"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
-rquickjs = { version = "0.15", default-features = true }
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 regex = "1"
 rusqlite = { version = "0.39", features = ["cache", "fallible_uint", "bundled", "functions", "hooks"] }

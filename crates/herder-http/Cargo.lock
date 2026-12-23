@@ -613,7 +613,6 @@ dependencies = [
  "regex",
  "reqwest",
  "rmcp",
- "rquickjs",
  "rusqlite",
  "schemars",
  "serde",
@@ -2697,6 +2696,7 @@ name = "workflows-core"
 version = "0.0.0"
 dependencies = [
  "chrono",
+ "rquickjs",
  "schemars",
  "serde",
  "serde_json",
