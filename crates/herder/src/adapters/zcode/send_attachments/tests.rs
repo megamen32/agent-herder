@@ -45,3 +45,12 @@ fn an_envelope_without_payload_object_is_refused() {
         Err(Error::NoPayload)
     );
 }
+
+#[test]
+fn each_refusal_names_what_is_wrong() {
+    use super::{Error, refusal_reason};
+    use crate::adapters::zcode::send_plan::Fault;
+    assert!(refusal_reason(&Error::Images(Fault::Attachment(2))).contains("Вложение 2"));
+    assert!(refusal_reason(&Error::Images(Fault::NotAList)).contains("списком"));
+    assert!(refusal_reason(&Error::NoPayload).contains("payload"));
+}

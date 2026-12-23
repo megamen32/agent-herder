@@ -14,6 +14,17 @@ pub enum Error {
     NoPayload,
 }
 
+/// The refusal text of a rejected attachment list. Each reason names what is wrong.
+pub fn refusal_reason(error: &Error) -> String {
+    match error {
+        Error::Images(Fault::Attachment(index)) => {
+            format!("Вложение {index} не содержит путь к файлу: команда не отправлена.")
+        }
+        Error::Images(Fault::NotAList) => "Вложения должны быть списком: команда не отправлена.".to_owned(),
+        Error::NoPayload => "Конверт ZCode не содержит payload для вложений: команда не отправлена.".to_owned(),
+    }
+}
+
 /// Adds `payload.attachments` when `images` holds at least one entry. Empty or absent
 /// images leave the envelope untouched.
 pub fn with_attachments(mut envelope: Value, images: &Value) -> Result<Value, Error> {

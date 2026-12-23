@@ -48,6 +48,8 @@ pub struct Scenario {
     pub cold_draft: bool,
     /// The n-th (1-based) `readSession` of any kind answers with a remote error.
     pub refuse_read_any_at: Option<usize>,
+    /// The native turn event that `readSessionEvents` reports for the last sync prompt.
+    pub turn_event: Option<&'static str>,
 }
 
 #[derive(Default)]
@@ -58,6 +60,7 @@ struct Counters {
     subscribes: AtomicUsize,
     sends: AtomicUsize,
     creates: AtomicUsize,
+    prompts: AtomicUsize,
     sent: Mutex<Vec<Value>>,
 }
 
@@ -66,6 +69,8 @@ struct Shared {
     counters: Arc<Counters>,
     /// `(loaded, draft)` of the one session the fake knows about.
     state: Mutex<(bool, bool)>,
+    /// The `inputId` of the last synchronous prompt, which the turn event names.
+    last_input: Mutex<String>,
 }
 
 /// Handle of a running fake. Counters are read by the tests after the binary exits.
@@ -94,6 +99,7 @@ impl Fake {
             scenario,
             counters: counters.clone(),
             state: Mutex::new((!scenario.cold, scenario.cold_draft)),
+            last_input: Mutex::new(String::new()),
         });
         std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
@@ -126,6 +132,10 @@ impl Fake {
     pub fn sends(&self) -> usize {
         self.counters.sends.load(Ordering::SeqCst)
     }
+    pub fn prompts(&self) -> usize {
+        self.counters.prompts.load(Ordering::SeqCst)
+    }
+
     pub fn creates(&self) -> usize {
         self.counters.creates.load(Ordering::SeqCst)
     }
@@ -349,6 +359,21 @@ fn answer(shared: &Shared, method: &str, args: &Value) -> Answer {
             ok(json!({"commandId": envelope["commandId"], "status": "accepted",
                 "result": {"type": "inputAccepted", "inputId": envelope["commandId"],
                     "delivery": envelope["payload"]["requestedDelivery"]}}))
+        }
+        "sendPrompt" => {
+            counters.prompts.fetch_add(1, Ordering::SeqCst);
+            *shared.last_input.lock().unwrap() = args["inputId"].as_str().unwrap_or_default().to_owned();
+            ok(json!({"accepted": true, "sessionId": session, "turnId": "turn-1"}))
+        }
+        "readSessionEvents" => {
+            let input = shared.last_input.lock().unwrap().clone();
+            let events: Vec<Value> = shared
+                .scenario
+                .turn_event
+                .map(|kind| json!({"type": kind, "turnId": "turn-1", "payload": {"inputId": input}}))
+                .into_iter()
+                .collect();
+            ok(json!({"events": events}))
         }
         "createSession" => {
             counters.creates.fetch_add(1, Ordering::SeqCst);

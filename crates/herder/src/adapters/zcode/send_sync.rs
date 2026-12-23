@@ -4,14 +4,21 @@
 //! `SyncTransport` seam, so the orchestration is tested without a socket.
 use super::connection::{ZcodeConnection, ZcodeConnectionError};
 use super::send_plan::{self, Admitted, AckFault, Request, Route, SyncFailure};
+use crate::adapters::zcode::admission;
 use serde_json::{Value, json};
 use std::time::Duration;
+use turn::TurnStart;
 
+pub mod native;
+pub mod turn;
 #[cfg(test)]
 mod tests;
 
 const SERVICE: &str = "zcode-agent";
 const IO: Duration = Duration::from_secs(5);
+/// TS `turnStartTimeoutMs` default: how long an admitted input may wait for its turn.
+const TURN_START_TIMEOUT: Duration = Duration::from_secs(30);
+const TURN_POLL: Duration = Duration::from_millis(250);
 
 pub const PENDING_PERMISSION: &str = "ZCode ожидает вашего разрешения. Ответьте на запрос в этой сессии, затем продолжите работу.";
 pub const HELD_REFUSAL: &str = "Чат явно остановлен; автоматическая отправка запрещена.";
@@ -19,6 +26,8 @@ pub const NOT_ACKNOWLEDGED: &str = "ZCode sendPrompt did not acknowledge prompt 
 pub const OTHER_SESSION: &str = "ZCode sendPrompt acknowledged a different session";
 pub const OUTCOME_UNKNOWN: &str = "UNKNOWN: ZCode sendPrompt outcome is unknown; do not retry";
 pub const RESUME_REJECTED: &str = "ZCode resumeSession did not confirm the session";
+pub const TURN_FAILED: &str =
+    "ZCode turn failed after the input was admitted; do not send it again.";
 
 /// Narrow seam: production binds it to the native connection, tests bind a fake.
 #[allow(async_fn_in_trait)]
@@ -62,6 +71,10 @@ pub enum Step {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     Admitted(Admitted),
+    /// Admitted, and the native turn failed afterwards: reported, never sent again.
+    TurnFailed(String),
+    /// Admitted, and the turn did not start before the deadline: still admitted.
+    Pending(Admitted),
     Refused(String),
     Failed(String),
 }
@@ -177,6 +190,84 @@ pub async fn send<T: SyncTransport>(
         Step::Admitted(admitted) => Outcome::Admitted(admitted),
         Step::Fail(message) => Outcome::Failed(message),
         Step::Resume => Outcome::Failed(RESUME_REJECTED.into()),
+    }
+}
+
+/// The synchronous send as TS `sendMessage` runs it: the gated prompt, then the wait for the
+/// admitted input's native turn. The gate and the prompt are `send`; this adds the baseline read
+/// before the prompt and the turn wait after it, so `send` keeps its exact call sequence.
+pub async fn send_and_await<T: SyncTransport>(
+    transport: &mut T,
+    gate: &Gate<'_>,
+    held_now: &dyn Fn(&str) -> bool,
+    workspace: &Value,
+    session: &str,
+    input_id: &str,
+    content: &str,
+) -> Outcome {
+    if let Some(refusal) = admit_gate(gate) {
+        return Outcome::Refused(refusal);
+    }
+    let baseline = event_baseline(transport, workspace, session).await;
+    match send(transport, gate, held_now, workspace, session, input_id, content).await {
+        Outcome::Admitted(admitted) => {
+            match await_turn(transport, workspace, session, input_id, baseline).await {
+                TurnStart::Started(turn) => Outcome::Admitted(Admitted {
+                    turn_id: turn.or(admitted.turn_id.clone()),
+                    ..admitted
+                }),
+                TurnStart::Failed => Outcome::TurnFailed(TURN_FAILED.into()),
+                TurnStart::Pending => Outcome::Pending(admitted),
+            }
+        }
+        other => other,
+    }
+}
+
+/// The runtime's event sequence before the prompt (TS `baseline.runtime.eventSeq`). An unreadable
+/// session leaves no baseline, and the events are then read from the start of the window.
+async fn event_baseline<T: SyncTransport>(transport: &mut T, workspace: &Value, session: &str) -> Option<u64> {
+    let mut args = workspace.as_object().cloned().unwrap_or_default();
+    args.insert("sessionId".into(), json!(session));
+    args.insert("runtimePolicy".into(), json!("existing-only"));
+    args.insert("messageLimit".into(), json!(1));
+    let payload = transport
+        .call(SERVICE, "readSession", json!([Value::Object(args)]))
+        .await
+        .ok()?;
+    payload.pointer("/runtime/eventSeq").and_then(Value::as_u64)
+}
+
+/// Polls the events after the baseline until this input's turn starts, fails, or the deadline
+/// passes. A read error is not a decision: the poll goes on until the deadline.
+async fn await_turn<T: SyncTransport>(
+    transport: &mut T,
+    workspace: &Value,
+    session: &str,
+    input_id: &str,
+    baseline: Option<u64>,
+) -> TurnStart {
+    let deadline = tokio::time::Instant::now() + TURN_START_TIMEOUT;
+    loop {
+        let mut args = workspace.as_object().cloned().unwrap_or_default();
+        args.insert("sessionId".into(), json!(session));
+        args.insert("limit".into(), json!(200));
+        if let Some(seq) = baseline {
+            args.insert("afterSeq".into(), json!(seq));
+        }
+        if let Ok(payload) = transport
+            .call(SERVICE, "readSessionEvents", json!([Value::Object(args)]))
+            .await
+        {
+            let decided = turn::decide(&admission::events(&payload), input_id);
+            if decided != TurnStart::Pending {
+                return decided;
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return TurnStart::Pending;
+        }
+        tokio::time::sleep(TURN_POLL).await;
     }
 }
 
