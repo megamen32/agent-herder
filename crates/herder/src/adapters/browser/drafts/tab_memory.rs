@@ -19,6 +19,11 @@ fn update_entries(mut entries: BTreeMap<String, u64>, route: &str, tab: u64) -> 
     entries
 }
 
+/// Pure: a record names `tab` unless it only notes that the tab was evicted (closed).
+fn holds_in(entries: &BTreeMap<String, u64>, tab: u64) -> bool {
+    entries.iter().any(|(route, id)| *id == tab && !route.starts_with("evicted:"))
+}
+
 impl TabMemory {
     pub(super) fn new(home: &Path, account: &str, binding: String) -> Self {
         Self { dir: home.join(".local/state/agent-herder/browser-chat-drafts/chatgpt").join(account), binding }
@@ -53,6 +58,12 @@ impl TabMemory {
         self.read()
     }
 
+    /// Whether herder's own record names this tab (an anchor, a draft's working tab, a read tab, a conversation tab).
+    /// A tab found by id and not named here is not known to be ours.
+    pub(super) fn holds(&self, tab: u64) -> bool {
+        self.snapshot().map(|entries| holds_in(&entries, tab)).unwrap_or(false)
+    }
+
     pub(super) fn remembered_tab(&self, route: &str) -> io::Result<Option<u64>> {
         Ok(self.snapshot()?.get(route).copied())
     }
@@ -85,6 +96,15 @@ impl TabMemory {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_tab_is_ours_when_a_record_names_it_and_does_not_only_say_it_was_closed() {
+        let entries: std::collections::BTreeMap<String, u64> = [("anchor", 1), ("draft:a", 2), ("readtab:3", 3), ("evicted:chat", 4), ("idle:c:x", 5)]
+            .into_iter().map(|(route, tab)| (route.to_owned(), tab)).collect();
+        for (tab, ours) in [(1, true), (2, true), (3, true), (4, false), (5, true), (6, false)] {
+            assert_eq!(super::holds_in(&entries, tab), ours, "tab {tab}");
+        }
+    }
+
     #[test]
     fn routing_churn_preserves_pending_evictions() {
         let mut map=super::update_entries(Default::default(),"evicted:chat",7);
