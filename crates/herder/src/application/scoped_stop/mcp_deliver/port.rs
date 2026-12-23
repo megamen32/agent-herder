@@ -91,7 +91,9 @@ where
                     || attachments.as_ref().is_some_and(|items| !items.is_empty())
                     || settings.is_some()
                     || expected_turn.is_some()
-                    || mode != catalog::DeliveryMode::Start
+                    // The cloud queues every message itself, so `start` and `queue`
+                    // are the same send; only steering the running turn is not.
+                    || mode == catalog::DeliveryMode::Current
                 {
                     return Some(CallToolResult::structured_error(
                         json!({"code":"invalid_request","effect":"none"}),

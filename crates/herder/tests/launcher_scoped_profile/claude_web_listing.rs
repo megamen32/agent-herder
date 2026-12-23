@@ -96,9 +96,13 @@ fn claude_sessions_are_listed_answered_and_a_broken_runner_hides_nobody() {
     // The way back: an answer reaches the claude.ai session through any fleet.
     call("deliver_message", json!({"session_ref":"claude-web:session_01claude",
         "message":"answer","mode":"start","request_key":"reply"}));
+    // A cloud session queues what it gets, so the mailbox's `queue` works too.
+    call("deliver_message", json!({"session_ref":"claude-web:session_01claude",
+        "message":"notice","mode":"queue","request_key":"notice"}));
     let sent = fs::read_to_string(claude.root.join("sent")).unwrap();
     assert!(sent.starts_with("session_01claude|") && sent.contains("answer"), "{sent}");
-    assert_eq!(sent.lines().filter(|l| l.starts_with("session_01claude|")).count(), 1, "{sent}");
+    assert!(sent.contains("notice"), "{sent}");
+    assert_eq!(sent.lines().filter(|l| l.starts_with("session_01claude|")).count(), 2, "{sent}");
 
     fs::write(claude.root.join("broken"), "").unwrap();
     let partial = call("session_list", json!({"scope":"all"}));
