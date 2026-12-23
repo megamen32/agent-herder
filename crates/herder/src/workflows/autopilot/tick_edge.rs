@@ -171,14 +171,14 @@ pub async fn run_native(app: &WorkflowApplication, now_ms: u64) -> Result<Value,
         return Ok(disabled_answer(&settings.warnings));
     }
     let accounts = settings.accounts;
-    publish_holds(app, &accounts);
+    let sources = bezbrowser::sources_from_process();
+    publish_holds(app, &accounts, &sources);
     if accounts.is_empty() {
         return Ok(json!({"chats": 0, "warnings": settings.warnings}));
     }
     // Each account's bezbrowser binding comes from its own instance profile. An account whose
     // binding is missing or unreadable is skipped with a warning; the others still run.
     // Session accounts (`instance`) have no browser binding: only the browser accounts are planned.
-    let sources = bezbrowser::sources_from_process();
     let browser: Vec<Account> = accounts.iter().filter(|account| account.instance.is_none()).cloned().collect();
     let (bound, skipped) = bezbrowser::plan(&browser, &sources, crate::application::browser_mcp::load);
     let mut warnings = settings.warnings;
@@ -347,7 +347,9 @@ pub(super) fn active_chats(repository: &WorkflowRepository, profile: &str) -> io
 
 /// Effect: publishes what this tick holds for the stall watchdog of the process: the role sessions of each
 /// account and the chats with a run (a paused run included). The watchdog never continues them.
-fn publish_holds(app: &WorkflowApplication, accounts: &[Account]) {
+fn publish_holds(app: &WorkflowApplication, accounts: &[Account], sources: &[bezbrowser::InstanceSource]) {
+    let roots = accounts.iter().filter_map(|account| role_chats::draft_routes(&account.profile, sources)).collect();
+    autopilot_hold::publish_routes(roots);
     let holds = accounts
         .iter()
         .map(|account| {

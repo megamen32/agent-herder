@@ -2,6 +2,7 @@
 //! session's attribution and cloud enrollment, and never continues a session the autopilot holds: the
 //! autopilot sends its own continuations there.
 use super::*;
+use crate::workflows::autopilot::role_chats;
 use crate::application::{
     autopilot_hold,
     scoped_stop::attribution::AttributionRecord,
@@ -33,6 +34,16 @@ pub(super) fn cloud_parent(c: &rusqlite::Connection, session: &str) -> Result<bo
         |r| r.get(0),
     )
     .map_err(|_| "store_unavailable")
+}
+
+/// Effect: the ids a session is held under: its session ref, its chat, and the chat its sent draft routes to.
+/// The draft records are read only while something is held and the session is a draft (fail open).
+pub(super) fn held_candidates(session: &str, native: Option<&str>) -> Vec<String> {
+    let holds = autopilot_hold::current();
+    let route = native
+        .filter(|native| autopilot_hold::needs_route(&holds, native))
+        .and_then(|native| role_chats::route_of_draft(native, &autopilot_hold::current_routes()));
+    autopilot_hold::candidates(session, native, route)
 }
 
 impl Watchdog {
@@ -104,7 +115,7 @@ impl WaitAutomationApplication {
                     .ok()
                     .flatten()
                     .map(|address| address.native_session_id);
-                let ids = autopilot_hold::candidates(session, native.as_deref());
+                let ids = held_candidates(session, native.as_deref());
                 watchdog.enabled(harness, writer.connection(), session, &ids).ok()
             })
             .unwrap_or(false)

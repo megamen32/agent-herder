@@ -285,7 +285,7 @@ impl WaitAutomationApplication {
         let input = {
             let ((_gate, writer), _) = w.gate_busy.gated(|wait| self.authority.lock_bounded(wait))?;
             self.source.validate_locked(&proof, &writer)?;
-            enabled = w.enabled(self.source.harness(), writer.connection(), &session.0, &crate::application::autopilot_hold::candidates(&session.0, Some(address.native_session_id.as_str())))?;
+            enabled = w.enabled(self.source.harness(), writer.connection(), &session.0, &continues::held_candidates(&session.0, Some(address.native_session_id.as_str())))?;
             if questions.has_outstanding(&human)?
                 || !Self::blocking_rules_locked(
                     &writer,
