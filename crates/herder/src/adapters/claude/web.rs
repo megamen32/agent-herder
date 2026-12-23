@@ -16,7 +16,8 @@ pub(super) fn web_id(id: &str) -> bool {
 
 pub(super) fn session(row: &Value, now: &str) -> Option<Value> {
     let id = row["id"].as_str().filter(|s| web_id(s))?;
-    let status = if row["connection_status"] == "connected" { "running" } else { "stopped" };
+    // A session without a live container still accepts messages: nobody stopped it.
+    let status = if row["connection_status"] == "connected" { "running" } else { "idle" };
     let mut value = json!({"id":id,"harness":"claude","hostId":"claude-web","status":status,
         "needsPermission":false,"cwd":row["session_context"]["cwd"].as_str().unwrap_or_default(),
         "title":row["title"].as_str().filter(|s| !s.is_empty()).unwrap_or("Untitled session"),
@@ -289,6 +290,15 @@ async fn across(api: &str, dirs: &[PathBuf], call: &Call) -> Result<Value, Fault
 #[cfg(test)]
 mod account_tests {
     use super::*;
+
+    #[test]
+    fn a_session_without_a_live_container_is_idle_not_stopped() {
+        // "stopped" would register a human STOP that nobody pressed.
+        for (connection, status) in [(json!("connected"), "running"), (json!("disconnected"), "idle"), (Value::Null, "idle")] {
+            let row = json!({"id":"session_ABC","connection_status":connection});
+            assert_eq!(session(&row, "now").unwrap()["status"], status, "{row}");
+        }
+    }
 
     #[test]
     fn plural_profiles_win_and_keep_their_order() {
