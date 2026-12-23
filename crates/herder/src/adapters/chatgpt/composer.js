@@ -414,7 +414,7 @@ return Object.assign(async function useChatGptComposer(request, {list, firstInve
       ready: true, expired: false});
     if (initial !== 'ready') return initial === 'unknown' ? 'unknown' : false;
     const attachments = request.attachments ?? [];
-    witness.started = true;
+    witness.started = true; witness.typed = text;
     const listeners = watchSend(form);
     const options = {capture: true, signal: listeners.signal};
     let batch = remoteBatch || null;
