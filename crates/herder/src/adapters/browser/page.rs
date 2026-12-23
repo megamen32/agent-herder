@@ -53,7 +53,7 @@ mod claim;
 mod close;
 mod hold;
 mod lease_users;
-pub(in crate::adapters::browser) use hold::{chat_held, settling};
+pub(in crate::adapters::browser) use hold::{settling, turn_protected};
 #[cfg(test)]
 pub(in crate::adapters::browser) use hold::{hold_for_test, release_for_test};
 mod mcp; mod network;

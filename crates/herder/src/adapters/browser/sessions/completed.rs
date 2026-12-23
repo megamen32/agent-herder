@@ -195,7 +195,9 @@ impl Sessions {
 async fn mounted_page(config: &Config, remote: &str) -> Result<Option<Page>, RpcError> {
     use crate::adapters::chatgpt::passive::{observe_cached, PassiveError};
     // The tab of a running turn is not claimed by a read: each claim is a new lease and loses the page script's events.
-    if config.browser_id.as_deref().is_some_and(|browser| super::super::page::chat_held(browser, remote)) {
+    if let (Some(browser), Some(mcp)) = (config.browser_id.as_deref(), config.bezbrowser.clone())
+        && super::super::page::turn_protected(mcp, browser, remote).await
+    {
         return Err(RpcError::Unavailable);
     }
     observe_cached(
@@ -564,7 +566,11 @@ async fn polls_during_a_held_turn_make_no_claim_of_its_tab() {
     impl crate::application::browser_chat_parent::BrowserMcp for Counting {
         fn call(&self, tool: &str, _: Value) -> Result<Value, crate::application::completion::ParentSinkError> {
             self.0.lock().unwrap().push(tool.to_owned());
-            Ok(Value::Null)
+            // The page's script says the turn of the chat runs.
+            Ok(match tool {
+                "browser_script_events" => json!({"events": [{"name": "conversation", "ts": 10, "data": {"conversationId": "6b26ccc5-cc68-83ed-8328-7ccfd1d063c0", "startedAt": 10}}], "next": 1}),
+                _ => Value::Null,
+            })
         }
     }
     let chat = "6b26ccc5-cc68-83ed-8328-7ccfd1d063c0";
@@ -576,6 +582,6 @@ async fn polls_during_a_held_turn_make_no_claim_of_its_tab() {
     for _ in 0..5 {
         assert_eq!(mounted_page(&config, chat).await.err(), Some(RpcError::Unavailable));
     }
-    assert!(calls.0.lock().unwrap().is_empty(), "{:?}", calls.0.lock().unwrap());
+    assert!(!calls.0.lock().unwrap().iter().any(|tool| tool != "browser_script_events"), "{:?}", calls.0.lock().unwrap());
     super::super::page::release_for_test(browser, 5);
 }

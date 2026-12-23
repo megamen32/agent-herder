@@ -68,6 +68,12 @@ pub(in crate::adapters::browser) async fn settling<F: std::future::Future>(work:
     SETTLING.scope((), work).await
 }
 
+/// `chat_held`, and the page's script says the turn runs (its `conversation` event is the last of the chat): only then are
+/// polls kept off the tab. A hold whose script is silent (not armed, a fixture) protects nothing: polls go on as before.
+pub(in crate::adapters::browser) async fn turn_protected(mcp: Arc<dyn crate::application::browser_chat_parent::BrowserMcp + Send + Sync>, browser: &str, chat: &str) -> bool {
+    chat_held(browser, chat) && super::super::ring_turn::of(mcp, browser, chat).await.is_some_and(|(label, _)| label == "running")
+}
+
 fn register(browser: &str, tab: u64, chat: &str, since_ms: u64, now: Instant) -> bool {
     let Ok(mut map) = held().lock() else { return false };
     map.retain(|_, hold| hold.deadline > now);

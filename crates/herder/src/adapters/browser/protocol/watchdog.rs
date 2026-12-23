@@ -104,7 +104,7 @@ async fn observe_inner(
     let session = session_id(params)?;
     // A turn keeps this tab: a status read does not claim it (every claim is a new lease; the page script's events of the
     // running turn fall into the change). The turn comes from the ring; the cache is not read now.
-    if super::super::page::chat_held(browser, id) {
+    if super::super::page::turn_protected(mcp.clone(), browser, id).await {
         let mut miss = json!({"id": session, "status": "unknown", "cacheMiss": "turn_held"});
         if let Some((label, at)) = super::super::ring_turn::of(mcp.clone(), browser, id).await {
             miss["turn"] = json!(label);
