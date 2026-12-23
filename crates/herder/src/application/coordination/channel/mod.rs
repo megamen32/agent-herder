@@ -13,6 +13,7 @@
 mod decide;
 mod model;
 mod parse;
+mod wake;
 
 pub use decide::{
     Code, JoinDecision, Outcome, PostDecision, PostInput, decide_answer, decide_claim,
@@ -22,6 +23,7 @@ pub use decide::{
 pub use model::{
     Answer, Channel, Edit, Entry, Kind, MAX_TEXT_BYTES, Member, Post, Question, Target,
 };
+pub use wake::{Wake, calls_for, due_wakes, retry_after};
 pub use parse::{Parsed, fold, line_id, parse_line, render_entry};
 
 #[cfg(test)]

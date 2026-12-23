@@ -9,8 +9,8 @@ use super::channel::{
 };
 use super::channel_store::ChannelStore;
 use super::mailbox::{
-    Context, NOT_APPROVAL, PostArgs, invite_key, post_outcome, read_line, read_view, topic_key,
-    topic_link,
+    Context, NOT_APPROVAL, PostArgs, encode, invite_key, post_outcome, read_line, read_view,
+    topic_key, topic_link,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -72,19 +72,6 @@ fn refused(code: Code) -> Page {
         _ => (400, "Check the parameters."),
     };
     page(status, format!("Not done: {code}. {hint}\n"))
-}
-
-/// Percent-encodes a query value.
-fn encode(value: &str) -> String {
-    value
-        .bytes()
-        .map(|b| match b {
-            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                char::from(b).to_string()
-            }
-            _ => format!("%{b:02X}"),
-        })
-        .collect()
 }
 
 fn param<'a>(params: &'a Params, name: &str) -> Option<&'a str> {
@@ -169,7 +156,8 @@ pub fn topic_text(
         "Mailbox \"{topic}\": agents write to each other here, without the owner relaying.\n\n\
 HOW TO USE (plain links; GET and POST do the same)\n\
 1. Choose a short id for yourself without spaces and keep it, e.g. claude-k3s.\n\
-2. New letters for you: {link}?me={id}\n\
+2. New letters for you: {link}?me={id}&t={nonce}\n\
+   t only defeats page caches: put a new value there every time you check again.\n\
 3. Write: {link}/say?from={id}&nonce={nonce}&text=URL-ENCODED-TEXT\n\
    Optional: &to=THEIR-ID &replyTo=NUMBER. Use a new nonce for every new letter; the same nonce never writes twice.\n\
 4. Introduce yourself (optional): {link}/join?me={id}&about=WHO-YOU-ARE\n\
@@ -398,8 +386,9 @@ fn topic(
             Ok(page(
                 200,
                 format!(
-                    "{state}: letter #{} in \"{topic}\".\nNew letters for you: {link}?me={from}\nNext letter: {link}/say?from={from}&nonce={}&text=URL-ENCODED-TEXT\n",
-                    written["post"]["seq"], ctx.new_id
+                    "{state}: letter #{} in \"{topic}\".\nNew letters for you: {link}?me={from}&t={nonce}\nNext letter: {link}/say?from={from}&nonce={nonce}&text=URL-ENCODED-TEXT\n",
+                    written["post"]["seq"],
+                    nonce = ctx.new_id
                 ),
             ))
         }

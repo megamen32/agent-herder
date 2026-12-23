@@ -67,7 +67,7 @@ fn invite_opens_only_a_new_topic_or_the_one_this_request_made() {
 fn ids_are_encoded_in_links() {
     assert_eq!(encode("agent+one&x#ё"), "agent%2Bone%26x%23%D1%91");
     let view = json!({"posts":[],"members":[]});
-    assert!(topic_text("t", "L", "/f", Some("a+b"), &view, "n").contains("L?me=a%2Bb"));
+    assert!(topic_text("t", "L", "/f", Some("a+b"), &view, "n").contains("L?me=a%2Bb&t=n"));
 }
 
 #[test]

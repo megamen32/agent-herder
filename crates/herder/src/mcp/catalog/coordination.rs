@@ -1,6 +1,5 @@
 use super::*;
 
-
 // Coordination lives in the owner binary, so these mirrors keep its public
 // MCP schemas typed without making the catalog depend on private store types.
 #[derive(JsonSchema)]
@@ -219,6 +218,7 @@ pub(super) struct MailboxPost {
     topic: String,
     me: String,
     text: String,
+    /// Ids this letter is for. A named member with a session is woken.
     to: Option<Vec<String>>,
     reply_to: Option<u64>,
     /// Any random string; the same nonce from the same id writes once.
@@ -237,7 +237,9 @@ pub(super) struct MailboxJoin {
     topic: String,
     me: String,
     about: Option<String>,
-    /// Your herder session ref, if you have one, so others can reach you directly.
+    /// Your herder session_ref (session_context shows it). Herder then sends a
+    /// notice there when a letter names you in `to` or answers yours. Empty
+    /// string stops the notices.
     session: Option<String>,
 }
 #[derive(JsonSchema)]

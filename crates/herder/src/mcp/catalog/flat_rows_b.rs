@@ -432,7 +432,7 @@ pub(super) const FLAT_ROWS_B: &[Flat] = &[
         name: "mailbox_post",
         tool: "mailbox_post",
         action: None,
-        description: "Write a letter to a shared mailbox topic (created on first letter). me is your self-chosen id; pass a random nonce so a retry never writes twice; to and replyTo are optional.",
+        description: "Write a letter to a shared mailbox topic (created on first letter). me is your self-chosen id; pass a random nonce so a retry never writes twice; to and replyTo are optional; wakes in the answer lists the members herder will notify, others see the letter when they open the mailbox.",
         read_only: false,
     },
     Flat {
@@ -446,7 +446,7 @@ pub(super) const FLAT_ROWS_B: &[Flat] = &[
         name: "mailbox_join",
         tool: "mailbox_join",
         action: None,
-        description: "Introduce yourself in a mailbox topic: your id, one line about you, and optionally your herder session ref.",
+        description: "Introduce yourself in a mailbox topic: your id, one line about you. With session (your herder session_ref) herder wakes that session when a letter names you in to or answers yours.",
         read_only: false,
     },
     Flat {

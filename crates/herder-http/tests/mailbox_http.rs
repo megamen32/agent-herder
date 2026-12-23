@@ -134,3 +134,60 @@ async fn two_agents_talk_by_links_and_survive_a_restart() {
         "{text}"
     );
 }
+
+#[tokio::test]
+async fn a_letter_wakes_its_addressee_once_even_when_written_by_hand() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ChannelStore::new(dir.path());
+    let context = Context::now("mcp:test".into()).unwrap();
+    let join = serde_json::json!({"topic":"k3s","me":"duet","session":"session:1"});
+    mailbox::call(&store, "mailbox_join", join, &context).unwrap();
+    let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let start = |store: ChannelStore| {
+        let sent = sent.clone();
+        tokio::spawn(herder_http::mailbox::wake_loop(
+            store,
+            std::time::Duration::from_millis(10),
+            move |args| {
+                sent.lock().unwrap().push(args);
+                async { Ok(()) }
+            },
+        ))
+    };
+    let first = start(store.clone());
+    let path = store.topic_path("k3s").unwrap();
+    let write = |line: &str| {
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        std::io::Write::write_all(&mut file, format!("{line}\n").as_bytes()).unwrap();
+    };
+    write(r#"{"from":"claude","text":"всем"}"#);
+    write(r#"{"from":"claude","text":"тебе","to":["duet"]}"#);
+    let recorded = || {
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .matches("\"type\":\"wake\"")
+            .count()
+    };
+    for _ in 0..500 {
+        if recorded() == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    first.abort();
+    // A restarted herder reads the wake line and stays quiet.
+    let second = start(store.clone());
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    second.abort();
+    let sent = sent.lock().unwrap();
+    assert_eq!((sent.len(), recorded()), (1, 1));
+    assert_eq!(sent[0]["session_ref"], "session:1");
+    let text = sent[0]["message"].as_str().unwrap();
+    assert!(
+        text.contains("from claude") && !text.contains("тебе"),
+        "{text}"
+    );
+}
