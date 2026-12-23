@@ -554,11 +554,14 @@ async fn serve_http<H: ServerHandler + 'static>(
     };
     // Mailbox links carry their own key, so they stay outside owner sign-in.
     #[cfg(unix)]
-    let protected = match herder::application::coordination::channel_store::ChannelStore::from_env()
-    {
+    let mailbox = herder::application::coordination::channel_store::ChannelStore::from_env();
+    #[cfg(unix)]
+    let protected = match mailbox.clone() {
         Some(store) => protected.merge(herder_http::mailbox::router(store)),
         None => protected,
     };
+    #[cfg(unix)]
+    let waker_server = server.clone();
     let app = protected
         .merge(oauth.routes())
         .merge(hooks::router(hooks::HookState {
@@ -573,6 +576,10 @@ async fn serve_http<H: ServerHandler + 'static>(
         .layer(middleware::from_fn(auth_trace::request_id));
     let shutdown = production::shutdown(ownership.enabled())?;
     ownership.activate()?;
+    #[cfg(unix)]
+    if let Some(store) = mailbox {
+        herder_http::mailbox::spawn_waker(store, waker_server);
+    }
     eprintln!("herder-http: listening on {address}");
     ownership.drain.serve(listener, app, shutdown).await?;
     Ok(())

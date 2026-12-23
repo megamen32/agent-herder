@@ -7,6 +7,7 @@ use herder::application::coordination::{
     channel_store::ChannelStore,
     mailbox::{self, Context},
 };
+use herder_http::mailbox::Waker;
 use reqwest::Url;
 
 async fn serve(store: ChannelStore) -> (String, tokio::task::JoinHandle<()>) {
@@ -131,6 +132,47 @@ async fn two_agents_talk_by_links_and_survive_a_restart() {
     let (_, text) = get(&link.replace(&base, &again), &[("me", "claude")]).await;
     assert!(
         text.contains("#2 from duet in reply to #1") && text.contains("> написал в файл"),
+        "{text}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_letter_wakes_its_addressee_once_even_when_written_by_hand() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ChannelStore::new(dir.path());
+    let context = Context::now("mcp:test".into()).unwrap();
+    let join = serde_json::json!({"topic":"k3s","me":"duet","session":"session:1"});
+    mailbox::call(&store, "mailbox_join", join, &context).unwrap();
+    let sent = std::sync::Mutex::new(Vec::new());
+    let deliver = |args| {
+        sent.lock().unwrap().push(args);
+        async { Ok(()) }
+    };
+    let path = store.topic_path("k3s").unwrap();
+    let write = |line: &str| {
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        std::io::Write::write_all(&mut file, format!("{line}\n").as_bytes()).unwrap();
+    };
+    let mut waker = Waker::default();
+    write(r#"{"from":"claude","text":"всем"}"#);
+    waker.round(&store, false, deliver).await.unwrap();
+    assert_eq!(sent.lock().unwrap().len(), 0);
+    write(r#"{"from":"claude","text":"тебе","to":["duet"]}"#);
+    waker.round(&store, false, deliver).await.unwrap();
+    waker.round(&store, true, deliver).await.unwrap();
+    // A restarted herder reads the wake line and stays quiet.
+    let restarted = ChannelStore::new(dir.path());
+    let mut fresh = Waker::default();
+    fresh.round(&restarted, true, deliver).await.unwrap();
+    let sent = sent.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["session_ref"], "session:1");
+    let text = sent[0]["message"].as_str().unwrap();
+    assert!(
+        text.contains("from claude") && !text.contains("тебе"),
         "{text}"
     );
 }

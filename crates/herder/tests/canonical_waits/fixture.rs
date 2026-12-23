@@ -20,15 +20,13 @@ impl Drop for Store {
 }
 impl Store {
     pub(super) fn new() -> Arc<Self> {
-        let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
-            "herder-canonical-waits-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir(&root).unwrap();
+        // Parallel tests can read the same clock tick, so the name must not
+        // come from the time.
+        let root = tempfile::Builder::new()
+            .prefix("herder-canonical-waits-")
+            .tempdir_in(std::env::temp_dir().canonicalize().unwrap())
+            .unwrap()
+            .keep();
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
         let db = root.join("state.db");
         let gate = root.join("gate");

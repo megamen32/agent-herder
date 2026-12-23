@@ -147,6 +147,10 @@ pub(super) fn branch(name: &str, args: &Map<String, Value>, views: &[BindingView
         if matches!(route_name, "automation" | "wait") && cloud_wait_session(session).is_some() {
             return Branch::Call(0);
         }
+        // No owner registers a claude.ai address; every owner can send to it.
+        if route_name == "deliver" && cloud_wait_session(session).is_some() {
+            return Branch::Call(primary_index(views));
+        }
         return Branch::SessionRef(session.to_owned());
     }
     if route_name == "automation" && action == Some("wait_status") {

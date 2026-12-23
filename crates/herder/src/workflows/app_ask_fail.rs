@@ -15,7 +15,7 @@ impl WorkflowApplication {
         allow_retry: bool,
         expected: Option<&Value>,
     ) {
-        let allow_retry = allow_retry && call.args["mutating"] != true;
+        let allow_retry = allow_retry && call.args["mutating"] != true && super::ask_accepted::may_resend(expected);
         let class = classify(error);
         let now = unix_ms();
         let next_at = allow_retry

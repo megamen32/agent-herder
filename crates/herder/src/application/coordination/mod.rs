@@ -14,6 +14,8 @@ pub mod coordinator;
 pub mod mailbox;
 #[cfg(unix)]
 pub mod mailbox_page;
+#[cfg(unix)]
+pub mod mailbox_wake;
 pub mod notes;
 pub mod project_memory;
 
