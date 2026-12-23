@@ -113,17 +113,17 @@ fn leader_timeout_stops() { assert!(matches!(advance(state(), Event::LeaderTimed
 #[test]
 fn key_is_unambiguous() { assert_ne!(delivery_key("a", "bc"), delivery_key("ab", "c")); }
 #[test]
-fn fifth_correction_still_allows_final_review() {
+fn last_correction_still_allows_final_review() {
     let mut s = state();
-    for i in 0..5 {
+    for i in 0..MAX_CORRECTIONS as u64 {
         let id = i.to_string();
         (s, _) = result(s, &id, &id, i * 3 + 1);
         (s, _) = verdict(s, &id, Verdict::Continue(format!("fix{i}")), i * 3 + 2);
         s = confirm(s, &id, i * 3 + 3);
     }
-    let (s, a) = result(s, "last", "last", 20);
+    let (s, a) = result(s, "last", "last", 1_000);
     assert!(matches!(a, Action::RequestReview { .. }));
-    assert!(matches!(verdict(s, "last", Verdict::Continue("again".into()), 21).1, Action::Stop { .. }));
+    assert!(matches!(verdict(s, "last", Verdict::Continue("again".into()), 1_001).1, Action::Stop { .. }));
 }
 
 #[test]

@@ -1,11 +1,15 @@
 //! Pure autopilot transition and delivery-intent logic; timestamps are supplied by the caller.
 use super::autopilot_review::Verdict;
+use sha2::{Digest, Sha256};
 
 #[cfg(test)]
 #[path = "autopilot_loop/tests.rs"]
 mod tests;
 
 pub const PAUSE_SECONDS: u64 = 24 * 60 * 60;
+/// Corrections of one run. A run that goes nowhere ends much earlier: on a repeated result, on the leader's
+/// `blocked`, or without progress; this limit only bounds the tokens of a leader that never says done.
+pub const MAX_CORRECTIONS: usize = 50;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Phase {
@@ -68,8 +72,10 @@ pub fn delivery_key(run_key: &str, result_id: &str) -> String {
     format!("{}:{}{}", run_key.len(), run_key, result_id)
 }
 
-fn normalize(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+/// Pure: the digest of a result, whitespace ignored. The state keeps one per result, so it stays small in a long run.
+fn digest(text: &str) -> String {
+    let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    Sha256::digest(words).iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn stop(mut state: State, reason: &str) -> (State, Action) {
@@ -110,7 +116,7 @@ pub fn advance(mut state: State, event: Event) -> (State, Action) {
         }
         Event::ResultCompleted { id, fingerprint, at } if matches!(state.phase, Phase::Waiting) => {
             if state.results.iter().any(|(seen, _)| *seen == id) { return (state, Action::Noop); }
-            let fingerprint = normalize(&fingerprint);
+            let fingerprint = digest(&fingerprint);
             if state.results.iter().any(|(_, seen)| *seen == fingerprint) {
                 return stop(state, "repeated result");
             }
@@ -128,7 +134,7 @@ pub fn advance(mut state: State, event: Event) -> (State, Action) {
                     return pause(state, reason, at);
                 }
                 Verdict::Continue(text) => {
-                    if state.correction_count >= 5 { return stop(state, "correction limit reached"); }
+                    if state.correction_count >= MAX_CORRECTIONS { return stop(state, "correction limit reached"); }
                     let key = delivery_key(&state.run_key, &result_id);
                     state.corrections.push(Correction { result_id, text: text.clone(), confirmed: false });
                     state.phase = Phase::Waiting;
