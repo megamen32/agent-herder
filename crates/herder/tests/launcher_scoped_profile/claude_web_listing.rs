@@ -30,11 +30,23 @@ fn owner(kind: &str) -> Fixture {
     f
 }
 
+/// Stands in for `claude -p --cloud <session> ...` and keeps what it was sent.
+fn cloud_cli(f: &Fixture) -> PathBuf {
+    let cli = f.root.join("cloud-cli");
+    let sent = f.root.join("sent");
+    fs::write(&cli, format!(
+        "#!/bin/sh\nprintf '%s|%s\\n' \"$3\" \"$6\" >> '{}'\nprintf '{{\"ok\":true,\"session_id\":\"%s\"}}' \"$3\"\n",
+        sent.display())).unwrap();
+    fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+    cli
+}
+
 #[test]
-fn claude_sessions_are_listed_and_a_broken_runner_hides_nobody() {
+fn claude_sessions_are_listed_answered_and_a_broken_runner_hides_nobody() {
     let (claude, other) = (owner("claude"), owner("chatgpt"));
     let mut child = Command::new(env!("CARGO_BIN_EXE_herder_native_stdio"))
         .env_remove("CODEX_THREAD_ID")
+        .env("HERDER_CLAUDE_WEB_CLI", cloud_cli(&claude))
         // No claude.ai login here: only the runner may talk to claude.ai.
         .env("HERDER_CLAUDE_WEB_CONFIG_DIR", &claude.root)
         .arg("--trusted-owner-profile")
@@ -80,6 +92,13 @@ fn claude_sessions_are_listed_and_a_broken_runner_hides_nobody() {
         let all = call("session_list", args);
         assert_eq!(titles(&all), ["from chatgpt", "from claude"], "{all}");
     }
+
+    // The way back: an answer reaches the claude.ai session through any fleet.
+    call("deliver_message", json!({"session_ref":"claude-web:session_01claude",
+        "message":"answer","mode":"start","request_key":"reply"}));
+    let sent = fs::read_to_string(claude.root.join("sent")).unwrap();
+    assert!(sent.starts_with("session_01claude|") && sent.contains("answer"), "{sent}");
+    assert_eq!(sent.lines().filter(|l| l.starts_with("session_01claude|")).count(), 1, "{sent}");
 
     fs::write(claude.root.join("broken"), "").unwrap();
     let partial = call("session_list", json!({"scope":"all"}));
