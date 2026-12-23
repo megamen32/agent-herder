@@ -3,7 +3,8 @@
 // process reaches the same bridge through proxy.mjs, so they share tabs, leases and events as in production.
 // Usage: node world.mjs <state dir>. Flag files in the state dir: drop-events (the end of a turn is lost),
 // drop-notice (and the bridge says that it dropped events),
-// stale (the page's query cache no longer gets new turns), busy (tab ids another program holds). stdin: {"tab":103,"js":"..."} evaluates in a tab.
+// stale (the page's query cache no longer gets new turns), busy (tab ids another program holds). stdin: {"tab":103,"js":"..."} evaluates in a tab,
+// {"open":url} opens a tab nobody leases, {"close":103} closes one.
 // README.md describes the chain run.
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID, X509Certificate } from "node:crypto";
@@ -52,6 +53,8 @@ const inventory = () => ({ offset: 0, total: chats.size, items: [...chats].map((
 function pageMain(initial, sidebar, account) {
   const form = document.querySelector("form"), box = document.querySelector("#prompt-textarea"), main = document.querySelector("main");
   const send = form.querySelector("[data-testid=send-button]"), stop = form.querySelector("[data-stop]");
+  // Like the site: the button is in the page only while an answer runs.
+  const running = on => { stop.hidden = !on; if (on) form.append(stop); else stop.remove(); }; running(false);
   const chatId = () => location.pathname.split("/")[2] || null;
   // The page's query cache: filled when the chat loads, NOT when a turn arrives (as the live held tab did).
   let cached = initial ? { data: initial, at: Date.now() } : null;
@@ -59,7 +62,13 @@ function pageMain(initial, sidebar, account) {
   main["__reactFiber$fixture"] = { memoizedProps: { client }, return: null };
   window.__reactRouterDataRouter = { state: { loaderData: { root: { sidebarHistory: { accountId: account, chats: Promise.resolve(sidebar) } } } } };
   const append = (role, id, text) => {
-    const el = document.createElement("article"); el.dataset.messageAuthorRole = role; el.dataset.messageId = id; el.textContent = text;
+    const el = document.createElement("article"); el.dataset.messageAuthorRole = role; el.dataset.messageId = id;
+    if (role === "user") {
+      // Like the site: a long prompt is folded under a button, whose label is part of the bubble's text.
+      const bubble = document.createElement("div"); bubble.dataset.userMessageBubble = ""; bubble.style.whiteSpace = "pre-wrap"; bubble.append(text);
+      if (text.length > 300) { const more = document.createElement("button"); more.type = "button"; more.style.display = "block"; more.textContent = "Показать ещё"; bubble.append(more); }
+      el.append(bubble);
+    } else el.textContent = text;
     if (role === "user") el.dataset.acceptedPromptId = id; else el.dataset.finalResponse = "";
     main.append(el); return el;
   };
@@ -83,14 +92,14 @@ function pageMain(initial, sidebar, account) {
   form.onsubmit = async event => {
     event.preventDefault(); if (send.disabled) return;
     const text = typed(), id = crypto.randomUUID();
-    blank(); controls(); append("user", id, text); stop.hidden = false;
+    blank(); controls(); append("user", id, text); running(true);
     const response = await window.fetch("/backend-api/f/conversation", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ action: "next", ...(chatId() ? { conversation_id: chatId() } : {}), messages: [{ id, author: { role: "user" }, content: { content_type: "text", parts: [text] } }] }) });
     const body = await response.text();
     const chat = /"conversation_id":"([^"]+)"/.exec(body)[1];
     const fixture = body.split("\n").filter(l => l.includes('"type":"fixture"')).map(l => JSON.parse(l.slice(6)))[0];
     const answer = fixture.fixture_answer; if (fixture.fresh) cached = { data: fixture.fresh, at: Date.now() };
     if (!chatId()) history.replaceState({}, "", "/c/" + chat);
-    append("assistant", answer.id, answer.text); stop.hidden = true;
+    append("assistant", answer.id, answer.text); running(false);
   };
 }
 function render(id) {
@@ -154,7 +163,9 @@ async function addTab(page) {
   await cdp.send("Runtime.enable"); await cdp.send("Page.enable"); await cdp.send("Runtime.addBinding", { name: "__bzEmit" });
   cdp.on("Runtime.bindingCalled", ({ name, payload }) => {
     if (name !== "__bzEmit") return; const e = JSON.parse(payload);
-    const lost = (MODE === "0.8.3" && !live(t)) || (flag("drop-events") && ["answer", "done"].includes(e.name));
+    // A script saved for a lease is heard only while that lease holds the tab (checked live on 0.8.4).
+    const bound = scripts.get(e.script)?.scope.leaseId;
+    const lost = (MODE === "0.8.3" && !live(t)) || (bound && live(t)?.leaseId !== bound) || (flag("drop-events") && ["answer", "done"].includes(e.name));
     log("event", { tab: id, name: e.name, chat: e.data?.conversationId, lost });
     if (lost && flag("drop-notice") && e.name === "done") events.push({ seq: ++seq, name: "bezbrowser.dropped", data: { count: 2 }, tabId: id, browserId: "fixture-browser", ts: Date.now() });
     if (!lost) events.push({ seq: ++seq, script: e.script, name: e.name, data: e.data, tabId: id, browserId: "fixture-browser", ts: Date.now() });
@@ -188,7 +199,7 @@ async function call(name, a, client) {
     const src = `(()=>{const bezbrowser={emit:(name,data)=>globalThis.__bzEmit?.(JSON.stringify({script:${JSON.stringify(a.name)},name,data}))};if(location.origin!=="https://chatgpt.com")return;${a.code}\n})()`;
     const old = t.inject.get(a.name); if (old) await t.cdp.send("Page.removeScriptToEvaluateOnNewDocument", { identifier: old });
     t.inject.set(a.name, (await t.cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: src })).identifier);
-    scripts.set(a.name, { name: a.name, code: a.code, scope: { browserId: "fixture-browser", tabId: t.id }, updatedAt: Date.now() });
+    scripts.set(a.name, { name: a.name, code: a.code, scope: { browserId: "fixture-browser", tabId: t.id, ...(a.scope.leaseId ? { leaseId: a.scope.leaseId } : {}) }, updatedAt: Date.now() });
     return ok({ revision: ++revision, armed: a.scope.leaseId !== undefined });
   }
   if (name === "browser_tabs") {
@@ -232,7 +243,10 @@ const bridge = net(socket => {
     out({ jsonrpc: "2.0", id: m.id, result });
   }); });
 });
-createInterface({ input: process.stdin }).on("line", async l => { const m = JSON.parse(l); const t = tabs.get(m.tab); console.log(JSON.stringify((await t.page.evaluate(m.js).catch(e => String(e))) ?? null)); });
+createInterface({ input: process.stdin }).on("line", async l => { const m = JSON.parse(l);
+  if (m.open) { const t = await addTab(await context.newPage()); await t.page.goto(m.open); return console.log(JSON.stringify(t.id)); } // a tab somebody else opened
+  if (m.close) { await tabs.get(m.close).page.close(); return console.log("true"); }
+  const t = tabs.get(m.tab); console.log(JSON.stringify((await t.page.evaluate(m.js).catch(e => String(e))) ?? null)); });
 const sock = join(dir, "bridge.sock"); rmSync(sock, { force: true });
 await new Promise(r => bridge.listen(sock, r));
 const home = await addTab(await context.newPage()); await home.page.goto("https://chatgpt.com/");

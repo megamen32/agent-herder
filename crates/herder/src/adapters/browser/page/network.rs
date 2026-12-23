@@ -67,6 +67,22 @@ fn a_tab_without_its_script_is_reloaded_only_when_calm_and_not_again_for_a_while
     }
 }
 
+/// What the script of each tab was last saved for by this process: a lease, or (`None`) the tab itself.
+static BOUND: std::sync::Mutex<Option<std::collections::HashMap<(String, u64), Option<String>>>> = std::sync::Mutex::new(None);
+
+/// Pure: the events of a script saved for `bound` reach us under `lease`. A script this process did not save may be
+/// saved for a lease that is over, so it does not count.
+fn heard(bound: Option<&Option<String>>, lease: &str) -> bool {
+    bound.is_some_and(|saved| saved.as_deref().is_none_or(|saved| saved == lease))
+}
+
+#[test]
+fn table_a_script_is_heard_under_its_own_lease_or_when_saved_for_the_tab() {
+    for (bound, expected) in [(None, false), (Some(None), true), (Some(Some("l1".to_owned())), true), (Some(Some("l0".to_owned())), false)] {
+        assert_eq!(heard(bound.as_ref(), "l1"), expected, "{bound:?}");
+    }
+}
+
 /// Pure: a `ready` event at or after `since_ms` is in the list.
 fn ready_since(events: &[Value], since_ms: u64) -> bool {
     events.iter().any(|event| event["name"] == "ready" && event["ts"].as_u64().is_some_and(|ts| ts >= since_ms))
@@ -198,7 +214,21 @@ impl PageConnection {
         let scope = if ours { json!({"tabId": tab}) } else { json!({"leaseId": lease.id}) };
         let args = json!({"name": script_name(*tab), "code": SCRIPT, "matches": ["https://chatgpt.com/*"],
             "runAt": "document_start", "world": "MAIN", "scope": scope, "browserId": browser_id});
-        call_mcp(mcp.clone(), "browser_script_save", args).await.is_ok_and(|reply| accepted(&reply, ours))
+        let saved = call_mcp(mcp.clone(), "browser_script_save", args).await.is_ok_and(|reply| accepted(&reply, ours));
+        if saved && let Ok(mut bound) = BOUND.lock() {
+            bound.get_or_insert_with(Default::default).insert((browser_id.clone(), *tab), (!ours).then(|| lease.id.clone()));
+        }
+        saved
+    }
+
+    /// The script runs in the loaded document, but the bridge hears it only while the lease it was saved for holds the
+    /// tab. Saved again for this lease (or for the tab) it is heard again, without a page load (checked live, 0.8.4).
+    async fn keep_network_script_heard(&mut self, ours: bool) {
+        let Self::Bezbrowser { browser_id, tab, lease, .. } = &*self else { return };
+        let bound = BOUND.lock().ok().and_then(|bound| bound.as_ref()?.get(&(browser_id.clone(), *tab)).cloned());
+        if !heard(bound.as_ref(), &lease.id) && !self.install_network_script(ours).await {
+            crate::adapters::chatgpt::diag_emit("chatgpt network script armed=false (its events may be lost)");
+        }
     }
 
     /// Events after `since` and the next cursor. `None` when the read failed.
@@ -244,6 +274,7 @@ impl PageConnection {
         let key = (browser_id.clone(), *tab);
         let started = self.document_start_ms().await;
         if self.network_script_ready(started).await {
+            self.keep_network_script_heard(ours).await;
             return;
         }
         let calm = self.evaluate(CALM_JS).await.ok().and_then(|value| value.as_bool()).unwrap_or(false);

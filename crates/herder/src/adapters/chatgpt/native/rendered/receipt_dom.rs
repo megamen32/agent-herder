@@ -19,7 +19,19 @@ pub(super) fn confirmed(snapshot: &Value, route: &str, before: &[String], text: 
     }
     let prompt = snapshot["prompts"].as_array()?.last()?;
     let id = prompt["id"].as_str().filter(|id| native_id(id) && !before.iter().any(|old| old == id))?;
-    (prompt["text"].as_str()?.trim() == text.trim()).then(|| id.to_owned())
+    shows(prompt["text"].as_str()?, text).then(|| id.to_owned())
+}
+
+/// The longest label of a button under a folded prompt ("Показать ещё", "Show more") that is not taken for text.
+const LABEL_CHARS: usize = 40;
+
+/// Pure: the bubble shows exactly our text. The site folds a long prompt under a button, and the button's label is
+/// then the last, short line of the bubble (live 23.12: the receipt of every long question was missed because of it).
+fn shows(bubble: &str, text: &str) -> bool {
+    let (bubble, text) = (bubble.trim(), text.trim());
+    bubble.strip_prefix(text).is_some_and(|rest| {
+        rest.is_empty() || rest.starts_with('\n') && !rest.trim().contains('\n') && rest.trim().chars().count() <= LABEL_CHARS
+    })
 }
 
 /// The page's receipt read, or, for an existing chat whose page read has no message yet (a failed read, or cached data
@@ -60,7 +72,7 @@ pub(super) fn unmatched(snapshot: &Value, route: &str, before: &[String], text: 
         "no_prompts"
     } else if prompts.iter().all(|p| p["id"].as_str().is_some_and(|id| before.iter().any(|old| old == id))) {
         "all_prompts_before"
-    } else if !prompts.iter().any(|p| p["text"].as_str().is_some_and(|t| t.trim() == text.trim())) {
+    } else if !prompts.iter().any(|p| p["text"].as_str().is_some_and(|t| shows(t, text))) {
         "text_differs"
     } else {
         "not_the_newest"
@@ -75,6 +87,21 @@ mod tests {
     fn the_prompt_text_falls_back_to_the_bubble_when_the_page_has_no_reading_passage() {
         // Live (22.12): the user bubble has no `data-thread-reading-passage`, its text is the bubble's own.
         assert!(SNAPSHOT.contains("querySelector('[data-user-message-bubble]'))?.innerText"));
+    }
+
+    #[test]
+    fn table_a_folded_prompt_shows_our_text_and_the_label_of_its_button() {
+        for (bubble, expected) in [
+            ("длинный вопрос\nстрока", true),
+            ("длинный вопрос\nстрока\nПоказать ещё", true),
+            ("длинный вопрос\nстрока\n\nShow more\n", true),
+            ("длинный вопрос\nстрока и ещё слова", false),
+            ("длинный вопрос\nстрока\nдругое\nсообщение", false),
+            ("длинный вопрос\nстрока\nдописанная человеком строка, которая слишком длинна для кнопки", false),
+            ("длинный вопрос", false),
+        ] {
+            assert_eq!(shows(bubble, "длинный вопрос\nстрока"), expected, "{bubble}");
+        }
     }
 
     #[test]
