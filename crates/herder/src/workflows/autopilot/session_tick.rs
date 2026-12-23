@@ -100,6 +100,9 @@ pub async fn run_account(
     let (goals, goal_warnings) = channels.filter(|_| !plan.is_empty()).map(declared::load).unwrap_or_default();
     warnings.extend(goal_warnings);
     let mut settled = 0usize;
+    for chat in listed.iter().filter(|row| row.stopped && active.contains(&row.session_ref)).map(|row| &row.session_ref) {
+        halt(app, definition, &account.profile, chat)?;
+    }
     for chat in &owed {
         let (ran, chat_warnings) = settle(app, definition, account, &port, identity, chat, &Ok(None), Brief::default(), &runs, at_ms, now_ms).await?;
         warnings.extend(chat_warnings);
@@ -208,6 +211,14 @@ fn goal_verdict(app: &WorkflowApplication, channels: &ChannelStore, account: &Ac
     let line = declared::verdict_line(before?, &after, &declared.goal)?;
     let at = chrono::DateTime::from_timestamp_millis(now_ms as i64)?.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     declared::record(channels, declared, line, &at).err().map(|error| format!("autopilot chat {chat}: goal state not recorded: {error}"))
+}
+
+/// Effect: asks the run of a session a human stopped to end; the settle of this tick ends it. A save that
+/// loses its CAS is made again on the next tick.
+fn halt(app: &WorkflowApplication, definition: &WorkflowDefinition, profile: &str, chat: &str) -> Result<(), String> {
+    let edge = WorkflowEdge { application: app, selected: definition.clone(), profile, chat };
+    let (record, token) = edge.load(profile, chat).map_err(|error| error.to_string())?;
+    session_source::halted(&record).map_or(Ok(()), |next| edge.compare_and_set(&next, token).map(|_| ()).map_err(|error| error.to_string()))
 }
 
 /// Effect: records the activity the chat was read at, so the next sweep reads it only after it moves.

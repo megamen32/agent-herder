@@ -59,6 +59,8 @@ struct Herder {
     fail_list: AtomicBool,
     fail_messages: AtomicBool,
     lose_deliver_answer: AtomicBool,
+    /// The session a human stopped: its row says so, and no message is delivered to it.
+    stopped: Mutex<Option<String>>,
     /// The request key of every deliver call, repeated ones included.
     deliver_calls: Mutex<Vec<String>>,
     /// Messages per page of a session (0: the whole history in one page).
@@ -131,7 +133,8 @@ impl Herder {
                 let sessions = self.sessions.lock().unwrap();
                 let rows: Vec<Value> = sessions
                     .iter()
-                    .map(|(session, entry)| json!({"session_ref": session, "title": session, "status": entry.status, "lastActivity": iso(entry.last_ms)}))
+                    .map(|(session, entry)| json!({"session_ref": session, "title": session, "status": entry.status, "lastActivity": iso(entry.last_ms),
+                        "human_stop": {"held": self.stopped.lock().unwrap().as_ref() == Some(session)}}))
                     .collect();
                 Some(CallToolResult::structured(json!({"complete": true, "matched": rows.len(), "next_cursor": null, "sessions": rows})))
             }
@@ -148,6 +151,9 @@ impl Herder {
             }
             catalog::Request::Deliver(catalog::Deliver::Session { session_ref, message, request_key, .. }) => {
                 self.deliver_calls.lock().unwrap().push(request_key.clone());
+                if self.stopped.lock().unwrap().as_ref() == Some(&session_ref) {
+                    return Some(CallToolResult::structured_error(json!({"code": "not_claimed", "effect": "none"})));
+                }
                 let accepted = self.accepted.lock().unwrap().get(&request_key).cloned();
                 let id = match accepted {
                     Some(id) => id,

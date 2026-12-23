@@ -20,6 +20,8 @@ pub struct Listed {
     pub last_activity_ms: u64,
     /// The folder the session was opened in.
     pub cwd: Option<String>,
+    /// A human stopped the session, and herder delivers nothing to it.
+    pub stopped: bool,
 }
 
 /// Pure: an RFC 3339 timestamp as milliseconds since the epoch. None for anything else.
@@ -36,7 +38,7 @@ pub fn listed_of(list: &Value) -> Vec<Listed> {
         .filter_map(|row| {
             let session_ref = row["session_ref"].as_str().filter(|value| !value.is_empty())?;
             let last_activity_ms = last_activity_ms(row["lastActivity"].as_str()?)?;
-            Some(Listed { session_ref: session_ref.to_owned(), last_activity_ms, cwd: row["cwd"].as_str().map(str::to_owned) })
+            Some(Listed { session_ref: session_ref.to_owned(), last_activity_ms, cwd: row["cwd"].as_str().map(str::to_owned), stopped: row["human_stop"]["held"] == true })
         })
         .collect()
 }
@@ -203,6 +205,18 @@ pub fn with_read_activity(record: &ChatRecord, activity_ms: u64) -> ChatRecord {
     ChatRecord { read_activity_ms: Some(activity_ms), version: record.version.saturating_add(1), ..record.clone() }
 }
 
+/// Pure: the record of a chat whose session a human stopped: its run is asked to end, as `/autopilot off` asks.
+/// None when there is no run to end or it is already ending.
+pub fn halted(record: &ChatRecord) -> Option<ChatRecord> {
+    let active = record.active.as_ref().filter(|active| !active.off_requested)?;
+    Some(ChatRecord {
+        active: Some(super::Active { off_requested: true, ..active.clone() }),
+        queue: Vec::new(),
+        version: record.version.saturating_add(1),
+        ..record.clone()
+    })
+}
+
 /// Pure: the baseline time of a session transport: the stored first-enable time, or `now_ms` the
 /// first time it runs. Sessions with activity before it are never read.
 pub fn baseline_at(stored: Option<u64>, now_ms: u64) -> u64 {
@@ -217,7 +231,7 @@ mod tests {
     use serde_json::json;
 
     fn listed(name: &str, at: u64) -> Listed {
-        Listed { session_ref: name.into(), last_activity_ms: at, cwd: None }
+        Listed { session_ref: name.into(), last_activity_ms: at, cwd: None, stopped: false }
     }
 
     fn ids(values: &[&str]) -> Vec<String> {
@@ -245,7 +259,28 @@ mod tests {
             {"lastActivity": "2026-12-22T19:54:03.058Z"},
         ], "complete": false});
         assert_eq!(listed_of(&list), vec![listed("session:a", 1_797_969_243_058)]);
+        for (held, stopped) in [(json!(true), true), (json!(false), false), (Value::Null, false)] {
+            let list = json!({"sessions": [{"session_ref": "session:a", "lastActivity": "2026-12-22T19:54:03Z", "human_stop": {"held": held}}]});
+            assert_eq!(listed_of(&list)[0].stopped, stopped, "{held}");
+        }
         assert!(listed_of(&json!({"code": "owner_read_timeout"})).is_empty());
+    }
+
+    #[test]
+    fn session_source_halted_ends_only_a_working_run() {
+        use crate::workflows::autopilot::{Active, Start};
+        let start = Start { command_id: "c".into(), manual_key: "k".into(), hint: None, goal: None, preceding: vec![], previous_answer: None, blocked_reason: None };
+        let chat = |off: Option<bool>| ChatRecord {
+            active: off.map(|off_requested| Active { start: start.clone(), off_requested, run_id: Some("run".into()) }),
+            queue: vec![start.clone()],
+            version: 4,
+            ..ChatRecord::new("oc", "session:a")
+        };
+        // No run: a command given after the stop stays in the queue, so its end is reported.
+        assert_eq!(halted(&chat(None)), None);
+        assert_eq!(halted(&chat(Some(true))), None, "already ending");
+        let ended = halted(&chat(Some(false))).unwrap();
+        assert_eq!((ended.active, ended.queue.len(), ended.version), (chat(Some(true)).active, 0, 5));
     }
 
     #[test]
