@@ -25,8 +25,11 @@ pub enum Reading {
     Read,
     /// The chat has no open tab; nothing was read, but the browser answered.
     Absent,
-    /// Transport failure of the bridge or the browser: rate pressure for the account, which
-    /// doubles the pause on each consecutive occurrence.
+    /// Transport failure of the bridge or the browser: a busy or dead tab when another chat was read in
+    /// the same sweep, pressure for the account when nothing was read.
+    Unread,
+    /// The provider limited the rate: pressure for the account, which doubles the pause on each
+    /// consecutive occurrence.
     Pressure,
     /// The provider or the owner refused for a cooldown that names its retry: the account waits
     /// exactly that long, and the refusal is not a failure of the account.
@@ -82,10 +85,11 @@ fn cooldown_until(now_ms: u64, retry_after_ms: u64) -> u64 {
     now_ms.saturating_add(retry_after_ms).saturating_add(cooldown_jitter(now_ms, retry_after_ms))
 }
 
-/// Pure: the pause after one sweep. Transport pressure escalates the exponential schedule, and a
+/// Pure: the pause after one sweep. A rate limit, or a transport failure in a sweep that read nothing,
+/// escalates the exponential schedule; an unreadable chat next to a read one does not. A
 /// cooldown with a known retry pauses until that retry (the longest one of the sweep). When both
-/// occur, the later of the two instants wins, but only transport counts as a failure. A sweep with a
-/// read and no failure resets the pause; anything else keeps the stored pause.
+/// occur, the later of the two instants wins, but only the former counts as a failure. A sweep with a
+/// read and no failure of the account resets the pause; anything else keeps the stored pause.
 pub fn after_sweep(state: &Pace, now_ms: u64, readings: &[Reading]) -> Backoff {
     let current = state.backoff;
     let cooled_until = readings
@@ -95,7 +99,8 @@ pub fn after_sweep(state: &Pace, now_ms: u64, readings: &[Reading]) -> Backoff {
             _ => None,
         })
         .max();
-    if readings.contains(&Reading::Pressure) {
+    let unread = readings.contains(&Reading::Unread) && !readings.contains(&Reading::Read);
+    if unread || readings.contains(&Reading::Pressure) {
         let step = super::backoff::rate_limited(current, now_ms, BASE_MS, CAP_MS, 0);
         return Backoff { failures: step.failures, until_ms: cooled_until.map_or(step.until_ms, |until| until.max(step.until_ms)) };
     }
@@ -258,7 +263,13 @@ mod tests {
             // The schedule is capped at thirty minutes.
             (pace(5, 0), 0, vec![Pressure], Backoff { failures: 6, until_ms: CAP_MS }),
             (pace(40, 0), 0, vec![Pressure], Backoff { failures: 41, until_ms: CAP_MS }),
-            // Pressure anywhere in the sweep escalates, even next to successful reads.
+            // One chat whose tab could not be read says nothing about the account when another chat was read.
+            (pace(0, 0), 1_000, vec![Unread, Read], Backoff::default()),
+            (pace(1, 60_000), 60_000, vec![Unread, Unread, Read], Backoff::default()),
+            // A sweep that read nothing at all is pressure: the browser itself may be gone.
+            (pace(0, 0), 0, vec![Unread], Backoff { failures: 1, until_ms: 60_000 }),
+            (pace(1, 60_000), 60_000, vec![Unread, Failed], Backoff { failures: 2, until_ms: 180_000 }),
+            // A rate limit in the sweep escalates, even next to successful reads.
             (pace(1, 60_000), 60_000, vec![Read, Pressure], Backoff { failures: 2, until_ms: 180_000 }),
             // A cooldown with a known retry pauses until that retry and does not count as a failure.
             (pace(0, 0), 1_000, vec![Cooldown { retry_after_ms: 240_000 }], Backoff { failures: 0, until_ms: 241_000 + cooldown_jitter(1_000, 240_000) }),
