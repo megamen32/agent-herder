@@ -84,17 +84,10 @@ where
                         json!({"code":"session_grant_required","effect":"none"}),
                     ));
                 }
-                if request_key.is_empty()
-                    || request_key.len() > 4096
-                    || request_key.chars().any(char::is_control)
-                    || message.is_empty()
-                    || attachments.as_ref().is_some_and(|items| !items.is_empty())
+                let extras = attachments.as_ref().is_some_and(|items| !items.is_empty())
                     || settings.is_some()
-                    || expected_turn.is_some()
-                    // The cloud queues every message itself, so `start` and `queue`
-                    // are the same send; only steering the running turn is not.
-                    || mode == catalog::DeliveryMode::Current
-                {
+                    || expected_turn.is_some();
+                if !cloud_request_accepted(&message, &request_key, &mode, extras) {
                     return Some(CallToolResult::structured_error(
                         json!({"code":"invalid_request","effect":"none"}),
                     ));

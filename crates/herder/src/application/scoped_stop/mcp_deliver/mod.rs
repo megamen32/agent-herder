@@ -60,7 +60,7 @@ mod refusal;
 mod tests;
 
 use clock::now_ms;
-use cloud::{cloud_delivery, cloud_delivery_child, delivery_suffix};
+use cloud::{cloud_delivery, cloud_delivery_child, cloud_request_accepted, delivery_suffix};
 #[cfg(test)]
 use cloud::cloud_delivery_status;
 use handoff::KeyBoundHandoff;

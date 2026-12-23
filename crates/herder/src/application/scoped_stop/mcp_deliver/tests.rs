@@ -29,3 +29,25 @@ fn activity_unknown_refusal_reason_is_stable() {
         "refused:activity_unknown"
     );
 }
+
+#[test]
+fn cloud_request_accepts_start_and_queue_only() {
+    use super::{catalog::DeliveryMode::*, cloud_request_accepted};
+    let long = "k".repeat(4097);
+    for (message, key, mode, extras, accepted) in [
+        ("m", "k", Start, false, true),
+        ("m", "k", Queue, false, true),
+        ("m", "k", Current, false, false),
+        ("m", "k", Queue, true, false),
+        ("", "k", Start, false, false),
+        ("m", "", Start, false, false),
+        ("m", "a\nb", Start, false, false),
+        ("m", long.as_str(), Start, false, false),
+    ] {
+        assert_eq!(
+            cloud_request_accepted(message, key, &mode, extras),
+            accepted,
+            "{mode:?} {extras}"
+        );
+    }
+}
