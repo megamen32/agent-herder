@@ -49,7 +49,23 @@ pub(super) fn snapshot(
     if let Some(turn) = value["turn"].as_str().and_then(herder::adapters::chatgpt::network_events::known_label) {
         out["turn"] = json!(turn);
     }
+    // The page cache of a tab can lag behind the page (a turn streamed into it never reaches the cache): its `idle` is
+    // authoritative only when the page's own stream says so (`turn`). Readers that act on the status look at this flag.
+    out["status_authoritative"] = json!(out["turn"].is_string());
     out
+}
+
+#[test]
+fn a_cached_status_is_authoritative_only_with_the_pages_own_turn() {
+    let idle = |extra: Value| {
+        let mut read = json!({"id": "x", "status": "idle", "assistant": "old"});
+        read.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        snapshot("web", "a", "x", Ok(read))
+    };
+    assert_eq!(idle(json!({}))["status_authoritative"], false);
+    assert_eq!(idle(json!({"turn": "ended"}))["status_authoritative"], true);
+    assert_eq!(idle(json!({"turn": "running"}))["status_authoritative"], true);
+    assert_eq!(idle(json!({"turn": "garbage"}))["status_authoritative"], false);
 }
 
 #[test]
