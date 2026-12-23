@@ -63,6 +63,15 @@ pub(super) fn first_look(chat: &str, turn_at: u64, now_ms: u64) -> bool {
     true
 }
 
+/// A read of the messages was refused, perhaps because the turn is thought to run: whether that turn is over after all.
+pub(super) async fn over_after_look(config: &Config, params: &Value, sessions: &mut super::Sessions) -> bool {
+    if config.provider != super::Provider::ChatGpt { return false; }
+    let route = super::session_id(params).and_then(|session| super::Sessions::cached_route(config, session));
+    let Ok(route) = route else { return false };
+    let cooling = config.browser_id.as_deref().and_then(crate::adapters::chatgpt::cooldown_remaining);
+    settle(config, params, Some(&route), Some(sessions), Ok(json!({"turn": "running"})), cooling).await.is_ok_and(|status| status["turn"] == "ended")
+}
+
 /// A stuck `running` read once through the page: the turn ends when the page's data say so. Any failure keeps `running`.
 /// `chat` is the id in the chat's address (the script's events carry it); a session herder created has an id of its own.
 pub(super) async fn settle(config: &Config, params: &Value, chat: Option<&str>, sessions: Option<&mut super::Sessions>, result: Result<Value, RpcError>, cooling: Option<u64>) -> Result<Value, RpcError> {

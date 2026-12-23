@@ -32,10 +32,13 @@ def ask_and_lose_the_end(world, rpc, session, number):
     rpc_tool(rpc, "deliver_message", {"session_ref": session, "mode": "start", "message": question,
                                       "request_key": f"lost-end-{number}"})
     exact(bool(wait_for(lambda: len(world.rows("send")) > number, 20)), True, "the question is sent")
-    exact(bool(wait_for(lambda: turn(rpc, session) == "ended", 40)), True, f"turn {number} ends without its event")
-    exact(turn(rpc, session), "ended", "the next status says the same")
     answer = world.rows("send")[-1]["reply"]
-    exact(bool(wait_for(lambda: texts(rpc, session)[-2:] == [question, answer], 20)), True, "the answer is readable")
+    ended = lambda: turn(rpc, session) == "ended"
+    readable = lambda: texts(rpc, session)[-2:] == [question, answer]
+    # A caller may ask for the status first, or (while its delivery waits for a receipt) for the messages only.
+    for name, check in (("status", ended), ("messages", readable))[::1 if number == 1 else -1]:
+        exact(bool(wait_for(check, 40)), True, f"turn {number}: its lost end is seen by the {name}")
+    exact(turn(rpc, session), "ended", "the next status says the same")
     return answer
 
 
