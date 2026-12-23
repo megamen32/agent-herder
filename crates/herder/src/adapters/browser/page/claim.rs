@@ -104,6 +104,8 @@ impl PageConnection {
         expected: Option<Value>,
     ) -> Result<Self, CdpError> {
         let owner = owner.unwrap_or(BEZBROWSER_OWNER).to_owned();
+        // A tab we opened, or one that carries our route label: ours. Others (a mounted chat found for a read) are not.
+        let labelled = expected.is_some();
         let (tab, lease_value, session_id, created) = match target {
             Some(target) => {
                 let tab = parse_bezbrowser_tab(target).ok_or(CdpError::InvalidIdentity)?;
@@ -164,7 +166,7 @@ impl PageConnection {
             if created {
                 connection.report_network_script().await;
             } else {
-                connection.ensure_network_script(origin).await;
+                connection.ensure_network_script(origin, labelled).await;
             }
         }
         match ready {

@@ -152,10 +152,16 @@ impl PageConnection {
 
     /// Save the script into this tab. A page that is already loaded keeps its own reference to
     /// `fetch`, so the caller reloads once when this is not done before the first navigation.
-    pub(in crate::adapters::browser) async fn install_network_script(&mut self) -> bool {
-        let Self::Bezbrowser { mcp, browser_id, tab, .. } = self else { return false };
+    ///
+    /// `ours`: a tab we opened or one that carries our route label gets a script bound to the TAB, which outlives our
+    /// lease (a script bound to a lease stops, and its events are dropped, when the runner releases the tab: every turn
+    /// after the first one went unseen). Any other tab (the owner's own, found by a read) keeps the script bound to the
+    /// lease: it ends with it.
+    pub(in crate::adapters::browser) async fn install_network_script(&mut self, ours: bool) -> bool {
+        let Self::Bezbrowser { mcp, browser_id, tab, lease, .. } = self else { return false };
+        let scope = if ours { json!({"tabId": tab, "browserId": browser_id}) } else { json!({"leaseId": lease.id}) };
         let args = json!({"name": script_name(*tab), "code": SCRIPT, "matches": ["https://chatgpt.com/*"],
-            "runAt": "document_start", "world": "MAIN", "scope": {"tabId": tab, "browserId": browser_id}, "browserId": browser_id});
+            "runAt": "document_start", "world": "MAIN", "scope": scope, "browserId": browser_id});
         call_mcp(mcp.clone(), "browser_script_save", args).await.is_ok_and(|reply| armed(&reply))
     }
 
@@ -172,7 +178,7 @@ impl PageConnection {
     /// chat loads, so one load is enough (no reload). Fail open: without the script the tab is entered all the same.
     pub(in crate::adapters::browser) async fn enter_with_script(&mut self, url: &str) {
         self.sweep_network_scripts().await;
-        let armed = self.install_network_script().await;
+        let armed = self.install_network_script(true).await;
         let _ = self.evaluate(&format!("location.assign({}), 0", serde_json::Value::String(url.to_owned()))).await;
         if !armed {
             crate::adapters::chatgpt::diag_emit("chatgpt network script armed=false (the tab is entered without it)");
@@ -195,7 +201,7 @@ impl PageConnection {
     /// the document that is loaded now, save it and load the chat once more, so that it runs in front of the page's own
     /// code. Only when nothing is happening in the tab (no running turn, no draft, every prompt answered) and not again
     /// within `RELOAD_AGAIN_MS`: a reload is a request of ours to the site. Fail open: the send goes on either way.
-    pub(in crate::adapters::browser) async fn ensure_network_script(&mut self, origin: &str) {
+    pub(in crate::adapters::browser) async fn ensure_network_script(&mut self, origin: &str, ours: bool) {
         use std::{collections::HashMap, sync::{Mutex, OnceLock}, time::Instant};
         static RELOADED: OnceLock<Mutex<HashMap<(String, u64), Instant>>> = OnceLock::new();
         let Self::Bezbrowser { browser_id, tab, .. } = &*self else { return };
@@ -213,7 +219,7 @@ impl PageConnection {
         if let Ok(mut map) = RELOADED.get_or_init(Default::default).lock() {
             map.insert(key, Instant::now());
         }
-        if !self.install_network_script().await {
+        if !self.install_network_script(ours).await {
             crate::adapters::chatgpt::diag_emit("chatgpt network script armed=false (not reloaded)");
             return;
         }

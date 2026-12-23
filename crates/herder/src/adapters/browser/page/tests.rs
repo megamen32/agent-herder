@@ -553,7 +553,7 @@ async fn the_network_script_is_saved_for_our_tab_so_that_it_outlives_the_lease_a
     )
     .await
     .unwrap();
-    assert!(page.install_network_script().await);
+    assert!(page.install_network_script(true).await);
     let (events, next) = page.network_events(3).await.unwrap();
     assert_eq!((events.len(), next), (1, 7));
     page.remove_network_script().await;
@@ -571,3 +571,20 @@ async fn the_network_script_is_saved_for_our_tab_so_that_it_outlives_the_lease_a
     assert_eq!((read.1["tabId"].as_u64(), read.1["since"].as_u64()), (Some(41), Some(3)));
     assert!(calls.iter().any(|(tool, args)| tool == "browser_script_delete" && args["name"] == "herder-chatgpt-network-41"));
 }
+
+#[tokio::test]
+async fn a_tab_that_is_not_ours_gets_the_script_bound_to_the_lease_that_ends_with_it() {
+    let fake = Arc::new(FakeMcp::default());
+    let mut page = PageConnection::claim_bezbrowser(
+        fake.clone(), "browser".into(), identity(), None, "https://chatgpt.com", None, None,
+    )
+    .await
+    .unwrap();
+    assert!(page.install_network_script(false).await);
+    let calls = fake.calls.lock().unwrap();
+    let saves: Vec<_> = calls.iter().filter(|(tool, _)| tool == "browser_script_save").collect();
+    let last = saves.last().unwrap();
+    assert_eq!(last.1["scope"]["leaseId"], "lease-1");
+    assert!(last.1["scope"]["tabId"].is_null(), "{:?}", last.1["scope"]);
+}
+
