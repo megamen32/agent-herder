@@ -511,3 +511,13 @@ fn live_status_table() {
     assert_eq!(live_status(&json!({"status":"idle"})), Some("idle"));
     assert_eq!(live_status(&Value::Null), None);
 }
+
+#[test]
+fn probe_workspace_prefers_the_proof_and_falls_back_to_the_catalog() {
+    let proven = preflight("s1", &base());
+    let absent = Err(Failure::SessionUnverified);
+    let row = json!({"id":"s1","cwd":"/catalog"});
+    assert_eq!(probe_workspace(&proven, &row), Some("/repo"));
+    assert_eq!(probe_workspace(&absent, &row), Some("/catalog"));
+    assert_eq!(probe_workspace(&absent, &json!({"id":"s1"})), None);
+}

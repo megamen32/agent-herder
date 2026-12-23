@@ -467,6 +467,18 @@ pub fn annotate(session: Value, outcome: &Continuation, session_id: &str, now_ms
     })
 }
 
+/// Directory to ask the live runtime in. A draft has no stored row until its first input, so a
+/// failed proof falls back to the directory the task index names.
+pub fn probe_workspace<'a>(
+    proof: &'a Result<Preflight, Failure>,
+    session: &'a Value,
+) -> Option<&'a str> {
+    match proof {
+        Ok(proof) => Some(proof.workspace_path.as_str()),
+        Err(_) => session["cwd"].as_str(),
+    }
+}
+
 /// Live activity of a loaded session. `None` when the payload does not name one, so the
 /// catalog status stands. A finished turn is idle here: the runtime is loaded and takes input,
 /// while the catalog word for it (`stopped`) reads as a human stop at the owner.

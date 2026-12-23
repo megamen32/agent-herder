@@ -421,12 +421,7 @@ impl Observer {
             return Ok(session);
         }
         let before = cold_read::preflight(&self.native, &id);
-        // A draft has no stored row until its first input, so a failed proof still asks the
-        // runtime, in the directory the task index names.
-        let workspace = match &before {
-            Ok(proof) => proof.workspace_path.as_str(),
-            Err(_) => session["cwd"].as_str().ok_or(BAD)?,
-        };
+        let workspace = cold_continuation::probe_workspace(&before, &session).ok_or(BAD)?;
         let live = cold_read::read_live(self.instance.clone(), workspace, &id).await;
         let probe = match &live {
             Ok(payload) => cold_continuation::probe_from_payload(&id, payload),
