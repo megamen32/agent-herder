@@ -66,10 +66,18 @@ fn collision_or_foreign_anchor_is_not_delivery() {
     let k = key("i", "/w", &json!("i"), &json!("body"), &json!("queue"));
     assert_eq!(hash(json!("i")).len(), 64);
     let row = json!({"status":"promoted","mid":"m","message":{"role":"user","anchor":{"sourceCommandId":"i"}},
-        "payload":{"text":"body","intent":{"kind":"sendText","text":"body","clientId":"agent-herder",
+        "payload":{"text":"body","intent":{"kind":"sendText","clientId":"agent-herder",
             "queueItemId":"queue_i","sourceCommandId":"i","requestedDelivery":"queue"},"conversationInputIntent":{"sourceCommandId":"i"}}});
     assert_eq!(history(&row, "i", "/w", &k).unwrap()["receipt"]["nativeInputMessageId"], "m");
     assert!(history(&row, "i", "/other", &k).is_none());
+    let with_mode = |mode: &str| {
+        let mut other = row.clone();
+        other["payload"]["intent"]["requestedDelivery"] = json!(mode);
+        history(&other, "i", "/w", &k).is_some()
+    };
+    // The native word for a queued send that starts at once; a steer is another command.
+    assert!(with_mode("startNow"));
+    assert!(!with_mode("guide"));
     for path in ["/payload/text", "/payload/intent/clientId", "/message/anchor/sourceCommandId", "/message/role"] {
         let mut bad = row.clone();
         *bad.pointer_mut(path).unwrap() = json!("foreign");
@@ -87,7 +95,7 @@ fn restart_reconciles_exact_native_row_without_second_write() {
     db.execute_batch(r#"create table session(id,directory,parent_id); insert into session values('s','/w',null);
         create table message(session_id,id,data,sequence); create table session_input(session_id,id,kind,status,payload,promoted_message_id);
         insert into session_input values('s','queue_agent-herder:auto:i','sendText','admitted',
-        '{"text":"body","intent":{"text":"body","kind":"sendText","sourceCommandId":"agent-herder:auto:i","clientId":"agent-herder","queueItemId":"queue_agent-herder:auto:i","requestedDelivery":"queue"},"conversationInputIntent":{"sourceCommandId":"agent-herder:auto:i"}}',null);"#).unwrap();
+        '{"text":"body","intent":{"kind":"sendText","sourceCommandId":"agent-herder:auto:i","clientId":"agent-herder","queueItemId":"queue_agent-herder:auto:i","requestedDelivery":"queue"},"conversationInputIntent":{"sourceCommandId":"agent-herder:auto:i"}}',null);"#).unwrap();
     let store = || Store::new(dir.path(), "h", "p").unwrap();
     let lease = store();
     let j = lease
@@ -175,7 +183,14 @@ fn the_message_id_is_read_again_until_it_is_stored_or_the_pauses_run_out() {
             count.set(count.get() + 1);
             (count.get() >= stored_on_read).then(|| stored.clone())
         };
-        assert_eq!(stored_admission(read, || ()).is_some(), found, "{stored_on_read}");
+        assert_eq!(stored_admission(read, || (), 20).is_some(), found, "{stored_on_read}");
         assert_eq!(count.get(), reads, "{stored_on_read}");
     }
+}
+
+#[test]
+fn a_started_input_is_waited_for_longer_than_a_queued_one() {
+    let (started, queued) = (pauses(&json!({"pending":false})), pauses(&json!({"pending":true})));
+    // Real promotions took up to 4.4 seconds, in pauses of 100 ms; the owner's call ends at 20 s.
+    assert!((45..150).contains(&started) && queued < 45, "{started} {queued}");
 }

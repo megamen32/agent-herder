@@ -64,6 +64,8 @@ pub struct Scenario {
     /// The real server stores an accepted input a moment after its answer. The fake writes the
     /// session, input and message rows into the native store this long after the answer is sent.
     pub store_inputs_after: Option<Duration>,
+    /// Every turn fails at once (a provider refusal): the live session reads as `error`.
+    pub failed_turns: bool,
 }
 
 #[derive(Default)]
@@ -259,10 +261,10 @@ fn snapshot(session: &str, draft: bool, queued: bool) -> Value {
                 "queue": {"autoDrain": false, "items": items}}}}})
 }
 
-fn accepted_input(envelope: &Value) -> Answer {
+fn accepted_input(envelope: &Value, delivery: &Value) -> Answer {
     ok(json!({"commandId": envelope["commandId"], "status": "accepted",
         "result": {"type": "inputAccepted", "inputId": envelope["commandId"],
-            "delivery": envelope["payload"]["requestedDelivery"]}}))
+            "delivery": delivery}}))
 }
 
 fn answer(shared: &Shared, method: &str, args: &Value) -> Answer {
@@ -310,6 +312,9 @@ fn answer(shared: &Shared, method: &str, args: &Value) -> Answer {
             if let Some(trace) = trace {
                 payload["session"]["traceId"] = trace;
             }
+            if shared.scenario.failed_turns && !draft {
+                payload["session"]["status"] = json!("error");
+            }
             ok(payload)
         }
         "subscribeConversationV4" => {
@@ -344,7 +349,7 @@ fn answer(shared: &Shared, method: &str, args: &Value) -> Answer {
                         std::thread::sleep(delay);
                         store_input(&native, &session, &cwd, &envelope);
                     })),
-                    ..accepted_input(&args["envelope"])
+                    ..accepted_input(&args["envelope"], &json!("startNow"))
                 };
             }
             if shared.scenario.drop_on_send {
@@ -355,7 +360,7 @@ fn answer(shared: &Shared, method: &str, args: &Value) -> Answer {
                     after: None,
                 };
             }
-            accepted_input(&envelope)
+            accepted_input(&envelope, &envelope["payload"]["requestedDelivery"])
         }
         "sendPrompt" => {
             counters.prompts.fetch_add(1, Ordering::SeqCst);

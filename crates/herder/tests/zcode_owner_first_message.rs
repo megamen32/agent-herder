@@ -92,6 +92,10 @@ fn profile(fixture: &Fixture, cwd: &Path) -> PathBuf {
     path
 }
 
+/// ZCode 4.1.2 took 1.5 to 4.4 seconds to turn an accepted input into a message.
+const STORED_AFTER: Duration = Duration::from_secs(3);
+
+/// The first turn fails (as with a refused provider key), which must not close the session.
 #[test]
 fn the_first_prompt_and_a_queued_message_reach_the_native_server_once() {
     let home = PathBuf::from(std::env::var_os("HOME").unwrap());
@@ -101,7 +105,7 @@ fn the_first_prompt_and_a_queued_message_reach_the_native_server_once() {
     let cwd = fixture.cwd.clone();
     let fake = Fake::spawn(
         &fixture.server_root(),
-        Scenario { store_inputs_after: Some(Duration::from_millis(300)), ..Scenario::default() },
+        Scenario { store_inputs_after: Some(STORED_AFTER), failed_turns: true, ..Scenario::default() },
     );
     register_projects(&fixture.server_root(), &[("p-work", cwd.to_str().unwrap())]);
     index_task(&fixture.home, NEW_SESSION, &cwd);

@@ -88,11 +88,14 @@ pub fn store_input(native: &Path, session: &str, cwd: &str, envelope: &serde_jso
     let command = envelope["commandId"].as_str().unwrap();
     let text = &envelope["payload"]["text"];
     let (queue, message) = (format!("queue_{command}"), format!("m-{command}"));
+    // The shape ZCode 4.1.2 stores for an idle session: the text is not in `intent`, and a
+    // queued send that starts at once is recorded as requested with `startNow`.
     let payload = json!({
         "intent": {"sourceCommandId": command, "clientId": "agent-herder", "kind": "sendText",
-            "queueItemId": queue, "text": text,
-            "requestedDelivery": envelope["payload"]["requestedDelivery"]},
-        "conversationInputIntent": {"sourceCommandId": command},
+            "queueItemId": queue, "requestedDelivery": "startNow", "admittedDelivery": "startNow",
+            "attachmentRefs": []},
+        "conversationInputIntent": {"sourceCommandId": command, "text": text,
+            "delivery": {"requested": "startNow", "admitted": "startNow"}},
         "text": text,
     });
     let data = json!({"role": "user", "anchor": {"sourceCommandId": command}});

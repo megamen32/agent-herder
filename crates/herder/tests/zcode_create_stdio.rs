@@ -73,8 +73,8 @@ fn seed_queue_admission(fixture: &Fixture, session: &str, input: &str, text: &st
     let db = rusqlite::Connection::open(fixture.native_db()).unwrap();
     let payload = json!({
         "intent": {"sourceCommandId": input, "clientId": "agent-herder", "kind": "sendText",
-            "queueItemId": format!("queue_{input}"), "requestedDelivery": "queue", "text": text},
-        "conversationInputIntent": {"sourceCommandId": input},
+            "queueItemId": format!("queue_{input}"), "requestedDelivery": "startNow"},
+        "conversationInputIntent": {"sourceCommandId": input, "text": text},
         "text": text,
     });
     let message = format!("m-queue_{input}");

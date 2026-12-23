@@ -138,6 +138,14 @@ pub(crate) fn key(input: &str, cwd: &str, command: &Value, text: &Value, mode: &
     format!("send:{}:{}", hash(json!(input)), hash(json!([cwd, command, text, mode])))
 }
 
+/// Whether the journal key is the one of this stored input. The native server records a queued
+/// send that starts at once as requested with `startNow`, so that word also stands for `queue`.
+fn keyed(pending: &str, input: &str, cwd: &str, command: &Value, text: &Value, stored: &Value) -> bool {
+    let with = |mode: &Value| pending.starts_with(&key(input, cwd, command, text, mode));
+    with(stored) || (stored == "startNow" && with(&json!("queue")))
+}
+
+/// The key pins the text, so a row with another text does not match.
 fn history(row: &Value, input: &str, cwd: &str, pending: &str) -> Option<Value> {
     let p = &row["payload"];
     let i = &p["intent"];
@@ -147,9 +155,8 @@ fn history(row: &Value, input: &str, cwd: &str, pending: &str) -> Option<Value> 
         || i["kind"] != "sendText"
         || i["queueItemId"] != format!("queue_{}", c.as_str()?)
         || p["conversationInputIntent"]["sourceCommandId"] != *c
-        || p["text"] != i["text"]
         || i.get("attachmentRefs").is_some_and(|v| v != &json!([]))
-        || !pending.starts_with(&key(input, cwd, c, &p["text"], &i["requestedDelivery"]))
+        || !keyed(pending, input, cwd, c, &p["text"], &i["requestedDelivery"])
     {
         return None;
     }
@@ -193,11 +200,17 @@ fn settled(admission: Option<&Value>) -> bool {
     admission.is_some_and(|a| a.pointer("/receipt/nativeInputMessageId").is_some() || a["state"] == "failed")
 }
 
+/// How many pauses of 100 ms to wait for the message. A started input became a message within 1.5
+/// to 4.4 seconds on ZCode 4.1.2; one that waits behind a running turn may take minutes.
+fn pauses(receipt: &Value) -> u32 {
+    if receipt["pending"] == true { 5 } else { 80 }
+}
+
 /// The native server answers before it stores the message, and the caller needs the message id
-/// as its receipt. Reads again after each of at most 20 pauses, then returns the last read.
-fn stored_admission(mut read: impl FnMut() -> Option<Value>, pause: impl Fn()) -> Option<Value> {
+/// as its receipt. Reads again after each of at most `pauses`, then returns the last read.
+fn stored_admission(mut read: impl FnMut() -> Option<Value>, pause: impl Fn(), pauses: u32) -> Option<Value> {
     let mut last = read();
-    for _ in 0..20 {
+    for _ in 0..pauses {
         if settled(last.as_ref()) {
             break;
         }
@@ -512,7 +525,7 @@ impl Writer<'_> {
                 let r = receipt(&ack, command, sid, input).ok_or(io::Error::other("ack"))?;
                 let mut reply = r.clone();
                 let pause = || std::thread::sleep(std::time::Duration::from_millis(100));
-                if let Some(admission) = stored_admission(|| lookup(self.native, sid, self.cwd, input, k), pause)
+                if let Some(admission) = stored_admission(|| lookup(self.native, sid, self.cwd, input, k), pause, pauses(&r))
                     && let Some(anchor) = admission.pointer("/receipt/nativeInputMessageId")
                 {
                     reply["nativeInputMessageId"] = anchor.clone();
