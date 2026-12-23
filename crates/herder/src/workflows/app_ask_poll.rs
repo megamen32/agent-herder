@@ -39,7 +39,7 @@ impl WorkflowApplication {
                 ..AskObservation::default()
             });
             application
-                .apply_ask_observation(&id, &source, &journal, &call, &dispatch, observed, None, host)
+                .apply_ask_observation(&id, &source, &journal, &call, &dispatch, observed, super::ask_accepted::ChildTurn::Unknown, host)
                 .await;
             application.finish_host_operation(&key);
         });
@@ -65,7 +65,7 @@ impl WorkflowApplication {
         call: &PendingCall,
         dispatch: &Value,
         observed: AskObservation,
-        busy: Option<bool>,
+        turn: super::ask_accepted::ChildTurn,
         host: Arc<WorkflowHost>,
     ) {
         let current = self
@@ -93,9 +93,9 @@ impl WorkflowApplication {
                     self.settle_agent_answer(id, source, journal, call, &dispatch, answer, host)
                         .await
                 }
-                Ok(None) => match super::ask_accepted::when_quiet(&dispatch, busy, unix_ms())
+                Ok(None) => match super::ask_accepted::when_quiet(&dispatch, turn, unix_ms())
                     .map(super::ask_accepted::AtTimeout::Complete)
-                    .unwrap_or_else(|| super::ask_accepted::at_timeout(&dispatch, ask_timeout(call, &dispatch).as_deref(), busy))
+                    .unwrap_or_else(|| super::ask_accepted::at_timeout(&dispatch, ask_timeout(call, &dispatch).as_deref(), turn))
                 {
                     super::ask_accepted::AtTimeout::Wait => {}
                     // The prompt is in the child's chat: end the ask by what the chat holds, never by sending it again.
@@ -280,11 +280,7 @@ impl WorkflowApplication {
                 .await
             };
             // Whether the turn runs, as the child's own status says (None: it says nothing, e.g. a chat with no tab).
-            let busy = match status["status"].as_str() {
-                Some("running" | "active") => Some(true),
-                Some("idle" | "completed" | "finished") => Some(false),
-                _ => None,
-            };
+            let turn = super::ask_accepted::child_turn(&status);
             let mut observed = AskObservation {
                 activity: (!messages.is_null()).then(|| {
                     digest(
@@ -333,7 +329,7 @@ impl WorkflowApplication {
                 }
             }
             application
-                .apply_ask_observation(&id, &source, &journal, &call, &dispatch, observed, busy, host)
+                .apply_ask_observation(&id, &source, &journal, &call, &dispatch, observed, turn, host)
                 .await;
             application.finish_host_operation(&inflight_key);
         });

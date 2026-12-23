@@ -48,7 +48,9 @@ pub(crate) fn remote_answer(
         return Err(format!("child session reported {state}"));
     }
     // A browser chat has no `event`: its own stream reports `turn` (ended, or ended by a guess) next to `idle`.
-    let chat_turn_ended = matches!(status["turn"].as_str(), Some("ended" | "ended_guess"));
+    let chat_turn_ended = matches!(status["turn"].as_str(), Some("ended" | "ended_guess"))
+        // An OpenCode session says that its turn finished with `finishedAt` (and `complete`), not with an event.
+        || status["complete"] == true && status["finishedAt"].as_str().is_some_and(|at| !at.is_empty());
     // A chat with no tab of ours has no stream and no status; its reply, read through a short-lived tab, must
     // itself say that it ended (see the check on the reply below).
     let unmounted = state == "unknown" && status["cacheMiss"] == "no_mounted_tab";
@@ -81,6 +83,15 @@ pub(crate) fn remote_answer(
     // whatever user message the chat has last: a test delivery or a second ask into the same role chat must not
     // be taken for the answer.
     let (last_user_index, end) = prompt_window(list, turn_id).unwrap_or((last_user_index, list.len()));
+    // The turn ends with a message that is proven final (`phase: stop`, the status gate above) and says nothing: the model
+    // answered with an empty text, which is not "no answer yet". An intermediate empty message (a tool call, a running
+    // turn) has no `stop`, and the DOM of a background chat tab (no phase) is no proof either.
+    if let Some(last) = list.iter().take(end).skip(last_user_index + 1).last()
+        && last["role"] == "assistant" && last["phase"] == "stop" && last["partial"] != true && last["delivery"] != "async"
+        && last["text"].as_str().is_none_or(|text| text.trim().is_empty())
+    {
+        return Err("model answered with an empty text".into());
+    }
     let Some(message) = list.iter().take(end).skip(last_user_index + 1).rev().find(|message| {
         normalized || message["role"] != "assistant"
             || message["text"]
@@ -272,6 +283,52 @@ mod chatgpt_turn_tests {
             messages["page"]["ended_message_ids"] = json!([reply]);
             let answer = remote_answer(&status, &messages, None, None).unwrap().expect("the ask is answered");
             assert_eq!(parse_verdict(&answer.text), Ok(expected), "{}", answer.text);
+        }
+    }
+
+    /// The real answers of the OpenCode owner (recorded 23.12, tests/fixtures/opencode-runner): the model ended its turn
+    /// with an empty text (assistant, phase stop, text "") and the status says `idle` with `finishedAt` and no event: the
+    /// ask used to wait more than six minutes for an answer that would never come.
+    #[test]
+    fn the_recorded_empty_reply_of_opencode_is_an_error_not_a_wait() {
+        let load = |text: &str| -> Value { serde_json::from_str::<Value>(text).unwrap()["result"].clone() };
+        let status = load(include_str!("../../tests/fixtures/opencode-runner/opencode_empty_reply.session_status.json"));
+        let messages = load(include_str!("../../tests/fixtures/opencode-runner/opencode_empty_reply.session_messages.json"));
+        let prompt = "msg_2a0af30a60013SqC0MpJza7LDh";
+        assert_eq!(remote_answer(&status, &messages, None, Some(&receipt(prompt))), Err("model answered with an empty text".to_owned()));
+        // The turn still running: no answer yet, not an error.
+        let mut running = status.clone();
+        running["status"] = json!("running");
+        running["finishedAt"] = Value::Null;
+        assert_eq!(remote_answer(&running, &messages, None, Some(&receipt(prompt))), Ok(None));
+    }
+
+    /// The same shape by hand, with the cases that must NOT be errors (the form above is the recorded one).
+    #[test]
+    fn table_a_finished_turn_with_an_empty_text_is_an_error_not_a_wait() {
+        let chat = |reply: Value| json!({"page": {"messages": [{"role": "user", "id": "prompt", "text": "prompt"}, reply]}});
+        let empty = |phase: Option<&str>| {
+            let mut reply = json!({"role": "assistant", "id": "answer-1", "text": ""});
+            if let Some(phase) = phase {
+                reply["phase"] = json!(phase);
+            }
+            reply
+        };
+        let done = json!({"status": "completed"});
+        let empty_text = Err("model answered with an empty text".to_owned());
+        for (status, reply, expected) in [
+            (done.clone(), empty(Some("stop")), empty_text.clone()),
+            // The turn is still running, or the message is an intermediate one (a tool call): no answer yet.
+            (json!({"status": "running"}), empty(Some("stop")), Ok(None)),
+            (done.clone(), empty(Some("tool-calls")), Ok(None)),
+            (done.clone(), empty(None), Ok(None)),
+            (done.clone(), json!({"role": "assistant", "id": "answer-1", "text": "", "phase": "stop", "partial": true}), Ok(None)),
+            // A chat's reply that merely shows no text (a background tab's DOM) is no proof of an empty answer.
+            (json!({"status": "idle", "turn": "ended"}), empty(None), Ok(None)),
+            // With text it is an answer, as before.
+            (done.clone(), json!({"role": "assistant", "id": "answer-1", "text": "ok", "phase": "stop"}), Ok(Some(WorkflowCompletion { message_id: "answer-1".into(), text: "ok".into() }))),
+        ] {
+            assert_eq!(remote_answer(&status, &chat(reply.clone()), None, None), expected, "{status} {reply}");
         }
     }
 

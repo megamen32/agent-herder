@@ -69,9 +69,10 @@ mod tests {
             {"role":"assistant","id":"earlier","created":130,"text":"stale"},
             {"role":"user","id":"prompt","created":100}
         ]}});
+        // The final message of the turn is empty: that is an error of the model (not a wait, and never the earlier answer).
         assert_eq!(
             super::super::remote_answer(&status, &messages, None, Some("prompt")),
-            Ok(None)
+            Err("model answered with an empty text".to_owned())
         );
     }
 
