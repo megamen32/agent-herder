@@ -26,6 +26,8 @@ pub(super) enum Case {
     LostAck,
     /// The autopilot holds a finished role session: the watchdog sends nothing to it.
     AutopilotHeld,
+    /// herder has just restarted: no autopilot tick yet, only the saved settings name the role.
+    AutopilotRestarted,
     /// A person chatting from claude.ai is the parent.
     CloudParent,
     /// Four different answers in a row keep going: a new answer is progress.

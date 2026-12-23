@@ -393,8 +393,8 @@ impl ChatGptReader {
             .map_err(|_| ChatGptReadError::InvalidResponse)?;
         // The cache of a tab that streamed the turn lacks the end of its answer; the stream the page's script copied has it.
         // Also for the display read: `read_conversation` (the messages of a session) asks for it, and had no overlay before.
-        if !cache_only && let Some(answer) = self.confirmed_answer(id).await {
-            super::answer_events::overlay(&mut messages, &answer);
+        if !cache_only {
+            super::answer_events::overlay_turns(&mut messages, &self.confirmed_turns(id).await);
         }
         let live = mounted::turn(&value["watchdog_nodes"]);
         if cache_only && live.is_none() {

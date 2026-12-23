@@ -50,7 +50,7 @@ fn autopilot_deferred_receipts_survive_busy_tab_and_429() {
 
 #[test]
 fn autopilot_busy_start_and_stale_review() {
-    let mut h = history();
+    let h = history();
     let snapshot = ConversationSnapshot {
         messages: h.clone(),
         omitted: Some(false),
@@ -81,9 +81,6 @@ fn autopilot_busy_start_and_stale_review() {
         let (_, e) = step(next, &branch, reply(&c, verdict), 40);
         assert!(matches!(e.as_slice(),[Effect::AskLeader{result_id,..}] if result_id=="r3"));
     }
-    h.remove(2);
-    let (_, e) = step(c, &h, None, 30);
-    assert!(matches!(e.as_slice(), [Effect::StopRun { .. }]));
 }
 
 fn msg(id: &str, text: &str) -> NormalizedMessage {

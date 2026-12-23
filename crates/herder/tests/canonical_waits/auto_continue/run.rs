@@ -334,7 +334,7 @@ pub(super) async fn run(case: Case) {
             assert!(requests().is_empty(), "no question to a person");
         }
         // The autopilot holds the session: nothing is sent, and no question reaches a person.
-        Case::AutopilotHeld => {
+        Case::AutopilotHeld | Case::AutopilotRestarted => {
             assert!(sent().is_empty(), "held session was continued");
             assert!(requests().is_empty());
         }

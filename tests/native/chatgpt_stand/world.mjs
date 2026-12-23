@@ -3,7 +3,8 @@
 // process reaches the same bridge through proxy.mjs, so they share tabs, leases and events as in production.
 // Usage: node world.mjs <state dir>. Flag files in the state dir: drop-events (the end of a turn is lost),
 // drop-notice (and the bridge says that it dropped events),
-// stale (the page's query cache no longer gets new turns), busy (tab ids another program holds). stdin: {"tab":103,"js":"..."} evaluates in a tab,
+// stale (the page's query cache no longer gets new turns), cut / cut-half (the site cuts the stream of an answer after
+// its last line or in the middle, and nothing names the end of the turn), busy (tab ids another program holds). stdin: {"tab":103,"js":"..."} evaluates in a tab,
 // {"open":url} opens a tab nobody leases, {"close":103} closes one,
 // {"lease_over":103} the script of the tab belongs to a lease that is over (another process read the chat).
 // README.md describes the chain run.
@@ -95,7 +96,8 @@ function pageMain(initial, sidebar, account) {
     const text = typed(), id = crypto.randomUUID();
     blank(); controls(); append("user", id, text); running(true);
     const response = await window.fetch("/backend-api/f/conversation", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ action: "next", ...(chatId() ? { conversation_id: chatId() } : {}), messages: [{ id, author: { role: "user" }, content: { content_type: "text", parts: [text] } }] }) });
-    const body = await response.text();
+    // A stream the site cut is read as far as it came.
+    let body = ""; try { for await (const part of response.body.pipeThrough(new TextDecoderStream())) body += part; } catch {}
     const chat = /"conversation_id":"([^"]+)"/.exec(body)[1];
     const fixture = body.split("\n").filter(l => l.includes('"type":"fixture"')).map(l => JSON.parse(l.slice(6)))[0];
     const answer = fixture.fixture_answer; if (fixture.fresh) cached = { data: fixture.fresh, at: Date.now() };
@@ -137,10 +139,12 @@ async function serve(q, s) {
     line({ p: "", o: "add", v: { message, conversation_id: id } });
     await new Promise(r => setTimeout(r, 1500));
     const half = Math.ceil(answer.text.length / 2);
-    line({ p: "/message/content/parts/0", o: "append", v: answer.text.slice(0, half) }); line({ v: answer.text.slice(half) });
-    line({ p: "", o: "patch", v: [{ p: "/message/status", o: "replace", v: "finished_successfully" }, { p: "/message/end_turn", o: "replace", v: true }] });
+    const cut = flag("cut-half"), fixture = () => line({ type: "fixture", fixture_answer: answer, fresh: flag("stale") ? null : conversation(id) });
+    line({ p: "/message/content/parts/0", o: "append", v: answer.text.slice(0, half) }); if (!cut) line({ v: answer.text.slice(half) });
+    if (!cut) line({ p: "", o: "patch", v: [{ p: "/message/status", o: "replace", v: "finished_successfully" }, { p: "/message/end_turn", o: "replace", v: true }] });
     chats.get(id).push({ id: answer.id, role: "assistant", text: answer.text, time: Date.now() / 1000 });
-    line({ type: "message_stream_complete", conversation_id: id }); line({ type: "fixture", fixture_answer: answer, fresh: flag("stale") ? null : conversation(id) }); line("[DONE]"); return s.end();
+    if (cut || flag("cut")) { fixture(); return setTimeout(() => s.destroy(), 200); }
+    line({ type: "message_stream_complete", conversation_id: id }); fixture(); line("[DONE]"); return s.end();
   }
   log("unexpected", { m: q.method, p }); json({}, 404);
 }

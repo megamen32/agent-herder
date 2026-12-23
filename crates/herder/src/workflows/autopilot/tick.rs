@@ -208,7 +208,9 @@ fn decide(chat: &mut ChatRecord, observation: Observation<'_>, now_ms: u64) -> V
         let entered = with_entry(chat, entry_cursor.clone());
         let Ok(next) = apply_complete_snapshot(&entered, snapshot, fresh, &chat.runtime.own_ids) else {
             *chat = baseline::unaccepted(chat, entry_cursor);
-            return fail(chat);
+            // The page may show an old copy of the chat without the place the run stopped at (live 24.12). That says
+            // nothing about the turn: the next read may show it, and a run without progress ends by its own clock.
+            return expiry(chat, at).unwrap_or_default();
         };
         *chat = next;
         if chat.active.as_ref().is_some_and(|a| a.off_requested) {
@@ -239,10 +241,10 @@ fn decide(chat: &mut ChatRecord, observation: Observation<'_>, now_ms: u64) -> V
         }
         let run = chat.runtime.run.as_ref().unwrap();
         if !baseline::complete_read(snapshot, Some(&run.cursor), fresh, &chat.runtime.own_ids) {
-            return fail(chat);
+            return expiry(chat, at).unwrap_or_default();
         }
         let Some(boundary) = messages.iter().position(|m| m.id == run.cursor) else {
-            return fail(chat);
+            return expiry(chat, at).unwrap_or_default();
         };
         let Ok((_, commands, _)) =
             detect_commands(messages, Some(&run.cursor), &chat.runtime.own_ids, None)

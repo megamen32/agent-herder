@@ -2,7 +2,7 @@
 use super::roles::Reservation;
 use super::tick::{self, Effect, Observation, Run};
 use super::{Active, ChatRecord, LastStop, Start, last_stop_of};
-use crate::adapters::chatgpt::autopilot_loop::State;
+use crate::adapters::chatgpt::{NormalizedMessage, Role, autopilot_loop::State, autopilot_turn::Status, passive::ConversationSnapshot};
 
 fn stop(run_key: &str, reason: &str) -> Effect {
     Effect::StopRun { run_key: run_key.into(), reason: reason.into() }
@@ -81,4 +81,35 @@ fn autopilot_last_stop_record_without_the_field_reads_as_none() {
     value.as_object_mut().unwrap().remove("last_stop");
     let record: ChatRecord = serde_json::from_value(value).unwrap();
     assert_eq!(record.last_stop, None);
+}
+
+/// Live 24.12: the page kept an old copy of the chat, without the turn the run had stopped at, and the run was closed as
+/// failed after its last step. It waits for a newer read instead, and ends by its own clock when none comes.
+#[test]
+fn autopilot_last_stop_an_old_copy_of_the_chat_does_not_end_the_run() {
+    let message = |id: &str| {
+        let answer = id.starts_with('r');
+        NormalizedMessage {
+            id: id.into(), text: id.into(), role: if answer { Role::Assistant } else { Role::User }, attachments: vec![],
+            create_time: None, model: None, phase: None,
+            completion_status: answer.then(|| "finished_successfully".into()), end_turn: answer.then_some(true),
+        }
+    };
+    let read = |chat: ChatRecord, ids: &[&str], now_ms: u64| {
+        let snapshot = ConversationSnapshot { messages: ids.iter().map(|id| message(id)).collect(), omitted: Some(false), contiguous_tail_start: None };
+        let roles = chat.roles.clone().unwrap();
+        let view = Observation::View { snapshot: &snapshot, status: Status::Ended, roles: &roles, others: &[], callback: None, receipt: None, entry_cursor: None, declared: None };
+        tick::tick(chat, view, now_ms)
+    };
+    let mut chat = running("k");
+    chat.cursor = Some("r2".into());
+    let run = chat.runtime.run.as_mut().unwrap();
+    (run.goal, run.expected_user, run.cursor) = (Some("three steps".into()), Some("u3".into()), "r2".into());
+    chat.runtime.own_ids.insert("u3".into());
+    let (chat, effects) = read(chat, &["u1", "r1", "u3", "r3"], 60_000);
+    assert!(effects.is_empty() && chat.runtime.run.is_some(), "{effects:?}");
+    let (_, effects) = read(chat.clone(), &["u1", "r1", "u2", "r2", "u3", "r3"], 120_000);
+    assert!(matches!(effects.as_slice(), [Effect::AskLeader { result_id, .. }] if result_id == "r3"), "{effects:?}");
+    let (chat, _) = read(chat, &["u1", "r1", "u3", "r3"], 1_800_000);
+    assert_eq!(chat.last_stop.map(|stop| stop.reason).as_deref(), Some("progress timed out"));
 }

@@ -38,10 +38,14 @@ fn has_prompt(rows: &Value, prompt: &str) -> bool {
 enum AfterRead { Judge(Value), Reload }
 
 /// Pure: rows that show the prompt are judged. A failed read, or a page without the prompt that was sent from it (its
-/// copy of the chat is old), leads to one reload.
-fn after_read(read: Option<Value>, prompt: &str) -> AfterRead {
-    read.filter(|rows| has_prompt(rows, prompt)).map_or(AfterRead::Reload, AfterRead::Judge)
+/// copy of the chat is old), leads to one reload. After a cut stream (`cut`) rows without the end of the answer do too:
+/// the page got no more of it than the stream did.
+fn after_read(read: Option<Value>, prompt: &str, cut: bool) -> AfterRead {
+    read.filter(|rows| if cut { ended_by_rows(rows, prompt) } else { has_prompt(rows, prompt) }).map_or(AfterRead::Reload, AfterRead::Judge)
 }
+
+/// The word of a turn whose stream the site cut and whose end nothing named.
+const CUT: &str = "ended_guess";
 
 /// Pure: the page's rows hold the prompt, and after it the last row is a finished final answer.
 pub(super) fn ended_by_rows(rows: &Value, prompt: &str) -> bool {
@@ -83,24 +87,27 @@ pub(super) async fn over_after_look(config: &Config, params: &Value, sessions: &
 }
 
 /// A stuck `running` read once through the page: the turn ends when the page's data say so. Any failure keeps `running`.
+/// A turn with a cut stream (`ended_guess`) and no whole answer in the events is looked at the same way.
 /// `chat` is the id in the chat's address (the script's events carry it); a session herder created has an id of its own.
 pub(super) async fn settle(config: &Config, params: &Value, chat: Option<&str>, sessions: Option<&mut super::Sessions>, result: Result<Value, RpcError>, cooling: Option<u64>) -> Result<Value, RpcError> {
     let now = chrono::Utc::now().timestamp_millis().max(0) as u64;
     let (Ok(mut value), Some(sessions), Some(chat)) = (result.clone(), sessions, chat) else { return result };
     let (Some(browser), Some(mcp), Ok(session)) = (config.browser_id.as_deref(), config.bezbrowser.clone(), super::session_id(params)) else { return result };
-    if value["turn"] != "running" || cooling.is_some() { return result; }
+    if (value["turn"] != "running" && value["turn"] != CUT) || cooling.is_some() { return result; }
     if value["turn_at_ms"].as_u64().is_some_and(|at| now.saturating_sub(at) < LOOK_AFTER_MS) { return result; }
     let Some(items) = super::super::page::ring_events(mcp, browser, chat).await else { return result };
     // A status read from the tab itself says `running` without a time: the events know when the turn started.
-    let Some(("running", at)) = super::super::ring_turn::turn_at(&items, chat) else { return result };
+    let Some((word @ ("running" | CUT), at)) = super::super::ring_turn::turn_at(&items, chat) else { return result };
+    let cut = word == CUT;
+    if cut && crate::adapters::chatgpt::answer_events::confirmed(&items, chat).is_some() { return result; }
     value["turn_at_ms"] = json!(at);
-    let lost = now.saturating_sub(at) >= LOOK_AFTER_MS && dropped_since(&items, at);
+    let lost = now.saturating_sub(at) >= LOOK_AFTER_MS && (cut || dropped_since(&items, at));
     if !lost && !is_stuck(&value, now, cooling) { return result; }
     if !first_look(chat, at, now) { return result; }
-    if lost { crate::adapters::chatgpt::diag_emit("chatgpt bridge dropped events of the page script during a running turn"); }
+    if lost { crate::adapters::chatgpt::diag_emit(if cut { "chatgpt answer stream was cut before its end; the page is asked" } else { "chatgpt bridge dropped events of the page script during a running turn" }); }
     let Some(prompt) = prompt_id(&items, chat) else { return result };
     let read = super::super::page::settling(sessions.messages(config, session, 6)).await;
-    let rows = match after_read(read.ok(), &prompt) {
+    let rows = match after_read(read.ok(), &prompt, cut) {
         AfterRead::Judge(rows) => rows,
         AfterRead::Reload => match super::super::page::settling(super::super::sessions::reread::reread(config, chat, session, 6, |rows| has_prompt(rows, &prompt))).await {
             Some(rows) => rows,
@@ -191,9 +198,17 @@ mod tests {
         ] {
             assert_eq!(has_prompt(&rows, "p1"), expected, "{rows}");
             let next = if expected { AfterRead::Judge(rows.clone()) } else { AfterRead::Reload };
-            assert_eq!(after_read(Some(rows), "p1"), next);
+            assert_eq!(after_read(Some(rows), "p1", false), next);
         }
-        assert_eq!(after_read(None, "p1"), AfterRead::Reload, "a failed read");
+        assert_eq!(after_read(None, "p1", false), AfterRead::Reload, "a failed read");
+    }
+
+    #[test]
+    fn after_a_cut_stream_only_a_page_with_the_end_of_the_answer_is_not_loaded_again() {
+        let rows = |end: bool| json!([{"id": "p1", "role": "user"}, {"id": "a1", "role": "assistant", "_herder_index": {"completionStatus": "finished_successfully", "endTurn": end, "phase": "final"}}]);
+        assert_eq!(after_read(Some(rows(true)), "p1", true), AfterRead::Judge(rows(true)));
+        assert_eq!(after_read(Some(rows(false)), "p1", true), AfterRead::Reload);
+        assert_eq!(after_read(Some(rows(false)), "p1", false), AfterRead::Judge(rows(false)), "a running turn is left to write");
     }
 
     #[test]
