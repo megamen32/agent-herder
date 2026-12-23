@@ -4,7 +4,7 @@
 use super::{ask_queue::Ask, ask_run, chat_route::{self, Lookup}, effect_receipt::NOT_SENT, live::Edges, production_ask, production_callback, production_edges, session_pages, session_source};
 use crate::auth::identity::ConnectionIdentity;
 use crate::mcp::{catalog, transport::ApplicationPort};
-use crate::workflows::{WorkflowApplication, callbacks::WorkflowCallback};
+use crate::workflows::WorkflowApplication;
 use rmcp::model::CallToolResult;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -166,13 +166,7 @@ impl Edges for SessionChat<'_> {
     }
 
     async fn callback(&self, key: &str, thread: &str, text: &str) -> Result<(), String> {
-        if !session_source::native_callback(thread) {
-            return production_callback::deliver(self.app, key, thread, text).await;
-        }
-        let host = self.app.host.as_ref().ok_or(production_callback::UNREACHABLE)?;
-        let sender: &Arc<dyn WorkflowCallback> = host.callback.as_ref().ok_or(production_callback::UNREACHABLE)?;
-        // The input id is the intent key: a repeated send of the same callback is the same input.
-        sender.send(thread, text, key).map(|_| ()).map_err(|error| format!("callback not confirmed: {error}"))
+        production_callback::deliver(self.app, self.port.as_ref(), key, thread, text).await
     }
 
     async fn stop(&self, run_key: &str, reason: &str) -> Result<(), String> {

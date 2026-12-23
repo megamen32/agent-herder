@@ -52,9 +52,9 @@ impl Edges for Production<'_> {
         self.send(key, text).await
     }
 
-    /// Effect: wake the Claude parent thread through the workflow host's deliver port.
+    /// Effect: tell the parent thread how the run ended.
     async fn callback(&self, key: &str, thread: &str, text: &str) -> Result<(), String> {
-        production_callback::deliver(self.app, key, thread, text).await
+        production_callback::deliver(self.app, self.port.as_ref(), key, thread, text).await
     }
 
     /// Effect: the existing cancel path for the admitted run of `run_key`. A run that was never

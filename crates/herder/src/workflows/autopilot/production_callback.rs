@@ -1,8 +1,9 @@
-//! Edge for `Edges::callback`: the Claude parent thread is woken through the workflow host's
-//! deliver port, with the same catalog request and `callback:<sha256>` key that
+//! Edge for `Edges::callback` of both transports: a Claude session is woken through the callback sender,
+//! a herder session through a deliver call, with the same catalog request and `callback:<sha256>` key that
 //! `McpTaskServer::callback_deliver` builds. The key is the pause episode key, so a retry of
 //! the same episode is the same delivery.
-use crate::mcp::catalog;
+use super::session_source::native_callback;
+use crate::mcp::{catalog, transport::ApplicationPort};
 use crate::workflows::remote_poll::delivery_may_have_landed;
 use rmcp::model::CallToolResult;
 use sha2::{Digest, Sha256};
@@ -41,11 +42,18 @@ pub fn outcome(received: Option<&CallToolResult>) -> Result<(), &'static str> {
     }
 }
 
-/// Effect: one deliver call through the workflow host. The message is the text the step carries.
-pub async fn deliver(app: &crate::workflows::WorkflowApplication, key: &str, thread: &str, text: &str) -> Result<(), String> {
+/// Effect: the report of a run to its thread. A Claude session (`session_…`) is woken through the callback
+/// sender; any other thread is a herder session, reached through `port`, which knows every owner instance.
+pub async fn deliver(
+    app: &crate::workflows::WorkflowApplication, port: &dyn ApplicationPort, key: &str, thread: &str, text: &str,
+) -> Result<(), String> {
     let host = app.host.as_ref().ok_or(UNREACHABLE)?;
-    let request = callback_request(thread, key, text);
-    let received = host.deliver.call(&host.identity, request).await;
+    if native_callback(thread) {
+        let sender = host.callback.as_ref().ok_or(UNREACHABLE)?;
+        // The input id is the intent key: a repeated send of the same callback is the same input.
+        return sender.send(thread, text, key).map(|_| ()).map_err(|error| format!("callback not confirmed: {error}"));
+    }
+    let received = port.call(&host.identity, callback_request(thread, key, text)).await;
     outcome(received.as_ref()).map_err(str::to_owned)
 }
 
