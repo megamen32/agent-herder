@@ -1,6 +1,8 @@
 use super::*;
 use crate::adapters::{
     ahap_dispatch::{Call, Fault, Profile, stdio},
+    zcode::cold_continuation::Preflight,
+    zcode::cold_send,
     external_registry::Backend,
     zcode::{admission, admission_read, create::ZcodeCreateTransport, create_model::with_pin},
 };
@@ -176,6 +178,56 @@ fn lookup(db: &Path, sid: &str, cwd: &str, input: &str, k: &str) -> Option<Value
     history(&row, input, cwd, k)
 }
 
+/// Who proves that a queued write may run on the subscription. Each authority has its own
+/// predicate: the loaded one is the live send's and is not widened for the cold path.
+#[derive(Clone, Copy)]
+pub(crate) enum Authority<'a> {
+    /// The loaded Queue of a live session: not a draft, with history.
+    Loaded,
+    /// The owned draft this process created, by its draft fingerprint.
+    Draft(&'a Value),
+    /// A cold session restored by `prepare`, by the state `cold_send::prepared` proved.
+    Prepared(&'a Preflight),
+}
+
+/// A queued write decided on a proven subscription. Staging reads and decides, and writes
+/// nothing; the native command runs later, inside the journal fence held by the caller.
+pub(crate) enum Staged {
+    Cancel {
+        key: String,
+        sid: String,
+    },
+    Send {
+        key: String,
+        sid: String,
+        input: String,
+        command: String,
+        envelope: Value,
+    },
+}
+
+impl Staged {
+    /// The journal key and the session that the fence records this command under.
+    pub(crate) fn fence(&self) -> (&str, &str) {
+        match self {
+            Staged::Cancel { key, sid } | Staged::Send { key, sid, .. } => (key, sid),
+        }
+    }
+}
+
+/// The journal key of a cold queued send, computed before the fence from the request alone.
+/// It is the key the send is recorded under, so a restored session's receipt is looked up
+/// by the same key as a loaded one. `None` when the envelope would not be built.
+pub(crate) fn cold_key(o: &Value, sid: &str, cwd: &str) -> Option<String> {
+    // A recovery boundary reads the lease; the cold path never carries one (as in the TS gate).
+    if o.get("recoveryBoundary").is_some() {
+        return None;
+    }
+    let input = id(&o["inputId"])?;
+    let env = envelope(o, sid, false, 0)?;
+    Some(key(input, cwd, &env["commandId"], &o["message"], &env["payload"]["requestedDelivery"]))
+}
+
 /// One supervisor-owned workspace and lease generation per AHAP process.
 pub struct Writer<'a> {
     pub instance: ZcodeInstance,
@@ -270,7 +322,8 @@ impl Writer<'_> {
             }),
         };
         let mut sub = attached.map_err(|_| DENIED)?;
-        let result = self.mutate(rt, &j, &mut sub, proof.as_ref(), cancel, p.input_id.as_deref(), o);
+        let authority = proof.as_ref().map_or(Authority::Loaded, Authority::Draft);
+        let result = self.mutate(rt, &j, &mut sub, authority, cancel, p.input_id.as_deref(), o);
         rt.block_on(sub.close());
         result
     }
@@ -336,25 +389,54 @@ impl Writer<'_> {
         Ok(if settled.is_ok() { result.unwrap_or(unknown) } else { unknown })
     }
 
-    /// The queued write on a proven subscription: the envelope, the fence and the receipt.
-    /// Shared by the Writer and the cold handoff; a repeat of the same input id is refused.
+    /// The queued write on a proven subscription, fenced: stage, then the native command
+    /// inside `Store::send`. Shared by the Writer; the cold handoff calls `stage` and `native`
+    /// inside its own fence, so it never takes the journal lock twice.
     pub(crate) fn mutate(
         &self,
         rt: &Runtime,
         j: &Journal,
         sub: &mut QueueSubscription,
-        proof: Option<&Value>,
+        authority: Authority<'_>,
         cancel: bool,
         target: Option<&str>,
         o: &Value,
     ) -> Reply {
+        let staged = self.stage(rt, j, sub, authority, cancel, target, o)?;
+        let (key, sid) = staged.fence();
+        let mut result = None;
+        self.lease
+            .send(j, sid, key, || {
+                let (receipt, reply) = self.native(rt, sub, &staged)?;
+                result = Some(reply);
+                Ok(receipt)
+            })
+            .map_err(|_| UNKNOWN)?;
+        result.ok_or(UNKNOWN)
+    }
+
+    /// Reads and decides the queued write, with no native write and no journal write. A refusal
+    /// here is proven: the command was not sent.
+    pub(crate) fn stage(
+        &self,
+        rt: &Runtime,
+        j: &Journal,
+        sub: &mut QueueSubscription,
+        authority: Authority<'_>,
+        cancel: bool,
+        target: Option<&str>,
+        o: &Value,
+    ) -> Result<Staged, Fault> {
         let t = &mut sub.transport;
         let sid = t.session.clone();
         let read = |v: &Value, q: &Snapshot| {
             v["session"]["workspace"]["workspacePath"] == self.cwd
-                && match proof {
-                    Some(p) => empty(q) && draft(v, &sid, self.cwd).as_ref() == Some(p),
-                    None => q.control.phase != "draft" && v["messages"].as_array().is_some_and(|m| !m.is_empty()),
+                && match authority {
+                    Authority::Loaded => {
+                        q.control.phase != "draft" && v["messages"].as_array().is_some_and(|m| !m.is_empty())
+                    }
+                    Authority::Draft(p) => empty(q) && draft(v, &sid, self.cwd).as_ref() == Some(p),
+                    Authority::Prepared(before) => cold_send::prepared(before, v, &snapshot_json(q)).is_ok(),
                 }
         };
         let first = rt.block_on(t.read_loaded()).map_err(|_| DENIED)?;
@@ -364,7 +446,8 @@ impl Writer<'_> {
         let env = if cancel {
             Value::Null
         } else {
-            let e = envelope(o, &sid, proof.is_some(), chrono::Utc::now().timestamp_millis() as u64).ok_or(DENIED)?;
+            let initial = matches!(authority, Authority::Draft(_));
+            let e = envelope(o, &sid, initial, chrono::Utc::now().timestamp_millis() as u64).ok_or(DENIED)?;
             if rt.block_on(t.query(id(&e["commandId"]).ok_or(DENIED)?)).map_err(|_| DENIED)?.is_some() {
                 return Err(DENIED);
             }
@@ -380,21 +463,7 @@ impl Writer<'_> {
             if !cancellable(&first, &v, &fresh, target) {
                 return Err(DENIED);
             }
-            let k = format!("cancel:{}", hash(json!([sid, turn])));
-            self.lease
-                .send(j, &sid, &k, || {
-                    let mut args = t.workspace.clone();
-                    args["taskId"] = json!(sid);
-                    let reply = rt
-                        .block_on(t.conn.request("zcode-task", "stopGeneration", json!([args]), LIMIT))
-                        .map_err(|_| io::Error::other("stop"))?;
-                    if reply.payload == false || reply.payload["ok"] == false {
-                        return Err(io::Error::other("stop"));
-                    }
-                    Ok("stopped".into())
-                })
-                .map_err(|_| UNKNOWN)?;
-            return Ok(json!({"ok":true}));
+            return Ok(Staged::Cancel { key: format!("cancel:{}", hash(json!([sid, turn]))), sid });
         }
         let command = id(&env["commandId"]).ok_or(DENIED)?;
         let input = id(&o["inputId"]).ok_or(DENIED)?;
@@ -418,29 +487,50 @@ impl Writer<'_> {
         {
             return Err(DENIED);
         }
-        let mut result = None;
-        self.lease
-            .send(j, &sid, &k, || {
+        Ok(Staged::Send {
+            key: k,
+            sid,
+            input: input.to_owned(),
+            command: command.to_owned(),
+            envelope: env,
+        })
+    }
+
+    /// The native command of a staged write, on the proven subscription. Returns the journal
+    /// receipt and the Writer's reply; the reply's reads (admission, stop) follow the send.
+    pub(crate) fn native(&self, rt: &Runtime, sub: &mut QueueSubscription, staged: &Staged) -> io::Result<(String, Value)> {
+        let t = &mut sub.transport;
+        match staged {
+            Staged::Cancel { sid, .. } => {
+                let mut args = t.workspace.clone();
+                args["taskId"] = json!(sid);
+                let reply = rt
+                    .block_on(t.conn.request("zcode-task", "stopGeneration", json!([args]), LIMIT))
+                    .map_err(|_| io::Error::other("stop"))?;
+                if reply.payload == false || reply.payload["ok"] == false {
+                    return Err(io::Error::other("stop"));
+                }
+                Ok(("stopped".into(), json!({"ok": true})))
+            }
+            Staged::Send { key: k, sid, input, command, envelope } => {
                 let ack = rt
-                    .block_on(t.rpc("sendConversationCommandV4", json!({"envelope":env})))
+                    .block_on(t.rpc("sendConversationCommandV4", json!({"envelope": envelope})))
                     .map_err(|_| io::Error::other("send"))?;
-                let r = receipt(&ack, command, &sid, input).ok_or(io::Error::other("ack"))?;
-                result = Some(r.clone());
-                Ok(r.to_string())
-            })
-            .map_err(|_| UNKNOWN)?;
-        let mut reply = result.ok_or(UNKNOWN)?;
-        if let Some(admission) = lookup(self.native, &sid, self.cwd, input, &k)
-            && let Some(anchor) = admission.pointer("/receipt/nativeInputMessageId")
-        {
-            reply["nativeInputMessageId"] = anchor.clone();
-            reply["pending"] = json!(false);
+                let r = receipt(&ack, command, sid, input).ok_or(io::Error::other("ack"))?;
+                let mut reply = r.clone();
+                if let Some(admission) = lookup(self.native, sid, self.cwd, input, k)
+                    && let Some(anchor) = admission.pointer("/receipt/nativeInputMessageId")
+                {
+                    reply["nativeInputMessageId"] = anchor.clone();
+                    reply["pending"] = json!(false);
+                }
+                if (self.stopped)(sid) {
+                    reply["ok"] = json!(false);
+                    reply["held"] = json!(true);
+                }
+                Ok((r.to_string(), reply))
+            }
         }
-        if (self.stopped)(&sid) {
-            reply["ok"] = json!(false);
-            reply["held"] = json!(true);
-        }
-        Ok(reply)
     }
 }
 

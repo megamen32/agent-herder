@@ -44,6 +44,10 @@ pub struct Scenario {
     pub fail_read_at: Option<usize>,
     /// The restored snapshot holds a queued item, so the cold proof fails after the boundary.
     pub queue_not_empty: bool,
+    /// The cold session is restored as an unsent draft: phase `draft`, no history.
+    pub cold_draft: bool,
+    /// The n-th (1-based) `readSession` of any kind answers with a remote error.
+    pub refuse_read_any_at: Option<usize>,
 }
 
 #[derive(Default)]
@@ -89,7 +93,7 @@ impl Fake {
         let shared = Arc::new(Shared {
             scenario,
             counters: counters.clone(),
-            state: Mutex::new((!scenario.cold, false)),
+            state: Mutex::new((!scenario.cold, scenario.cold_draft)),
         });
         std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
@@ -297,7 +301,10 @@ fn answer(shared: &Shared, method: &str, args: &Value) -> Answer {
     let mut state = shared.state.lock().unwrap();
     match method {
         "readSession" => {
-            counters.reads.fetch_add(1, Ordering::SeqCst);
+            let read_nth = counters.reads.fetch_add(1, Ordering::SeqCst) + 1;
+            if shared.scenario.refuse_read_any_at == Some(read_nth) {
+                return fail("fixture read refused");
+            }
             // Counted from the draft's creation, so the handshake reads do not shift it.
             if state.1 {
                 let nth = counters.draft_reads.fetch_add(1, Ordering::SeqCst) + 1;

@@ -1,14 +1,15 @@
-//! Native send of the cold Queue handoff. The subscription `prepare` proved is the residency
-//! lease; the queued write runs on it through the Writer's own path (`Writer::mutate`), so
-//! the envelope, the fence and the receipt are the ones of the loaded Queue. The lease is
-//! closed on every path. An unknown outcome is never repeated: the journal keeps the send
-//! pending, and a repeat of the same input id is refused before the lifecycle boundary.
-//! The decisions are pure (`settle`, `repeats`); this file only sequences the calls.
+//! Native send of the cold Queue handoff, inside the journal fence. `write_serve` opens the
+//! fence under the request's envelope key, and `run` sends on the lease that `prepare` proved
+//! and closes it on every path. The lease is the only residency authority; nothing here
+//! reads the journal lock. The decisions are pure (`gate`, `settle`, `settle_fence`,
+//! `repeats`); this file only sequences the calls.
 use super::plan::Verdict;
 use super::Prepared;
+use crate::adapters::external_registry::Backend;
 use crate::adapters::zcode::cold_send::{self, Sent};
-use crate::adapters::zcode::connection::queue::delivery::{Writer, hash};
-use crate::application::adapter_lease::Journal;
+use crate::adapters::zcode::connection::queue::delivery::{Authority, Writer, hash};
+use crate::adapters::zcode::write_route;
+use crate::application::adapter_lease::Phase;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use tokio::runtime::Runtime;
@@ -16,20 +17,51 @@ use tokio::runtime::Runtime;
 /// Text of an admission-unknown verdict after the lifecycle boundary.
 const UNKNOWN_SEND: &str =
     "ZCode Queue send admission is unknown: the native command may have been accepted; do not retry this input.";
+/// The fence ran the send but did not settle the journal: the outcome is not provable.
+const UNSETTLED: &str =
+    "ZCode Queue send was not recorded in the adapter journal: the outcome is unknown; do not retry this input.";
 
-/// Sends `options` on the proven subscription through the Writer's queue path, then closes the
-/// subscription. A failed or unclean send is admission-unknown and stays pending in the journal.
+/// Whether the closed journal lets a cold send start. Each refusal names its reason; a refusal
+/// here crosses no lifecycle boundary.
+pub fn gate(
+    owner: Backend,
+    journal_generation: u64,
+    phase: Phase,
+    pending: Option<&str>,
+    generation: u64,
+) -> Result<(), String> {
+    if !write_route::writable(owner, journal_generation, generation) {
+        return Err(format!(
+            "ZCode журнал принадлежит другому владельцу или поколению (журнал {owner:?}, поколение {journal_generation}; процесс {generation}): команда не отправлена."
+        ));
+    }
+    if phase != Phase::Active {
+        return Err(format!("ZCode журнал в фазе {phase:?}, а не Active: команда не отправлена."));
+    }
+    match pending {
+        Some(_) => Err("В журнале ZCode есть неподтверждённая отправка другого входа: команда не отправлена.".to_owned()),
+        None => Ok(()),
+    }
+}
+
+/// Sends `options` on the proven lease: the queued write is staged and its native command run
+/// through the Writer's own steps, then the lease is closed. A failed or unclean send is
+/// admission-unknown and stays pending in the journal.
 pub fn run(
     writer: &Writer<'_>,
     rt: &Runtime,
-    journal: &Journal,
+    journal: &crate::application::adapter_lease::Journal,
     mut prepared: Prepared,
     options: &Value,
 ) -> Result<Value, Verdict> {
     let input = options["inputId"].as_str().unwrap_or_default();
-    let sent = writer.mutate(rt, journal, &mut prepared.subscription, None, false, None, options);
+    let reply = writer
+        .stage(rt, journal, &mut prepared.subscription, Authority::Prepared(&prepared.before), false, None, options)
+        .ok()
+        .and_then(|staged| writer.native(rt, &mut prepared.subscription, &staged).ok())
+        .map(|(_, reply)| reply);
     rt.block_on(prepared.close());
-    settle(sent.ok(), input)
+    settle(reply, input)
 }
 
 /// The verdict of the native send. Only an accepted receipt (`ok: true`, not refused) is
@@ -38,6 +70,31 @@ pub fn settle(reply: Option<Value>, input: &str) -> Result<Value, Verdict> {
     match reply {
         Some(reply) if cold_send::after_send(reply["ok"] == true, false) == Sent::Keep => Ok(reply),
         _ => Err(Verdict::Unknown(format!("{UNKNOWN_SEND} inputId: {input}"))),
+    }
+}
+
+/// What the journal fence settled for a cold send.
+#[derive(Debug)]
+pub enum Settled {
+    /// Accepted natively and recorded: the reply is the Writer's.
+    Accepted(Value),
+    /// Refused before the lifecycle boundary: nothing crossed, so the mark is cleared.
+    Absent(String),
+    /// Unknown after the boundary, or not provably recorded: the input stays pending.
+    Pending(Verdict),
+    /// The fence did not run the send (the journal changed under the lock): nothing crossed.
+    Unfenced,
+}
+
+/// Pure settlement of one fenced cold send. `stored` says whether `Store::send` recorded the
+/// fence; `outcome` is what the effect produced, `None` when the effect never ran.
+pub fn settle_fence(stored: bool, outcome: Option<Result<Value, Verdict>>) -> Settled {
+    match (stored, outcome) {
+        (true, Some(Ok(reply))) => Settled::Accepted(reply),
+        (false, Some(Err(Verdict::Refused(reason)))) => Settled::Absent(reason),
+        (_, Some(Err(verdict))) => Settled::Pending(verdict),
+        (_, Some(Ok(_))) => Settled::Pending(Verdict::Unknown(UNSETTLED.to_owned())),
+        (_, None) => Settled::Unfenced,
     }
 }
 
@@ -91,5 +148,35 @@ mod tests {
             [("create:i1".to_owned(), "s1".to_owned())].into_iter().collect();
         assert!(!repeats(&other_kind, "i1"));
         assert!(!repeats(&BTreeMap::new(), "i1"));
+    }
+
+    #[test]
+    fn a_closed_journal_names_its_reason_before_any_lifecycle_call() {
+        let owned = |owner, generation, phase, pending| gate(owner, generation, phase, pending, 1);
+        assert!(owned(Backend::Rust, 1, Phase::Active, None).is_ok());
+        let cases = [
+            (owned(Backend::Ts, 1, Phase::Active, None), "владельцу или поколению"),
+            (owned(Backend::Rust, 2, Phase::Active, None), "владельцу или поколению"),
+            (owned(Backend::Rust, 1, Phase::Draining, None), "Draining"),
+            (owned(Backend::Rust, 1, Phase::Active, Some("send:x")), "неподтверждённая отправка"),
+        ];
+        for (outcome, expected) in cases {
+            let reason = outcome.expect_err("a closed journal refuses");
+            assert!(reason.contains(expected), "{reason}");
+            assert!(reason.ends_with("команда не отправлена."), "{reason}");
+        }
+    }
+
+    #[test]
+    fn a_fence_settles_by_what_crossed_and_what_was_recorded() {
+        let accepted = json!({"ok": true, "admitted": true});
+        assert!(matches!(settle_fence(true, Some(Ok(accepted))), Settled::Accepted(_)));
+        let refused = Verdict::Refused("held".into());
+        assert!(matches!(settle_fence(false, Some(Err(refused))), Settled::Absent(r) if r == "held"));
+        let unknown = || Verdict::Unknown("late".into());
+        assert!(matches!(settle_fence(false, Some(Err(unknown()))), Settled::Pending(_)));
+        assert!(matches!(settle_fence(true, Some(Err(unknown()))), Settled::Pending(_)));
+        assert!(matches!(settle_fence(false, Some(Ok(json!({"ok": true})))), Settled::Pending(_)));
+        assert!(matches!(settle_fence(false, None), Settled::Unfenced));
     }
 }

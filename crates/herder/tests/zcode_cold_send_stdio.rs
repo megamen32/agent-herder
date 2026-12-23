@@ -119,3 +119,61 @@ fn a_failure_after_the_boundary_stays_pending_and_is_not_repeated() {
     assert_eq!(second.subscribes(), 0, "a repeat does not cross the boundary again");
     assert_eq!(second.sends(), 0);
 }
+
+#[test]
+fn a_busy_journal_refuses_a_cold_send_with_its_reason_and_no_lifecycle_call() {
+    let fixture = Fixture::new();
+    // Another input is pending: its send left the journal unsettled.
+    let store = herder::application::adapter_lease::Store::new(&fixture.state, "local", "zcode-official").unwrap();
+    let journal = store.load().unwrap();
+    let _ = store.send(&journal, FREE, "send:other", || Err(std::io::Error::other("unknown")));
+    let fake = Fake::spawn(&fixture.server_root(), Scenario { cold: true, ..Scenario::default() });
+    let (_, replies) = run_writer(&fixture, &[queue_send(FREE, "i1")]);
+    let reply = &replies[0];
+    assert_eq!(reply["error"]["code"], -32000, "{reply}");
+    assert!(reply["error"]["data"]["reason"].as_str().is_some_and(|r| !r.is_empty()), "{reply}");
+    assert_eq!(fake.subscribes(), 0, "a closed journal crosses no lifecycle boundary");
+    assert_eq!(fake.sends(), 0);
+    assert_eq!(fixture.journal().pending.as_deref(), Some("send:other"), "the other input stays pending");
+}
+
+#[test]
+fn a_restored_draft_is_sent_and_recorded() {
+    let fixture = Fixture::new();
+    let fake = Fake::spawn(
+        &fixture.server_root(),
+        Scenario { cold: true, cold_draft: true, ..Scenario::default() },
+    );
+    let (_, replies) = run_writer(&fixture, &[queue_send(FREE, "i1")]);
+    let reply = &replies[0];
+    assert_eq!(reply["result"]["ok"], true, "{reply}");
+    assert_eq!(fake.subscribes(), 1);
+    assert_eq!(fake.sends(), 1);
+    let journal = fixture.journal();
+    assert!(journal.pending.is_none(), "{journal:?}");
+    assert_eq!(journal.sessions.values().filter(|s| s.as_str() == FREE).count(), 1);
+}
+
+#[test]
+fn a_refusal_before_the_boundary_clears_the_mark_so_the_same_input_can_be_repeated() {
+    let fixture = Fixture::new();
+    // The second readSession is the preparation's first read, after the mark is written and
+    // before the lifecycle boundary: a proven refusal.
+    let first = Fake::spawn(
+        &fixture.server_root(),
+        Scenario { cold: true, refuse_read_any_at: Some(2), ..Scenario::default() },
+    );
+    let (_, replies) = run_writer(&fixture, &[queue_send(FREE, "i1")]);
+    assert_eq!(replies[0]["error"]["code"], -32000, "{}", replies[0]);
+    assert!(replies[0]["error"]["data"]["reason"].is_string(), "{}", replies[0]);
+    assert_eq!(first.subscribes(), 0, "refused before the boundary");
+    assert_eq!(first.sends(), 0);
+    let journal = fixture.journal();
+    assert!(journal.pending.is_none(), "a proven refusal leaves nothing pending: {journal:?}");
+    assert!(journal.sessions.is_empty(), "{journal:?}");
+
+    let second = Fake::spawn(&fixture.server_root(), Scenario { cold: true, ..Scenario::default() });
+    let (_, replies) = run_writer(&fixture, &[queue_send(FREE, "i1")]);
+    assert_eq!(replies[0]["result"]["ok"], true, "the same input is repeatable: {}", replies[0]);
+    assert_eq!(second.sends(), 1);
+}

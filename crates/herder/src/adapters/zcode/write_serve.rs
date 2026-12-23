@@ -8,16 +8,17 @@
 //! read refuses the send with its reason.
 use super::ahap_config::Config;
 use super::cold_continuation::{self, Probe};
+use super::cold_handoff::send::Settled;
 use super::cold_handoff::{self, Handoff, plan::Verdict};
 use super::human_stop::{self, Hold};
 use super::connection::queue::QueueSubscription;
-use super::connection::queue::delivery::{Crash, Drafts, Writer, hash, key};
+use super::connection::queue::delivery::{Crash, Drafts, Writer, cold_key, hash, key};
 use super::connection::{ZcodeConnection, ZcodeConnectionError, ZcodeInstance};
 use super::create::ZcodeCreateTransport;
 use super::send_sync::{self, Gate, Outcome};
 use super::write_route::{self, Live, Plan, Reject, Residency, Settle};
 use crate::adapters::ahap_dispatch::{Call, Fault};
-use crate::application::adapter_lease::{Journal, Store};
+use crate::application::adapter_lease::{Journal, Step, Store};
 use serde_json::{Value, json};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -49,6 +50,10 @@ const NO_WRITER_CONTRACT: &str =
 const STORE_UNREADABLE: &str = "AHAP_ZCODE_STATE_DIR is not an existing directory";
 const HOLD_UNWIRED: &str =
     "human-stop hold source is not wired to this process: writes disabled";
+const COLD_ENVELOPE: &str =
+    "ZCode запрос не проходит проверку конверта холодной отправки: команда не отправлена.";
+const UNFENCED: &str =
+    "ZCode журнал изменился во время проверки: команда не отправлена.";
 
 /// The cold Queue handoff is wired in this process (`cold_handoff::send`). The observer
 /// advertises the cold read, and `nativeAutomaticContinuation`, only together with it.
@@ -223,47 +228,71 @@ impl Writes {
         }
     }
 
-    /// Cold Queue handoff: the lease is proven by `prepare`, then the queued write runs on it.
-    /// A refusal before the lifecycle boundary is refused; a failure after it is unknown.
+    /// Cold Queue handoff, fenced. The send is recorded under the request's envelope key before
+    /// the session is restored, so a closed journal costs no lifecycle call. A proven refusal
+    /// before the boundary clears the mark; an unknown outcome stays pending.
     fn cold(&self, rt: &Runtime, journal: &Journal, session: &str, options: &Value) -> Reply {
         let input = options["inputId"].as_str().unwrap_or_default();
         if cold_handoff::send::repeats(&journal.sessions, input) {
             return Err(refused(write_route::REPEATED_INPUT));
         }
+        cold_handoff::send::gate(
+            journal.owner,
+            journal.generation,
+            journal.phase,
+            journal.pending.as_deref(),
+            self.generation,
+        )
+        .map_err(|reason| refused(&reason))?;
+        let mark = cold_key(options, session, &self.cwd).ok_or_else(|| refused(COLD_ENVELOPE))?;
+        let mut outcome = None;
+        let fenced = self.store.send(journal, session, &mark, || {
+            let result = self.cold_attempt(rt, journal, session, options);
+            let receipt = match &result {
+                Ok(reply) => Ok(reply.to_string()),
+                Err(_) => Err(io::Error::other("cold send not accepted")),
+            };
+            outcome = Some(result);
+            receipt
+        });
+        match cold_handoff::send::settle_fence(fenced.is_ok(), outcome) {
+            Settled::Accepted(reply) => Ok(reply),
+            Settled::Absent(reason) => Err(self.absent(&mark, &reason)),
+            Settled::Pending(verdict) => Err(verdict_fault(verdict)),
+            Settled::Unfenced => Err(refused(UNFENCED)),
+        }
+    }
+
+    /// The effect inside the fence: `prepare` restores the session under the lease, then the
+    /// queued write runs on that lease. Refusals before the boundary are `Verdict::Refused`.
+    fn cold_attempt(&self, rt: &Runtime, journal: &Journal, session: &str, options: &Value) -> Result<Value, Verdict> {
         let handoff = Handoff {
             native: &self.native,
             instance: self.instance.clone(),
             held: &|id: &str| self.stopped(id),
         };
-        let verdict = match rt.block_on(cold_handoff::prepare(
+        let prepared = rt.block_on(cold_handoff::prepare(
             &handoff,
             session,
             COLD_WIRED,
             write_route::cold_request(options),
-        )) {
-            Ok(prepared) => {
-                self.with_writer(|writer| cold_handoff::send::run(writer, rt, journal, prepared, options))
-            }
-            Err(verdict) => Err(verdict),
-        };
-        verdict.map_err(|verdict| self.unknown_stays_pending(journal, session, options, verdict))
+        ))?;
+        self.with_writer(|writer| cold_handoff::send::run(writer, rt, journal, prepared, options))
     }
 
-    /// An admission-unknown cold verdict leaves the input pending in the journal, as an unknown
-    /// native send does, so a repeat is refused before the lifecycle boundary. The entry is
-    /// written with an effect that fails on purpose: `Store::send` keeps the pending mark.
-    /// A refusal before the boundary leaves no entry.
-    fn unknown_stays_pending(&self, journal: &Journal, session: &str, options: &Value, verdict: Verdict) -> Fault {
-        if let Verdict::Unknown(_) = verdict {
-            let input = options["inputId"].as_str().unwrap_or_default();
-            let marker = key(input, &self.cwd, &json!(input), &options["message"], &json!("cold"));
-            // A stale journal (an entry written by the native send) refuses this write; that
-            // entry is already the pending mark.
-            let _ = self.store.send(journal, session, &marker, || {
-                Err(io::Error::other("cold handoff outcome unknown"))
-            });
+    /// A proven refusal before the boundary: the mark is cleared, so the same input can be
+    /// repeated. When the clear itself fails the mark stays, and the outcome is unknown.
+    fn absent(&self, mark: &str, reason: &str) -> Fault {
+        let cleared = self.store.load().and_then(|journal| {
+            self.store
+                .reconcile(&journal, || Ok(Step::ConfirmedAbsent { input: mark.to_owned() }))
+        });
+        match cleared {
+            Ok(_) => refused(reason),
+            Err(error) => verdict_fault(Verdict::Unknown(format!(
+                "{reason} Отметку снять не удалось ({error}): повтор запрещён."
+            ))),
         }
-        verdict_fault(verdict)
     }
 
     /// Synchronous send inside the journal fence. A definitive outcome is recorded;
