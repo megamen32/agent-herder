@@ -526,7 +526,7 @@ async fn the_network_script_is_saved_into_our_lease_only_and_read_by_cursor() {
     assert_eq!(save.1["scope"]["leaseId"], "lease-1");
     assert_eq!(save.1["browserId"], "browser");
     assert!(save.1["code"].as_str().is_some_and(|code| code.contains("backend-api")));
-    let read = calls.iter().find(|(tool, _)| tool == "browser_script_events").unwrap();
+    let read = calls.iter().find(|(tool, args)| tool == "browser_script_events" && args["since"] == 3).unwrap();
     assert_eq!((read.1["tabId"].as_u64(), read.1["since"].as_u64()), (Some(41), Some(3)));
     assert!(calls.iter().any(|(tool, args)| tool == "browser_script_delete" && args["name"] == "herder-chatgpt-network-41"));
 }

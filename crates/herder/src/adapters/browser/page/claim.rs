@@ -52,9 +52,11 @@ impl PageConnection {
     /// Arm the network script of a tab we created, then load the page again so that the script
     /// runs before page code (the page keeps its own reference to `fetch`). Fail open.
     async fn arm_network_script(&mut self, origin: &str) {
+        self.sweep_network_scripts().await;
         if origin != "https://chatgpt.com" || !self.install_network_script().await {
             return;
         }
+        let armed_at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |at| at.as_millis() as u64);
         let _ = self.evaluate("window.__herderBoot = true").await;
         let _ = self.evaluate("location.reload()").await;
         let deadline = Instant::now() + Duration::from_secs(12);
@@ -67,6 +69,9 @@ impl PageConnection {
         }
         let _ = self.wait_for_origin(origin).await;
         self.wait_for_root().await;
+        // Fail open: the send goes on either way, but a tab without interception is named in the log.
+        let ready = self.network_script_ready(armed_at).await;
+        crate::adapters::chatgpt::diag_emit(&format!("chatgpt network script ready={ready}"));
     }
 
     pub(in crate::adapters::browser) fn anchor(
