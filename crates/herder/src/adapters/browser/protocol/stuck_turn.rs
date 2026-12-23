@@ -33,6 +33,16 @@ fn has_prompt(rows: &Value, prompt: &str) -> bool {
     rows.as_array().is_some_and(|rows| rows.iter().any(|row| row["id"] == prompt && row["role"] == "user"))
 }
 
+/// What the first read of the chat leads to.
+#[derive(Debug, PartialEq)]
+enum AfterRead { Judge(Value), Reload }
+
+/// Pure: rows that show the prompt are judged. A failed read, or a page without the prompt that was sent from it (its
+/// copy of the chat is old), leads to one reload.
+fn after_read(read: Option<Value>, prompt: &str) -> AfterRead {
+    read.filter(|rows| has_prompt(rows, prompt)).map_or(AfterRead::Reload, AfterRead::Judge)
+}
+
 /// Pure: the page's rows hold the prompt, and after it the last row is a finished final answer.
 pub(super) fn ended_by_rows(rows: &Value, prompt: &str) -> bool {
     let Some(rows) = rows.as_array() else { return false };
@@ -90,10 +100,9 @@ pub(super) async fn settle(config: &Config, params: &Value, chat: Option<&str>, 
     if lost { crate::adapters::chatgpt::diag_emit("chatgpt bridge dropped events of the page script during a running turn"); }
     let Some(prompt) = prompt_id(&items, chat) else { return result };
     let read = super::super::page::settling(sessions.messages(config, session, 6)).await;
-    let rows = match read {
-        Ok(rows) if has_prompt(&rows, &prompt) => rows,
-        // The page does not even show the prompt that was sent from it: its copy of the chat is old. Load it again.
-        _ => match super::super::page::settling(super::super::sessions::reread::reread(config, chat, session, 6, |rows| has_prompt(rows, &prompt))).await {
+    let rows = match after_read(read.ok(), &prompt) {
+        AfterRead::Judge(rows) => rows,
+        AfterRead::Reload => match super::super::page::settling(super::super::sessions::reread::reread(config, chat, session, 6, |rows| has_prompt(rows, &prompt))).await {
             Some(rows) => rows,
             None => return result,
         },
@@ -181,7 +190,10 @@ mod tests {
             (Value::Null, false),
         ] {
             assert_eq!(has_prompt(&rows, "p1"), expected, "{rows}");
+            let next = if expected { AfterRead::Judge(rows.clone()) } else { AfterRead::Reload };
+            assert_eq!(after_read(Some(rows), "p1"), next);
         }
+        assert_eq!(after_read(None, "p1"), AfterRead::Reload, "a failed read");
     }
 
     #[test]
