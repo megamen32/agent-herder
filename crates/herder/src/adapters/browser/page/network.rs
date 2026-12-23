@@ -111,6 +111,22 @@ fn armed(reply: &Value) -> bool {
     reply["armed"] == true || reply["script"]["armed"] == true
 }
 
+/// A script bound to a tab is not injected into the loaded page at once (no `armed`): it is saved, and it runs in the next
+/// document of the tab, which is the one the caller loads right after. A lease-bound script must be `armed`.
+fn accepted(reply: &Value, bound_to_tab: bool) -> bool {
+    armed(reply) || bound_to_tab && reply["revision"].is_u64()
+}
+
+#[test]
+fn a_saved_tab_script_counts_and_a_saved_lease_script_needs_armed() {
+    use serde_json::json;
+    assert!(accepted(&json!({"revision": 8024}), true));
+    assert!(accepted(&json!({"armed": true}), false));
+    assert!(!accepted(&json!({"revision": 8024}), false));
+    assert!(!accepted(&json!({"armed": false}), false));
+    assert!(!accepted(&json!({"error": "invalid"}), true));
+}
+
 #[test]
 fn only_an_armed_reply_counts() {
     use serde_json::json;
@@ -159,10 +175,12 @@ impl PageConnection {
     /// lease: it ends with it.
     pub(in crate::adapters::browser) async fn install_network_script(&mut self, ours: bool) -> bool {
         let Self::Bezbrowser { mcp, browser_id, tab, lease, .. } = self else { return false };
-        let scope = if ours { json!({"tabId": tab, "browserId": browser_id}) } else { json!({"leaseId": lease.id}) };
+        // `scope` takes exactly one of `leaseId` or `tabId` (the browser is the top-level `browserId`): any other key makes
+        // the tool refuse the save, and the tab is then entered without its script.
+        let scope = if ours { json!({"tabId": tab}) } else { json!({"leaseId": lease.id}) };
         let args = json!({"name": script_name(*tab), "code": SCRIPT, "matches": ["https://chatgpt.com/*"],
             "runAt": "document_start", "world": "MAIN", "scope": scope, "browserId": browser_id});
-        call_mcp(mcp.clone(), "browser_script_save", args).await.is_ok_and(|reply| armed(&reply))
+        call_mcp(mcp.clone(), "browser_script_save", args).await.is_ok_and(|reply| accepted(&reply, ours))
     }
 
     /// Events after `since` and the next cursor. `None` when the read failed.
