@@ -3,6 +3,8 @@
 use super::Writer;
 #[path = "authority_usage.rs"]
 mod usage;
+#[path = "authority_wal.rs"]
+mod wal;
 use rusqlite::{Connection, Error, OpenFlags, Result};
 use std::{
     collections::{HashMap, VecDeque},
@@ -361,6 +363,7 @@ impl Reservation {
                 )?;
                 if self.pool.is_some() && !read {
                     observe_transactions(&db);
+                    wal::defer(&db);
                 }
                 db
             }

@@ -77,6 +77,27 @@ impl Writer {
         )? == 1)
     }
 
+    /// A periodic note that the next look can make again. It does not wait for
+    /// the disk: a crash of the process loses nothing, a power cut may lose the
+    /// last notes. Every other write still waits, and takes earlier notes along.
+    pub fn put_progress(&self, scope: &str, key: &str, value: &str, now: &str) -> Result<()> {
+        // Inside a transaction its commit decides, and SQLite refuses the change.
+        let alone = self.connection.is_autocommit();
+        if alone {
+            self.connection.pragma_update(None, "synchronous", "NORMAL")?;
+        }
+        let saved = self.connection.execute(
+            "INSERT INTO settings(scope,setting_key,value_json,revision,updated_at)
+             VALUES(?1,?2,?3,1,?4) ON CONFLICT(scope,setting_key) DO UPDATE SET
+             value_json=excluded.value_json,revision=revision+1,updated_at=excluded.updated_at",
+            params![scope, key, value, now],
+        );
+        if alone {
+            self.connection.pragma_update(None, "synchronous", "FULL")?;
+        }
+        saved.map(|_| ())
+    }
+
     pub fn get_setting(&self, scope: &str, key: &str) -> Result<Option<String>> {
         self.connection
             .query_row(
