@@ -113,6 +113,17 @@ pub fn known_label(word: &str) -> Option<&'static str> {
     ["running", "ended", "ended_guess"].into_iter().find(|known| *known == word)
 }
 
+/// Pure: the turn word of a runner's answer, and the time of the event that set it (milliseconds), into an owner
+/// status. `true` when there was a known word. The time lets a reader tell the end of THIS turn from an older one.
+pub fn carry_turn(out: &mut Value, from: &Value) -> bool {
+    let Some(label) = from["turn"].as_str().and_then(known_label) else { return false };
+    out["turn"] = Value::String(label.to_owned());
+    if let Some(at) = from["turn_at_ms"].as_u64() {
+        out["turn_at_ms"] = Value::from(at);
+    }
+    true
+}
+
 pub fn turn_of(events: &[Event], chat: &str) -> Turn {
     events.iter().fold(Turn::Unknown, |turn, event| match event {
         Event::Conversation { id, .. } if id == chat => Turn::Running,
@@ -192,6 +203,21 @@ mod tests {
             ("a failure does not change the turn", vec![conv(A, 1), Event::Failed { status: Some(429) }], Turn::Running),
         ] {
             assert_eq!(turn_of(&events, A), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_status_carries_the_turn_word_with_its_time_and_never_a_made_up_word() {
+        use serde_json::json;
+        let mut out = json!({"status": "unknown"});
+        assert!(carry_turn(&mut out, &json!({"turn": "ended", "turn_at_ms": 1798008112940u64})));
+        assert_eq!((out["turn"].as_str(), out["turn_at_ms"].as_u64()), (Some("ended"), Some(1798008112940)));
+        let mut out = json!({});
+        assert!(carry_turn(&mut out, &json!({"turn": "running"})));
+        assert!(out.get("turn_at_ms").is_none());
+        for from in [json!({"turn": "garbage", "turn_at_ms": 5}), json!({"turn_at_ms": 5}), json!({}), Value::Null] {
+            let mut out = json!({});
+            assert!(!carry_turn(&mut out, &from) && out.get("turn").is_none() && out.get("turn_at_ms").is_none(), "{from}");
         }
     }
 

@@ -15,8 +15,16 @@ pub(super) fn turn_label(items: &[Value], chat: &str) -> Option<&'static str> {
     network_events::turn_of(&network_events::parse_all(items), chat).label()
 }
 
+/// Pure: the word and the time (milliseconds) of the last `conversation`/`done` event of the chat. A reader compares
+/// the time with the moment its prompt was accepted: a `done` from before it belongs to an older turn.
+pub(super) fn turn_at(items: &[Value], chat: &str) -> Option<(&'static str, u64)> {
+    let label = turn_label(items, chat)?;
+    let at = items.iter().rev().find(|event| matches!(event["name"].as_str(), Some("conversation" | "done")) && event["data"]["conversationId"] == chat)?["ts"].as_u64()?;
+    Some((label, at))
+}
+
 /// `None` when the ring cannot be read or has nothing about the chat.
-pub(super) async fn of(mcp: Arc<dyn BrowserMcp + Send + Sync>, browser: &str, chat: &str) -> Option<&'static str> {
+pub(super) async fn of(mcp: Arc<dyn BrowserMcp + Send + Sync>, browser: &str, chat: &str) -> Option<(&'static str, u64)> {
     let mut items: Vec<Value> = Vec::new();
     let mut since = 0u64;
     for _ in 0..PAGES {
@@ -29,7 +37,7 @@ pub(super) async fn of(mcp: Arc<dyn BrowserMcp + Send + Sync>, browser: &str, ch
         }
         since = next;
     }
-    turn_label(&items, chat)
+    turn_at(&items, chat)
 }
 
 #[cfg(test)]
@@ -54,6 +62,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_time_is_the_one_of_the_last_event_of_the_chat() {
+        let conversation = |id: &str, ts: u64| json!({"name": "conversation", "ts": ts, "data": {"conversationId": id, "startedAt": 5}});
+        let done = |id: &str, ts: u64| json!({"name": "done", "ts": ts, "data": {"conversationId": id, "reason": "turn_complete"}});
+        assert_eq!(turn_at(&[conversation(CHAT, 10), done(CHAT, 20), done("other", 30)], CHAT), Some(("ended", 20)));
+        assert_eq!(turn_at(&[conversation(CHAT, 10), done(CHAT, 20), conversation(CHAT, 40)], CHAT), Some(("running", 40)));
+        assert_eq!(turn_at(&[json!({"name": "conversation", "data": {"conversationId": CHAT}})], CHAT), None, "no time, no answer");
+        assert_eq!(turn_at(&[], CHAT), None);
+    }
+
     /// A ring of 1200 events where the chat's own events are the first and the very last: the walk reaches the newest.
     struct Ring(Vec<Value>);
     impl BrowserMcp for Ring {
@@ -70,9 +88,9 @@ mod tests {
     async fn the_walk_reaches_the_newest_event_of_a_long_ring() {
         let mut events = vec![json!({"name": "conversation", "data": {"conversationId": CHAT, "startedAt": 1}})];
         events.extend((0..1198).map(|i| json!({"name": "ready", "data": {"href": format!("https://chatgpt.com/{i}")}})));
-        events.push(json!({"name": "done", "data": {"conversationId": CHAT, "reason": "turn_complete"}}));
+        events.push(json!({"name": "done", "ts": 1_999, "data": {"conversationId": CHAT, "reason": "turn_complete"}}));
         let ring: Arc<dyn BrowserMcp + Send + Sync> = Arc::new(Ring(events));
-        assert_eq!(of(ring.clone(), "browser", CHAT).await, Some("ended"));
+        assert_eq!(of(ring.clone(), "browser", CHAT).await, Some(("ended", 1_999)));
         assert_eq!(of(ring, "browser", "unknown-chat").await, None);
     }
 }

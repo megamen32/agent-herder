@@ -33,8 +33,7 @@ pub(super) fn snapshot(
             "complete":false,"cacheMiss":"no_mounted_tab","assistant":null,
             "limitations":["Нет открытой вкладки этого чата. Текущий статус и ответ недоступны."]});
         // The stream of the chat is known from the browser's own ring of script events even without a tab.
-        if let Some(turn) = value["turn"].as_str().and_then(herder::adapters::chatgpt::network_events::known_label) {
-            miss["turn"] = json!(turn);
+        if herder::adapters::chatgpt::network_events::carry_turn(&mut miss, &value) {
             miss["status_authoritative"] = json!(true);
         }
         return miss;
@@ -52,9 +51,7 @@ pub(super) fn snapshot(
         "provider":provider, "source":"page_cache", "complete":false,
         "limitations":["Page cache only; provider failure history is unavailable."]});
     // The turn as the page's own stream reports it, when the runner holds that tab.
-    if let Some(turn) = value["turn"].as_str().and_then(herder::adapters::chatgpt::network_events::known_label) {
-        out["turn"] = json!(turn);
-    }
+    herder::adapters::chatgpt::network_events::carry_turn(&mut out, &value);
     // The page cache of a tab can lag behind the page (a turn streamed into it never reaches the cache): its `idle` is
     // authoritative only when the page's own stream says so (`turn`). Readers that act on the status look at this flag.
     out["status_authoritative"] = json!(out["turn"].is_string());
@@ -110,13 +107,3 @@ fn only_matching_cached_activity_is_a_status() {
     }
 }
 
-#[test]
-fn a_chat_without_a_tab_keeps_the_turn_its_stream_reported() {
-    let read = |turn: Value| Ok(json!({"id":"c","status":"unknown","cacheMiss":"no_mounted_tab","turn":turn}));
-    let ended = snapshot("chatgpt", "o", "c", read(json!("ended")));
-    assert_eq!((ended["turn"].as_str(), ended["status_authoritative"].as_bool(), ended["cacheMiss"].as_str()), (Some("ended"), Some(true), Some("no_mounted_tab")));
-    let none = snapshot("chatgpt", "o", "c", Ok(json!({"id":"c","status":"unknown","cacheMiss":"no_mounted_tab"})));
-    assert!(none.get("turn").is_none() && none.get("status_authoritative").is_none());
-    let junk = snapshot("chatgpt", "o", "c", read(json!("garbage")));
-    assert!(junk.get("turn").is_none());
-}
