@@ -8,7 +8,7 @@ use std::{collections::HashMap, sync::{Mutex, OnceLock}};
 
 /// How long a turn may keep its tab.
 pub(super) const LIMIT: Duration = Duration::from_secs(15 * 60);
-/// At most this many tabs are held at once (a profile holds a dozen tabs).
+/// At most this many tabs of one browser are held at once (a profile holds a dozen tabs).
 const MAX_HELD: usize = 8;
 #[cfg(not(test))]
 const POLL: Duration = Duration::from_secs(2);
@@ -52,7 +52,7 @@ fn register(browser: &str, tab: u64, chat: &str, since_ms: u64, now: Instant) ->
     let Ok(mut map) = held().lock() else { return false };
     map.retain(|_, hold| hold.deadline > now);
     let key = (browser.to_owned(), tab);
-    if map.contains_key(&key) || map.len() >= MAX_HELD {
+    if map.contains_key(&key) || map.keys().filter(|(held_browser, _)| held_browser == browser).count() >= MAX_HELD {
         return false;
     }
     map.insert(key, Held { chat: chat.to_owned(), since_ms, deadline: now + LIMIT });
@@ -70,6 +70,10 @@ impl PageConnection {
     /// Fire and forget: the caller goes on, the release happens in the background.
     pub(crate) fn hold_for_turn(&self, chat: &str, since_ms: u64) {
         let Self::Bezbrowser { mcp, browser_id, tab, lease, session_id, .. } = self else { return };
+        // The fakes of other tests count the calls they get: only the tests of this module start the background hold.
+        if cfg!(test) && !browser_id.starts_with("browser-hold-") {
+            return;
+        }
         if !register(browser_id, *tab, chat, since_ms, Instant::now()) {
             return;
         }
