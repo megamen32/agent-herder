@@ -147,6 +147,10 @@ pub(super) fn reconcile(
     if outcome == Unproven {
         warn("continuation_unproven; going on");
     }
+    // A send that went nowhere (rejected, effect none) does not use up the answer it was decided for.
+    if delivery.as_ref().is_some_and(|(_, state)| state == "rejected") {
+        s.sent_for = None;
+    }
     match outcome {
         // The continuation is the latest input now; its history carries over.
         Delivered | Unproven => {
@@ -354,6 +358,11 @@ pub(super) fn retry(turn: &Turn, writer: &Writer, s: &mut State) -> Result<Optio
     Ok(Some(key))
 }
 
+/// The last eight characters of a session ref, for the log.
+pub(super) fn session_tail(session: &str) -> &str {
+    session.get(session.len().saturating_sub(8)..).unwrap_or("")
+}
+
 pub(super) fn continuation_key(turn: &Turn, intent: &str) -> String {
     let id = json!([turn.scope, turn.session, intent, turn.revision]);
     format!("{KEY}{}", hex(&Sha256::digest(id.to_string())))
@@ -391,7 +400,19 @@ pub(super) fn admit(
             finished_readiness(plan, policy::callback_text(answer, &s.auto), idle_only),
         );
     }
+    // One continuation per answer: the same answer a continuation was already sent after is not continued again, whatever
+    // else a restart forgot.
+    let digest = hex(&Sha256::digest(answer.as_bytes()));
+    let (plan, history) = if plan == Plan::Continue && !policy::may_continue_on(s.sent_for.as_deref(), &digest) {
+        (Plan::Wait, s.auto.clone())
+    } else {
+        (plan, history)
+    };
     let asked = std::mem::replace(&mut s.auto, history).asked;
+    if plan == Plan::Continue {
+        s.sent_for = Some(digest.clone());
+        crate::application::log_queue::line(format!("INFO stall watchdog: continuation path=read session=…{} answer={}", session_tail(&turn.session), &digest[..8.min(digest.len())]));
+    }
     // The time of the continuation decided on a read answer: the blind path (no answer to tell turns apart) waits for the
     // deadline after it. The read path needs no spacing: a new answer is a new turn, a repeated one is stopped by `plan`.
     if plan == Plan::Continue {
