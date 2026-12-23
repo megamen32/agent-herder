@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+"""Text already in the message box of an open ChatGPT chat must not stop a send.
+
+A send that was refused leaves herder's own text in the box, and a person may have a draft there. Before,
+every later send into that chat was refused with chatgpt_draft_present. The real runner sends into the fake
+chatgpt.com of chatgpt_stand: its own leftover goes away, the person's draft is back after the send.
+"""
+import argparse
+from contextlib import ExitStack
+import json
+from pathlib import Path
+import sys
+import tempfile
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE / "chatgpt_stand"))
+from ahap_opencode_stand import RpcProcess, persist_evidence  # noqa: E402
+from bezbrowser_smoke import mutate  # noqa: E402
+from browser_adapter_smoke import exact  # noqa: E402
+from stand import CHATGPT, World, base_env, bridge_config, owner_profiles, wait_for  # noqa: E402
+
+LEFTOVER = "Выполни шаг 2.\nСразу."
+DRAFT = "черновик человека\nвторая строка"
+CASES = (("own leftover", LEFTOVER, LEFTOVER, ""), ("draft of a person", DRAFT, "Выполни шаг 3.", DRAFT))
+BOX = 'document.querySelector("#prompt-textarea")'
+READ = f'[...{BOX}.childNodes].map(node => node.textContent).join("\\n")'
+
+
+def typed(text):
+    """Types `text` into the box the way a person does: line by line, through the browser."""
+    return f"""(() => {{ {BOX}.focus(); {json.dumps(text.split(chr(10)))}.forEach((line, index) => {{
+      if (index) document.execCommand("insertParagraph"); document.execCommand("insertText", false, line); }}); }})()"""
+
+
+def run(stack, bins, root):
+    world = World(root)
+    stack.callback(world.close)
+    home = root / "home"
+    home.mkdir(mode=0o700)
+    env = base_env(home)
+    profile = owner_profiles(bins, home, world, bridge_config(root, world), env)["chatgpt"]
+    rpc = RpcProcess(bins["herder_native_stdio"], profile, env)
+    stack.callback(rpc.close)
+    rpc.preflight()
+    session = mutate(rpc, "session_create", {"instance_ref": CHATGPT, "request_key": "first",
+                                             "prompt": "Ответь: ГОТОВ"})["create"]["session_ref"]
+    done = wait_for(lambda: [row for row in world.rows("event") if row["name"] == "done"])
+    tab = done[0]["tab"]
+    for number, (name, left, message, after) in enumerate(CASES):
+        world.page(tab, typed(left))
+        exact(world.page(tab, READ), left, f"{name}: text in the box before the send")
+        mutate(rpc, "deliver_message", {"session_ref": session, "mode": "start", "message": message,
+                                        "request_key": f"case-{number}"})
+        exact([row["text"] for row in world.rows("send")][number + 1:], [message], f"{name}: sent text")
+        exact(wait_for(lambda: world.page(tab, READ) == after, 10), True, f"{name}: box after the send")
+    return {"cases": [name for name, *_ in CASES]}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--bin-dir", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True, help="fresh receipt directory")
+    args = parser.parse_args()
+    names = ("herder-browser", "herder_native_stdio", "ahap-owner-bootstrap")
+    bins = {name: (args.bin_dir / name).resolve(strict=True) for name in names}
+    args.output.mkdir(mode=0o700, parents=True)
+    record = {}
+    try:
+        with tempfile.TemporaryDirectory(prefix="herder-draft-", dir=Path.home()) as temp, ExitStack() as stack:
+            record.update(run(stack, bins, Path(temp)), status="PASS")
+    except Exception as error:
+        record.update(status="FAIL", error=str(error))
+    persist_evidence(args.output / "receipt.json", record)
+    print(json.dumps(record, ensure_ascii=False, sort_keys=True), flush=True)
+    return 0 if record["status"] == "PASS" else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -160,6 +160,16 @@ jobs:
           /usr/bin/python3 -uB tests/native/bezbrowser_watchdog_smoke.py \
             --bin-dir "$RUNNER_TEMP/herder-recovery-core/debug" \
             --output "$RUNNER_TEMP/browser-tabs-watchdog"
+      - name: Text in the message box does not stop a send into an open ChatGPT chat
+        shell: bash
+        run: |
+          export PLAYWRIGHT_MODULE="$RUNNER_TEMP/herder-recovery-cli/node_modules/playwright-core/index.mjs"
+          export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/herder-playwright-browsers"
+          sudo install -d -m 700 -o "$(id -u)" "/run/user/$(id -u)"
+          (cd tests/native && /usr/bin/python3 -uB test_chatgpt_chain_stand.py)
+          /usr/bin/python3 -uB tests/native/chatgpt_draft_smoke.py \
+            --bin-dir "$RUNNER_TEMP/herder-recovery-core/debug" \
+            --output "$RUNNER_TEMP/browser-tabs-draft"
       - name: Keep fixture receipts for diagnosis
         if: always()
         uses: actions/upload-artifact@v4
