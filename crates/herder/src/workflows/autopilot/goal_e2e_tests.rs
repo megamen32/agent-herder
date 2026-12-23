@@ -1,0 +1,79 @@
+//! `/goal <text>` in a session whose agent also declared its goal in the project topic.
+use super::*;
+use crate::application::coordination::mailbox;
+
+const GOAL_COMMAND: &str = "/goal Выпустить страницу целей: код, тесты, выкат";
+
+fn context(now: u64) -> mailbox::Context {
+    mailbox::Context {
+        now_ms: now as i64,
+        at: iso(now),
+        new_id: "m-1".into(),
+        new_key: "key".into(),
+        via: "test".into(),
+        public_base: "https://herder.example".into(),
+    }
+}
+
+#[test]
+fn a_goal_runs_without_a_summarizer_and_the_leader_checks_the_claim() {
+    let directory = tempfile::tempdir().unwrap();
+    let herder = Arc::new(Herder::default());
+    let callbacks = Arc::new(Callbacks::default());
+    let application = application(directory.path(), &herder, &callbacks);
+    let channels = ChannelStore::new(directory.path().join("channels"));
+    let goals = |name: &str, args: Value, now: u64| mailbox::call(&channels, name, args, &context(now)).unwrap();
+    let stored = |now: u64| goals("goal_list", json!({"topic": "agent-herder", "all": true}), now)["goals"][0].clone();
+    tick(&application, &herder, T0);
+    seed_old_sessions(&herder);
+    // An old session with an open goal in the same topic: it must stay asleep.
+    goals("goal_set", json!({"topic": "agent-herder", "me": "old", "text": "старое", "session": "session:old-command"}), T0 - 9_000);
+
+    // The chat already has a finished turn of another task: it is not the result of the goal.
+    herder.put(WORK, "user", "привет", T0 + 5_000, false, "idle");
+    herder.put(WORK, "assistant", "Привет!", T0 + 5_100, true, "idle");
+    tick_with(&application, &herder, Some(&channels), T0 + 6_000);
+    herder.put(WORK, "user", GOAL_COMMAND, T0 + 10_000, false, "running");
+    tick_with(&application, &herder, Some(&channels), T0 + 10_050);
+    assert_eq!(ask_count(&application), 0, "the goal waits for its own answer");
+    goals("goal_set", json!({
+        "topic": "agent-herder", "me": "opencode-1", "session": WORK, "text": "страница целей", "state": "done",
+        "todos": [{"text": "код", "state": "completed"}, {"text": "выкат", "state": "pending"}],
+    }), T0 + 10_060);
+    herder.put(WORK, "assistant", "Owner: стоп. Всё готово.", T0 + 10_100, true, "idle");
+    *herder.replies.lock().unwrap() = VecDeque::from(["Выкатил, страница открывается: 200.".to_owned()]);
+
+    let mut summarizer = VecDeque::new();
+    let mut leader = VecDeque::from([
+        r#"{"verdict":"continue","next_prompt":"Осталось: выкат","reason":null}"#.to_owned(),
+        DONE.to_owned(),
+    ]);
+    let mut asked = Vec::new();
+    let mut states = Vec::new();
+    let mut now = T0 + 10_200;
+    for _ in 0..40 {
+        tick_with(&application, &herder, Some(&channels), now);
+        answer_asks(&application, &mut summarizer, &mut leader, &mut asked);
+        let goal = goals("goal_list", json!({"topic": "agent-herder", "all": true}), now)["goals"]
+            .as_array().unwrap().iter().find(|goal| goal["from"] == "opencode-1").unwrap().clone();
+        if states.last() != Some(&goal["state"]) {
+            states.push(goal["state"].clone());
+        }
+        now += 1_000;
+        if !callbacks.attempts.lock().unwrap().is_empty() {
+            break;
+        }
+    }
+    assert_eq!(asked.len(), 2, "only the leader is asked: {asked:?}");
+    assert!(asked.iter().all(|(session, _)| session == LEADER));
+    let first = &asked[0].1;
+    assert!(first.contains(r#""goal":"Выпустить страницу целей: код, тесты, выкат""#), "{first}");
+    assert!(first.contains(r#""executor_declared":{"#) && first.contains(r#""state":"done""#), "{first}");
+    assert!(first.contains(r#""owner_messages":null"#), "{first}");
+    assert_eq!(states, [json!("done"), json!("active"), json!("done")], "returned to work, then accepted");
+    assert_eq!(callbacks.attempts.lock().unwrap().len(), 1);
+    let delivered = herder.delivered.lock().unwrap();
+    assert!(delivered.iter().all(|(session, _, _)| session == WORK), "{delivered:?}");
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(stored(now)["from"], "opencode-1", "the latest change comes first");
+}

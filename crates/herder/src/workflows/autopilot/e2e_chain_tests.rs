@@ -167,7 +167,7 @@ fn tick(store: &Store, world: &World, now_ms: u64) -> Settled {
         others: &[],
         callback: Some(THREAD),
         receipt: scripted_answer(record, &world.answers),
-        entry_cursor: None,
+        entry_cursor: None, declared: None,
     }))
     .unwrap()
 }

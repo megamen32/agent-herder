@@ -16,6 +16,7 @@ fn start(key: &str) -> Start {
         command_id: format!("cmd-{key}"),
         manual_key: key.into(),
         hint: None,
+        goal: None,
         preceding: vec![],
         previous_answer: None,
         blocked_reason: None,

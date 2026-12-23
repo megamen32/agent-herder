@@ -31,7 +31,7 @@ fn autopilot_role_reservation_is_atomic_with_chat_cas() {
     let repo = crate::workflows::WorkflowRepository::open(tmp.path().join("workflows.json")).unwrap();
     let reserve = |chat: &str, worker: &str| {
         let (mut record, token) = edge::load_chat(&repo, "autopilot", "p", chat, None).unwrap();
-        let start = Start { command_id: "a".into(), manual_key: manual_key("p", chat, "a"), hint: None, preceding: vec![], previous_answer: None, blocked_reason: None };
+        let start = Start { command_id: "a".into(), manual_key: manual_key("p", chat, "a"), hint: None, goal: None, preceding: vec![], previous_answer: None, blocked_reason: None };
         record.active = Some(Active { start, off_requested: false, run_id: None });
         record.roles = Some(roles::Reservation { worker: worker.into(), summarizer: "s".into(), leader: "l".into() });
         record.version += 1;
@@ -325,6 +325,7 @@ fn awaiting_start(command: &str) -> Start {
         command_id: command.into(),
         manual_key: manual_key("p", "c", command),
         hint: None,
+        goal: None,
         preceding: vec![],
         previous_answer: None,
         blocked_reason: None,
@@ -359,8 +360,8 @@ fn autopilot_start_answer_table() {
     let context = |opens_chat: bool, result: Option<NormalizedMessage>, preceding: Vec<NormalizedMessage>| InitialContext {
         preceding,
         hint: None,
-        result,
         goal: None,
+        result,
         blocked_reason: None,
         opens_chat,
     };
@@ -374,5 +375,32 @@ fn autopilot_start_answer_table() {
         let (answer_found, blocked) = start_answer(&ctx, saved);
         assert_eq!(answer_found.as_ref().map(|m| m.id.as_str()), expected);
         assert_eq!(blocked.as_deref(), reason);
+    }
+}
+
+#[test]
+fn autopilot_goal_waits_for_its_own_answer_and_replaces_the_active_run() {
+    let mut chat = record();
+    chat.cursor = Some("boundary".into());
+    chat.active = Some(Active { start: awaiting_start("old"), off_requested: false, run_id: None });
+    let messages = |more: Vec<NormalizedMessage>| [vec![user("boundary", "hi"), answer("before"), user("cmd", "/goal ship")], more].concat();
+    let next = apply(&chat, &messages(vec![]));
+    assert!(next.active.as_ref().unwrap().off_requested, "the new goal ends the old run");
+    assert_eq!(next.queue.len(), 1);
+    assert_eq!((next.queue[0].goal.as_deref(), next.queue[0].is_awaiting()), (Some("ship"), true));
+    let next = apply(&next, &messages(vec![answer("after")]));
+    assert_eq!(next.queue[0].previous_answer.as_ref().unwrap().id, "after");
+}
+
+#[test]
+fn autopilot_goal_does_not_need_the_truncated_history() {
+    use crate::adapters::chatgpt::passive::ConversationSnapshot;
+    let mut chat = record();
+    chat.cursor = Some("boundary".into());
+    for (text, blocked) in [("/goal ship", false), ("/autopilot", true)] {
+        let messages = vec![user("boundary", "hi"), answer("before"), user("cmd", text)];
+        let snapshot = ConversationSnapshot { messages, omitted: Some(true), contiguous_tail_start: Some("boundary".into()) };
+        let next = apply_complete_snapshot(&chat, &snapshot, false, &HashSet::new()).unwrap();
+        assert_eq!(next.queue[0].blocked_reason.is_some(), blocked, "{text}");
     }
 }

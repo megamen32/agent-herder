@@ -1,12 +1,12 @@
 //! Commit the returned record via chat CAS before consuming the new intents.
 //! Pending intents are for reconciliation by key, never a request to resend.
 use super::{
-    Active, ChatRecord, NormalizedMessage, Role, apply_complete_snapshot, backoff, baseline::{self, with_entry},
+    Active, ChatRecord, NormalizedMessage, Role, apply_complete_snapshot, backoff, baseline::{self, with_entry}, declared::claim,
     detect_commands, finish, prompts,
     roles::{self, Reservation},
 };
 use crate::adapters::chatgpt::{
-    autopilot_loop::{self, Action, Event, Phase, State},
+    autopilot_loop::{self, Action, Event, MAX_CORRECTIONS, Phase, State},
     autopilot_review::{Verdict, parse_verdict, review_context},
     autopilot_turn::{Status, Turn, classify_turn},
     passive::ConversationSnapshot,
@@ -40,6 +40,9 @@ pub struct Run {
     pub callback: Option<String>,
     pub reservation: Reservation,
     pub progress: Option<(String, String)>,
+    /// The executor's claim about its goal, as of the last read (`declared::claim`).
+    #[serde(default)]
+    pub declared: Option<serde_json::Value>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Intent {
@@ -108,6 +111,7 @@ pub enum Observation<'a> {
         /// Cursor for a chat that has no cursor yet (see `baseline::entry_for`). None keeps the
         /// first-observation exemption of the history.
         entry_cursor: Option<String>,
+        declared: Option<&'a crate::application::coordination::channel::Goal>,
     },
 }
 
@@ -177,6 +181,7 @@ fn decide(chat: &mut ChatRecord, observation: Observation<'_>, now_ms: u64) -> V
         callback,
         receipt,
         entry_cursor,
+        declared,
     } = observation
     {
         if let Some(r) = receipt
@@ -221,8 +226,10 @@ fn decide(chat: &mut ChatRecord, observation: Observation<'_>, now_ms: u64) -> V
                 return vec![];
             }
         }
-        let run = chat.runtime.run.as_ref().unwrap();
         let messages = &snapshot.messages;
+        let run = chat.runtime.run.as_mut().unwrap();
+        run.declared = claim(declared, messages, &chat.active.as_ref().unwrap().start.command_id);
+        let run = chat.runtime.run.as_ref().unwrap();
         if !baseline::complete_read(snapshot, Some(&run.cursor), fresh, &chat.runtime.own_ids) {
             return fail(chat);
         }
@@ -350,11 +357,12 @@ fn reserve(
         cursor: start.command_id.clone(),
         expected_user: None,
         human: vec![],
-        goal: None,
+        goal: start.goal.clone(),
         result: String::new(),
         callback: callback.map(str::to_owned),
         reservation: roles.clone(),
         progress: None,
+        declared: None,
     });
     chat.roles = Some(roles.clone());
     true
@@ -460,7 +468,7 @@ fn observe_turn(
 fn ask_leader(run: &Run, hint: Option<&str>, goal: &str, result_id: String) -> Effect {
     let sent: Vec<_> = run.state.corrections.iter().filter(|c| c.confirmed).map(|c| c.text.as_str()).collect();
     let human = (!run.human.is_empty()).then(|| run.human.join("\n"));
-    let prompt = review_context(Some(goal), Some(&run.result), &sent, hint, human.as_deref());
+    let prompt = review_context(Some(goal), Some(&run.result), &sent, hint, human.as_deref(), MAX_CORRECTIONS.saturating_sub(run.state.correction_count), run.declared.as_ref());
     Effect::AskLeader { result_id, session: run.reservation.leader.clone(), prompt }
 }
 

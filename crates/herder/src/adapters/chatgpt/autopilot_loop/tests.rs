@@ -66,12 +66,19 @@ fn same_correction_on_a_new_result_is_sent_again() {
     assert!(matches!(a, Action::SendCorrection { ref text, .. } if text == " fix it "), "{a:?}");
 }
 #[test]
-fn cycle_a_b_a_stops() {
+fn results_that_change_nothing_pause_on_the_third() {
     let (s, _) = result(state(), "1", "a ", 1);
     let (s, _) = verdict(s, "1", Verdict::Continue("fix".into()), 2);
     let (s, _) = result(confirm(s, "1", 3), "2", "b", 4);
     let (s, _) = verdict(s, "2", Verdict::Continue("fix2".into()), 5);
-    assert!(matches!(result(confirm(s, "2", 6), "3", " a", 7).1, Action::Stop { .. }));
+    // One return to an old text is still reviewed: the leader may correct it.
+    let (s, a) = result(confirm(s, "2", 6), "3", " a", 7);
+    assert!(matches!(a, Action::RequestReview { .. }), "{a:?}");
+    let (s, _) = verdict(s, "3", Verdict::Continue("fix3".into()), 8);
+    let (s, a) = result(confirm(s, "3", 9), "4", "b", 10);
+    assert!(matches!(a, Action::NotifyPaused { .. }), "{a:?}");
+    let (s, _) = advance(s, Event::HumanInput { at: 11 });
+    assert!(matches!(result(s, "5", "b", 12).1, Action::RequestReview { .. }), "an answer starts the count again");
 }
 #[test]
 fn scenario_two_corrections_then_done() {
@@ -113,7 +120,7 @@ fn leader_timeout_stops() { assert!(matches!(advance(state(), Event::LeaderTimed
 #[test]
 fn key_is_unambiguous() { assert_ne!(delivery_key("a", "bc"), delivery_key("ab", "c")); }
 #[test]
-fn last_correction_still_allows_final_review() {
+fn the_correction_limit_pauses_and_an_answer_resets_it() {
     let mut s = state();
     for i in 0..MAX_CORRECTIONS as u64 {
         let id = i.to_string();
@@ -123,7 +130,11 @@ fn last_correction_still_allows_final_review() {
     }
     let (s, a) = result(s, "last", "last", 1_000);
     assert!(matches!(a, Action::RequestReview { .. }));
-    assert!(matches!(verdict(s, "last", Verdict::Continue("again".into()), 1_001).1, Action::Stop { .. }));
+    let (s, a) = verdict(s, "last", Verdict::Continue("again".into()), 1_001);
+    assert!(matches!(a, Action::NotifyPaused { .. }), "{a:?}");
+    let (s, _) = advance(s, Event::HumanInput { at: 1_002 });
+    assert_eq!(s.correction_count, 0);
+    assert!(matches!(result(s, "more", "more", 1_003).1, Action::RequestReview { .. }));
 }
 
 #[test]
@@ -135,7 +146,7 @@ fn confirmation_during_pause_does_not_double_count_pause_time() {
     let s = confirm(s, "1", 20);
     let (s, _) = advance(s, Event::HumanInput { at: 30 });
     assert_eq!(s.last_progress_at, 30);
-    assert_eq!(s.correction_count, 1);
+    assert_eq!((s.corrections[0].confirmed, s.correction_count), (true, 0), "an answer starts the count again");
 }
 
 #[test]

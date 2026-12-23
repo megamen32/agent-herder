@@ -9,6 +9,7 @@ use super::{
     chat_run,
     edge::{self, WorkflowEdge},
     DiscoveryEdge,
+    declared::{self, Declared},
     live, live_run,
     production_ask,
     roles::Reservation,
@@ -19,6 +20,7 @@ use super::{
     visibility,
 };
 use crate::auth::identity::ConnectionIdentity;
+use crate::application::coordination::channel_store::ChannelStore;
 use crate::mcp::transport::ApplicationPort;
 use crate::workflows::{WorkflowApplication, WorkflowDefinition, WorkflowRepository};
 use std::{collections::BTreeMap, sync::Arc};
@@ -69,6 +71,7 @@ pub async fn run_account(
     identity: &ConnectionIdentity,
     definition: &WorkflowDefinition,
     account: &Account,
+    channels: Option<&ChannelStore>,
     now_ms: u64,
 ) -> Result<(usize, Vec<String>), String> {
     let Some(instance) = account.instance.as_deref() else {
@@ -94,9 +97,11 @@ pub async fn run_account(
     // A chat that owes a callback or an unconfirmed delivery but was not read is settled from its record alone.
     let owed: Vec<String> = session_source::owed_chats(&account.profile, &records).into_iter().filter(|chat| !plan.contains(chat)).collect();
     let runs = production_ask::run_views(app)?;
+    let (goals, goal_warnings) = channels.filter(|_| !plan.is_empty()).map(declared::load).unwrap_or_default();
+    warnings.extend(goal_warnings);
     let mut settled = 0usize;
     for chat in &owed {
-        let (ran, chat_warnings) = settle(app, definition, account, &port, identity, chat, &Ok(None), &runs, at_ms, now_ms).await?;
+        let (ran, chat_warnings) = settle(app, definition, account, &port, identity, chat, &Ok(None), None, &runs, at_ms, now_ms).await?;
         warnings.extend(chat_warnings);
         settled += usize::from(ran);
     }
@@ -121,8 +126,11 @@ pub async fn run_account(
             }
         };
         let read_ok = matches!(reading, Ok(Some(_)));
-        let (ran, chat_warnings) = settle(app, definition, account, &port, identity, chat, &reading, &runs, at_ms, now_ms).await?;
+        let (ran, chat_warnings) = settle(app, definition, account, &port, identity, chat, &reading, goals.get(chat), &runs, at_ms, now_ms).await?;
         warnings.extend(chat_warnings);
+        if let (Some(channels), Some(declared)) = (channels, goals.get(chat)) {
+            warnings.extend(goal_verdict(app, channels, account, chat, declared, records.iter().find(|record| &record.chat == chat), now_ms));
+        }
         if ran && read_ok && let Some(activity) = activity {
             mark_read(app, definition, &account.profile, chat, activity)?;
         }
@@ -142,6 +150,7 @@ async fn settle(
     identity: &ConnectionIdentity,
     chat: &str,
     reading: &Result<Option<crate::adapters::chatgpt::passive::ConversationSnapshot>, crate::adapters::chatgpt::passive::PassiveError>,
+    declared: Option<&Declared>,
     runs: &[RunView],
     baseline_ms: u64,
     now_ms: u64,
@@ -167,7 +176,7 @@ async fn settle(
     let others = tick_edge::other_reservations(&app.workflows, &edge::key(&account.profile, chat)).map_err(|error| error.to_string())?;
     let callback = account.callback.as_deref();
     let settled = live_run::run_once_with(true, &edge, &edges, &account.profile, chat, now_ms, true, |record| {
-        tick_loop::observe(record, reading, &roles, &others, callback, runs, 0, entry.clone())
+        tick_loop::observe(record, reading, &roles, &others, callback, runs, 0, entry.clone(), declared.map(|declared| &declared.goal))
     })
     .await
     .map_err(|error| error.to_string())?;
@@ -180,6 +189,16 @@ async fn settle(
         warnings.extend(ask_delivery::warnings(chat, &after.runtime.pending, runs));
     }
     Ok((ran, warnings))
+}
+
+/// Effect: writes the leader's decision about the executor's declared goal to its topic. A lost line only
+/// leaves the agent's own state there, so a failure is a warning.
+fn goal_verdict(app: &WorkflowApplication, channels: &ChannelStore, account: &Account, chat: &str, declared: &Declared, before: Option<&ChatRecord>, now_ms: u64) -> Option<String> {
+    let edge = WorkflowEdge { application: app, selected: tick_edge::selected(&app.workflows).ok()?, profile: &account.profile, chat };
+    let (after, _) = edge.load(&account.profile, chat).ok()?;
+    let line = declared::verdict_line(before?, &after, &declared.goal)?;
+    let at = chrono::DateTime::from_timestamp_millis(now_ms as i64)?.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    declared::record(channels, declared, line, &at).err().map(|error| format!("autopilot chat {chat}: goal state not recorded: {error}"))
 }
 
 /// Effect: records the activity the chat was read at, so the next sweep reads it only after it moves.

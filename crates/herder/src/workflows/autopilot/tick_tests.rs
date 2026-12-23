@@ -32,7 +32,7 @@ fn autopilot_deferred_receipts_survive_busy_tab_and_429() {
                 others: &[],
                 callback: None,
                 receipt: ack,
-                 entry_cursor: None,
+                 entry_cursor: None, declared: None,
             },
             2,
         );
@@ -65,7 +65,7 @@ fn autopilot_busy_start_and_stale_review() {
             others: &[],
             callback: None,
             receipt: None,
-             entry_cursor: None,
+             entry_cursor: None, declared: None,
         },
         0,
     );
@@ -139,7 +139,7 @@ fn step(
             others: &[],
             callback: Some("thread"),
             receipt,
-             entry_cursor: None,
+             entry_cursor: None, declared: None,
         },
         now,
     );
@@ -187,7 +187,7 @@ fn autopilot_correction_receipt_order_preserves_count_and_latest_input() {
         assert!(matches!(&e[..], [Effect::AskLeader{result_id,..}] if result_id == "r2"));
         let run = c.runtime.run.as_ref().unwrap();
         assert_eq!(run.human, ["clarification"]);
-        assert_eq!(run.state.correction_count, 1);
+        assert_eq!((run.state.corrections[0].confirmed, run.state.correction_count), (true, 0));
         assert!(
             matches!(&e[..], [Effect::AskLeader{prompt,..}] if prompt.contains(r#""sent_corrections":["fix"]"#))
         );
@@ -268,7 +268,7 @@ fn autopilot_pause_preserves_remaining_turn_budget() {
             others: &[],
             callback: None,
             receipt: None,
-             entry_cursor: None,
+             entry_cursor: None, declared: None,
         },
         0,
     );
@@ -463,7 +463,7 @@ fn autopilot_tick_missing_answer_and_role_conflicts() {
                 others: &[other],
                 callback: None,
                 receipt: None,
-                 entry_cursor: None,
+                 entry_cursor: None, declared: None,
             },
             0,
         );
@@ -495,7 +495,7 @@ fn view_of<'a>(
         others: &[],
         callback: None,
         receipt: None,
-        entry_cursor,
+        entry_cursor, declared: None,
     }
 }
 

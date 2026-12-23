@@ -130,6 +130,7 @@ mod tests {
                 command_id: "a".into(),
                 manual_key: "run-b".into(),
                 hint: None,
+                goal: None,
                 preceding: vec![],
                 previous_answer: None,
                 blocked_reason: None,

@@ -433,3 +433,20 @@ fn opening_command_is_not_opening_after_an_earlier_user_message() {
     assert!(ctx.result.is_none());
     assert!(ctx.blocked_reason.is_some());
 }
+
+#[test]
+fn goal_command_table() {
+    let cases = [
+        ("/goal ship it", Some(Command::Goal("ship it".into()))),
+        ("/goal\nship it\nand test", Some(Command::Goal("ship it\nand test".into()))),
+        ("/goal ship it\nand test", Some(Command::Goal("ship it\nand test".into()))),
+        ("/goal off", Some(Command::Off)),
+        ("/goal", None),
+        ("/goals", None),
+        ("text /goal ship", None),
+    ];
+    for (text, expected) in cases {
+        let (_, commands, _) = detect(&[user("b", "hi"), user("cmd", text)], Some("b"), &HashSet::new());
+        assert_eq!(commands.into_iter().next().map(|c| c.command), expected, "{text}");
+    }
+}

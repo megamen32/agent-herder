@@ -63,7 +63,7 @@ mod tests {
             result: result.into(),
             callback: callback.map(str::to_owned),
             reservation: Reservation { worker: "w".into(), summarizer: "s".into(), leader: "l".into() },
-            progress: None,
+            progress: None, declared: None,
         }
     }
 
@@ -74,6 +74,7 @@ mod tests {
                 command_id: "cmd".into(),
                 manual_key: "autopilot:k".into(),
                 hint: None,
+                goal: None,
                 preceding: vec![],
                 previous_answer: None,
                 blocked_reason: None,

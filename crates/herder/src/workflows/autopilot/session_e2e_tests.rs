@@ -7,7 +7,7 @@ use super::{
     edge, prompts, session_tick, settings, tick_edge, tick_loop::Account,
 };
 use crate::adapters::chatgpt::autopilot_review::EXECUTOR_NOTE;
-use crate::application::automation_jobs::JobState;
+use crate::application::{automation_jobs::JobState, coordination::channel_store::ChannelStore};
 use crate::auth::identity::{Caller, ConnectionIdentity, PrincipalId, VerifiedPrincipal};
 use crate::mcp::{catalog, transport::{ApplicationFuture, ApplicationPort}};
 use crate::workflows::{WorkflowApplication, WorkflowHost, callbacks::{WorkflowCallback, WorkflowCompletionReader}};
@@ -15,6 +15,9 @@ use rmcp::model::CallToolResult;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock, atomic::{AtomicBool, AtomicUsize, Ordering}};
+
+#[path = "goal_e2e_tests.rs"]
+mod goal;
 
 const INSTANCE: &str = "opencode-noticeplace-local";
 const WORK: &str = "session:2c0345c7dd3f313ffc34e5ebe0c09298";
@@ -247,12 +250,16 @@ fn account() -> Account {
 
 /// One minute tick of the session transport: the production `run_account` with the fake port.
 fn tick(application: &WorkflowApplication, herder: &Arc<Herder>, now: u64) -> (usize, Vec<String>) {
+    tick_with(application, herder, None, now)
+}
+
+fn tick_with(application: &WorkflowApplication, herder: &Arc<Herder>, channels: Option<&ChannelStore>, now: u64) -> (usize, Vec<String>) {
     herder.set_clock(now);
     let definition = tick_edge::selected(&application.workflows).unwrap();
     let port: Arc<dyn ApplicationPort> = herder.clone();
     let (identity, account) = (identity(), account());
     let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
-    runtime.block_on(session_tick::run_account(application, port, &identity, &definition, &account, now)).unwrap()
+    runtime.block_on(session_tick::run_account(application, port, &identity, &definition, &account, channels, now)).unwrap()
 }
 
 /// Completes every open autopilot ask with the next answer of its role, and records the prompt it was given.

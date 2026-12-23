@@ -181,7 +181,7 @@ mod tests {
                     summarizer: "s".into(),
                     leader: "l".into(),
                 },
-                progress: None,
+                progress: None, declared: None,
             }),
             ..Runtime::default()
         };
@@ -202,6 +202,7 @@ mod tests {
             command_id: format!("cmd-{key}"),
             manual_key: key.into(),
             hint: None,
+            goal: None,
             preceding: vec![],
             previous_answer: None,
             blocked_reason: None,
@@ -280,7 +281,7 @@ mod tests {
             result: "last".into(),
             callback: callback.map(str::to_owned),
             reservation: Reservation { worker: "w".into(), summarizer: "s".into(), leader: "l".into() },
-            progress: None,
+            progress: None, declared: None,
         };
         let chat = |run: Option<Run>, active: bool| {
             let mut record = ChatRecord::new("maha", "chat-1");
@@ -289,6 +290,7 @@ mod tests {
                     command_id: "cmd".into(),
                     manual_key: "autopilot:k".into(),
                     hint: None,
+                    goal: None,
                     preceding: vec![],
                     previous_answer: None,
                     blocked_reason: None,
@@ -328,6 +330,7 @@ mod tests {
                 command_id: "cmd".into(),
                 manual_key: "autopilot:k".into(),
                 hint: None,
+                goal: None,
                 preceding: vec![],
                 previous_answer: None,
                 blocked_reason: None,
@@ -345,7 +348,7 @@ mod tests {
                 result: "last".into(),
                 callback: Some("thread-1".into()),
                 reservation: Reservation { worker: "w".into(), summarizer: "s".into(), leader: "l".into() },
-                progress: None,
+                progress: None, declared: None,
             }),
             ..Runtime::default()
         };

@@ -288,7 +288,7 @@ fn tick(store: &Store, world: &World, leader_rounds: &Cell<usize>, now_ms: u64) 
         others: &[],
         callback: Some(THREAD),
         receipt: role_receipt(record, leader_rounds),
-        entry_cursor: None,
+        entry_cursor: None, declared: None,
     }))
     .unwrap()
 }

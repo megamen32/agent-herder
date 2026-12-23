@@ -48,6 +48,19 @@ immediately visible to `/autopilot status`, to `autopilot_set status`, and to
 the next Codex Stop hook, Claude Code Stop hook, OpenCode turn event, or Hermes
 completion hook for that exact session.
 
+## A goal in an OpenCode or ChatGPT session
+
+`/goal <text>` starts a supervised run toward that text; the text may take several lines. The leader reviews every
+finished answer and either accepts the result, sends the executor what is missing, or pauses the run. `/goal off`
+stops it, and another `/goal <text>` replaces it. `/autopilot` still works: there the goal is derived from the chat.
+Sessions that existed before are never picked up, only a command sent after the feature was switched on starts a run.
+
+- If the agent declared its goal with `goal_set` and its `session`, the leader sees the declared state, note and to-do
+  list as the model's own claim. When the leader returns the work, the goal becomes `active` again; when it accepts the
+  result, `done`; after an off, `cancelled`. A goal last changed before the command belongs to an earlier task and is not shown.
+- The run pauses and asks the thread that gave the task after 20 corrections in a row, or after 3 results in a row that
+  change nothing. Any message in the session resumes it and starts both counts again; without one it ends in 24 hours.
+
 ## Explicit stops in Codex and ZCode
 
 A stop through BezHarness persists a fence for that native session before the

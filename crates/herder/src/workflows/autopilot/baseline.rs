@@ -294,6 +294,7 @@ mod tests {
             callback: None,
             receipt: None,
             entry_cursor: entry,
+            declared: None,
         };
         let (chat, _) = tick::tick(ChatRecord::new("p", "c"), view, 0);
         chat.queue.iter().any(|start| start.command_id == "cmd")
@@ -336,6 +337,7 @@ mod tests {
             callback: None,
             receipt: None,
             entry_cursor,
+            declared: None,
         };
         tick::tick(record, view, 0).0
     }
