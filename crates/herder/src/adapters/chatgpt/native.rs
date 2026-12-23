@@ -499,7 +499,7 @@ impl ChatGptReader {
                 if attempt % 5 == 0 { diag::emit(&diag::receipt(attempt, read.as_ref())); }
                 match receipt_step::step(read.as_ref(), &mut observed, before) {
                     receipt_step::Step::Retry => {
-                        if observed.is_none() && let Some(bound) = network_step::bound(self, &mut feed, text, before, std::time::Instant::now()).await { return Ok(bound); }
+                        if let Some(done) = network_step::acknowledged(self, conversation_id, &mut feed, observed.is_none(), text, before).await { return Ok(done); }
                     }
                     receipt_step::Step::Done(route, message) => return Ok((route, message)),
                     receipt_step::Step::Unknown => return Err(Unknown),

@@ -117,6 +117,19 @@ test('a long answer comes in numbered chunks that join into the whole text, neve
 
 const settle = async (events, name) => { for (let i = 0; i < 200 && !events.some(([n]) => n === name); i++) await new Promise(resolve => setTimeout(resolve, 5)); };
 
+test('the prompt is named once, as soon as the stream took the input, before any answer text', async () => {
+  const early = lines(SSE).slice(0, lines(SSE).findIndex(line => line.includes('"o":"patch"'))).join('\n');
+  const { events, context } = load(async () => new Response(early, { status: 200 }));
+  vm.runInContext("fetch('/backend-api/f/conversation', {method: 'POST'})", context);
+  await settle(events, 'done');
+  const names = events.map(([name]) => name);
+  assert.equal(names.filter(name => name === 'prompt').length, 1, names.join());
+  assert.ok(names.indexOf('prompt') < names.indexOf('done'));
+  assert.ok(!names.includes('answer') || names.indexOf('prompt') < names.indexOf('answer'), 'the prompt comes first');
+  assert.ok(events.filter(([name]) => name === 'answer').every(([, data]) => data.complete === false), 'what had arrived of the answer is not complete');
+  assert.equal(events.find(([name]) => name === 'prompt')[1].text, 'prompt');
+});
+
 test('the page script emits the answer before done when the stream ends normally', async () => {
   const { events, context } = load(async () => new Response(SSE, { status: 200 }));
   vm.runInContext("fetch('/backend-api/f/conversation', {method: 'POST'})", context);

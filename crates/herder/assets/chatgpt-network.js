@@ -149,11 +149,21 @@
     let state = { conversationId: null, reason: 'stream_end', startedAt }; let buffer = '';
     const answer = { conversationId: null, finished: false };
     let answers = emptyAnswers();
+    let promptSent = false;
+    // The prompt is named as soon as the stream says it took the input (`input_message`), long before the answer ends.
+    const sendPrompt = () => {
+      if (promptSent || !state.conversationId) return;
+      const events = promptEvents(state.conversationId, answers);
+      if (!events.length) return;
+      promptSent = true;
+      for (const [name, data] of events) bezbrowser.emit(name, data);
+    };
     const feed = line => {
       answers = reduceAnswers(answers, line);
       const next = scan(state, line); state = next.state;
       if (state.conversationId && !answer.conversationId) { answer.conversationId = state.conversationId; open.set(answer.conversationId, answer); }
       for (const [name, data] of next.emits) bezbrowser.emit(name, data);
+      if (line.includes('"input_message"')) sendPrompt();
     };
     try {
       for (;;) {
@@ -167,7 +177,8 @@
     } catch { state = { ...state, reason: 'aborted' }; }
     const { conversationId, reason } = state;
     // The text of the answer, before `done` can announce its end: whatever the stream carried, complete or not.
-    if (conversationId) for (const [name, data] of [...promptEvents(conversationId, answers), ...answerEvents(conversationId, answers)]) bezbrowser.emit(name, data);
+    sendPrompt();
+    if (conversationId) for (const [name, data] of answerEvents(conversationId, answers)) bezbrowser.emit(name, data);
     if (reason !== 'aborted') { finish(answer, { reason, status: response.status }); return; }
     bezbrowser.emit('stream_end', { conversationId, reason });
     if (!answer.finished) setTimeout(() => finish(answer, { reason, status: response.status, uncertain: true }), ABORT_GRACE_MS);
