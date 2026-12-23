@@ -14,6 +14,8 @@ mod types;
 #[cfg(test)]
 mod history_tests;
 #[cfg(test)]
+mod slow_disk_tests;
+#[cfg(test)]
 mod tests;
 
 pub use registry::JobRegistry;

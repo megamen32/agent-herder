@@ -45,6 +45,7 @@ impl ScopedAuthority {
         use crate::store::intents::{NewIntent, PrepareResult};
         authorize_session(identity, grants, b)?;
         let (_gate, mut writer) = self.lock_bounded(Self::ADMISSION_WAIT)?;
+        writer.without_waiting().map_err(|_| GateError::Store)?;
         if plan.target != *b.address
             || !scope_allowed(writer.connection(), b, scope_generation, &self.generation)?
         {
@@ -96,6 +97,7 @@ impl ScopedAuthority {
     ) -> Result<bool, GateError> {
         authorize_session(identity, grants, b)?;
         let (_gate, mut writer) = self.lock_bounded(Self::CONTENTION_WAIT)?;
+        writer.without_waiting().map_err(|_| GateError::Store)?;
         let tx = writer
             .connection_mut()
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -142,6 +144,7 @@ impl ScopedAuthority {
         let message = message.into();
         authorize_session(identity, grants, b)?;
         let (_gate, mut writer) = self.lock_bounded(Self::CONTENTION_WAIT)?;
+        writer.without_waiting().map_err(|_| GateError::Store)?;
         let pending_wait = (control.requires_clear_waits()
             || mcp_stop::stall::registered(
                 writer.connection(),
@@ -247,6 +250,12 @@ impl ScopedAuthority {
         let codex = control.codex_turn_settings();
         drop(writer);
         drop(_gate);
+        // The intent, and every commit before it, is on the disk before the
+        // message leaves: a power cut then finds an unknown outcome, not a free
+        // key. A disk that fails must not keep the message back.
+        if let Err(error) = crate::store::durability::reach_disk(&self.db) {
+            crate::application::log_queue::line(format!("authority operation=reach_disk error={error}"));
+        }
         let (decision, outcome) = if codex {
             match codex_settings::decide(control, &plan.target, message) {
                 Ok(decision) => {
@@ -270,6 +279,7 @@ impl ScopedAuthority {
         // Re-acquire the gate to record the outcome durably. The intent state
         // guards below make a concurrent stop authoritative.
         let (_gate, mut writer) = self.lock_bounded(Self::CONTENTION_WAIT)?;
+        writer.without_waiting().map_err(|_| GateError::Store)?;
         if let Some(decision) = &decision {
             codex_settings::save_decision(&writer, b, decision, now)?;
         }

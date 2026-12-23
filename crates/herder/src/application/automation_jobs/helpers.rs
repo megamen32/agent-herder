@@ -1,3 +1,6 @@
+use super::types::JobRecord;
+#[cfg(test)]
+use super::types::JobState;
 use std::{io, time::{SystemTime, UNIX_EPOCH}};
 
 pub(super) fn now_ms() -> u64 {
@@ -21,4 +24,47 @@ pub(super) fn invalid_store(error: impl std::fmt::Display) -> io::Error {
 
 pub(super) fn lock_error<T>(_: std::sync::PoisonError<T>) -> io::Error {
     io::Error::other("job registry unavailable")
+}
+
+/// Whether a change must survive a power cut before its author goes on. How far
+/// a run got and how long it computed is only told; everything else decides
+/// what happens next.
+pub(super) fn must_reach_disk(before: &JobRecord, after: &JobRecord) -> bool {
+    decisive(before) != decisive(after)
+}
+
+fn decisive(job: &JobRecord) -> JobRecord {
+    let mut job = JobRecord { updated_at_ms: 0, progress: 0, status_message: None, ..job.clone() };
+    if let Some(metadata) = job.metadata.as_mut().and_then(serde_json::Value::as_object_mut) {
+        metadata.remove("cpu_ms");
+        metadata.remove("cpu_limit_ms");
+        if metadata.is_empty() {
+            job.metadata = None;
+        }
+    }
+    job
+}
+
+#[test]
+fn table_only_progress_may_be_lost_in_a_power_cut() {
+    use serde_json::json;
+    type Change = fn(&mut JobRecord);
+    let job: JobRecord = serde_json::from_value(json!({
+        "id":"job-1","kind":"workflow","request_key":"k","state":"running","created_at_ms":1,"updated_at_ms":1,
+        "owner_session_id":null,"progress":0,"status_message":null,"result":{"journal":{}},"metadata":{"cpu_ms":1},"error":null
+    })).unwrap();
+    let cases: [(&str, bool, Change); 7] = [
+        ("nothing", false, |_| ()),
+        ("progress", false, |job| { job.progress = 5; job.status_message = Some("working".into()); job.updated_at_ms = 9; }),
+        ("cpu time", false, |job| job.metadata = Some(json!({"cpu_ms": 7, "cpu_limit_ms": 9}))),
+        ("state", true, |job| job.state = JobState::Cancelling),
+        ("settlement", true, |job| job.result = Some(json!({"journal": {"0:mcp": {}}}))),
+        ("metadata", true, |job| job.metadata = Some(json!({"cpu_ms": 1, "source": "x"}))),
+        ("error", true, |job| job.error = Some("lost".into())),
+    ];
+    for (name, expected, change) in cases {
+        let mut after = job.clone();
+        change(&mut after);
+        assert_eq!(must_reach_disk(&job, &after), expected, "{name}");
+    }
 }

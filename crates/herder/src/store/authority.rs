@@ -477,7 +477,7 @@ impl Drop for Lease {
         if !db.is_autocommit() && db.execute_batch("ROLLBACK").is_err() {
             return;
         }
-        if std::thread::panicking() || !db.is_autocommit() {
+        if std::thread::panicking() || !db.is_autocommit() || super::durability::wait_again(&db).is_err() {
             return;
         }
         pool.state

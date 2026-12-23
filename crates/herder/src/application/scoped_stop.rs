@@ -64,6 +64,9 @@ pub use types::*;
 #[cfg(test)]
 #[path = "scoped_stop/attachment_handoff_tests.rs"]
 mod attachment_handoff_tests;
+#[cfg(test)]
+#[path = "scoped_stop/slow_handoff_tests.rs"]
+mod slow_handoff_tests;
 /// Both paths come only from trusted launcher configuration, never from MCP.
 #[derive(Clone)]
 pub struct ScopedAuthority {

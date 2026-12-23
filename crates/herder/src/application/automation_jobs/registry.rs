@@ -8,6 +8,9 @@ pub struct JobRegistry {
     archived: Mutex<archive::Index>,
     #[cfg(test)]
     pub(super) fail_next_directory_sync: std::sync::atomic::AtomicBool,
+    /// Runs where this registry waits for the disk.
+    #[cfg(test)]
+    pub(super) on_sync: Mutex<Option<Box<dyn Fn() + Send>>>,
     #[cfg(test)]
     pub(super) fail_next_update_load: std::sync::atomic::AtomicBool,
     #[cfg(test)]
@@ -51,12 +54,14 @@ impl JobRegistry {
             #[cfg(test)]
             fail_next_directory_sync: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
+            on_sync: Mutex::default(),
+            #[cfg(test)]
             fail_next_update_load: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             last_failed_publication: Mutex::new(None),
         };
         fs::create_dir_all(registry.path.parent().unwrap_or(Path::new(".")))?;
-        let (_guard, mut store) = registry.load()?;
+        let (guard, mut store) = registry.load()?;
         let mut changed = false;
         for job in store.jobs.iter_mut().filter(|job| !job.state.terminal()) {
             if matches!(job.state, JobState::Queued | JobState::Cancelling) && durable_queue(job) {
@@ -84,7 +89,7 @@ impl JobRegistry {
             }
         }
         if changed {
-            registry.persist(&store)?
+            registry.persist(guard, &store, true)?
         }
         Ok(registry)
     }
@@ -178,7 +183,7 @@ impl JobRegistry {
                 "invalid job identity",
             ));
         }
-        let (_guard, mut store) = self.load()?;
+        let (guard, mut store) = self.load()?;
         if let Some(existing) = store
             .jobs
             .iter()
@@ -211,16 +216,26 @@ impl JobRegistry {
         let owner = self.owner_file(&job.id)?;
         crate::application::lock_blip::try_lock(&owner).map_err(io::Error::from)?;
         store.jobs.push(job.clone());
-        self.persist(&store)?;
-        self.owned
-            .lock()
-            .map_err(lock_error)?
-            .insert(job.id.clone(), owner);
+        let archived = self.publish(&store)?;
+        self.owned.lock().map_err(lock_error)?.insert(job.id.clone(), owner);
+        drop(guard);
+        self.reach_disk(archived).inspect_err(|_| self.release_unconfirmed_claim(&job.id))?;
         Ok((job, true))
     }
 
 
-    pub(super) fn persist(&self, store: &Store) -> io::Result<()> {
+    /// Publish the store under its lock, then let the lock go before waiting
+    /// for the disk: a saturated one holds a sync for minutes, and every other
+    /// reader and writer of jobs needs the lock.
+    pub(super) fn persist(&self, guard: File, store: &Store, wait: bool) -> io::Result<()> {
+        let archived = self.publish(store)?;
+        drop(guard);
+        if wait || archived { self.reach_disk(archived) } else { Ok(()) }
+    }
+
+    /// Replace the visible store; `true` when finished jobs moved to the history.
+    /// The caller holds the store lock. A crash of the process loses nothing.
+    pub(super) fn publish(&self, store: &Store) -> io::Result<bool> {
         // A history that cannot be written must not stop live jobs: they stay together.
         let live = archive::split(&store.jobs, now_ms(), self.archivable).and_then(|(live, finished)| {
             archive::append(&self.path, &finished)
@@ -228,31 +243,41 @@ impl JobRegistry {
                 .ok()
                 .map(|()| Store { jobs: live })
         });
-        let store = live.as_ref().unwrap_or(store);
-        let bytes = serde_json::to_vec(store).map_err(invalid_store)?;
+        let bytes = serde_json::to_vec(live.as_ref().unwrap_or(store)).map_err(invalid_store)?;
         // Opening can fail even when rename is permitted (e.g. mode 0300).
         // Establish that capability before publishing a different visible job.
         #[cfg(unix)]
-        let parent = fs::File::open(self.path.parent().unwrap_or(Path::new(".")))?;
+        drop(self.directory()?);
         let temporary = self.path.with_extension("tmp");
-        let mut file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&temporary)?;
-        std::io::Write::write_all(&mut file, &bytes)?;
-        file.sync_all()?;
+        fs::write(&temporary, &bytes)?;
         fs::rename(temporary, &self.path)?;
-        #[cfg(test)]
-        if self.fail_next_directory_sync.swap(false, std::sync::atomic::Ordering::SeqCst) {
-            *self.last_failed_publication.lock().unwrap() = Some(store.clone());
-            return Err(io::Error::other(UnconfirmedPublication(io::Error::other("injected directory sync failure"))));
-        }
-        // Persist the replacement directory entry as well as the file contents.
-        // A saved workflow settlement must precede its guest continuation even
-        // when the node, rather than only the owner process, loses power.
-        #[cfg(unix)]
-        parent.sync_all().map_err(|error| io::Error::other(UnconfirmedPublication(error)))?;
-        Ok(())
+        Ok(live.is_some())
+    }
+
+    #[cfg(unix)]
+    fn directory(&self) -> io::Result<File> {
+        File::open(self.path.parent().unwrap_or(Path::new(".")))
+    }
+
+    /// Wait until the visible store is on the disk. A saved workflow settlement
+    /// must precede its guest continuation even when the node, rather than only
+    /// the owner process, loses power. A newer store, published by somebody
+    /// else meanwhile, holds this change too. Never under the store lock.
+    pub(super) fn reach_disk(&self, archived: bool) -> io::Result<()> {
+        let sync = || {
+            #[cfg(test)]
+            if let Some(sync) = self.on_sync.lock().unwrap().as_ref() { sync() }
+            #[cfg(test)]
+            if self.fail_next_directory_sync.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                *self.last_failed_publication.lock().unwrap() = Some(Self::read_store(&self.path)?);
+                return Err(io::Error::other("injected directory sync failure"));
+            }
+            if archived { File::open(archive::path(&self.path))?.sync_all()?; }
+            File::open(&self.path)?.sync_all()?;
+            #[cfg(unix)]
+            self.directory()?.sync_all()?;
+            Ok(())
+        };
+        crate::store::durability::aside(sync).map_err(|error| io::Error::other(UnconfirmedPublication(error)))
     }
 }

@@ -1,4 +1,4 @@
-use super::{archive, registry::{JobRegistry, job_id}, types::{JobRecord, JobState}, helpers::{lock_error, now_ms}};
+use super::{archive, registry::{JobRegistry, job_id}, types::{JobRecord, JobState}, helpers::{lock_error, must_reach_disk, now_ms}};
 use std::{fs::TryLockError, io};
 
 impl JobRegistry {
@@ -23,7 +23,7 @@ impl JobRegistry {
         conflicts: impl Fn(&JobRecord) -> bool,
         activate: impl FnOnce(&mut JobRecord),
     ) -> io::Result<bool> {
-        let (_guard, mut store) = self.load()?;
+        let (guard, mut store) = self.load()?;
         let Some(index) = store.jobs.iter().position(|job| job.id == id) else {
             return Ok(false);
         };
@@ -43,11 +43,12 @@ impl JobRegistry {
                 Err(TryLockError::Error(error)) => return Err(error),
             }
         }
+        drop(owned);
         let job = &mut store.jobs[index];
         job.state = JobState::Running;
         job.updated_at_ms = now_ms();
         activate(job);
-        self.persist(&store)?;
+        self.persist(guard, &store, true)?;
         Ok(true)
     }
 
@@ -75,7 +76,7 @@ impl JobRegistry {
         id: &str,
         activate: impl FnOnce(&mut JobRecord) -> bool,
     ) -> io::Result<bool> {
-        let (_guard, mut store) = self.load()?;
+        let (guard, mut store) = self.load()?;
         let Some(job) = store.jobs.iter_mut().find(|job| job.id == id) else {
             return Ok(false);
         };
@@ -99,11 +100,12 @@ impl JobRegistry {
             if acquired { owned.remove(id); }
             return Ok(false);
         }
+        drop(owned);
         job.state = JobState::Running;
         job.updated_at_ms = now_ms();
         job.error = None;
-        if let Err(error) = self.persist(&store) {
-            owned.remove(id);
+        if let Err(error) = self.persist(guard, &store, true) {
+            self.release_unconfirmed_claim(id);
             return Err(error);
         }
         Ok(true)
@@ -114,7 +116,7 @@ impl JobRegistry {
     /// Live owners, including another registry in this process, are never taken
     /// over. The workflow engine must replay its saved journal before effects.
     pub(crate) fn recover_unowned_running(&self, id: &str) -> io::Result<Option<JobRecord>> {
-        let (_guard, mut store) = self.load()?;
+        let (guard, mut store) = self.load()?;
         let Some(job) = store.jobs.iter_mut().find(|job| job.id == id) else {
             return Ok(None);
         };
@@ -133,8 +135,10 @@ impl JobRegistry {
         job.updated_at_ms = now_ms();
         job.error = Some("workflow claim has no active owner; recovering its saved journal".into());
         let result = job.clone();
-        self.persist(&store)?;
+        let archived = self.publish(&store)?;
         owned.insert(id.to_owned(), owner);
+        drop((owned, guard));
+        self.reach_disk(archived).inspect_err(|_| self.release_unconfirmed_claim(id))?;
         Ok(Some(result))
     }
 
@@ -144,7 +148,7 @@ impl JobRegistry {
         id: &str,
         reconcile: impl FnOnce(&mut serde_json::Value) -> bool,
     ) -> io::Result<()> {
-        let (_guard, mut store) = self.load_job(id)?;
+        let (guard, mut store) = self.load_job(id)?;
         if let Some(metadata) = store
             .jobs
             .iter_mut()
@@ -152,7 +156,7 @@ impl JobRegistry {
             .and_then(|job| job.metadata.as_mut())
             && reconcile(metadata)
         {
-            self.persist(&store)?;
+            self.persist(guard, &store, true)?;
         }
         Ok(())
     }
@@ -183,19 +187,25 @@ impl JobRegistry {
         if self.fail_next_update_load.swap(false, std::sync::atomic::Ordering::SeqCst) {
             return Err(io::Error::other("injected registry load failure"));
         }
-        let (_guard, mut store) = self.load_job(id)?;
+        let (guard, mut store) = self.load_job(id)?;
         let Some(job) = store.jobs.iter_mut().find(|job| job.id == id) else {
             return Ok(None);
         };
         if job.state.terminal() {
             return Ok(Some(job.clone()));
         }
+        let before = job.clone();
         change(job);
         job.updated_at_ms = now_ms();
         let result = job.clone();
-        self.persist(&store)?;
+        let archived = self.publish(&store)?;
+        // Whoever reopens the finished job next must find its lease free.
         if result.state.terminal() {
-            self.owned.lock().map_err(lock_error)?.remove(id);
+            self.release_unconfirmed_claim(id);
+        }
+        drop(guard);
+        if archived || must_reach_disk(&before, &result) {
+            self.reach_disk(archived)?;
         }
         Ok(Some(result))
     }
@@ -232,7 +242,7 @@ impl JobRegistry {
     where
         F: FnOnce(&mut JobRecord),
     {
-        let (_guard, mut store) = self.load_job(id)?;
+        let (guard, mut store) = self.load_job(id)?;
         let Some(job) = store.jobs.iter_mut().find(|job| job.id == id) else {
             return Ok(None);
         };
@@ -256,7 +266,7 @@ impl JobRegistry {
                 }
             }
         }
-        if let Err(error) = self.persist(&store) {
+        if let Err(error) = self.persist(guard, &store, true) {
             if acquired {
                 self.owned.lock().map_err(lock_error)?.remove(id);
             }
@@ -269,17 +279,18 @@ impl JobRegistry {
     where
         F: FnOnce(&mut JobRecord),
     {
-        let (_guard, mut store) = self.load_job(id)?;
+        let (guard, mut store) = self.load_job(id)?;
         let Some(job) = store.jobs.iter_mut().find(|job| job.id == id) else {
             return Ok(None);
         };
         if job.state.terminal() && job.state != JobState::Interrupted {
             return Ok(Some(job.clone()));
         }
+        let before = job.clone();
         change(job);
         job.updated_at_ms = now_ms();
         let result = job.clone();
-        self.persist(&store)?;
+        self.persist(guard, &store, must_reach_disk(&before, &result))?;
         Ok(Some(result))
     }
 
