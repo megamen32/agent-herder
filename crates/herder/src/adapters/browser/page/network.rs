@@ -142,11 +142,10 @@ impl PageConnection {
 
     /// A blank tab of ours: save the script, then enter the chat. The script is in place before the first byte of the
     /// chat loads, so one load is enough (no reload). Fail open: without the script the tab is entered all the same.
-    pub(in crate::adapters::browser) async fn enter_with_script(&mut self, origin: &str) {
+    pub(in crate::adapters::browser) async fn enter_with_script(&mut self, url: &str) {
         self.sweep_network_scripts().await;
         let armed = self.install_network_script().await;
-        let url = super::claim::entry_url(origin);
-        let _ = self.evaluate(&format!("location.assign({}), 0", serde_json::Value::String(url))).await;
+        let _ = self.evaluate(&format!("location.assign({}), 0", serde_json::Value::String(url.to_owned()))).await;
         if !armed {
             crate::adapters::chatgpt::diag_emit("chatgpt network script armed=false (the tab is entered without it)");
         }

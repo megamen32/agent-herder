@@ -57,6 +57,7 @@ mod transport;
 mod values;
 
 pub(in crate::adapters::browser) use mcp::call_mcp;
+pub(in crate::adapters::browser) use claim::LANDING;
 use mcp::*;
 pub(crate) use values::cdp_value;
 use values::*;
