@@ -98,7 +98,7 @@ pub fn verdict(id: &str, anchors: &[Bound], places: &[Place], until: Option<&str
             "moved": moved,
             "question": format!(
                 "Memory `{id}` is in doubt: {why}. If you work with this place, answer with project_memory_write, id `{id}`: \
-still true: anchors with the present fragment (or a new until), no text; wrong: the corrected text with its anchors; no longer needed: removed:true."
+still true: anchors with the present fragment (or a new until), no text; the place is gone or split: the text with all its anchors; wrong: the corrected text with its anchors; no longer needed: removed:true."
             ),
         });
     }

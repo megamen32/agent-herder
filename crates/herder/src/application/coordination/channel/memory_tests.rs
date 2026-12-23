@@ -38,6 +38,27 @@ fn a_later_line_replaces_the_record_and_confirming_adds_a_text() {
 }
 
 #[test]
+fn a_confirmation_keeps_every_anchor() {
+    let anchor = |(file, fragment): &(&str, &str)| Anchor { file: (*file).into(), fragment: (*fragment).into() };
+    let bound = |(file, fragments): &(&str, Vec<&str>)| Bound {
+        file: (*file).into(),
+        fragments: fragments.iter().map(|text| (*text).into()).collect(),
+    };
+    let one = vec![("a", vec!["old"])];
+    let two = vec![("a", vec!["fn x\n1"]), ("a", vec!["fn y\n1"])];
+    let cases = [
+        ("the only one moves", one.clone(), vec![("b", "new")], vec![("b", vec!["new"])]),
+        ("one more file joins", one, vec![("a", "new"), ("b", "text")], vec![("a", vec!["old", "new"]), ("b", vec!["text"])]),
+        ("the alike one of a file", two.clone(), vec![("a", "fn y\n2")], vec![("a", vec!["fn x\n1"]), ("a", vec!["fn y\n1", "fn y\n2"])]),
+        ("both of a file", two, vec![("a", "fn y\n2"), ("a", "fn x\n2")], vec![("a", vec!["fn x\n1", "fn x\n2"]), ("a", vec!["fn y\n1", "fn y\n2"])]),
+    ];
+    for (name, before, given, after) in cases {
+        let result = confirmed(before.iter().map(bound).collect(), given.iter().map(anchor).collect());
+        assert_eq!(result, after.iter().map(bound).collect::<Vec<_>>(), "{name}");
+    }
+}
+
+#[test]
 fn only_the_owner_changes_a_decision() {
     let decision = |text: &str, source: Option<&str>| MemoryLine {
         kind: Some(MemoryKind::Decision),

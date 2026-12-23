@@ -130,6 +130,42 @@ pub fn check_memory_line(line: &MemoryLine) -> Result<(), Code> {
     Ok(())
 }
 
+/// Lines two fragments share, indentation aside.
+fn shared_lines(one: &str, other: &str) -> usize {
+    let lines = |text: &str| -> std::collections::HashSet<String> {
+        text.lines().map(|line| line.trim().to_owned()).filter(|line| !line.is_empty()).collect()
+    };
+    lines(one).intersection(&lines(other)).count()
+}
+
+/// The anchors after a confirmation. Each given fragment becomes the present text of the anchor in its file,
+/// the most alike one when a file has several. A lone anchor confirmed in another file has moved there; any
+/// other new file is one more anchor.
+fn confirmed(mut bounds: Vec<Bound>, given: Vec<Anchor>) -> Vec<Bound> {
+    if let ([only], [anchor]) = (bounds.as_slice(), given.as_slice())
+        && only.file != anchor.file
+    {
+        bounds.clear();
+    }
+    let mut answered = vec![false; bounds.len()];
+    for Anchor { file, fragment } in given {
+        let alike = |bound: &Bound| bound.fragments.iter().map(|known| shared_lines(known, &fragment)).max();
+        let place = (0..answered.len())
+            .rev()
+            .filter(|at| !answered[*at] && bounds[*at].file == file)
+            .max_by_key(|at| alike(&bounds[*at]));
+        match place {
+            Some(at) => {
+                answered[at] = true;
+                bounds[at].fragments.retain(|known| *known != fragment);
+                bounds[at].fragments.push(fragment);
+            }
+            None => bounds.push(Bound { file, fragments: vec![fragment] }),
+        }
+    }
+    bounds
+}
+
 /// The record after a line: `Ok(None)` when the line removes it.
 pub fn next_memory(current: Option<&Memory>, line: MemoryLine) -> Result<Option<Memory>, Code> {
     let decided = current.filter(|memory| memory.kind == MemoryKind::Decision);
@@ -172,22 +208,7 @@ pub fn next_memory(current: Option<&Memory>, line: MemoryLine) -> Result<Option<
     if line.anchors.is_empty() && line.until.is_none() {
         return Err("nothing_to_confirm");
     }
-    for anchor in line.anchors {
-        match memory.anchors.iter_mut().find(|bound| bound.file == anchor.file) {
-            Some(bound) => {
-                bound.fragments.retain(|known| *known != anchor.fragment);
-                bound.fragments.push(anchor.fragment);
-            }
-            // The place is in another file now: the only anchor moves, one of several is added.
-            None => {
-                let bound = Bound { file: anchor.file, fragments: vec![anchor.fragment] };
-                match memory.anchors.as_mut_slice() {
-                    [only] => *only = bound,
-                    _ => memory.anchors.push(bound),
-                }
-            }
-        }
-    }
+    memory.anchors = confirmed(memory.anchors, line.anchors);
     memory.until = line.until.or(memory.until);
     memory.root = line.root.or(memory.root);
     memory.commit = line.commit.or(memory.commit);

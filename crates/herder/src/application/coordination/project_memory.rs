@@ -58,11 +58,15 @@ fn pick_topic(topic: Option<&str>, cwd: Option<&str>) -> Result<String, Code> {
     }
 }
 
-/// Records about `path` (a file or a folder) and with `query` in them; both empty means all.
-fn wanted(memory: &Memory, path: Option<&str>, query: Option<&str>) -> bool {
-    let about = path.is_none_or(|path| {
-        memory.anchors.iter().any(|bound| Path::new(&bound.file).starts_with(path))
+/// Records about `path` (a file or a folder), also when their code has moved there, and with `query` in
+/// them; both empty means all.
+fn wanted(memory: &Memory, places: &[Place], path: Option<&str>, query: Option<&str>) -> bool {
+    let moved = places.iter().filter_map(|place| match place {
+        Place::Moved(file) => Some(file.as_str()),
+        _ => None,
     });
+    let mut files = memory.anchors.iter().map(|bound| bound.file.as_str()).chain(moved);
+    let about = path.is_none_or(|path| files.any(|file| Path::new(file).starts_with(path)));
     let query = query.map(str::to_lowercase);
     about && query.is_none_or(|query| format!("{} {}", memory.id, memory.text).to_lowercase().contains(&query))
 }
@@ -125,16 +129,16 @@ impl Checkout {
     }
 }
 
-fn record_json(memory: &Memory, checkout: Option<&Checkout>, now_ms: i64) -> Value {
-    let places: Vec<Place> = memory
-        .anchors
-        .iter()
-        .map(|bound| checkout.map_or(Place::Unknown, |checkout| checkout.place(bound)))
-        .collect();
+fn places(memory: &Memory, checkout: Option<&Checkout>) -> Vec<Place> {
+    let place = |bound| checkout.map_or(Place::Unknown, |checkout: &Checkout| checkout.place(bound));
+    memory.anchors.iter().map(place).collect()
+}
+
+fn record_json(memory: &Memory, places: &[Place], now_ms: i64) -> Value {
     let mut value = serde_json::to_value(memory).expect("memory serializes");
     value["anchors"] = memory.anchors.iter().map(|bound| json!(bound.file)).collect();
     if let (Some(value), Value::Object(verdict)) =
-        (value.as_object_mut(), verdict(&memory.id, &memory.anchors, &places, memory.until.as_deref(), now_ms))
+        (value.as_object_mut(), verdict(&memory.id, &memory.anchors, places, memory.until.as_deref(), now_ms))
     {
         value.extend(verdict);
         value.remove("root");
@@ -156,15 +160,15 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
             let topic = pick_topic(args.topic.as_deref(), args.cwd.as_deref())?;
             let path = store.topic_path(&topic).ok_or("invalid_topic")?;
             let channel = store.read(&path).map_err(io)?;
-            let found: Vec<&Memory> = channel
+            let anchored = channel.memory.values().any(|memory| !memory.anchors.is_empty());
+            let checkout = anchored.then(|| checkout_for(args.cwd.as_deref(), &channel)).flatten();
+            let records: Vec<Value> = channel
                 .memory
                 .values()
-                .filter(|memory| wanted(memory, args.path.as_deref(), args.query.as_deref()))
+                .map(|memory| (memory, places(memory, checkout.as_ref())))
+                .filter(|(memory, places)| wanted(memory, places, args.path.as_deref(), args.query.as_deref()))
+                .map(|(memory, places)| record_json(memory, &places, ctx.now_ms))
                 .collect();
-            let anchored = found.iter().any(|memory| !memory.anchors.is_empty());
-            let checkout = anchored.then(|| checkout_for(args.cwd.as_deref(), &channel)).flatten();
-            let records: Vec<Value> =
-                found.iter().map(|memory| record_json(memory, checkout.as_ref(), ctx.now_ms)).collect();
             Ok(json!({
                 "topic": topic,
                 "records": records,
@@ -200,7 +204,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
                     Err(code) => Outcome { line: None, result: Err(code) },
                 })
                 .map_err(io)??;
-            let record = memory.map(|memory| record_json(&memory, checkout.as_ref(), ctx.now_ms));
+            let record = memory.map(|memory| record_json(&memory, &places(&memory, checkout.as_ref()), ctx.now_ms));
             Ok(json!({"id": line.id, "removed": record.is_none(), "record": record, "topic": topic, "file": path}))
         }
         _ => Err("unsupported"),

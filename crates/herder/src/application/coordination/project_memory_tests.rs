@@ -44,6 +44,8 @@ fn a_changed_fragment_asks_once_and_a_moved_one_does_not() {
     run(&root, &["add", "b.rs"]);
     let moved = read();
     assert_eq!((&moved["status"], &moved["moved"][0]["to"]), (&json!("fresh"), &json!("b.rs")), "{moved}");
+    let there = call(&store, "project_memory_read", json!({"cwd": cwd, "path": "b.rs"}), &context).unwrap();
+    assert_eq!(there["records"][0]["id"], "m-1", "found by its new file: {there}");
 
     std::fs::remove_file(root.join("b.rs")).unwrap();
     let now = READ.replace("open_file", "open_cached");
@@ -83,6 +85,6 @@ fn records_are_found_by_file_folder_and_words() {
         (None, Some("LIMITS"), true),
         (None, Some("other"), false),
     ] {
-        assert_eq!(wanted(&memory, path, query), expected, "{path:?} {query:?}");
+        assert_eq!(wanted(&memory, &[], path, query), expected, "{path:?} {query:?}");
     }
 }
