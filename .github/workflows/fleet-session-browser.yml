@@ -176,6 +176,9 @@ jobs:
           /usr/bin/python3 -uB tests/native/chatgpt_old_tab_smoke.py \
             --bin-dir "$RUNNER_TEMP/herder-recovery-core/debug" \
             --output "$RUNNER_TEMP/browser-tabs-old-tab"
+          /usr/bin/python3 -uB tests/native/chatgpt_cut_stream_smoke.py \
+            --bin-dir "$RUNNER_TEMP/herder-recovery-core/debug" \
+            --output "$RUNNER_TEMP/browser-tabs-cut-stream"
       - name: Keep fixture receipts for diagnosis
         if: always()
         uses: actions/upload-artifact@v4

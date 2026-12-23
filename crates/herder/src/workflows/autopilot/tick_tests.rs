@@ -81,8 +81,14 @@ fn autopilot_busy_start_and_stale_review() {
         let (_, e) = step(next, &branch, reply(&c, verdict), 40);
         assert!(matches!(e.as_slice(),[Effect::AskLeader{result_id,..}] if result_id=="r3"));
     }
+    // An old copy of the page without the place the run stopped at: the run waits for a newer read, and ends by its clock.
+    let whole = h.clone();
     h.remove(2);
-    let (_, e) = step(c, &h, None, 30);
+    let (waiting, e) = step(c, &h, None, 30);
+    assert!(e.is_empty() && waiting.active.is_some());
+    let (_, e) = step(waiting.clone(), &whole, reply(&waiting, FIX), 40);
+    assert!(matches!(e.as_slice(), [Effect::SendCorrection { .. }]), "{e:?}");
+    let (_, e) = step(waiting, &h, None, 1_900_000);
     assert!(matches!(e.as_slice(), [Effect::StopRun { .. }]));
 }
 
