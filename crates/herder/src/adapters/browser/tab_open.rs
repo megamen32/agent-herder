@@ -258,6 +258,7 @@ mod tests {
                 // The network script is not armed in these fixtures: the flow stays as it was.
                 "browser_script_save" | "browser_script_delete" => json!({"armed": false}),
                 "browser_script_list" => json!([]),
+                "browser_script_events" => json!({"events": [], "next": 0}),
                 "browser_tabs" if args["action"] == "close" => json!({"closed":true}),
                 "browser_cdp" if args["method"] == "Runtime.evaluate" => {
                     let expression = args["params"]["expression"].as_str().unwrap();
