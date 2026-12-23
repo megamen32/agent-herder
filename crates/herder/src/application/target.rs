@@ -294,6 +294,28 @@ pub struct DeliverRequest<'a, P = &'a str> {
     pub retain_until: &'a str,
 }
 
+/// How often and how long a status read that could not tell the activity is repeated before the delivery goes on.
+pub const UNKNOWN_RETRIES: usize = 3;
+pub const UNKNOWN_PAUSE: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The snapshot of `address`; an unknown activity is read again (a failed or racing status read is not a refusal), up to
+/// `UNKNOWN_RETRIES` times `pause` apart. The last snapshot is returned, unknown or not.
+pub async fn settled_snapshot<N: NativeSessionReader>(
+    native: &N,
+    address: &SessionAddress,
+    pause: std::time::Duration,
+) -> Result<crate::domain::adapter::SessionSnapshot, crate::domain::adapter::ReadError> {
+    let mut snapshot = native.snapshot(address).await?;
+    for _ in 0..UNKNOWN_RETRIES {
+        if !matches!(snapshot.activity, crate::domain::adapter::SessionActivity::Unknown) {
+            break;
+        }
+        tokio::time::sleep(pause).await;
+        snapshot = native.snapshot(address).await?;
+    }
+    Ok(snapshot)
+}
+
 /// Resolve and authorize before native preflight, intent admission or submit.
 /// The reader/control and selected instance must be bound by trusted composition.
 pub async fn deliver<R: SessionRegistry, N: NativeSessionReader + NativeSessionControl>(
@@ -316,14 +338,14 @@ pub async fn deliver<R: SessionRegistry, N: NativeSessionReader + NativeSessionC
         return Err(TargetError::Unauthorized);
     };
     let address = resolve_target(registry, request.session, instance)?;
-    let snapshot = native
-        .snapshot(&address)
+    let snapshot = settled_snapshot(native, &address, UNKNOWN_PAUSE)
         .await
         .map_err(|_| TargetError::ReadUnavailable)?;
     if snapshot.address != address {
         return Err(TargetError::SnapshotMismatch);
     }
-    let plan = decide_send(&snapshot, &request.command).map_err(TargetError::Decision)?;
+    let command = SendCommand { mode: crate::domain::adapter::queue_when_unknown(&snapshot, request.command.mode) };
+    let plan = decide_send(&snapshot, &command).map_err(TargetError::Decision)?;
     let payload_hash = dispatch_payload_binding(&plan, request.message);
     let prepared = writer
         .prepare_intent(&NewIntent {
@@ -443,8 +465,7 @@ pub async fn deliver_scoped<
             }
             _ => TargetError::Store,
         })?;
-    let snapshot = reader
-        .snapshot(&address)
+    let snapshot = settled_snapshot(reader, &address, UNKNOWN_PAUSE)
         .await
         .map_err(|_| TargetError::ReadUnavailable)?;
     if snapshot.address != address {
@@ -462,6 +483,8 @@ pub async fn deliver_scoped<
         )
         .map_err(TargetError::Decision)?
     };
+    // A status read that could not tell (even after the repeats) is no reason to refuse: the adapter's queue sends when idle.
+    let mode = if expected_turn.is_some() { mode } else { crate::domain::adapter::queue_when_unknown(&snapshot, mode) };
     let plan = decide_send(&snapshot, &SendCommand { mode }).map_err(TargetError::Decision)?;
     if expected_turn.is_some_and(|expected| plan.expected_turn.as_deref() != Some(expected)) {
         return Err(TargetError::SnapshotMismatch);
