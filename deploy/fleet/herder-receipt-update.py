@@ -26,6 +26,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 
 STATE_DIR = os.path.expanduser("~/.local/state/agent-herder")
@@ -36,6 +37,7 @@ DIST_INDEX = os.path.join(REPO, "dist", "index.js")
 UNIT = os.environ.get("HERDER_RECEIPT_UNIT") or "agent-herder.service"
 POLICY_URL = os.environ.get("HERDER_RECEIPT_POLICY_URL") or "http://127.0.0.1:18787/api/automation/launch-policy"
 POLICY_HOST = "agent.bezrabotnyi.com"  # the server answers 403 to any other Host
+SESSIONS_URL = os.environ.get("HERDER_RECEIPT_SESSIONS_URL") or "http://127.0.0.1:18787/api/sessions"
 DEADLINE_S = float(os.environ.get("HERDER_RECEIPT_DEADLINE_S") or 45)
 TZ_OFFSET = None
 
@@ -152,22 +154,28 @@ def process_started_epoch(pid):
 
 
 def sessions_ready(timeout=90.0, delay=1.0):
-    """Wait for the session catalog to answer; return True on the first success.
+    """Wait for the session catalog to answer; return True on the first answer of the server.
 
     The catalog is ~6 MB and is rebuilt after a restart, so the first request can
-    come back empty or not at all. That is a warm-up, not a failure.
+    come back empty or not at all. That is a warm-up, not a failure. The probe has no login:
+    a 401 with the public Host header already proves the server serves requests, so it counts
+    as ready (without the Host header the server answers 403, which never meant anything).
     """
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
-            request = urllib.request.Request("http://127.0.0.1:18787/api/sessions", method="GET")
-            with urllib.request.urlopen(request, timeout=10) as response:
+            request = urllib.request.Request(SESSIONS_URL, method="GET", headers={"Host": POLICY_HOST})
+            timeout_s = max(0.2, min(10.0, deadline - time.monotonic()))
+            with urllib.request.urlopen(request, timeout=timeout_s) as response:
                 if response.status == 200:
                     response.read(1024)
                     return True
+        except urllib.error.HTTPError as error:
+            if error.code == 401:
+                return True
         except Exception:  # noqa: BLE001
             pass
-        time.sleep(delay)
+        time.sleep(max(0.0, min(delay, deadline - time.monotonic())))
     return False
 
 
