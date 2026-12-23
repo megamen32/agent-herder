@@ -41,7 +41,7 @@ fn with_reply_text(mut page: Value, text: &str) -> Value {
 }
 
 /// The owner names the replies its evidence proves final (`ended_message_ids`). The recorded leader pages carry no
-/// such field, so these two verdict-format tests name the reply as the owner would; see the report.
+/// such field, so these two verdict-format tests name the reply as the owner would.
 fn with_ended_reply(mut page: Value) -> Value {
     let reply = page["page"]["messages"].as_array().unwrap().iter().rev().find(|row| row["role"] == "assistant").unwrap()["id"].clone();
     page["page"]["ended_message_ids"] = serde_json::json!([reply]);
