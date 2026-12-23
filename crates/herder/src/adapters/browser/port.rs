@@ -125,7 +125,10 @@ impl Page {
             return Self::verified_extension(config, link, Some(target)).await;
         }
         if config.bezbrowser.is_some() {
-            return Self::verified_bezbrowser(config, Some(target)).await;
+            // A tab found by its id that herder's record names is ours (a restored chat, a read tab): its script outlives the lease.
+            let ours = target.strip_prefix("bezbrowser-tab-").and_then(|tab| tab.parse::<u64>().ok())
+                .is_some_and(|tab| super::tab_open::memory(config).is_ok_and(|memory| memory.holds(tab)));
+            return super::page::OURS.scope(ours, Self::verified_bezbrowser(config, Some(target))).await;
         }
         let mut identity = config.identity.clone();
         identity.target_id = target.to_owned();
