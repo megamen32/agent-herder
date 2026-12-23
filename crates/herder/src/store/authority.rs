@@ -520,19 +520,20 @@ fn observe_transactions(db: &Connection) {
                 .unwrap_or_else(|e| e.into_inner())
                 .get_or_insert_with(Instant::now);
         },
-    ));
+    ))
+    .ok();
     let commit = start.clone();
     db.commit_hook(Some(move || {
         if let Some(t) = commit.lock().unwrap_or_else(|e| e.into_inner()).take() {
             slow("transaction_commit", Role::Writer, t, None);
         }
         false
-    }));
+    })).ok();
     db.rollback_hook(Some(move || {
         if let Some(t) = start.lock().unwrap_or_else(|e| e.into_inner()).take() {
             slow("transaction_rollback", Role::Writer, t, None);
         }
-    }));
+    })).ok();
 }
 
 #[test]

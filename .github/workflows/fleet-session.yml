@@ -35,7 +35,8 @@ permissions:
 # Fast tier (every PR): routing on ubuntu + arch-guard + cargo check/unit tests of affected crates. Full tier (push to main,
 # nightly, manual, or a PR labelled `full-ci`): macOS, Rust core, native recovery.
 concurrency:
-  group: fleet-session-${{ github.ref }}
+  # Each push to main keeps its own run: the rollout takes that commit's binaries.
+  group: fleet-session-${{ github.event_name == 'push' && github.sha || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:

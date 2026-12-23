@@ -58,6 +58,6 @@ pub(crate) fn unfenced_schema() -> Connection {
 pub(crate) fn count_steps(db: &Connection) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
     let steps = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let seen = steps.clone();
-    db.progress_handler(1, Some(move || { seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed); false }));
+    db.progress_handler(1, Some(move || { seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed); false })).unwrap();
     steps
 }

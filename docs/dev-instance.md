@@ -163,8 +163,10 @@ node limit stays at 8, so raising either limit cannot increase total node
 concurrency beyond that limit. Restart is required to apply changes. The journal's
 `herder_owner_admission` start/end events correlate by process and opaque
 request number. They contain method, owner, principal, timestamp/elapsed time
-and end reason only. A start without an end in the current process is still
-holding capacity; a caller timeout alone does not release it.
+and end reason only. A start without an end in the current process normally
+still holds capacity; a caller timeout alone does not release it. Lines are
+dropped while the journal does not accept them, so if other lines are missing
+around that time, a missing end proves nothing.
 
 In a private HTTP fixture, set one Codex owner to a limit of 1 and hold an
 authorized native read at the fixture adapter. Send one `session_create` with

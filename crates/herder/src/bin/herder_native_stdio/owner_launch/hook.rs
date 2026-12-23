@@ -6,7 +6,7 @@ pub(crate) async fn start_workflow_hook_server(
     server: ScopedTaskServer,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let listener = tokio::net::TcpListener::bind(address).await?;
-    eprintln!("agent-herder workflow hooks listening on {address}");
+    herder::application::log_queue::line(format!("agent-herder workflow hooks listening on {address}"));
     tokio::spawn(async move {
         loop {
             let Ok((stream, _)) = listener.accept().await else {
@@ -16,7 +16,7 @@ pub(crate) async fn start_workflow_hook_server(
             let secret_path = secret_path.clone();
             tokio::spawn(async move {
                 if let Err(error) = handle_workflow_hook(stream, secret_path, server).await {
-                    eprintln!("workflow hook request failed: {error}");
+                    herder::application::log_queue::line(format!("workflow hook request failed: {error}"));
                 }
             });
         }

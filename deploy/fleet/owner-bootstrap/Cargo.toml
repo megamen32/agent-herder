@@ -6,5 +6,5 @@ edition = "2024"
 [dependencies]
 libc = "0.2"
 herder = { path = "../../../crates/herder" }
-rusqlite = { version = "0.37", features = ["bundled", "functions"] }
+rusqlite = { version = "0.39", features = ["cache", "fallible_uint", "bundled", "functions"] }
 serde_json = "1"

@@ -93,7 +93,7 @@ fn the_search_for_unknown_sends_does_not_read_the_old_ones() {
     let (oldest, newest) = window(1_797_416_980).unwrap();
     let steps = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let seen = steps.clone();
-    db.progress_handler(1, Some(move || { seen.fetch_add(1, Ordering::Relaxed); false }));
+    db.progress_handler(1, Some(move || { seen.fetch_add(1, Ordering::Relaxed); false })).unwrap();
     let rows = recent_unknown(&db, "p", &instance, &oldest, &newest, &stamp(1_797_416_980 - WINDOW_SECS - SLACK_SECS).unwrap()).unwrap();
     assert_eq!(rows, [("e".into(), "s".into()), ("a".into(), "s".into())]);
     let steps = steps.load(Ordering::Relaxed);

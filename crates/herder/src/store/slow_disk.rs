@@ -129,7 +129,7 @@ fn a_full_log_is_moved_into_the_database_without_the_writer() {
     held(&path, |writer| writer.put_progress("stall", "s", "0", "now").unwrap());
     let before = *MOVED.0.lock().unwrap();
     disk.delay(SLOW);
-    let big = "x".repeat(6 << 20);
+    let big = "x".repeat(20 << 20);
     let first = held(&path, |writer| writer.put_progress("stall", "big", &big, "now").unwrap());
     let next = held(&path, |writer| writer.put_progress("stall", "s", "1", "now").unwrap());
     assert!(first < SLOW && next < SLOW, "the writer was held for {first:?}, then {next:?}");
