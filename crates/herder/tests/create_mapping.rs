@@ -120,7 +120,9 @@ async fn fake_create_definitely_not_sent_is_rejected_without_replay() {
         )
         .await
         .unwrap(),
-        CreateResult::DefinitelyNotSent
+        CreateResult::DefinitelyNotSent {
+            reason: "busy before write".into()
+        }
     );
     assert_eq!(
         target::create_once(

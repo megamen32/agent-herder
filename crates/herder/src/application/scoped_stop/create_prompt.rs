@@ -70,8 +70,8 @@ fn grant_diagnostic(code: &'static str) -> Diagnostic {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CreatePromptOutcome {
     CreateUnknown,
-    /// `reason` is the adapter's caller-facing reason when the create was refused live;
-    /// a recovered refusal has only the durable rejection, so it carries none.
+    /// `reason` is the adapter's caller-facing reason. A repeated request reads it back from
+    /// the durable rejection.
     CreateDefinitelyNotSent {
         reason: Option<String>,
     },
@@ -263,8 +263,10 @@ where
     )?;
     let session = match recovered {
         RecoveredCreate::Created { session, .. } => session,
-        RecoveredCreate::DefinitelyNotSent { .. } => {
-            return Ok(CreatePromptOutcome::CreateDefinitelyNotSent { reason: None });
+        RecoveredCreate::DefinitelyNotSent { diagnostic, .. } => {
+            return Ok(CreatePromptOutcome::CreateDefinitelyNotSent {
+                reason: super::create_recovery::recorded_reason(diagnostic.as_deref()),
+            });
         }
         RecoveredCreate::Pending => return Ok(CreatePromptOutcome::CreatePending),
         RecoveredCreate::Unknown => return Ok(CreatePromptOutcome::CreateUnknown),
@@ -312,8 +314,10 @@ where
                     options,
                 )? {
                     RecoveredCreate::Created { session, .. } => session,
-                    RecoveredCreate::DefinitelyNotSent { .. } => {
-                        return Ok(CreatePromptOutcome::CreateDefinitelyNotSent { reason: None });
+                    RecoveredCreate::DefinitelyNotSent { diagnostic, .. } => {
+                        return Ok(CreatePromptOutcome::CreateDefinitelyNotSent {
+                            reason: super::create_recovery::recorded_reason(diagnostic.as_deref()),
+                        });
                     }
                     RecoveredCreate::Pending => return Ok(CreatePromptOutcome::CreatePending),
                     RecoveredCreate::Conflict => return Ok(CreatePromptOutcome::Conflict),

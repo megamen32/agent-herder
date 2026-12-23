@@ -63,6 +63,15 @@ pub enum RecoveredCreate {
         address: SessionAddress,
     },
 }
+/// The refusal reason kept in a durable create rejection.
+pub(super) fn recorded_reason(diagnostic: Option<&str>) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(diagnostic?).ok()?;
+    value["reason"]
+        .as_str()
+        .filter(|reason| !reason.trim().is_empty())
+        .map(str::to_owned)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Receipt {
@@ -185,6 +194,24 @@ impl ScopedAuthority {
                 })
             }
             _ => Err(GateError::Store),
+        }
+    }
+}
+
+#[cfg(test)]
+mod recorded_reason_tests {
+    use super::recorded_reason;
+
+    #[test]
+    fn a_repeated_refusal_keeps_its_recorded_reason() {
+        for (diagnostic, expected) in [
+            (Some(r#"{"outcome":"rejected","reason":"cwd /x"}"#), Some("cwd /x")),
+            (Some(r#"{"reason":" "}"#), None),
+            (Some(r#"{"reason":7}"#), None),
+            (Some("not json"), None),
+            (None, None),
+        ] {
+            assert_eq!(recorded_reason(diagnostic).as_deref(), expected, "{diagnostic:?}");
         }
     }
 }
