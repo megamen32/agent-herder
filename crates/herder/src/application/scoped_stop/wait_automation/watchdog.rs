@@ -363,7 +363,11 @@ impl WaitAutomationApplication {
         if s.generation != generation
             || (s.input != input.0 && s.pending.as_ref() != Some(&input.1))
         {
+            // A restart (a new generation) must not let go of the time of the last continuation: the spacing of blind
+            // continuations holds across it (four ten seconds apart after a restart, live 23.12). A new input starts afresh.
+            let kept = if s.generation != generation { s.auto.sent_at } else { 0 };
             s = State::default();
+            s.auto.sent_at = kept;
         }
         s.auto = auto_continue::observe_order(s.auto, order, input_order, w.initial_order);
         s.generation = generation;
