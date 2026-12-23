@@ -1,0 +1,139 @@
+//! The whole send path with nothing simplified in between: the real owner process
+//! (`herder_native_stdio`), the real ZCode runner it spawns and a fake native server. It holds
+//! the request shape the owner really sends, which tests of the runner alone cannot.
+#![cfg(target_os = "linux")]
+
+#[path = "support/owner_state.rs"]
+mod owner_state;
+#[path = "support/zcode_fake.rs"]
+mod zcode_fake;
+
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Write},
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    time::{Duration, Instant},
+};
+use zcode_fake::*;
+
+struct Owner {
+    child: Child,
+    input: Option<ChildStdin>,
+    output: BufReader<ChildStdout>,
+}
+
+/// Without the tasks extension the reply to a call is its result. With it a mutation answers at
+/// once with a task that lasts until the native turn ends; the fake never ends one.
+fn meta(tasks: bool) -> Value {
+    let extensions = if tasks { json!({"io.modelcontextprotocol/tasks":{}}) } else { json!({}) };
+    json!({
+        "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities":{"extensions":extensions},
+        "io.modelcontextprotocol/clientInfo":{"name":"zcode-owner-test","version":"1"}
+    })
+}
+
+impl Owner {
+    fn start(profile: &Path, stops: &Path) -> Owner {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_herder_native_stdio"))
+            .arg("--trusted-owner-profile")
+            .arg(profile)
+            .env("AGENT_HERDER_HUMAN_STOP_STORE", stops)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        Owner {
+            input: child.stdin.take(),
+            output: BufReader::new(child.stdout.take().unwrap()),
+            child,
+        }
+    }
+
+    fn tool(&mut self, tasks: bool, name: &str, arguments: Value) -> Value {
+        let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"_meta":meta(tasks),"name":name,"arguments":arguments}});
+        let input = self.input.as_mut().unwrap();
+        writeln!(input, "{call}").unwrap();
+        input.flush().unwrap();
+        let mut line = String::new();
+        assert!(self.output.read_line(&mut line).unwrap() > 0, "owner exited, see its stderr");
+        serde_json::from_str::<Value>(&line).unwrap()["result"].clone()
+    }
+}
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        self.input.take();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// The profile of an installed Rust ZCode instance. The runner is copied into the private root,
+/// because the owner refuses an executable under a shared directory.
+fn profile(fixture: &Fixture, cwd: &Path) -> PathBuf {
+    let root = fixture.home.parent().unwrap();
+    let runner = root.join("herder_zcode_ahap");
+    let copied = Command::new("cp").arg(env!("CARGO_BIN_EXE_herder_zcode_ahap")).arg(&runner).status().unwrap();
+    assert!(copied.success());
+    fs::set_permissions(&runner, fs::Permissions::from_mode(0o700)).unwrap();
+    let (db, gate, path) = (root.join("state.db"), root.join("gate"), root.join("profile.json"));
+    owner_state::create(&db, &gate);
+    let profile = json!({"database": db, "gate": gate, "generation": owner_state::GENERATION, "owner": {
+        "kind": "zcode", "principal": "owner", "node": "node", "instance": "zcode-fixture",
+        "executable": runner, "code_home": fixture.home, "cwd": cwd,
+        "ahap_env": {"AHAP_ZCODE_TRANSPORT": "official-server", "AHAP_ZCODE_CWD": cwd}}});
+    fs::write(&path, profile.to_string()).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    path
+}
+
+/// ZCode 4.1.2 took 1.5 to 4.4 seconds to turn an accepted input into a message.
+const STORED_AFTER: Duration = Duration::from_secs(3);
+
+/// The first turn fails (as with a refused provider key), which must not close the session.
+#[test]
+fn the_first_prompt_and_a_queued_message_reach_the_native_server_once() {
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let dir = tempfile::Builder::new().prefix("herder-zcode-owner-").tempdir_in(home).unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let fixture = Fixture::in_dir(dir);
+    let cwd = fixture.cwd.clone();
+    let fake = Fake::spawn(
+        &fixture.server_root(),
+        Scenario { store_inputs_after: Some(STORED_AFTER), failed_turns: true, ..Scenario::default() },
+    );
+    register_projects(&fixture.server_root(), &[("p-work", cwd.to_str().unwrap())]);
+    index_task(&fixture.home, NEW_SESSION, &cwd);
+    let mut owner = Owner::start(&profile(&fixture, &cwd), &fixture.stops);
+
+    let create = owner.tool(
+        false,
+        "session_create",
+        json!({"instance_ref":"zcode-fixture","prompt":"first","request_key":"create"}),
+    );
+    let create = &create["structuredContent"];
+    assert_eq!(create["create"]["effect"], "confirmed", "{create}");
+    // Accepted, and its turn is still running.
+    assert_eq!(create["prompt"], json!({"effect":"pending","status":"working"}), "{create}");
+
+    let second = json!({"session_ref":create["create"]["session_ref"],"message":"second",
+        "mode":"queue","request_key":"second"});
+    let sent = owner.tool(true, "deliver_message", second.clone());
+    assert_eq!(sent["status"], "working", "{sent}");
+    let repeated = owner.tool(true, "deliver_message", second);
+    assert_eq!(repeated["taskId"], sent["taskId"], "{repeated}");
+
+    let texts = || -> Vec<Value> { fake.sent().iter().map(|e| e["payload"]["text"].clone()).collect() };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while texts().len() < 2 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // Closing the owner ends every send in flight, so a duplicate could not come later.
+    drop(owner);
+    assert_eq!(texts(), ["first", "second"]);
+}

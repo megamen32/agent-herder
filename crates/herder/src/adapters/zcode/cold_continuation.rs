@@ -499,8 +499,9 @@ pub fn live_status(payload: &Value) -> Option<&'static str> {
         Some("waiting") => Some("needs_input"),
         _ if turn => Some("running"),
         Some("running") => Some("running"),
-        Some("error") => Some("error"),
-        Some("idle" | "completed" | "paused") => Some("idle"),
+        // A failed turn is over, and the session takes the next message. The failure itself stays
+        // readable in `meta.nativeLastTurn`.
+        Some("idle" | "completed" | "paused" | "error") => Some("idle"),
         _ => None,
     }
 }

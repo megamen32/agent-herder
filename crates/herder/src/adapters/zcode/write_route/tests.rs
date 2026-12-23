@@ -300,3 +300,30 @@ fn session_cwd_prefers_the_draft_then_the_native_directory_then_the_default() {
         }
     }
 }
+
+#[test]
+fn active_turn_only_is_dropped_where_it_adds_nothing() {
+    let cases = [
+        (json!({"queue": true, "activeTurnOnly": false}), json!({"queue": true})),
+        (json!({"queue": false, "activeTurnOnly": false}), json!({"queue": false})),
+        (json!({"steer": true, "activeTurnOnly": true}), json!({"steer": true})),
+        (
+            json!({"queue": true, "activeTurnOnly": true}),
+            json!({"queue": true, "activeTurnOnly": true}),
+        ),
+    ];
+    for (options, want) in cases {
+        assert_eq!(normalize_options(&options), want, "{options}");
+    }
+}
+
+#[test]
+fn a_queued_write_names_the_option_it_does_not_support() {
+    let options = json!({"queue": true, "message": "m", "inputId": "i", "serviceTier": "fast"});
+    let Err(Reject::Route(reason)) = plan(&options, false, None) else {
+        panic!("expected a refusal");
+    };
+    assert!(reason.contains("serviceTier"), "{reason}");
+    let known = json!({"queue": true, "message": "m", "inputId": "i", "origin": "automation"});
+    assert_eq!(plan(&known, false, None), Ok(Plan::Writer));
+}

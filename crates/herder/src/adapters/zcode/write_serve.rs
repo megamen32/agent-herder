@@ -299,7 +299,7 @@ impl Writes {
             receipt
         });
         match cold_handoff::send::settle_fence(fenced.is_ok(), outcome) {
-            Settled::Accepted(reply) => Ok(reply),
+            Settled::Accepted(reply) => Ok(self.with_writer(cwd, |writer| writer.confirmed(session, input, &mark, reply))),
             Settled::Absent(reason) => Err(self.absent(&mark, &reason)),
             Settled::Pending(verdict) => Err(verdict_fault(verdict)),
             Settled::Unfenced => Err(refused(UNFENCED)),

@@ -64,3 +64,67 @@ pub fn native_store(path: &Path, cwd: &Path) {
     .unwrap();
 }
 
+/// The task index row the native rename leaves for a session; a draft has no native store row.
+pub fn index_task(home: &Path, session: &str, dir: &Path) {
+    let path = home.join(".zcode/v2/tasks-index.sqlite");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let db = rusqlite::Connection::open(path).unwrap();
+    db.execute_batch(
+        "create table tasks(task_id,workspace_path,title,task_status,created_at,updated_at,model,deleted,archived);",
+    )
+    .unwrap();
+    db.execute(
+        "insert into tasks(task_id,workspace_path,title,deleted,archived) values(?1,?2,'draft',0,0)",
+        rusqlite::params![session, dir.to_str().unwrap()],
+    )
+    .unwrap();
+}
+
+/// The rows the native server keeps for an accepted input: its session, the promoted input and
+/// the user message that carries the command id.
+pub fn store_input(native: &Path, session: &str, cwd: &str, envelope: &serde_json::Value) {
+    store(native, session, cwd, envelope, true);
+}
+
+/// The row the native server keeps for an input it refused at once: cancelled, no message.
+pub fn store_refused_input(native: &Path, session: &str, cwd: &str, envelope: &serde_json::Value) {
+    store(native, session, cwd, envelope, false);
+}
+
+fn store(native: &Path, session: &str, cwd: &str, envelope: &serde_json::Value, promoted: bool) {
+    let db = rusqlite::Connection::open(native).unwrap();
+    db.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+    let command = envelope["commandId"].as_str().unwrap();
+    let text = &envelope["payload"]["text"];
+    let (queue, message) = (format!("queue_{command}"), format!("m-{command}"));
+    // The shape ZCode 4.1.2 stores for an idle session: the text is not in `intent`, and a
+    // queued send that starts at once is recorded as requested with `startNow`.
+    let payload = json!({
+        "intent": {"sourceCommandId": command, "clientId": "agent-herder", "kind": "sendText",
+            "queueItemId": queue, "requestedDelivery": "startNow", "admittedDelivery": "startNow",
+            "attachmentRefs": []},
+        "conversationInputIntent": {"sourceCommandId": command, "text": text,
+            "delivery": {"requested": "startNow", "admitted": "startNow"}},
+        "text": text,
+    });
+    let data = json!({"role": "user", "anchor": {"sourceCommandId": command}});
+    db.execute(
+        "insert into session(id,directory,time_updated) select ?1,?2,5 where not exists(select 1 from session where id=?1)",
+        [session, cwd],
+    )
+    .unwrap();
+    if promoted {
+        db.execute(
+            "insert into message(session_id,id,sequence,time_created,time_updated,data) values(?1,?2,1,0,0,?3)",
+            [session, &message, &data.to_string()],
+        )
+        .unwrap();
+    }
+    let status = if promoted { "promoted" } else { "cancelled" };
+    db.execute(
+        "insert into session_input(id,session_id,kind,status,promoted_message_id,admitted_sequence,promoted_sequence,time_updated,payload)
+         values(?1,?2,'sendText',?5,?3,1,2,5,?4)",
+        rusqlite::params![queue, session, promoted.then_some(message), payload.to_string(), status],
+    )
+    .unwrap();
+}

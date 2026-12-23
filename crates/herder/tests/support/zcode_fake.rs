@@ -28,7 +28,8 @@ mod frame;
 use frame::{decode, frame};
 #[path = "zcode_store.rs"]
 mod store;
-use store::{native_store, rust_owned_lease, store_with_held_session};
+use store::{native_store, rust_owned_lease, store_input, store_refused_input, store_with_held_session};
+pub use store::index_task;
 
 pub const HELD: &str = "held-session";
 pub const FREE: &str = "free-session";
@@ -60,6 +61,14 @@ pub struct Scenario {
     pub refuse_first_create: bool,
     /// The first `createSession` closes the socket without an answer.
     pub drop_first_create: bool,
+    /// The real server stores an accepted input a moment after its answer. The fake writes the
+    /// session, input and message rows into the native store this long after the answer is sent.
+    pub store_inputs_after: Option<Duration>,
+    /// Every turn fails at once (a provider refusal): the live session reads as `error`.
+    pub failed_turns: bool,
+    /// The first `sendConversationCommandV4` is answered `failed` (the model is unavailable):
+    /// the real server keeps the input as cancelled and starts nothing.
+    pub refuse_first_send: bool,
 }
 
 #[derive(Default)]
@@ -201,6 +210,8 @@ struct Answer {
     reply: Result<Value, Value>,
     fires: Vec<Value>,
     drop: bool,
+    /// Work that starts only once the answer is on the wire.
+    after: Option<Box<dyn FnOnce() + Send>>,
 }
 
 fn ok(payload: Value) -> Answer {
@@ -208,6 +219,7 @@ fn ok(payload: Value) -> Answer {
         reply: Ok(payload),
         fires: Vec::new(),
         drop: false,
+        after: None,
     }
 }
 
@@ -216,6 +228,7 @@ fn fail(message: &str) -> Answer {
         reply: Err(json!({"message": message})),
         fires: Vec::new(),
         drop: false,
+        after: None,
     }
 }
 
@@ -249,6 +262,12 @@ fn snapshot(session: &str, draft: bool, queued: bool) -> Value {
                 "control": {"phase": phase, "sessionEnded": false, "activeWorks": [],
                     "apiRetry": null, "stopState": "idle", "canStop": false},
                 "queue": {"autoDrain": false, "items": items}}}}})
+}
+
+fn accepted_input(envelope: &Value, delivery: &Value) -> Answer {
+    ok(json!({"commandId": envelope["commandId"], "status": "accepted",
+        "result": {"type": "inputAccepted", "inputId": envelope["commandId"],
+            "delivery": delivery}}))
 }
 
 fn answer(shared: &Shared, method: &str, args: &Value) -> Answer {
@@ -296,6 +315,9 @@ fn answer(shared: &Shared, method: &str, args: &Value) -> Answer {
             if let Some(trace) = trace {
                 payload["session"]["traceId"] = trace;
             }
+            if shared.scenario.failed_turns && !draft {
+                payload["session"]["status"] = json!("error");
+            }
             ok(payload)
         }
         "subscribeConversationV4" => {
@@ -306,33 +328,48 @@ fn answer(shared: &Shared, method: &str, args: &Value) -> Answer {
                 reply: Ok(json!({"ack": {"subscriptionId": SUB}})),
                 fires: vec![snapshot(&session, draft, shared.scenario.queue_not_empty)],
                 drop: false,
+                after: None,
             }
         }
         "resyncConversationV4" => Answer {
             reply: Ok(json!({})),
             fires: vec![snapshot(&session, draft, shared.scenario.queue_not_empty)],
             drop: false,
+            after: None,
         },
         "queryConversationCommandsV4" => {
             ok(json!({"results": [{"key": args["commands"][0], "result": "unknown"}]}))
         }
         "sendConversationCommandV4" => {
             let envelope = args["envelope"].clone();
-            counters.sends.fetch_add(1, Ordering::SeqCst);
+            let nth = counters.sends.fetch_add(1, Ordering::SeqCst) + 1;
             counters.sent.lock().unwrap().push(envelope.clone());
+            if shared.scenario.refuse_first_send && nth == 1 {
+                let native = shared.root.parent().unwrap().join("cli/db/db.sqlite");
+                store_refused_input(&native, &session, &cwd, &envelope);
+                return ok(json!({"commandId": envelope["commandId"], "status": "failed",
+                    "reasonCode": "modelUnavailable", "message": "no such model", "revisionAtDecision": 21}));
+            }
             counters.accepted.lock().unwrap().push(session.clone());
+            if let Some(delay) = shared.scenario.store_inputs_after {
+                let native = shared.root.parent().unwrap().join("cli/db/db.sqlite");
+                return Answer {
+                    after: Some(Box::new(move || {
+                        std::thread::sleep(delay);
+                        store_input(&native, &session, &cwd, &envelope);
+                    })),
+                    ..accepted_input(&args["envelope"], &json!("startNow"))
+                };
+            }
             if shared.scenario.drop_on_send {
                 return Answer {
                     reply: Ok(Value::Null),
                     fires: Vec::new(),
                     drop: true,
+                    after: None,
                 };
             }
-            ok(
-                json!({"commandId": envelope["commandId"], "status": "accepted",
-                "result": {"type": "inputAccepted", "inputId": envelope["commandId"],
-                    "delivery": envelope["payload"]["requestedDelivery"]}}),
-            )
+            accepted_input(&envelope, &envelope["payload"]["requestedDelivery"])
         }
         "sendPrompt" => {
             counters.prompts.fetch_add(1, Ordering::SeqCst);
@@ -354,6 +391,7 @@ fn answer(shared: &Shared, method: &str, args: &Value) -> Answer {
                     reply: Ok(Value::Null),
                     fires: Vec::new(),
                     drop: true,
+                    after: None,
                 };
             }
             if shared.scenario.refuse_first_create && nth == 1 {
@@ -436,6 +474,9 @@ async fn serve_one(stream: tokio::net::TcpStream, shared: Arc<Shared>) {
                 if sent.is_err() {
                     return;
                 }
+                if let Some(work) = reply.after {
+                    std::thread::spawn(work);
+                }
                 for fire in reply.fires {
                     if socket.send(frame(204, listener, &fire)).await.is_err() {
                         return;
@@ -461,7 +502,11 @@ pub struct Fixture {
 
 impl Fixture {
     pub fn new() -> Fixture {
-        let dir = tempfile::tempdir().unwrap();
+        Fixture::in_dir(tempfile::tempdir().unwrap())
+    }
+
+    /// The owner accepts only a profile whose whole path is private, so its test picks the root.
+    pub fn in_dir(dir: tempfile::TempDir) -> Fixture {
         let root = dir.path().to_path_buf();
         let fixture = Fixture {
             home: root.join("home"),
