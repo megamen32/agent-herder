@@ -199,37 +199,3 @@ test('a mounted stale query cache is refetched when the page shows prompts it la
   // The live read failing keeps the cached display instead of an error.
   assert.equal((await setup(false, ['m', 'next'])).text, 'hello');
 });
-
-test('after done the held tab refetches the conversation once and reads the whole answer', async () => {
-  const hashOf = value => createHash('sha256').update(value).digest('hex');
-  const message = (id, role, text, extra = {}) => ({id, message:{id, create_time:extra.t ?? 1, author:{role}, content:{content_type:'text', parts:[text]}, ...extra.m}});
-  const partial = 'a'.repeat(84), whole = 'b'.repeat(2573);
-  const stale = {conversation_id:'abc', current_node:'n', mapping:{m:{...message('m','user','hello'),parent:null}, n:{...message('n','assistant',partial,{t:2,m:{status:'in_progress',end_turn:false}}),parent:'m'}}};
-  const fresh = {conversation_id:'abc', current_node:'n', mapping:{m:{...message('m','user','hello'),parent:null}, n:{...message('n','assistant',whole,{t:2,m:{status:'finished_successfully',end_turn:true}}),parent:'m'}}};
-  const run = async (refreshAfter, data = stale, gateDenied = false) => {
-    const dataset = {themeAccountId:'A', themeUserId:'u'};
-    const state = {status:'success', dataUpdatedAt:Date.now() - 1000, data};
-    const client = {getQueryCache:()=>({getAll:()=>[{queryKey:['chatgpt-conversation','abc'],state,isActive:()=>true}]})};
-    const fetched = [];
-    const context = vm.createContext({crypto:webcrypto,TextEncoder,TextDecoder,URL,performance,setTimeout,clearTimeout,
-      location:{origin:'https://chatgpt.com',pathname:'/c/abc',href:'https://chatgpt.com/c/abc',search:'',hash:''},
-      document:{documentElement:{dataset},querySelector:()=>({__reactFiberTest:{memoizedProps:{client}}}),querySelectorAll:()=>[]},
-      fetch:async url => {
-        fetched.push(String(url));
-        if (String(url).includes('/api/auth/session')) return Response.json({account:{id:'A'},user:{id:'u'},accessToken:'t'});
-        return Response.json(fresh);
-      }});
-    vm.runInContext('globalThis.window=globalThis',context);
-    context[Symbol.for('agent-herder.chatgpt.identity-epoch')] = {key:'A\nu', since:0};
-    const load = async file => vm.runInContext(`(${await readFile(new URL(file,import.meta.url),'utf8')})`, context);
-    const native = await load('native.js'), read = await load('read.js');
-    const result = await native(read,{op:'read',id:'abc',gateDenied,refreshAfter,
-      cachePolicy:{maxAge:30000,reuse:15000,mounted:false},scope:hashOf('A')});
-    const answer = result.value.messages.find(m => m.role === 'assistant');
-    return {length:answer.text.length, endTurn:answer.endTurn, loads:fetched.filter(url => url.includes('/backend-api/conversations/abc')).length};
-  };
-  assert.deepEqual(await run(undefined), {length:84, endTurn:false, loads:0}, 'no done: the cache as it is, no load');
-  assert.deepEqual(await run(1234), {length:2573, endTurn:true, loads:1}, 'done: one load, the whole answer');
-  assert.deepEqual(await run(1234, fresh), {length:2573, endTurn:true, loads:0}, 'the cache already has the end: no load');
-  assert.deepEqual(await run(1234, stale, true), {length:84, endTurn:false, loads:0}, 'the gate is closed (cooldown, gap): the cache as it is');
-});

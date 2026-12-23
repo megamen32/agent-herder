@@ -6,6 +6,7 @@ import { readFile } from 'node:fs/promises';
 
 const SCRIPT = await readFile(new URL('./chatgpt-network.js', import.meta.url), 'utf8');
 const SSE = await readFile(new URL('../tests/fixtures/chatgpt-stream/answer_turn.sse', import.meta.url), 'utf8');
+const TOOL_SSE = await readFile(new URL('../tests/fixtures/chatgpt-stream/tool_turn.sse', import.meta.url), 'utf8');
 const CHAT = '6b2b8c27-fab0-83e8-84e9-782dd4d8bd0c';
 
 // The script in a fake page: the events it emits, and the pure functions it exposes.
@@ -41,6 +42,15 @@ test('the recorded turn builds one complete final answer from its patches', () =
   assert.ok(data.text.endsWith('30. строка 30 — космос\n\nГОТОВО'));
   // The copy of the text in the metadata paths is not appended to it.
   assert.equal(data.text.split('ГОТОВО').length, 2);
+});
+
+test('a recorded turn with a tool (code, tool output, reasoning, final text) gives only the final answer, whole', () => {
+  const { api } = load();
+  const events = api.answerEvents(CHAT, reduce(api, TOOL_SSE));
+  assert.equal(events.length, 1, 'thoughts, code and tool output are not answers');
+  const [, data] = events[0];
+  assert.deepEqual([data.complete, data.channel, data.status, data.endTurn], [true, 'final', 'finished_successfully', true]);
+  assert.equal(data.text, '121932631112635269 ГОТОВО');
 });
 
 test('a stream cut before the end of the answer is not complete', () => {

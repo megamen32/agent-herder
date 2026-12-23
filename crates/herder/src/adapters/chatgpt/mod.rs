@@ -1,6 +1,6 @@
 //! ChatGPT operations on one account and Chrome target, and offline transcript projection.
 
-pub mod answer_ready; pub mod dots; pub mod network_events;
+pub mod answer_events; pub mod answer_ready; pub mod dots; pub mod network_events;
 pub mod answer_ready_edge; pub mod unfinished; pub mod autopilot_commands; pub mod autopilot_loop; pub mod autopilot_review; pub mod autopilot_turn;
 mod handoff; mod native; pub(crate) use native::diag_emit; pub mod passive; pub use handoff::{Handoff, HandoffClick, MAX_KEY, classify, printable};
 
@@ -45,7 +45,7 @@ pub enum NormalizeError {
     ContextTooLarge,
 }
 
-mod read_error; mod refresh_after; mod reply_text; mod throttle; pub(crate) use throttle::cooldown_remaining; #[cfg(not(test))] pub(crate) use throttle::shared_root as shared_runtime_dir;
+mod read_error; mod reply_text; mod throttle; pub(crate) use throttle::cooldown_remaining; #[cfg(not(test))] pub(crate) use throttle::shared_root as shared_runtime_dir;
 pub use read_error::ChatGptReadError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

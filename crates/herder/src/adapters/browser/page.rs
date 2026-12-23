@@ -50,6 +50,7 @@ mod act;
 mod claim;
 mod close;
 mod mcp; mod network;
+pub(in crate::adapters::browser) use network::ring_events;
 mod read;
 mod site;
 mod state;

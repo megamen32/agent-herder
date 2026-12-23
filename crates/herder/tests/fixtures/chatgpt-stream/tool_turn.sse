@@ -1,0 +1,29 @@
+data: {"type": "input_message", "conversation_id": "6b2b8f1c-c520-83e8-95f0-45cec9aedb85"}
+
+data: {"v": {"message": {"id": "001bd250-e48c-4f11-be6d-0e80c7144ff9", "author": {"role": "user"}, "content": {"content_type": "text", "parts": ["prompt"]}, "status": "finished_successfully", "end_turn": null}}}
+
+data: {"v": {"message": {"id": "891f6e16-52af-439e-b896-154d41d43777", "author": {"role": "assistant"}, "content": {"content_type": "model_editable_context"}, "status": "finished_successfully", "end_turn": null}}}
+
+data: {"v": {"message": {"id": "b20d199e-b0c8-46a1-9c30-4a4e8fa1f278", "author": {"role": "assistant"}, "content": {"content_type": "thoughts"}, "status": "finished_successfully", "end_turn": false}}}
+
+data: {"v": {"message": {"id": "87e77152-5069-4394-b1dc-320bf88f3d6b", "author": {"role": "assistant"}, "content": {"content_type": "code"}, "status": "finished_successfully", "end_turn": false}}}
+
+data: {"v": {"message": {"id": "e675ed56-0bb4-4cf9-a496-d15a0afe42a3", "author": {"role": "tool"}, "content": {"content_type": "execution_output"}, "status": "finished_successfully", "end_turn": null}}}
+
+data: {"o": "patch", "v": [{"p": "/message/content/thoughts/0/summary", "o": "replace", "v": "x"}, {"p": "/message/metadata/dil_v2_reasoning/appData/title", "o": "replace", "v": "x"}, {"p": "/message/metadata/dil_v2_reasoning/appData/items/0/label", "o": "replace", "v": "x"}, {"p": "/message/metadata/dil_v2_reasoning/appData/current_status", "o": "replace", "v": "x"}], "c": 15}
+
+data: {"v": [{"p": "/message/content/thoughts/0/finished", "o": "replace", "v": true}, {"p": "/message/metadata/is_visually_hidden_from_conversation", "o": "replace", "v": true}, {"p": "/message/metadata/dil_v2_reasoning/appData/title", "o": "replace", "v": "x"}, {"p": "/message/metadata/dil_v2_reasoning/appData/isActive", "o": "replace", "v": false}, {"p": "/message/metadata/dil_v2_reasoning/appData/items/0/isActive", "o": "replace", "v": false}, {"p": "/message/metadata/dil_v2_reasoning/appData/current_status", "o": "remove", "v": null}, {"p": "/message/metadata/conversation_followup_suggestions_eligible", "o": "replace", "v": true}]}
+
+data: {"v": {"message": {"id": "318a6a41-f073-439b-8e76-612105f1091d", "author": {"role": "assistant"}, "content": {"content_type": "reasoning_recap"}, "status": "finished_successfully", "end_turn": false}}}
+
+data: {"v": {"message": {"id": "cf8f5f1d-678a-4029-bbac-d6eb684d6e59", "author": {"role": "assistant"}, "content": {"content_type": "text", "parts": ["121"]}, "status": "in_progress", "end_turn": null, "channel": "final"}}}
+
+data: {"o": "patch", "v": [{"p": "/message/content/parts/0", "o": "append", "v": "932631112635269 ГОТОВО"}, {"p": "/message/metadata/model_dil_v2/constants", "o": "append", "v": {"0": "121932631112635269 ГОТОВО"}}, {"p": "/message/metadata/model_dil_v2/fallbackMarkdown", "o": "append", "v": "x"}]}
+
+data: {"v": [{"p": "/message/status", "o": "replace", "v": "finished_successfully"}, {"p": "/message/end_turn", "o": "replace", "v": true}, {"p": "/message/metadata", "o": "append", "v": {"can_save": true, "finish_details": {"type": "stop", "stop_tokens": [200002]}, "is_complete": true, "search_result_groups": []}}]}
+
+data: {"p": "/message/metadata/conversation_followup_suggestions_eligible", "o": "replace", "v": true}
+
+data: {"type": "message_stream_complete", "conversation_id": "6b2b8f1c-c520-83e8-95f0-45cec9aedb85"}
+
+data: [DONE]

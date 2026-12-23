@@ -376,12 +376,10 @@ impl ChatGptReader {
         if super::dots::is_session(id) {
             return if cache_only { Err(ChatGptReadError::InvalidResponse) } else { Ok((self.dot_snapshot(id).await?, None)) };
         }
-        // After the page's `done` the cache of a held tab may still lack the end of the answer: ask for one refetch.
-        let refresh = if cache_only || display_only { None } else { self.refresh_after(id).await };
         let mut value = self
             .native(
                 "read",
-                json!({"id": id, "displayOnly":display_only,"watchdogCacheOnly":cache_only,"refreshAfter":super::refresh_after::param(refresh)}),
+                json!({"id": id, "displayOnly":display_only,"watchdogCacheOnly":cache_only}),
             )
             .await?;
         if value["id"].as_str() != Some(id) {
@@ -391,8 +389,12 @@ impl ChatGptReader {
         }
         let omitted = value["omitted"].as_bool();
         let contiguous_tail_start = value["contiguous_tail_start"].as_str().map(str::to_owned);
-        let messages = serde_json::from_value(value["messages"].take())
+        let mut messages: Vec<super::NormalizedMessage> = serde_json::from_value(value["messages"].take())
             .map_err(|_| ChatGptReadError::InvalidResponse)?;
+        // The cache of a tab that streamed the turn lacks the end of its answer; the stream the page's script copied has it.
+        if !cache_only && !display_only && let Some(answer) = self.confirmed_answer(id).await {
+            super::answer_events::overlay(&mut messages, &answer);
+        }
         let live = mounted::turn(&value["watchdog_nodes"]);
         if cache_only && live.is_none() {
             return Err(ChatGptReadError::InvalidResponse);
