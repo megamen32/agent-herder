@@ -121,3 +121,18 @@ async fn a_shared_lease_is_released_only_by_the_last_operation_that_uses_it() {
     send.close().await;
     assert_eq!(releases(), 1, "the last one releases");
 }
+
+/// The bridge rejects a command for a lease that was released or replaced: the command did not run, so the runner takes the
+/// tab again and repeats it once (the integration stand caught commands with a released lease).
+#[tokio::test]
+async fn a_command_rejected_for_a_lost_lease_claims_the_tab_again_and_runs_once() {
+    let fake = Arc::new(FakeMcp::default());
+    let mut page = PageConnection::claim_bezbrowser(fake.clone(), "browser-lost-lease".into(), identity(), Some("bezbrowser-tab-42"), "https://chatgpt.com", None, None).await.unwrap();
+    let before = fake.calls.lock().unwrap().iter().filter(|(tool, _)| tool == "browser_tab_claim").count();
+    fake.lease_lost_once.store(true, Ordering::Relaxed);
+    assert!(page.href().await.is_ok());
+    let calls = fake.calls.lock().unwrap();
+    assert_eq!(calls.iter().filter(|(tool, _)| tool == "browser_tab_claim").count(), before + 1, "claimed again once");
+    let last = calls.iter().rev().find(|(tool, _)| tool == "browser_cdp").unwrap();
+    assert_eq!(last.1["leaseId"], "lease-renewed", "the repeat carries the new lease");
+}

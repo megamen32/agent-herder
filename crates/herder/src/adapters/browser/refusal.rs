@@ -9,6 +9,12 @@ pub(super) fn is_leased(error: &ParentSinkError) -> bool {
     error.code == "browser_chat_tool_error" && error.message == "TAB_LEASED"
 }
 
+/// Pure: the bridge says the lease of the command is not the tab's current one (released, replaced or expired). The command
+/// was rejected before it ran, so claiming the tab again and repeating it once is safe, a send included.
+pub(super) fn is_lease_lost(error: &ParentSinkError) -> bool {
+    error.code == "browser_chat_tool_error" && matches!(error.message.as_str(), "LEASE_REQUIRED" | "LEASE_EXPIRED" | "LEASE_INVALID" | "LEASE_LOST")
+}
+
 pub(super) fn map_mcp_error(error: ParentSinkError) -> CdpError {
     if let Some(retry_after_ms) = error.retry_after_ms {
         return CdpError::RateLimited { retry_after_ms };
@@ -99,6 +105,20 @@ impl BrowserSubmitError {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn table_a_lost_lease_is_told_from_the_other_refusals() {
+        let refusal = |code: &'static str, message: &str| super::ParentSinkError { code, retry_at: None, retry_after_ms: None, message: message.into() };
+        for (error, expected) in [
+            (refusal("browser_chat_tool_error", "LEASE_REQUIRED"), true),
+            (refusal("browser_chat_tool_error", "LEASE_EXPIRED"), true),
+            (refusal("browser_chat_tool_error", "LEASE_INVALID"), true),
+            (refusal("browser_chat_tool_error", "TAB_LEASED"), false),
+            (refusal("browser_chat_timeout", "LEASE_REQUIRED"), false),
+        ] {
+            assert_eq!(super::is_lease_lost(&error), expected, "{error:?}");
+        }
+    }
+
     #[test]
     fn only_a_refusal_for_another_holders_live_lease_is_a_busy_tab() {
         let refusal = |code: &'static str, message: &str| super::ParentSinkError { code, retry_at: None, retry_after_ms: None, message: message.into() };
