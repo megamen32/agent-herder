@@ -1,6 +1,6 @@
 //! Pure discovery and admission state. No automation is registered here.
 #![allow(dead_code)]
-mod baseline; mod finish; mod effect_receipt; mod pace; mod bezbrowser; mod edge; mod off; mod roles; mod discovery; mod backoff; mod ask_queue; mod tick; mod executor; mod cron; mod live; mod live_run; mod live_admit; mod settings; mod cron_state; mod production_edges; pub(super) mod ask_run; mod ask_delivery; mod production_ask; mod production_callback; mod tick_loop; mod chat_run; mod stop_receipt; mod role_guard; mod read_deadline; mod failure_text; pub(crate) mod role_chats; mod visibility; mod stale_active; pub(super) mod tick_edge; mod session_source; mod session_pages; mod prompts; mod session_edge; mod session_tick;
+mod baseline; mod finish; mod effect_receipt; mod pace; mod bezbrowser; mod edge; mod off; mod roles; mod discovery; mod backoff; mod ask_queue; mod tick; mod executor; mod cron; mod live; mod live_run; mod live_admit; mod settings; mod cron_state; mod production_edges; pub(super) mod ask_run; mod ask_delivery; mod production_ask; mod production_callback; mod tick_loop; mod chat_run; mod stop_receipt; mod role_guard; mod read_deadline; mod failure_text; pub(crate) mod role_chats; mod visibility; mod stale_active; pub(super) mod tick_edge; mod session_source; mod session_pages; mod prompts; mod declared; mod session_edge; mod session_tick;
 #[cfg(test)]
 mod session_e2e_tests;
 #[cfg(test)]
@@ -21,6 +21,9 @@ pub struct Start {
     pub command_id: String,
     pub manual_key: String,
     pub hint: Option<String>,
+    /// The goal the command named itself (`/goal <text>`).
+    #[serde(default)]
+    pub goal: Option<String>,
     pub preceding: Vec<NormalizedMessage>,
     pub previous_answer: Option<NormalizedMessage>,
     pub blocked_reason: Option<String>,
@@ -29,7 +32,8 @@ pub struct Start {
 impl Start {
     /// The hint of the command, else the last user message before it.
     pub fn task(&self) -> Option<String> {
-        let hint = self.hint.as_deref().filter(|hint| !hint.trim().is_empty());
+        let named = self.goal.as_deref().or(self.hint.as_deref());
+        let hint = named.filter(|hint| !hint.trim().is_empty());
         let asked = || {
             let mut messages = self.preceding.iter().rev();
             let asked = messages.find(|m| m.role == crate::adapters::chatgpt::Role::User)?;
@@ -213,10 +217,28 @@ fn apply_messages(
                     manual_key: manual_key(&record.profile, &record.chat, &command.id),
                     command_id: command.id,
                     hint,
+                    goal: None,
                     preceding: context.preceding,
                     previous_answer,
                     blocked_reason,
                 });
+            }
+            // The command is itself the task: its result is the first finished answer after it, wherever in
+            // the chat it stands (`fill_awaiting`), and the messages before it are another task. A new goal
+            // replaces the one the chat works on.
+            Command::Goal(goal) => {
+                if let Some(active) = &mut next.active {
+                    active.off_requested = true;
+                }
+                next.queue = vec![Start {
+                    manual_key: manual_key(&record.profile, &record.chat, &command.id),
+                    command_id: command.id,
+                    hint: None,
+                    goal: Some(goal),
+                    preceding: vec![],
+                    previous_answer: None,
+                    blocked_reason: None,
+                }];
             }
         }
     }
@@ -249,7 +271,7 @@ pub fn apply_complete_snapshot(
     let complete = baseline::complete_read(snapshot, record.cursor.as_deref(), fresh, own_ids);
     let mut next = apply_complete_messages(record, &snapshot.messages, own_ids, complete)?;
     if snapshot.omitted == Some(true) && record.cursor.as_deref().is_some_and(|cursor| !cursor.is_empty()) {
-        for start in next.queue.iter_mut().filter(|start| !record.queue.iter().any(|old| old.manual_key == start.manual_key)) {
+        for start in next.queue.iter_mut().filter(|start| start.goal.is_none()).filter(|start| !record.queue.iter().any(|old| old.manual_key == start.manual_key)) {
             start.blocked_reason = Some("Предыдущая история переписки усечена".into());
         }
     }

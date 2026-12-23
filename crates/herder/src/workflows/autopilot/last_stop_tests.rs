@@ -32,7 +32,7 @@ fn running(run_key: &str) -> ChatRecord {
         start: Start {
             command_id: "cmd".into(),
             manual_key: run_key.into(),
-            hint: Some("three steps".into()),
+            hint: Some("three steps".into()), goal: None,
             preceding: vec![],
             previous_answer: None,
             blocked_reason: None,
@@ -50,7 +50,7 @@ fn running(run_key: &str) -> ChatRecord {
         result: String::new(),
         callback: None,
         reservation,
-        progress: None,
+        progress: None, declared: None, command_ms: None,
     });
     chat
 }

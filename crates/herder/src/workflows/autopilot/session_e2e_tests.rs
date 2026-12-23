@@ -7,7 +7,7 @@ use super::{
     edge, prompts, session_tick, settings, tick_edge, tick_loop::Account,
 };
 use crate::adapters::chatgpt::autopilot_review::EXECUTOR_NOTE;
-use crate::application::automation_jobs::JobState;
+use crate::application::{automation_jobs::JobState, coordination::channel_store::ChannelStore};
 use crate::auth::identity::{Caller, ConnectionIdentity, PrincipalId, VerifiedPrincipal};
 use crate::mcp::{catalog, transport::{ApplicationFuture, ApplicationPort}};
 use crate::workflows::{WorkflowApplication, WorkflowHost, callbacks::{WorkflowCallback, WorkflowCompletionReader}};
@@ -15,6 +15,9 @@ use rmcp::model::CallToolResult;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock, atomic::{AtomicBool, AtomicUsize, Ordering}};
+
+#[path = "goal_e2e_tests.rs"]
+mod goal;
 
 const INSTANCE: &str = "opencode-noticeplace-local";
 const WORK: &str = "session:2c0345c7dd3f313ffc34e5ebe0c09298";
@@ -60,6 +63,8 @@ struct Herder {
     deliver_calls: Mutex<Vec<String>>,
     /// Messages per page of a session (0: the whole history in one page).
     page_size: AtomicUsize,
+    /// The owner answers its pages newest first.
+    newest_first: AtomicBool,
 }
 
 fn iso(ms: u64) -> String {
@@ -94,14 +99,17 @@ impl Herder {
         id
     }
 
-    /// One page of a session, oldest first, as the live OpenCode owner answers (checked 23.12.2026): `page_size` messages per page, the
+    /// One page of a session, oldest first unless `newest_first`, as the live OpenCode owner answers (checked 23.12.2026): `page_size` messages per page, the
     /// cursor of the next page is `page:<offset>` (the whole history when `page_size` is 0).
     fn page(&self, session: &str, cursor: Option<&str>) -> Value {
         let sessions = self.sessions.lock().unwrap();
-        let all: Vec<Value> = sessions
+        let mut all: Vec<Value> = sessions
             .get(session)
             .map(|entry| entry.messages.iter().map(message_json).collect())
             .unwrap_or_default();
+        if self.newest_first.load(Ordering::SeqCst) {
+            all.reverse();
+        }
         let size = match self.page_size.load(Ordering::SeqCst) {
             0 => all.len().max(1),
             size => size,
@@ -247,12 +255,16 @@ fn account() -> Account {
 
 /// One minute tick of the session transport: the production `run_account` with the fake port.
 fn tick(application: &WorkflowApplication, herder: &Arc<Herder>, now: u64) -> (usize, Vec<String>) {
+    tick_with(application, herder, None, now)
+}
+
+fn tick_with(application: &WorkflowApplication, herder: &Arc<Herder>, channels: Option<&ChannelStore>, now: u64) -> (usize, Vec<String>) {
     herder.set_clock(now);
     let definition = tick_edge::selected(&application.workflows).unwrap();
     let port: Arc<dyn ApplicationPort> = herder.clone();
     let (identity, account) = (identity(), account());
     let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
-    runtime.block_on(session_tick::run_account(application, port, &identity, &definition, &account, now)).unwrap()
+    runtime.block_on(session_tick::run_account(application, port, &identity, &definition, &account, channels, now)).unwrap()
 }
 
 /// Completes every open autopilot ask with the next answer of its role, and records the prompt it was given.

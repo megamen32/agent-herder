@@ -1,0 +1,142 @@
+//! `/goal <text>` in a session whose agent also declared its goal in the project topic.
+use super::*;
+use crate::application::coordination::mailbox;
+
+const GOAL_COMMAND: &str = "/goal Выпустить страницу целей: код, тесты, выкат";
+
+fn context(now: u64) -> mailbox::Context {
+    mailbox::Context {
+        now_ms: now as i64,
+        at: iso(now),
+        new_id: "m-1".into(),
+        new_key: "key".into(),
+        via: "test".into(),
+        public_base: "https://herder.example".into(),
+    }
+}
+
+#[test]
+fn a_goal_runs_without_a_summarizer_and_the_leader_checks_the_claim() {
+    let directory = tempfile::tempdir().unwrap();
+    let herder = Arc::new(Herder::default());
+    let callbacks = Arc::new(Callbacks::default());
+    let application = application(directory.path(), &herder, &callbacks);
+    let channels = ChannelStore::new(directory.path().join("channels"));
+    let goals = |name: &str, args: Value, now: u64| mailbox::call(&channels, name, args, &context(now)).unwrap();
+    let stored = |now: u64| goals("goal_list", json!({"topic": "agent-herder", "all": true}), now)["goals"][0].clone();
+    tick(&application, &herder, T0);
+    seed_old_sessions(&herder);
+    // An old session with an open goal in the same topic: it must stay asleep.
+    goals("goal_set", json!({"topic": "agent-herder", "me": "old", "text": "старое", "session": "session:old-command"}), T0 - 9_000);
+
+    // The chat already has a finished turn of another task: it is not the result of the goal.
+    herder.put(WORK, "user", "привет", T0 + 5_000, false, "idle");
+    herder.put(WORK, "assistant", "Привет!", T0 + 5_100, true, "idle");
+    tick_with(&application, &herder, Some(&channels), T0 + 6_000);
+    herder.put(WORK, "user", GOAL_COMMAND, T0 + 10_000, false, "running");
+    tick_with(&application, &herder, Some(&channels), T0 + 10_050);
+    assert_eq!(ask_count(&application), 0, "the goal waits for its own answer");
+    goals("goal_set", json!({
+        "topic": "agent-herder", "me": "opencode-1", "session": WORK, "text": "страница целей", "state": "done",
+        "todos": [{"text": "код", "state": "completed"}, {"text": "выкат", "state": "pending"}],
+    }), T0 + 10_060);
+    herder.put(WORK, "assistant", "Owner: стоп. Всё готово.", T0 + 10_100, true, "idle");
+    *herder.replies.lock().unwrap() = VecDeque::from(["Выкатил, страница открывается: 200.".to_owned()]);
+
+    let mut summarizer = VecDeque::new();
+    let mut leader = VecDeque::from([
+        r#"{"verdict":"continue","next_prompt":"Осталось: выкат","reason":null}"#.to_owned(),
+        DONE.to_owned(),
+    ]);
+    let mut asked = Vec::new();
+    let mut states = Vec::new();
+    let mut now = T0 + 10_200;
+    for _ in 0..40 {
+        tick_with(&application, &herder, Some(&channels), now);
+        answer_asks(&application, &mut summarizer, &mut leader, &mut asked);
+        let goal = goals("goal_list", json!({"topic": "agent-herder", "all": true}), now)["goals"]
+            .as_array().unwrap().iter().find(|goal| goal["from"] == "opencode-1").unwrap().clone();
+        if states.last() != Some(&goal["state"]) {
+            states.push(goal["state"].clone());
+        }
+        now += 1_000;
+        if !callbacks.attempts.lock().unwrap().is_empty() {
+            break;
+        }
+    }
+    assert_eq!(asked.len(), 2, "only the leader is asked: {asked:?}");
+    assert!(asked.iter().all(|(session, _)| session == LEADER));
+    let first = &asked[0].1;
+    assert!(first.contains(r#""goal":"Выпустить страницу целей: код, тесты, выкат""#), "{first}");
+    assert!(first.contains(r#""executor_declared":{"#) && first.contains(r#""state":"done""#), "{first}");
+    assert!(first.contains(r#""owner_messages":null"#), "{first}");
+    assert_eq!(states, [json!("done"), json!("active"), json!("done")], "returned to work, then accepted");
+    assert_eq!(callbacks.attempts.lock().unwrap().len(), 1);
+    let delivered = herder.delivered.lock().unwrap();
+    assert!(delivered.iter().all(|(session, _, _)| session == WORK), "{delivered:?}");
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(stored(now)["from"], "opencode-1", "the latest change comes first");
+}
+
+/// The agent names its next goal while the leader still reviews the previous one: the verdict is about
+/// what the leader saw, so the new goal stays open.
+#[test]
+fn a_verdict_does_not_close_a_goal_named_during_the_review() {
+    let directory = tempfile::tempdir().unwrap();
+    let herder = Arc::new(Herder::default());
+    let callbacks = Arc::new(Callbacks::default());
+    let application = application(directory.path(), &herder, &callbacks);
+    let channels = ChannelStore::new(directory.path().join("channels"));
+    let set = |text: &str, state: &str, now: u64| {
+        let args = json!({"topic": "agent-herder", "me": "opencode-1", "session": WORK, "text": text, "state": state});
+        mailbox::call(&channels, "goal_set", args, &context(now)).unwrap()
+    };
+    tick(&application, &herder, T0);
+    herder.put(WORK, "user", GOAL_COMMAND, T0 + 10_000, false, "running");
+    tick_with(&application, &herder, Some(&channels), T0 + 10_050);
+    set("страница целей", "done", T0 + 10_060);
+    herder.put(WORK, "assistant", "Всё готово.", T0 + 10_100, true, "idle");
+
+    let mut leader = VecDeque::from([DONE.to_owned()]);
+    let mut asked = Vec::new();
+    let mut now = T0 + 10_200;
+    for _ in 0..40 {
+        tick_with(&application, &herder, Some(&channels), now);
+        if asked.is_empty() && ask_count(&application) > 0 {
+            set("следующая цель", "active", now + 100);
+            tick_with(&application, &herder, Some(&channels), now + 200);
+        }
+        answer_asks(&application, &mut VecDeque::new(), &mut leader, &mut asked);
+        now += 1_000;
+        if !callbacks.attempts.lock().unwrap().is_empty() {
+            break;
+        }
+    }
+    assert_eq!((asked.len(), callbacks.attempts.lock().unwrap().len()), (1, 1), "the run ended with one review");
+    let list = mailbox::call(&channels, "goal_list", json!({"topic": "agent-herder", "all": true}), &context(now)).unwrap();
+    assert_eq!((&list["goals"][0]["text"], &list["goals"][0]["state"]), (&json!("следующая цель"), &json!("active")), "{list}");
+}
+
+/// The owner pages newest first and the goal's answer comes after enough messages to push the command off
+/// the first page: the read goes back to the command, so the answer is found.
+#[test]
+fn a_goal_finds_its_answer_when_the_command_left_the_first_page() {
+    let directory = tempfile::tempdir().unwrap();
+    let herder = Arc::new(Herder { page_size: AtomicUsize::new(3), newest_first: AtomicBool::new(true), ..Herder::default() });
+    let callbacks = Arc::new(Callbacks::default());
+    let application = application(directory.path(), &herder, &callbacks);
+    tick(&application, &herder, T0);
+    herder.put(WORK, "user", GOAL_COMMAND, T0 + 10_000, false, "running");
+    herder.put(WORK, "assistant", "Смотрю код.", T0 + 10_010, false, "running");
+    tick(&application, &herder, T0 + 10_050);
+    herder.put(WORK, "assistant", "Пишу тесты.", T0 + 10_060, false, "running");
+    herder.put(WORK, "assistant", "Всё готово: 200.", T0 + 10_100, true, "idle");
+    let mut leader = VecDeque::from([DONE.to_owned()]);
+    let mut asked = Vec::new();
+    for step in 0..20 {
+        tick(&application, &herder, T0 + 10_200 + step * 1_000);
+        answer_asks(&application, &mut VecDeque::new(), &mut leader, &mut asked);
+    }
+    assert_eq!(asked.len(), 1, "the leader reviews the answer");
+    assert!(asked[0].1.contains("Всё готово: 200."), "{}", asked[0].1);
+}

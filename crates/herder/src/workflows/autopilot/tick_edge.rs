@@ -24,7 +24,7 @@ use super::{
 };
 use crate::adapters::cdp::CdpTargetIdentity;
 use crate::adapters::chatgpt::passive::{ConversationSnapshot, PassiveError};
-use crate::application::{autopilot_hold, browser_chat_parent::BrowserMcp};
+use crate::application::{coordination::channel_store::ChannelStore, autopilot_hold, browser_chat_parent::BrowserMcp};
 use crate::workflows::{WorkflowApplication, WorkflowDefinition, WorkflowRepository};
 use serde_json::{Value, json};
 use std::{io, sync::Arc};
@@ -205,8 +205,9 @@ pub async fn run_native(app: &WorkflowApplication, now_ms: u64) -> Result<Value,
     if !session_accounts.is_empty() {
         let definition = selected(&app.workflows)?;
         let port = session_tick::port_of(host);
+        let channels = ChannelStore::from_env();
         for account in session_accounts {
-            match session_tick::run_account(app, port.clone(), &host.identity, &definition, account, now_ms).await {
+            match session_tick::run_account(app, port.clone(), &host.identity, &definition, account, channels.as_ref(), now_ms).await {
                 Ok((count, chat_warnings)) => {
                     settled += count;
                     swept = true;
@@ -486,7 +487,7 @@ async fn settle(
     let candidate = account.reservation();
     let callback = account.callback.as_deref();
     let settled = live_run::run_once(true, &edge, &production, &account.profile, chat, now_ms, |record| {
-        tick_loop::observe(record, reading, &candidate, &others, callback, runs, 0, entry.clone())
+        tick_loop::observe(record, reading, &candidate, &others, callback, runs, 0, entry.clone(), None)
     })
     .await
     .map_err(|error| error.to_string())?;

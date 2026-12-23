@@ -21,7 +21,7 @@ mod tests {
     #[test]
     fn autopilot_off_delivery_targets_only_the_active_run_even_when_paused() {
         let mut record = ChatRecord::new("p", "c");
-        let start = Start { command_id: "a".into(), manual_key: "run-a".into(), hint: None,
+        let start = Start { command_id: "a".into(), manual_key: "run-a".into(), hint: None, goal: None,
             preceding: vec![], previous_answer: None, blocked_reason: None };
         record.active = Some(Active { start, off_requested: true, run_id: None });
         for (key, paused, stops) in [("run-a", false, true), ("run-a", true, true), ("run-b", true, false)] {

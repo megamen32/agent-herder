@@ -9,6 +9,8 @@ mod tests;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
     Start(Option<String>),
+    /// `/goal <text>`: the run works toward this text; nothing has to guess the goal.
+    Goal(String),
     Off,
 }
 
@@ -25,7 +27,11 @@ pub enum DetectionError {
 /// The text after the command word. A line break ends the command word: the task pasted below it is
 /// the body of the same message, so the message is still a start.
 pub(super) fn command_prefix(text: &str) -> Option<&str> {
-    let rest = text.strip_prefix("/autopilot")?;
+    ["/autopilot", "/goal"].iter().find_map(|word| after_word(text, word))
+}
+
+fn after_word<'a>(text: &'a str, word: &str) -> Option<&'a str> {
+    let rest = text.strip_prefix(word)?;
     if rest.is_empty() || rest.starts_with(' ') || rest.starts_with(['\n', '\r']) {
         Some(rest)
     } else {
@@ -67,6 +73,15 @@ pub fn detect_commands(
                 return None;
             }
             let text = message.text.trim();
+            if let Some(body) = after_word(text, "/goal") {
+                let command = match body.trim() {
+                    // A bare `/goal` asks to show the goal; it starts nothing.
+                    "" => return None,
+                    "off" => Command::Off,
+                    goal => Command::Goal(goal.into()),
+                };
+                return Some(DetectedCommand { id: message.id.clone(), command });
+            }
             let rest = command_prefix(text)?;
             let command = if rest.is_empty() || rest.starts_with(['\n', '\r']) {
                 Command::Start(None)

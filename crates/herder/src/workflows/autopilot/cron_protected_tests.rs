@@ -4,7 +4,7 @@ use serde_json::json;
 #[test]
 fn autopilot_cron_protected_chats_table() {
     use crate::workflows::autopilot::{Active, Start};
-    let start = Start { command_id: "cmd".into(), manual_key: "key".into(), hint: None, preceding: Vec::new(), previous_answer: None, blocked_reason: None };
+    let start = Start { command_id: "cmd".into(), manual_key: "key".into(), hint: None, goal: None, preceding: Vec::new(), previous_answer: None, blocked_reason: None };
     let record = |profile: &str, chat: &str, change: &dyn Fn(&mut ChatRecord)| {
         let mut record = ChatRecord::new(profile, chat);
         change(&mut record);
@@ -17,7 +17,7 @@ fn autopilot_cron_protected_chats_table() {
         state: crate::adapters::chatgpt::autopilot_loop::State::new("k".into(), 0),
         cursor: "cmd".into(), expected_user: None, human: vec![], goal: None, result: String::new(), callback: None,
         reservation: crate::workflows::autopilot::roles::Reservation { worker: "w".into(), summarizer: "s".into(), leader: "l".into() },
-        progress: None,
+        progress: None, declared: None, command_ms: None,
     });
     let records = vec![
         record("maha", "idle", &idle),

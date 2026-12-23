@@ -93,6 +93,7 @@ pub fn observe<'a>(
     runs: &[RunView],
     jitter_ms: u64,
     entry_cursor: Option<String>,
+    declared: Option<&'a crate::application::coordination::channel::Goal>,
 ) -> Observation<'a> {
     match reading {
         Ok(Some(snapshot)) => Observation::View {
@@ -103,6 +104,7 @@ pub fn observe<'a>(
             callback,
             receipt: pick_receipt(&record.runtime.pending, runs),
             entry_cursor,
+            declared,
         },
         Ok(None) => Observation::Missing,
         Err(PassiveError::RateLimited(_)) => Observation::RateLimited {
@@ -278,7 +280,7 @@ mod tests {
             (&broken, "failed"),
         ];
         for (reading, expected) in cases {
-            let observation = observe(&record, reading, &roles, &others, Some("t"), &[], 7, None);
+            let observation = observe(&record, reading, &roles, &others, Some("t"), &[], 7, None, None);
             let kind = match observation {
                 Observation::View { status, callback, receipt, .. } => {
                     assert_eq!(status, Status::Ended);
@@ -311,7 +313,7 @@ mod tests {
             contiguous_tail_start: None,
         }));
         let runs = [run("ask", ask_run::Phase::Completed, json!("done"))];
-        match observe(&record, &reading, &roles, &[], None, &runs, 0, None) {
+        match observe(&record, &reading, &roles, &[], None, &runs, 0, None, None) {
             Observation::View { receipt: Some(receipt), .. } => {
                 assert_eq!((receipt.key.as_str(), receipt.body.as_str()), ("ask", "done"));
             }

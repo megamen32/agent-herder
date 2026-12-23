@@ -7,9 +7,11 @@ use sha2::{Digest, Sha256};
 mod tests;
 
 pub const PAUSE_SECONDS: u64 = 24 * 60 * 60;
-/// Corrections of one run. A run that goes nowhere ends much earlier: on a repeated result, on the leader's
-/// `blocked`, or without progress; this limit only bounds the tokens of a leader that never says done.
-pub const MAX_CORRECTIONS: usize = 50;
+/// Corrections in a row without a word from a person or the thread that gave the task. At the limit the run
+/// pauses and asks; the answer starts the count again.
+pub const MAX_CORRECTIONS: usize = 20;
+/// Results in a row that change nothing before the run pauses and asks.
+pub const MAX_SAME_RESULTS: usize = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Phase {
@@ -33,6 +35,12 @@ pub struct State {
     pub corrections: Vec<Correction>,
     pub results: Vec<(String, String)>,
     pub correction_count: usize,
+    /// Results in a row whose text the run has already seen.
+    #[serde(default)]
+    pub repeats: usize,
+    /// Where the results after the last human input start: older ones do not count as repeated.
+    #[serde(default)]
+    pub series_from: usize,
     pub last_progress_at: u64,
     pub pause_started_at: Option<u64>,
     pub pause_deadline: Option<u64>,
@@ -41,7 +49,7 @@ pub struct State {
 impl State {
     pub fn new(run_key: String, at: u64) -> Self {
         Self { run_key, phase: Phase::Waiting, corrections: Vec::new(), results: Vec::new(),
-            correction_count: 0, last_progress_at: at, pause_started_at: None, pause_deadline: None }
+            correction_count: 0, repeats: 0, series_from: 0, last_progress_at: at, pause_started_at: None, pause_deadline: None }
     }
 }
 
@@ -109,6 +117,9 @@ pub fn advance(mut state: State, event: Event) -> (State, Action) {
                 state.last_progress_at = state.last_progress_at.saturating_add(at.saturating_sub(started.max(state.last_progress_at)));
             }
             state.pause_deadline = None;
+            state.correction_count = 0;
+            state.repeats = 0;
+            state.series_from = state.results.len();
             state.phase = Phase::Waiting;
         }
         Event::StartBlocked { reason, at } if matches!(state.phase, Phase::Waiting) => {
@@ -117,11 +128,13 @@ pub fn advance(mut state: State, event: Event) -> (State, Action) {
         Event::ResultCompleted { id, fingerprint, at } if matches!(state.phase, Phase::Waiting) => {
             if state.results.iter().any(|(seen, _)| *seen == id) { return (state, Action::Noop); }
             let fingerprint = digest(&fingerprint);
-            if state.results.iter().any(|(_, seen)| *seen == fingerprint) {
-                return stop(state, "repeated result");
-            }
+            let seen = state.results.iter().skip(state.series_from).any(|(_, seen)| *seen == fingerprint);
+            state.repeats = if seen { state.repeats + 1 } else { 0 };
             state.results.push((id.clone(), fingerprint));
             state.last_progress_at = at;
+            if state.repeats + 1 >= MAX_SAME_RESULTS {
+                return pause(state, format!("{MAX_SAME_RESULTS} хода подряд без изменений; напишите в сессию, что делать дальше"), at);
+            }
             state.phase = Phase::Reviewing { result_id: id.clone() };
             return (state, Action::RequestReview { result_id: id });
         }
@@ -134,7 +147,9 @@ pub fn advance(mut state: State, event: Event) -> (State, Action) {
                     return pause(state, reason, at);
                 }
                 Verdict::Continue(text) => {
-                    if state.correction_count >= MAX_CORRECTIONS { return stop(state, "correction limit reached"); }
+                    if state.correction_count >= MAX_CORRECTIONS {
+                        return pause(state, format!("{MAX_CORRECTIONS} продолжений подряд, цель не достигнута; напишите в сессию, что делать дальше"), at);
+                    }
                     let key = delivery_key(&state.run_key, &result_id);
                     state.corrections.push(Correction { result_id, text: text.clone(), confirmed: false });
                     state.phase = Phase::Waiting;

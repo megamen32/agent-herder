@@ -86,9 +86,10 @@ pub fn first_sweep_warning(
         return None;
     }
     let commands = detect_commands(messages, Some(""), own_ids, None).ok()?.1;
-    let command = commands.iter().find(|command| matches!(command.command, Command::Start(_)))?;
+    let command = commands.iter().find(|command| !matches!(command.command, Command::Off))?;
     Some(format!(
-        "chat {chat}: {} is already in the history at the first sweep; not started, send /autopilot again",
+        "chat {chat}: {} is already in the history at the first sweep; not started, send {} again",
+        display_command(&command.command),
         display_command(&command.command)
     ))
 }
@@ -96,6 +97,7 @@ pub fn first_sweep_warning(
 fn display_command(command: &Command) -> &'static str {
     match command {
         Command::Start(_) => "/autopilot",
+        Command::Goal(_) => "/goal",
         Command::Off => "/autopilot off",
     }
 }
@@ -307,6 +309,7 @@ mod tests {
             command_id: "cmd".into(),
             manual_key: "k".into(),
             hint: None,
+            goal: None,
             preceding: vec![],
             previous_answer: None,
             blocked_reason: Some("Missing result".into()),
@@ -331,7 +334,7 @@ mod tests {
                     summarizer: "s".into(),
                     leader: "l".into(),
                 },
-                progress: None,
+                progress: None, declared: None, command_ms: None,
             }),
             ..Runtime::default()
         };
@@ -356,7 +359,7 @@ mod tests {
                     summarizer: "s".into(),
                     leader: "l".into(),
                 },
-                progress: None,
+                progress: None, declared: None, command_ms: None,
             }),
             pending,
             ..Runtime::default()
