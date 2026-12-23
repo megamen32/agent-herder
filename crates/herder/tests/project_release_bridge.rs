@@ -62,7 +62,7 @@ impl Fixture {
         fs::create_dir(&root).unwrap();
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
         let executable = root.join("herder_resource_bridge");
-        fs::copy(binary(), &executable).unwrap();
+        copy_binary(&executable);
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
         let projects = [root.join("project-a.git"), root.join("project-b.git")];
         let fleet = root.join("fleet");
@@ -254,86 +254,6 @@ fn legacy_runtime_settings_cannot_enable_release_occupancy() {
 impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);
-    }
-}
-fn call(executable: &Path, config: &Path, request: Value) -> Value {
-    let mut child = Command::new(executable)
-        .env("HERDER_LEASE_DIR", config.parent().unwrap().join("leases"))
-        .args(["--config"])
-        .arg(config)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    serde_json::to_writer(&mut stdin, &request).unwrap();
-    stdin.write_all(b"\n").unwrap();
-    drop(stdin);
-    let result = child.wait_with_output().unwrap();
-    assert!(
-        result.status.success(),
-        "bridge process failed: {:?}",
-        result.status
-    );
-    assert!(
-        result.stderr.is_empty() || result.stderr == b"release lease unavailable_proceeding\n",
-        "bridge must not echo proof into diagnostics"
-    );
-    serde_json::from_slice(&result.stdout).unwrap()
-}
-struct GuardProcess {
-    child: Child,
-    input: Option<ChildStdin>,
-    output: BufReader<ChildStdout>,
-}
-impl GuardProcess {
-    fn start(executable: &Path, config: &Path) -> Self {
-        let mut child = Command::new(executable)
-            .env("HERDER_LEASE_DIR", config.parent().unwrap().join("leases"))
-            .arg("--config")
-            .arg(config)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let input = child.stdin.take();
-        let output = BufReader::new(child.stdout.take().unwrap());
-        Self {
-            child,
-            input,
-            output,
-        }
-    }
-    fn send(&mut self, request: Value) -> Value {
-        let stdin = self.input.as_mut().unwrap();
-        serde_json::to_writer(&mut *stdin, &request).unwrap();
-        stdin.write_all(b"\n").unwrap();
-        stdin.flush().unwrap();
-        let mut line = String::new();
-        assert!(
-            self.output.read_line(&mut line).unwrap() > 0,
-            "guard closed unexpectedly"
-        );
-        serde_json::from_str(&line).unwrap()
-    }
-    fn eof(&mut self) {
-        self.input.take();
-        assert!(self.child.wait().unwrap().success());
-    }
-    fn crash(&mut self) {
-        self.child.kill().unwrap();
-        self.child.wait().unwrap();
-    }
-}
-impl Drop for GuardProcess {
-    fn drop(&mut self) {
-        self.input.take();
-        if self.child.try_wait().unwrap_or(None).is_none() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
     }
 }
 
@@ -717,8 +637,13 @@ fn acquired_identity_survives_repository_move_without_authorizing_fresh_acquire(
 #[path = "support/project_release_reconcile/mod.rs"]
 mod reconciliation;
 
+#[path = "support/project_release_process.rs"]
+mod process;
+#[path = "support/project_release_stderr.rs"]
+mod stderr;
 #[path = "support/project_release_targets.rs"]
 mod targets;
+use process::{GuardProcess, call, copy_binary};
 
 #[test]
 fn corrupt_claim_store_returns_advisory_result() {
