@@ -39,6 +39,25 @@ def failed_recoveries(limit):
     return rows[:limit]
 
 
+def keeps_failing():
+    """Newest-first history of a session whose every turn, ours included, fails at once with one error."""
+    error, inputs = json.loads(Path("keeps-failing").read_text()), []
+    human = {"type": "user", "text": "work"}
+    inputs.append({**human, "id": "msg_Human", "time": {"created": started - 55 * 60000}})
+    inputs += [{**row, **row["payload"], "time": {"created": started + 100 * n}} for n, row in enumerate(inbox, 1)]
+    if Path("human-returned").exists():
+        inputs.append({**human, "id": "msg_Return", "time": {"created": int(Path("human-returned").read_text())}})
+    rows = []
+    for n, row in enumerate(sorted(inputs, key=lambda row: row["time"]["created"])):
+        at = row["time"]["created"]
+        rows = [
+            {"id": f"msg_Idle{n}", "type": "idle", "time": {"created": at + 30}, "outcome": "failed", "error": error},
+            {"id": f"msg_Fail{n}", "type": "assistant", "finish": "error", "error": error, "content": [],
+             "model": session["model"], "time": {"created": at + 10, "completed": at + 20}},
+            row] + rows
+    return rows
+
+
 cursor = "next+/=&?"
 
 
@@ -67,15 +86,27 @@ class Handler(BaseHTTPRequestHandler):
                 assert query["order"] == ["desc"] and query["archived"] == ["false"]
                 return self.reply({"data": [], "cursor": {"next": cursor}})
             assert query["cursor"] == [cursor]
-            return self.reply({"data": [session], "cursor": {"next": None}})
+            listed = [session]
+            if Path("keeps-failing").exists():
+                # The owner visits sessions one by one, newest first: reaching this one ends its scan.
+                listed.append({**session, "id": "ses_ScanEnd", "time": {**session["time"], "updated": started}})
+            return self.reply({"data": listed, "cursor": {"next": None}})
         if path == "/api/session/active":
             return self.reply({"data": {}})
         if path == "/api/session/ses_Offline":
             return self.reply({"code": "service_starting"}, 503)
+        if path == "/api/session/ses_ScanEnd":
+            Path("scan-finished").touch()
+            return self.reply({"_tag": "SessionNotFoundError", "sessionID": "ses_ScanEnd"}, 404)
         if path in ("/api/session/ses_Missing", "/api/session/ses_WrongMiss"):
             return self.reply({"_tag": "SessionNotFoundError", "sessionID": "ses_Missing"}, 404)
         if path == base and Path("recovery-loop").exists():
             clocks = {"created": started - 6 * 3600000, "updated": started + 10, "busy": started, "idle": started + 10}
+            return self.reply({"data": {**session, "outcome": "failed", "time": clocks}})
+        if path == base and Path("keeps-failing").exists():
+            rows = keeps_failing()
+            clocks = {"created": started - 60 * 60000, "updated": rows[0]["time"]["created"],
+                      "busy": rows[2]["time"]["created"], "idle": rows[0]["time"]["created"]}
             return self.reply({"data": {**session, "outcome": "failed", "time": clocks}})
         if path == base:
             if inbox and Path("restarted").exists():
@@ -84,7 +115,9 @@ class Handler(BaseHTTPRequestHandler):
         if path in (base + "/form", base + "/permission"):
             return self.reply({"data": []})
         if path == base + "/inbox":
-            return self.reply({"data": inbox})
+            return self.reply({"data": [] if Path("keeps-failing").exists() else inbox})
+        if path == base + "/message" and Path("keeps-failing").exists():
+            return self.reply({"data": keeps_failing()[:int(query["limit"][0])]})
         if path == base + "/message" and Path("recovery-loop").exists():
             Path("history-read").touch()
             return self.reply({"data": failed_recoveries(int(query["limit"][0]))})
@@ -128,7 +161,8 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith(base + "/message/"):
             for row in inbox:
                 key = row["payload"]["metadata"]["agentHerderInputId"]
-                if path == base + "/message/" + row["id"] and (key.startswith("compat-resume:v1:") or Path("confirm-waits").exists()):
+                if path == base + "/message/" + row["id"] and (key.startswith("compat-resume:v1:") or Path("confirm-waits").exists()
+                                                                     or Path("keeps-failing").exists()):
                     return self.reply({"data": {**row, **row["payload"]}})
             return self.reply({"_tag": "MessageNotFoundError", "sessionID": session_id,
                                "messageID": path.split("/")[-1]}, 404)

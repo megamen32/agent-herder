@@ -38,28 +38,31 @@ pub(super) fn classify_terminal_error(info: &Value) -> RecoveryFailure {
     ) {
         return RecoveryFailure::Quota;
     }
-    let retry_limit = info
-        .as_object()
-        .filter(|variants| variants.len() == 1)
-        .and_then(|variants| {
-            variants
-                .get("responseTooManyFailedAttempts")
-                .or_else(|| variants.get("response_too_many_failed_attempts"))
-        });
-    let http_status = retry_limit
-        .and_then(|details| {
-            details
-                .get("httpStatusCode")
-                .or_else(|| details.get("http_status_code"))
-        })
-        .and_then(Value::as_u64);
+    let http_status = |details: &Value| {
+        details
+            .get("httpStatusCode")
+            .or_else(|| details.get("http_status_code"))
+            .and_then(Value::as_u64)
+    };
+    let variant = info.as_object().filter(|variants| variants.len() == 1);
+    let retry_limit = variant.and_then(|variants| {
+        variants
+            .get("responseTooManyFailedAttempts")
+            .or_else(|| variants.get("response_too_many_failed_attempts"))
+    });
+    let refused = variant
+        .and_then(|variants| variants.values().next())
+        .is_some_and(|details| refused_status(http_status(details)));
     if matches!(
         info.as_str(),
         Some("serverOverloaded" | "server_overloaded")
     ) {
         return RecoveryFailure::Overloaded;
     }
-    if http_status == Some(429) {
+    if refused || info == "unauthorized" {
+        return RecoveryFailure::Refused;
+    }
+    if retry_limit.and_then(http_status) == Some(429) {
         return RecoveryFailure::Throttled;
     }
     RecoveryFailure::Retryable

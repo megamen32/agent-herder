@@ -280,6 +280,30 @@ impl<'a> RecoveryHistory<'a> {
         )
     }
 
+    /// When earlier recoveries of this session reached, or may have reached, the harness.
+    pub fn sent_at_ms(&self, db: &Connection) -> Result<Vec<u64>, GateError> {
+        let mut stmt = db
+            .prepare(
+                "SELECT i.created_at FROM intents i
+                 LEFT JOIN humanstop_dispatches d ON d.intent_id=i.intent_id
+                 WHERE i.principal=?1 AND i.target=?2 AND i.request_key GLOB ?3
+                   AND (i.state IN ('admitted','confirmed','unknown') OR d.phase='handing_off')",
+            )
+            .map_err(|_| GateError::Store)?;
+        let created: Vec<String> = stmt
+            .query_map(
+                params![self.principal, self.session, format!("{}:*", self.prefix)],
+                |row| row.get(0),
+            )
+            .and_then(Iterator::collect)
+            .map_err(|_| GateError::Store)?;
+        Ok(created
+            .iter()
+            .filter_map(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+            .filter_map(|at| u64::try_from(at.timestamp_millis()).ok())
+            .collect())
+    }
+
     pub fn next_attempt(
         &self,
         db: &mut Connection,

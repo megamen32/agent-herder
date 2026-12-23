@@ -175,7 +175,10 @@ impl SessionRecovery {
             )? {
                 return Ok(false);
             }
-            history.next_attempt(writer.connection_mut(), &scope, &now)?
+            let attempt = history.next_attempt(writer.connection_mut(), &scope, &now)?;
+            let sent = history.sent_at_ms(writer.connection())?;
+            let now_ms = now_ms().ok_or(GateError::Unavailable)?;
+            attempt.filter(|_| boundary.attempt_due(&sent, now_ms))
         };
         let Some(attempt) = attempt else {
             return Ok(false);

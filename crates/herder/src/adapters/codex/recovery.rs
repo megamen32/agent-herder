@@ -29,7 +29,7 @@ use crate::domain::{
     address::{InstanceRef, SessionAddress},
     recovery::{
         RecoveryBoundary, RecoveryControl, RecoveryCredential, RecoveryFailure, RecoveryPermit,
-        RecoveryQuotaProof, RecoveryRoute, SameRouteRetry,
+        RecoveryQuotaProof, RecoveryRoute, SameRouteRetry, refused_status,
     },
 };
 
