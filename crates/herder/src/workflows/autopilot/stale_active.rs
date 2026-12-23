@@ -62,12 +62,13 @@ pub fn idle_seconds(chat: &ChatRecord, now_s: u64) -> Option<u64> {
 }
 
 /// Pure: the text of the callback that tells the owner a run was interrupted. The last result is cut
-/// like the end-of-run callback's; the owner resumes only by writing `/autopilot` again.
-pub fn interrupted_text(result: &str, chat: &str) -> String {
+/// like the end-of-run callback's; the owner resumes only by writing the command again, a goal with its text.
+pub fn interrupted_text(result: &str, goal: Option<&str>, chat: &str) -> String {
+    let command = goal.map_or("/autopilot".to_owned(), |goal| format!("/goal {goal}"));
     let shown: String = result.chars().take(finish::RESULT_LIMIT).collect();
     let last = if shown.is_empty() { "нет".to_owned() } else { shown };
     format!(
-        "Автопилот: работа прервана (рестарт herder или потерянный запуск), последний результат: {last}; чтобы продолжить, напишите /autopilot\n\nЧат: {chat}"
+        "Автопилот: работа прервана (рестарт herder или потерянный запуск), последний результат: {last}; чтобы продолжить, напишите {command}\n\nЧат: {chat}"
     )
 }
 
@@ -76,13 +77,14 @@ pub fn interrupted_text(result: &str, chat: &str) -> String {
 pub fn interrupted_callback(chat: &ChatRecord) -> Option<Intent> {
     let run = chat.runtime.run.as_ref()?;
     let thread = run.callback.clone()?;
-    let run_key = chat.active.as_ref()?.start.manual_key.clone();
+    let start = &chat.active.as_ref()?.start;
+    let run_key = start.manual_key.clone();
     Some(Intent {
         key: format!("{run_key}:finish"),
         effect: Effect::CallbackFinish {
             run_key,
             thread,
-            text: interrupted_text(&run.result, &chat.chat),
+            text: interrupted_text(&run.result, start.goal.as_deref(), &chat.chat),
         },
         receipt: None,
         attempts: 0,
@@ -260,8 +262,9 @@ mod tests {
             ),
         ];
         for (result, chat, expected) in cases {
-            assert_eq!(interrupted_text(result, chat), expected, "{result:?}");
+            assert_eq!(interrupted_text(result, None, chat), expected, "{result:?}");
         }
+        assert!(interrupted_text("", Some("ship it"), "c").contains("напишите /goal ship it\n"));
     }
 
     #[test]
@@ -305,7 +308,7 @@ mod tests {
             effect: Effect::CallbackFinish {
                 run_key: "autopilot:k".into(),
                 thread: "thread-1".into(),
-                text: interrupted_text("last", "chat-1"),
+                text: interrupted_text("last", None, "chat-1"),
             },
             receipt: None,
             attempts: 0,

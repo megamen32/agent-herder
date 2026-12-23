@@ -58,6 +58,9 @@ Sessions that existed before are never picked up, only a command sent after the 
 - If the agent declared its goal with `goal_set` and its `session`, the leader sees the declared state, note and to-do
   list as the model's own claim. When the leader returns the work, the goal becomes `active` again; when it accepts the
   result, `done`; after an off, `cancelled`. A goal last changed before the command belongs to an earlier task and is not shown.
+  This works in accounts whose chats are herder sessions (`instance` is set); a ChatGPT browser profile runs `/goal` without it.
+- The `session` in `goal_set` is what the agent says about itself, like every id in the mailbox: a claim, not a proof. It gives the
+  leader facts to check and never counts as the owner's words.
 - The run pauses and asks the thread that gave the task after 20 corrections in a row, or after 3 results in a row that
   change nothing. Any message in the session resumes it and starts both counts again; without one it ends in 24 hours.
 
