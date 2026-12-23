@@ -392,7 +392,8 @@ impl ChatGptReader {
         let mut messages: Vec<super::NormalizedMessage> = serde_json::from_value(value["messages"].take())
             .map_err(|_| ChatGptReadError::InvalidResponse)?;
         // The cache of a tab that streamed the turn lacks the end of its answer; the stream the page's script copied has it.
-        if !cache_only && !display_only && let Some(answer) = self.confirmed_answer(id).await {
+        // Also for the display read: `read_conversation` (the messages of a session) asks for it, and had no overlay before.
+        if !cache_only && let Some(answer) = self.confirmed_answer(id).await {
             super::answer_events::overlay(&mut messages, &answer);
         }
         let live = mounted::turn(&value["watchdog_nodes"]);

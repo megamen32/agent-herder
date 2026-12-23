@@ -193,3 +193,33 @@ test('the chat of a request body: a follow-up names it, a new chat, a bad body o
   same([chat(JSON.stringify({ conversation_id: CHAT })), chat(JSON.stringify({ conversation_id: null })), chat('not json'), chat(undefined), chat(JSON.stringify({ conversation_id: 'x' })), chat(new Uint8Array(3))], [CHAT, null, null, null, null, null]);
 });
 
+const requestBody = (chat, id = 'cc25ccfd-1e14-4ddd-8da5-9eb94ee2afc8', text = 'second prompt') =>
+  JSON.stringify({ conversation_id: chat, messages: [{ id, author: { role: 'user' }, content: { content_type: 'text', parts: [text, { asset_pointer: 'x' }] } }] });
+
+test('a follow-up turn reports its prompt, with the id the page gave it, before any line of the stream', async () => {
+  const { events, context } = load(async () => new Response(withoutChatId, { status: 200 }));
+  vm.runInContext(`fetch('/backend-api/f/conversation', {method: 'POST', body: ${JSON.stringify(requestBody(CHAT))}})`, context);
+  await settle(events, 'answer');
+  const names = events.map(([name]) => name);
+  assert.deepEqual(names.slice(0, 3), ['ready', 'conversation', 'prompt'], names.join());
+  const prompt = events[2][1];
+  same([prompt.conversationId, prompt.messageId, prompt.text, prompt.part, prompt.parts], [CHAT, 'cc25ccfd-1e14-4ddd-8da5-9eb94ee2afc8', 'second prompt', 1, 1]);
+  assert.equal(names.filter(name => name === 'prompt').length, 1, 'once');
+});
+
+test('a new chat reports the prompt of the request body, not a guess from the stream, once the stream names the chat', async () => {
+  const { events, context } = load(async () => new Response(SSE, { status: 200 }));
+  vm.runInContext(`fetch('/backend-api/f/conversation', {method: 'POST', body: ${JSON.stringify(requestBody(null, 'body-prompt-id', 'the typed text'))}})`, context);
+  await settle(events, 'done');
+  const prompts = events.filter(([name]) => name === 'prompt');
+  assert.equal(prompts.length, 1);
+  same([prompts[0][1].messageId, prompts[0][1].text], ['body-prompt-id', 'the typed text']);
+});
+
+test('the prompt of a request body: the user message, its text parts joined; nothing for a body without one', () => {
+  const { context } = load();
+  const prompt = context.__bezbrowserChatgptNetworkBodyPrompt;
+  same(prompt(requestBody(CHAT, 'id-1', 'hello')), { id: 'id-1', text: 'hello' });
+  same([prompt('{}'), prompt('nope'), prompt(undefined), prompt(JSON.stringify({ messages: [{ id: 'x', author: { role: 'assistant' }, content: { parts: ['t'] } }] }))], [null, null, null, null]);
+});
+
