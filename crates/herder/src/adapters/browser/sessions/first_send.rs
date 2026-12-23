@@ -69,6 +69,7 @@ impl Sessions {
             }
         };
         let fresh = owned.as_mut().unwrap_or(&mut self.anchor);
+        let sent_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
         fresh.set_model(self.model.as_deref());
         let target = fresh.target().to_owned();
         // Set only after the attempt is durably armed; a later read error must
@@ -106,6 +107,10 @@ impl Sessions {
                 .await
             }
         };
+        // The new chat's turn keeps the tab's lease until the page's `done` (see `page::hold`), not only until the chat is bound.
+        if let Ok((remote, _)) = &submitted && valid_route(remote) {
+            fresh.connection().hold_for_turn(remote, sent_ms);
+        }
         let foreign_refusal = if config.provider == Provider::ChatGpt {
             super::foreign_draft::restore_refused(
                 fresh,
