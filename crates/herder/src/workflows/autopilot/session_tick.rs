@@ -100,8 +100,8 @@ pub async fn run_account(
     let (goals, goal_warnings) = channels.filter(|_| !plan.is_empty()).map(declared::load).unwrap_or_default();
     warnings.extend(goal_warnings);
     let mut settled = 0usize;
-    for chat in listed.iter().filter(|row| row.stopped && active.contains(&row.session_ref)).map(|row| &row.session_ref) {
-        halt(app, definition, &account.profile, chat)?;
+    for chat in session_source::stopped_chats(&active, &listed) {
+        halt(app, definition, &account.profile, &chat)?;
     }
     for chat in &owed {
         let (ran, chat_warnings) = settle(app, definition, account, &port, identity, chat, &Ok(None), Brief::default(), &runs, at_ms, now_ms).await?;

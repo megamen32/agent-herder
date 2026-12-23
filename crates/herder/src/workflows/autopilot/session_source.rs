@@ -205,6 +205,11 @@ pub fn with_read_activity(record: &ChatRecord, activity_ms: u64) -> ChatRecord {
     ChatRecord { read_activity_ms: Some(activity_ms), version: record.version.saturating_add(1), ..record.clone() }
 }
 
+/// Pure: the active chats whose sessions a human stopped, in the order of the list.
+pub fn stopped_chats(active: &[String], listed: &[Listed]) -> Vec<String> {
+    listed.iter().filter(|row| row.stopped && active.contains(&row.session_ref)).map(|row| row.session_ref.clone()).collect()
+}
+
 /// Pure: the record of a chat whose session a human stopped: its run is asked to end, as `/autopilot off` asks.
 /// None when there is no run to end or it is already ending.
 pub fn halted(record: &ChatRecord) -> Option<ChatRecord> {
@@ -264,6 +269,20 @@ mod tests {
             assert_eq!(listed_of(&list)[0].stopped, stopped, "{held}");
         }
         assert!(listed_of(&json!({"code": "owner_read_timeout"})).is_empty());
+    }
+
+    #[test]
+    fn session_source_stopped_chats_table() {
+        let row = |stopped: bool| Listed { stopped, ..listed("session:a", 1) };
+        let cases = [
+            (vec!["session:a"], vec![row(true)], vec!["session:a"]),
+            (vec!["session:a"], vec![row(false)], vec![]),
+            (vec!["session:b"], vec![row(true)], vec![]),
+            (vec!["session:a"], vec![], vec![]),
+        ];
+        for (active, rows, expected) in cases {
+            assert_eq!(stopped_chats(&ids(&active), &rows), ids(&expected), "{active:?} {rows:?}");
+        }
     }
 
     #[test]
