@@ -74,7 +74,7 @@
 - `pending` в ответе `getCoordinationMessageAdmission`.
 - Удаление `src/adapters/hermes/adapter.ts` выполнено: по решению владельца на TS остаются только веб-UI и bezbrowser.
   Живых вызовов TS-класса в `src/` не было (конструктор нигде не вызывался). Открытые пункты выше переехали в `ROADMAP.md`.
-  Единственный оставшийся вызов: `scripts/native-hermes-herder.mjs` (канарейка на сервере-44), см. `ROADMAP.md`.
+  Канарейка `scripts/native-hermes-herder.mjs` переведена на AHAP (`herder_hermes_ahap`); живой прогон на сервере-44 не выполнен, см. `ROADMAP.md`.
 - Живая сверка `examples/adapter_matrix` для Hermes не запускалась: матрица требует сборки TS (`npm ci`, `build:core`).
 
 ## Проверка
