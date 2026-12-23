@@ -419,9 +419,7 @@ impl WaitAutomationApplication {
                 )?
                 .is_empty()
             {
-                // Nothing to do now: this session is not due again at once (it was read on every pass otherwise).
-                s.due = park::park_until(now, park::last_sent_age(writer.connection(), &session.0, now));
-                return save(&writer, &s);
+                return Ok(());
             }
             let selection = select(matches!(w.targets, Targets::Auto), sample, now, interval);
             match selection {
