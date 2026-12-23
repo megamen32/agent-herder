@@ -2,7 +2,7 @@ use super::*;
 use crate::adapters::{
     ahap_dispatch::{Call, Fault, Profile, stdio},
     external_registry::Backend,
-    zcode::{admission, admission_read, create::ZcodeCreateTransport},
+    zcode::{admission, admission_read, create::ZcodeCreateTransport, create_model::with_pin},
 };
 use crate::application::adapter_lease::{Journal, Step, Store};
 use rusqlite::{Connection, OpenFlags};
@@ -183,6 +183,8 @@ pub struct Writer<'a> {
     pub native: &'a Path,
     pub lease: &'a Store,
     pub generation: u64,
+    /// Owner-verified `AHAP_ZCODE_CREATE_MODEL`, checked against the native catalog before create.
+    pub pin: Option<&'a str>,
     pub stopped: &'a dyn Fn(&str) -> bool,
     pub crash: &'a dyn Fn(&str, &str) -> Option<Crash>,
 }
@@ -282,15 +284,16 @@ impl Writer<'_> {
         }
         let mut conn = rt.block_on(ZcodeConnection::open(self.instance.clone())).map_err(|_| DENIED)?;
         rt.block_on(conn.initialize(self.cwd)).map_err(|_| DENIED)?;
+        let args = rt
+            .block_on(with_pin(&mut conn, self.pin, json!({"workspacePath":self.cwd,"workspaceIdentity":self.cwd,"workspaceKey":self.cwd,
+                "mode":"build","persistence":"deferred","sessionTraceId":trace})))
+            .map_err(|_| DENIED)?;
         let mut result = None;
         let created = self
             .lease
             .send(j, &trace, &format!("create:{trace}"), || {
                 let v = rt
-                    .block_on(conn.create_session(
-                        json!({"workspacePath":self.cwd,"workspaceIdentity":self.cwd,"workspaceKey":self.cwd,
-                "mode":"build","persistence":"deferred","sessionTraceId":trace}),
-                    ))
+                    .block_on(conn.create_session(args))
                     .map_err(|_| io::Error::other("create"))?;
                 let sid = id(&v["session"]["sessionId"]).ok_or(io::Error::other("id"))?;
                 let proof = draft(&v, sid, self.cwd).ok_or(io::Error::other("draft"))?;
@@ -548,6 +551,7 @@ mod tests {
             instance: ZcodeInstance::new(InstanceRef { node: NodeRef("h".into()), instance_id: "p".into() },dir.path().into()).unwrap(),
             cwd: "/w", native: &path,
             lease: &restarted, generation: j.generation,
+            pin: None,
             stopped: &|_| false,
             crash: &|_, _| Some(Crash{input:"i".into(),invocation:"a".into(),killed_invocation:"a".into(),observed:2,killed_at:3,controller_sdk_and_tree_gone:true}),
         };

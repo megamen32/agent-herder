@@ -4,7 +4,10 @@
 //! `send_sync` inside the lease journal's fence (`Store::send`), so it leaves the same
 //! journal evidence as the Writer. Writes are declared only when the human-stop hold
 //! source is wired; without it the process serves reads only (no silent write on stop).
+//! The hold is read from the human-stop store on every check; a store that cannot be
+//! read refuses the send with its reason.
 use super::ahap_config::Config;
+use super::human_stop::Hold;
 use super::connection::queue::QueueSubscription;
 use super::connection::queue::delivery::{Crash, Drafts, Writer, hash, key};
 use super::connection::{ZcodeConnection, ZcodeInstance};
@@ -42,8 +45,6 @@ const ATTACHMENTS_PENDING: &str =
 const NO_WRITER_CONTRACT: &str =
     "AHAP_ZCODE_STATE_DIR and AHAP_ZCODE_LEASE_GENERATION are required for writes";
 const STORE_UNREADABLE: &str = "AHAP_ZCODE_STATE_DIR is not an existing directory";
-const CREATE_MODEL_UNSUPPORTED: &str =
-    "AHAP_ZCODE_CREATE_MODEL is not supported by the Writer: createSession would ignore the pin; writes disabled";
 const HOLD_UNWIRED: &str =
     "human-stop hold source is not wired to this process: writes disabled";
 
@@ -63,9 +64,6 @@ pub fn contract(config: &Config, facts: Facts) -> Result<(), &'static str> {
     }
     if !facts.state_dir_is_dir {
         return Err(STORE_UNREADABLE);
-    }
-    if config.create_model.is_some() {
-        return Err(CREATE_MODEL_UNSUPPORTED);
     }
     if !facts.hold_wired {
         return Err(HOLD_UNWIRED);
@@ -94,7 +92,8 @@ pub struct Writes {
     native: PathBuf,
     store: Store,
     generation: u64,
-    hold: Box<dyn Fn(&str) -> bool>,
+    pin: Option<String>,
+    hold: Hold,
 }
 
 impl Writes {
@@ -103,7 +102,7 @@ impl Writes {
     pub fn open(
         config: &Config,
         instance: ZcodeInstance,
-        hold: Option<Box<dyn Fn(&str) -> bool>>,
+        hold: Option<Hold>,
     ) -> Result<Self, &'static str> {
         let facts = Facts {
             state_dir_is_dir: config.state_dir.as_deref().is_some_and(Path::is_dir),
@@ -122,6 +121,7 @@ impl Writes {
             native: config.native_db.clone(),
             store,
             generation,
+            pin: config.create_model.clone(),
             hold,
         })
     }
@@ -137,15 +137,28 @@ impl Writes {
         self.with_writer(|writer| writer.invoke(rt, drafts, call))
     }
 
+    /// Hold for one session. A source that cannot be read refuses with its reason.
+    fn held(&self, session: &str) -> Result<bool, Fault> {
+        (self.hold)(session).map_err(|reason| refused(&reason))
+    }
+
+    /// Hold as a plain predicate for the Writer and the sync edge. An unreadable
+    /// source counts as held, so nothing is written while the stop state is unknown.
+    fn stopped(&self, session: &str) -> bool {
+        (self.hold)(session).unwrap_or(true)
+    }
+
     fn with_writer<T>(&self, f: impl FnOnce(&Writer<'_>) -> T) -> T {
         let crash = |_: &str, _: &str| None::<Crash>;
+        let stopped = |session: &str| self.stopped(session);
         let writer = Writer {
             instance: self.instance.clone(),
             cwd: &self.cwd,
             native: &self.native,
             lease: &self.store,
             generation: self.generation,
-            stopped: &*self.hold,
+            pin: self.pin.as_deref(),
+            stopped: &stopped,
             crash: &crash,
         };
         f(&writer)
@@ -159,8 +172,13 @@ impl Writes {
         let mut call = call.clone();
         let options = write_route::normalize_options(call.params.options.as_ref().unwrap_or(&Value::Null));
         let session = call.params.id.clone().unwrap_or_default();
-        let permission = rt.block_on(self.permission(&session))?;
-        let held = (self.hold)(&session);
+        // A stopped chat costs no native read: the route refuses it on `held` alone.
+        let held = self.held(&session)?;
+        let permission = if held {
+            None
+        } else {
+            rt.block_on(self.permission(&session))?
+        };
         match write_route::plan(&options, held, permission.as_deref()).map_err(reject)? {
             Plan::Writer => {
                 call.params.options = Some(options);
@@ -205,7 +223,7 @@ impl Writes {
             let outcome = rt.block_on(send_sync::send(
                 &mut conn,
                 gate,
-                &*self.hold,
+                &|session: &str| self.stopped(session),
                 &workspace,
                 session,
                 command,

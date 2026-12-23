@@ -7,6 +7,7 @@
 
 use serde_json::{Value, json};
 
+use crate::adapters::zcode::create::ZcodeCreateTransport;
 use crate::adapters::zcode::create_pin::{parse_pin, pinned_options};
 
 const PIN_UNAVAILABLE: &str =
@@ -96,9 +97,36 @@ pub fn verify_pin(pin: &str, view: &Value) -> Result<Value, &'static str> {
     model_ref(pin).ok_or(PIN_UNAVAILABLE)
 }
 
+/// The `createSession` arguments with the verified model and its reasoning level.
+pub fn pin_args(mut args: Value, model: &Value) -> Value {
+    args["model"] = model.clone();
+    if let Some(level) = model.pointer("/options/reasoningLevel") {
+        args["thoughtLevel"] = level.clone();
+    }
+    args
+}
+
+/// Reads the native model registry once and adds the verified pin to the create
+/// arguments. No pin: the arguments pass through unchanged and nothing is read.
+pub async fn with_pin<T: ZcodeCreateTransport>(
+    transport: &mut T,
+    pin: Option<&str>,
+    args: Value,
+) -> Result<Value, &'static str> {
+    let Some(pin) = pin else {
+        return Ok(args);
+    };
+    let view = transport
+        .call("model-selection", "getView", json!([]))
+        .await
+        .map_err(|_| PIN_UNAVAILABLE)?;
+    Ok(pin_args(args, &verify_pin(pin, &view)?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::adapters::zcode::connection::ZcodeConnectionError;
 
     fn view() -> Value {
         json!({"providers": [
@@ -126,6 +154,66 @@ mod tests {
             json!({"settings": {"model": {"available": []}}})
         );
         assert_eq!(listed_models(&catalog), vec!["prov/m".to_owned()]);
+    }
+
+    #[test]
+    fn pinned_model_joins_the_create_args_with_its_reasoning_level() {
+        let model = json!({"providerId": "prov", "modelId": "m", "options": {"reasoningLevel": "high"}});
+        assert_eq!(
+            pin_args(json!({"workspacePath": "/w"}), &model),
+            json!({"workspacePath": "/w", "model": model, "thoughtLevel": "high"})
+        );
+        let plain = json!({"providerId": "prov", "modelId": "m"});
+        assert_eq!(
+            pin_args(json!({"workspacePath": "/w"}), &plain),
+            json!({"workspacePath": "/w", "model": plain})
+        );
+    }
+
+    /// Serves one registry view and records every native read.
+    struct Registry {
+        view: Value,
+        reads: Vec<String>,
+    }
+
+    impl ZcodeCreateTransport for Registry {
+        async fn initialize(&mut self, _: &str) -> Result<(), ZcodeConnectionError> {
+            Ok(())
+        }
+
+        async fn call(
+            &mut self,
+            service: &str,
+            method: &str,
+            _: Value,
+        ) -> Result<Value, ZcodeConnectionError> {
+            self.reads.push(format!("{service}.{method}"));
+            Ok(self.view.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn pin_is_read_once_and_joins_the_create_args_only_when_it_verifies() {
+        let mut registry = Registry { view: view(), reads: vec![] };
+        let args = with_pin(&mut registry, Some("prov/m$high"), json!({"workspacePath": "/w"}))
+            .await
+            .unwrap();
+        assert_eq!(args["model"]["modelId"], "m");
+        assert_eq!(args["thoughtLevel"], "high");
+        assert_eq!(registry.reads, vec!["model-selection.getView".to_owned()]);
+
+        let mut registry = Registry { view: view(), reads: vec![] };
+        assert_eq!(
+            with_pin(&mut registry, Some("prov/m$low"), json!({})).await,
+            Err(PIN_UNAVAILABLE)
+        );
+
+        let mut registry = Registry { view: view(), reads: vec![] };
+        assert_eq!(
+            with_pin(&mut registry, None, json!({"a": 1})).await.unwrap(),
+            json!({"a": 1})
+        );
+        assert!(registry.reads.is_empty());
     }
 
     #[test]

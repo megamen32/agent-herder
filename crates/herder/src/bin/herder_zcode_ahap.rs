@@ -2,7 +2,7 @@
 //! observer reads and, when the lease contract is present, the Writer methods on
 //! the same loop. Without the contract the process serves reads only (fail open).
 use herder::adapters::ahap_contract::AgentStatus;
-use herder::adapters::zcode::{ahap_config, write_serve};
+use herder::adapters::zcode::{ahap_config, human_stop, write_serve};
 use std::{env, process::ExitCode};
 
 /// No supervisor lifecycle marks are fed to this process yet; status then
@@ -27,9 +27,10 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    // The human-stop hold source (application::scoped_stop::authority_scope) is not
-    // reachable from this binary yet, so writes stay disabled and reads keep working.
-    let writes = match write_serve::Writes::open(&config, observer.instance.clone(), None) {
+    // The hold is the TS human-stop store file, read on every send check. An unreadable
+    // file refuses the send; it never allows one.
+    let hold = human_stop::source(config.human_stop_store.clone());
+    let writes = match write_serve::Writes::open(&config, observer.instance.clone(), Some(hold)) {
         Ok(writes) => Some(writes),
         Err(reason) => {
             eprintln!("herder_zcode_ahap: writes disabled, reads only: {reason}");
