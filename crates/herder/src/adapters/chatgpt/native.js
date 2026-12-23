@@ -21,11 +21,16 @@ async function chatGptNative(operation, request) {
     account:{id:theme.themeAccountId}, user:{id:theme.themeUserId},
   };
   const denied = {origin, scope:request.scope, error:'invalid'};
+  // The page names its account and user in the document (every operation, not only the cached reads): asking
+  // `/api/auth/session` for them is a request of ours; the token that endpoint also gives is needed only by our own
+  // requests, which are made lazily (see `get`).
+  const dataset = globalThis.document?.documentElement?.dataset;
+  const known = dataset?.themeAccountId && dataset.themeUserId && {account:{id:dataset.themeAccountId}, user:{id:dataset.themeUserId}};
   if (passive && !page && request.gateDenied) return denied;
-  let session = page || await loadSession().catch(() => null);
+  let session = page || known || await loadSession().catch(() => null);
   if (limited) return limited;
   const account = session?.account?.id;
-  if (typeof account !== 'string' || !account || (!page && !session.accessToken)) {
+  if (typeof account !== 'string' || !account || (!page && !known && !session.accessToken)) {
     return {origin, error: 'account'};
   }
   const encoder = new TextEncoder();
@@ -111,9 +116,9 @@ async function chatGptNative(operation, request) {
   const get = async path => {
     const hit = recent(path);
     if (hit) return hit;
-    if (passive && request.gateDenied) fail('cache_miss');
-    if (page && !unchanged()) fail('account');
-    if (session === page) {
+    if (request.gateDenied) fail('cache_miss');
+    if ((page || known) && !unchanged()) fail('account');
+    if (!session.accessToken) {
       session = await loadSession();
       if (!session?.accessToken || session.account?.id !== account || session.user?.id !== user) fail('account');
     }
@@ -368,7 +373,7 @@ async function chatGptNative(operation, request) {
   };
   try {
     const sameAccount = async () => {
-      if (page) return unchanged();
+      if (page || known) return unchanged();
       const observed = await loadSession();
       return observed?.account?.id === account && (!userioBound || observed.user?.id === user);
     };
