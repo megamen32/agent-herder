@@ -262,7 +262,10 @@ impl JobRegistry {
     /// Wait until the visible store is on the disk. A saved workflow settlement
     /// must precede its guest continuation even when the node, rather than only
     /// the owner process, loses power. A newer store, published by somebody
-    /// else meanwhile, holds this change too. Never under the store lock.
+    /// else meanwhile, holds this change too. If it replaces the file between the
+    /// two syncs, the filesystem keeps its data ahead of its name: ext4 writes a
+    /// file out before it commits the rename over another one (`auto_da_alloc`,
+    /// `data=ordered`). Never under the store lock.
     pub(super) fn reach_disk(&self, archived: bool) -> io::Result<()> {
         let sync = || {
             #[cfg(test)]

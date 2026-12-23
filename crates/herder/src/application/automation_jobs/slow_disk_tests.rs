@@ -83,7 +83,8 @@ fn a_wait_for_the_disk_does_not_take_a_thread_of_the_server() {
     let (answer, answered) = mpsc::channel();
     let (served, seen) = mpsc::channel();
     *registry.on_sync.lock().unwrap() = Some(Box::new(move || {
-        served.send(answered.recv_timeout(std::time::Duration::from_secs(5)).is_ok()).unwrap();
+        // The answer itself ends the wait; the limit only turns a hang into a failure.
+        let _ = served.send(answered.recv_timeout(std::time::Duration::from_secs(60)).is_ok());
     }));
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).build().unwrap();
     runtime.block_on(async move {

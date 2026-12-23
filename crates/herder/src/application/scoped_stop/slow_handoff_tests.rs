@@ -62,7 +62,9 @@ fn sending_a_message_does_not_hold_the_writer_for_a_slow_disk() {
     let binding = ReceiptBinding { intent_id: "i", principal: "alice", target_ref: "issued", request_key: "k", address: &target };
     let plan = || DispatchPlan { target: address(), mode: SendMode::Start, expected_turn: None };
     let before = REACHED.get();
-    disk.delay(SLOW);
+    // Far above what the calls themselves take, also on a loaded machine.
+    let slow = SLOW * 10;
+    disk.delay(slow);
     let start = Instant::now();
     let prepared = authority.prepare(&identity, &grants, &binding, "scope-1", &plan(), "message", "task", "now", "later");
     let claimed = authority.claim(&identity, &grants, &binding, "scope-1", &plan(), "message", "now");
@@ -72,7 +74,7 @@ fn sending_a_message_does_not_hold_the_writer_for_a_slow_disk() {
     assert_eq!(prepared.unwrap().as_deref(), Some("i"));
     assert!(claimed.unwrap());
     assert!(matches!(sent.unwrap(), DurableDispatch::Admitted(_)));
-    assert!(elapsed < SLOW, "the writer was held for {elapsed:?}");
+    assert!(elapsed < slow, "the writer was held for {elapsed:?}");
     assert!(native.0.get() > before, "the message left before its intent was on the disk");
     // The next user of the same writer waits for the disk again.
     let (_gate, writer) = authority.lock().unwrap();

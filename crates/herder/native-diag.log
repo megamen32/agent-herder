@@ -25,3 +25,57 @@
 1797648059 chatgpt model not selected outcome=NoPicker; sending with the current model
 1797648059 chatgpt native op=receipt attempt=0 id=id messageId=id
 1797648059 chatgpt native op=receipt attempt=0 id=id messageId=id
+1798001676 chatgpt network script ready=false
+1798001676 chatgpt network script ready=false
+1798001676 chatgpt network script ready=false
+1798001676 chatgpt network script ready=false
+1798001676 chatgpt network script ready=false
+1798001676 chatgpt network script ready=false
+1798001676 chatgpt network script ready=false
+1798001676 chatgpt network script ready=false
+1798001676 chatgpt network script ready=false
+1798001676 chatgpt network script ready=false
+1798001676 chatgpt network script ready=false
+1798001676 chatgpt model not selected outcome=NoPicker; sending with the current model
+1798001676 chatgpt native op=fill cdp_error=Protocol
+1798001676 chatgpt native op=fill refused result=Err(Cdp(Protocol))
+1798001676 chatgpt model not selected outcome=NoPicker; sending with the current model
+1798001676 chatgpt native op=receipt attempt=0 id=id messageId=id
+1798001676 chatgpt model not selected outcome=NoPicker; sending with the current model
+1798001676 chatgpt native op=receipt attempt=0 id=id messageId=id
+1798001676 chatgpt model not selected outcome=NoPicker; sending with the current model
+1798001676 chatgpt native op=receipt attempt=0 id=id messageId=id
+1798001676 chatgpt read-open stage=open ms=2 ok
+1798001677 chatgpt model not selected outcome=NoPicker; sending with the current model
+1798001677 chatgpt native op=receipt attempt=0 id=id messageId=id
+1798001677 chatgpt model not selected outcome=NoPicker; sending with the current model
+1798001677 chatgpt native op=baseline error=cache_miss
+1798001677 chatgpt read-open stage=open ms=1 ok
+1798001677 chatgpt model not selected outcome=NoPicker; sending with the current model
+1798001677 chatgpt native op=receipt attempt=0 id=id messageId=id
+1798001677 chatgpt model not selected outcome=NoPicker; sending with the current model
+1798001677 chatgpt native op=baseline error=cache_miss
+1798001678 chatgpt native op=baseline error=cache_miss
+1798001678 chatgpt read-open stage=navigate ms=760 ok
+1798001678 chatgpt native op=receipt attempt=0 id=id messageId=id
+1798001678 chatgpt model not selected outcome=NoPicker; sending with the current model
+1798001678 chatgpt native op=receipt attempt=0 id=id messageId=id
+1798001678 chatgpt model not selected outcome=NoPicker; sending with the current model
+1798001678 chatgpt native op=fill cdp_error=Protocol
+1798001678 chatgpt native op=fill refused result=Err(Cdp(Protocol))
+1798001679 chatgpt native op=receipt attempt=0 id=id messageId=id
+1798001679 chatgpt open-wait gave_up last="{\"editor\":false,\"path\":\"/chat\"}"
+1798001679 chatgpt read-open stage=navigate ms=3019 ok
+1798001679 chatgpt cooldown armed attempt=1 until=1798002879 retry_after=1200 via=t
+1798001679 chatgpt cooldown armed attempt=1 until=1798001823 retry_after=- via=t
+1798001679 chatgpt cooldown armed attempt=1 until=1798001820 retry_after=- via=t
+1798001679 chatgpt cooldown armed attempt=2 until=1798001921 retry_after=- via=t
+1798001680 chatgpt native op=baseline error=cache_miss
+1798001684 chatgpt native op=baseline error=cache_miss
+1798001686 chatgpt read-open cause=Some("Normalize(ConversationMismatch)")
+1798001686 chatgpt read-open stage=messages ms=8813 failed Unavailable
+1798001686 chatgpt read-open stage=done ms=8814 failed Unavailable
+1798001687 chatgpt read-open cause=Some("Normalize(ConversationMismatch)")
+1798001687 chatgpt read-open stage=messages ms=11078 failed Unavailable
+1798001687 chatgpt read-open stage=done ms=11078 failed Unavailable
+1798001692 chatgpt native op=baseline error=cache_miss
