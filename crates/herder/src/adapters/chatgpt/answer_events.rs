@@ -83,6 +83,44 @@ pub fn confirmed(items: &[Value], chat: &str) -> Option<Confirmed> {
     Some(Confirmed { prompt, answer })
 }
 
+/// Pure: the id the page gave the prompt this tab just sent, when the stream names it: a `prompt` event of the chat, not
+/// older than the click (less the clocks' slack), whose whole text is the one sent. The newest such prompt wins.
+pub fn accepted_prompt(items: &[Value], chat: &str, text: &str, clicked_ms: u64) -> Option<String> {
+    struct Group {
+        at: u64,
+        parts: usize,
+        chunks: BTreeMap<usize, String>,
+    }
+    let mut groups: Vec<(String, Group)> = Vec::new();
+    for event in items.iter().filter(|event| event["name"] == "prompt" && chat_of(event) == Some(chat)) {
+        let data = &event["data"];
+        let (Some(id), Some(part), Some(parts), Some(piece)) =
+            (data["messageId"].as_str(), data["part"].as_u64(), data["parts"].as_u64(), data["text"].as_str())
+        else {
+            continue;
+        };
+        if part == 0 || parts == 0 || part > parts {
+            continue;
+        }
+        let at = event["ts"].as_u64().unwrap_or(0);
+        if part == 1 {
+            groups.retain(|(known, _)| known != id);
+            groups.push((id.to_owned(), Group { at, parts: parts as usize, chunks: BTreeMap::new() }));
+        }
+        if let Some((_, group)) = groups.iter_mut().find(|(known, _)| known == id) {
+            group.chunks.insert(part as usize, piece.to_owned());
+        }
+    }
+    let wanted = super::network_events::normalize(text);
+    groups
+        .into_iter()
+        .rev()
+        .filter(|(_, group)| group.at.saturating_add(super::network_events::SLACK_MS) >= clicked_ms)
+        .filter(|(_, group)| (1..=group.parts).all(|part| group.chunks.contains_key(&part)))
+        .find(|(_, group)| super::network_events::normalize(&(1..=group.parts).filter_map(|part| group.chunks.get(&part)).cloned().collect::<String>()) == wanted)
+        .map(|(id, _)| id)
+}
+
 /// Pure: lay the turn over the rows: the row of the answer gets the whole text and the end of the turn; a cache that does
 /// not know the answer (or the prompt) yet gets rows for them, the prompt before the answer, never twice by id.
 pub fn overlay(rows: &mut Vec<NormalizedMessage>, confirmed: &Confirmed) {
@@ -123,6 +161,13 @@ pub fn overlay(rows: &mut Vec<NormalizedMessage>, confirmed: &Confirmed) {
 }
 
 impl super::ChatGptReader {
+    /// The id the page gave the prompt just sent into `chat`, from the stream of its own script; `None` while the stream
+    /// has not named it. A background tab whose DOM lags can prove delivery by this.
+    pub(crate) async fn accepted_prompt_id(&mut self, chat: &str, text: &str, clicked_ms: u64) -> Option<String> {
+        let items = self.cdp.ring_events(chat).await?;
+        accepted_prompt(&items, chat, text, clicked_ms)
+    }
+
     /// The answer that ended the latest turn of the chat, from the stream of the page's own script; `None` when the
     /// stream said nothing whole about it (no script, an aborted stream, a turn with no named end).
     pub(crate) async fn confirmed_answer(&mut self, chat: &str) -> Option<Confirmed> {
@@ -269,5 +314,27 @@ mod tests {
         let mut rows = vec![user_row("u1", "p")];
         overlay(&mut rows, &confirmed);
         assert_eq!(rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(), ["u1", "a2"]);
+    }
+
+    #[test]
+    fn table_the_prompt_just_sent_is_named_by_the_stream_or_not_at_all() {
+        let named = |ts: u64, id: &str, text: &str| {
+            let mut event = prompt_event(CHAT, id, text);
+            event["ts"] = json!(ts);
+            event
+        };
+        let click = 100_000;
+        for (name, items, expected) in [
+            ("named after the click", vec![named(100_500, "u2", "second  prompt")], Some("u2")),
+            ("named a moment before the click (clocks)", vec![named(97_000, "u2", "second prompt")], Some("u2")),
+            ("the same text sent an hour ago", vec![named(1_000, "u1", "second prompt")], None),
+            ("another text", vec![named(100_500, "u2", "other")], None),
+            ("another chat", vec![{ let mut e = named(100_500, "u2", "second prompt"); e["data"]["conversationId"] = json!(OTHER); e }], None),
+            ("the newest of two with that text", vec![named(100_100, "u2", "second prompt"), named(100_900, "u3", "second prompt")], Some("u3")),
+            ("a piece missing", vec![json!({"name": "prompt", "ts": 100_500, "data": {"conversationId": CHAT, "messageId": "u2", "part": 2, "parts": 2, "text": "prompt"}})], None),
+            ("nothing", vec![], None),
+        ] {
+            assert_eq!(accepted_prompt(&items, CHAT, "second prompt", click).as_deref(), expected, "{name}");
+        }
     }
 }
