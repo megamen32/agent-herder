@@ -181,3 +181,54 @@ where
     .await
     .unwrap()
 }
+
+/// Another operation holds the shared lock when a human stops the session: the stop waits for it. A refusal
+/// here would leave the agent working after "stop". The lock is released once the stop has met it.
+#[test]
+fn a_stop_waits_for_a_busy_lock_instead_of_refusing() {
+    let f = Fixture::new("opencode");
+    f.input("delivery", "owner", Some("turn-id"), true);
+    let grants = [Action::Read, Action::Write]
+        .map(|action| Grant {
+            principal: PrincipalId("owner".into()),
+            resource: PrivateResource::Session(SessionRef("s".into())),
+            action,
+        })
+        .to_vec();
+    let authority = ScopedAuthority::new(f.dir.join("state.db"), f.dir.join("gate"), "authority".into()).unwrap();
+    // As the owner does at startup: from here on the store queues its writers.
+    authority.enable_wal().unwrap();
+    let control = Arc::new(AckInterrupt(AtomicUsize::new(0)));
+    let busy = authority.lock().unwrap();
+    let app = ScopedStopApplication::new_with_interrupt(
+        authority.clone(),
+        f.address.instance.clone(),
+        grants,
+        control.clone(),
+    );
+    let met = || {
+        let stats = authority.pool_stats().expect("the store counts who met a busy lock");
+        stats.waits + stats.writer_try_busy
+    };
+    let before = met();
+
+    let stopped = std::thread::scope(|scope| {
+        let stopping = scope.spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(stop(&app, "owner", "stop-while-busy"))
+        });
+        while met() == before && !stopping.is_finished() {
+            std::thread::yield_now();
+        }
+        drop(busy);
+        stopping.join().unwrap()
+    });
+
+    assert_eq!(
+        stopped,
+        json!({"session_ref":"s","hold":"active","native_interrupt":"acknowledged","effect":"confirmed"})
+    );
+    assert_eq!(control.0.load(Ordering::SeqCst), 1);
+}
