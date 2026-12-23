@@ -71,3 +71,12 @@ fn stored_rows_answer_only_when_the_native_read_has_none() {
         assert_eq!(or_stored(native, stored), want);
     }
 }
+
+#[test]
+fn the_store_is_read_only_without_native_rows() {
+    let cases: [(Result<Vec<u8>, &str>, bool); 3] =
+        [(Ok(vec![1]), false), (Ok(vec![]), true), (Err("not active"), true)];
+    for (native, want) in cases {
+        assert_eq!(needs_stored(&native), want, "{native:?}");
+    }
+}

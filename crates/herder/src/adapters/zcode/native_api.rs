@@ -42,6 +42,11 @@ pub async fn raw_snapshot(instance: ZcodeInstance, row: &AgentSession) -> Option
     snapshot_bytes(&payload, &row.id)
 }
 
+/// The native store is read only when the native read yielded no row.
+pub fn needs_stored<T, E>(native: &Result<Vec<T>, E>) -> bool {
+    native.as_ref().map_or(true, |rows| rows.is_empty())
+}
+
 /// The TS order: native rows, then stored rows, then whatever the native read answered.
 pub fn or_stored<T, E>(native: Result<Vec<T>, E>, stored: Option<Vec<T>>) -> Result<Vec<T>, E> {
     match (native, stored) {
@@ -63,9 +68,8 @@ pub async fn session_messages(
         return Ok(rows);
     }
     let native = reader.read_messages(entry, limit).await;
-    if matches!(&native, Ok(rows) if !rows.is_empty()) {
-        return native;
-    }
-    let stored = stored_messages::read(store, &entry.address.native_session_id, limit);
+    let stored = needs_stored(&native)
+        .then(|| stored_messages::read(store, &entry.address.native_session_id, limit))
+        .flatten();
     or_stored(native, stored)
 }
