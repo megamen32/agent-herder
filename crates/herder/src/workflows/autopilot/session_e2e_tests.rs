@@ -56,6 +56,8 @@ struct Herder {
     fail_list: AtomicBool,
     fail_messages: AtomicBool,
     lose_deliver_answer: AtomicBool,
+    /// The request key of every deliver call, repeated ones included.
+    deliver_calls: Mutex<Vec<String>>,
 }
 
 fn iso(ms: u64) -> String {
@@ -126,6 +128,7 @@ impl Herder {
                 Some(CallToolResult::structured(self.page(&session_ref)))
             }
             catalog::Request::Deliver(catalog::Deliver::Session { session_ref, message, request_key, .. }) => {
+                self.deliver_calls.lock().unwrap().push(request_key.clone());
                 let accepted = self.accepted.lock().unwrap().get(&request_key).cloned();
                 let id = match accepted {
                     Some(id) => id,
@@ -386,4 +389,43 @@ fn session_e2e_command_run_reaches_done_with_one_callback() {
     tick(&application, &herder, now);
     assert_eq!(herder.delivered.lock().unwrap().len(), 2);
     assert_eq!(callbacks.attempts.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn session_e2e_off_after_an_unconfirmed_correction_sends_nothing() {
+    let directory = tempfile::tempdir().unwrap();
+    let herder = Arc::new(Herder::default());
+    let callbacks = Arc::new(Callbacks::default());
+    let application = application(directory.path(), &herder, &callbacks);
+    tick(&application, &herder, T0);
+    seed_old_sessions(&herder);
+
+    herder.put(WORK, "user", COMMAND, T0 + 10_000, false, "idle");
+    herder.put(WORK, "assistant", "Меркурий, Венера, Земля.\n\nШАГ 1 ГОТОВ", T0 + 10_100, true, "idle");
+    *herder.replies.lock().unwrap() = VecDeque::from(["Owner: стоп\n\nШАГ 2 ГОТОВ".to_owned()]);
+    let mut summarizer = VecDeque::from([GOAL.to_owned(), GOAL.to_owned()]);
+    let mut leader = VecDeque::from([CONTINUE.to_owned(), CONTINUE.to_owned()]);
+    let mut prompts_seen: Vec<(String, String)> = Vec::new();
+    // The first correction is handed out, and its answer is lost: the chat holds it without a receipt.
+    herder.lose_deliver_answer.store(true, Ordering::SeqCst);
+
+    let mut now = T0 + 10_200;
+    for _ in 0..60 {
+        if herder.deliver_calls.lock().unwrap().len() == 1 {
+            break;
+        }
+        tick(&application, &herder, now);
+        answer_asks(&application, &mut summarizer, &mut leader, &mut prompts_seen);
+        now += 1_000;
+    }
+    assert_eq!(herder.deliver_calls.lock().unwrap().len(), 1, "the first correction was handed out once");
+
+    // The owner switches the autopilot off before the next minute: the unconfirmed correction is not sent again.
+    herder.put(WORK, "user", "/autopilot off", now, false, "idle");
+    now += 1_000;
+    let (_, warnings) = tick(&application, &herder, now);
+    assert!(warnings.iter().any(|line| line.contains("disabled by human")), "{warnings:?}");
+    tick(&application, &herder, now + 1_000);
+    assert_eq!(herder.deliver_calls.lock().unwrap().len(), 1, "no deliver after the off");
+    assert_eq!(herder.delivered.lock().unwrap().len(), 1);
 }

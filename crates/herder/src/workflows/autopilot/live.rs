@@ -29,9 +29,10 @@ pub fn plan_with(chat: ChatRecord, observation: Observation<'_>, now_ms: u64, re
     let owed: Vec<Step> = stop_receipt::owed_steps(&chat.runtime.pending)
         .into_iter()
         .chain(effect_receipt::owed_callbacks(&chat.runtime.callbacks))
-        .chain(if redeliver { delivery_steps(&chat.runtime.pending) } else { vec![] })
         .collect();
     let (mut next, effects) = tick::tick(chat, observation, now_ms);
+    // Redelivery reads the record the tick left: a correction the tick removed (an off, the end of the run) is not sent.
+    let redelivery = if redeliver { redelivery_steps(&next.runtime.pending, &known) } else { vec![] };
     let fresh: Vec<Step> = next
         .runtime
         .pending
@@ -49,7 +50,7 @@ pub fn plan_with(chat: ChatRecord, observation: Observation<'_>, now_ms: u64, re
         .filter(|effect| matches!(effect, Effect::Backoff { .. }))
         .map(|effect| executor::step(&Intent { key: String::new(), effect: effect.clone(), receipt: None, attempts: 0 }));
     let admit = live_admit::decide(&next).map(|run_key| Step::Admit { run_key });
-    let steps = owed.into_iter().chain(fresh).chain(waits).chain(admit).collect();
+    let steps = owed.into_iter().chain(redelivery).chain(fresh).chain(waits).chain(admit).collect();
     (next, steps)
 }
 
@@ -72,11 +73,13 @@ fn callback_key(step: &Step) -> Option<String> {
     }
 }
 
-/// Pure: the deliveries and notices without a receipt, as the steps that hand them out again.
-fn delivery_steps(pending: &[Intent]) -> Vec<Step> {
-    pending
+/// Pure: the deliveries and notices without a receipt that were pending before the tick (`known`) and
+/// are still pending after it, as the steps that hand them out again.
+fn redelivery_steps(after: &[Intent], known: &HashSet<String>) -> Vec<Step> {
+    after
         .iter()
-        .filter(|intent| intent.receipt.is_none() && matches!(intent.effect, Effect::SendCorrection { .. } | Effect::NotifyPaused(_)))
+        .filter(|intent| known.contains(&intent.key) && intent.receipt.is_none())
+        .filter(|intent| matches!(intent.effect, Effect::SendCorrection { .. } | Effect::NotifyPaused(_)))
         .map(executor::step)
         .collect()
 }
@@ -264,6 +267,45 @@ mod tests {
         let (_, steps) = plan_with(chat.clone(), Observation::Missing, 0, false);
         assert!(steps.is_empty());
         assert_eq!(plan(chat, Observation::Missing, 0).1, steps);
+    }
+
+    #[test]
+    fn autopilot_live_plan_redelivery_skips_a_correction_the_tick_removed() {
+        let mut off = empty();
+        off.active = Some(crate::workflows::autopilot::Active {
+            start: crate::workflows::autopilot::Start {
+                command_id: "cmd".into(),
+                manual_key: "run-a".into(),
+                hint: None,
+                preceding: vec![],
+                previous_answer: None,
+                blocked_reason: None,
+            },
+            off_requested: true,
+            run_id: None,
+        });
+        let mut still_running = off.clone();
+        still_running.active.as_mut().unwrap().off_requested = false;
+        let cases = [
+            // an unconfirmed correction and an off written before the tick: the correction is not sent
+            ("off after an unconfirmed correction", off, true, vec![]),
+            // an unconfirmed correction of a run that goes on: sent again with its own key
+            ("run goes on", still_running.clone(), true, vec!["dk-1"]),
+            // the tabs keep the old rule: no redelivery at all
+            ("tabs keep the old rule", still_running, false, vec![]),
+        ];
+        for (name, mut chat, redeliver, expected) in cases {
+            chat.runtime.pending = vec![delivery("dk-1", None)];
+            let (_, steps) = plan_with(chat, Observation::Missing, 0, redeliver);
+            let deliveries: Vec<String> = steps
+                .iter()
+                .filter_map(|step| match step {
+                    Step::Deliver { key, .. } => Some(key.clone()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(deliveries, expected.iter().map(|key| (*key).to_owned()).collect::<Vec<_>>(), "{name}");
+        }
     }
 
     #[test]
