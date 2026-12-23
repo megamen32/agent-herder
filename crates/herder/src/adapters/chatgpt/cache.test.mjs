@@ -199,3 +199,33 @@ test('a mounted stale query cache is refetched when the page shows prompts it la
   // The live read failing keeps the cached display instead of an error.
   assert.equal((await setup(false, ['m', 'next'])).text, 'hello');
 });
+
+test('a list through the bridge shows the sidebar the page holds and never asks the site', async () => {
+  const hashOf = value => createHash('sha256').update(value).digest('hex');
+  const run = async (sidebar, listLocalOnly) => {
+    const dataset = {themeAccountId:'A', themeUserId:'u'};
+    const fetched = [];
+    const loaderData = sidebar ? {route:{sidebarHistory:{accountId:'A', chats:{offset:0, total:1, items:[{id:'6b2b8c27-fab0-83e8-84e9-782dd4d8bd0c', title:'t'}]}}}} : {};
+    const context = vm.createContext({crypto:webcrypto,TextEncoder,TextDecoder,URL,performance,setTimeout,clearTimeout,
+      location:{origin:'https://chatgpt.com',pathname:'/',href:'https://chatgpt.com/',search:'',hash:''},
+      document:{documentElement:{dataset},querySelector:()=>null,querySelectorAll:()=>[]},
+      fetch:async url => {
+        fetched.push(String(url));
+        if (String(url).includes('/api/auth/session')) return Response.json({account:{id:'A'},user:{id:'u'},accessToken:'t'});
+        return Response.json({items:[{id:'6b2b8c27-fab0-83e8-84e9-782dd4d8bd0d'}], total:1});
+      }});
+    vm.runInContext('globalThis.window=globalThis',context);
+    context.__reactRouterDataRouter = {state:{loaderData}};
+    context[Symbol.for('agent-herder.chatgpt.identity-epoch')] = {key:'A\nu', since:0};
+    const load = async file => vm.runInContext(`(${await readFile(new URL(file,import.meta.url),'utf8')})`, context);
+    const native = await load('native.js'), read = await load('read.js');
+    const result = await native(read,{op:'list',offset:0,limit:50,gateDenied:false,listLocalOnly,
+      cachePolicy:{maxAge:30000,reuse:15000,mounted:false,sidebar:true},scope:hashOf('A')});
+    return {ids:(result.value?.items ?? result.value ?? []).map?.(item => item.id ?? item) ?? [], error:result.error, lists:fetched.filter(url => url.includes('/backend-api/conversations')).length};
+  };
+  const shown = await run(true, true);
+  assert.deepEqual([shown.lists, shown.ids.length], [0, 1], 'the sidebar of the page, no request');
+  const none = await run(false, true);
+  assert.deepEqual([none.lists, none.error], [0, 'cache_miss'], 'nothing the page holds: a miss, no request');
+});
+

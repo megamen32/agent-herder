@@ -22,6 +22,10 @@ pub(in crate::adapters::chatgpt::native) fn prepare(
         args["cachePolicy"] = passive::watchdog_cache_policy();
         args["gateDenied"] = json!(true);
     }
+    if bez && op == "list" {
+        // The list of chats is what the page's sidebar already holds: no `GET /conversations` of ours.
+        args["listLocalOnly"] = json!(true);
+    }
     match op {
         "baseline" if bez => args["observeBytes"] = json!(passive::OBSERVE_BYTES),
         "fill" => args["cdpInput"] = json!(true),
@@ -72,4 +76,17 @@ fn a_read_that_misses_the_cache_falls_back_to_the_display_whoever_asked() {
     assert_eq!((shown["displayOnly"].clone(), shown["gateDenied"].clone()), (json!(true), json!(true)));
     assert_eq!((shown["id"].clone(), shown["scope"].clone(), shown["cachePolicy"].clone()), (asked["id"].clone(), asked["scope"].clone(), asked["cachePolicy"].clone()));
     assert_eq!(asked["displayOnly"], json!(false), "the original is not changed");
+}
+
+#[test]
+fn a_list_through_the_bridge_asks_the_page_not_the_site() {
+    let mut r = json!({"id": null});
+    prepare(&mut r, "list", "scope", true);
+    assert_eq!(r["listLocalOnly"], true);
+    let mut r = json!({"id": null});
+    prepare(&mut r, "list", "scope", false);
+    assert!(r.get("listLocalOnly").is_none(), "another transport keeps its own rules");
+    let mut r = json!({"id": "c"});
+    prepare(&mut r, "read", "scope", true);
+    assert!(r.get("listLocalOnly").is_none());
 }
