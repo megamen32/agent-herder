@@ -9,8 +9,13 @@ Only the fields that describe the LIVE process are rewritten. The build
 provenance (releaseSha, tree, sourceRef, rule) is kept as recorded: the
 receipt describes the build, and a different build means a different receipt.
 
-Never fails the service: any error is reported on stdout and the exit code is
+Never fails the service: any error is reported in the log file and the exit code is
 always 0, so systemd does not treat a receipt problem as a start failure.
+
+It must also never hold the start hostage (2026-12-23: stdout is the journal, the journal took
+no records for three minutes, the start job hit TimeoutStartSec). So: one deadline for the whole
+script (default 45 s, os._exit(0) when it passes), output only to a file, and the launch-policy
+request carries the public Host header the server requires.
 """
 
 import json
@@ -19,19 +24,41 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
 
-RECEIPT = os.path.expanduser("~/.local/state/agent-herder/release-receipt.json")
+STATE_DIR = os.path.expanduser("~/.local/state/agent-herder")
+RECEIPT = os.environ.get("HERDER_RECEIPT_PATH") or os.path.join(STATE_DIR, "release-receipt.json")
+LOG_PATH = os.environ.get("HERDER_RECEIPT_LOG") or os.path.join(STATE_DIR, "receipt-update.log")
 REPO = os.path.expanduser("~/agents-projects/agent-herder")
 DIST_INDEX = os.path.join(REPO, "dist", "index.js")
-UNIT = "agent-herder.service"
-POLICY_URL = "http://127.0.0.1:18787/api/automation/launch-policy"
+UNIT = os.environ.get("HERDER_RECEIPT_UNIT") or "agent-herder.service"
+POLICY_URL = os.environ.get("HERDER_RECEIPT_POLICY_URL") or "http://127.0.0.1:18787/api/automation/launch-policy"
+POLICY_HOST = "agent.bezrabotnyi.com"  # the server answers 403 to any other Host
+DEADLINE_S = float(os.environ.get("HERDER_RECEIPT_DEADLINE_S") or 45)
 TZ_OFFSET = None
 
 
 def log(message):
-    print(f"receipt: {message}", flush=True)
+    """Append to the log file. Never stdout/stderr: under systemd those are the journal."""
+    try:
+        os.makedirs(os.path.dirname(LOG_PATH), exist_ok=True)
+        with open(LOG_PATH, "a", encoding="utf-8") as handle:
+            handle.write(time.strftime("%Y-%m-%dT%H:%M:%S ") + f"receipt: {message}\n")
+    except OSError:
+        pass
+
+
+def start_deadline(seconds):
+    """One deadline for the whole script: when it passes the script ends with exit code 0."""
+    def expire():
+        log(f"deadline {seconds:g}s reached; exiting without waiting for the rest")
+        os._exit(0)
+    timer = threading.Timer(seconds, expire)
+    timer.daemon = True
+    timer.start()
+    return timer
 
 
 def systemctl(*props):
@@ -71,17 +98,19 @@ def iso_from_systemd(value):
         return None
 
 
-def live_policy_etag(attempts=20, delay=1.0):
-    for _ in range(attempts):
+def live_policy_etag(deadline, delay=1.0):
+    """ETag of the live launch policy, or None; every wait is cut by the one deadline (monotonic)."""
+    while time.monotonic() < deadline:
         try:
-            request = urllib.request.Request(POLICY_URL, method="GET")
-            with urllib.request.urlopen(request, timeout=5) as response:
+            request = urllib.request.Request(POLICY_URL, method="GET", headers={"Host": POLICY_HOST})
+            timeout = max(0.2, min(5.0, deadline - time.monotonic()))
+            with urllib.request.urlopen(request, timeout=timeout) as response:
                 etag = response.headers.get("etag")
                 if etag:
                     return etag
         except Exception:  # noqa: BLE001
             pass
-        time.sleep(delay)
+        time.sleep(max(0.0, min(delay, deadline - time.monotonic())))
     return None
 
 
@@ -350,7 +379,7 @@ def main():
     if branch and branch != "HEAD":
         receipt["checkoutBranch"] = branch
 
-    etag = live_policy_etag()
+    etag = live_policy_etag(time.monotonic() + max(1.0, DEADLINE_S - 5))
     if etag:
         receipt["livePolicyEtag"] = etag
     else:
@@ -387,6 +416,7 @@ if __name__ == "__main__":
     try:
         if len(sys.argv) == 4 and sys.argv[1] == "--warmup-probe":
             sys.exit(warmup_probe(sys.argv[2], sys.argv[3]))
+        start_deadline(DEADLINE_S)
         sys.exit(main())
     except Exception as exc:  # noqa: BLE001
         log(f"unexpected: {exc}")
