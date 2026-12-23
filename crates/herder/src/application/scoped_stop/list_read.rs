@@ -29,10 +29,6 @@ impl ScopedAuthority {
         if !mode.is_ok_and(|value| value.eq_ignore_ascii_case("wal")) {
             return Err(GateError::Store);
         }
-        // Without the index the owner works as before, only slower.
-        if let Err(error) = writer.ensure_intents_target() {
-            eprintln!("authority: index on intent targets not created: {error}");
-        }
         Ok(())
     }
 

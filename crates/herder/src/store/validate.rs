@@ -1,20 +1,5 @@
 use super::*;
 
-/// Indexes a store may have without another version: they change no meaning,
-/// only the cost of a read. Releases before #930 refuse a store with one, so a
-/// rollback past it must drop the index first.
-pub(super) const OPTIONAL_INDEXES: &[(&str, &str)] =
-    &[("intents_target", INTENTS_TARGET)];
-pub(crate) const INTENTS_TARGET: &str = "CREATE INDEX intents_target ON intents(target)";
-
-pub(crate) fn has_intents_target(connection: &Connection) -> Result<bool> {
-    connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='intents_target')",
-        [],
-        |row| row.get(0),
-    )
-}
-
 /// Device, inode, birth, schema cookie, store version.
 type SchemaStamp = (u64, u64, std::time::SystemTime, i64, i32);
 
@@ -89,12 +74,7 @@ impl Writer {
         }
         let count_sql = "SELECT count(*) FROM sqlite_schema WHERE type IN ('table','index','trigger','view') AND name NOT LIKE 'sqlite_%'";
         let actual: i64 = connection.query_row(count_sql, [], |r| r.get(0))?;
-        let known = "SELECT count(*) FROM sqlite_schema WHERE type='index' AND name=?1 AND sql=?2";
-        let mut allowed = reference.expected;
-        for (name, sql) in OPTIONAL_INDEXES {
-            allowed += connection.query_row(known, params![name, sql], |r| r.get::<_, i64>(0))?;
-        }
-        if allowed != actual {
+        if reference.expected != actual {
             return Err(rusqlite::Error::SqliteFailure(
                 rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_SCHEMA),
                 Some("unexpected v2 schema objects".into()),
@@ -113,13 +93,6 @@ impl Writer {
             ));
         }
         Self::validate_schema(connection, 3)
-    }
-    /// Most questions about a session start from the sends to it.
-    pub(crate) fn ensure_intents_target(&self) -> Result<()> {
-        if has_intents_target(&self.connection)? {
-            return Ok(());
-        }
-        self.connection.execute_batch(INTENTS_TARGET)
     }
     /// SQLite counts every schema change of a file in `schema_version`. The
     /// file is known by inode and birth, so neither a replaced nor a changed

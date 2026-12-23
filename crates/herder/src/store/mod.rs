@@ -29,9 +29,10 @@ struct Reference {
 mod lifecycle;
 mod migrate;
 mod validate;
-pub(crate) use validate::{INTENTS_TARGET, has_intents_target};
 #[cfg(test)]
 mod test_support;
+#[cfg(test)]
+pub(crate) use test_support::{count_steps, unfenced_schema};
 #[cfg(test)]
 mod tests;
 

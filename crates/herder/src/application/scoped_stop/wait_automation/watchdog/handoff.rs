@@ -36,34 +36,13 @@ impl WaitAutomationApplication {
         let scope = json!(["handoff", principal, instance.instance_id]).to_string();
         let since = (Utc::now() - chrono::Duration::hours(RECENT_HOURS))
             .to_rfc3339_opts(SecondsFormat::Secs, true);
-        let mut stmt = writer
-            .connection()
-            .prepare(
-                "SELECT i.target FROM intents i
-                 JOIN session_bindings b ON b.session_ref=i.target
-                 JOIN humanstop_sessions h ON h.session_ref=b.session_ref
-                 LEFT JOIN settings s ON s.scope=?5 AND s.setting_key=i.target
-                 WHERE i.principal=?1 AND i.state IN ('dispatching','admitted','confirmed','unknown')
-                   AND b.node_ref=?2 AND b.instance_id=?3 AND h.authority_generation=?4
-                   AND i.updated_at>=?6 AND COALESCE(json_extract(s.value_json,'$.due'),0)<=?7
-                 GROUP BY i.target ORDER BY i.target",
-            )
-            .map_err(|_| "store_unavailable")?;
-        let mut rows = stmt
-            .query_map(
-                rusqlite::params![
-                    principal,
-                    instance.node.0,
-                    instance.instance_id,
-                    self.authority.generation,
-                    scope,
-                    since,
-                    now
-                ],
-                |row| row.get::<_, String>(0),
-            )
-            .map_err(|_| "store_unavailable")?
-            .collect::<std::result::Result<Vec<_>, _>>()
+        let owner = candidates::Owner {
+            principal,
+            node: &instance.node.0,
+            instance: &instance.instance_id,
+            generation: &self.authority.generation,
+        };
+        let mut rows = candidates::recent(writer.connection(), &owner, &scope, now as i64, &since)
             .map_err(|_| "store_unavailable")?;
         // Each look takes a few due chats, so one busy chat cannot starve the rest.
         watcher.idle_handoff.filter(&mut rows, now);
