@@ -105,7 +105,8 @@ async function readChatGpt(request, {list, activity, conversation, newestFirst, 
       } else if (prompt && n.matches('[data-response-body]') && n.closest('[data-final-response]')) {
         const answer = n.querySelector('[data-dil-message-id]')?.getAttribute('data-dil-message-id');
         if (!text || !validId(answer) || known.has(answer)) break;
-        const pair = [prompt, {id:answer, role:'assistant', text, attachments:[]}];
+        // The page itself marks this response final (`data-final-response`, required above): the same proof as `status`/`end_turn` of the data.
+        const pair = [prompt, {id:answer, role:'assistant', text, attachments:[], completionStatus:'finished_successfully', endTurn:true}];
         used += bytes.encode(JSON.stringify(pair)).length + 1;
         if (used > budget) break;
         extra.push(...pair);

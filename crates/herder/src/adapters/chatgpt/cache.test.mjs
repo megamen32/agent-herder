@@ -77,6 +77,10 @@ test('passive snapshots and sidebar work offline, reject stale or unrelated data
   const live=(await display()).value;
   assert.equal(live.messages.map(m=>m.text).join(','),'hello,ping,PONG');
   assert.equal(live.omitted,true);
+  // A reply that the page marks final (`data-final-response`) is final for the reader that has no `status`/`end_turn`.
+  const pong=live.messages.find(m=>m.text==='PONG'), ping=live.messages.find(m=>m.text==='ping');
+  assert.deepEqual([pong.completionStatus,pong.endTurn],['finished_successfully',true]);
+  assert.deepEqual([ping.completionStatus,ping.endTurn],[undefined,undefined]);
   assert.equal(live.contiguous_tail_start,null);
   context.document.querySelectorAll=()=>[promptNode('unrelated','other'),finalNode];
   assert.equal((await display()).value.messages.length,1);
