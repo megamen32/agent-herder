@@ -5,6 +5,7 @@ mod settle;
 mod sample;
 mod refusal;
 mod parent;
+mod park;
 mod auto_continue;
 mod continues;
 mod fail_open;
@@ -422,7 +423,10 @@ impl WaitAutomationApplication {
             }
             let selection = select(matches!(w.targets, Targets::Auto), sample, now, interval);
             match selection {
-                Selection::Skip => return Ok(()),
+                Selection::Skip => {
+                    s.due = park::park_until(now, park::last_sent_age(writer.connection(), &session.0, now));
+                    return save(&writer, &s);
+                }
                 Selection::Defer(due) => {
                     if idle_only && observation.is_none() && !s.interrupted_sample {
                         crate::application::log_queue::line(format!("stall watchdog: no verified terminal answer; retrying observation"));
