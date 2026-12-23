@@ -45,7 +45,7 @@ pub fn seen_of(profile: &str, records: &[serde_json::Value]) -> BTreeMap<String,
 }
 
 /// Effect: the chat records of one profile, as stored.
-fn chat_records(repository: &WorkflowRepository, profile: &str) -> std::io::Result<Vec<ChatRecord>> {
+pub(super) fn chat_records(repository: &WorkflowRepository, profile: &str) -> std::io::Result<Vec<ChatRecord>> {
     let file = repository.read()?;
     Ok(file
         .state

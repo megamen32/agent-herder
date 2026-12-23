@@ -4,7 +4,10 @@
 //! a cancel), nothing else writes the record, so its roles stay reserved. This module decides from
 //! the job state whether an active start is stale. All functions are pure; the reads and the CAS
 //! save are in `tick_edge::clear_stale_active`.
-use super::{ChatRecord, tick::PROGRESS_TIMEOUT_S};
+use super::{
+    ChatRecord, finish,
+    tick::{Effect, Intent, PROGRESS_TIMEOUT_S},
+};
 use crate::application::automation_jobs::JobState;
 
 /// What the job store says about the run of an active start.
@@ -58,11 +61,41 @@ pub fn idle_seconds(chat: &ChatRecord, now_s: u64) -> Option<u64> {
         .map(|run| now_s.saturating_sub(run.state.last_progress_at))
 }
 
+/// Pure: the text of the callback that tells the owner a run was interrupted. The last result is cut
+/// like the end-of-run callback's; the owner resumes only by writing `/autopilot` again.
+pub fn interrupted_text(result: &str, chat: &str) -> String {
+    let shown: String = result.chars().take(finish::RESULT_LIMIT).collect();
+    let last = if shown.is_empty() { "нет".to_owned() } else { shown };
+    format!(
+        "Автопилот: работа прервана (рестарт herder или потерянный запуск), последний результат: {last}; чтобы продолжить, напишите /autopilot\n\nЧат: {chat}"
+    )
+}
+
+/// Pure: the callback owed to the run's thread when its stale start is cleared, keyed as the run's
+/// end-of-run callback (`<run>:finish`). None for a run without a callback thread, and without a run.
+pub fn interrupted_callback(chat: &ChatRecord) -> Option<Intent> {
+    let run = chat.runtime.run.as_ref()?;
+    let thread = run.callback.clone()?;
+    let run_key = chat.active.as_ref()?.start.manual_key.clone();
+    Some(Intent {
+        key: format!("{run_key}:finish"),
+        effect: Effect::CallbackFinish {
+            run_key,
+            thread,
+            text: interrupted_text(&run.result, &chat.chat),
+        },
+        receipt: None,
+        attempts: 0,
+    })
+}
+
 /// Pure: the record after its stale active start is cleared. The queue stays, so the next tick starts
 /// the next queued start. Pending steps of the dead run are dropped with it, since no later step
-/// would ever settle them and they would keep the record from reserving roles again.
+/// would ever settle them and they would keep the record from reserving roles again. The owed
+/// callback of the interrupted run, if any, is kept: the owner hears that the work stopped.
 pub fn cleared(chat: &ChatRecord) -> ChatRecord {
     let mut next = chat.clone();
+    next.runtime.callbacks.extend(interrupted_callback(chat));
     next.active = None;
     next.roles = None;
     next.runtime.run = None;
@@ -202,5 +235,123 @@ mod tests {
         assert!(next.runtime.pending.is_empty());
         assert_eq!(next.queue, record.queue);
         assert_eq!(next.version, record.version + 1);
+    }
+
+    #[test]
+    fn autopilot_stale_active_interrupted_text_table() {
+        let long = "я".repeat(finish::RESULT_LIMIT + 10);
+        let cut = "я".repeat(finish::RESULT_LIMIT);
+        let cases = [
+            (
+                "ШАГ 1 ГОТОВ",
+                "c",
+                "Автопилот: работа прервана (рестарт herder или потерянный запуск), последний результат: ШАГ 1 ГОТОВ; чтобы продолжить, напишите /autopilot\n\nЧат: c".to_owned(),
+            ),
+            (
+                "",
+                "c",
+                "Автопилот: работа прервана (рестарт herder или потерянный запуск), последний результат: нет; чтобы продолжить, напишите /autopilot\n\nЧат: c".to_owned(),
+            ),
+            (
+                long.as_str(),
+                "c",
+                format!("Автопилот: работа прервана (рестарт herder или потерянный запуск), последний результат: {cut}; чтобы продолжить, напишите /autopilot\n\nЧат: c"),
+            ),
+        ];
+        for (result, chat, expected) in cases {
+            assert_eq!(interrupted_text(result, chat), expected, "{result:?}");
+        }
+    }
+
+    #[test]
+    fn autopilot_stale_active_interrupted_callback_table() {
+        use crate::workflows::autopilot::{
+            Active, Start,
+            roles::Reservation,
+            tick::{Effect, Run, Runtime},
+        };
+        use crate::adapters::chatgpt::autopilot_loop::State;
+        let run = |callback: Option<&str>| Run {
+            state: State::new("autopilot:k".into(), 0),
+            cursor: String::new(),
+            expected_user: None,
+            human: vec![],
+            goal: None,
+            result: "last".into(),
+            callback: callback.map(str::to_owned),
+            reservation: Reservation { worker: "w".into(), summarizer: "s".into(), leader: "l".into() },
+            progress: None,
+        };
+        let chat = |run: Option<Run>, active: bool| {
+            let mut record = ChatRecord::new("maha", "chat-1");
+            if active {
+                let start = Start {
+                    command_id: "cmd".into(),
+                    manual_key: "autopilot:k".into(),
+                    hint: None,
+                    preceding: vec![],
+                    previous_answer: None,
+                    blocked_reason: None,
+                };
+                record.active = Some(Active { start, off_requested: false, run_id: Some("job-1".into()) });
+            }
+            record.runtime = Runtime { run, ..Runtime::default() };
+            record
+        };
+        let owed = Intent {
+            key: "autopilot:k:finish".into(),
+            effect: Effect::CallbackFinish {
+                run_key: "autopilot:k".into(),
+                thread: "thread-1".into(),
+                text: interrupted_text("last", "chat-1"),
+            },
+            receipt: None,
+            attempts: 0,
+        };
+        assert_eq!(interrupted_callback(&chat(Some(run(Some("thread-1"))), true)), Some(owed));
+        assert_eq!(interrupted_callback(&chat(Some(run(None)), true)), None, "no thread, no callback");
+        assert_eq!(interrupted_callback(&chat(None, true)), None, "no run, no callback");
+        assert_eq!(interrupted_callback(&chat(Some(run(Some("thread-1"))), false)), None, "no active start");
+    }
+
+    #[test]
+    fn autopilot_stale_active_cleared_keeps_the_interrupted_callback() {
+        use crate::workflows::autopilot::{
+            Active, Start,
+            roles::Reservation,
+            tick::{Run, Runtime},
+        };
+        use crate::adapters::chatgpt::autopilot_loop::State;
+        let mut record = ChatRecord::new("maha", "chat-1");
+        record.active = Some(Active {
+            start: Start {
+                command_id: "cmd".into(),
+                manual_key: "autopilot:k".into(),
+                hint: None,
+                preceding: vec![],
+                previous_answer: None,
+                blocked_reason: None,
+            },
+            off_requested: false,
+            run_id: Some("job-1".into()),
+        });
+        record.runtime = Runtime {
+            run: Some(Run {
+                state: State::new("autopilot:k".into(), 0),
+                cursor: String::new(),
+                expected_user: None,
+                human: vec![],
+                goal: None,
+                result: "last".into(),
+                callback: Some("thread-1".into()),
+                reservation: Reservation { worker: "w".into(), summarizer: "s".into(), leader: "l".into() },
+                progress: None,
+            }),
+            ..Runtime::default()
+        };
+        let next = cleared(&record);
+        assert!(next.runtime.run.is_none() && next.active.is_none());
+        assert_eq!(next.runtime.callbacks, interrupted_callback(&record).into_iter().collect::<Vec<_>>());
+        assert_eq!(next.runtime.callbacks.len(), 1);
     }
 }

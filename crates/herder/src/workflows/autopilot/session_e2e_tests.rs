@@ -4,7 +4,7 @@
 //! go through the production admission; the admitted ask jobs stay queued, and the test completes each
 //! one with the answer of its role session, so no workflow engine runs and every step is deterministic.
 use super::{
-    prompts, session_tick, settings, tick_edge, tick_loop::Account,
+    edge, prompts, session_tick, settings, tick_edge, tick_loop::Account,
 };
 use crate::adapters::chatgpt::autopilot_review::EXECUTOR_NOTE;
 use crate::application::automation_jobs::JobState;
@@ -450,4 +450,52 @@ fn session_e2e_off_after_an_unconfirmed_correction_sends_nothing() {
     tick(&application, &herder, now + 1_000);
     assert_eq!(herder.deliver_calls.lock().unwrap().len(), 1, "no deliver after the off");
     assert_eq!(herder.delivered.lock().unwrap().len(), 1);
+}
+
+/// A run whose job is lost (a herder restart) is cleared by the stale-start check, and its owner gets one
+/// interrupted callback from the next minute. The run is not resumed by itself.
+#[test]
+fn session_e2e_cancelled_run_owes_one_interrupted_callback() {
+    let directory = tempfile::tempdir().unwrap();
+    let herder = Arc::new(Herder::default());
+    let callbacks = Arc::new(Callbacks::default());
+    let application = application(directory.path(), &herder, &callbacks);
+    tick(&application, &herder, T0);
+    seed_old_sessions(&herder);
+
+    herder.put(WORK, "user", COMMAND, T0 + 10_000, false, "idle");
+    herder.put(WORK, "assistant", "Меркурий, Венера, Земля.\n\nШАГ 1 ГОТОВ", T0 + 10_100, true, "idle");
+    // The minute ticks admit the command; the stored start names the job of its run.
+    let mut now = T0 + 10_200;
+    let mut run_id = None;
+    for _ in 0..5 {
+        tick(&application, &herder, now);
+        now += 1_000;
+        run_id = edge::load_chat(&application.workflows, tick_edge::WORKFLOW, "oc", WORK, None)
+            .unwrap()
+            .0
+            .active
+            .and_then(|active| active.run_id);
+        if run_id.is_some() {
+            break;
+        }
+    }
+    let run_id = run_id.expect("the command run is admitted");
+    // The job ends cancelled outside the tick: nothing else writes the chat record.
+    application.jobs.update(&run_id, |job| job.state = JobState::Cancelled).unwrap();
+
+    assert_eq!(tick_edge::clear_stale_active(&application, "oc", now).unwrap(), vec![WORK.to_owned()]);
+    tick(&application, &herder, now + 1_000);
+    let sent = callbacks.attempts.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1, "exactly one callback: {sent:?}");
+    assert_eq!(sent[0].0, CALLBACK);
+    assert!(sent[0].2.ends_with(":finish"), "the callback key is the run's finish key: {}", sent[0].2);
+    assert!(sent[0].1.contains("прервана") && sent[0].1.contains("/autopilot"), "{}", sent[0].1);
+
+    // The next minute sends nothing, delivers nothing to the work chat, and does not restart the run.
+    tick(&application, &herder, now + 2_000);
+    assert_eq!(callbacks.attempts.lock().unwrap().len(), 1);
+    assert!(herder.deliver_calls.lock().unwrap().is_empty());
+    let (record, _) = edge::load_chat(&application.workflows, tick_edge::WORKFLOW, "oc", WORK, None).unwrap();
+    assert!(record.active.is_none(), "the interrupted run is not resumed");
 }

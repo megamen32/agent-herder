@@ -53,6 +53,11 @@ async fn auto_continue_goes_on_after_an_unproven_continuation_when_the_page_move
 }
 
 #[tokio::test]
+async fn auto_continue_leaves_a_session_the_autopilot_holds_alone() {
+    run(Case::AutopilotHeld).await;
+}
+
+#[tokio::test]
 async fn auto_continue_continues_a_claude_ai_parents_run() {
     run(Case::CloudParent).await;
 }

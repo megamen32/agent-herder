@@ -16,7 +16,7 @@ use super::{
     role_chats,
     role_guard,
     roles::{self, Reservation},
-    session_tick,
+    session_source, session_tick,
     settings,
     stale_active::{self, RunLookup},
     tick_loop::{self, Account},
@@ -24,7 +24,7 @@ use super::{
 };
 use crate::adapters::cdp::CdpTargetIdentity;
 use crate::adapters::chatgpt::passive::{ConversationSnapshot, PassiveError};
-use crate::application::browser_chat_parent::BrowserMcp;
+use crate::application::{autopilot_hold, browser_chat_parent::BrowserMcp};
 use crate::workflows::{WorkflowApplication, WorkflowDefinition, WorkflowRepository};
 use serde_json::{Value, json};
 use std::{io, sync::Arc};
@@ -164,18 +164,21 @@ pub fn run_chat(app: &WorkflowApplication, args: &Value) -> Result<Value, String
 /// Effect: the native `autopilot.tick` call. Returns before any read or write when autopilot is off.
 /// The settings warnings come back in every answer, so a disabled run still reports them.
 pub async fn run_native(app: &WorkflowApplication, now_ms: u64) -> Result<Value, String> {
-    let settings = settings::load()?;
+    // The holds are published before anything is read: a set that cannot be read holds nothing.
+    let settings = settings::load().inspect_err(|_| autopilot_hold::publish(vec![]))?;
     if !settings.enabled {
+        autopilot_hold::publish(vec![]);
         return Ok(disabled_answer(&settings.warnings));
     }
     let accounts = settings.accounts;
+    let sources = bezbrowser::sources_from_process();
+    publish_holds(app, &accounts, &sources);
     if accounts.is_empty() {
         return Ok(json!({"chats": 0, "warnings": settings.warnings}));
     }
     // Each account's bezbrowser binding comes from its own instance profile. An account whose
     // binding is missing or unreadable is skipped with a warning; the others still run.
     // Session accounts (`instance`) have no browser binding: only the browser accounts are planned.
-    let sources = bezbrowser::sources_from_process();
     let browser: Vec<Account> = accounts.iter().filter(|account| account.instance.is_none()).cloned().collect();
     let (bound, skipped) = bezbrowser::plan(&browser, &sources, crate::application::browser_mcp::load);
     let mut warnings = settings.warnings;
@@ -284,6 +287,7 @@ pub async fn run_native(app: &WorkflowApplication, now_ms: u64) -> Result<Value,
         let discovered = listed_chats(&sweep);
         let (to_settle, guard_warnings) = role_chats::settle_chats(&discovered, &role_ids);
         warnings.extend(guard_warnings);
+        let mut done: Vec<String> = Vec::new();
         for found in &sweep.found {
             let Some(chat) = &found.chat else { continue };
             if !to_settle.contains(chat) || !cron::settles(paused, &found.result) {
@@ -292,6 +296,7 @@ pub async fn run_native(app: &WorkflowApplication, now_ms: u64) -> Result<Value,
             let (_, chat_warnings) =
                 settle(app, &definition, account, &binding.mcp, &identity, chat, &found.result, &runs, now_ms, known.as_ref()).await?;
             warnings.extend(chat_warnings);
+            done.push(chat.clone());
             settled += 1;
         }
         // A chat left for a later tick settles from its stored record alone: no observation, so its run
@@ -303,6 +308,16 @@ pub async fn run_native(app: &WorkflowApplication, now_ms: u64) -> Result<Value,
             }
             let (_, chat_warnings) =
                 settle(app, &definition, account, &binding.mcp, &identity, chat, &unobserved, &runs, now_ms, known.as_ref()).await?;
+            warnings.extend(chat_warnings);
+            done.push(chat.clone());
+            settled += 1;
+        }
+        // A chat that owes a callback and was not settled above (its tab may be closed) gets the callback from
+        // its record alone, without a read, as the session transport does (`session_tick::run_account`).
+        let records = session_tick::chat_records(&app.workflows, &account.profile).map_err(|error| error.to_string())?;
+        for chat in session_source::owed_callback_chats(&account.profile, &records, &done) {
+            let (_, chat_warnings) =
+                settle(app, &definition, account, &binding.mcp, &identity, &chat, &unobserved, &runs, now_ms, known.as_ref()).await?;
             warnings.extend(chat_warnings);
             settled += 1;
         }
@@ -328,6 +343,22 @@ pub(super) fn active_chats(repository: &WorkflowRepository, profile: &str) -> io
         .map(|state| state.value.clone())
         .collect();
     Ok(cron::active_chats(profile, &records))
+}
+
+/// Effect: publishes what this tick holds for the stall watchdog of the process: the role sessions of each
+/// account and the chats with a run (a paused run included). The watchdog never continues them.
+fn publish_holds(app: &WorkflowApplication, accounts: &[Account], sources: &[bezbrowser::InstanceSource]) {
+    let roots = accounts.iter().filter_map(|account| role_chats::draft_routes(&account.profile, sources)).collect();
+    autopilot_hold::publish_routes(roots);
+    let holds = accounts
+        .iter()
+        .map(|account| {
+            let roles = [account.summarizer.clone(), account.leader.clone()];
+            let runs = protected_chats(&app.workflows, &account.profile).unwrap_or_default();
+            (account.profile.clone(), autopilot_hold::profile_holds(&roles, &runs))
+        })
+        .collect();
+    autopilot_hold::publish(holds);
 }
 
 /// Effect: the chats of one profile the autopilot still needs open, from the stored chat records.

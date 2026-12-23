@@ -24,6 +24,8 @@ pub(super) enum Case {
     OffAfterRefusal,
     /// The adapter takes the message and loses the acknowledgement.
     LostAck,
+    /// The autopilot holds a finished role session: the watchdog sends nothing to it.
+    AutopilotHeld,
     /// A person chatting from claude.ai is the parent.
     CloudParent,
     /// Four different answers in a row keep going: a new answer is progress.

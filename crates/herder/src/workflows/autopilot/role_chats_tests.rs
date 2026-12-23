@@ -354,3 +354,36 @@ fn autopilot_role_chats_draft_root_is_the_instance_home_not_the_process_home() {
     let resolver = RegistryRoleChats { db: Some(db), drafts: draft_routes("maha", &sources) };
     assert_eq!(resolver.resolve("session:sent").as_deref(), Some(ROUTE));
 }
+
+#[test]
+fn autopilot_role_chats_sent_draft_route_is_the_chat_the_autopilot_holds() {
+    use crate::application::autopilot_hold::{Holds, candidates, holds};
+    let drafts = tempfile::tempdir().unwrap();
+    write_draft(drafts.path(), DRAFT, "admitted", Some(ROUTE));
+    write_draft(drafts.path(), PENDING_DRAFT, "pending", None);
+    let routes = [DraftRoutes { root: drafts.path().to_path_buf(), scope: SCOPE.into() }];
+    let held: Holds = vec![("maha".into(), vec![ROUTE.into()])];
+    let sent = format!("chatgpt::draft%3A{DRAFT}");
+    let route = route_of_draft(&sent, &routes);
+    assert_eq!(route.as_deref(), Some(ROUTE), "a sent draft resolves to its route");
+    assert!(holds(&held, &candidates("session:worker", Some(&sent), route)), "the watchdog must not continue a held draft");
+    let pending = format!("chatgpt::draft%3A{PENDING_DRAFT}");
+    let route = route_of_draft(&pending, &routes);
+    assert_eq!(route, None, "a draft without a route yet fails open");
+    assert!(!holds(&held, &candidates("session:worker", Some(&pending), route)), "an unresolved draft is not held");
+}
+
+#[test]
+fn autopilot_role_chats_route_is_the_first_valid_route_read() {
+    let cases: Vec<(Vec<DraftRead>, Option<&str>)> = vec![
+        (vec![], None),
+        (vec![DraftRead::NotSent, DraftRead::Missing], None),
+        (vec![DraftRead::Unreadable, DraftRead::Route(ROUTE.into())], Some(ROUTE)),
+        (vec![DraftRead::Route("not a chat".into()), DraftRead::Route(ROUTE.into())], Some(ROUTE)),
+        (vec![DraftRead::Route("not a chat".into())], None),
+        (vec![DraftRead::Route(ROUTE.into()), DraftRead::Route("other-chat".into())], Some(ROUTE)),
+    ];
+    for (reads, expected) in cases {
+        assert_eq!(route_from_reads(reads.clone()).as_deref(), expected, "{reads:?}");
+    }
+}

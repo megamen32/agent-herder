@@ -135,6 +135,21 @@ pub fn chats_of(roles: &[(String, Inspection)]) -> Vec<Option<String>> {
     roles.iter().map(|(_, inspection)| inspection.chat()).collect()
 }
 
+/// Effect: the chat id a sent draft routes to, read from the draft records under each draft root in order.
+/// Reads stop at the first route; a draft that is not sent or not readable resolves to None (fail open).
+pub fn route_of_draft(native: &str, routes: &[DraftRoutes]) -> Option<String> {
+    let key = draft_key_of_native(native)?;
+    route_from_reads(routes.iter().map(|routes| draft_read(draft_route::remote_route(&routes.root, &routes.scope, &key))))
+}
+
+/// Pure: the chat id of the first draft read that carries a valid chat route, None when none does.
+pub fn route_from_reads(reads: impl IntoIterator<Item = DraftRead>) -> Option<String> {
+    reads.into_iter().find_map(|read| match read {
+        DraftRead::Route(route) => chat_of_draft(Some(route.as_str())),
+        _ => None,
+    })
+}
+
 /// Pure: the chat id of a ChatGPT native session id (`chatgpt::<route>`, where the route is the
 /// `/c/<id>` id that discovery reads). Draft ids have no route yet, so they are not chats.
 pub fn chat_of_native(native: &str) -> Option<String> {

@@ -97,6 +97,7 @@ pub mod application {
     pub mod lock_blip;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub mod adapter_lease;
+    pub mod autopilot_hold;
     pub mod automation_jobs;
     pub mod browser_chat_parent;
     pub(crate) mod browser_mcp;

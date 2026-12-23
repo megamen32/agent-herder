@@ -6,6 +6,7 @@ use crate::domain::auto_continue::{
     self as policy, Mode, NOT_CONFIRMED, NOT_DELIVERED, Observation, Plan,
 };
 use crate::domain::stall_watchdog::Status;
+use super::continues::{cloud_parent, notify_parent};
 
 pub(super) use policy::KEY;
 
@@ -70,66 +71,6 @@ pub(super) fn save(writer: &Writer, scope: &str, session: &str, s: &State, now: 
         )
         .map_err(|_| "store_unavailable")?;
     Ok(())
-}
-
-/// Only a session with a parent to notify continues on its own by default. A
-/// claude.ai parent qualifies too: its sender is not an attributed session but a
-/// `cloud-completion` enrollment, and it reads the callback in its thread while
-/// the watchdog continues the run between callbacks.
-fn notify_parent(record: &AttributionRecord, cloud_parent: bool) -> bool {
-    !record.callback_disabled
-        && (cloud_parent
-            || [&record.created_by_session, &record.parent_session]
-                .into_iter()
-                .flatten()
-                .next()
-                .is_some())
-}
-
-/// Whether a claude.ai parent enrolled a callback for this session.
-fn cloud_parent(c: &rusqlite::Connection, session: &str) -> Result<bool> {
-    c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM settings WHERE scope=?1)",
-        rusqlite::params![json!(["cloud-completion", session]).to_string()],
-        |r| r.get(0),
-    )
-    .map_err(|_| "store_unavailable")
-}
-
-impl Watchdog {
-    /// Only a capable adapter, and by default only a session created with
-    /// `on_complete=notify_parent` for a parent session.
-    pub(super) fn enabled(
-        &self,
-        harness: &str,
-        c: &rusqlite::Connection,
-        session: &str,
-    ) -> Result<bool> {
-        use crate::adapters::ahap_dispatch::manifest;
-        let caps = manifest::caps(harness);
-        if !(caps.single_turn || caps.idle_continuation) {
-            return Ok(false);
-        }
-        let raw: Option<String> = c
-            .query_row(
-                "SELECT value_json FROM settings WHERE scope=?1 AND setting_key='created_by'",
-                rusqlite::params![json!(["attribution", session]).to_string()],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|_| "store_unavailable")?;
-        let record = raw
-            .as_deref()
-            .and_then(|raw| serde_json::from_str::<AttributionRecord>(raw).ok());
-        let cloud = cloud_parent(c, session)?;
-        Ok(policy::enabled(
-            self.auto.mode,
-            super::parent::to_notify(
-                record.as_ref().map(|record| notify_parent(record, cloud)),
-                cloud,
-            ),
-        ))
-    }
 }
 
 /// What the tick does after looking at a continuation sent on an earlier tick.
