@@ -8,10 +8,21 @@ use std::sync::{Once, OnceLock, mpsc};
 /// SQLite's own default threshold.
 const PAGES: i32 = 1000;
 
+fn full(pages: i32) -> bool {
+    pages >= PAGES
+}
+
+#[test]
+fn a_log_is_full_from_the_threshold_on() {
+    for (pages, expected) in [(0, false), (PAGES - 1, false), (PAGES, true), (PAGES + 1, true)] {
+        assert_eq!(full(pages), expected, "{pages}");
+    }
+}
+
 /// From now on a commit of `db` only asks for the move.
 pub(super) fn defer(db: &Connection) {
     db.wal_hook(Some(|_: &Wal, pages| -> Result<()> {
-        if pages >= PAGES {
+        if full(pages) {
             // Full means that a move is already asked for.
             let _ = mover().try_send(());
         }

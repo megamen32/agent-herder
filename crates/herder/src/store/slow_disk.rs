@@ -5,7 +5,7 @@ use rusqlite::ffi;
 use std::{
     os::raw::{c_char, c_int},
     path::PathBuf,
-    sync::{Mutex, MutexGuard, Once, OnceLock, atomic::{AtomicPtr, AtomicU64, Ordering}},
+    sync::{Condvar, Mutex, MutexGuard, Once, OnceLock, atomic::{AtomicPtr, AtomicU64, Ordering}},
     time::{Duration, Instant},
 };
 
@@ -13,11 +13,20 @@ type Sync = unsafe extern "C" fn(*mut ffi::sqlite3_file, c_int) -> c_int;
 static ORIGINAL: AtomicPtr<ffi::sqlite3_vfs> = AtomicPtr::new(std::ptr::null_mut());
 static SYNC: OnceLock<Sync> = OnceLock::new();
 static DELAY_MS: AtomicU64 = AtomicU64::new(0);
+/// How many times a database file itself (not its log) reached the disk.
+static MOVED: (Mutex<u64>, Condvar) = (Mutex::new(0), Condvar::new());
 static DIRECTORY: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 unsafe extern "C" fn sync(file: *mut ffi::sqlite3_file, flags: c_int) -> c_int {
     std::thread::sleep(Duration::from_millis(DELAY_MS.load(Ordering::SeqCst)));
     unsafe { SYNC.get().expect("a file was opened")(file, flags) }
+}
+
+unsafe extern "C" fn sync_database(file: *mut ffi::sqlite3_file, flags: c_int) -> c_int {
+    let code = unsafe { sync(file, flags) };
+    *MOVED.0.lock().unwrap() += 1;
+    MOVED.1.notify_all();
+    code
 }
 
 unsafe extern "C" fn open(
@@ -37,7 +46,7 @@ unsafe extern "C" fn open(
         if code == ffi::SQLITE_OK && slow && !(*file).pMethods.is_null() {
             let mut methods = std::ptr::read((*file).pMethods);
             SYNC.get_or_init(|| methods.xSync.expect("xSync"));
-            methods.xSync = Some(sync);
+            methods.xSync = Some(if flags & ffi::SQLITE_OPEN_MAIN_DB != 0 { sync_database } else { sync });
             (*file).pMethods = Box::leak(Box::new(methods));
         }
         code
@@ -118,17 +127,15 @@ fn a_full_log_is_moved_into_the_database_without_the_writer() {
     let disk = SlowDisk::under(path.parent().unwrap());
     owner_store(&path);
     held(&path, |writer| writer.put_progress("stall", "s", "0", "now").unwrap());
-    let before = std::fs::metadata(&path).unwrap().len();
+    let before = *MOVED.0.lock().unwrap();
     disk.delay(SLOW);
     let big = "x".repeat(6 << 20);
     let first = held(&path, |writer| writer.put_progress("stall", "big", &big, "now").unwrap());
     let next = held(&path, |writer| writer.put_progress("stall", "s", "1", "now").unwrap());
     assert!(first < SLOW && next < SLOW, "the writer was held for {first:?}, then {next:?}");
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while std::fs::metadata(&path).unwrap().len() < before + (6 << 20) {
-        assert!(Instant::now() < deadline, "the log was never moved into the database");
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    let moved = MOVED.0.lock().unwrap();
+    let (moved, _) = MOVED.1.wait_timeout_while(moved, Duration::from_secs(20), |moved| *moved == before).unwrap();
+    assert!(*moved > before, "the log was never moved into the database");
 }
 
 /// The service's stderr is the journal, on the same disk: a full pipe there
