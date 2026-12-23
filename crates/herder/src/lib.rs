@@ -78,6 +78,7 @@ pub mod adapters {
         pub mod create_model;
         pub mod create_pin;
         pub mod create_project;
+        pub mod directory;
         pub mod human_stop;
         pub mod message_view;
         pub mod native_api;

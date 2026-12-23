@@ -4,7 +4,7 @@ use crate::adapters::{
     zcode::cold_continuation::Preflight,
     zcode::cold_send,
     external_registry::Backend,
-    zcode::{admission, admission_read, send_attachments},
+    zcode::{admission, admission_read, directory::names, send_attachments},
 };
 use crate::application::adapter_lease::{Journal, Step, Store};
 use rusqlite::{Connection, OpenFlags};
@@ -36,7 +36,7 @@ pub(crate) fn draft(v: &Value, sid: &str, cwd: &str) -> Option<Value> {
     id(&model["providerId"])?;
     id(&model["modelId"])?;
     (s["sessionId"] == sid
-        && w["workspacePath"] == cwd
+        && names(&w["workspacePath"], cwd)
         && w.get("workspaceIdentity").is_none_or(|x| x == cwd)
         && s["status"] == "idle"
         && can_send(v)
@@ -196,7 +196,7 @@ fn lookup(db: &Path, sid: &str, cwd: &str, input: &str, k: &str) -> Option<Value
         .prepare(
             "select q.status,q.payload,q.promoted_message_id,m.data,q.id from session_input q
         join session s on s.id=q.session_id left join message m on m.session_id=s.id and m.id=q.promoted_message_id
-        where s.id=? and s.directory=? and s.parent_id is null and q.kind='sendText' and q.id in (?,?)",
+        where s.id=? and rtrim(s.directory,'/')=rtrim(?,'/') and s.parent_id is null and q.kind='sendText' and q.id in (?,?)",
         )
         .ok()?;
     let mut rows = stmt.query([sid, cwd, &format!("queue_{input}"), &format!("queue_{AUTO}{input}")]).ok()?;
@@ -479,7 +479,7 @@ impl Writer<'_> {
         let t = &mut sub.transport;
         let sid = t.session.clone();
         let read = |v: &Value, q: &Snapshot| {
-            v["session"]["workspace"]["workspacePath"] == self.cwd
+            names(&v["session"]["workspace"]["workspacePath"], self.cwd)
                 && match authority {
                     Authority::Loaded => {
                         q.control.phase != "draft" && v["messages"].as_array().is_some_and(|m| !m.is_empty())

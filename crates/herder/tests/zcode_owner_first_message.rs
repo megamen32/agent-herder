@@ -107,8 +107,10 @@ fn the_first_prompt_and_a_queued_message_reach_the_native_server_once() {
         &fixture.server_root(),
         Scenario { store_inputs_after: Some(STORED_AFTER), failed_turns: true, ..Scenario::default() },
     );
-    register_projects(&fixture.server_root(), &[("p-work", cwd.to_str().unwrap())]);
-    index_task(&fixture.home, NEW_SESSION, &cwd);
+    // The project root is registered with a trailing slash, and the task index repeats it.
+    let root = cwd.join("");
+    register_projects(&fixture.server_root(), &[("p-work", root.to_str().unwrap())]);
+    index_task(&fixture.home, NEW_SESSION, &root);
     let mut owner = Owner::start(&profile(&fixture, &cwd), &fixture.stops);
 
     let create = owner.tool(

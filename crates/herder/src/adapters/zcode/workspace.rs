@@ -6,7 +6,10 @@ use std::{
 };
 
 use crate::{
-    adapters::zcode::connection::{ZcodeConnection, ZcodeInstance},
+    adapters::zcode::{
+        connection::{ZcodeConnection, ZcodeInstance},
+        directory::names,
+    },
     domain::address::SessionAddress,
 };
 use serde_json::{Value, json};
@@ -36,7 +39,7 @@ fn project_runtime(id: &str, cwd: &str, snapshot: Option<&Value>) -> Value {
                     !w.is_object()
                         || ["workspacePath", "workspaceIdentity", "workspaceKey"]
                             .iter()
-                            .any(|key| w.get(key).is_some_and(|field| field.as_str() != Some(cwd)))
+                            .any(|key| w.get(key).is_some_and(|field| !names(field, cwd)))
                 }) =>
         {
             "native_snapshot_identity_or_runtime_missing"
@@ -146,6 +149,9 @@ mod tests {
         assert_eq!(result["idleProof"], false);
         assert!(result["queuedInputCount"].is_null());
         assert!(!result.to_string().contains("private dialogue"));
+        // ZCode repeats the registered root, which may end with a slash.
+        snapshot["session"]["workspace"]["workspacePath"] = json!("/w/");
+        assert_eq!(observe(&snapshot)["available"], true);
         snapshot["runtime"]["eventSeq"] = json!(1u64 << 53);
         assert_eq!(observe(&snapshot)["available"], false);
         snapshot["runtime"]["eventSeq"] = json!(1);

@@ -109,6 +109,15 @@ fn assert_not_submitted(reply: &Value) {
 }
 
 #[test]
+fn the_fake_names_a_directory_by_its_registered_root() {
+    let tree = json!({"projects": [{"roots": [{"rootPath": "/w/"}]}, {"roots": [{"rootPath": "/x"}]}]});
+    for (cwd, root) in [("/w", Some("/w/")), ("/w/", Some("/w/")), ("/x/", Some("/x")), ("/w/sub", None)] {
+        assert_eq!(registered_root(&tree, cwd).as_deref(), root, "{cwd}");
+    }
+    assert_eq!(registered_root(&json!({}), "/w"), None);
+}
+
+#[test]
 fn create_in_another_project_uses_its_project_id_and_is_renamed() {
     let (fixture, app) = projects();
     let fake = Fake::spawn(&fixture.server_root(), Scenario::default());
@@ -123,11 +132,9 @@ fn create_in_another_project_uses_its_project_id_and_is_renamed() {
     let created = fake.created();
     assert_eq!(created.len(), 1, "{created:?}");
     assert_eq!(created[0]["projectId"], APP, "{created:?}");
-    assert_eq!(
-        created[0]["workspacePath"],
-        app.to_str().unwrap(),
-        "{created:?}"
-    );
+    // ZCode compares the path with its registered root literally; the identity has no slash.
+    assert_eq!(created[0]["workspacePath"], format!("{}/", app.display()), "{created:?}");
+    assert_eq!(created[0]["workspaceIdentity"], app.to_str().unwrap(), "{created:?}");
     let renames = fake.renames();
     assert_eq!(renames.len(), 1, "{renames:?}");
     assert_eq!(renames[0]["taskId"], FIRST, "{renames:?}");
@@ -170,7 +177,7 @@ fn first_send_into_a_new_draft_and_a_queue_send_into_another_directory_reach_nat
 fn a_new_draft_without_a_native_row_is_observed_as_loaded_and_idle() {
     let (fixture, app) = projects();
     let _fake = Fake::spawn(&fixture.server_root(), Scenario::default());
-    index_task(&fixture.home, FIRST, &app);
+    index_task(&fixture.home, FIRST, &app.join("")); // the index repeats the registered root
     let (_, replies) = run_writer(
         &fixture,
         &[
@@ -190,7 +197,7 @@ fn a_new_draft_without_a_native_row_is_observed_as_loaded_and_idle() {
 fn a_loaded_session_with_a_finished_turn_is_idle_for_the_queue() {
     let (fixture, app) = projects();
     let _fake = Fake::spawn(&fixture.server_root(), Scenario::default());
-    index_task(&fixture.home, FREE, &app);
+    index_task(&fixture.home, FREE, &app.join(""));
     rusqlite::Connection::open(fixture.home.join(".zcode/v2/tasks-index.sqlite"))
         .unwrap()
         .execute("update tasks set task_status='completed'", [])

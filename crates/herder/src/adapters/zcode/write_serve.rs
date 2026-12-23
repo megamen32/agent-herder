@@ -7,6 +7,7 @@
 //! The hold is read from the human-stop store on every check; a store that cannot be
 //! read refuses the send with its reason.
 use super::ahap_config::Config;
+use super::directory::bare;
 use super::cold_continuation::{self, Probe};
 use super::cold_handoff::send::Settled;
 use super::cold_handoff::{self, Handoff, plan::Verdict};
@@ -432,6 +433,7 @@ fn native_directory(db: &Path, session: &str) -> Option<String> {
     let db = rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
     db.query_row("select directory from session where id=?1", [session], |row| row.get::<_, String>(0))
         .ok()
+        .map(|path| bare(&path).to_owned())
 }
 
 /// The sync reply. An admitted input carries its native user message id when the local store

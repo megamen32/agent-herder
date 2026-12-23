@@ -29,6 +29,21 @@ fn a_cold_queue_send_is_accepted_and_journaled_once() {
     assert_eq!(journal.sessions.values().filter(|s| s.as_str() == FREE).count(), 1);
 }
 
+/// The native store keeps the registered root, with its trailing slash, as the directory.
+#[test]
+fn a_cold_queue_send_reaches_a_session_stored_with_a_trailing_slash() {
+    let fixture = Fixture::new();
+    let root = format!("{}/", fixture.cwd.display());
+    register_projects(&fixture.server_root(), &[("proj-work", &root)]);
+    let db = rusqlite::Connection::open(fixture.native_db()).unwrap();
+    db.execute("update session set directory=?1 where id=?2", [root.as_str(), FREE]).unwrap();
+    drop(db);
+    let fake = Fake::spawn(&fixture.server_root(), Scenario { cold: true, ..Scenario::default() });
+    let (_, replies) = run_writer(&fixture, &[queue_send(FREE, "i1")]);
+    assert_eq!(replies[0]["result"]["ok"], true, "{}", replies[0]);
+    assert_eq!(fake.sends(), 1);
+}
+
 #[test]
 fn a_connection_lost_after_the_send_stays_pending_and_is_not_repeated() {
     let fixture = Fixture::new();

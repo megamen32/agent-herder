@@ -62,6 +62,17 @@ fn eligible_state_yields_exact_preflight() {
     );
 }
 
+/// Observed on ZCode 4.1.2: a session created with the registered root keeps its trailing slash.
+#[test]
+fn a_trailing_slash_of_the_native_directory_is_the_same_workspace() {
+    for workspace in [json!(null), json!("/repo")] {
+        let mut state = base();
+        session_mut(&mut state).insert("directory".into(), json!("/repo/"));
+        session_mut(&mut state).insert("workspace_id".into(), workspace);
+        assert_eq!(preflight("s1", &state).unwrap().workspace_path, "/repo");
+    }
+}
+
 #[test]
 fn preflight_rejects_each_unverifiable_condition_with_its_code() {
     type Case = (&'static str, fn(&mut Persisted), Failure);
@@ -112,13 +123,6 @@ fn preflight_rejects_each_unverifiable_condition_with_its_code() {
             "double slash directory",
             |p| {
                 session_mut(p).insert("directory".into(), json!("/a//b"));
-            },
-            Failure::WorkspaceUnverified,
-        ),
-        (
-            "trailing slash directory",
-            |p| {
-                session_mut(p).insert("directory".into(), json!("/a/"));
             },
             Failure::WorkspaceUnverified,
         ),
