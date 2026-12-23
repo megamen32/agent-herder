@@ -125,6 +125,13 @@
   };
   Object.defineProperty(root, '__bezbrowserChatgptNetworkAnswers', { value: { emptyAnswers, reduceAnswers, answerEvents, promptEvents, wsTurnMessages } });
 
+  // Pure: the chat a request body names (`conversation_id` of a follow-up turn); null for a new chat or anything else.
+  const bodyChatId = body => {
+    if (typeof body !== 'string' || body.length > 4000000) return null;
+    try { const id = JSON.parse(body)?.conversation_id; return typeof id === 'string' && /^[0-9a-f-]{36}$/.test(id) ? id : null; } catch { return null; }
+  };
+  Object.defineProperty(root, '__bezbrowserChatgptNetworkBodyChat', { value: bodyChatId });
+
   // Pure: is this fetch call a new ChatGPT answer request?
   const watched = (href, method, base) => {
     let url; try { url = new URL(href, base); } catch { return false; }
@@ -141,13 +148,15 @@
     return { state: { ...state, conversationId, reason }, emits };
   };
 
-  async function follow(response, startedAt) {
+  async function follow(response, startedAt, bodyChat) {
     if (!response.ok) { bezbrowser.emit('error', { status: response.status }); return; }
     const reader = response.body?.getReader();
     if (!reader) return;
     const decoder = new TextDecoder();
-    let state = { conversationId: null, reason: 'stream_end', startedAt }; let buffer = '';
+    // A follow-up turn names its chat in the request; its stream may be cut before any line does.
+    let state = { conversationId: bodyChat ?? null, reason: 'stream_end', startedAt }; let buffer = '';
     const answer = { conversationId: null, finished: false };
+    if (bodyChat) { answer.conversationId = bodyChat; open.set(bodyChat, answer); bezbrowser.emit('conversation', { conversationId: bodyChat, startedAt }); }
     let answers = emptyAnswers();
     let promptSent = false;
     // The prompt is named as soon as the stream says it took the input (`input_message`), long before the answer ends.
@@ -211,7 +220,8 @@
       const method = init?.method ?? (typeof input === 'object' && input && 'method' in input ? input.method : 'GET');
       if (href && watched(href, method, location.href)) {
         const startedAt = Date.now();
-        promise.then(response => { try { void follow(response.clone(), startedAt); } catch {} },
+        const bodyChat = bodyChatId(init?.body);
+        promise.then(response => { try { void follow(response.clone(), startedAt, bodyChat); } catch {} },
           error => bezbrowser.emit('error', { message: String(error?.message ?? error) }));
       }
     } catch {}
