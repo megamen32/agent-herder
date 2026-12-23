@@ -340,16 +340,16 @@ fn native_opencode_owner_leaves_a_failing_session_alone_after_its_last_work_ages
     }
 }
 
-/// One start of the owner: it scans at once, then has a second to send. Returns all sends so far.
+/// One start of the owner: it scans at once. Returns all sends once that scan is over.
 fn sends_after_owner_start(f: &Fixture) -> usize {
     use std::{
         thread,
         time::{Duration, Instant},
     };
-    let _ = fs::remove_file(f.root.join("history-read"));
+    let _ = fs::remove_file(f.root.join("scan-finished"));
     let mut owner = launch_recovery_owner(f);
     let deadline = Instant::now() + Duration::from_secs(12);
-    while !f.root.join("history-read").exists() {
+    while !f.root.join("scan-finished").exists() {
         assert!(
             owner.try_wait().unwrap().is_none() && Instant::now() < deadline,
             "{}",
@@ -357,7 +357,6 @@ fn sends_after_owner_start(f: &Fixture) -> usize {
         );
         thread::sleep(Duration::from_millis(30));
     }
-    thread::sleep(Duration::from_millis(1500));
     drop(owner.stdin.take());
     assert!(owner.wait().unwrap().success());
     fs::read_to_string(f.root.join("native-sends"))

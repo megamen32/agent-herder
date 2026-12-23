@@ -86,11 +86,18 @@ class Handler(BaseHTTPRequestHandler):
                 assert query["order"] == ["desc"] and query["archived"] == ["false"]
                 return self.reply({"data": [], "cursor": {"next": cursor}})
             assert query["cursor"] == [cursor]
-            return self.reply({"data": [session], "cursor": {"next": None}})
+            listed = [session]
+            if Path("keeps-failing").exists():
+                # The owner visits sessions one by one, newest first: reaching this one ends its scan.
+                listed.append({**session, "id": "ses_ScanEnd", "time": {**session["time"], "updated": started}})
+            return self.reply({"data": listed, "cursor": {"next": None}})
         if path == "/api/session/active":
             return self.reply({"data": {}})
         if path == "/api/session/ses_Offline":
             return self.reply({"code": "service_starting"}, 503)
+        if path == "/api/session/ses_ScanEnd":
+            Path("scan-finished").touch()
+            return self.reply({"_tag": "SessionNotFoundError", "sessionID": "ses_ScanEnd"}, 404)
         if path in ("/api/session/ses_Missing", "/api/session/ses_WrongMiss"):
             return self.reply({"_tag": "SessionNotFoundError", "sessionID": "ses_Missing"}, 404)
         if path == base and Path("recovery-loop").exists():
@@ -110,7 +117,6 @@ class Handler(BaseHTTPRequestHandler):
         if path == base + "/inbox":
             return self.reply({"data": [] if Path("keeps-failing").exists() else inbox})
         if path == base + "/message" and Path("keeps-failing").exists():
-            Path("history-read").touch()
             return self.reply({"data": keeps_failing()[:int(query["limit"][0])]})
         if path == base + "/message" and Path("recovery-loop").exists():
             Path("history-read").touch()
