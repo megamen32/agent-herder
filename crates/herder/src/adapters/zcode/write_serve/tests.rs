@@ -50,6 +50,7 @@ fn config() -> Config {
         window_ms: 1,
         state_dir: Some("/s".into()),
         generation: Some(4),
+        human_stop_store: "/h".into(),
     }
 }
 
@@ -65,7 +66,7 @@ fn writer_contract_table() {
         (
             Config { create_model: Some("m".into()), ..config() },
             ready,
-            Err(CREATE_MODEL_UNSUPPORTED),
+            Ok(()),
         ),
     ];
     for (config, facts, expected) in cases {

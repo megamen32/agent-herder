@@ -5,7 +5,8 @@
 
 /// Herder runtime settings that every runner inherits from the herder process.
 /// A value configured for the runner itself wins.
-pub(super) const INHERITED: [&str; 3] = [
+pub(super) const INHERITED: [&str; 4] = [
+    "AGENT_HERDER_HUMAN_STOP_STORE",
     "AGENT_HERDER_STALL_WATCHDOG",
     "AGENT_HERDER_CHATGPT_AUTO_CONTINUE",
     "AGENT_HERDER_CHATGPT_AUTO_CONTINUE_LIMIT",
@@ -48,6 +49,20 @@ mod tests {
                 pair("AGENT_HERDER_CHATGPT_AUTO_CONTINUE", "all"),
             ]
         );
+    }
+
+    #[test]
+    fn the_human_stop_store_path_reaches_the_runner_as_the_ts_store_uses_it() {
+        let env = forwarded(&[], |name| match name {
+            "AGENT_HERDER_HUMAN_STOP_STORE" => Some("/srv/stops.json".into()),
+            _ => None,
+        });
+        assert_eq!(env, vec![pair("AGENT_HERDER_HUMAN_STOP_STORE", "/srv/stops.json")]);
+        let configured = [pair("AGENT_HERDER_HUMAN_STOP_STORE", "/own.json")];
+        let own = forwarded(&configured, |name| {
+            (name == "AGENT_HERDER_HUMAN_STOP_STORE").then(|| "/herder.json".to_owned())
+        });
+        assert_eq!(own, vec![pair("AGENT_HERDER_HUMAN_STOP_STORE", "/own.json")]);
     }
 
     #[test]

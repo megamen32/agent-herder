@@ -24,6 +24,8 @@ pub struct Config {
     pub state_dir: Option<PathBuf>,
     /// Journal generation this process was started for. Absent: reads only.
     pub generation: Option<u64>,
+    /// Human-stop store read on every send check (`AGENT_HERDER_HUMAN_STOP_STORE`).
+    pub human_stop_store: PathBuf,
 }
 
 /// A refusal with a message the operator can act on. Printed by the edge.
@@ -136,6 +138,12 @@ pub fn parse(vars: &Pairs) -> Result<Config, ConfigError> {
             .map(PathBuf::from),
         generation: trimmed(vars, "AHAP_ZCODE_LEASE_GENERATION")
             .and_then(|v| v.parse::<u64>().ok()),
+        human_stop_store: absolute(
+            vars,
+            "AGENT_HERDER_HUMAN_STOP_STORE",
+            "AGENT_HERDER_HUMAN_STOP_STORE must be an absolute path",
+        )?
+        .unwrap_or_else(|| home.join(".local/state/agent-herder/human-stops.json")),
     })
 }
 
@@ -192,6 +200,26 @@ mod tests {
             PathBuf::from("/home/zc/.zcode/cli/db/db.sqlite")
         );
         assert_eq!(config.window_ms, DEFAULT_ACTIVE_WINDOW_MS);
+        assert_eq!(
+            config.human_stop_store,
+            PathBuf::from("/home/zc/.local/state/agent-herder/human-stops.json")
+        );
+    }
+
+    #[test]
+    fn human_stop_store_follows_the_ts_override_and_needs_an_absolute_path() {
+        let config = parse(&pairs(
+            &[("AGENT_HERDER_HUMAN_STOP_STORE", " /var/lib/herder/stops.json ")],
+            &[],
+        ))
+        .unwrap();
+        assert_eq!(
+            config.human_stop_store,
+            PathBuf::from("/var/lib/herder/stops.json")
+        );
+        assert!(
+            parse(&pairs(&[("AGENT_HERDER_HUMAN_STOP_STORE", "stops.json")], &[])).is_err()
+        );
     }
 
     #[test]
