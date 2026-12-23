@@ -35,7 +35,15 @@ use herder::{
     },
     workflows::WorkflowApplication,
 };
-use std::{sync::Arc, time::Duration};
+use herder::application::adapter_lease::claim::claim_writer;
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+/// Directory beside the protected profile's database that holds the adapter lease journals.
+const WRITER_LEASE_DIR: &str = "adapter-lease";
 
 pub async fn serve(opened: OpenedOwner) -> Result<(), Box<dyn std::error::Error>> {
     let registry = Arc::new(DependencyRegistry::new());
@@ -56,10 +64,12 @@ pub async fn serve(opened: OpenedOwner) -> Result<(), Box<dyn std::error::Error>
 pub(crate) fn open_adapter(
     owner: &OwnerProfile,
     instance: &InstanceRef,
+    lease_dir: Option<&Path>,
 ) -> Result<(Arc<AhapOpenCode>, SendMode), Box<dyn std::error::Error>> {
     let harness = owner.kind.clone();
     let args = match &owner.ahap_script {
         Some(script) => vec![script.to_string_lossy().into_owned()],
+        None if owner.lease_writer().is_some() => Vec::new(),
         None if owner.has_ahap_runner() => vec![
             "--harness".into(),
             harness.clone(),
@@ -81,6 +91,8 @@ pub(crate) fn open_adapter(
         env.push(("AHAP_OPENCODE_BASE_URL".into(), endpoint));
     }
     env.extend(owner.ahap_env.clone());
+    let (lease_env, writer_lock) = writer_lease(owner, instance, lease_dir);
+    env.extend(lease_env);
     let local = profile(&harness);
     if local.http_binding
         && !env.iter().any(|(name, _)| name == "AHAP_OPENCODE_PASSWORD")
@@ -116,7 +128,12 @@ pub(crate) fn open_adapter(
     };
     // The MCP controller gives Close -> Start ten seconds in total. Reserve
     // three seconds for core/compat startup after bounded owner handshakes.
-    let client = AhapClient::open_bounded_startup(config, local.browser, Duration::from_secs(7))
+    let client = AhapClient::open_bounded_startup_holding(
+        config,
+        local.browser,
+        Duration::from_secs(7),
+        writer_lock,
+    )
         .map_err(|error| -> Box<dyn std::error::Error> {
             Box::new(super::super::owner_unavailable::AdapterStartupUnavailable(
                 format!("AHAP {harness} startup failed: {error:?}"),
@@ -139,6 +156,37 @@ pub(crate) fn open_adapter(
     );
     Ok((adapter, delivery_mode))
 }
+/// The writer lease for a runner that declares one. The claim happens before the runner
+/// starts. A refused claim starts the runner without the lease variables: it serves reads
+/// only, and the reason goes to stderr. The owner keeps running either way.
+fn writer_lease(
+    owner: &OwnerProfile,
+    instance: &InstanceRef,
+    dir: Option<&Path>,
+) -> (Vec<(String, String)>, Option<std::fs::File>) {
+    let (Some(writer), Some(dir)) = (owner.lease_writer(), dir) else {
+        return (Vec::new(), None);
+    };
+    match claim_writer(dir, &instance.node.0, writer.journal_instance) {
+        Ok(claim) => {
+            eprintln!("owner writer lease claimed generation={}", claim.generation);
+            let env = vec![
+                (writer.host_env.to_owned(), instance.node.0.clone()),
+                (writer.state_dir_env.to_owned(), dir.to_string_lossy().into_owned()),
+                (writer.generation_env.to_owned(), claim.generation.to_string()),
+            ];
+            (env, Some(claim.lock))
+        }
+        Err(reason) => {
+            eprintln!(
+                "owner writer lease unavailable, serving reads only harness={} instance={} cause={reason}",
+                owner.kind, instance.instance_id
+            );
+            (Vec::new(), None)
+        }
+    }
+}
+
 pub fn build_with_registry(
     opened: OpenedOwner,
     registry: Arc<DependencyRegistry>,
@@ -150,7 +198,11 @@ pub fn build_with_registry(
     let model_source = super::super::owner_policy::models::Source::profile(&opened.owner);
     let canonical_chat_owner = opened.owner.canonical_chat_owner();
     let harness = opened.owner.kind.clone();
-    let (adapter, delivery_mode) = match open_adapter(&opened.owner, &instance) {
+    let lease_dir: Option<PathBuf> = opened
+        .database
+        .parent()
+        .map(|parent| parent.join(WRITER_LEASE_DIR));
+    let (adapter, delivery_mode) = match open_adapter(&opened.owner, &instance, lease_dir.as_deref()) {
         Ok(adapter) => adapter,
         Err(error) => {
             let reason = error.to_string();

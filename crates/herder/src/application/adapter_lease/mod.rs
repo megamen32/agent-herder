@@ -10,6 +10,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub mod claim;
 #[cfg(test)]
 mod tests;
 
@@ -49,11 +50,15 @@ pub fn session_owner(j: &Journal, session: &str, generation: u64) -> Option<Back
     .then_some(j.owner)
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Step {
     /// Trusted in-process binding, not a standalone single-session AHAP reader.
     PanelBound,
     /// The HTTP runtime, background tasks and native handles have exited.
     PanelExited,
+    /// The Rust writer that held the exclusive writer lock is gone. Only the owner
+    /// that just acquired that lock may report it, so it is proof of exit, not a guess.
+    WriterExited,
     Delivered {
         native: String,
         message: String,
@@ -151,6 +156,9 @@ fn decide(current: &Journal, expected: &Journal, action: Action) -> io::Result<J
                 return Err(denied());
             }
             next.cursor = current.cursor.checked_add(1).ok_or_else(denied)?;
+        }
+        (Phase::Starting | Phase::Active | Phase::Failed, Observe(WriterExited)) if current.owner == Backend::Rust => {
+            next.phase = Phase::Stopped;
         }
         (Phase::Draining, Observe(FreshReader)) if current.generation == 0 && current.revision == 0 => {
             next.phase = Phase::Stopped;
@@ -329,6 +337,19 @@ impl Store {
             self.save(&next)?;
             Ok(next)
         })
+    }
+
+    /// Path of the exclusive writer lock. It is separate from the short journal fence:
+    /// the owner hands this descriptor to the runner, which keeps it for its whole life.
+    pub fn writer_lock(&self) -> io::Result<fs::File> {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(self.dir.join(format!("{}.writer.lock", self.resource)))
     }
 
     /// Persist the claim before spawning. Even an ambiguous spawn leaves Starting closed.

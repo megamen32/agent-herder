@@ -214,7 +214,10 @@ use std::collections::BTreeMap;
         assert!(super::launch::validate_adapter_env(&profile).is_ok());
         profile.ahap_env.insert("LD_PRELOAD".into(), "/x.so".into());
         assert!(super::launch::validate_adapter_env(&profile).is_err());
-        profile.kind = "zcode".into();
+        profile.kind = "codex".into();
         profile.ahap_env.clear();
         assert!(!profile.has_ahap_runner());
+        // The Rust ZCode runner needs no script: it declares the writer lease instead.
+        profile.kind = "zcode".into();
+        assert!(profile.has_ahap_runner());
     }

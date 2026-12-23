@@ -123,6 +123,11 @@ fn open_bound_owner(path: &Path, stdio: bool) -> Result<OpenedOwner, Box<dyn std
                 }
             }
         }
+        // A Rust runner executable with no script: the owner claims the writer lease for it.
+        _ if caps.lease_writer.is_some() && owner.ahap_script.is_none() && owner.ahap_base_url.is_none() => {
+            trusted_executable(&owner.executable)?;
+            validate_adapter_env(&owner)?;
+        }
         _ if caps.native_runner && owner.ahap_script.is_none() && owner.ahap_base_url.is_none() => {
             trusted_executable(&owner.executable)?;
             validate_adapter_env(&owner)?;
