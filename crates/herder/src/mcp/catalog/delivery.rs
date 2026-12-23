@@ -72,7 +72,8 @@ pub const COORDINATION_TOOLS: &[&str] = &[
     "coordination_ownership_read",
     "coordination_ownership_claim",
     "coordination_ownership_answer",
-    "project_memory",
+    "project_memory_read",
+    "project_memory_write",
     "worker",
     "message_reaction",
     "human_messages",
@@ -102,9 +103,8 @@ pub(super) fn object_input_schema(mut schema: serde_json::Value) -> serde_json::
 pub fn coordination_is_read(name: &str, args: &serde_json::Value) -> bool {
     match name {
         "coordination_note_get" | "coordination_note_list" | "human_messages" => true,
-        "mailbox_read" | "mailbox_list" | "goal_list" => true,
+        "mailbox_read" | "mailbox_list" | "goal_list" | "project_memory_read" => true,
         "coordination_note" => matches!(args["action"].as_str(), Some("list" | "get")),
-        "project_memory" => args["action"] == "read",
         "worker" => args["action"] == "list",
         "project_integration" => matches!(args["action"].as_str(), Some("status" | "inventory")),
         "message_reaction" => args.get("ack").is_none(),

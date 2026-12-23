@@ -438,6 +438,7 @@ for line in sys.stdin:
             .arg("--trusted-owner-profile")
             .arg(&fixture.profile)
             .env("AGENT_HERDER_COORDINATION_DB", &database)
+            .env("AGENT_HERDER_CHANNEL_DIR", database.with_extension("channels"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -473,7 +474,7 @@ for line in sys.stdin:
             ),
             (
                 "project_memory_write",
-                json!({"project":"coord","ifMatch":0,"text":"saved"}),
+                json!({"topic":"coord","me":"a","id":"m","text":"saved"}),
             ),
         ],
     );
@@ -481,11 +482,11 @@ for line in sys.stdin:
         &b,
         &[
             ("coordination_note_list", json!({"cwd":nested})),
-            ("project_memory_read", json!({"project":"coord"})),
+            ("project_memory_read", json!({"topic":"coord"})),
         ],
     );
     assert_eq!(read[0]["notes"], json!([written[0]["note"]]));
-    assert_eq!(read[1], json!({"ok":true,"revision":1,"text":"saved"}));
+    assert_eq!(read[1]["records"][0]["text"], "saved");
 }
 
 #[test]

@@ -22,10 +22,12 @@ pub const TOOLS: &[&str] = &[
     "mailbox_invite",
     "goal_set",
     "goal_list",
+    "project_memory_read",
+    "project_memory_write",
 ];
 
 pub fn is_read(name: &str) -> bool {
-    matches!(name, "mailbox_list" | "mailbox_read" | "goal_list")
+    matches!(name, "mailbox_list" | "mailbox_read" | "goal_list" | "project_memory_read")
 }
 
 /// Everything the shell supplies from the outside world.
@@ -402,6 +404,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
             Ok(json!({"link": format!("{base}/mailbox/new?k={key}")}))
         }
         "goal_set" | "goal_list" => super::goals::call(store, name, args, ctx),
+        "project_memory_read" | "project_memory_write" => super::project_memory::call(store, name, args, ctx),
         _ => Err("unsupported"),
     }
 }

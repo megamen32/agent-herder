@@ -151,15 +151,53 @@ pub(super) struct ProjectDigestFlush {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[allow(dead_code)]
 pub(super) struct ProjectMemoryRead {
-    project: String,
+    /// Project name; without it the last folder of `cwd`.
+    topic: Option<String>,
+    /// Your checkout on herder's machine: records are checked against its files.
+    cwd: Option<String>,
+    /// Only records about this file or folder, from the project root.
+    path: Option<String>,
+    /// Only records with this text.
+    query: Option<String>,
 }
 #[derive(JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[allow(dead_code)]
 pub(super) struct ProjectMemoryWrite {
-    project: String,
-    if_match: u64,
-    text: String,
+    topic: Option<String>,
+    /// Your checkout on herder's machine, needed to check the anchors.
+    cwd: Option<String>,
+    /// Your own id, the same as in the mailbox.
+    me: String,
+    /// A record to replace, confirm or remove. Without it a new one is made.
+    id: Option<String>,
+    text: Option<String>,
+    kind: Option<MemoryKindArg>,
+    /// Where it comes from: a letter number or a link. Required for a decision;
+    /// changing a decision needs a new message of the owner here.
+    source: Option<String>,
+    anchors: Option<Vec<MemoryAnchor>>,
+    /// RFC 3339 time after which a fact has to be checked again.
+    until: Option<String>,
+    /// A command that checks a fact. You run it, herder does not.
+    check: Option<String>,
+    removed: Option<bool>,
+}
+#[derive(JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[allow(dead_code)]
+pub(super) enum MemoryKindArg {
+    Code,
+    Decision,
+    Fact,
+}
+#[derive(JsonSchema)]
+#[allow(dead_code)]
+pub(super) struct MemoryAnchor {
+    /// Path from the project root.
+    file: String,
+    /// The exact lines the record is about, not a line number.
+    fragment: String,
 }
 #[derive(JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

@@ -12,6 +12,7 @@
 
 mod decide;
 mod goal;
+mod memory;
 mod model;
 mod parse;
 mod wake;
@@ -22,6 +23,7 @@ pub use decide::{
     key_matches, topic_for_workspace, unread_for, validate_member, validate_topic, visible,
 };
 pub use goal::{Goal, GoalLine, GoalState, Todo, TodoState, decide_goal};
+pub use memory::{Anchor, Bound, Memory, MemoryKind, MemoryLine, decide_memory};
 pub use model::{
     Answer, Channel, Edit, Entry, Kind, MAX_TEXT_BYTES, Member, Post, Question, Target,
 };

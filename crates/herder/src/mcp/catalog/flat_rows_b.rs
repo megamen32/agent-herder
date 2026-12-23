@@ -367,16 +367,16 @@ pub(super) const FLAT_ROWS_B: &[Flat] = &[
     },
     Flat {
         name: "project_memory_read",
-        tool: "project_memory",
-        action: Some("read"),
-        description: "Read project memory and its revision.",
+        tool: "project_memory_read",
+        action: None,
+        description: "What agents of a project wrote down for each other: knowledge about code, the owner's decisions, outside facts. Read it before you start, with cwd (your checkout) and path (the file or folder you will change). Each record says if it still holds: fresh, doubted (the code changed: the old and present text and a question to answer are attached) or unchecked.",
         read_only: true,
     },
     Flat {
         name: "project_memory_write",
-        tool: "project_memory",
-        action: Some("write"),
-        description: "Write project memory at an expected revision.",
+        tool: "project_memory_write",
+        action: None,
+        description: "Write down something about a project that the next agent would otherwise have to find out again. Tie knowledge about code to the exact fragments it describes (anchors), a decision to the owner's message (source), a fact to a time (until) or a command (check). The same id replaces a record; id with anchors and no text confirms that it still holds; removed deletes it.",
         read_only: false,
     },
     Flat {

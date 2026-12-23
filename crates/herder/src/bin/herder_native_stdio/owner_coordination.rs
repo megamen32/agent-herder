@@ -102,7 +102,6 @@ impl OwnerCoordination {
         };
         let advisory_read = is_read(name, &args);
         let result = match name {
-            "project_memory" => store.memory(args),
             "worker" => store.worker(args),
             "message_reaction" => store.reaction(args, verified_session.unwrap_or(&principal.id.0)),
             "human_messages" => store.human_messages(args, authorize_source),
