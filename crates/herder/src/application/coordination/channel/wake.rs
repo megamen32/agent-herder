@@ -11,6 +11,9 @@ pub const REWAKE_MS: i64 = 60 * 60 * 1000;
 /// Delays after a failed delivery; then the wake is given up and recorded.
 const RETRY_MS: [i64; 5] = [60_000, 300_000, 900_000, 1_800_000, 3_600_000];
 
+/// The delivery code for "it may have been sent".
+pub const OUTCOME_UNKNOWN: &str = "outcome_unknown";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Wake {
     pub member: String,
@@ -68,9 +71,40 @@ pub fn due_wakes(channel: &Channel, now_ms: i64) -> Vec<Wake> {
         .collect()
 }
 
-/// When to try again after `failures` failed deliveries; `None` gives up.
-pub fn retry_after(failures: usize) -> Option<i64> {
-    RETRY_MS.get(failures.checked_sub(1)?).copied()
+/// Failed deliveries of one member's wake so far, and when to try again.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Pending {
+    pub failures: usize,
+    pub retry_at_ms: i64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Step {
+    /// Write the wake line, with the reason when it did not surely arrive.
+    Record(Option<String>),
+    Retry(Pending),
+}
+
+pub fn may_try(pending: Option<Pending>, now_ms: i64) -> bool {
+    pending.is_none_or(|pending| now_ms >= pending.retry_at_ms)
+}
+
+/// What to do after a delivery attempt. An unknown outcome may have arrived,
+/// so it is recorded and never sent again; a refusal is retried with growing
+/// pauses and then given up.
+pub fn after_delivery(pending: Option<Pending>, outcome: Result<(), &str>, now_ms: i64) -> Step {
+    let reason = match outcome {
+        Ok(()) => return Step::Record(None),
+        Err(reason) => reason,
+    };
+    let failures = pending.unwrap_or_default().failures;
+    match RETRY_MS.get(failures) {
+        Some(delay) if reason != OUTCOME_UNKNOWN => Step::Retry(Pending {
+            failures: failures + 1,
+            retry_at_ms: now_ms.saturating_add(*delay),
+        }),
+        _ => Step::Record(Some(reason.into())),
+    }
 }
 
 #[cfg(test)]

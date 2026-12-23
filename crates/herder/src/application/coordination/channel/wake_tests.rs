@@ -55,9 +55,41 @@ fn one_wake_until_read_or_an_hour() {
 }
 
 #[test]
-fn retries_grow_and_end() {
-    assert_eq!(retry_after(0), None);
-    assert_eq!(retry_after(1), Some(60_000));
-    assert_eq!(retry_after(5), Some(3_600_000));
-    assert_eq!(retry_after(6), None);
+fn delivery_outcomes_decide_the_next_step() {
+    let after = |failures| {
+        Some(Pending {
+            failures,
+            retry_at_ms: 0,
+        })
+    };
+    let retry = |failures, retry_at_ms| {
+        Step::Retry(Pending {
+            failures,
+            retry_at_ms,
+        })
+    };
+    let gave_up = |reason: &str| Step::Record(Some(reason.into()));
+    assert_eq!(after_delivery(None, Ok(()), 5), Step::Record(None));
+    assert_eq!(after_delivery(after(3), Ok(()), 5), Step::Record(None));
+    assert_eq!(after_delivery(None, Err("busy"), 5), retry(1, 60_005));
+    assert_eq!(
+        after_delivery(after(4), Err("busy"), 5),
+        retry(5, 3_600_005)
+    );
+    assert_eq!(after_delivery(after(5), Err("busy"), 5), gave_up("busy"));
+    assert_eq!(
+        after_delivery(None, Err(OUTCOME_UNKNOWN), 5),
+        gave_up(OUTCOME_UNKNOWN)
+    );
+}
+
+#[test]
+fn a_retry_waits_for_its_time() {
+    let pending = Some(Pending {
+        failures: 1,
+        retry_at_ms: 10,
+    });
+    assert!(may_try(None, 0));
+    assert!(!may_try(pending, 9));
+    assert!(may_try(pending, 10));
 }

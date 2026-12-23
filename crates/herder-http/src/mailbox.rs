@@ -12,7 +12,7 @@ use axum::{
 use herder::{
     application::{
         coordination::{
-            channel::retry_after,
+            channel::{OUTCOME_UNKNOWN, Pending, Step, after_delivery, may_try},
             channel_store::ChannelStore,
             mailbox::Context,
             mailbox_page::{Page, Params, handle},
@@ -111,72 +111,72 @@ const WAKE_TICK: Duration = Duration::from_secs(15);
 /// Every Nth tick reads all topics again, for hourly re-wakes.
 const FULL_SCAN_TICKS: u64 = 40;
 
-/// Delivers due wakes through `deliver` (arguments of `deliver_message`) for
-/// as long as the server runs. Failed ones are retried, then recorded.
-pub async fn wake_loop<F, R>(store: ChannelStore, tick: Duration, deliver: F)
-where
-    F: Fn(Value) -> R,
-    R: Future<Output = Result<(), String>>,
-{
-    let mut scan = mailbox_wake::Scan::default();
-    // (topic, member) -> failures so far and when to try again.
-    let mut failed: BTreeMap<(String, String), (usize, i64)> = BTreeMap::new();
-    for round in 0u64.. {
-        let store_ = store.clone();
-        let full = !failed.is_empty() || round.is_multiple_of(FULL_SCAN_TICKS);
-        let scanned = tokio::task::spawn_blocking(move || {
-            let context = Context::now("wake".into())?;
-            let due = scan.due(&store_, context.now_ms, full);
-            Ok::<_, std::io::Error>((scan, due?, context))
-        })
-        .await;
-        let (due, context) = match scanned {
-            Ok(Ok((next, due, context))) => {
-                scan = next;
-                (due, context)
-            }
-            _ => {
-                scan = mailbox_wake::Scan::default();
-                tokio::time::sleep(tick).await;
-                continue;
-            }
-        };
-        let current = |topic: &String, member: &String| {
+/// The waking state between rounds: seen files and failed deliveries.
+#[derive(Default)]
+pub struct Waker {
+    scan: mailbox_wake::Scan,
+    /// (topic, member) of deliveries to try again.
+    pending: BTreeMap<(String, String), Pending>,
+}
+
+impl Waker {
+    /// One pass: delivers what is due and records it in the topics. `deliver`
+    /// takes the arguments of `deliver_message`.
+    pub async fn round<F, R>(
+        &mut self,
+        store: &ChannelStore,
+        full: bool,
+        deliver: F,
+    ) -> std::io::Result<()>
+    where
+        F: Fn(Value) -> R,
+        R: Future<Output = Result<(), String>>,
+    {
+        let context = Context::now("wake".into())?;
+        let now_ms = context.now_ms;
+        let full = full || !self.pending.is_empty();
+        let due = tokio::task::block_in_place(|| self.scan.due(store, now_ms, full))?;
+        self.pending.retain(|(topic, member), _| {
             due.iter()
                 .any(|d| d.topic == *topic && d.wake.member == *member)
-        };
-        failed.retain(|(topic, member), _| current(topic, member));
+        });
         for wake in &due {
             let id = (wake.topic.clone(), wake.wake.member.clone());
-            let failures = match failed.get(&id) {
-                Some((_, at)) if context.now_ms < *at => continue,
-                Some((failures, _)) => *failures,
-                None => 0,
-            };
-            let Some(args) = mailbox_wake::delivery(&store, wake, &context) else {
+            let pending = self.pending.get(&id).copied();
+            if !may_try(pending, now_ms) {
+                continue;
+            }
+            let Some(args) = mailbox_wake::delivery(store, wake, &context) else {
                 continue;
             };
-            let reason = deliver(args).await.err();
-            if let Some(reason) = &reason {
+            let outcome = deliver(args).await;
+            if let Err(reason) = &outcome {
                 eprintln!(
                     "mailbox wake failed topic={} member={} reason={reason}",
-                    wake.topic, wake.wake.member
+                    id.0, id.1
                 );
-                if let Some(delay) = retry_after(failures + 1) {
-                    failed.insert(id, (failures + 1, context.now_ms + delay));
-                    continue;
+            }
+            match after_delivery(
+                pending,
+                outcome.as_ref().copied().map_err(|r| r.as_str()),
+                now_ms,
+            ) {
+                Step::Retry(next) => {
+                    self.pending.insert(id, next);
+                }
+                Step::Record(failed) => {
+                    self.pending.remove(&id);
+                    mailbox_wake::record(store, wake, failed.as_deref(), now_ms)?;
                 }
             }
-            failed.remove(&id);
-            let _ = mailbox_wake::record(&store, wake, reason.as_deref(), context.now_ms);
         }
-        tokio::time::sleep(tick).await;
+        Ok(())
     }
 }
 
 /// Starts waking through the owner's own `deliver_message`.
 pub fn spawn_waker(store: ChannelStore, server: Arc<ScopedTaskServer>) {
-    tokio::spawn(wake_loop(store, WAKE_TICK, move |args| {
+    let deliver = move |args| {
         let server = server.clone();
         async move {
             let request = catalog::dispatch("deliver_message", args)
@@ -189,12 +189,22 @@ pub fn spawn_waker(store: ChannelStore, server: Arc<ScopedTaskServer>) {
                 return Ok(());
             }
             let value = result.structured_content.unwrap_or(Value::Null);
-            Err(value["code"]
-                .as_str()
-                .unwrap_or("operation_failed")
-                .to_owned())
+            let code = value["code"].as_str().unwrap_or("operation_failed");
+            let unknown = value["effect"] == "unknown";
+            Err(if unknown { OUTCOME_UNKNOWN } else { code }.to_owned())
         }
-    }));
+    };
+    tokio::spawn(async move {
+        let mut waker = Waker::default();
+        for round in 0u64.. {
+            let full = round.is_multiple_of(FULL_SCAN_TICKS);
+            if let Err(error) = waker.round(&store, full, &deliver).await {
+                eprintln!("mailbox wake round failed: {error}");
+                waker = Waker::default();
+            }
+            tokio::time::sleep(WAKE_TICK).await;
+        }
+    });
 }
 
 #[cfg(test)]

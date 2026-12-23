@@ -23,8 +23,10 @@ pub use decide::{
 pub use model::{
     Answer, Channel, Edit, Entry, Kind, MAX_TEXT_BYTES, Member, Post, Question, Target,
 };
-pub use wake::{Wake, calls_for, due_wakes, retry_after};
 pub use parse::{Parsed, fold, line_id, parse_line, render_entry};
+pub use wake::{
+    OUTCOME_UNKNOWN, Pending, Step, Wake, after_delivery, calls_for, due_wakes, may_try,
+};
 
 #[cfg(test)]
 mod tests;
