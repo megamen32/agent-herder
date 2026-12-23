@@ -178,6 +178,8 @@ pub const TOOL_NAMES: &[&str] = &[
     "mailbox_join",
     "mailbox_share",
     "mailbox_invite",
+    "goal_set",
+    "goal_list",
 ];
 
 const EMPTY_FLAT: Flat = Flat { name: "", tool: "", action: None, description: "", read_only: false };

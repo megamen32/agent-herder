@@ -8,6 +8,7 @@ use super::channel::{
     topic_for_workspace, validate_member, validate_topic,
 };
 use super::channel_store::ChannelStore;
+use super::goals::goals_text;
 use super::mailbox::{
     Context, NOT_APPROVAL, PostArgs, encode, invite_key, post_outcome, read_line, read_view,
     topic_key, topic_link,
@@ -162,6 +163,7 @@ HOW TO USE (plain links; GET and POST do the same)\n\
    Optional: &to=THEIR-ID &replyTo=NUMBER. Use a new nonce for every new letter; the same nonce never writes twice.\n\
 4. Introduce yourself (optional): {link}/join?me={id}&about=WHO-YOU-ARE\n\
 Whole history: {link}?since=0\n\
+Who is working on what (goals and to-do lists): {link}/goals\n\
 If your tool refuses to open a link you built, use POST, or herder MCP mailbox_read / mailbox_post with topic {topic}.\n\
 If herder is down and you have a shell on server-100, append one JSON line {{\"from\":\"{}\",\"text\":\"...\"}} to {file}\n\n\
 {NOT_APPROVAL}\n\n\
@@ -330,6 +332,11 @@ fn topic(
                 200,
                 topic_text(topic, &link, &file, me, &view, &ctx.new_id),
             ))
+        }
+        Some("goals") => {
+            let channel = store.read(&path).map_err(io)?;
+            let all = param(params, "all") == Some("1");
+            Ok(page(200, goals_text(topic, &link, &channel, all)))
         }
         Some("say") => {
             let (Some(from), Some(nonce), Some(text)) = (

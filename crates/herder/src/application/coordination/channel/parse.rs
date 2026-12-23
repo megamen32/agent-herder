@@ -1,3 +1,4 @@
+use super::goal::{check_goal_line, next_goal};
 use super::model::{Channel, Entry, Kind, MAX_TEXT_BYTES, Member, Post, Question};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -47,6 +48,7 @@ pub fn parse_line(line: &str) -> Parsed {
         Entry::Answer(answer) => {
             !answer.from.trim().is_empty() && answer.text.len() <= MAX_TEXT_BYTES
         }
+        Entry::Goal(goal) => check_goal_line(goal).is_ok(),
         Entry::Share { .. } => true,
     };
     if valid {
@@ -167,6 +169,22 @@ fn apply(channel: &mut Channel, entry: Entry) -> bool {
             question.answer = Some(answer.text);
             question.answered_by = Some(answer.from);
             question.closed = answer.close;
+        }
+        Entry::Goal(line) => {
+            let from = line.from.clone();
+            let at = line.at.clone();
+            let Some(goal) = next_goal(channel.goals.get(&from), line) else {
+                return false;
+            };
+            channel
+                .members
+                .entry(from.clone())
+                .or_insert_with(|| Member {
+                    from: from.clone(),
+                    at,
+                    ..Member::default()
+                });
+            channel.goals.insert(from, goal);
         }
         Entry::Join(member) => {
             let slot = channel

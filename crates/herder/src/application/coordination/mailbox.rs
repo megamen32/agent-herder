@@ -20,10 +20,12 @@ pub const TOOLS: &[&str] = &[
     "mailbox_join",
     "mailbox_share",
     "mailbox_invite",
+    "goal_set",
+    "goal_list",
 ];
 
 pub fn is_read(name: &str) -> bool {
-    matches!(name, "mailbox_list" | "mailbox_read")
+    matches!(name, "mailbox_list" | "mailbox_read" | "goal_list")
 }
 
 /// Everything the shell supplies from the outside world.
@@ -104,7 +106,7 @@ pub fn guide(topic: &str, link: Option<&str>, file: &str) -> String {
         ));
     }
     text.push_str(&format!(
-        ".\n- If herder is down: append one JSON line {{\"from\":\"<your id>\",\"text\":\"…\"}} to {file}; herder reads it back.\n- {NOT_APPROVAL}"
+        ".\n- Who is working on what: MCP `goal_list {{topic:\"{topic}\"}}`; put your own goal and to-do list there with `goal_set`.\n- If herder is down: append one JSON line {{\"from\":\"<your id>\",\"text\":\"…\"}} to {file}; herder reads it back.\n- {NOT_APPROVAL}"
     ));
     text
 }
@@ -399,6 +401,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
             let base = ctx.public_base.trim_end_matches('/');
             Ok(json!({"link": format!("{base}/mailbox/new?k={key}")}))
         }
+        "goal_set" | "goal_list" => super::goals::call(store, name, args, ctx),
         _ => Err("unsupported"),
     }
 }
