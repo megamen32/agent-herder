@@ -58,6 +58,8 @@ pub(crate) fn safe_refusal_reason(reason: &str) -> Option<&'static str> {
         "browser_before_send" => Some("browser_before_send"),
         "browser_scope_check_failed" => Some("browser_scope_check_failed"),
         "browser_page_unavailable" => Some("browser_page_unavailable"),
+        "browser_tab_capacity" => Some("browser_tab_capacity"),
+        "browser_tab_identity" => Some("browser_tab_identity"),
         "chatgpt_composer_preflight" => Some("chatgpt_composer_preflight"),
         "chatgpt_editor_unavailable" => Some("chatgpt_editor_unavailable"),
         "chatgpt_draft_present" => Some("chatgpt_draft_present"),
@@ -103,6 +105,8 @@ mod refusal_reason_tests {
         for (raw, expected) in [
             ("native adapter reports no admission", Some("native_not_submitted")),
             ("browser_before_send", Some("browser_before_send")),
+            ("browser_tab_capacity", Some("browser_tab_capacity")),
+            ("browser_tab_identity", Some("browser_tab_identity")),
             ("chatgpt_composer_preflight", Some("chatgpt_composer_preflight")),
             ("chatgpt_composer_preflight: private text", None),
         ] {
