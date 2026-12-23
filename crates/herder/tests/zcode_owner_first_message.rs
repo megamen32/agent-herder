@@ -118,8 +118,10 @@ fn the_first_prompt_and_a_queued_message_reach_the_native_server_once() {
     );
     let create = &create["structuredContent"];
     assert_eq!(create["create"]["effect"], "confirmed", "{create}");
-    // Accepted, and its turn is still running.
-    assert_eq!(create["prompt"], json!({"effect":"pending","status":"working"}), "{create}");
+    // The message is in the native store by now, and the owner names it.
+    let prompt = &create["prompt"];
+    assert_eq!(prompt["outcome"], "confirmed", "{create}");
+    assert!(prompt["native_receipt_id"].as_str().unwrap().contains("m-agent-herder:auto:create-prompt"), "{create}");
 
     let second = json!({"session_ref":create["create"]["session_ref"],"message":"second",
         "mode":"queue","request_key":"second"});

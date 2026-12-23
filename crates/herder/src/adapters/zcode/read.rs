@@ -279,7 +279,7 @@ fn check_address(session: &ZcodeSessionEntry) -> Result<(), ZcodeReadError> {
     Ok(())
 }
 
-fn normalize_messages(payload: &Value) -> Result<Vec<ZcodeSessionMessage>, ZcodeReadError> {
+pub(super) fn normalize_messages(payload: &Value) -> Result<Vec<ZcodeSessionMessage>, ZcodeReadError> {
     let rows = payload
         .as_array()
         .or_else(|| payload.get("messages").and_then(Value::as_array))

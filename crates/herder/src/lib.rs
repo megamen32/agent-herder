@@ -83,6 +83,7 @@ pub mod adapters {
         pub mod native_api;
         pub mod native_transcript;
         pub mod native_transcript_db;
+        pub mod stored_messages;
         pub mod official_overlay;
         pub mod events;
         pub mod events_edge;

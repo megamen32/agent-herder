@@ -29,7 +29,7 @@ use frame::{decode, frame};
 #[path = "zcode_store.rs"]
 mod store;
 use store::{native_store, rust_owned_lease, store_input, store_refused_input, store_with_held_session};
-pub use store::index_task;
+pub use store::{index_task, store_history};
 
 pub const HELD: &str = "held-session";
 pub const FREE: &str = "free-session";
@@ -154,15 +154,11 @@ impl Fake {
     pub fn connections(&self) -> usize {
         self.counters.connections.load(Ordering::SeqCst)
     }
-    pub fn reads(&self) -> usize {
-        self.counters.reads.load(Ordering::SeqCst)
-    }
+    pub fn reads(&self) -> usize { self.counters.reads.load(Ordering::SeqCst) }
     pub fn subscribes(&self) -> usize {
         self.counters.subscribes.load(Ordering::SeqCst)
     }
-    pub fn sends(&self) -> usize {
-        self.counters.sends.load(Ordering::SeqCst)
-    }
+    pub fn sends(&self) -> usize { self.counters.sends.load(Ordering::SeqCst) }
     pub fn prompts(&self) -> usize { self.counters.prompts.load(Ordering::SeqCst) }
     pub fn creates(&self) -> usize {
         self.counters.creates.load(Ordering::SeqCst)
@@ -418,6 +414,8 @@ fn answer(shared: &Shared, method: &str, args: &Value) -> Answer {
             payload["session"]["traceId"] = args["sessionTraceId"].clone();
             ok(payload)
         }
+        // Observed on 4.1.2: a session that is not loaded has no message read.
+        "readSessionMessages" if !state.0 => fail("Session is not active: fixture"),
         _ => ok(json!({})),
     }
 }
