@@ -94,13 +94,13 @@ impl Herder {
         id
     }
 
-    /// One page of a session, newest first, as the owner reads it: `page_size` messages per page, the
+    /// One page of a session, oldest first, as the live OpenCode owner answers (checked 23.12.2026): `page_size` messages per page, the
     /// cursor of the next page is `page:<offset>` (the whole history when `page_size` is 0).
     fn page(&self, session: &str, cursor: Option<&str>) -> Value {
         let sessions = self.sessions.lock().unwrap();
         let all: Vec<Value> = sessions
             .get(session)
-            .map(|entry| entry.messages.iter().rev().map(message_json).collect())
+            .map(|entry| entry.messages.iter().map(message_json).collect())
             .unwrap_or_default();
         let size = match self.page_size.load(Ordering::SeqCst) {
             0 => all.len().max(1),

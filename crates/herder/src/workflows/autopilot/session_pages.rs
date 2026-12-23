@@ -1,5 +1,6 @@
-//! Pages of one session's history for the session transport. A page holds messages newest first, and
-//! its `next_cursor` leads to older ones. Pure: the page reads are in `session_edge.rs`.
+//! Pages of one session's history for the session transport. An owner answers its pages in one of two
+//! orders: oldest first (OpenCode: `next_cursor` leads to newer messages) or newest first (it leads to
+//! older ones). The order is read from the message times. Pure: the page reads are in `session_edge.rs`.
 use super::session_source;
 use crate::adapters::chatgpt::passive::ConversationSnapshot;
 use serde_json::{Value, json};
@@ -24,7 +25,14 @@ pub fn needed_cursors(record_cursor: Option<&str>, run_cursor: Option<&str>) -> 
     needed
 }
 
-/// Pure: the cursor of the next page to read, or None when the read is complete. Reading goes on while
+/// Pure: whether the messages come oldest first, by the first and the last message time.
+pub fn oldest_first(messages: &[Value]) -> bool {
+    let times: Vec<f64> = messages.iter().filter_map(|message| session_source::message_time_ms(&message["created"])).collect();
+    matches!((times.first(), times.last()), (Some(first), Some(last)) if first < last)
+}
+
+/// Pure: the cursor of the next page to read, or None when the read is complete. Oldest-first pages are
+/// read to the end, because the newest messages are on the last one. Newest-first reading goes on while
 /// the history has an older page, `PAGE_LIMIT` is not reached, not every needed id is among the
 /// collected messages, and the oldest collected message is not older than the baseline. With no needed
 /// id the baseline alone ends the read.
@@ -36,6 +44,9 @@ pub fn next_read(
     baseline_ms: u64,
 ) -> Option<String> {
     let cursor = next_cursor.filter(|cursor| !cursor.is_empty())?;
+    if oldest_first(collected) {
+        return (pages_read < PAGE_LIMIT).then(|| cursor.to_owned());
+    }
     let reached = !needed.is_empty()
         && needed.iter().all(|id| collected.iter().any(|message| message["id"].as_str() == Some(id.as_str())));
     let oldest = collected.iter().filter_map(|message| session_source::message_time_ms(&message["created"])).reduce(f64::min);
@@ -43,7 +54,7 @@ pub fn next_read(
     (pages_read < PAGE_LIMIT && !reached && !before_baseline).then(|| cursor.to_owned())
 }
 
-/// Pure: the pages of one read as one page, newest first, each message once. The cursors and the
+/// Pure: the pages of one read as one page, in the order of the owner, each message once. The cursors and the
 /// completeness are those of the last page read.
 pub fn merge_pages(pages: &[Value]) -> Value {
     let mut seen = HashSet::new();
@@ -65,9 +76,14 @@ pub fn merge_pages(pages: &[Value]) -> Value {
 }
 
 /// Pure: the oldest message of a snapshot whose window holds every needed id. The window is contiguous
-/// from it to the newest message, so the chat can settle on it. None when an id is missing or none is needed.
-pub fn contiguous_tail(needed: &[String], snapshot: &ConversationSnapshot) -> Option<String> {
-    if needed.is_empty() || !needed.iter().all(|id| snapshot.messages.iter().any(|message| &message.id == id)) {
+/// from it to the newest message, so the chat can settle on it. None when an id is missing, when none is
+/// needed, or when an oldest-first read stopped before its last page: the newest messages are not in it.
+pub fn contiguous_tail(needed: &[String], page: &Value, snapshot: &ConversationSnapshot) -> Option<String> {
+    let cut_before_newest = !page["next_cursor"].is_null() && page["messages"].as_array().is_some_and(|rows| oldest_first(rows));
+    if cut_before_newest
+        || needed.is_empty()
+        || !needed.iter().all(|id| snapshot.messages.iter().any(|message| &message.id == id))
+    {
         return None;
     }
     snapshot.messages.first().map(|message| message.id.clone())
@@ -130,6 +146,22 @@ mod tests {
     }
 
     #[test]
+    fn session_pages_oldest_first_history_is_read_to_its_newest_page() {
+        let rows = [message("m1", 1_000.0), message("m2", 2_000.0)];
+        let needed = ids(&["m2"]);
+        // the needed id is reached, but the newest messages are still ahead
+        assert_eq!(next_read(Some("page:2"), 1, &needed, &rows, 9_000).as_deref(), Some("page:2"));
+        assert_eq!(next_read(None, 2, &needed, &rows, 9_000), None);
+        assert_eq!(next_read(Some("page:2"), PAGE_LIMIT, &needed, &rows, 0), None);
+        for (next, expected) in [(json!("page:2"), None), (Value::Null, Some("m1"))] {
+            let page = json!({"messages": rows, "next_cursor": next, "backwards_cursor": null, "complete": next.is_null()});
+            let snapshot = translate("session:s", &page, &json!({"status": "idle"})).snapshot;
+            assert_eq!(contiguous_tail(&needed, &page, &snapshot).as_deref(), expected, "{next}");
+        }
+        assert!(!oldest_first(&[]) && !oldest_first(&rows[..1]));
+    }
+
+    #[test]
     fn session_pages_merge_table() {
         let first = json!({"messages": [message("m5", 5_000.0), message("m4", 4_000.0)], "next_cursor": "page:2", "backwards_cursor": null, "complete": false});
         let second = json!({"messages": [message("m4", 4_000.0), message("m3", 3_000.0)], "next_cursor": null, "backwards_cursor": null, "complete": true});
@@ -154,7 +186,7 @@ mod tests {
             (vec![], None),
         ];
         for (needed, expected) in cases {
-            assert_eq!(contiguous_tail(&ids(&needed), &snapshot).as_deref(), expected, "{needed:?}");
+            assert_eq!(contiguous_tail(&ids(&needed), &page, &snapshot).as_deref(), expected, "{needed:?}");
         }
     }
 }

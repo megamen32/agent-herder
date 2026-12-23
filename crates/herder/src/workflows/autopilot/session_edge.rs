@@ -88,7 +88,7 @@ pub async fn list_sessions(port: &dyn ApplicationPort, identity: &ConnectionIden
 }
 
 /// Effect: the status and the history of one session, as the two answers. The history is read page by
-/// page from the newest message back (`session_pages::next_read`) and comes back as one page. A failed
+/// page in the owner's order (`session_pages::next_read`) and comes back as one page. A failed
 /// page fails the whole history: its answer is the error, and the next tick reads again.
 pub async fn read_session(
     port: &dyn ApplicationPort,

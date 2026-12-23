@@ -116,7 +116,7 @@ pub async fn run_account(
                 let translation = session_source::translate(chat, page, &status);
                 warnings.extend(translation.warnings);
                 let mut snapshot = translation.snapshot;
-                snapshot.contiguous_tail_start = session_pages::contiguous_tail(&needed, &snapshot);
+                snapshot.contiguous_tail_start = session_pages::contiguous_tail(&needed, page, &snapshot);
                 Ok(Some(snapshot))
             }
         };
