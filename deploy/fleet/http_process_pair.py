@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from pathlib import PurePosixPath
 import re
+from typing import NamedTuple
 
 
 def group_empty(events: list[str] | None, directory_exists: bool) -> bool:
@@ -353,9 +354,52 @@ def named_additions(args) -> list[str]:
     return [str(p) for p in getattr(args, "add_owner_profiles", None) or []]
 
 
-def preserve_launch_settings(previous: dict, selected: dict, added: list[str] | tuple = ()) -> None:
+class ProfileSwap(NamedTuple):
+    """One operator-named replacement of an owner profile, with the facts the edge verified."""
+    old: str
+    new: str
+    name_matches_content: bool
+    same_instance: bool
+
+
+def parse_swaps(values: list[str] | None) -> list[tuple[str, str]]:
+    """Pure: ``OLD=NEW`` operands, both absolute and different, each old path named once."""
+    pairs = []
+    for value in values or []:
+        old, separator, new = value.partition("=")
+        if not (separator and old.startswith("/") and new.startswith("/") and old != new):
+            raise ValueError("process_pair_swap_argument_invalid")
+        pairs.append((old, new))
+    if len({old for old, _ in pairs}) != len(pairs) or len({new for _, new in pairs}) != len(pairs):
+        raise ValueError("process_pair_swap_argument_invalid")
+    return pairs
+
+
+def swapped_profiles_only(previous: list[str], selected: list[str], swaps: list[ProfileSwap]) -> bool:
+    """Pure: same list, only the named verified pairs (and content-addressed runner swaps) differ; every pair is used."""
+    if len(previous) != len(selected) or not swaps:
+        return False
+    named = {(swap.old, swap.new): swap for swap in swaps}
+    used = set()
+    for old, new in zip(previous, selected):
+        if old == new or only_runner_profile_swap([old], [new]):
+            continue
+        swap = named.get((old, new))
+        if swap is None or not (swap.name_matches_content and swap.same_instance):
+            return False
+        used.add((old, new))
+    return used == set(named)
+
+
+def preserve_launch_settings(previous: dict, selected: dict, added: list[str] | tuple = (),
+                             swaps: list[ProfileSwap] | tuple = ()) -> None:
     for key in ("port", "auth_config", "web_root", "public_origin"):
         require(previous[key] == selected[key], "public_configuration_changed")
-    allowed = (appended_profiles_only(previous["profiles"], selected["profiles"], list(added))
-               if added else only_runner_profile_swap(previous["profiles"], selected["profiles"]))
+    require(not (added and swaps), "public_configuration_changed")
+    if swaps:
+        allowed = swapped_profiles_only(previous["profiles"], selected["profiles"], list(swaps))
+    elif added:
+        allowed = appended_profiles_only(previous["profiles"], selected["profiles"], list(added))
+    else:
+        allowed = only_runner_profile_swap(previous["profiles"], selected["profiles"])
     require(allowed, "public_configuration_changed")
