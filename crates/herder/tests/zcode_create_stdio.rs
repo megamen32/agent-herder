@@ -123,11 +123,9 @@ fn create_in_another_project_uses_its_project_id_and_is_renamed() {
     let created = fake.created();
     assert_eq!(created.len(), 1, "{created:?}");
     assert_eq!(created[0]["projectId"], APP, "{created:?}");
-    assert_eq!(
-        created[0]["workspacePath"],
-        app.to_str().unwrap(),
-        "{created:?}"
-    );
+    // ZCode compares the path with its registered root literally; the identity has no slash.
+    assert_eq!(created[0]["workspacePath"], format!("{}/", app.display()), "{created:?}");
+    assert_eq!(created[0]["workspaceIdentity"], app.to_str().unwrap(), "{created:?}");
     let renames = fake.renames();
     assert_eq!(renames.len(), 1, "{renames:?}");
     assert_eq!(renames[0]["taskId"], FIRST, "{renames:?}");

@@ -4,7 +4,7 @@ use crate::adapters::{
     zcode::cold_continuation::Preflight,
     zcode::cold_send,
     external_registry::Backend,
-    zcode::{admission, admission_read, send_attachments},
+    zcode::{admission, admission_read, directory::names, send_attachments},
 };
 use crate::application::adapter_lease::{Journal, Step, Store};
 use rusqlite::{Connection, OpenFlags};
@@ -36,7 +36,7 @@ pub(crate) fn draft(v: &Value, sid: &str, cwd: &str) -> Option<Value> {
     id(&model["providerId"])?;
     id(&model["modelId"])?;
     (s["sessionId"] == sid
-        && w["workspacePath"] == cwd
+        && names(&w["workspacePath"], cwd)
         && w.get("workspaceIdentity").is_none_or(|x| x == cwd)
         && s["status"] == "idle"
         && can_send(v)
@@ -479,7 +479,7 @@ impl Writer<'_> {
         let t = &mut sub.transport;
         let sid = t.session.clone();
         let read = |v: &Value, q: &Snapshot| {
-            v["session"]["workspace"]["workspacePath"] == self.cwd
+            names(&v["session"]["workspace"]["workspacePath"], self.cwd)
                 && match authority {
                     Authority::Loaded => {
                         q.control.phase != "draft" && v["messages"].as_array().is_some_and(|m| !m.is_empty())

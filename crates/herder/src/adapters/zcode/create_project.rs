@@ -4,6 +4,7 @@
 //! registered native project must own the workspace as its only root, and all
 //! registered projects must share one owner host namespace.
 
+use crate::adapters::zcode::directory::bare;
 use serde_json::Value;
 
 const HOST_NAMESPACE: &str =
@@ -20,12 +21,18 @@ fn text(value: Option<&Value>) -> Option<&str> {
         .filter(|s| !s.trim().is_empty())
 }
 
-/// A root matches the workspace after trailing slashes are dropped; "/" stays as is.
-fn comparable_root(root: Option<&str>) -> Option<&str> {
-    match root {
-        Some("/") => Some("/"),
-        Some(root) => Some(root.trim_end_matches('/')),
-        None => None,
+/// The registered native project of one directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeProject {
+    pub id: String,
+    /// The root as registered, possibly with a trailing slash: ZCode compares it literally.
+    pub root: String,
+}
+
+fn single_root(project: &Value) -> Option<&str> {
+    match project.get("roots").and_then(Value::as_array)?.as_slice() {
+        [root] => text(root.get("rootPath")),
+        _ => None,
     }
 }
 
@@ -36,8 +43,9 @@ pub fn not_open_as_project(cwd: &str, detail: &str) -> String {
     )
 }
 
-/// Returns the native project ID that owns exactly `workspace` as its single root.
-pub fn resolve_project_id(tree: &Value, workspace: &str) -> Result<String, &'static str> {
+/// The native project that owns exactly `workspace` as its single root. Trailing slashes of the
+/// registered root do not matter for the match.
+pub fn resolve_project(tree: &Value, workspace: &str) -> Result<NativeProject, &'static str> {
     let projects = tree
         .get("projects")
         .and_then(Value::as_array)
@@ -51,24 +59,20 @@ pub fn resolve_project_id(tree: &Value, workspace: &str) -> Result<String, &'sta
     if host_ids.iter().any(|host| *host != Some(native_host)) {
         return Err(HOST_NAMESPACE);
     }
-    let matches: Vec<&Value> = projects
+    let matches: Vec<(&Value, &str)> = projects
         .iter()
-        .filter(|project| {
-            let roots = project
-                .get("roots")
-                .and_then(Value::as_array)
-                .map(Vec::as_slice)
-                .unwrap_or_default();
-            match roots {
-                [root] => comparable_root(text(root.get("rootPath"))) == Some(workspace),
-                _ => false,
-            }
-        })
+        .filter_map(|project| single_root(project).map(|root| (project, root)))
+        .filter(|(_, root)| bare(root) == workspace)
         .collect();
-    let [project] = matches.as_slice() else {
+    let [(project, root)] = matches.as_slice() else {
         return Err(NOT_EXACTLY_ONE);
     };
-    text(project.get("id")).map(str::to_owned).ok_or(ID_MISSING)
+    text(project.get("id"))
+        .map(|id| NativeProject {
+            id: id.to_owned(),
+            root: (*root).to_owned(),
+        })
+        .ok_or(ID_MISSING)
 }
 
 #[cfg(test)]
@@ -162,8 +166,10 @@ mod tests {
             ),
         ];
         for (name, tree, workspace, expected) in cases {
-            let actual = resolve_project_id(&tree, workspace);
-            assert_eq!(actual.as_deref().map_err(|e| *e), expected, "{name}");
+            let actual = resolve_project(&tree, workspace);
+            assert_eq!(actual.as_ref().map(|p| p.id.as_str()).map_err(|e| *e), expected, "{name}");
         }
+        let tree = json!({"projects": [project("p1", "h1", root("/w/"))]});
+        assert_eq!(resolve_project(&tree, "/w").unwrap().root, "/w/", "the registered spelling is kept");
     }
 }

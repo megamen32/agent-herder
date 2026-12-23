@@ -5,7 +5,10 @@ use std::{collections::HashSet, path::PathBuf, time::Duration};
 use serde_json::{Value, json};
 
 use crate::{
-    adapters::zcode::connection::{ZcodeConnection, ZcodeConnectionError, ZcodeInstance},
+    adapters::zcode::{
+        connection::{ZcodeConnection, ZcodeConnectionError, ZcodeInstance},
+        directory::bare,
+    },
     domain::address::SessionAddress,
 };
 
@@ -138,7 +141,7 @@ impl ZcodeSessionReader {
                 .or_else(|| session.get("workspacePath"))
                 .and_then(Value::as_str)
                 .filter(|path| PathBuf::from(path).is_absolute())
-                .map(PathBuf::from)
+                .map(|path| PathBuf::from(bare(path)))
                 .unwrap_or_else(|| self.workspace_path.clone());
             entries.push(ZcodeSessionEntry {
                 address: SessionAddress {

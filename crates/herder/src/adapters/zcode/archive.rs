@@ -4,7 +4,7 @@
 //! native archived list to name the task; an acknowledgement alone is not a
 //! receipt, and any ambiguity is reported as an explicit unknown outcome.
 use super::connection::{ZcodeConnection, ZcodeConnectionError, ZcodeInstance};
-use crate::adapters::ahap_dispatch::Fault;
+use crate::adapters::{ahap_dispatch::Fault, zcode::directory::names};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::{Value, json};
 use std::{path::Path, time::Duration};
@@ -107,7 +107,7 @@ fn falsy(v: &Value) -> bool {
 
 fn same_task(task: &Value, id: &str, t: &Target) -> bool {
     task["taskId"] == id
-        && task["workspacePath"] == t.cwd
+        && names(&task["workspacePath"], &t.cwd)
         && (falsy(&task["workspaceIdentity"]) || task["workspaceIdentity"] == t.identity)
 }
 

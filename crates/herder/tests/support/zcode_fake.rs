@@ -200,6 +200,15 @@ fn project_tree(root: &Path) -> Value {
     json!({"projects": list})
 }
 
+/// The registered root of a directory as its project spells it: the native tree keeps a trailing
+/// slash, and the native snapshot of a session repeats that spelling.
+fn registered_root(root: &Path, cwd: &str) -> Option<String> {
+    let bare = |path: &str| path.trim_end_matches('/').to_owned();
+    project_tree(root)["projects"].as_array()?.iter().find_map(|project| {
+        project["roots"][0]["rootPath"].as_str().filter(|path| bare(path) == bare(cwd)).map(str::to_owned)
+    })
+}
+
 // ---- the fake native server ----
 
 struct Answer {
@@ -220,19 +229,14 @@ fn ok(payload: Value) -> Answer {
 }
 
 fn fail(message: &str) -> Answer {
-    Answer {
-        reply: Err(json!({"message": message})),
-        fires: Vec::new(),
-        drop: false,
-        after: None,
-    }
+    Answer { reply: Err(json!({"message": message})), ..ok(Value::Null) }
 }
 
 /// The loaded session document, or the draft one (no messages, a deferred draft).
 fn session_payload(session: &str, cwd: &str, draft: bool) -> Value {
     json!({
         "session": {"sessionId": session, "status": "idle", "traceId": "trace-1",
-            "workspace": {"workspacePath": cwd, "workspaceIdentity": cwd}},
+            "workspace": {"workspacePath": cwd, "workspaceIdentity": cwd.trim_end_matches('/')}},
         "messages": if draft { json!([]) } else { json!([{"id": "m1"}]) },
         "runtime": {"eventSeq": 0, "stateRevision": 1, "pendingRequestIds": [],
             "activeTurnId": null, "activeTurnKind": null},
@@ -268,17 +272,11 @@ fn accepted_input(envelope: &Value, delivery: &Value) -> Answer {
 
 fn answer(shared: &Shared, method: &str, args: &Value) -> Answer {
     let session = args["sessionId"].as_str().unwrap_or_default().to_owned();
-    let cwd = args["workspacePath"]
-        .as_str()
-        .unwrap_or_default()
-        .to_owned();
+    let cwd = args["workspacePath"].as_str().unwrap_or_default().to_owned();
     let counters = &shared.counters;
     let mut state = shared.state.lock().unwrap();
     let created = counters
-        .drafts
-        .lock()
-        .unwrap()
-        .iter()
+        .drafts.lock().unwrap().iter()
         .find(|(s, _)| s == &session)
         .map(|(_, a)| a.clone());
     let draft = state.1 || (created.is_some() && !counters.accepted.lock().unwrap().contains(&session));
@@ -293,6 +291,7 @@ fn answer(shared: &Shared, method: &str, args: &Value) -> Answer {
             let trace = created.as_ref().map(|a| a["sessionTraceId"].clone());
             // The native session knows its own directory, whatever the request names.
             let cwd = created.as_ref().map_or(cwd.clone(), |a| a["workspacePath"].as_str().unwrap_or_default().to_owned());
+            let cwd = registered_root(&shared.root, &cwd).unwrap_or(cwd);
             let nth = counters.reads.fetch_add(1, Ordering::SeqCst) + 1;
             if shared.scenario.refuse_read_any_at == Some(nth) {
                 return fail("fixture read refused");
@@ -397,6 +396,10 @@ fn answer(shared: &Shared, method: &str, args: &Value) -> Answer {
             if args.get("projectId").is_none() {
                 return fail("project.remote-project-required");
             }
+            // It also compares the path with the registered root literally, slash included.
+            if registered_root(&shared.root, &cwd).as_ref() != Some(&cwd) {
+                return fail("project.cwd-not-in-roots");
+            }
             let mut accepted = counters.created.lock().unwrap();
             let sid = match accepted.len() {
                 0 => NEW_SESSION.to_owned(),
@@ -404,11 +407,7 @@ fn answer(shared: &Shared, method: &str, args: &Value) -> Answer {
             };
             accepted.push(args.clone());
             drop(accepted);
-            counters
-                .drafts
-                .lock()
-                .unwrap()
-                .push((sid.clone(), args.clone()));
+            counters.drafts.lock().unwrap().push((sid.clone(), args.clone()));
             state.0 = true;
             let mut payload = session_payload(&sid, &cwd, true);
             payload["session"]["traceId"] = args["sessionTraceId"].clone();

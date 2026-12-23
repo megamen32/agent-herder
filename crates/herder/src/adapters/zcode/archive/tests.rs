@@ -104,6 +104,8 @@ fn archived_list_must_contain_the_task_to_confirm_the_receipt() {
     let row = json!({"taskId":"ses_1","workspacePath":"/repo"});
     assert!(confirms(json!([row.clone()])));
     assert!(confirms(json!(["junk", row])));
+    // The index keeps the registered root, which may end with a slash.
+    assert!(confirms(json!([{"taskId":"ses_1","workspacePath":"/repo/"}])));
     assert!(!confirms(json!([])));
     assert!(!confirms(json!({"taskId":"ses_1","workspacePath":"/repo"})));
     assert!(!confirms(

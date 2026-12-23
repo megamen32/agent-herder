@@ -48,6 +48,8 @@ pub fn validate_request(
 
 pub struct SessionRequest<'a> {
     pub workspace: &'a str,
+    /// The project root exactly as registered: ZCode compares `workspacePath` with it literally.
+    pub project_root: &'a str,
     pub request_key: &'a str,
     pub title: &'a str,
     pub project_id: &'a str,
@@ -58,7 +60,7 @@ pub struct SessionRequest<'a> {
 /// The `createSession` argument object. The specification is never a prompt and never sent.
 pub fn session_args(request: &SessionRequest<'_>) -> Value {
     let mut args = json!({
-        "workspacePath": request.workspace,
+        "workspacePath": request.project_root,
         "workspaceIdentity": request.workspace,
         "workspaceKey": request.workspace,
         "projectId": request.project_id,
@@ -139,6 +141,7 @@ mod tests {
         let servers = vec![json!({"name": "gptadmin"})];
         let base = SessionRequest {
             workspace: "/w",
+            project_root: "/w/",
             request_key: "req-1",
             title: "owned",
             project_id: "project-1",
@@ -147,6 +150,9 @@ mod tests {
         };
         let plain_args = session_args(&base);
         assert_eq!(plain_args["projectId"], "project-1");
+        assert_eq!(plain_args["workspacePath"], "/w/");
+        assert_eq!(plain_args["workspaceIdentity"], "/w");
+        assert_eq!(plain_args["workspaceKey"], "/w");
         assert_eq!(plain_args["persistence"], "deferred");
         assert_eq!(plain_args["mode"], "build");
         assert_eq!(plain_args["sessionTraceId"], "req-1");
