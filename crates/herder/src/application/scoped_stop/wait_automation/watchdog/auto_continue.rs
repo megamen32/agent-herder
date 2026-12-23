@@ -391,7 +391,16 @@ pub(super) fn admit(
             finished_readiness(plan, policy::callback_text(answer, &s.auto), idle_only),
         );
     }
+    // One continuation per turn: a second one waits for the deadline after the last (saved with the state).
+    let (plan, history) = if plan == Plan::Continue && !policy::spaced(turn.now, s.auto.sent_at) {
+        (Plan::Wait, s.auto.clone())
+    } else {
+        (plan, history)
+    };
     let asked = std::mem::replace(&mut s.auto, history).asked;
+    if plan == Plan::Continue {
+        s.auto.sent_at = turn.now;
+    }
     s.due = turn
         .now
         .saturating_add(policy::delay(true, plan == Plan::Continue, turn.interval));
