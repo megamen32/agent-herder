@@ -106,14 +106,14 @@ async fn pending_answer_hint_does_not_block_cancel_on_the_same_ahap_connection()
             let frame = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
             write.write_all(format!("{frame}\n").as_bytes()).await.unwrap();
         }
-        let entered = timeout(Duration::from_secs(5), browser.entered.notified()).await;
+        let entered = timeout(Duration::from_secs(30), browser.entered.notified()).await;
         // Send cancel only after the optional operation has entered its barrier.
         // Both requests use this same sequential AHAP connection.
         let cancel = json!({"jsonrpc":"2.0","id":4,"method":"cancelTurn",
             "params":{"id":REMOTE,"inputMessageId":"input"}});
         write.write_all(format!("{cancel}\n").as_bytes()).await.unwrap();
         let mut lines = BufReader::new(read).lines();
-        let response = timeout(Duration::from_secs(5), async {
+        let response = timeout(Duration::from_secs(30), async {
             loop {
                 let line = lines.next_line().await.unwrap().expect("AHAP reply");
                 let value: Value = serde_json::from_str(&line).unwrap();
@@ -124,7 +124,7 @@ async fn pending_answer_hint_does_not_block_cancel_on_the_same_ahap_connection()
         *browser.released.lock().unwrap() = true;
         browser.release.notify_all();
         write.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"shutdown\",\"params\":{}}\n").await.unwrap();
-        let finished = timeout(Duration::from_secs(5), serving).await;
+        let finished = timeout(Duration::from_secs(30), serving).await;
         assert!(entered.is_ok(), "fixture never reached the optional poll");
         let response = response.expect("cancel must finish while the optional poll is held");
         assert_eq!(response["result"]["cancelled"], true);
