@@ -259,6 +259,10 @@ pub(super) fn typed_failure(error: &Value) -> Option<RecoveryFailure> {
         ("provider.internal" | "provider.error" | "system.error", Some(500..=599))
         | ("provider.timeout", Some(408 | 504))
         | ("provider.rate-limit", Some(429)) => Some(RecoveryFailure::Retryable),
+        ("provider.auth", _) => Some(RecoveryFailure::Refused),
+        (kind, status) if kind != "provider.rate-limit" && refused_status(status) => {
+            Some(RecoveryFailure::Refused)
+        }
         // Error type is optional in the pinned protocol. This function is
         // called only after matching native terminal failed frames were proved.
         ("", _) if error.get("type").is_none() => Some(RecoveryFailure::Retryable),

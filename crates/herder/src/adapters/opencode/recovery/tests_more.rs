@@ -228,6 +228,27 @@ fn unknown_but_native_terminal_failures_are_retryable_once_on_the_saved_route() 
 }
 
 #[test]
+fn a_refused_account_or_model_is_not_a_passing_failure() {
+    use RecoveryFailure::{Refused, Retryable};
+    for (error, expected) in [
+        // Stored by OpenCode on 23 December.
+        (
+            json!({"type":"provider.auth","status":401,
+                   "message":"OpenAI account pool has no usable account credential"}),
+            Some(Refused),
+        ),
+        (json!({"type":"provider.auth"}), Some(Refused)),
+        (json!({"type":"provider.unknown","status":404}), Some(Refused)),
+        (json!({"status":403}), Some(Refused)),
+        (json!({"type":"provider.unknown","status":400}), Some(Retryable)),
+        (json!({"type":"provider.internal","status":503}), Some(Retryable)),
+        (json!({"type":"provider.rate-limit","status":403}), Some(Retryable)),
+    ] {
+        assert_eq!(typed_failure(&error), expected, "{error}");
+    }
+}
+
+#[test]
 fn partial_native_answer_with_normalized_timing_and_snapshot_is_recoverable() {
     let error = json!({"message":"provider disconnected after streaming"});
     let mut history = failed_history(error);

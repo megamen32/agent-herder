@@ -340,6 +340,72 @@ fn native_opencode_owner_leaves_a_failing_session_alone_after_its_last_work_ages
     }
 }
 
+/// One start of the owner: it scans at once, then has a second to send. Returns all sends so far.
+fn sends_after_owner_start(f: &Fixture) -> usize {
+    use std::{
+        thread,
+        time::{Duration, Instant},
+    };
+    let _ = fs::remove_file(f.root.join("history-read"));
+    let mut owner = launch_recovery_owner(f);
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while !f.root.join("history-read").exists() {
+        assert!(
+            owner.try_wait().unwrap().is_none() && Instant::now() < deadline,
+            "{}",
+            fs::read_to_string(f.root.join("owner-stderr.log")).unwrap_or_default()
+        );
+        thread::sleep(Duration::from_millis(30));
+    }
+    thread::sleep(Duration::from_millis(1500));
+    drop(owner.stdin.take());
+    assert!(owner.wait().unwrap().success());
+    fs::read_to_string(f.root.join("native-sends"))
+        .unwrap_or_default()
+        .lines()
+        .count()
+}
+
+#[test]
+fn native_opencode_owner_gives_up_on_a_session_that_keeps_failing() {
+    let f = Fixture::new();
+    // The body OpenCode stored on 23 December, when herder sent four recoveries in 90 seconds.
+    let no_account = r#"{"type":"provider.auth","status":401,
+        "message":"OpenAI account pool has no usable account credential"}"#;
+    fs::write(f.root.join("keeps-failing"), no_account).unwrap();
+    let _server = start_opencode_recovery(&f);
+    fs::write(f.root.join("activation"), "true").unwrap();
+    assert_eq!(sends_after_owner_start(&f), 0, "no login: nothing to repeat");
+
+    let outage = r#"{"type":"provider.internal","status":503}"#;
+    fs::write(f.root.join("keeps-failing"), outage).unwrap();
+    assert_eq!(sends_after_owner_start(&f), 1);
+    assert_eq!(sends_after_owner_start(&f), 1, "the second attempt waits");
+    let db = Connection::open(&f.db).unwrap();
+    db.create_scalar_function(
+        "herder_writer_version",
+        0,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |_| Ok(3),
+    )
+    .unwrap();
+    for expected in [2, 3, 3] {
+        db.execute(
+            "UPDATE intents SET created_at=strftime('%Y-%m-%dT%H:%M:%SZ', created_at, '-15 minutes')
+             WHERE request_key GLOB 'opencode-recovery:*'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(sends_after_owner_start(&f), expected);
+    }
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    fs::write(f.root.join("human-returned"), now.to_string()).unwrap();
+    assert_eq!(sends_after_owner_start(&f), 4, "a person starts a new count");
+}
+
 #[test]
 fn native_opencode_owner_discovers_and_recovers_an_unregistered_session_once() {
     use std::{
