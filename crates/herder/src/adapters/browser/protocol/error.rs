@@ -10,6 +10,8 @@ pub(in crate::adapters::browser) enum RpcError {
     Identity,
     Missing,
     RateLimited(Option<u64>),
+    /// Our own pause of a read (not a provider answer): the code that names it and the wait in ms.
+    Paused(&'static str, u64),
     Unavailable,
     TabLimit([u32; 8]),
     /// Fail open at the tab cap: the owner decides instead of a refusal.
@@ -24,7 +26,7 @@ impl RpcError {
             Self::Protocol => (-32600, "invalid request or adapter initialization sequence"),
             Self::Unsupported => (-32601, "method is not supported by this browser adapter"),
             Self::Invalid => (-32602, "invalid browser adapter parameters"),
-            Self::Identity | Self::Missing | Self::RateLimited(_) => return super::methods::read_error(self, id),
+            Self::Identity | Self::Missing | Self::RateLimited(_) | Self::Paused(..) => return super::methods::read_error(self, id),
             Self::Unavailable => (-32000, "scoped browser operation unavailable"),
             Self::TabLimit(ids) => return json!({"jsonrpc":"2.0","id":id,"error":crate::adapters::ahap::tab_limit::error(&ids[..ids.partition_point(|id| *id != 0)])}),
             Self::TabAsk => return json!({"jsonrpc":"2.0","id":id,"error":crate::adapters::ahap::tab_limit::ask(&Value::Null)}),
