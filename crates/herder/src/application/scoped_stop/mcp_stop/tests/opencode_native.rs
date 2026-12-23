@@ -181,3 +181,37 @@ where
     .await
     .unwrap()
 }
+
+/// Another operation holds the shared gate when a human stops the session: the stop waits for it. A refusal
+/// here would leave the agent working after "stop".
+#[tokio::test]
+async fn a_stop_waits_for_a_busy_gate_instead_of_refusing() {
+    let f = Fixture::new("opencode");
+    f.input("delivery", "owner", Some("turn-id"), true);
+    let grants = [Action::Read, Action::Write]
+        .map(|action| Grant {
+            principal: PrincipalId("owner".into()),
+            resource: PrivateResource::Session(SessionRef("s".into())),
+            action,
+        })
+        .to_vec();
+    let authority = ScopedAuthority::new(f.dir.join("state.db"), f.dir.join("gate"), "authority".into()).unwrap();
+    let control = Arc::new(AckInterrupt(AtomicUsize::new(0)));
+    let app = ScopedStopApplication::new_with_interrupt(authority, f.address.instance.clone(), grants, control.clone());
+
+    let gate = f.dir.join("gate");
+    let meta = fs::metadata(&gate).unwrap();
+    let busy = acquire_pinned(&gate, meta.dev(), meta.ino()).unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        drop(busy);
+    });
+    let stopped = stop(&app, "owner", "stop-while-busy").await;
+    release.join().unwrap();
+
+    assert_eq!(
+        stopped,
+        json!({"session_ref":"s","hold":"active","native_interrupt":"acknowledged","effect":"confirmed"})
+    );
+    assert_eq!(control.0.load(Ordering::SeqCst), 1);
+}

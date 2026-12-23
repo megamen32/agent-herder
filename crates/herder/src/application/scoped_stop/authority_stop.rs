@@ -154,7 +154,8 @@ impl ScopedAuthority {
         require_exact: bool,
     ) -> Result<Option<NativeInterruptBinding>, GateError> {
         let (address, _) = self.resolve_session_read(identity, grants, session, instance)?;
-        let (_gate, writer) = self.lock()?;
+        // A stop waits for a busy gate, as `stop` does: a refusal would leave the agent working.
+        let (_gate, writer) = self.lock_wait()?;
         let principal = match identity.caller() {
             Caller::Principal(principal) => principal.id.0.clone(),
             _ => return Err(GateError::Invalid),
