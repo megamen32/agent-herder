@@ -47,6 +47,7 @@ impl ChannelStore {
         file.read_to_string(&mut secret)?;
         if secret.trim().is_empty() {
             append(&mut file, fresh)?;
+            reach_disk(&file)?;
             return Ok(fresh.into());
         }
         Ok(secret.trim().into())
@@ -95,6 +96,9 @@ impl ChannelStore {
     /// Locks the file, folds it, lets `decide` choose a line and appends it.
     /// The file is created only when there is something to write; `decide`
     /// may run twice (once on the empty channel to find that out).
+    /// The line is readable when this returns, but it is not waited for on
+    /// the disk: a crash of herder loses nothing, a power cut may lose the
+    /// last seconds. Waiting here held the topic lock for minutes.
     pub fn transact<R>(
         &self,
         path: &Path,
@@ -145,9 +149,18 @@ fn append(file: &mut fs::File, line: &str) -> io::Result<()> {
     let mut bytes = Vec::with_capacity(line.len() + 1);
     bytes.extend_from_slice(line.as_bytes());
     bytes.push(b'\n');
-    file.write_all(&bytes)?;
+    file.write_all(&bytes)
+}
+
+/// Waits until the file is on the disk: on a saturated disk that takes minutes.
+fn reach_disk(file: &fs::File) -> io::Result<()> {
+    #[cfg(test)]
+    WAITED.with(|waited| waited.set(waited.get() + 1));
     file.sync_data()
 }
+
+#[cfg(test)]
+thread_local!(pub(crate) static WAITED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
 
 /// Holds `flock` on a descriptor that outlives it (the file is dropped
 /// after the lock, which also releases it if unlock were skipped).

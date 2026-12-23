@@ -211,3 +211,30 @@ fn the_sender_learns_who_will_be_woken() {
     };
     assert_eq!(woken_by(&channel, &post), ["b"]);
 }
+
+/// A saturated disk holds one fsync for minutes (seen live: goal_set wrote its line in 3 s and answered after
+/// 106 s, with the topic locked). The line is readable at once, so the caller does not wait for the disk.
+#[test]
+fn a_letter_a_goal_and_a_record_do_not_wait_for_the_disk() {
+    use crate::application::coordination::channel_store::WAITED;
+    let directory = tempfile::tempdir().unwrap();
+    let store = ChannelStore::new(directory.path());
+    let waited = |name: &str, args: serde_json::Value| {
+        let before = WAITED.get();
+        call(&store, name, args, &ctx(name)).unwrap();
+        WAITED.get() - before
+    };
+    let calls = [
+        ("mailbox_post", json!({"topic":"t","me":"a","text":"письмо"})),
+        ("goal_set", json!({"topic":"t","me":"a","text":"цель"})),
+        ("project_memory_write", json!({"topic":"t","me":"a","kind":"fact","text":"факт","check":"true"})),
+    ];
+    for (name, args) in calls {
+        assert_eq!(waited(name, args), 0, "{name}");
+    }
+    assert_eq!(std::fs::read_to_string(store.topic_path("t").unwrap()).unwrap().lines().count(), 3);
+    // The secret is made once, and every topic link is derived from it: it waits.
+    let before = WAITED.get();
+    store.link_secret("secret").unwrap();
+    assert_eq!(WAITED.get() - before, 1);
+}
