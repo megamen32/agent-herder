@@ -392,6 +392,11 @@ pub(super) fn admit(
         );
     }
     let asked = std::mem::replace(&mut s.auto, history).asked;
+    // The time of the continuation decided on a read answer: the blind path (no answer to tell turns apart) waits for the
+    // deadline after it. The read path needs no spacing: a new answer is a new turn, a repeated one is stopped by `plan`.
+    if plan == Plan::Continue {
+        s.auto.sent_at = turn.now;
+    }
     s.due = turn
         .now
         .saturating_add(policy::delay(true, plan == Plan::Continue, turn.interval));

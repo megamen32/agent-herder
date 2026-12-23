@@ -14,6 +14,15 @@ pub const DEFAULT_MAX_CONTINUES: u32 = 20;
 pub const MAX_STALLED: u32 = 3;
 /// Seconds between checks of a turn that may still finish, and of a settled one.
 pub const POLL: u64 = 10;
+/// The least time between two continuations decided for a session whose page cannot be read (the blind path has no answer
+/// to tell one turn from the next): a send waits for this deadline (live 23.12: four continuations ten seconds apart into one
+/// chat after a restart).
+pub const MIN_BETWEEN: u64 = 180;
+
+/// Pure: a continuation may be decided now, given when the last one was (0: never).
+pub fn spaced(now: u64, sent_at: u64) -> bool {
+    sent_at == 0 || now.saturating_sub(sent_at) >= MIN_BETWEEN
+}
 pub const SETTLED: u64 = 60;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,6 +109,8 @@ pub struct History {
     pub order: i64,
     /// When the current run of checks without a page snapshot began; 0 when there is none.
     pub blind_since: u64,
+    /// When the watchdog last decided a continuation (0: none). Saved with the state, so it holds across a restart.
+    pub sent_at: u64,
     /// Text of the answer continued from, for the parent when the reply only asks what to continue.
     pub finished: Option<String>,
 }
@@ -511,3 +522,35 @@ mod tests;
 
 #[cfg(test)]
 mod repeat_tests;
+
+#[cfg(test)]
+mod spacing_tests {
+    use super::*;
+
+    #[test]
+    fn table_a_continuation_waits_for_the_deadline_after_the_last_one() {
+        for (now, sent, expected) in [(1_000, 0, true), (1_000, 1_000, false), (1_000 + MIN_BETWEEN - 1, 1_000, false), (1_000 + MIN_BETWEEN, 1_000, true), (500, 1_000, false)] {
+            assert_eq!(spaced(now, sent), expected, "{now} {sent}");
+        }
+    }
+
+    /// A restart in the middle of the wait: the state is saved and read back between the passes, four passes ten seconds apart
+    /// make one send.
+    #[test]
+    fn four_passes_ten_seconds_apart_with_a_restart_between_them_send_once() {
+        let mut history = History::default();
+        let mut sends = 0;
+        for pass in 0..4u64 {
+            let now = 1_000 + pass * POLL;
+            if spaced(now, history.sent_at) {
+                sends += 1;
+                history.sent_at = now;
+            }
+            // Saved with the state and read back by the next process.
+            history = serde_json::from_str(&serde_json::to_string(&history).unwrap()).unwrap();
+        }
+        assert_eq!(sends, 1);
+        // A new turn later still continues.
+        assert!(spaced(1_000 + MIN_BETWEEN + POLL, history.sent_at));
+    }
+}
