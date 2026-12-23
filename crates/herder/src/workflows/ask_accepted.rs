@@ -17,6 +17,29 @@ pub(super) enum AtTimeout {
     Complete(WorkflowCompletion),
     /// The prompt is accepted and the chat stood still without any answer: say so, and do not send again.
     NoAnswer(String),
+    /// An answer is there but the turn is still running: keep waiting, with no probe (activity keeps the wait alive).
+    Wait,
+}
+
+/// How long an answer must stay unchanged, with the turn known not to run, before it is taken as final: two reads
+/// of the chat a short pause apart, not two idle intervals.
+pub(super) const QUIET_MS: u64 = 25_000;
+
+fn answer_of(dispatch: &Value) -> Option<&str> {
+    dispatch["last_assistant"].as_str().map(str::trim).filter(|text| !text.is_empty())
+}
+
+fn stable_completion(text: &str) -> WorkflowCompletion {
+    WorkflowCompletion { message_id: format!("stable:{}", digest(text.as_bytes())), text: text.to_owned() }
+}
+
+/// Pure: the answer of an accepted prompt of a child on another owner that stopped changing while the turn is known
+/// not to run (`busy == Some(false)`): taken as final after `QUIET_MS`, with no probe and no wait for the idle timeout.
+pub(super) fn when_quiet(dispatch: &Value, busy: Option<bool>, now_ms: u64) -> Option<WorkflowCompletion> {
+    let changed_at = dispatch["last_activity_at"].as_u64().or_else(|| dispatch["dispatched_at"].as_u64())?;
+    (dispatch["remote"] == true && busy == Some(false) && prompt_accepted(dispatch) && now_ms.saturating_sub(changed_at) >= QUIET_MS)
+        .then(|| answer_of(dispatch).map(stable_completion))
+        .flatten()
 }
 
 /// Pure: the prompt was accepted by the child (its receipt is known) and the turn did not end in a failure.
@@ -46,19 +69,24 @@ pub(super) fn may_resend(dispatch: Option<&Value>) -> bool {
 /// Pure: the decision at an idle timeout. `error` is what `ask_timeout` says. The first idle timeout of a turn is
 /// answered by the status probe in the same turn (it is not the prompt again); only when the chat is still silent
 /// after the probe (`idle_probe`) the ask ends by what the chat holds.
-pub(super) fn at_timeout(dispatch: &Value, error: Option<&str>) -> AtTimeout {
+pub(super) fn at_timeout(dispatch: &Value, error: Option<&str>, busy: Option<bool>) -> AtTimeout {
     let Some(error) = error.filter(|error| error.starts_with("idle timeout")) else { return AtTimeout::Continue };
     if delivery_uncertain(dispatch) {
         return AtTimeout::NoAnswer(format!("prompt delivery outcome unknown, not sent again: {error}"));
     }
-    if dispatch["idle_probe"] != true || !prompt_accepted(dispatch) {
+    if !prompt_accepted(dispatch) {
         return AtTimeout::Continue;
     }
-    match dispatch["last_assistant"].as_str().map(str::trim).filter(|text| !text.is_empty()) {
-        Some(text) => AtTimeout::Complete(WorkflowCompletion {
-            message_id: format!("stable:{}", digest(text.as_bytes())),
-            text: text.to_owned(),
-        }),
+    // A child on another owner that already answered is not nudged: a running turn is waited for, any other state
+    // ends the ask by that answer.
+    if dispatch["remote"] == true && let Some(text) = answer_of(dispatch) {
+        return if busy == Some(true) { AtTimeout::Wait } else { AtTimeout::Complete(stable_completion(text)) };
+    }
+    if dispatch["idle_probe"] != true {
+        return AtTimeout::Continue;
+    }
+    match answer_of(dispatch) {
+        Some(text) => AtTimeout::Complete(stable_completion(text)),
         None => AtTimeout::NoAnswer(format!("prompt accepted, no answer: {error}")),
     }
 }
@@ -69,27 +97,58 @@ mod tests {
     use serde_json::json;
 
     fn accepted() -> Value {
-        json!({"dispatched": true, "idle_probe": true, "turn_id": "ahap-receipt:v1:{\"kind\":\"message\",\"native_id\":\"58a08dd2\"}", "last_assistant": "ЛИМОН-1367"})
+        json!({"dispatched": true, "remote": true, "last_activity_at": 1_000_000u64,
+            "turn_id": "ahap-receipt:v1:{\"kind\":\"message\",\"native_id\":\"58a08dd2\"}", "last_assistant": "ЯБЛОКО-341"})
     }
     const IDLE: &str = "idle timeout: no child activity for 280000 ms";
 
-    #[test]
-    fn table_an_accepted_prompt_is_read_on_or_ended_never_sent_again() {
-        let no_answer = |dispatch: Value| AtTimeout::NoAnswer(format!("prompt accepted, no answer: {IDLE}")).eq(&at_timeout(&dispatch, Some(IDLE)));
-        // The recorded state of job-3d25c7a2 (23.12): accepted, answered, idle timeout.
-        match at_timeout(&accepted(), Some(IDLE)) {
-            AtTimeout::Complete(done) => assert_eq!(done.text, "ЛИМОН-1367"),
+    fn completed(decision: AtTimeout) -> String {
+        match decision {
+            AtTimeout::Complete(done) => done.text,
             other => panic!("{other:?}"),
         }
-        // Accepted, nothing said: an error, not a second delivery.
+    }
+
+    #[test]
+    fn table_an_answer_that_stopped_changing_ends_the_ask_without_a_probe() {
+        let now = 1_000_000 + QUIET_MS;
+        // The job of 23.12: accepted, answered, the turn known not to run, silent for the quiet interval.
+        assert_eq!(when_quiet(&accepted(), Some(false), now).map(|done| done.text), Some("ЯБЛОКО-341".to_owned()));
+        // Not yet quiet, a running turn, a turn that says nothing (a chat with no tab): wait for the idle timeout.
+        assert!(when_quiet(&accepted(), Some(false), now - 1).is_none());
+        assert!(when_quiet(&accepted(), Some(true), now).is_none());
+        assert!(when_quiet(&accepted(), None, now).is_none());
+        // A child that is not on another owner (a local codex) keeps its probe; no receipt, no answer: nothing to end.
+        let mut local = accepted();
+        local["remote"] = json!(false);
+        let mut lost = accepted();
+        lost["turn_id"] = Value::Null;
+        let mut silent = accepted();
+        silent["last_assistant"] = json!("  ");
+        for dispatch in [local, lost, silent] {
+            assert!(when_quiet(&dispatch, Some(false), now).is_none(), "{dispatch}");
+        }
+    }
+
+    #[test]
+    fn table_at_the_idle_timeout_an_answer_is_waited_for_or_taken_never_nudged() {
+        // Answer there, turn not known to run or known idle: taken at once (no probe).
+        assert_eq!(completed(at_timeout(&accepted(), Some(IDLE), None)), "ЯБЛОКО-341");
+        assert_eq!(completed(at_timeout(&accepted(), Some(IDLE), Some(false))), "ЯБЛОКО-341");
+        // A turn that runs is waited for, with no probe either.
+        assert_eq!(at_timeout(&accepted(), Some(IDLE), Some(true)), AtTimeout::Wait);
+        // Nothing answered yet: the probe goes first (Continue), and only a silent chat after it is an error.
         let mut silent = accepted();
         silent["last_assistant"] = Value::Null;
-        assert!(no_answer(silent.clone()));
-        silent["last_assistant"] = json!("   ");
-        assert!(no_answer(silent));
-        // Sent with an unknown outcome: ended with an error that says so, whatever the idle probe did.
-        let unknown = json!({"dispatched": true, "awaiting_receipt": true, "turn_id": null, "last_assistant": "an older turn's answer"});
-        assert!(matches!(at_timeout(&unknown, Some(IDLE)), AtTimeout::NoAnswer(error) if error.contains("outcome unknown")));
+        assert_eq!(at_timeout(&silent, Some(IDLE), None), AtTimeout::Continue);
+        silent["idle_probe"] = json!(true);
+        assert!(matches!(at_timeout(&silent, Some(IDLE), None), AtTimeout::NoAnswer(error) if error.contains("no answer")));
+        // A child that is not on another owner keeps the probe even with text (its text may be a commentary).
+        let mut local = accepted();
+        local["remote"] = json!(false);
+        assert_eq!(at_timeout(&local, Some(IDLE), None), AtTimeout::Continue);
+        local["idle_probe"] = json!(true);
+        assert_eq!(completed(at_timeout(&local, Some(IDLE), None)), "ЯБЛОКО-341");
         // Not decided here: no receipt, a failed turn, no dispatch, a wall clock, no timeout at all.
         let mut lost = accepted();
         lost["turn_id"] = Value::Null;
@@ -97,19 +156,21 @@ mod tests {
         failed["terminal_turn"] = json!(true);
         let mut undispatched = accepted();
         undispatched["dispatched"] = json!(false);
-        // The first idle timeout is the probe's: the status nudge goes first, nothing is decided yet.
-        let mut unprobed = accepted();
-        unprobed["idle_probe"] = json!(false);
         for (dispatch, error) in [
             (lost, Some(IDLE)),
             (failed, Some(IDLE)),
             (undispatched, Some(IDLE)),
-            (unprobed, Some(IDLE)),
             (accepted(), Some("wall clock: 600000 ms")),
             (accepted(), None),
         ] {
-            assert_eq!(at_timeout(&dispatch, error), AtTimeout::Continue, "{dispatch} {error:?}");
+            assert_eq!(at_timeout(&dispatch, error, None), AtTimeout::Continue, "{dispatch} {error:?}");
         }
+    }
+
+    #[test]
+    fn a_prompt_sent_with_an_unknown_outcome_is_not_sent_again() {
+        let unknown = json!({"dispatched": true, "awaiting_receipt": true, "turn_id": null, "last_assistant": "an older turn's answer"});
+        assert!(matches!(at_timeout(&unknown, Some(IDLE), None), AtTimeout::NoAnswer(error) if error.contains("outcome unknown")));
     }
 
     #[test]
@@ -124,7 +185,6 @@ mod tests {
             (Some(failed), true),
             (Some(lost), true),
             (Some(json!({"dispatched": false})), true),
-            // Sent, outcome unknown (a receipt is awaited): it may be in the chat, so it is not sent again.
             (Some(json!({"dispatched": true, "awaiting_receipt": true, "turn_id": null})), false),
             (Some(json!({"dispatched": true, "awaiting_receipt": true, "turn_id": "", "terminal_turn": true})), true),
             (Some(json!({"dispatched": true, "awaiting_receipt": false, "turn_id": null})), true),
