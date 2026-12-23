@@ -12,6 +12,10 @@ impl PageConnection {
                 mut lease,
                 ..
             } => {
+                // A turn is running in this tab: its lease is kept (events of the page script need it), the hold ends it.
+                if hold::is_held(&browser_id, tab) {
+                    return;
+                }
                 if renew_lease(&mcp, &browser_id, &session_id, tab, &mut lease)
                     .await
                     .is_ok()

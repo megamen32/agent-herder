@@ -186,6 +186,7 @@ async fn queue_wire_cas_and_receipt_after_consumption() {
     };
     let transport = Subscription::attach(conn, json!({"workspaceKey":"/fixture"}), "session")
         .await
+        .map_err(|(_, error)| error)
         .unwrap();
     let mut sub = QueueSubscription::subscribe(transport).await.unwrap();
     assert_eq!(sub.state().base_revision, 7);

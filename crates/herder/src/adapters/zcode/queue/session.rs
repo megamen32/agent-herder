@@ -164,7 +164,7 @@ impl QueueSubscription {
 
 /// Native snapshot as the JSON frame shape: session, revision, queue (items and auto-drain)
 /// and control, where the untyped control fields are kept verbatim from the frame.
-fn snapshot_json(snapshot: &Snapshot) -> Value {
+pub(super) fn snapshot_json(snapshot: &Snapshot) -> Value {
     let mut control = match &snapshot.control.extra {
         Value::Object(fields) => fields.clone(),
         _ => serde_json::Map::new(),

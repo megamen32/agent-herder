@@ -229,3 +229,51 @@ test('a list through the bridge shows the sidebar the page holds and never asks 
   assert.deepEqual([none.lists, none.error], [0, 'cache_miss'], 'nothing the page holds: a miss, no request');
 });
 
+// What our own code asks of the site, counted apart from the page's own requests: the account of an operation comes from
+// the document (every operation), and a request of ours is made only when an operation really needs one and the gate allows it.
+async function runNative(operation, request, {dataset = {themeAccountId:'A', themeUserId:'u'}} = {}) {
+  const hashOf = value => createHash('sha256').update(value).digest('hex');
+  const own = [];
+  const context = vm.createContext({crypto:webcrypto,TextEncoder,TextDecoder,URL,performance,setTimeout,clearTimeout,
+    location:{origin:'https://chatgpt.com',pathname:'/c/abc',href:'https://chatgpt.com/c/abc',search:'',hash:''},
+    document:{documentElement:{dataset},querySelector:()=>null,querySelectorAll:()=>[]},
+    fetch:async url => {
+      own.push(new URL(String(url), 'https://chatgpt.com').pathname);
+      if (String(url).includes('/api/auth/session')) return Response.json({account:{id:'A'},user:{id:'u'},accessToken:'t'});
+      return Response.json({conversation_id:'abc', mapping:{}, current_node:null});
+    }});
+  vm.runInContext('globalThis.window=globalThis',context);
+  context[Symbol.for('agent-herder.chatgpt.identity-epoch')] = {key:'A\nu', since:0};
+  const native = vm.runInContext(`(${await readFile(new URL('native.js',import.meta.url),'utf8')})`, context);
+  const result = await native(operation, {scope:hashOf('A'), ...request});
+  return {result, own};
+}
+
+test('no operation asks the site for the account: the document names it', async () => {
+  for (const op of ['baseline', 'fill', 'click', 'receipt', 'list', 'read', 'activity']) {
+    const {result, own} = await runNative(async (_, {sameAccount}) => sameAccount(), {op, id:op === 'baseline' ? null : 'abc'});
+    assert.equal(result.value, true, op);
+    assert.deepEqual(own, [], `${op}: no request of ours`);
+  }
+});
+
+test('a request of ours is made only when needed, and the token is fetched then, once', async () => {
+  const {result, own} = await runNative(async (_, {conversation}) => conversation('abc', 1), {op:'read', id:'abc'});
+  assert.equal(result.error, undefined, JSON.stringify(result));
+  assert.deepEqual(own, ['/api/auth/session', '/backend-api/conversations/abc'], 'the token for the request, then the request');
+});
+
+test('a closed gate stops every request of ours, for any operation', async () => {
+  for (const op of ['baseline', 'read', 'list', 'receipt']) {
+    const {result, own} = await runNative(async (_, {conversation}) => conversation('abc', 1), {op, id:'abc', gateDenied:true});
+    assert.equal(result.error, 'cache_miss', op);
+    assert.deepEqual(own, [], `${op}: nothing was asked`);
+  }
+});
+
+test('a page that does not name its account still asks the site, as before', async () => {
+  const {result, own} = await runNative(async (_, {sameAccount}) => sameAccount(), {op:'click', id:'abc'}, {dataset:{}});
+  assert.equal(result.value, true);
+  assert.deepEqual(own, ['/api/auth/session', '/api/auth/session'], 'once for the account, once for the check, as before');
+});
+

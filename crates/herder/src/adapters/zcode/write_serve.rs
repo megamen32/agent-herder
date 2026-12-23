@@ -7,15 +7,18 @@
 //! The hold is read from the human-stop store on every check; a store that cannot be
 //! read refuses the send with its reason.
 use super::ahap_config::Config;
+use super::cold_continuation::{self, Probe};
+use super::cold_handoff::send::Settled;
+use super::cold_handoff::{self, Handoff, plan::Verdict};
 use super::human_stop::{self, Hold};
 use super::connection::queue::QueueSubscription;
-use super::connection::queue::delivery::{Crash, Drafts, Writer, hash, key};
-use super::connection::{ZcodeConnection, ZcodeInstance};
+use super::connection::queue::delivery::{Crash, Drafts, Writer, cold_key, hash, key};
+use super::connection::{ZcodeConnection, ZcodeConnectionError, ZcodeInstance};
 use super::create::ZcodeCreateTransport;
 use super::send_sync::{self, Gate, Outcome};
-use super::write_route::{self, Plan, Reject, Settle};
+use super::write_route::{self, Live, Plan, Reject, Residency, Settle};
 use crate::adapters::ahap_dispatch::{Call, Fault};
-use crate::application::adapter_lease::{Journal, Store};
+use crate::application::adapter_lease::{Journal, Step, Store};
 use serde_json::{Value, json};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -47,6 +50,15 @@ const NO_WRITER_CONTRACT: &str =
 const STORE_UNREADABLE: &str = "AHAP_ZCODE_STATE_DIR is not an existing directory";
 const HOLD_UNWIRED: &str =
     "human-stop hold source is not wired to this process: writes disabled";
+const COLD_ENVELOPE: &str =
+    "ZCode запрос не проходит проверку конверта холодной отправки: команда не отправлена.";
+const UNFENCED: &str =
+    "ZCode журнал изменился во время проверки: команда не отправлена.";
+
+/// The cold Queue handoff is wired in this process (`cold_handoff::send`). The observer
+/// advertises the cold read, and `nativeAutomaticContinuation`, only together with it.
+pub const COLD_WIRED: bool = true;
+
 
 type Reply = Result<Value, Fault>;
 
@@ -83,6 +95,18 @@ fn refused(reason: &str) -> Fault {
     Fault {
         data: Some(json!({"reason": reason})),
         ..DENIED
+    }
+}
+
+/// A cold handoff verdict as the AHAP fault: a refusal is not submitted, an unknown outcome
+/// is UNKNOWN and must not be retried.
+fn verdict_fault(verdict: Verdict) -> Fault {
+    match verdict {
+        Verdict::Refused(reason) => refused(&reason),
+        Verdict::Unknown(reason) => Fault {
+            data: Some(json!({"reason": reason})),
+            ..UNKNOWN
+        },
     }
 }
 
@@ -174,27 +198,100 @@ impl Writes {
         let session = call.params.id.clone().unwrap_or_default();
         // A stopped chat costs no native read: the route refuses it on `held` alone.
         let held = self.held(&session)?;
-        let permission = if held {
-            None
+        let live = if held {
+            Live::Ready(None)
         } else {
-            rt.block_on(self.permission(&session))?
+            rt.block_on(self.live(&session))
         };
-        match write_route::plan(&options, held, permission.as_deref()).map_err(reject)? {
-            Plan::Writer => {
-                call.params.options = Some(options);
-                self.with_writer(|writer| writer.invoke(rt, drafts, &call))
-            }
-            Plan::Sync {
-                input,
-                content,
-                command,
-            } => {
-                let gate = Gate {
-                    held,
-                    permission: permission.as_deref(),
-                };
-                self.sync(rt, &journal, &session, &gate, &input, &command, &content)
-            }
+        let (load, permission) = live.split();
+        let plan = write_route::plan(&options, held, permission.as_deref()).map_err(reject)?;
+        match write_route::residency(load, COLD_WIRED, &plan) {
+            Residency::Refused(reason) => Err(refused(reason)),
+            Residency::ColdHandoff => self.cold(rt, &journal, &session, &options),
+            Residency::Live => match plan {
+                Plan::Writer => {
+                    call.params.options = Some(options);
+                    self.with_writer(|writer| writer.invoke(rt, drafts, &call))
+                }
+                Plan::Sync {
+                    input,
+                    content,
+                    command,
+                } => {
+                    let gate = Gate {
+                        held,
+                        permission: permission.as_deref(),
+                    };
+                    self.sync(rt, &journal, &session, &gate, &input, &command, &content)
+                }
+            },
+        }
+    }
+
+    /// Cold Queue handoff, fenced. The send is recorded under the request's envelope key before
+    /// the session is restored, so a closed journal costs no lifecycle call. A proven refusal
+    /// before the boundary clears the mark; an unknown outcome stays pending.
+    fn cold(&self, rt: &Runtime, journal: &Journal, session: &str, options: &Value) -> Reply {
+        let input = options["inputId"].as_str().unwrap_or_default();
+        if cold_handoff::send::repeats(&journal.sessions, input) {
+            return Err(refused(write_route::REPEATED_INPUT));
+        }
+        cold_handoff::send::gate(
+            journal.owner,
+            journal.generation,
+            journal.phase,
+            journal.pending.as_deref(),
+            self.generation,
+        )
+        .map_err(|reason| refused(&reason))?;
+        let mark = cold_key(options, session, &self.cwd).ok_or_else(|| refused(COLD_ENVELOPE))?;
+        let mut outcome = None;
+        let fenced = self.store.send(journal, session, &mark, || {
+            let result = self.cold_attempt(rt, journal, session, options);
+            let receipt = match &result {
+                Ok(reply) => Ok(reply.to_string()),
+                Err(_) => Err(io::Error::other("cold send not accepted")),
+            };
+            outcome = Some(result);
+            receipt
+        });
+        match cold_handoff::send::settle_fence(fenced.is_ok(), outcome) {
+            Settled::Accepted(reply) => Ok(reply),
+            Settled::Absent(reason) => Err(self.absent(&mark, &reason)),
+            Settled::Pending(verdict) => Err(verdict_fault(verdict)),
+            Settled::Unfenced => Err(refused(UNFENCED)),
+        }
+    }
+
+    /// The effect inside the fence: `prepare` restores the session under the lease, then the
+    /// queued write runs on that lease. Refusals before the boundary are `Verdict::Refused`.
+    fn cold_attempt(&self, rt: &Runtime, journal: &Journal, session: &str, options: &Value) -> Result<Value, Verdict> {
+        let handoff = Handoff {
+            native: &self.native,
+            instance: self.instance.clone(),
+            held: &|id: &str| self.stopped(id),
+        };
+        let prepared = rt.block_on(cold_handoff::prepare(
+            &handoff,
+            session,
+            COLD_WIRED,
+            write_route::cold_request(options),
+        ))?;
+        self.with_writer(|writer| cold_handoff::send::run(writer, rt, journal, prepared, options))
+    }
+
+    /// A proven refusal before the boundary: the mark is cleared, so the same input can be
+    /// repeated. When the clear itself fails the mark stays, and the outcome is unknown.
+    fn absent(&self, mark: &str, reason: &str) -> Fault {
+        let cleared = self.store.load().and_then(|journal| {
+            self.store
+                .reconcile(&journal, || Ok(Step::ConfirmedAbsent { input: mark.to_owned() }))
+        });
+        match cleared {
+            Ok(_) => refused(reason),
+            Err(error) => verdict_fault(Verdict::Unknown(format!(
+                "{reason} Отметку снять не удалось ({error}): повтор запрещён."
+            ))),
         }
     }
 
@@ -244,15 +341,29 @@ impl Writes {
         }
     }
 
-    /// Loaded session runtime, read fresh; the pending-permission gate is decided from it.
-    async fn permission(&self, session: &str) -> Result<Option<String>, Fault> {
-        let mut sub = QueueSubscription::open(self.instance.clone(), Path::new(&self.cwd), session)
-            .await
-            .map_err(|_| DENIED)?;
-        let loaded = sub.loaded().await;
-        sub.close().await;
-        let loaded = loaded.map_err(|_| DENIED)?;
-        Ok(send_sync::pending_permission(&loaded).map(str::to_owned))
+    /// Residency of the session, read fresh. A runtime that is not ready marks a cold session;
+    /// the pending-permission text comes from a loaded runtime. Opening the subscription on a
+    /// loaded or a not-ready session crosses no lifecycle boundary (it only reads).
+    async fn live(&self, session: &str) -> Live {
+        match QueueSubscription::open(self.instance.clone(), Path::new(&self.cwd), session).await {
+            Err(ZcodeConnectionError::RemoteRpcError(message))
+                if matches!(
+                    cold_continuation::probe_from_remote_error(&message),
+                    Probe::RuntimeNotReady
+                ) =>
+            {
+                Live::NotReady
+            }
+            Err(_) => Live::Unreadable,
+            Ok(mut sub) => {
+                let loaded = sub.loaded().await;
+                sub.close().await;
+                match loaded {
+                    Ok(loaded) => Live::Ready(send_sync::pending_permission(&loaded).map(str::to_owned)),
+                    Err(_) => Live::Unreadable,
+                }
+            }
+        }
     }
 
     async fn connect(&self) -> Result<ZcodeConnection, Fault> {
