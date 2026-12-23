@@ -92,7 +92,12 @@ impl WorkflowApplication {
                     self.settle_agent_answer(id, source, journal, call, &dispatch, answer, host)
                         .await
                 }
-                Ok(None) => self.poll_ask_timeout(id, source, journal, call, &dispatch, &host),
+                Ok(None) => match super::ask_accepted::at_timeout(&dispatch, ask_timeout(call, &dispatch).as_deref()) {
+                    // The prompt is in the child's chat: end the ask by what the chat holds, never by sending it again.
+                    super::ask_accepted::AtTimeout::Complete(answer) => self.settle_agent_answer(id, source, journal, call, &dispatch, &answer, host).await,
+                    super::ask_accepted::AtTimeout::NoAnswer(error) => self.fail_ask_with_retry(id, source, journal, call, &error, false, Some(&dispatch)),
+                    super::ask_accepted::AtTimeout::Continue => self.poll_ask_timeout(id, source, journal, call, &dispatch, &host),
+                },
                 Err(ref error) => self.fail_ask_with_retry(
                     id,
                     source,
