@@ -182,9 +182,12 @@ impl Sessions {
             .await
             .map_err(|_| BeforeSend)?;
         completed::invalidate(config, remote).map_err(|_| BeforeSend)?;
+        let sent_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
         writer.set_model(model); let (confirmed, message) = writer
             .submit(Some(remote), text, files, recovery, input)
             .await?;
+        // The tab keeps its lease while the turn runs: the events of the page script need it (see `page::hold`).
+        writer.connection().hold_for_turn(remote, sent_ms);
         if confirmed != remote || !super::super::valid_label(&message) {
             return Err(Unknown);
         }

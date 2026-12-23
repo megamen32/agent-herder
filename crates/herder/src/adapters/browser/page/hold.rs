@@ -1,0 +1,198 @@
+//! The lease of a tab stays while a turn runs. bezbrowser relays the events of a page script (`conversation`, `prompt`,
+//! `answer`, `done`) only while the tab is leased: a runner that released the tab seconds after the click saw no event
+//! of the turn (live 23.12). After a send the lease is kept until the page's own `done` for the chat, or a limit, and
+//! then released here, in the background; the send's answer does not wait for it. Operations of the runner that come
+//! meanwhile claim the tab again (the same owner gets the same lease) and their release is skipped while it is held.
+use super::*;
+use std::{collections::HashMap, sync::{Mutex, OnceLock}};
+
+/// How long a turn may keep its tab.
+pub(super) const LIMIT: Duration = Duration::from_secs(15 * 60);
+/// At most this many tabs are held at once (a profile holds a dozen tabs).
+const MAX_HELD: usize = 8;
+#[cfg(not(test))]
+const POLL: Duration = Duration::from_secs(2);
+#[cfg(test)]
+const POLL: Duration = Duration::from_millis(20);
+
+struct Held {
+    chat: String,
+    since_ms: u64,
+    deadline: Instant,
+}
+
+fn held() -> &'static Mutex<HashMap<(String, u64), Held>> {
+    static HELD: OnceLock<Mutex<HashMap<(String, u64), Held>>> = OnceLock::new();
+    HELD.get_or_init(Default::default)
+}
+
+/// Pure: what the hold of a turn does next. `done` is whether the ring has a `done` of the chat after the send.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub(super) enum Next {
+    Keep,
+    Release,
+}
+
+pub(super) fn next(done: bool, now: Instant, deadline: Instant) -> Next {
+    if done || now >= deadline { Next::Release } else { Next::Keep }
+}
+
+/// Pure: a `done` of `chat` at or after `since_ms` (the send), among the ring's events of that chat.
+pub(super) fn done_since(items: &[Value], chat: &str, since_ms: u64) -> bool {
+    items.iter().any(|event| {
+        event["name"] == "done" && event["data"]["conversationId"] == chat && event["ts"].as_u64().is_some_and(|at| at.saturating_add(2_000) >= since_ms)
+    })
+}
+
+pub(super) fn is_held(browser: &str, tab: u64) -> bool {
+    held().lock().is_ok_and(|map| map.contains_key(&(browser.to_owned(), tab)))
+}
+
+fn register(browser: &str, tab: u64, chat: &str, since_ms: u64, now: Instant) -> bool {
+    let Ok(mut map) = held().lock() else { return false };
+    map.retain(|_, hold| hold.deadline > now);
+    let key = (browser.to_owned(), tab);
+    if map.contains_key(&key) || map.len() >= MAX_HELD {
+        return false;
+    }
+    map.insert(key, Held { chat: chat.to_owned(), since_ms, deadline: now + LIMIT });
+    true
+}
+
+fn forget(browser: &str, tab: u64) {
+    if let Ok(mut map) = held().lock() {
+        map.remove(&(browser.to_owned(), tab));
+    }
+}
+
+impl PageConnection {
+    /// Keep this tab's lease until the page says the turn of `chat` (sent at `since_ms`) is done, or the limit.
+    /// Fire and forget: the caller goes on, the release happens in the background.
+    pub(crate) fn hold_for_turn(&self, chat: &str, since_ms: u64) {
+        let Self::Bezbrowser { mcp, browser_id, tab, lease, session_id, .. } = self else { return };
+        if !register(browser_id, *tab, chat, since_ms, Instant::now()) {
+            return;
+        }
+        let (mcp, browser, tab, chat, session, owner, lease_id) = (mcp.clone(), browser_id.clone(), *tab, chat.to_owned(), session_id.clone(), lease.owner.clone(), lease.id.clone());
+        tokio::spawn(async move {
+            let mut lease = BezbrowserLease { id: lease_id, owner, expires_at: Instant::now() + LEASE_TTL };
+            loop {
+                tokio::time::sleep(POLL).await;
+                let (deadline, since) = match held().lock().ok().and_then(|map| map.get(&(browser.clone(), tab)).map(|hold| (hold.deadline, hold.since_ms))) {
+                    Some(found) => found,
+                    None => return,
+                };
+                let items = ring_events(mcp.clone(), &browser, &chat).await.unwrap_or_default();
+                if next(done_since(&items, &chat, since), Instant::now(), deadline) == Next::Release {
+                    forget(&browser, tab);
+                    if renew_lease(&mcp, &browser, &session, tab, &mut lease).await.is_ok() {
+                        let _ = call_mcp_blocking(mcp.clone(), "browser_tab_release", json!({"browserId": browser, "tabId": tab, "leaseId": lease.id})).await;
+                    }
+                    return;
+                }
+                let _ = renew_lease(&mcp, &browser, &session, tab, &mut lease).await;
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CHAT: &str = "6b2b8c27-fab0-83e8-84e9-782dd4d8bd0c";
+
+    #[test]
+    fn table_a_held_turn_goes_on_until_done_or_the_limit() {
+        let now = Instant::now();
+        let later = now + Duration::from_secs(1);
+        for (done, at, expected) in [(false, now, Next::Keep), (true, now, Next::Release), (false, later + Duration::from_secs(1), Next::Release)] {
+            assert_eq!(next(done, at, later), expected);
+        }
+    }
+
+    #[test]
+    fn only_a_done_of_this_chat_after_the_send_ends_the_hold() {
+        let done = |chat: &str, ts: u64| serde_json::json!({"name": "done", "ts": ts, "data": {"conversationId": chat}});
+        let other = "6b2b8c27-fab0-83e8-84e9-782dd4d8bd0d";
+        assert!(done_since(&[done(CHAT, 10_000)], CHAT, 9_000));
+        assert!(done_since(&[done(CHAT, 8_000)], CHAT, 9_000), "the clocks' slack of two seconds");
+        assert!(!done_since(&[done(CHAT, 1_000)], CHAT, 9_000), "a done of an older turn");
+        assert!(!done_since(&[done(other, 10_000)], CHAT, 9_000));
+        assert!(!done_since(&[], CHAT, 9_000));
+    }
+
+    #[test]
+    fn a_tab_is_held_once_and_a_busy_profile_holds_no_more_than_the_cap() {
+        let now = Instant::now();
+        assert!(register("browser-hold-test", 1, CHAT, 5, now));
+        assert!(is_held("browser-hold-test", 1));
+        assert!(!register("browser-hold-test", 1, CHAT, 5, now), "already held");
+        forget("browser-hold-test", 1);
+        assert!(!is_held("browser-hold-test", 1));
+        for tab in 100..100 + MAX_HELD as u64 {
+            assert!(register("browser-hold-cap", tab, CHAT, 5, now));
+        }
+        assert!(!register("browser-hold-cap", 999, CHAT, 5, now), "over the cap");
+        for tab in 100..100 + MAX_HELD as u64 {
+            forget("browser-hold-cap", tab);
+        }
+        assert!(register("browser-hold-expiry", 7, CHAT, 5, now - LIMIT - Duration::from_secs(1)), "registered in the past");
+        assert!(register("browser-hold-expiry", 8, CHAT, 5, now), "an expired hold is dropped on the next registration");
+        assert!(!is_held("browser-hold-expiry", 7));
+        forget("browser-hold-expiry", 8);
+    }
+
+    struct Ring {
+        events: Mutex<Vec<Value>>,
+        calls: Mutex<Vec<String>>,
+    }
+    impl crate::application::browser_chat_parent::BrowserMcp for Ring {
+        fn call(&self, tool: &str, args: Value) -> Result<Value, crate::application::completion::ParentSinkError> {
+            crate::adapters::browser::schema_check::assert_valid(tool, &args);
+            self.calls.lock().unwrap().push(tool.to_owned());
+            Ok(match tool {
+                "browser_script_events" => json!({"events": self.events.lock().unwrap().clone(), "next": self.events.lock().unwrap().len()}),
+                "browser_tab_claim" => json!({"lease": {"leaseId": "lease-1"}}),
+                _ => Value::Null,
+            })
+        }
+    }
+
+    fn connection(mcp: Arc<Ring>, browser: &str, tab: u64) -> PageConnection {
+        PageConnection::Bezbrowser {
+            mcp,
+            browser_id: browser.into(),
+            session_id: "session".into(),
+            tab,
+            lease: BezbrowserLease { id: "lease-1".into(), owner: "herder-chatgpt".into(), expires_at: Instant::now() + LEASE_TTL },
+            created: false,
+            reusable: false,
+            identity: crate::adapters::cdp::CdpTargetIdentity { node_id: "n".into(), instance_id: "i".into(), browser_context_id: browser.into(), target_id: format!("bezbrowser-tab-{tab}") },
+        }
+    }
+
+    /// The runner's own operations release the tab the moment they finish; while a turn runs that must not end the lease
+    /// (the page script's events need it). The hold ends it when the page says the turn is done.
+    #[tokio::test]
+    async fn a_held_tab_keeps_its_lease_through_other_releases_until_the_page_says_done() {
+        let ring = Arc::new(Ring { events: Mutex::new(vec![]), calls: Mutex::new(vec![]) });
+        let page = connection(ring.clone(), "browser-hold-live", 77);
+        page.hold_for_turn(CHAT, 1_000);
+        assert!(is_held("browser-hold-live", 77));
+        // Another operation of the runner finishes with the tab.
+        connection(ring.clone(), "browser-hold-live", 77).close().await;
+        assert!(!ring.calls.lock().unwrap().iter().any(|tool| tool == "browser_tab_release"), "released while the turn runs");
+        // The turn ends: the page's `done` arrives.
+        ring.events.lock().unwrap().push(json!({"name": "done", "ts": 5_000, "data": {"conversationId": CHAT, "reason": "turn_complete"}}));
+        for _ in 0..200 {
+            if ring.calls.lock().unwrap().iter().any(|tool| tool == "browser_tab_release") { break; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(ring.calls.lock().unwrap().iter().any(|tool| tool == "browser_tab_release"), "the hold never released");
+        assert!(!is_held("browser-hold-live", 77));
+        // Free again: an ordinary release goes through.
+        connection(ring.clone(), "browser-hold-live", 77).close().await;
+        assert!(ring.calls.lock().unwrap().iter().filter(|tool| *tool == "browser_tab_release").count() >= 2);
+    }
+}
