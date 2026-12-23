@@ -1265,7 +1265,6 @@ class FreshBundlerContract(unittest.TestCase):
                 "src/herder-process-remote-bridge.ts": 'import { evidence } from "agent-resume-mcp"; export const result = evidence + "-remote";\n',
                 "deploy/fleet/build-v1-core.py": Path(__file__).with_name("build-v1-core.py").read_text(),
             }
-            # ZCode has no TS runner any more (served by herder_zcode_ahap), so it is not bundled here.
             for kind in ("opencode", "browser", "codex"):
                 files["src/ahap-" + kind + "-runner.ts"] = 'import { evidence } from "agent-resume-mcp"; export const receipt = evidence;\n'
             for name, data in files.items():
