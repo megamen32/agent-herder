@@ -21,7 +21,7 @@ use herder::{
         fleet::meshd::fanout::unique,
         scoped_stop::mcp_task_server::ScopedTaskServer,
     },
-    domain::address::InstanceRef,
+    domain::address::{InstanceRef, NodeRef},
     mcp::catalog,
 };
 use serde_json::Value;
@@ -178,11 +178,29 @@ impl Waker {
 
 /// The servers a wake-up can go through: a session answers only to its owner.
 pub struct Owners {
-    pub primary: Arc<ScopedTaskServer>,
-    pub all: Vec<(InstanceRef, Arc<ScopedTaskServer>)>,
+    primary: Arc<ScopedTaskServer>,
+    all: Vec<(InstanceRef, Arc<ScopedTaskServer>)>,
 }
 
 impl Owners {
+    /// `readers` are (node, instance, harness, server) of every owner.
+    pub fn new(
+        primary: Arc<ScopedTaskServer>,
+        readers: &[(String, String, String, ScopedTaskServer)],
+    ) -> Self {
+        let owner = |(node, id, _, server): &(String, String, String, ScopedTaskServer)| {
+            let instance = InstanceRef {
+                node: NodeRef(node.clone()),
+                instance_id: id.clone(),
+            };
+            (instance, Arc::new(server.clone()))
+        };
+        Self {
+            primary,
+            all: readers.iter().map(owner).collect(),
+        }
+    }
+
     /// The one owner that knows the session. Without a clear answer the primary
     /// is asked, and its refusal is retried and recorded like any other.
     fn of(&self, session: &str) -> Arc<ScopedTaskServer> {

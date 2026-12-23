@@ -365,14 +365,6 @@ fn write_token_file(path: &Path, token: &str) -> Result<(), Box<dyn std::error::
     Ok(())
 }
 
-#[cfg(unix)]
-fn instance_ref(node: &str, id: &str) -> herder::domain::address::InstanceRef {
-    herder::domain::address::InstanceRef {
-        node: herder::domain::address::NodeRef(node.to_owned()),
-        instance_id: id.to_owned(),
-    }
-}
-
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[expect(
     clippy::too_many_arguments,
@@ -452,13 +444,7 @@ async fn serve_http<H: ServerHandler + 'static>(
         peers,
     });
     #[cfg(unix)]
-    let wake_owners = herder_http::mailbox::Owners {
-        primary: server.clone(),
-        all: readers
-            .iter()
-            .map(|(node, id, _, reader)| (instance_ref(node, id), Arc::new(reader.clone())))
-            .collect(),
-    };
+    let wake_owners = herder_http::mailbox::Owners::new(server.clone(), &readers);
     let sources = if readers.is_empty() {
         vec![panel::Source::new(&fleet.profile, &node, &harness, server.clone())]
     } else {
