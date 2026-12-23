@@ -113,7 +113,8 @@ jobs:
     # The deployed binary is herder-http; nothing else in this workflow built it,
     # so a broken release build reached the server. This job must stay green.
     name: Rust core release build and external door (herder-http)
-    runs-on: ubuntu-24.04
+    # The server runs glibc 2.35: a binary linked on a newer image does not start there.
+    runs-on: ubuntu-22.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -127,7 +128,7 @@ jobs:
           workspaces: |
             crates/herder-http -> ../../target-rust-core
             deploy/fleet/owner-bootstrap -> ../../../target-rust-core
-          shared-key: rust-core-release
+          shared-key: rust-core-release-22.04
       - name: Release build of the deployed binary
         run: cargo build --locked --release --manifest-path crates/herder-http/Cargo.toml --target-dir target-rust-core
       - name: Build the isolated owner bootstrap
@@ -139,6 +140,28 @@ jobs:
             --binary target-rust-core/release/herder-http \
             --bootstrap target-rust-core/release/ahap-owner-bootstrap \
             --report "$RUNNER_TEMP/mcp-external-blackbox.json"
+      # The rollout packs these files instead of compiling on the server (docs/dev-release.md).
+      - name: Release build of the other deployed binaries
+        run: >-
+          cargo build --locked --release --manifest-path crates/herder/Cargo.toml --target-dir target-rust-core
+          --bin herder_native_stdio --bin herder_process_worker --bin herder_state_migrate
+      - name: Pack the deployed binaries with their hashes
+        shell: bash
+        run: |
+          mkdir release-binaries
+          cd target-rust-core/release
+          cp herder-http herder_native_stdio herder_process_worker herder_state_migrate ../../release-binaries/
+          cd ../../release-binaries
+          git rev-parse HEAD > SOURCE_SHA
+          sha256sum herder* > SHA256SUMS
+          tar --zstd -cf ../release-binaries.tar.zst *
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-binaries
+          path: release-binaries.tar.zst
+          compression-level: 0
+          retention-days: 14
+          if-no-files-found: error
 
   rust-core-tests:
     # Debug unit and integration tests run in parallel with the release build above.

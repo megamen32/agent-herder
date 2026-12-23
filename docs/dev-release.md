@@ -43,6 +43,20 @@ python3 deploy/fleet/dev-release.py \
   build --sha "$actual_source_sha"
 ```
 
+Готовые файлы собирает GitHub на каждый push в `main` (job «Rust core release
+build and external door»), на server-100 Cargo для выката не нужен:
+
+```bash
+run=$(gh run list -R megamen32/agent-herder -w fleet-session.yml -b main -c "$actual_source_sha" --json databaseId -q '.[0].databaseId')
+gh run download "$run" -R megamen32/agent-herder -n release-binaries -D "$scratch"
+tar --zstd -C "$scratch" -xf "$scratch/release-binaries.tar.zst"
+(cd "$scratch" && sha256sum -c SHA256SUMS && test "$(cat SOURCE_SHA)" = "$actual_source_sha")
+```
+
+Внутри `herder-http`, `herder_native_stdio`, `herder_process_worker` и
+`herder_state_migrate`. Они хранятся 14 дней. Если следующий push вытеснил
+сборку нужного SHA из очереди, берите более новый `main`.
+
 Это упаковка уже собранных файлов, а не запуск Cargo. Оба бинарника должны
 происходить из одной зафиксированной ревизии; сохраняйте отдельный результат
 сборки с её исходной ревизией и хешами. Значение `--process-source-sha`
