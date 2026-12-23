@@ -177,3 +177,22 @@ fn a_refusal_before_the_boundary_clears_the_mark_so_the_same_input_can_be_repeat
     assert_eq!(replies[0]["result"]["ok"], true, "the same input is repeatable: {}", replies[0]);
     assert_eq!(second.sends(), 1);
 }
+
+#[test]
+fn a_cold_send_with_an_attachment_without_a_path_is_refused_before_the_journal_and_the_boundary() {
+    let fixture = Fixture::new();
+    let fake = Fake::spawn(&fixture.server_root(), Scenario { cold: true, ..Scenario::default() });
+    // The attachment has no path: the refusal is proven before the journal mark and the lifecycle
+    // boundary, so nothing stays pending and the next input goes through.
+    let bad = send_request(FREE, json!({"inputId": "i1", "message": "hi", "queue": true, "images": [{}]}));
+    let (_, replies) = run_writer(&fixture, &[bad, queue_send(FREE, "i2")]);
+    let refused = &replies[0];
+    assert_eq!(refused["error"]["code"], -32000, "a proven refusal, not unknown: {refused}");
+    assert!(refused["error"]["data"]["reason"].as_str().is_some_and(|r| r.contains("путь")), "{refused}");
+    assert_eq!(replies[1]["result"]["ok"], true, "the next send passes: {}", replies[1]);
+    assert_eq!(fake.subscribes(), 1, "only the valid send crosses the boundary");
+    assert_eq!(fake.sends(), 1);
+    let journal = fixture.journal();
+    assert!(journal.pending.is_none(), "{journal:?}");
+    assert_eq!(journal.sessions.values().filter(|s| s.as_str() == FREE).count(), 1, "{journal:?}");
+}

@@ -131,6 +131,17 @@
     try { const id = JSON.parse(body)?.conversation_id; return typeof id === 'string' && /^[0-9a-f-]{36}$/.test(id) ? id : null; } catch { return null; }
   };
   Object.defineProperty(root, '__bezbrowserChatgptNetworkBodyChat', { value: bodyChatId });
+  // Pure: the prompt a request body carries: the id the page gave the user message and its text (strings of its parts).
+  const bodyPrompt = body => {
+    if (typeof body !== 'string' || body.length > 4000000) return null;
+    try {
+      const message = JSON.parse(body)?.messages?.find(m => m?.author?.role === 'user');
+      const parts = message?.content?.parts;
+      const text = Array.isArray(parts) ? parts.filter(part => typeof part === 'string').join('\n') : '';
+      return typeof message?.id === 'string' && message.id && text ? { id: message.id, text } : null;
+    } catch { return null; }
+  };
+  Object.defineProperty(root, '__bezbrowserChatgptNetworkBodyPrompt', { value: bodyPrompt });
 
   // Pure: is this fetch call a new ChatGPT answer request?
   const watched = (href, method, base) => {
@@ -148,7 +159,7 @@
     return { state: { ...state, conversationId, reason }, emits };
   };
 
-  async function follow(response, startedAt, bodyChat) {
+  async function follow(response, startedAt, bodyChat, bodyMsg) {
     if (!response.ok) { bezbrowser.emit('error', { status: response.status }); return; }
     const reader = response.body?.getReader();
     if (!reader) return;
@@ -162,11 +173,14 @@
     // The prompt is named as soon as the stream says it took the input (`input_message`), long before the answer ends.
     const sendPrompt = () => {
       if (promptSent || !state.conversationId) return;
-      const events = promptEvents(state.conversationId, answers);
+      // The request names the prompt before any line of the stream does: its id and text are the ones to report.
+      const events = bodyMsg ? pieces(bodyMsg.text).map((text, index, all) => ['prompt', { conversationId: state.conversationId, messageId: bodyMsg.id, part: index + 1, parts: all.length, text }])
+        : promptEvents(state.conversationId, answers);
       if (!events.length) return;
       promptSent = true;
       for (const [name, data] of events) bezbrowser.emit(name, data);
     };
+    if (bodyChat) sendPrompt();
     const feed = line => {
       answers = reduceAnswers(answers, line);
       const next = scan(state, line); state = next.state;
@@ -220,8 +234,8 @@
       const method = init?.method ?? (typeof input === 'object' && input && 'method' in input ? input.method : 'GET');
       if (href && watched(href, method, location.href)) {
         const startedAt = Date.now();
-        const bodyChat = bodyChatId(init?.body);
-        promise.then(response => { try { void follow(response.clone(), startedAt, bodyChat); } catch {} },
+        const bodyChat = bodyChatId(init?.body), bodyMsg = bodyPrompt(init?.body);
+        promise.then(response => { try { void follow(response.clone(), startedAt, bodyChat, bodyMsg); } catch {} },
           error => bezbrowser.emit('error', { message: String(error?.message ?? error) }));
       }
     } catch {}

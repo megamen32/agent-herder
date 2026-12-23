@@ -1,0 +1,89 @@
+//! The seam between the runner and the core, end to end for the read path of a session's messages (the ask without a
+//! tab): the page shows the answer cut (786 characters, no end of the turn), the page script's stream carried it whole
+//! (898); `read_conversation` (a display read) returns the whole text with the end of the turn. A fake bezbrowser answers
+//! the CDP evaluations of the page and the ring of script events; everything else is the real code.
+use super::{ChatGptReader, Role};
+use crate::{adapters::{browser::page::PageConnection, cdp::CdpTargetIdentity}, application::{browser_chat_parent::BrowserMcp, completion::ParentSinkError}};
+use serde_json::{Value, json};
+use std::sync::{Arc, Mutex};
+
+const CHAT: &str = "6b2b8c27-fab0-83e8-84e9-782dd4d8bd0c";
+
+struct Page {
+    scope: String,
+    events: Vec<Value>,
+    calls: Mutex<Vec<String>>,
+}
+
+impl BrowserMcp for Page {
+    fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
+        crate::adapters::browser::schema_check::assert_valid(tool, &args);
+        self.calls.lock().unwrap().push(tool.to_owned());
+        Ok(match tool {
+            "browser_tab_claim" => json!({"lease": {"leaseId": "lease-1"}, "sessionId": "session"}),
+            "browser_script_events" => json!({"events": self.events, "next": self.events.len()}),
+            "browser_cdp" => {
+                let expression = args["params"]["expression"].as_str().unwrap_or_default();
+                let value = if expression.contains("herder.chatgpt.read") {
+                    json!({"origin": "https://chatgpt.com", "scope": self.scope, "value": {
+                        "id": CHAT, "omitted": false, "contiguous_tail_start": null,
+                        "messages": [
+                            {"id": "u2", "role": "user", "text": "second prompt", "attachments": [], "create_time": 1.0, "model": null},
+                            {"id": "a2", "role": "assistant", "text": "x".repeat(786), "attachments": [], "create_time": 2.0, "model": null},
+                        ]}})
+                } else if expression.contains("timeOrigin") {
+                    json!(1_000)
+                } else {
+                    json!(true)
+                };
+                json!({"result": {"value": value}})
+            }
+            _ => Value::Null,
+        })
+    }
+}
+
+async fn reader(page: Arc<Page>) -> ChatGptReader {
+    let identity = CdpTargetIdentity { node_id: "n".into(), instance_id: "i".into(), browser_context_id: String::new(), target_id: String::new() };
+    let connection = PageConnection::claim_bezbrowser(page.clone(), "browser".into(), identity, Some("bezbrowser-tab-5"), "https://chatgpt.com", None, None).await.unwrap();
+    ChatGptReader::from_extension(connection, &page.scope, false)
+}
+
+fn event(name: &str, ts: u64, data: Value) -> Value {
+    json!({"name": name, "ts": ts, "data": data})
+}
+
+#[tokio::test]
+async fn a_display_read_returns_the_whole_answer_of_the_stream_where_the_page_shows_a_part() {
+    let scope = "a".repeat(64);
+    let whole = "y".repeat(898);
+    let events = vec![
+        event("ready", 5_000, json!({"href": "https://chatgpt.com/"})),
+        event("conversation", 6_000, json!({"conversationId": CHAT, "startedAt": 6_000})),
+        event("prompt", 6_001, json!({"conversationId": CHAT, "messageId": "u2", "part": 1, "parts": 1, "text": "second prompt"})),
+        event("answer", 9_000, json!({"conversationId": CHAT, "messageId": "a2", "part": 1, "parts": 1, "text": whole, "complete": true})),
+        event("done", 9_100, json!({"conversationId": CHAT, "reason": "turn_complete", "currentMessageId": "a2"})),
+    ];
+    let page = Arc::new(Page { scope: scope.clone(), events, calls: Mutex::new(vec![]) });
+    let mut reader = reader(page.clone()).await;
+    let rows = reader.read_conversation(CHAT).await.unwrap();
+    let answer = rows.iter().find(|row| row.id == "a2" && row.role == Role::Assistant).expect("the answer row");
+    assert_eq!((answer.text.len(), answer.end_turn, answer.completion_status.as_deref()), (898, Some(true), Some("finished_successfully")));
+    assert_eq!(rows.iter().filter(|row| row.id == "a2").count(), 1, "one row, not a second copy");
+    assert_eq!(rows.iter().find(|row| row.id == "u2").map(|row| row.text.as_str()), Some("second prompt"));
+}
+
+#[tokio::test]
+async fn a_turn_the_stream_did_not_finish_leaves_the_page_rows_as_they_are() {
+    let scope = "a".repeat(64);
+    let events = vec![
+        event("ready", 5_000, json!({"href": "https://chatgpt.com/"})),
+        event("conversation", 6_000, json!({"conversationId": CHAT, "startedAt": 6_000})),
+        event("answer", 9_000, json!({"conversationId": CHAT, "messageId": "a2", "part": 1, "parts": 1, "text": "y".repeat(898), "complete": false})),
+    ];
+    let page = Arc::new(Page { scope: scope.clone(), events, calls: Mutex::new(vec![]) });
+    let mut reader = reader(page).await;
+    let rows = reader.read_conversation(CHAT).await.unwrap();
+    let answer = rows.iter().find(|row| row.id == "a2").unwrap();
+    assert_eq!((answer.text.len(), answer.end_turn), (786, None), "no end of the turn in the stream: the page's part stays a part");
+}

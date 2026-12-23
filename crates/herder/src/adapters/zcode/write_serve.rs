@@ -15,6 +15,7 @@ use super::connection::queue::QueueSubscription;
 use super::connection::queue::delivery::{Crash, Drafts, Writer, cold_key, hash, key};
 use super::connection::{ZcodeConnection, ZcodeConnectionError, ZcodeInstance};
 use super::create::ZcodeCreateTransport;
+use super::send_attachments;
 use super::send_sync::{self, Gate, Outcome};
 use super::write_route::{self, Live, Plan, Reject, Residency, Settle};
 use crate::adapters::ahap_dispatch::{Call, Fault};
@@ -43,8 +44,6 @@ const UNKNOWN: Fault = Fault {
     message: "UNKNOWN: do not retry ZCode mutation",
     data: None,
 };
-const ATTACHMENTS_PENDING: &str =
-    "Вложения пока не подключены к записи ZCode: команда не отправлена.";
 const NO_WRITER_CONTRACT: &str =
     "AHAP_ZCODE_STATE_DIR and AHAP_ZCODE_LEASE_GENERATION are required for writes";
 const STORE_UNREADABLE: &str = "AHAP_ZCODE_STATE_DIR is not an existing directory";
@@ -86,7 +85,6 @@ pub fn contract(config: &Config, facts: Facts) -> Result<(), &'static str> {
 fn reject(rejection: Reject) -> Fault {
     match rejection {
         Reject::Route(reason) => refused(&reason),
-        Reject::Attachments => refused(ATTACHMENTS_PENDING),
         Reject::Invalid => DENIED,
     }
 }
@@ -244,6 +242,8 @@ impl Writes {
             self.generation,
         )
         .map_err(|reason| refused(&reason))?;
+        // Attachments are checked before the mark and the boundary: a refusal here is proven.
+        send_attachments::check(&options["images"]).map_err(|error| refused(&send_attachments::refusal_reason(&error)))?;
         let mark = cold_key(options, session, &self.cwd).ok_or_else(|| refused(COLD_ENVELOPE))?;
         let mut outcome = None;
         let fenced = self.store.send(journal, session, &mark, || {
@@ -317,7 +317,7 @@ impl Writes {
         let workspace = write_route::workspace(&self.cwd);
         let mut result = None;
         let settled = self.store.send(journal, session, &journal_key, || {
-            let outcome = rt.block_on(send_sync::send(
+            let outcome = rt.block_on(send_sync::send_and_await(
                 &mut conn,
                 gate,
                 &|session: &str| self.stopped(session),
@@ -325,6 +325,7 @@ impl Writes {
                 session,
                 command,
                 content,
+                send_sync::TURN_START_BUDGET,
             ));
             let settle = write_route::settle(&outcome);
             result = Some(outcome);
@@ -335,7 +336,10 @@ impl Writes {
         });
         let _ = rt.block_on(conn.close());
         match (settled.is_ok(), result) {
-            (true, Some(outcome)) => sync_reply(outcome, input),
+            (true, Some(outcome)) => {
+                // The native command is the normalized one that `sendPrompt` carried.
+                sync_reply(outcome, input, send_sync::native::user_message(&self.native, session, command))
+            }
             (false, Some(_)) => Err(UNKNOWN),
             (_, None) => Err(DENIED),
         }
@@ -378,9 +382,26 @@ impl Writes {
     }
 }
 
-fn sync_reply(outcome: Outcome, input: &str) -> Reply {
+/// The sync reply. An admitted input carries its native user message id when the local store
+/// has it; a turn that failed after admission is a refusal that says it was admitted.
+fn sync_reply(outcome: Outcome, input: &str, native_message: Option<String>) -> Reply {
     match outcome {
-        Outcome::Admitted(admitted) => Ok(write_route::admitted(input, &admitted)),
+        Outcome::Admitted(admitted) => {
+            let mut reply = write_route::admitted(input, &admitted);
+            if let Some(id) = native_message {
+                reply["nativeInputMessageId"] = json!(id);
+            }
+            Ok(reply)
+        }
+        Outcome::Pending(admitted) => {
+            let mut reply = write_route::admitted(input, &admitted);
+            reply["pending"] = json!(true);
+            Ok(reply)
+        }
+        Outcome::TurnFailed(message) => Err(Fault {
+            data: Some(json!({"reason": message, "admitted": true, "nonRetryable": true})),
+            ..DENIED
+        }),
         Outcome::Refused(reason) => Err(refused(&reason)),
         Outcome::Failed(message) if message == send_sync::OUTCOME_UNKNOWN => Err(UNKNOWN),
         Outcome::Failed(message) => Err(refused(&message)),

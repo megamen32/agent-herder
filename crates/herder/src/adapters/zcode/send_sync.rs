@@ -4,21 +4,35 @@
 //! `SyncTransport` seam, so the orchestration is tested without a socket.
 use super::connection::{ZcodeConnection, ZcodeConnectionError};
 use super::send_plan::{self, Admitted, AckFault, Request, Route, SyncFailure};
+use crate::adapters::zcode::admission;
 use serde_json::{Value, json};
 use std::time::Duration;
+use turn::TurnStart;
 
+pub mod budget;
+pub mod native;
+pub mod turn;
 #[cfg(test)]
 mod tests;
 
 const SERVICE: &str = "zcode-agent";
 const IO: Duration = Duration::from_secs(5);
+/// One budget for the whole synchronous operation (baseline read, prompt, turn wait), counted from
+/// the start of the baseline read. It stays inside the owner's RPC deadline (20 s): an operation
+/// that outlived it would kill the runner before the admission is journaled, and the input would
+/// stay pending. TS allows 30 s; the RPC bounds it here.
+pub const TURN_START_BUDGET: Duration = Duration::from_secs(15);
+const TURN_POLL: Duration = Duration::from_millis(250);
 
 pub const PENDING_PERMISSION: &str = "ZCode ожидает вашего разрешения. Ответьте на запрос в этой сессии, затем продолжите работу.";
 pub const HELD_REFUSAL: &str = "Чат явно остановлен; автоматическая отправка запрещена.";
+pub const BUDGET_SPENT: &str = "ZCode sendMessage budget is spent before the prompt: the command was not sent.";
 pub const NOT_ACKNOWLEDGED: &str = "ZCode sendPrompt did not acknowledge prompt admission";
 pub const OTHER_SESSION: &str = "ZCode sendPrompt acknowledged a different session";
 pub const OUTCOME_UNKNOWN: &str = "UNKNOWN: ZCode sendPrompt outcome is unknown; do not retry";
 pub const RESUME_REJECTED: &str = "ZCode resumeSession did not confirm the session";
+pub const TURN_FAILED: &str =
+    "ZCode turn failed after the input was admitted; do not send it again.";
 
 /// Narrow seam: production binds it to the native connection, tests bind a fake.
 #[allow(async_fn_in_trait)]
@@ -62,6 +76,10 @@ pub enum Step {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     Admitted(Admitted),
+    /// Admitted, and the native turn failed afterwards: reported, never sent again.
+    TurnFailed(String),
+    /// Admitted, and the turn did not start before the deadline: still admitted.
+    Pending(Admitted),
     Refused(String),
     Failed(String),
 }
@@ -177,6 +195,118 @@ pub async fn send<T: SyncTransport>(
         Step::Admitted(admitted) => Outcome::Admitted(admitted),
         Step::Fail(message) => Outcome::Failed(message),
         Step::Resume => Outcome::Failed(RESUME_REJECTED.into()),
+    }
+}
+
+/// The synchronous send as TS `sendMessage` runs it: the gated prompt, then the wait for the
+/// admitted input's native turn. The gate and the prompt are `send`; this adds the baseline read
+/// before the prompt and the turn wait after it, so `send` keeps its exact call sequence.
+#[allow(clippy::too_many_arguments)]
+pub async fn send_and_await<T: SyncTransport>(
+    transport: &mut T,
+    gate: &Gate<'_>,
+    held_now: &dyn Fn(&str) -> bool,
+    workspace: &Value,
+    session: &str,
+    input_id: &str,
+    content: &str,
+    budget: Duration,
+) -> Outcome {
+    if let Some(refusal) = admit_gate(gate) {
+        return Outcome::Refused(refusal);
+    }
+    let started = tokio::time::Instant::now();
+    let mut bounded = Bounded { inner: transport, deadline: started + budget };
+    let baseline = event_baseline(&mut bounded, workspace, session).await;
+    // A baseline that spent the budget leaves no time for a prompt: nothing was sent, so the
+    // refusal is proven.
+    if budget::remaining(budget, started.elapsed()).is_none() {
+        return Outcome::Refused(BUDGET_SPENT.into());
+    }
+    match send(&mut bounded, gate, held_now, workspace, session, input_id, content).await {
+        Outcome::Admitted(admitted) => {
+            match await_turn(&mut bounded, workspace, session, input_id, baseline, started, budget).await {
+                TurnStart::Started(turn) => Outcome::Admitted(Admitted {
+                    turn_id: turn.or(admitted.turn_id.clone()),
+                    ..admitted
+                }),
+                TurnStart::Failed => Outcome::TurnFailed(TURN_FAILED.into()),
+                TurnStart::Pending => Outcome::Pending(admitted),
+            }
+        }
+        other => other,
+    }
+}
+
+/// Bounds every native call of one synchronous send by the deadline of its budget. A call cut by
+/// the deadline is a timeout: a cut prompt is an unknown outcome, a cut read is no reading.
+struct Bounded<'a, T> {
+    inner: &'a mut T,
+    deadline: tokio::time::Instant,
+}
+
+impl<T: SyncTransport> SyncTransport for Bounded<'_, T> {
+    async fn call(
+        &mut self,
+        service: &str,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, ZcodeConnectionError> {
+        tokio::time::timeout_at(self.deadline, self.inner.call(service, method, params))
+            .await
+            .unwrap_or(Err(ZcodeConnectionError::TimedOut))
+    }
+}
+
+/// The runtime's event sequence before the prompt (TS `baseline.runtime.eventSeq`). An unreadable
+/// session leaves no baseline, and the events are then read from the start of the window.
+async fn event_baseline<T: SyncTransport>(transport: &mut T, workspace: &Value, session: &str) -> Option<u64> {
+    let mut args = workspace.as_object().cloned().unwrap_or_default();
+    args.insert("sessionId".into(), json!(session));
+    args.insert("runtimePolicy".into(), json!("existing-only"));
+    args.insert("messageLimit".into(), json!(1));
+    let payload = transport
+        .call(SERVICE, "readSession", json!([Value::Object(args)]))
+        .await
+        .ok()?;
+    payload.pointer("/runtime/eventSeq").and_then(Value::as_u64)
+}
+
+/// Polls the events after the baseline until this input's turn starts, fails, or the budget is
+/// spent. A read error is not a decision: the poll goes on while time is left. No read starts
+/// once the budget is spent, so an admitted input whose budget ran out returns at once.
+async fn await_turn<T: SyncTransport>(
+    transport: &mut T,
+    workspace: &Value,
+    session: &str,
+    input_id: &str,
+    baseline: Option<u64>,
+    started: tokio::time::Instant,
+    budget: Duration,
+) -> TurnStart {
+    loop {
+        if budget::remaining(budget, started.elapsed()).is_none() {
+            return TurnStart::Pending;
+        }
+        let mut args = workspace.as_object().cloned().unwrap_or_default();
+        args.insert("sessionId".into(), json!(session));
+        args.insert("limit".into(), json!(200));
+        if let Some(seq) = baseline {
+            args.insert("afterSeq".into(), json!(seq));
+        }
+        if let Ok(payload) = transport
+            .call(SERVICE, "readSessionEvents", json!([Value::Object(args)]))
+            .await
+        {
+            let decided = turn::decide(&admission::events(&payload), input_id);
+            if decided != TurnStart::Pending {
+                return decided;
+            }
+        }
+        let Some(left) = budget::remaining(budget, started.elapsed()) else {
+            return TurnStart::Pending;
+        };
+        tokio::time::sleep(budget::pause(TURN_POLL, left)).await;
     }
 }
 
