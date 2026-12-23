@@ -391,13 +391,9 @@ pub(super) fn admit(
             finished_readiness(plan, policy::callback_text(answer, &s.auto), idle_only),
         );
     }
-    // One continuation per turn: a second one waits for the deadline after the last (saved with the state).
-    let (plan, history) = if plan == Plan::Continue && !policy::spaced(turn.now, s.auto.sent_at) {
-        (Plan::Wait, s.auto.clone())
-    } else {
-        (plan, history)
-    };
     let asked = std::mem::replace(&mut s.auto, history).asked;
+    // The time of the continuation decided on a read answer: the blind path (no answer to tell turns apart) waits for the
+    // deadline after it. The read path needs no spacing: a new answer is a new turn, a repeated one is stopped by `plan`.
     if plan == Plan::Continue {
         s.auto.sent_at = turn.now;
     }

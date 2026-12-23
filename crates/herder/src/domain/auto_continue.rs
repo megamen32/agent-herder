@@ -14,8 +14,9 @@ pub const DEFAULT_MAX_CONTINUES: u32 = 20;
 pub const MAX_STALLED: u32 = 3;
 /// Seconds between checks of a turn that may still finish, and of a settled one.
 pub const POLL: u64 = 10;
-/// The least time between two continuations decided for one session: a send waits for the turn it started or for this
-/// deadline (live 23.12: four continuations ten seconds apart into one chat after a restart).
+/// The least time between two continuations decided for a session whose page cannot be read (the blind path has no answer
+/// to tell one turn from the next): a send waits for this deadline (live 23.12: four continuations ten seconds apart into one
+/// chat after a restart).
 pub const MIN_BETWEEN: u64 = 180;
 
 /// Pure: a continuation may be decided now, given when the last one was (0: never).
