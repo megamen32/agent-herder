@@ -7,7 +7,7 @@
 //! The hold is read from the human-stop store on every check; a store that cannot be
 //! read refuses the send with its reason.
 use super::ahap_config::Config;
-use super::human_stop::Hold;
+use super::human_stop::{self, Hold};
 use super::connection::queue::QueueSubscription;
 use super::connection::queue::delivery::{Crash, Drafts, Writer, hash, key};
 use super::connection::{ZcodeConnection, ZcodeInstance};
@@ -145,7 +145,7 @@ impl Writes {
     /// Hold as a plain predicate for the Writer and the sync edge. An unreadable
     /// source counts as held, so nothing is written while the stop state is unknown.
     fn stopped(&self, session: &str) -> bool {
-        (self.hold)(session).unwrap_or(true)
+        human_stop::blocks(&(self.hold)(session))
     }
 
     fn with_writer<T>(&self, f: impl FnOnce(&Writer<'_>) -> T) -> T {

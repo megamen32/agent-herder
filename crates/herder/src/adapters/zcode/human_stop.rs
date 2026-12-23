@@ -174,15 +174,42 @@ fn iso(value: Option<&Value>) -> Option<()> {
         .map(|_| ())
 }
 
-/// Edge: reads the store file on every call. Absent file: free. Any read failure refuses.
+/// What one read of the store file observed. The edge produces it; the rest is pure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Read {
+    Absent,
+    Failed,
+    Text(String),
+}
+
+/// Pure classification of a raw read: only a missing file is `Absent`.
+pub fn observed(raw: Result<String, io::ErrorKind>) -> Read {
+    match raw {
+        Ok(text) => Read::Text(text),
+        Err(io::ErrorKind::NotFound) => Read::Absent,
+        Err(_) => Read::Failed,
+    }
+}
+
+/// Pure decision for one session from one observed read.
+pub fn decide(read: &Read, harness: &str, id: &str) -> Result<bool, &'static str> {
+    match read {
+        Read::Absent => held(None, harness, id),
+        Read::Failed => Err(UNREADABLE),
+        Read::Text(text) => held(Some(text), harness, id),
+    }
+}
+
+/// Fail closed: only an explicit "not held" lets a send through.
+pub fn blocks(decision: &Result<bool, String>) -> bool {
+    !matches!(decision, Ok(false))
+}
+
+/// Edge: reads the store file on every call and applies the pure decision.
 pub fn source(path: PathBuf) -> Hold {
     Box::new(move |id: &str| {
-        let content = match fs::read_to_string(&path) {
-            Ok(text) => Some(text),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(_) => return Err(UNREADABLE.to_owned()),
-        };
-        held(content.as_deref(), "zcode", id).map_err(str::to_owned)
+        let raw = fs::read_to_string(&path).map_err(|error| error.kind());
+        decide(&observed(raw), "zcode", id).map_err(str::to_owned)
     })
 }
 
@@ -238,6 +265,41 @@ mod tests {
         ];
         for (name, content, harness, id, expected) in cases {
             assert_eq!(held(content.as_deref(), harness, id), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn observed_reads_classify_only_a_missing_file_as_absent() {
+        assert_eq!(observed(Err(io::ErrorKind::NotFound)), Read::Absent);
+        assert_eq!(observed(Err(io::ErrorKind::PermissionDenied)), Read::Failed);
+        assert_eq!(observed(Err(io::ErrorKind::IsADirectory)), Read::Failed);
+        assert_eq!(observed(Ok("{}".into())), Read::Text("{}".into()));
+    }
+
+    #[test]
+    fn decisions_follow_the_observed_read() {
+        let active = file(vec![rec("zcode", "s1", true)]);
+        let cases = [
+            (Read::Absent, Ok(false)),
+            (Read::Failed, Err(UNREADABLE)),
+            (Read::Text("{".into()), Err(INVALID)),
+            (Read::Text(active.clone()), Ok(true)),
+        ];
+        for (read, expected) in cases {
+            assert_eq!(decide(&read, "zcode", "s1"), expected, "{read:?}");
+        }
+        assert_eq!(decide(&Read::Text(active), "zcode", "other"), Ok(false));
+    }
+
+    #[test]
+    fn an_undecided_hold_blocks_the_send() {
+        let cases: [(Result<bool, String>, bool); 3] = [
+            (Ok(true), true),
+            (Ok(false), false),
+            (Err(UNREADABLE.to_owned()), true),
+        ];
+        for (decision, blocked) in cases {
+            assert_eq!(blocks(&decision), blocked, "{decision:?}");
         }
     }
 
