@@ -78,9 +78,16 @@ fn writer_methods_join_the_profile_with_queue_and_steer_delivery() {
         writes["capabilities"]["deliveryModes"],
         json!(["queue", "steer"])
     );
+    // Without the cold read the continuation is declared unsupported, as the TS runner does;
+    // only the process that wires the cold handoff declares the cold contract.
     assert_eq!(
         writes["capabilities"]["nativeAutomaticContinuation"],
-        json!("synthetic-queue-v1")
+        json!("unsupported-no-idle-admission-v1")
+    );
+    let cold = profile(true, write_serve::METHODS).initialize_result();
+    assert_eq!(
+        cold["capabilities"]["nativeAutomaticContinuation"],
+        json!("cold-queue-subscription-v1")
     );
     let methods = writes["capabilities"]["methods"].as_array().unwrap();
     for method in write_serve::METHODS {

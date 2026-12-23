@@ -26,7 +26,9 @@ impl Subscription {
     ) -> Result<Self, Error> {
         let workspace = workspace_of(path, session)?;
         let conn = ZcodeConnection::open(instance).await?;
-        Self::attach(conn, workspace, session).await
+        Self::attach(conn, workspace, session)
+            .await
+            .map_err(|(_, error)| error)
     }
     /// Cold preparation: the same subscription without the loaded-runtime read that `open`
     /// requires. Subscribing is the lifecycle boundary that may restore a cold session, so
@@ -42,14 +44,21 @@ impl Subscription {
         me.listener_frame(true).await?;
         Ok(me)
     }
+    /// Attaches to a live session. A refusal returns the connection with the error: the attach
+    /// only reads the loaded session and registers a listener, so no native command was sent
+    /// and the caller may keep the connection's authority (an owned draft).
     pub(super) async fn attach(
         conn: ZcodeConnection,
         workspace: Value,
         session: &str,
-    ) -> Result<Self, Error> {
+    ) -> Result<Self, (ZcodeConnection, Error)> {
         let mut me = Self::unread(conn, workspace, session);
-        me.read_loaded().await?;
-        me.listener_frame(true).await?;
+        if let Err(error) = me.read_loaded().await {
+            return Err((me.conn, error));
+        }
+        if let Err(error) = me.listener_frame(true).await {
+            return Err((me.conn, error));
+        }
         Ok(me)
     }
     fn unread(mut conn: ZcodeConnection, workspace: Value, session: &str) -> Self {

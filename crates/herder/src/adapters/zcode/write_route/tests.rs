@@ -199,3 +199,60 @@ fn settle_records_definitive_outcomes_and_leaves_ambiguous_ones_pending() {
     assert_eq!(settle(&Outcome::Failed(OUTCOME_UNKNOWN.into())), Settle::Pending);
     assert_eq!(settle(&Outcome::Failed(OTHER_SESSION.into())), Settle::Pending);
 }
+
+#[test]
+fn residency_sends_a_cold_queue_to_the_handoff_and_refuses_the_rest() {
+    let queued = Plan::Writer;
+    let sync = Plan::Sync {
+        input: "i".into(),
+        content: "c".into(),
+        command: "i".into(),
+    };
+    let cases = [
+        (Load::Loaded, true, &queued, Residency::Live),
+        (Load::Loaded, true, &sync, Residency::Live),
+        (Load::Loaded, false, &queued, Residency::Live),
+        (Load::NotReady, true, &queued, Residency::ColdHandoff),
+        (Load::NotReady, false, &queued, Residency::Refused(COLD_UNAVAILABLE)),
+        (Load::NotReady, true, &sync, Residency::Refused(COLD_UNAVAILABLE)),
+        (Load::Unreadable, true, &queued, Residency::Refused(LOAD_UNREADABLE)),
+    ];
+    for (load, wired, plan, expected) in cases {
+        assert_eq!(residency(load, wired, plan), expected, "{load:?} wired={wired} {plan:?}");
+    }
+}
+
+#[test]
+fn cold_request_reads_the_truthy_fields_as_the_ts_gate_does() {
+    let options = json!({"queue": true, "inputId": "i1", "message": "m"});
+    let request = cold_request(&options);
+    assert_eq!(request.queue, true);
+    assert_eq!(request.steer, false);
+    assert_eq!(request.input_id, Some("i1"));
+    assert!(!request.durable_delivery && !request.recovery_boundary);
+
+    let flagged_options = json!({"queue": true, "steer": true, "inputId": "i1",
+        "durableUserDelivery": {"mode": "queue"}, "recoveryBoundary": {"turnId": "t"}});
+    let flagged = cold_request(&flagged_options);
+    assert!(flagged.steer && flagged.durable_delivery && flagged.recovery_boundary);
+
+    // A falsy marker is not a durable or recovery request; a non-string id has no input id.
+    let falsy_options = json!({"queue": "yes", "inputId": 7, "durableUserDelivery": false,
+        "recoveryBoundary": null});
+    let falsy = cold_request(&falsy_options);
+    assert!(!falsy.queue && falsy.input_id.is_none());
+    assert!(!falsy.durable_delivery && !falsy.recovery_boundary);
+}
+
+#[test]
+fn a_live_read_splits_into_residency_and_the_pending_permission() {
+    let cases = [
+        (Live::Ready(None), (Load::Loaded, None)),
+        (Live::Ready(Some("approve".into())), (Load::Loaded, Some("approve".into()))),
+        (Live::NotReady, (Load::NotReady, None)),
+        (Live::Unreadable, (Load::Unreadable, None)),
+    ];
+    for (live, expected) in cases {
+        assert_eq!(live.clone().split(), expected, "{live:?}");
+    }
+}

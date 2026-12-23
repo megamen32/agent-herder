@@ -1,6 +1,7 @@
 //! Pure request mapping for ZCode `sendMessage` on the combined AHAP binary.
 //! Reads the options as TS `SendMessageOptions` does and decides the route; the
 //! Writer and the sync edge only sequence the native calls.
+use super::cold_send;
 use super::send_plan::{self, Admitted, Refusal, Request, Route};
 use super::send_sync::{OTHER_SESSION, OUTCOME_UNKNOWN, Outcome};
 use crate::adapters::external_registry::Backend;
@@ -150,4 +151,77 @@ pub fn admitted(input: &str, admitted: &Admitted) -> Value {
 /// Session workspace as the native calls expect it, same three keys as the Writer.
 pub fn workspace(cwd: &str) -> Value {
     json!({"workspacePath": cwd, "workspaceIdentity": cwd, "workspaceKey": cwd})
+}
+
+/// What the native runtime says about the session before a queued write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Load {
+    /// Loaded in the native runtime: the live path takes the write.
+    Loaded,
+    /// The runtime is not ready: a cold session, restorable only by the cold handoff.
+    NotReady,
+    /// The state could not be read: nothing is written.
+    Unreadable,
+}
+
+/// The loaded-runtime read of one session, taken before a write is planned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Live {
+    /// Loaded, with the pending-permission text when the session waits on one.
+    Ready(Option<String>),
+    NotReady,
+    Unreadable,
+}
+
+impl Live {
+    /// The residency input and the pending permission the plan reads.
+    pub fn split(self) -> (Load, Option<String>) {
+        match self {
+            Live::Ready(permission) => (Load::Loaded, permission),
+            Live::NotReady => (Load::NotReady, None),
+            Live::Unreadable => (Load::Unreadable, None),
+        }
+    }
+}
+
+/// Where the planned write goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Residency {
+    /// The loaded path: the Writer for queue and steer, the sync edge otherwise.
+    Live,
+    /// The cold Queue handoff: restore under the lease, then send.
+    ColdHandoff,
+    /// Refused before any native write, with its user-facing reason.
+    Refused(&'static str),
+}
+
+pub const COLD_UNAVAILABLE: &str = "ZCode сессия не загружена в нативном рантайме, а холодная отправка для этого запроса недоступна: команда не отправлена.";
+pub const LOAD_UNREADABLE: &str = "ZCode не удалось проверить состояние сессии: команда не отправлена.";
+pub const REPEATED_INPUT: &str = "ZCode input id уже отправлен: повторная отправка запрещена.";
+
+/// Pure residency decision. A loaded session takes the live path. A cold session takes the
+/// cold handoff for a queued write, and only on a process that wired the handoff.
+pub fn residency(load: Load, cold_wired: bool, plan: &Plan) -> Residency {
+    match load {
+        Load::Loaded => Residency::Live,
+        Load::NotReady if cold_wired && *plan == Plan::Writer => Residency::ColdHandoff,
+        Load::NotReady => Residency::Refused(COLD_UNAVAILABLE),
+        Load::Unreadable => Residency::Refused(LOAD_UNREADABLE),
+    }
+}
+
+/// The fields the cold handoff gate reads from `SendMessageOptions`. The durable and recovery
+/// markers are read with JS truthiness, as the TS gate reads them.
+pub fn cold_request(options: &Value) -> cold_send::Request<'_> {
+    cold_send::Request {
+        queue: options["queue"] == true,
+        steer: options["steer"] == true,
+        input_id: options["inputId"].as_str(),
+        durable_delivery: truthy(&options["durableUserDelivery"]),
+        recovery_boundary: truthy(&options["recoveryBoundary"]),
+    }
+}
+
+fn truthy(value: &Value) -> bool {
+    !matches!(value, Value::Null | Value::Bool(false))
 }

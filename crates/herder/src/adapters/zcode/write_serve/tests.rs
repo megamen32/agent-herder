@@ -84,3 +84,13 @@ fn sync_refusals_map_to_the_reason_and_invalid_input_to_a_plain_denial() {
     assert_eq!(invalid.code, DENIED.code);
     assert_eq!(invalid.data, None);
 }
+
+#[test]
+fn a_cold_verdict_maps_to_a_refusal_or_an_unknown_fault_with_its_reason() {
+    let refusal = verdict_fault(Verdict::Refused("not submitted".into()));
+    assert_eq!(refusal.code, -32000);
+    assert_eq!(refusal.data, Some(json!({"reason": "not submitted"})));
+    let unknown = verdict_fault(Verdict::Unknown("do not retry".into()));
+    assert_eq!(unknown.code, -32001);
+    assert_eq!(unknown.data, Some(json!({"reason": "do not retry"})));
+}

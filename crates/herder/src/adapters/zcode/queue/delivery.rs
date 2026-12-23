@@ -1,6 +1,8 @@
 use super::*;
 use crate::adapters::{
     ahap_dispatch::{Call, Fault, Profile, stdio},
+    zcode::cold_continuation::Preflight,
+    zcode::cold_send,
     external_registry::Backend,
     zcode::{admission, admission_read, create::ZcodeCreateTransport, create_model::with_pin},
 };
@@ -176,6 +178,56 @@ fn lookup(db: &Path, sid: &str, cwd: &str, input: &str, k: &str) -> Option<Value
     history(&row, input, cwd, k)
 }
 
+/// Who proves that a queued write may run on the subscription. Each authority has its own
+/// predicate: the loaded one is the live send's and is not widened for the cold path.
+#[derive(Clone, Copy)]
+pub(crate) enum Authority<'a> {
+    /// The loaded Queue of a live session: not a draft, with history.
+    Loaded,
+    /// The owned draft this process created, by its draft fingerprint.
+    Draft(&'a Value),
+    /// A cold session restored by `prepare`, by the state `cold_send::prepared` proved.
+    Prepared(&'a Preflight),
+}
+
+/// A queued write decided on a proven subscription. Staging reads and decides, and writes
+/// nothing; the native command runs later, inside the journal fence held by the caller.
+pub(crate) enum Staged {
+    Cancel {
+        key: String,
+        sid: String,
+    },
+    Send {
+        key: String,
+        sid: String,
+        input: String,
+        command: String,
+        envelope: Value,
+    },
+}
+
+impl Staged {
+    /// The journal key and the session that the fence records this command under.
+    pub(crate) fn fence(&self) -> (&str, &str) {
+        match self {
+            Staged::Cancel { key, sid } | Staged::Send { key, sid, .. } => (key, sid),
+        }
+    }
+}
+
+/// The journal key of a cold queued send, computed before the fence from the request alone.
+/// It is the key the send is recorded under, so a restored session's receipt is looked up
+/// by the same key as a loaded one. `None` when the envelope would not be built.
+pub(crate) fn cold_key(o: &Value, sid: &str, cwd: &str) -> Option<String> {
+    // A recovery boundary reads the lease; the cold path never carries one (as in the TS gate).
+    if o.get("recoveryBoundary").is_some() {
+        return None;
+    }
+    let input = id(&o["inputId"])?;
+    let env = envelope(o, sid, false, 0)?;
+    Some(key(input, cwd, &env["commandId"], &o["message"], &env["payload"]["requestedDelivery"]))
+}
+
 /// One supervisor-owned workspace and lease generation per AHAP process.
 pub struct Writer<'a> {
     pub instance: ZcodeInstance,
@@ -244,29 +296,34 @@ impl Writer<'_> {
             "getMessageAdmission" => return self.recover(rt, &j, sid, p.input_id.as_deref().ok_or(DENIED)?),
             _ => {}
         }
-        let owned = drafts.remove(sid);
-        let proof = owned.as_ref().map(|(_, v)| v.clone());
         let cancel = call.method() == "cancelTurn";
+        // A stop refuses before the owned draft is taken, so the draft keeps its authority.
         if !cancel && (self.stopped)(sid) {
             return Err(DENIED);
         }
-        let mut sub = rt
-            .block_on(async {
-                let t = match owned {
-                    Some((conn, _)) => {
-                        Subscription::attach(
-                            conn,
-                            json!({"workspacePath":self.cwd,"workspaceIdentity":self.cwd,"workspaceKey":self.cwd}),
-                            sid,
-                        )
-                        .await?
+        let owned = drafts.remove(sid);
+        let proof = owned.as_ref().map(|(_, v)| v.clone());
+        let attached = match owned {
+            Some((conn, authority)) => {
+                let workspace = json!({"workspacePath":self.cwd,"workspaceIdentity":self.cwd,"workspaceKey":self.cwd});
+                match rt.block_on(Subscription::attach(conn, workspace, sid)) {
+                    Ok(transport) => rt.block_on(QueueSubscription::subscribe(transport)),
+                    Err((conn, error)) => {
+                        // The attach only reads and registers a listener: nothing was sent, so
+                        // the refusal is proven and the draft authority comes back.
+                        drafts.insert(sid.to_owned(), (conn, authority));
+                        Err(error)
                     }
-                    None => Subscription::open(self.instance.clone(), Path::new(self.cwd), sid).await?,
-                };
-                QueueSubscription::subscribe(t).await
-            })
-            .map_err(|_| DENIED)?;
-        let result = self.mutate(rt, &j, &mut sub, proof.as_ref(), cancel, p.input_id.as_deref(), o);
+                }
+            }
+            None => rt.block_on(async {
+                let transport = Subscription::open(self.instance.clone(), Path::new(self.cwd), sid).await?;
+                QueueSubscription::subscribe(transport).await
+            }),
+        };
+        let mut sub = attached.map_err(|_| DENIED)?;
+        let authority = proof.as_ref().map_or(Authority::Loaded, Authority::Draft);
+        let result = self.mutate(rt, &j, &mut sub, authority, cancel, p.input_id.as_deref(), o);
         rt.block_on(sub.close());
         result
     }
@@ -332,23 +389,54 @@ impl Writer<'_> {
         Ok(if settled.is_ok() { result.unwrap_or(unknown) } else { unknown })
     }
 
-    fn mutate(
+    /// The queued write on a proven subscription, fenced: stage, then the native command
+    /// inside `Store::send`. Shared by the Writer; the cold handoff calls `stage` and `native`
+    /// inside its own fence, so it never takes the journal lock twice.
+    pub(crate) fn mutate(
         &self,
         rt: &Runtime,
         j: &Journal,
         sub: &mut QueueSubscription,
-        proof: Option<&Value>,
+        authority: Authority<'_>,
         cancel: bool,
         target: Option<&str>,
         o: &Value,
     ) -> Reply {
+        let staged = self.stage(rt, j, sub, authority, cancel, target, o)?;
+        let (key, sid) = staged.fence();
+        let mut result = None;
+        self.lease
+            .send(j, sid, key, || {
+                let (receipt, reply) = self.native(rt, sub, &staged)?;
+                result = Some(reply);
+                Ok(receipt)
+            })
+            .map_err(|_| UNKNOWN)?;
+        result.ok_or(UNKNOWN)
+    }
+
+    /// Reads and decides the queued write, with no native write and no journal write. A refusal
+    /// here is proven: the command was not sent.
+    pub(crate) fn stage(
+        &self,
+        rt: &Runtime,
+        j: &Journal,
+        sub: &mut QueueSubscription,
+        authority: Authority<'_>,
+        cancel: bool,
+        target: Option<&str>,
+        o: &Value,
+    ) -> Result<Staged, Fault> {
         let t = &mut sub.transport;
         let sid = t.session.clone();
         let read = |v: &Value, q: &Snapshot| {
             v["session"]["workspace"]["workspacePath"] == self.cwd
-                && match proof {
-                    Some(p) => empty(q) && draft(v, &sid, self.cwd).as_ref() == Some(p),
-                    None => q.control.phase != "draft" && v["messages"].as_array().is_some_and(|m| !m.is_empty()),
+                && match authority {
+                    Authority::Loaded => {
+                        q.control.phase != "draft" && v["messages"].as_array().is_some_and(|m| !m.is_empty())
+                    }
+                    Authority::Draft(p) => empty(q) && draft(v, &sid, self.cwd).as_ref() == Some(p),
+                    Authority::Prepared(before) => cold_send::prepared(before, v, &snapshot_json(q)).is_ok(),
                 }
         };
         let first = rt.block_on(t.read_loaded()).map_err(|_| DENIED)?;
@@ -358,7 +446,8 @@ impl Writer<'_> {
         let env = if cancel {
             Value::Null
         } else {
-            let e = envelope(o, &sid, proof.is_some(), chrono::Utc::now().timestamp_millis() as u64).ok_or(DENIED)?;
+            let initial = matches!(authority, Authority::Draft(_));
+            let e = envelope(o, &sid, initial, chrono::Utc::now().timestamp_millis() as u64).ok_or(DENIED)?;
             if rt.block_on(t.query(id(&e["commandId"]).ok_or(DENIED)?)).map_err(|_| DENIED)?.is_some() {
                 return Err(DENIED);
             }
@@ -374,21 +463,7 @@ impl Writer<'_> {
             if !cancellable(&first, &v, &fresh, target) {
                 return Err(DENIED);
             }
-            let k = format!("cancel:{}", hash(json!([sid, turn])));
-            self.lease
-                .send(j, &sid, &k, || {
-                    let mut args = t.workspace.clone();
-                    args["taskId"] = json!(sid);
-                    let reply = rt
-                        .block_on(t.conn.request("zcode-task", "stopGeneration", json!([args]), LIMIT))
-                        .map_err(|_| io::Error::other("stop"))?;
-                    if reply.payload == false || reply.payload["ok"] == false {
-                        return Err(io::Error::other("stop"));
-                    }
-                    Ok("stopped".into())
-                })
-                .map_err(|_| UNKNOWN)?;
-            return Ok(json!({"ok":true}));
+            return Ok(Staged::Cancel { key: format!("cancel:{}", hash(json!([sid, turn]))), sid });
         }
         let command = id(&env["commandId"]).ok_or(DENIED)?;
         let input = id(&o["inputId"]).ok_or(DENIED)?;
@@ -412,185 +487,53 @@ impl Writer<'_> {
         {
             return Err(DENIED);
         }
-        let mut result = None;
-        self.lease
-            .send(j, &sid, &k, || {
+        Ok(Staged::Send {
+            key: k,
+            sid,
+            input: input.to_owned(),
+            command: command.to_owned(),
+            envelope: env,
+        })
+    }
+
+    /// The native command of a staged write, on the proven subscription. Returns the journal
+    /// receipt and the Writer's reply; the reply's reads (admission, stop) follow the send.
+    pub(crate) fn native(&self, rt: &Runtime, sub: &mut QueueSubscription, staged: &Staged) -> io::Result<(String, Value)> {
+        let t = &mut sub.transport;
+        match staged {
+            Staged::Cancel { sid, .. } => {
+                let mut args = t.workspace.clone();
+                args["taskId"] = json!(sid);
+                let reply = rt
+                    .block_on(t.conn.request("zcode-task", "stopGeneration", json!([args]), LIMIT))
+                    .map_err(|_| io::Error::other("stop"))?;
+                if reply.payload == false || reply.payload["ok"] == false {
+                    return Err(io::Error::other("stop"));
+                }
+                Ok(("stopped".into(), json!({"ok": true})))
+            }
+            Staged::Send { key: k, sid, input, command, envelope } => {
                 let ack = rt
-                    .block_on(t.rpc("sendConversationCommandV4", json!({"envelope":env})))
+                    .block_on(t.rpc("sendConversationCommandV4", json!({"envelope": envelope})))
                     .map_err(|_| io::Error::other("send"))?;
-                let r = receipt(&ack, command, &sid, input).ok_or(io::Error::other("ack"))?;
-                result = Some(r.clone());
-                Ok(r.to_string())
-            })
-            .map_err(|_| UNKNOWN)?;
-        let mut reply = result.ok_or(UNKNOWN)?;
-        if let Some(admission) = lookup(self.native, &sid, self.cwd, input, &k)
-            && let Some(anchor) = admission.pointer("/receipt/nativeInputMessageId")
-        {
-            reply["nativeInputMessageId"] = anchor.clone();
-            reply["pending"] = json!(false);
+                let r = receipt(&ack, command, sid, input).ok_or(io::Error::other("ack"))?;
+                let mut reply = r.clone();
+                if let Some(admission) = lookup(self.native, sid, self.cwd, input, k)
+                    && let Some(anchor) = admission.pointer("/receipt/nativeInputMessageId")
+                {
+                    reply["nativeInputMessageId"] = anchor.clone();
+                    reply["pending"] = json!(false);
+                }
+                if (self.stopped)(sid) {
+                    reply["ok"] = json!(false);
+                    reply["held"] = json!(true);
+                }
+                Ok((r.to_string(), reply))
+            }
         }
-        if (self.stopped)(&sid) {
-            reply["ok"] = json!(false);
-            reply["held"] = json!(true);
-        }
-        Ok(reply)
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn draft_requires_exact_empty_runtime_and_queue() {
-        let v = json!({"session":{"sessionId":"s","traceId":"t","workspace":{"workspacePath":"/w"},"status":"idle"},
-            "messages":[],"runtime":{"eventSeq":0,"stateRevision":1,"pendingRequestIds":[]},
-            "settings":{"model":{"current":{"providerId":"p","modelId":"m"}},"permission":{"mode":"build"}}});
-        let proof = draft(&v, "s", "/w").unwrap();
-        for (path, value) in [
-            ("/session/traceId", json!("other")),
-            ("/messages", json!([{}])),
-            ("/runtime/eventSeq", json!(1)),
-            ("/settings/model/current/modelId", json!("other")),
-            ("/settings/permission/mode", json!("yolo")),
-            ("/session/workspace/workspacePath", json!("/x")),
-        ] {
-            let mut changed = v.clone();
-            *changed.pointer_mut(path).unwrap() = value;
-            assert_ne!(draft(&changed, "s", "/w").as_ref(), Some(&proof));
-        }
-        let mut q:Snapshot=serde_json::from_value(json!({"sessionId":"s","revision":1,"seq":0,"logEpoch":"e",
-            "control":{"phase":"draft","activeWorks":[],"apiRetry":null,"stopState":"idle","canStop":false,"sessionEnded":false},
-            "queue":{"autoDrain":false,"items":[]}})).unwrap();
-        assert!(empty(&q));
-        let active = json!({"runtime":{"activeTurnId":"t"}});
-        assert!(!cancellable(&active, &active, &q, None));
-        q.control.extra["canStop"] = json!(true);
-        assert!(cancellable(&active, &active, &q, None));
-        assert!(!cancellable(&v, &active, &q, None));
-        q.control.extra["canStop"] = json!(false);
-        q.control.extra["activeWorks"] = json!([{}]);
-        assert!(!empty(&q));
-    }
-
-    #[test]
-    fn exact_modes_and_origin() {
-        let b = json!({"turnId":"t","userMessageId":"u","completedAt":3});
-        let mut c = Crash {
-            input: "i".into(),
-            invocation: "a".into(),
-            killed_invocation: "a".into(),
-            observed: 1,
-            killed_at: 2,
-            controller_sdk_and_tree_gone: true,
-        };
-        assert!(qualifies(&c, &b, 4));
-        assert!(!qualifies(&c, &b, 2));
-        c.controller_sdk_and_tree_gone = false;
-        assert!(!qualifies(&c, &b, 4));
-        let mut o = json!({"inputId":"i","message":"body","queue":true});
-        assert_eq!(envelope(&o, "s", true, 1).unwrap()["commandId"], "agent-herder:auto:i");
-        o["origin"] = json!("human");
-        assert!(envelope(&o, "s", true, 1).is_none());
-        assert_eq!(envelope(&o, "s", false, 1).unwrap()["commandId"], "i");
-        o["steer"] = json!(true);
-        assert!(envelope(&o, "s", false, 1).is_none());
-        o["queue"] = json!(false);
-        assert_eq!(envelope(&o, "s", false, 1).unwrap()["payload"]["requestedDelivery"], "guide");
-        for invalid in [json!(" "), json!("x\n"), json!(false), json!("a".repeat(4097))] {
-            assert!(id(&invalid).is_none());
-        }
-    }
-
-    #[test]
-    fn collision_or_foreign_anchor_is_not_delivery() {
-        let k = key("i", "/w", &json!("i"), &json!("body"), &json!("queue"));
-        assert_eq!(hash(json!("i")).len(), 64);
-        let row = json!({"status":"promoted","mid":"m","message":{"role":"user","anchor":{"sourceCommandId":"i"}},
-            "payload":{"text":"body","intent":{"kind":"sendText","text":"body","clientId":"agent-herder",
-                "queueItemId":"queue_i","sourceCommandId":"i","requestedDelivery":"queue"},"conversationInputIntent":{"sourceCommandId":"i"}}});
-        assert_eq!(history(&row, "i", "/w", &k).unwrap()["receipt"]["nativeInputMessageId"], "m");
-        assert!(history(&row, "i", "/other", &k).is_none());
-        for path in ["/payload/text", "/payload/intent/clientId", "/message/anchor/sourceCommandId", "/message/role"] {
-            let mut bad = row.clone();
-            *bad.pointer_mut(path).unwrap() = json!("foreign");
-            assert!(history(&bad, "i", "/w", &k).is_none());
-        }
-    }
-
-    #[test]
-    fn restart_reconciles_exact_native_row_without_second_write() {
-        use crate::adapters::ahap_dispatch::{Action, Phase};
-        use crate::domain::address::{InstanceRef, NodeRef};
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("db");
-        let db = Connection::open(&path).unwrap();
-        db.execute_batch(r#"create table session(id,directory,parent_id); insert into session values('s','/w',null);
-            create table message(session_id,id,data,sequence); create table session_input(session_id,id,kind,status,payload,promoted_message_id);
-            insert into session_input values('s','queue_agent-herder:auto:i','sendText','admitted',
-            '{"text":"body","intent":{"text":"body","kind":"sendText","sourceCommandId":"agent-herder:auto:i","clientId":"agent-herder","queueItemId":"queue_agent-herder:auto:i","requestedDelivery":"queue"},"conversationInputIntent":{"sourceCommandId":"agent-herder:auto:i"}}',null);"#).unwrap();
-        let store = || Store::new(dir.path(), "h", "p").unwrap();
-        let lease = store();
-        let j = lease
-            .lifecycle(&lease.load().unwrap(), || {
-                Ok(Step::Drained { turn_idle: true, permissions_clear: true, queue_empty: true, cursor: 0 })
-            })
-            .unwrap();
-        let j = lease
-            .lifecycle(&j, || {
-                Ok(Step::Stopped { unsubscribed: true, exited: true, children_gone: true, tab_released: true })
-            })
-            .unwrap();
-        let j = lease.start(&j, Backend::Rust, |_| Ok(())).unwrap();
-        let j =
-            lease.lifecycle(&j, || Ok(Step::Checked { capabilities: true, exact_read: true, subscriptions: 1 })).unwrap();
-        let k = key("i", "/w", &json!("agent-herder:auto:i"), &json!("body"), &json!("queue"));
-        assert!(lease.send(&j, "s", &k, || Err(io::Error::other("lost"))).is_err());
-        let restarted = store();
-        let writer = Writer {
-            instance: ZcodeInstance::new(InstanceRef { node: NodeRef("h".into()), instance_id: "p".into() },dir.path().into()).unwrap(),
-            cwd: "/w", native: &path,
-            lease: &restarted, generation: j.generation,
-            pin: None,
-            stopped: &|_| false,
-            crash: &|_, _| Some(Crash{input:"i".into(),invocation:"a".into(),killed_invocation:"a".into(),observed:2,killed_at:3,controller_sdk_and_tree_gone:true}),
-        };
-        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
-        let profile = Profile::new("zcode", &["init", "getMessageAdmission"]).unwrap();
-        let invoke = |sid| {
-            let line = json!({"jsonrpc":"2.0","id":1,"method":"getMessageAdmission","params":{"id":sid,"inputId":"i"}});
-            let Action::Invoke(call) = profile.dispatch(Phase::Ready, line.to_string().as_bytes()).1.unwrap() else {
-                panic!()
-            };
-            call.finish(writer.invoke(&rt, &mut Drafts::new(), &call)).unwrap()
-        };
-        assert_eq!(invoke("foreign")["state"], "unknown");
-        assert!(lease.load().unwrap().pending.is_some());
-        assert_eq!(invoke("s")["state"], "admitted");
-        let settled = lease.load().unwrap();
-        assert!(settled.pending.is_none());
-        assert!(lease.send(&settled, "s", &k, || panic!("replay")).is_err());
-        db.execute_batch(r#"create table turn_usage(session_id,turn_id,user_message_id,status,started_at,completed_at);
-            insert into turn_usage values('s','t','u','cancelled',1,4); create table part(session_id,data,time_created);
-            update session_input set status='promoted',promoted_message_id='u';
-            insert into message values('s','u','{"role":"user","anchor":{"sourceCommandId":"agent-herder:auto:i","turnId":"t"}}',1),
-            ('s','a','{"role":"assistant","parentID":"u","anchor":{"turnId":"t"}}',2);"#).unwrap();
-        let b=json!({"turnId":"t","userMessageId":"u","completedAt":4});
-        assert!(writer.interrupted(&rt,&settled,"s",&b,5).is_some());
-        db.execute_batch(r#"insert into message values('s','x','{"role":"user"}',3)"#).unwrap();
-        assert!(writer.interrupted(&rt,&settled,"s",&b,5).is_none());
-    }
-
-    #[test]
-    fn only_exact_positive_receipts_settle() {
-        let ack = json!({"commandId":"c","status":"accepted","result":{
-            "type":"inputAccepted","inputId":"native","delivery":"queue"}});
-        assert_eq!(receipt(&ack, "c", "s", "i").unwrap()["inputId"], "i");
-        assert!(receipt(&ack, "other", "s", "i").is_none());
-        for (key, value) in [("sessionId", "other"), ("status", "duplicate"), ("status", "rejected")] {
-            let mut bad = ack.clone();
-            bad[key] = json!(value);
-            assert!(receipt(&bad, "c", "s", "i").is_none());
-        }
-    }
-}
+#[path = "delivery_tests.rs"]
+mod tests;
