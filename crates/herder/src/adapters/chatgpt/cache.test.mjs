@@ -79,16 +79,10 @@ test('passive snapshots and sidebar work offline, reject stale or unrelated data
   const live=(await display()).value;
   assert.equal(live.messages.map(m=>m.text).join(','),'hello,ping,PONG');
   assert.equal(live.omitted,true);
-  // A reply that the page marks final (`data-final-response`) is final for the reader that has no `status`/`end_turn`.
+  // A reply built from the DOM carries no end-of-turn evidence, whatever the page shows: a hidden tab has no stop button while the
+  // turn runs and its DOM lags (live 23.12). Only data of the page or its stream can say that a turn ended.
   const pong=live.messages.find(m=>m.text==='PONG'), ping=live.messages.find(m=>m.text==='ping');
-  assert.deepEqual([pong.completionStatus,pong.endTurn],['finished_successfully',true]);
-  assert.deepEqual([ping.completionStatus,ping.endTurn],[undefined,undefined]);
-  // The page still shows a stop button: the node can appear before the answer is complete, so it proves nothing.
-  context.document.querySelectorAll=()=>[promptNode('m','hello'),promptNode('next','ping'),finalNode,stopButton];
-  const running=(await display()).value.messages.find(m=>m.text==='PONG');
-  assert.deepEqual([running.completionStatus,running.endTurn],[undefined,undefined]);
-  context.document.querySelectorAll=()=>[promptNode('m','hello'),promptNode('next','ping'),finalNode];
-  assert.equal(live.contiguous_tail_start,null);
+  assert.deepEqual([pong.completionStatus,pong.endTurn,ping.completionStatus,ping.endTurn],[undefined,undefined,undefined,undefined]);
   context.document.querySelectorAll=()=>[promptNode('unrelated','other'),finalNode];
   assert.equal((await display()).value.messages.length,1);
   context.document.querySelectorAll=()=>[user,answer];
