@@ -313,14 +313,23 @@ impl AhapOpenCode {
         let cold_queue = self.policy.harness == "zcode"
             && self.automatic_continuation_supported()
             && self.client.supports("getQueuedContinuationState");
-        let result = self.raw_call(
+        let result = match self.raw_call(
             if cold_queue {
                 "getQueuedContinuationState"
             } else {
                 "getSession"
             },
             json!({"id":target.native_session_id}),
-        )?;
+        ) {
+            Ok(result) => result,
+            Err(error) => match unreadable_chatgpt_status(&self.policy.harness, &target.native_session_id) {
+                Some(open) => {
+                    crate::application::log_queue::line(format!("deliver: chatgpt status unreadable ({}); the chat stays open for a queued send", error.0));
+                    open
+                }
+                None => return Err(error),
+            },
+        };
         if result.get("id").and_then(Value::as_str) != Some(target.native_session_id.as_str())
             || result.get("harness").and_then(Value::as_str) != Some(self.policy.harness.as_str())
         {

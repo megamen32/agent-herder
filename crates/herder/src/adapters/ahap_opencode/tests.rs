@@ -173,6 +173,8 @@ for line in sys.stdin:
  elif m=='createSession':
   with open(os.environ['TRACE']+'.create','w') as f:json.dump(p['options'],f)
   v={'id':session,'harness':harness}
+ elif m=='getSession' and os.environ['MODE']=='status_fails':
+  print(json.dumps({'jsonrpc':'2.0','id':r['id'],'error':{'code':-32000,'message':'remote'}}),flush=True);continue
  elif m=='getSession':v={'id':session,'harness':harness,'status':'idle'}
  elif m=='getRecoveryBoundary':v=({'id':session,'status':'failed','turnId':'failed-turn','inputItemId':'latest-user','startedAtMs':int(time.time()*1000)} if harness=='chatgpt' and os.environ['MODE']=='recovery' else None)
  elif m=='getQueuedContinuationState':
@@ -367,5 +369,27 @@ async fn automatic_composition_sets_typed_origin_and_confirms_exact_synthetic_re
             automatic.then_some("automation")
         );
         assert_eq!(rows[0].pointer("/options/queue"), Some(&json!(true)));
+    }
+}
+
+/// The browser runner's own pause between reads (or a stalled status read) must not forbid a queued send:
+/// the page decides, and the runner's preflight still refuses a chat whose turn is running.
+#[tokio::test]
+async fn a_chatgpt_status_read_that_fails_leaves_the_queued_send_open() {
+    for (harness, opens) in [("chatgpt", true), ("opencode", false)] {
+        let (_fixture, adapter) = setup_with_policy("status_fails", harness, SendMode::Queue, "chat-1").unwrap();
+        let address = SessionAddress { instance: adapter.instance.clone(), native_session_id: "chat-1".into() };
+        let snapshot = adapter.snapshot(&address).await;
+        if !opens {
+            assert!(snapshot.is_err(), "{harness}: only a browser chat is opened without its status");
+            continue;
+        }
+        let snapshot = snapshot.unwrap();
+        assert_eq!(snapshot.activity, SessionActivity::ColdPreparable);
+        assert!(!snapshot.human_stop);
+        let queue = crate::domain::adapter::SendCommand { mode: SendMode::Queue };
+        assert!(crate::domain::adapter::decide_send(&snapshot, &queue).is_ok());
+        let start = crate::domain::adapter::SendCommand { mode: SendMode::Start };
+        assert!(crate::domain::adapter::decide_send(&snapshot, &start).is_err(), "no guess that the chat is idle");
     }
 }
