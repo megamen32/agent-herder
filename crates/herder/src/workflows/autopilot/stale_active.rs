@@ -193,6 +193,7 @@ mod tests {
                 reason: "x".into(),
             },
             receipt: None,
+            attempts: 0,
         }];
         let next = cleared(&record);
         assert!(next.active.is_none());

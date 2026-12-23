@@ -109,15 +109,16 @@ mod tests {
             key: format!("{run_key}:stop"),
             effect: Effect::StopRun { run_key: run_key.into(), reason: "done".into() },
             receipt: None,
+            attempts: 0,
         }
     }
 
     fn correction(key: &str) -> Intent {
-        Intent { key: key.into(), effect: Effect::SendCorrection { text: "fix".into(), delivery_key: key.into() }, receipt: None }
+        Intent { key: key.into(), effect: Effect::SendCorrection { text: "fix".into(), delivery_key: key.into() }, receipt: None, attempts: 0 }
     }
 
     fn callback(key: &str) -> Intent {
-        Intent { key: key.into(), effect: Effect::CallbackFinish { run_key: "run-a".into(), thread: "t".into(), text: "end".into() }, receipt: None }
+        Intent { key: key.into(), effect: Effect::CallbackFinish { run_key: "run-a".into(), thread: "t".into(), text: "end".into() }, receipt: None, attempts: 0 }
     }
 
     fn chat(pending: Vec<Intent>, callbacks: Vec<Intent>, active: bool) -> ChatRecord {

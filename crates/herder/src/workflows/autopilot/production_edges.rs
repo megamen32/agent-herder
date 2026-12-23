@@ -137,19 +137,22 @@ impl Edges for Production<'_> {
     /// Effect: the existing cancel path for the admitted run of `run_key`. A run that was never
     /// admitted has nothing to stop.
     async fn stop(&self, run_key: &str, reason: &str) -> Result<(), String> {
-        // The cancel below does not carry the reason; the log keeps it for the job that ends as cancelled.
-        crate::application::log_queue::line(format!("[autopilot {run_key}] run stopped: {reason}"));
-        let jobs = self.app.jobs.live().map_err(|error| error.to_string())?;
-        let Some(job) = jobs
-            .iter()
-            .find(|job| is_run_job(&job.kind, &job.request_key, self.workflow, run_key))
-        else {
-            return Ok(());
-        };
-        self.app.jobs.cancel(&job.id).map_err(|error| error.to_string())?;
-        self.app.cancel(&job.id);
-        Ok(())
+        stop_admitted_run(self.app, self.workflow, run_key, reason)
     }
+}
+
+/// Effect: cancels the admitted run of `run_key` of `workflow`, if it was ever admitted. Shared by
+/// the browser and the session transports.
+pub fn stop_admitted_run(app: &WorkflowApplication, workflow: &str, run_key: &str, reason: &str) -> Result<(), String> {
+    // The cancel below does not carry the reason; the log keeps it for the job that ends as cancelled.
+    crate::application::log_queue::line(format!("[autopilot {run_key}] run stopped: {reason}"));
+    let jobs = app.jobs.live().map_err(|error| error.to_string())?;
+    let Some(job) = jobs.iter().find(|job| is_run_job(&job.kind, &job.request_key, workflow, run_key)) else {
+        return Ok(());
+    };
+    app.jobs.cancel(&job.id).map_err(|error| error.to_string())?;
+    app.cancel(&job.id);
+    Ok(())
 }
 
 #[cfg(test)]

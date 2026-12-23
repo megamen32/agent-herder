@@ -87,7 +87,7 @@ mod tests {
     use super::*;
 
     fn intent(key: &str, effect: Effect) -> Intent {
-        Intent { key: key.into(), effect, receipt: None }
+        Intent { key: key.into(), effect, receipt: None, attempts: 0 }
     }
 
     #[test]

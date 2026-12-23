@@ -16,6 +16,7 @@ use super::{
     role_chats,
     role_guard,
     roles::{self, Reservation},
+    session_tick,
     settings,
     stale_active::{self, RunLookup},
     tick_loop::{self, Account},
@@ -173,8 +174,10 @@ pub async fn run_native(app: &WorkflowApplication, now_ms: u64) -> Result<Value,
     }
     // Each account's bezbrowser binding comes from its own instance profile. An account whose
     // binding is missing or unreadable is skipped with a warning; the others still run.
+    // Session accounts (`instance`) have no browser binding: only the browser accounts are planned.
     let sources = bezbrowser::sources_from_process();
-    let (bound, skipped) = bezbrowser::plan(&accounts, &sources, crate::application::browser_mcp::load);
+    let browser: Vec<Account> = accounts.iter().filter(|account| account.instance.is_none()).cloned().collect();
+    let (bound, skipped) = bezbrowser::plan(&browser, &sources, crate::application::browser_mcp::load);
     let mut warnings = settings.warnings;
     warnings.extend(skipped);
     // Stale starts are cleared before the sweep: a chat whose tab is closed is never settled, so this is
@@ -192,6 +195,24 @@ pub async fn run_native(app: &WorkflowApplication, now_ms: u64) -> Result<Value,
     let baselines = baseline::WorkflowBaseline { repository: &app.workflows, workflow: WORKFLOW };
     let mut settled = 0usize;
     let mut swept = false;
+    // Session accounts: their chats are herder sessions, read through the session port. A failure of one
+    // account is a warning; the next minute reads it again. They go first: a browser account that fails below
+    // ends the whole tick, and that must not stop the sessions.
+    let session_accounts: Vec<&Account> = accounts.iter().filter(|account| account.instance.is_some()).collect();
+    if !session_accounts.is_empty() {
+        let definition = selected(&app.workflows)?;
+        let port = session_tick::port_of(host);
+        for account in session_accounts {
+            match session_tick::run_account(app, port.clone(), &host.identity, &definition, account, now_ms).await {
+                Ok((count, chat_warnings)) => {
+                    settled += count;
+                    swept = true;
+                    warnings.extend(chat_warnings);
+                }
+                Err(error) => warnings.push(format!("autopilot account {}: session transport failed: {error}", account.profile)),
+            }
+        }
+    }
     for (account, binding) in &bound {
         let identity = CdpTargetIdentity {
             node_id: host.instance_ref.clone(),
@@ -289,7 +310,7 @@ pub async fn run_native(app: &WorkflowApplication, now_ms: u64) -> Result<Value,
     Ok(json!({"chats": settled, "sweep": swept, "warnings": warnings}))
 }
 
-fn selected(repository: &WorkflowRepository) -> Result<WorkflowDefinition, String> {
+pub(super) fn selected(repository: &WorkflowRepository) -> Result<WorkflowDefinition, String> {
     let file = repository.read().map_err(|error| error.to_string())?;
     file.workflows
         .into_iter()
@@ -298,7 +319,7 @@ fn selected(repository: &WorkflowRepository) -> Result<WorkflowDefinition, Strin
 }
 
 /// Effect: the chats of one profile that hold an open autopilot run, from the stored chat records.
-fn active_chats(repository: &WorkflowRepository, profile: &str) -> io::Result<Vec<String>> {
+pub(super) fn active_chats(repository: &WorkflowRepository, profile: &str) -> io::Result<Vec<String>> {
     let file = repository.read()?;
     let records: Vec<serde_json::Value> = file
         .state
@@ -367,7 +388,7 @@ pub(super) fn clear_stale_active(app: &WorkflowApplication, profile: &str, now_m
 }
 
 /// Effect: the reservations of every other chat record, as the CAS save sees them.
-fn other_reservations(repository: &WorkflowRepository, own_key: &str) -> io::Result<Vec<Reservation>> {
+pub(super) fn other_reservations(repository: &WorkflowRepository, own_key: &str) -> io::Result<Vec<Reservation>> {
     let file = repository.read()?;
     Ok(file
         .state
@@ -415,14 +436,18 @@ async fn settle(
         .map_err(|error| error.to_string())?;
     let entry = baseline::entry_for(known, chat, record.cursor.as_deref(), reading);
     let effective = baseline::with_entry(&record, entry.clone());
-    let mut warnings: Vec<String> = match reading {
+    let mut warnings: Vec<String> = live::exhausted_keys(&record.runtime.callbacks)
+        .into_iter()
+        .map(|key| format!("autopilot chat {chat}: callback {key} not confirmed after its attempts; dropped"))
+        .collect();
+    warnings.extend(match reading {
         Ok(Some(snapshot)) => {
             visibility::first_sweep_warning(chat, effective.cursor.as_deref(), &snapshot.messages, &record.runtime.own_ids)
                 .into_iter()
                 .collect()
         }
         _ => Vec::new(),
-    };
+    });
     // A failed admission leaves the intent pending; the next tick tries it again.
     let _ = live::execute(&production, &tick_loop::redrive_asks(&record.runtime.pending, runs)).await;
     let others = other_reservations(&app.workflows, &edge::key(&account.profile, chat))
@@ -482,6 +507,7 @@ mod tests {
             summarizer: "session:sum".into(),
             leader: "session:lead".into(),
             callback: None,
+            instance: None,
         };
         let resolver = role_chats::FixedRoles(vec![
             ("session:sum", "summarizer-chat"),
