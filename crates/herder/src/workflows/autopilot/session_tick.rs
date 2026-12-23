@@ -13,7 +13,7 @@ use super::{
     production_ask,
     roles::Reservation,
     session_edge::{self, SessionChat},
-    session_source,
+    session_pages, session_source,
     tick_edge,
     tick_loop::{self, Account},
     visibility,
@@ -102,7 +102,10 @@ pub async fn run_account(
     }
     for chat in &plan {
         let activity = listed.iter().find(|row| &row.session_ref == chat).map(|row| row.last_activity_ms);
-        let (status, messages) = session_edge::read_session(port.as_ref(), identity, chat).await;
+        let needed = records.iter().find(|record| &record.chat == chat).map_or_else(Vec::new, |record| {
+            session_pages::needed_cursors(record.cursor.as_deref(), record.runtime.run.as_ref().map(|run| run.cursor.as_str()))
+        });
+        let (status, messages) = session_edge::read_session(port.as_ref(), identity, chat, &needed, at_ms).await;
         let reading: Result<Option<crate::adapters::chatgpt::passive::ConversationSnapshot>, crate::adapters::chatgpt::passive::PassiveError> = match session_source::read_error(&status).or_else(|| session_source::read_error(&messages)) {
             Some(reason) => {
                 warnings.push(format!("autopilot account {}: chat {chat}: {reason}", account.profile));
@@ -112,7 +115,9 @@ pub async fn run_account(
                 let page = if messages["page"].is_object() { &messages["page"] } else { &messages };
                 let translation = session_source::translate(chat, page, &status);
                 warnings.extend(translation.warnings);
-                Ok(Some(translation.snapshot))
+                let mut snapshot = translation.snapshot;
+                snapshot.contiguous_tail_start = session_pages::contiguous_tail(&needed, &snapshot);
+                Ok(Some(snapshot))
             }
         };
         let read_ok = matches!(reading, Ok(Some(_)));
@@ -147,7 +152,11 @@ async fn settle(
     // A message is history when it is not later than the baseline: the entry cursor is the boundary of
     // those, so only a command created after the baseline starts a run (`baseline::boundary_before`
     // keeps a message at the exact millisecond as history by adding one millisecond here).
-    let known = baseline::Baseline { at_ms: baseline_ms.saturating_add(1), chats: Vec::new() };
+    // An established chat is known: its entry is not computed from the window, which may start after the
+    // baseline now that a history is read page by page (`session_pages::next_read`).
+    let established_chat = record.cursor.as_deref().is_some_and(|cursor| !cursor.is_empty());
+    let known_chats = if established_chat { vec![chat.to_owned()] } else { Vec::new() };
+    let known = baseline::Baseline { at_ms: baseline_ms.saturating_add(1), chats: known_chats };
     let entry = baseline::entry_for(Some(&known), chat, record.cursor.as_deref(), reading);
     let mut warnings: Vec<String> = live::exhausted_keys(&record.runtime.callbacks)
         .into_iter()

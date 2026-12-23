@@ -58,6 +58,8 @@ struct Herder {
     lose_deliver_answer: AtomicBool,
     /// The request key of every deliver call, repeated ones included.
     deliver_calls: Mutex<Vec<String>>,
+    /// Messages per page of a session (0: the whole history in one page).
+    page_size: AtomicUsize,
 }
 
 fn iso(ms: u64) -> String {
@@ -92,14 +94,23 @@ impl Herder {
         id
     }
 
-    /// The session as the list and the page show it.
-    fn page(&self, session: &str) -> Value {
+    /// One page of a session, newest first, as the owner reads it: `page_size` messages per page, the
+    /// cursor of the next page is `page:<offset>` (the whole history when `page_size` is 0).
+    fn page(&self, session: &str, cursor: Option<&str>) -> Value {
         let sessions = self.sessions.lock().unwrap();
-        let messages: Vec<Value> = sessions
+        let all: Vec<Value> = sessions
             .get(session)
-            .map(|entry| entry.messages.iter().rev().map(|m| message_json(m)).collect())
+            .map(|entry| entry.messages.iter().rev().map(message_json).collect())
             .unwrap_or_default();
-        json!({"page": {"backwards_cursor": null, "complete": true, "next_cursor": null, "messages": messages}, "session_ref": session})
+        let size = match self.page_size.load(Ordering::SeqCst) {
+            0 => all.len().max(1),
+            size => size,
+        };
+        let offset = cursor.and_then(|cursor| cursor.strip_prefix("page:")).and_then(|offset| offset.parse::<usize>().ok()).unwrap_or(0);
+        let end = offset.saturating_add(size).min(all.len());
+        let next = (end < all.len()).then(|| format!("page:{end}"));
+        let messages = &all[offset.min(end)..end];
+        json!({"page": {"backwards_cursor": null, "complete": next.is_none(), "next_cursor": next, "messages": messages}, "session_ref": session})
     }
 
     fn answer(&self, request: catalog::Request) -> Option<CallToolResult> {
@@ -121,11 +132,11 @@ impl Herder {
                 let entry = sessions.get(&session_ref)?;
                 Some(CallToolResult::structured(json!({"session_ref": session_ref, "status": entry.status, "complete": true})))
             }
-            catalog::Request::Session(catalog::Session::Messages { session_ref, .. }) => {
+            catalog::Request::Session(catalog::Session::Messages { session_ref, cursor }) => {
                 if session_ref == WORK && self.fail_messages.swap(false, Ordering::SeqCst) {
                     return Some(timeout_answer());
                 }
-                Some(CallToolResult::structured(self.page(&session_ref)))
+                Some(CallToolResult::structured(self.page(&session_ref, cursor.as_deref())))
             }
             catalog::Request::Deliver(catalog::Deliver::Session { session_ref, message, request_key, .. }) => {
                 self.deliver_calls.lock().unwrap().push(request_key.clone());
@@ -313,8 +324,19 @@ fn session_e2e_old_sessions_are_never_picked_up() {
 
 #[test]
 fn session_e2e_command_run_reaches_done_with_one_callback() {
+    command_run_reaches_done(0);
+}
+
+/// The same run when the owner's history comes three messages per page: the whole run still reads
+/// every page of the work session and reaches its end.
+#[test]
+fn session_e2e_command_run_reaches_done_with_paged_history() {
+    command_run_reaches_done(3);
+}
+
+fn command_run_reaches_done(page_size: usize) {
     let directory = tempfile::tempdir().unwrap();
-    let herder = Arc::new(Herder::default());
+    let herder = Arc::new(Herder { page_size: AtomicUsize::new(page_size), ..Herder::default() });
     let callbacks = Arc::new(Callbacks::default());
     let application = application(directory.path(), &herder, &callbacks);
     tick(&application, &herder, T0);

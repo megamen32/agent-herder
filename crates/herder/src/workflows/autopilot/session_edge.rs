@@ -1,7 +1,7 @@
 //! Effects of the session transport. Each function makes one catalog call through the
 //! `ApplicationPort` the tick was given (FLEET, or the host's reads and deliver ports). The
 //! decisions are in `session_source`; the chat's `Edges` (`SessionChat`) performs the steps.
-use super::{ask_queue::Ask, ask_run, live::Edges, production_ask, production_callback, production_edges, session_source};
+use super::{ask_queue::Ask, ask_run, live::Edges, production_ask, production_callback, production_edges, session_pages, session_source};
 use crate::auth::identity::ConnectionIdentity;
 use crate::mcp::{catalog, transport::ApplicationPort};
 use crate::workflows::{WorkflowApplication, callbacks::WorkflowCallback};
@@ -41,9 +41,9 @@ pub fn status_request(session_ref: &str) -> catalog::Request {
     catalog::Request::Session(catalog::Session::Status { session_ref: session_ref.to_owned() })
 }
 
-/// Pure: the first page of one session's messages.
-pub fn messages_request(session_ref: &str) -> catalog::Request {
-    catalog::Request::Session(catalog::Session::Messages { session_ref: session_ref.to_owned(), cursor: None })
+/// Pure: the messages request of one page of a session: the first page, or the page `cursor` names.
+pub fn messages_request(session_ref: &str, cursor: Option<&str>) -> catalog::Request {
+    catalog::Request::Session(catalog::Session::Messages { session_ref: session_ref.to_owned(), cursor: cursor.map(str::to_owned) })
 }
 
 /// Pure: the deliver request of one message. The key makes a repeated send the same delivery.
@@ -87,11 +87,32 @@ pub async fn list_sessions(port: &dyn ApplicationPort, identity: &ConnectionIden
     answer_of(port.call(identity, list_request(instance)).await.as_ref())
 }
 
-/// Effect: the status and the first messages page of one session, as the two answers.
-pub async fn read_session(port: &dyn ApplicationPort, identity: &ConnectionIdentity, session_ref: &str) -> (Value, Value) {
+/// Effect: the status and the history of one session, as the two answers. The history is read page by
+/// page from the newest message back (`session_pages::next_read`) and comes back as one page. A failed
+/// page fails the whole history: its answer is the error, and the next tick reads again.
+pub async fn read_session(
+    port: &dyn ApplicationPort,
+    identity: &ConnectionIdentity,
+    session_ref: &str,
+    needed: &[String],
+    baseline_ms: u64,
+) -> (Value, Value) {
     let status = answer_of(port.call(identity, status_request(session_ref)).await.as_ref());
-    let messages = answer_of(port.call(identity, messages_request(session_ref)).await.as_ref());
-    (status, messages)
+    let mut pages: Vec<Value> = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let answer = answer_of(port.call(identity, messages_request(session_ref, cursor.as_deref())).await.as_ref());
+        if answer["code"].is_string() {
+            return (status, answer);
+        }
+        pages.push(if answer["page"].is_object() { answer["page"].clone() } else { answer });
+        let merged = session_pages::merge_pages(&pages);
+        let collected = merged["messages"].as_array().cloned().unwrap_or_default();
+        match session_pages::next_read(merged["next_cursor"].as_str(), pages.len(), needed, &collected, baseline_ms) {
+            Some(next) => cursor = Some(next),
+            None => return (status, json!({"page": merged})),
+        }
+    }
 }
 
 impl SessionChat<'_> {
@@ -143,7 +164,8 @@ mod tests {
             catalog::Request::Sessions(catalog::Sessions::List { ref instance_ref, limit: Some(50), .. }) if instance_ref.as_deref() == Some("opencode-local")
         ));
         assert!(matches!(status_request("session:a"), catalog::Request::Session(catalog::Session::Status { ref session_ref }) if session_ref == "session:a"));
-        assert!(matches!(messages_request("session:a"), catalog::Request::Session(catalog::Session::Messages { cursor: None, .. })));
+        assert!(matches!(messages_request("session:a", None), catalog::Request::Session(catalog::Session::Messages { cursor: None, .. })));
+        assert!(matches!(messages_request("session:a", Some("page:3")), catalog::Request::Session(catalog::Session::Messages { cursor: Some(ref cursor), .. }) if cursor == "page:3"));
         match deliver_request("session:a", "key-1", "продолжай", catalog::DeliveryMode::Queue) {
             catalog::Request::Deliver(catalog::Deliver::Session { session_ref, message, request_key, mode, expected_turn, .. }) => {
                 assert_eq!((session_ref.as_str(), message.as_str(), request_key.as_str()), ("session:a", "продолжай", "key-1"));

@@ -328,7 +328,9 @@ impl<R: ScopedMessageReader + 'static> ApplicationPort for ScopedReadApplication
                     if current != address { return Err(()); }
                     let rows = crate::search::observation::message_observations(&messages);
                     observe_rows(&rows, true);
-                    Ok(json!({"session_ref":session.0,"page":{"messages":&messages[offset..end],"next_cursor":next,"backwards_cursor":null,"complete":next.is_none()}}))
+                    // The transcript is oldest first; pages are newest first, as the first page of the session is.
+                    let newest_first: Vec<Value> = messages.iter().rev().skip(offset).take(end - offset).cloned().collect();
+                    Ok(json!({"session_ref":session.0,"page":{"messages":newest_first,"next_cursor":next,"backwards_cursor":null,"complete":next.is_none()}}))
                     } else if cursor.is_some() {
                         Ok(json!({"code":"unsupported_cursor","effect":"none"}))
                     } else {
