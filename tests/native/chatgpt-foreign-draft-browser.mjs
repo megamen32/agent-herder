@@ -39,7 +39,7 @@ try {
     return response.result.value;
   };
   const path = '../../crates/herder/src/adapters/chatgpt/';
-  const files=await Promise.all(['composer-text.js','composer.js','foreign-draft.js'].map(f=>readFile(new URL(path+f,import.meta.url),'utf8')));
+  const files=await Promise.all(['composer.js','foreign-draft.js'].map(f=>readFile(new URL(path+f,import.meta.url),'utf8')));
   const result=await evalInTab(`(async () => {
     ${files.join('\n')}
     document.body.innerHTML='<form><div id="prompt" contenteditable="true" style="white-space:pre-wrap;min-height:40px"></div></form>';

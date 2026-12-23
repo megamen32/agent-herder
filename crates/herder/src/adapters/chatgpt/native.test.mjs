@@ -5,10 +5,9 @@ import {readFile} from 'node:fs/promises';
 import {after, before, test} from 'node:test';
 
 const {chromium} = await import(process.env.PLAYWRIGHT_MODULE || 'playwright-core');
-const [native, composerText, composerBody, read, cancel, download, prepareInput] = await Promise.all(
-  ['native.js', 'composer-text.js', 'composer.js', 'read.js', 'cancel.js', 'download.js', 'input.js'].map(file => readFile(new URL(file, import.meta.url), 'utf8'))
+const [native, composer, read, cancel, download, prepareInput] = await Promise.all(
+  ['native.js', 'composer.js', 'read.js', 'cancel.js', 'download.js', 'input.js'].map(file => readFile(new URL(file, import.meta.url), 'utf8'))
 );
-const composer = composerText + '\n' + composerBody;
 const composerOperation = '(() => {\n' + composer + '\nreturn useChatGptComposer;\n})()';
 const origin = 'https://chatgpt.com';
 const scope = createHash('sha256').update('fixture').digest('hex');

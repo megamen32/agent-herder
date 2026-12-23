@@ -2,7 +2,7 @@ use super::*;
 
 pub(super) const OPERATION: &str = concat!(
     "(() => {\n",
-    include_str!("../composer-text.js"), include_str!("../composer.js"),
+    include_str!("../composer.js"),
     include_str!("../foreign-draft.js"),
     "\nreturn useForeignDraft;\n})()"
 );
