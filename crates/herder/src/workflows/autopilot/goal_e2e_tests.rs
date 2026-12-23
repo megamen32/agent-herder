@@ -252,6 +252,8 @@ fn a_question_refused_before_the_send_is_asked_again_until_the_chat_accepts_it()
         now += 1_000;
     }
     refuse_asks(&application);
+    // The minutes count from the stored end of the first attempt, however slowly the test runs.
+    let now = application.jobs.list().unwrap().iter().filter(|job| job.request_key.starts_with("autopilot-ask")).map(|job| job.updated_at_ms).min().unwrap();
     let refused_minutes: Vec<u64> = (1..=16).filter(|minute| {
         tick(&application, &herder, now + minute * MINUTE);
         refuse_asks(&application) > 0
