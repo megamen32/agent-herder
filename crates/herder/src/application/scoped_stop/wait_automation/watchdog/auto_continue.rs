@@ -403,7 +403,7 @@ pub(super) fn admit(
     // One continuation per answer: the same answer a continuation was already sent after is not continued again, whatever
     // else a restart forgot.
     let digest = hex(&Sha256::digest(answer.as_bytes()));
-    let (plan, history) = if plan == Plan::Continue && !policy::may_continue_on(s.sent_for.as_deref(), &digest) {
+    let (plan, history) = if plan == Plan::Continue && !policy::may_continue_on(s.sent_for.as_deref(), &digest, s.auto.continued) {
         (Plan::Wait, s.auto.clone())
     } else {
         (plan, history)
