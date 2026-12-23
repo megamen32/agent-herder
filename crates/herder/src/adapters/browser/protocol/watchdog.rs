@@ -111,14 +111,15 @@ async fn observe_inner(
         if !display && let Some(reader) = sessions.watchdog_reader(config, id)? {
             let mut value = sample(reader, id, session).await;
             // The page's own stream, when our lease has its script: the turn's end without a guess from the DOM.
-            if let Some(label) = reader.page_signals(id).await.and_then(|s| s.turn.label()) {
+            let own = reader.page_signals(id).await.and_then(|s| s.turn.label());
+            if let Some(label) = match own { Some(label) => Some(label), None => super::super::ring_turn::of(mcp.clone(), browser, id).await } {
                 value["turn"] = json!(label);
             }
             return Ok(value);
         }
     }
     let reader = crate::adapters::chatgpt::passive::observe_cached(
-        mcp,
+        mcp.clone(),
         config.identity.clone(),
         browser,
         id,
@@ -133,7 +134,12 @@ async fn observe_inner(
         Err(error) => return Err(why("observe_cached")(error)),
     };
     let Some(mut reader) = reader else {
-        return Ok(json!({"id":session,"status":"unknown","cacheMiss":"no_mounted_tab"}));
+        let mut miss = json!({"id":session,"status":"unknown","cacheMiss":"no_mounted_tab"});
+        // No tab shows the chat, but the script of whichever tab streamed it left its events in the browser's ring.
+        if let Some(label) = match turn { Some(label) => Some(label), None => super::super::ring_turn::of(mcp.clone(), browser, id).await } {
+            miss["turn"] = json!(label);
+        }
+        return Ok(miss);
     };
     if !display {
         let result = sample(reader.reader_mut(), id, session).await;
@@ -142,6 +148,9 @@ async fn observe_inner(
     }
     // Text and activity are separate page reads: a settled status is trusted
     // only when it held on both sides of the text read.
+    if turn.is_none() {
+        turn = super::super::ring_turn::of(mcp.clone(), browser, id).await;
+    }
     let before = reader.read_cached_activity().await;
     let snapshot = reader.cached_preview().await;
     let after = reader.read_cached_activity().await;

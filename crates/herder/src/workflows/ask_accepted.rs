@@ -38,6 +38,13 @@ pub(super) fn child_turn(status: &Value) -> ChildTurn {
     if status["status_authoritative"] == false {
         return ChildTurn::Unknown;
     }
+    // The page's own stream, from the browser's ring of script events (also for a chat with no tab): a turn that
+    // ended for sure is idle, one that runs is running. `ended_guess` is only a guess and says nothing.
+    match status["turn"].as_str() {
+        Some("running") => return ChildTurn::Running,
+        Some("ended") => return ChildTurn::Idle,
+        _ => {}
+    }
     match status["status"].as_str() {
         Some("running" | "active") => ChildTurn::Running,
         Some("idle" | "completed" | "finished") => ChildTurn::Idle,
@@ -172,6 +179,9 @@ mod tests {
             // The cached page of a runner tab says idle while a new turn streams (live 23.12): not a status.
             (json!({"status": "idle", "source": "page_cache", "status_authoritative": false}), ChildTurn::Unknown),
             (json!({"status": "idle", "status_authoritative": true}), ChildTurn::Idle),
+            (json!({"status": "unknown", "cacheMiss": "no_mounted_tab", "turn": "ended", "status_authoritative": true}), ChildTurn::Idle),
+            (json!({"status": "unknown", "cacheMiss": "no_mounted_tab", "turn": "running", "status_authoritative": true}), ChildTurn::Running),
+            (json!({"status": "unknown", "cacheMiss": "no_mounted_tab", "turn": "ended_guess", "status_authoritative": true}), ChildTurn::NoTab),
             (json!({"status": "unknown"}), ChildTurn::Unknown),
             (json!({"status": "unknown", "cacheMiss": "write_in_flight"}), ChildTurn::Unknown),
             (Value::Null, ChildTurn::Unknown),

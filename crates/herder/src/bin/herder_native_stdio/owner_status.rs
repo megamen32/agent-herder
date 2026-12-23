@@ -29,9 +29,15 @@ pub(super) fn snapshot(
         return ReadFailure::Protocol.diagnostic(owner);
     };
     if status == "unknown" && value["cacheMiss"] == "no_mounted_tab" {
-        return json!({"status":"unknown","runtimeStatus":"unknown","provider":provider,
+        let mut miss = json!({"status":"unknown","runtimeStatus":"unknown","provider":provider,
             "complete":false,"cacheMiss":"no_mounted_tab","assistant":null,
             "limitations":["Нет открытой вкладки этого чата. Текущий статус и ответ недоступны."]});
+        // The stream of the chat is known from the browser's own ring of script events even without a tab.
+        if let Some(turn) = value["turn"].as_str().and_then(herder::adapters::chatgpt::network_events::known_label) {
+            miss["turn"] = json!(turn);
+            miss["status_authoritative"] = json!(true);
+        }
+        return miss;
     }
     if status == "unknown" && value["cacheMiss"] == "write_in_flight" {
         return json!({"status":"unknown","runtimeStatus":"unknown","provider":provider,
@@ -102,4 +108,15 @@ fn only_matching_cached_activity_is_a_status() {
         assert!(r.get("status").is_none());
         assert!(!r.to_string().contains("private"));
     }
+}
+
+#[test]
+fn a_chat_without_a_tab_keeps_the_turn_its_stream_reported() {
+    let read = |turn: Value| Ok(json!({"id":"c","status":"unknown","cacheMiss":"no_mounted_tab","turn":turn}));
+    let ended = snapshot("chatgpt", "o", "c", read(json!("ended")));
+    assert_eq!((ended["turn"].as_str(), ended["status_authoritative"].as_bool(), ended["cacheMiss"].as_str()), (Some("ended"), Some(true), Some("no_mounted_tab")));
+    let none = snapshot("chatgpt", "o", "c", Ok(json!({"id":"c","status":"unknown","cacheMiss":"no_mounted_tab"})));
+    assert!(none.get("turn").is_none() && none.get("status_authoritative").is_none());
+    let junk = snapshot("chatgpt", "o", "c", read(json!("garbage")));
+    assert!(junk.get("turn").is_none());
 }
