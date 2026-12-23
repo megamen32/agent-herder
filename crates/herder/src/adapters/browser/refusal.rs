@@ -51,6 +51,10 @@ pub enum Refusal {
     Baseline,
     Fill,
     Click,
+    /// No tab could take the send: the profile is full of tabs herder may not close.
+    TabCapacity,
+    /// The tab found is not the chat's (identity or route mismatch).
+    TabIdentity,
 }
 
 impl Refusal {
@@ -98,6 +102,8 @@ impl BrowserSubmitError {
                 Baseline => "chatgpt_baseline_unavailable",
                 Fill => "chatgpt_fill_refused",
                 Click => "chatgpt_click_refused",
+                TabCapacity => "browser_tab_capacity",
+                TabIdentity => "browser_tab_identity",
             }),
         }
     }

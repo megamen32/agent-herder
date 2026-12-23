@@ -180,9 +180,9 @@ impl Sessions {
         let writer = match self.writer_for(config, remote, target).await {
             Ok(writer) => writer,
             Err(error) => {
-                // The refusal stays `browser_before_send`; the exact cause goes to the diag, not into a guess.
                 crate::adapters::chatgpt::diag_emit(&format!("chatgpt send not started: no writer for the chat, cause={}", writer_cause(error)));
-                return Err(BeforeSend);
+                // Nothing was sent, and the caller is told why when the cause is one it can act on.
+                return Err(writer_refusal(error));
             }
         };
         completed::invalidate(config, remote).map_err(|_| BeforeSend)?;
@@ -214,9 +214,20 @@ pub(super) fn writer_cause(error: RpcError) -> &'static str {
     }
 }
 
+/// Pure: what a send that found no writer tab is refused for. Capacity and identity name themselves; anything else stays the
+/// general `BeforeSend`.
+pub(super) fn writer_refusal(error: RpcError) -> BrowserSubmitError {
+    use super::super::Refusal;
+    match error {
+        RpcError::TabAsk | RpcError::TabLimit(_) => BrowserSubmitError::Refused(Refusal::TabCapacity),
+        RpcError::Identity => BrowserSubmitError::Refused(Refusal::TabIdentity),
+        _ => BrowserSubmitError::BeforeSend,
+    }
+}
+
 #[cfg(test)]
 mod cause_tests {
-    use super::{RpcError, writer_cause};
+    use super::{BrowserSubmitError, RpcError, writer_cause, writer_refusal};
 
     #[test]
     fn table_the_cause_of_a_send_without_a_writer_is_named() {
@@ -231,5 +242,21 @@ mod cause_tests {
         ] {
             assert_eq!(writer_cause(error), cause, "{error:?}");
         }
+    }
+
+    #[test]
+    fn table_a_send_without_a_writer_is_refused_for_a_reason_the_caller_can_act_on() {
+        use super::super::super::Refusal;
+        for (error, expected) in [
+            (RpcError::TabAsk, BrowserSubmitError::Refused(Refusal::TabCapacity)),
+            (RpcError::TabLimit([0; 8]), BrowserSubmitError::Refused(Refusal::TabCapacity)),
+            (RpcError::Identity, BrowserSubmitError::Refused(Refusal::TabIdentity)),
+            (RpcError::Unavailable, BrowserSubmitError::BeforeSend),
+            (RpcError::Missing, BrowserSubmitError::BeforeSend),
+        ] {
+            assert_eq!(writer_refusal(error), expected, "{error:?}");
+        }
+        assert_eq!(BrowserSubmitError::Refused(Refusal::TabCapacity).refusal_reason(), Some("browser_tab_capacity"));
+        assert_eq!(BrowserSubmitError::Refused(Refusal::TabIdentity).refusal_reason(), Some("browser_tab_identity"));
     }
 }
