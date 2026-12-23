@@ -305,12 +305,12 @@ fn rpc(
 }
 impl AhapClient {
     pub fn open(config: AhapConfig) -> Result<Self, AhapError> {
-        Self::open_inner(config, false, None)
+        Self::open_inner(config, false, None, None)
     }
     /// Verify AHAP metadata immediately, but defer account initialization to
     /// the first supported operation. Intended for browser owner composition.
     pub fn open_lazy_init(config: AhapConfig) -> Result<Self, AhapError> {
-        Self::open_inner(config, true, None)
+        Self::open_inner(config, true, None, None)
     }
     /// Bound startup independently of normal RPCs. Lazy account initialization
     /// remains part of the first operation's ordinary timeout.
@@ -319,15 +319,26 @@ impl AhapClient {
         lazy_init: bool,
         startup_timeout: Duration,
     ) -> Result<Self, AhapError> {
+        Self::open_bounded_startup_holding(config, lazy_init, startup_timeout, None)
+    }
+    /// As `open_bounded_startup`, and the child inherits `held` across exec and keeps it
+    /// for its lifetime. The owner's descriptor closes when this call returns.
+    pub fn open_bounded_startup_holding(
+        config: AhapConfig,
+        lazy_init: bool,
+        startup_timeout: Duration,
+        held: Option<std::fs::File>,
+    ) -> Result<Self, AhapError> {
         if startup_timeout.is_zero() {
             return Err(AhapError::InvalidConfig);
         }
-        Self::open_inner(config, lazy_init, Some(startup_timeout))
+        Self::open_inner(config, lazy_init, Some(startup_timeout), held)
     }
     fn open_inner(
         config: AhapConfig,
         lazy_init: bool,
         startup_timeout: Option<Duration>,
+        held: Option<std::fs::File>,
     ) -> Result<Self, AhapError> {
         if config.instance_id.is_empty()
             || config.harness.is_empty()
@@ -352,6 +363,9 @@ impl AhapClient {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        if let Some(held) = held {
+            keep_across_exec(&mut cmd, held);
+        }
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -543,3 +557,21 @@ impl AhapClient {
 #[cfg(test)]
 #[path = "ahap_tests.rs"]
 mod tests;
+
+/// Leave exactly this descriptor open in the child; every other descriptor keeps CLOEXEC.
+fn keep_across_exec(cmd: &mut Command, held: std::fs::File) {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    // SAFETY: runs after fork and before exec, and only calls fcntl on a descriptor the
+    // closure owns; it allocates nothing and touches no shared state.
+    unsafe {
+        cmd.pre_exec(move || {
+            let fd = held.as_raw_fd();
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}

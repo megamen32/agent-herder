@@ -33,6 +33,7 @@ mod owner_launcher;
 mod recovery_flow;
 mod sdk_profiles;
 mod support;
+mod zcode_writer_lease;
 
 use recovery_flow::*;
 use support::*;

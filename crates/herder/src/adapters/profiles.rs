@@ -18,6 +18,19 @@ pub enum Reader {
     External,
 }
 
+/// Names a Rust runner needs to write under the owner's lease. The owner claims the
+/// generation and passes it in these variables; the runner takes no part in the claim.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LeaseWriter {
+    /// Journal instance: the owner and the runner key the lease by (host, this id).
+    pub journal_instance: &'static str,
+    pub host_env: &'static str,
+    pub state_dir_env: &'static str,
+    pub generation_env: &'static str,
+    /// Writer methods the runner must advertise before its journal opens for sends.
+    pub methods: &'static [&'static str],
+}
+
 #[derive(Default)]
 pub struct AdapterProfile {
     pub session_keys: bool,
@@ -39,6 +52,8 @@ pub struct AdapterProfile {
     pub web_inventory: bool,
     /// The shipped Rust runner serves this harness without a separate script.
     pub native_runner: bool,
+    /// The Rust runner writes under a lease that the owner claims at start.
+    pub lease_writer: Option<LeaseWriter>,
     pub thread_binding: bool,
     pub http_binding: bool,
     pub reference: bool,
@@ -76,6 +91,13 @@ pub fn profile(name: &str) -> AdapterProfile {
             registration: true,
             jobs: true,
             native_queue: true,
+            lease_writer: Some(LeaseWriter {
+                journal_instance: crate::adapters::zcode::ahap_config::INSTANCE_ID,
+                host_env: "AHAP_HOST_ID",
+                state_dir_env: "AHAP_ZCODE_STATE_DIR",
+                generation_env: "AHAP_ZCODE_LEASE_GENERATION",
+                methods: crate::adapters::zcode::write_serve::METHODS,
+            }),
             task_index: true,
             indexed_search: true,
             reference: true,
@@ -260,5 +282,13 @@ fn adapter_contracts() {
             (p.browser, p.enroll, p.jobs, p.reference),
             (browser, enroll, jobs, reference)
         );
+    }
+}
+
+#[test]
+fn only_the_zcode_runner_declares_a_writer_lease() {
+    assert_eq!(profile("zcode").lease_writer.map(|w| w.journal_instance), Some(crate::adapters::zcode::ahap_config::INSTANCE_ID));
+    for name in ["codex", "opencode", "claude", "chatgpt", "unknown"] {
+        assert_eq!(profile(name).lease_writer, None, "{name}");
     }
 }
