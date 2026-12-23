@@ -19,8 +19,10 @@ pub const ASK_WORKFLOW: &str = "autopilot-ask";
 /// untyped body would never be admitted.
 pub const ASK_SOURCE: &str = "export default async function main(args: { prompt: string; session: string }) {\n  return await ask(args.prompt, { session: args.session });\n}\n";
 pub const BEHIND: &str = "ask waits behind the session head; not admitted";
-/// Admissions of one ask in total. Only a not-sent attempt is admitted again.
-pub const MAX_ATTEMPTS: u32 = 3;
+/// When a not-sent ask is admitted again: minutes since its first attempt ended, one entry per retry.
+/// The first ones follow the minute ticks, the later ones are spread over the time a run may live without
+/// progress (`tick::PROGRESS_TIMEOUT_S`), which these retries never prolong.
+pub const RETRY_AT_MIN: [u64; 8] = [0, 1, 3, 7, 12, 17, 22, 27];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
@@ -40,6 +42,8 @@ pub struct RunView {
     pub result: Value,
     /// The dispatch entries of every delivery this run made (`result.dispatch`), empty when none.
     pub dispatches: Vec<Value>,
+    /// The last change of the run; for an ended run, when it ended.
+    pub updated_ms: u64,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -112,6 +116,7 @@ pub fn is_ask_job(kind: &str, request_key: &str, args: &Value) -> bool {
         args: args.clone(),
         result: Value::Null,
         dispatches: Vec::new(),
+        updated_ms: 0,
     };
     ask_of_run(&run).is_some()
 }
@@ -169,16 +174,33 @@ pub fn latest_attempt<'a>(runs: &'a [RunView], key: &str) -> Option<&'a RunView>
 
 /// Pure: the attempt to admit for the ask `key` now, or `None` when nothing may be admitted.
 /// A never admitted ask gets attempt 1. Only an ended attempt that is known not sent (`effect:
-/// none`) gets the next one, up to `MAX_ATTEMPTS`; an open, answered or unknown attempt is never
-/// admitted again.
+/// none`) gets the next one, up to the end of `RETRY_AT_MIN`; an open, answered or unknown attempt is
+/// never admitted again. Whether its time has come is `retry_due`.
 pub fn next_attempt(runs: &[RunView], key: &str) -> Option<u32> {
     match latest_attempt(runs, key) {
         None => Some(1),
         Some(run) => match ask_delivery::delivery_of(run.phase, &run.dispatches) {
-            Delivery::NotSent => Some(attempt_of(run) + 1).filter(|next| *next <= MAX_ATTEMPTS),
+            Delivery::NotSent => Some(attempt_of(run) + 1).filter(|next| retry_at_min(*next).is_some()),
             Delivery::Sent | Delivery::Unknown => None,
         },
     }
+}
+
+/// Pure: the minute, counted from the end of the first attempt, at which `attempt` may be admitted.
+fn retry_at_min(attempt: u32) -> Option<u64> {
+    RETRY_AT_MIN.get(usize::try_from(attempt.checked_sub(2)?).ok()?).copied()
+}
+
+/// Pure: how many minutes the next attempt of a not-sent ask still waits; 0 when it may go now.
+pub fn retry_wait_min(runs: &[RunView], key: &str, now_ms: u64) -> u64 {
+    let first_ended = attempts(runs, key).map(|run| run.updated_ms).min().unwrap_or(now_ms);
+    let due_ms = next_attempt(runs, key).and_then(retry_at_min).map_or(0, |minute| first_ended.saturating_add(minute * 60_000));
+    due_ms.saturating_sub(now_ms).div_ceil(60_000)
+}
+
+/// Pure: whether the ask `key` may be admitted on this tick.
+pub fn retry_due(runs: &[RunView], key: &str, now_ms: u64) -> bool {
+    next_attempt(runs, key).is_some() && retry_wait_min(runs, key, now_ms) == 0
 }
 
 /// The receipt for the ask `key`, once one of its attempts completed. Open and ended attempts yield nothing.
@@ -204,6 +226,7 @@ mod tests {
             args: ask_args(ask, 1),
             result,
             dispatches: Vec::new(),
+            updated_ms: 0,
         }
     }
 
@@ -323,6 +346,7 @@ mod tests {
             args: ask_args(item, number),
             result: Value::Null,
             dispatches,
+            updated_ms: 0,
         }
     }
 
@@ -377,11 +401,7 @@ mod tests {
                 attempt(&item, 1, Phase::Ended, vec![not_sent()]),
                 attempt(&item, 2, Phase::Ended, vec![not_sent()]),
             ], Some(3)),
-            ("last attempt not sent", vec![
-                attempt(&item, 1, Phase::Ended, vec![not_sent()]),
-                attempt(&item, 2, Phase::Ended, vec![not_sent()]),
-                attempt(&item, 3, Phase::Ended, vec![not_sent()]),
-            ], None),
+            ("last attempt not sent", (1..=9).map(|n| attempt(&item, n, Phase::Ended, vec![not_sent()])).collect(), None),
             ("unknown outcome is never resent", vec![attempt(&item, 1, Phase::Ended, vec![unknown()])], None),
             ("ended without delivery is never resent", vec![attempt(&item, 1, Phase::Ended, vec![])], None),
             (
@@ -398,6 +418,33 @@ mod tests {
         for (name, runs, expected) in cases {
             assert_eq!(next_attempt(&runs, "k"), expected, "{name}");
         }
+    }
+
+    #[test]
+    fn autopilot_ask_run_retry_time_table() {
+        let item = ask("k", "s", Role::Leader);
+        let ended = 1_000_000;
+        // Attempts 1..=n ended without a send, each `gap` minutes after the previous one.
+        let refused = |n: u32, gap: u64| -> Vec<RunView> {
+            (1..=n).map(|i| RunView { updated_ms: ended + u64::from(i - 1) * gap * 60_000, ..attempt(&item, i, Phase::Ended, vec![not_sent()]) }).collect()
+        };
+        let cases: [(&str, Vec<RunView>, u64, bool, u64); 9] = [
+            ("never admitted", vec![], 0, true, 0),
+            ("right after the first refusal", refused(1, 0), 0, true, 0),
+            ("third attempt a minute later", refused(2, 0), 0, false, 60_000),
+            ("third attempt is due", refused(2, 0), 60_000, true, 0),
+            ("the time counts from the first refusal", refused(3, 1), 3 * 60_000, true, 0),
+            ("a part of a minute is a minute", refused(4, 0), 6 * 60_000 + 1, false, 60_000),
+            ("all attempts used", refused(9, 0), 90 * 60_000, false, 0),
+            ("open attempt", vec![attempt(&item, 1, Phase::Open, vec![])], 60_000, false, 0),
+            ("unknown outcome", vec![attempt(&item, 1, Phase::Ended, vec![unknown()])], 90 * 60_000, false, 0),
+        ];
+        for (name, runs, after_ms, due, wait_ms) in cases {
+            assert_eq!(retry_due(&runs, "k", ended + after_ms), due, "{name}");
+            assert_eq!(retry_wait_min(&runs, "k", ended + after_ms) * 60_000, wait_ms, "{name}");
+        }
+        let timeout_min = super::super::tick::PROGRESS_TIMEOUT_S / 60;
+        assert!(RETRY_AT_MIN.windows(2).all(|pair| pair[0] < pair[1]) && RETRY_AT_MIN.iter().all(|minute| *minute < timeout_min));
     }
 
     #[test]

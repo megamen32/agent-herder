@@ -183,7 +183,7 @@ async fn settle(
         .into_iter()
         .map(|key| format!("autopilot chat {chat}: callback {key} not confirmed after its attempts; dropped"))
         .collect();
-    let _ = live::execute(&edges, &tick_loop::redrive_asks(&record.runtime.pending, runs)).await;
+    let _ = live::execute(&edges, &tick_loop::redrive(&record, runs, now_ms)).await;
     let roles = Reservation { worker: chat.to_owned(), summarizer: account.summarizer.clone(), leader: account.leader.clone() };
     let others = tick_edge::other_reservations(&app.workflows, &edge::key(&account.profile, chat)).map_err(|error| error.to_string())?;
     let callback = account.callback.as_deref();
@@ -198,7 +198,7 @@ async fn settle(
         warnings.extend(visibility::blocked_warning(chat, &after));
         warnings.extend(visibility::phase_warning(chat, &after, now_s, visibility::ask_open(&after)));
         warnings.extend(visibility::last_stop_warning(chat, &after, now_s));
-        warnings.extend(ask_delivery::warnings(chat, &after.runtime.pending, runs));
+        warnings.extend(ask_delivery::warnings(chat, &after.runtime.pending, runs, now_ms));
     }
     Ok((ran, warnings))
 }
