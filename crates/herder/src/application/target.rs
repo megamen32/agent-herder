@@ -344,8 +344,8 @@ pub async fn deliver<R: SessionRegistry, N: NativeSessionReader + NativeSessionC
     if snapshot.address != address {
         return Err(TargetError::SnapshotMismatch);
     }
-    let command = SendCommand { mode: crate::domain::adapter::queue_when_unknown(&snapshot, request.command.mode) };
-    let plan = decide_send(&snapshot, &command).map_err(TargetError::Decision)?;
+    let (mode, snapshot) = crate::domain::adapter::relax_unknown(&snapshot, request.command.mode);
+    let plan = decide_send(&snapshot, &SendCommand { mode }).map_err(TargetError::Decision)?;
     let payload_hash = dispatch_payload_binding(&plan, request.message);
     let prepared = writer
         .prepare_intent(&NewIntent {
@@ -484,7 +484,7 @@ pub async fn deliver_scoped<
         .map_err(TargetError::Decision)?
     };
     // A status read that could not tell (even after the repeats) is no reason to refuse: the adapter's queue sends when idle.
-    let mode = if expected_turn.is_some() { mode } else { crate::domain::adapter::queue_when_unknown(&snapshot, mode) };
+    let (mode, snapshot) = if expected_turn.is_some() { (mode, snapshot) } else { crate::domain::adapter::relax_unknown(&snapshot, mode) };
     let plan = decide_send(&snapshot, &SendCommand { mode }).map_err(TargetError::Decision)?;
     if expected_turn.is_some_and(|expected| plan.expected_turn.as_deref() != Some(expected)) {
         return Err(TargetError::SnapshotMismatch);

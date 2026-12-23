@@ -231,9 +231,6 @@ pub fn decide_send(
         Authorization::Authorized => {}
     }
     let expected_turn = match (&snapshot.activity, command.mode) {
-        // The queue is right whether the chat is idle or busy (the adapter's own queue hands the input over once the target
-        // is idle and never sends on top of a running turn), so a read that could not tell is no reason to refuse it.
-        (SessionActivity::Unknown, SendMode::Queue) => None,
         (SessionActivity::Unknown, _) => return Err(DecisionError::ActivityUnknown),
         (SessionActivity::ColdPreparable, SendMode::Queue) => None,
         (SessionActivity::ColdPreparable, SendMode::Start) => {
@@ -263,10 +260,11 @@ pub fn decide_send(
     })
 }
 
-/// Pure: a mode that waits for the target (Start, Queue) becomes Queue when the status read could not tell the activity and
-/// the adapter offers the queue.
-/// The caller of `Current` named a running turn; that stays as it was.
-pub fn queue_when_unknown(snapshot: &SessionSnapshot, mode: SendMode) -> SendMode {
+/// Pure: when the status read could not tell the activity, a delivery that waits for the target (Start, Queue) goes through
+/// the adapter's queue instead of being refused: the queue sends once the target is idle and never on top of a running turn.
+/// Returns the mode and the snapshot to decide on (the activity then counts as a target the queue can prepare). Without the
+/// adapter's queue, or for `Current`, nothing changes and the decision refuses as before.
+pub fn relax_unknown(snapshot: &SessionSnapshot, mode: SendMode) -> (SendMode, SessionSnapshot) {
     let queue_ready = snapshot.capabilities.iter().any(|c| {
         c.name == SendMode::Queue.capability_name()
             && c.supported == Support::Supported
@@ -274,8 +272,10 @@ pub fn queue_when_unknown(snapshot: &SessionSnapshot, mode: SendMode) -> SendMod
             && c.authorized == Authorization::Authorized
     });
     match (&snapshot.activity, mode) {
-        (SessionActivity::Unknown, SendMode::Start | SendMode::Queue) if queue_ready => SendMode::Queue,
-        _ => mode,
+        (SessionActivity::Unknown, SendMode::Start | SendMode::Queue) if queue_ready => {
+            (SendMode::Queue, SessionSnapshot { activity: SessionActivity::ColdPreparable, ..snapshot.clone() })
+        }
+        _ => (mode, snapshot.clone()),
     }
 }
 
@@ -446,11 +446,17 @@ mod tests {
     #[test]
     fn table_an_unknown_activity_waits_in_the_queue_for_a_start_and_a_queue_only() {
         for (mode, expected) in [(SendMode::Start, SendMode::Queue), (SendMode::Queue, SendMode::Queue), (SendMode::Current, SendMode::Current)] {
-            assert_eq!(queue_when_unknown(&snapshot(SessionActivity::Unknown), mode), expected, "{mode:?}");
+            let (relaxed, snap) = relax_unknown(&snapshot(SessionActivity::Unknown), mode);
+            assert_eq!(relaxed, expected, "{mode:?}");
+            assert_eq!(decide_send(&snap, &SendCommand { mode: relaxed }).is_ok(), mode != SendMode::Current, "{mode:?}");
         }
         for activity in [SessionActivity::Idle, SessionActivity::ColdPreparable] {
-            assert_eq!(queue_when_unknown(&snapshot(activity), SendMode::Start), SendMode::Start);
+            let (mode, snap) = relax_unknown(&snapshot(activity.clone()), SendMode::Start);
+            assert_eq!((mode, snap.activity), (SendMode::Start, activity));
         }
+        let mut no_queue = snapshot(SessionActivity::Unknown);
+        no_queue.capabilities.retain(|c| c.name != SendMode::Queue.capability_name());
+        assert_eq!(relax_unknown(&no_queue, SendMode::Start).0, SendMode::Start, "no queue offered: refused as before");
     }
 
     #[test]
@@ -500,15 +506,9 @@ mod tests {
                 SendMode::Current,
                 Err(DecisionError::MissingTurnId),
             ),
-            (SessionActivity::Unknown, SendMode::Queue, Ok(None)),
             (
                 SessionActivity::Unknown,
-                SendMode::Start,
-                Err(DecisionError::ActivityUnknown),
-            ),
-            (
-                SessionActivity::Unknown,
-                SendMode::Current,
+                SendMode::Queue,
                 Err(DecisionError::ActivityUnknown),
             ),
         ];
