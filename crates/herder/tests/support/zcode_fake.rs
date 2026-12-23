@@ -154,15 +154,11 @@ impl Fake {
     pub fn connections(&self) -> usize {
         self.counters.connections.load(Ordering::SeqCst)
     }
-    pub fn reads(&self) -> usize {
-        self.counters.reads.load(Ordering::SeqCst)
-    }
+    pub fn reads(&self) -> usize { self.counters.reads.load(Ordering::SeqCst) }
     pub fn subscribes(&self) -> usize {
         self.counters.subscribes.load(Ordering::SeqCst)
     }
-    pub fn sends(&self) -> usize {
-        self.counters.sends.load(Ordering::SeqCst)
-    }
+    pub fn sends(&self) -> usize { self.counters.sends.load(Ordering::SeqCst) }
     pub fn prompts(&self) -> usize { self.counters.prompts.load(Ordering::SeqCst) }
     pub fn creates(&self) -> usize {
         self.counters.creates.load(Ordering::SeqCst)
