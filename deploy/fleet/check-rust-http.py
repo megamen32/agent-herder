@@ -12,6 +12,7 @@ import re
 import socket
 import stat
 import subprocess
+import time
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -233,7 +234,8 @@ def check_candidate(release: Path) -> dict[str, object]:
 
 
 def unit_may_be_stopped(status: dict[str, str], cgroup_v2: bool) -> bool:
-    idle = status.get("MainPID") == "0" and status.get("ActiveState") in ("inactive", "failed")
+    idle = status.get("MainPID") == "0" and (status.get("ActiveState") in ("inactive", "failed")
+                                              or (status.get("ActiveState"), status.get("SubState")) == ("activating", "auto-restart"))
     return (cgroup_v2 and status.get("LoadState") == "loaded" and status.get("TriggeredBy") == ""
             and (bool(status.get("ControlGroup")) or idle))
 
@@ -241,7 +243,7 @@ def unit_may_be_stopped(status: dict[str, str], cgroup_v2: bool) -> bool:
 def unit_status(unit: str) -> dict[str, str]:
     result = subprocess.run(
         ["systemctl", "--user", "show", unit, "-p", "LoadState", "-p", "ActiveState",
-         "-p", "MainPID", "-p", "ControlGroup", "-p", "TriggeredBy", "-p", "InvocationID", "-p", "Result"],
+         "-p", "SubState", "-p", "MainPID", "-p", "ControlGroup", "-p", "TriggeredBy", "-p", "InvocationID", "-p", "Result"],
         capture_output=True, text=True, check=True, timeout=10,
     )
     return dict(line.split("=", 1) for line in result.stdout.splitlines())
@@ -251,6 +253,52 @@ def unit_is_stopped(status: dict[str, str], cgroup_v2: bool, timeout_proof: bool
     timed_out = (status.get("ActiveState"), status.get("Result")) == ("failed", "timeout")
     return (unit_may_be_stopped(status, cgroup_v2) and status.get("MainPID") == "0"
             and (status.get("ActiveState") == "inactive" or (timed_out and timeout_proof)))
+
+
+def stop_verdict(status: dict[str, str]) -> str:
+    """Pure: what to do next while a stopped unit settles: settled, wait, stop_again, reset_failed or refuse."""
+    state, alive = status.get("ActiveState"), status.get("MainPID") != "0"
+    if state == "active":
+        return "refuse"  # something started it again; never fight another launcher
+    if alive or state in ("deactivating", "reloading"):
+        return "wait"  # a process may still be leaving, even past TimeoutStopSec (disk wait)
+    if state == "activating":
+        return "stop_again" if status.get("SubState") == "auto-restart" else "wait"
+    return {"failed": "reset_failed", "inactive": "settled"}.get(state, "wait")
+
+
+def stop_wait_limit(timeout_stop_s: float | None) -> float:
+    """Pure: how long to await the end of a stop, well past TimeoutStopSec."""
+    return 240.0 if timeout_stop_s is None else max(240.0, min(300.0, 3 * timeout_stop_s))
+
+
+def settle_stop(poll, run, sleep, clock, unit, limit):
+    """Await the end of a stop; clear a failed unit and cancel an auto-restart. Effects are injected."""
+    deadline, commands = clock() + limit, 0
+    while True:
+        status = poll()
+        verdict = stop_verdict(status)
+        if verdict == "settled":
+            return status
+        if verdict == "refuse":
+            raise ValueError(f"unit_not_stoppable: {status}")
+        if verdict in ("reset_failed", "stop_again") and commands < 4:
+            run(["systemctl", "--user", "reset-failed" if verdict == "reset_failed" else "stop", unit])
+            commands += 1
+            continue
+        if clock() >= deadline:
+            raise ValueError(f"unit_not_stoppable: {status}")
+        sleep(2)
+
+
+SETTLE_CLOCK = {"sleep": time.sleep, "now": time.monotonic}  # bound at import; tests replace the entries
+
+
+def settle_unit_stop(unit: str) -> dict[str, str]:
+    """Edge: await the real end of a stop (see settle_stop) and return the settled status."""
+    return settle_stop(lambda: unit_status(unit), lambda cmd: subprocess.run(cmd, check=True),
+                       lambda seconds: SETTLE_CLOCK["sleep"](seconds), lambda: SETTLE_CLOCK["now"](),
+                       unit, stop_wait_limit(None))
 
 
 class StopDecision(ValueError):

@@ -196,7 +196,7 @@ request_stop_decision = CHECK["request_stop_decision"]
 
 def confirm_unit_stopped(unit: str, previous_group: str, cgroup_root: Path = Path("/sys/fs/cgroup"), *,
                          ports: tuple[int, ...] = ()) -> None:
-    after = unit_status(unit)
+    after = CHECK["settle_unit_stop"](unit)
     groups = {previous_group, after.get("ControlGroup", "")} - {""}
     if not unit_is_stopped(after, (cgroup_root / "cgroup.controllers").is_file(), bool(groups and ports)):
         raise ValueError(f"unit_not_stoppable: {after}")
