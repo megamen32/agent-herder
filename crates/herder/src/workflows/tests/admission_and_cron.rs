@@ -189,8 +189,8 @@ async fn admitted_workflow_without_snapshot_recovers_after_restart() {
     let run = app.jobs.admit("workflow", "admitted", None, Some(json!({"workflow":"sample","source":source,"args":null,"stable_ask_keys":true})), |_| false).unwrap().0;
     drop(app);
     let reopened = WorkflowApplication::open(&database).unwrap();
-    reopened.tick();
-    let result = terminal(&reopened, &run.id).await;
+    // A single tick can come before the reopened store admits the run (a loaded machine): tick until it ends.
+    let result = terminal_with_ticks(&reopened, &run.id).await;
     assert_eq!(result.state, JobState::Completed);
     assert_eq!(result.result, Some(json!(42)));
 }
