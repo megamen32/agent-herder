@@ -18,7 +18,8 @@ pub(super) fn of(method: &str, result: &Result<Value, RpcError>) -> Option<Strin
 /// enough to tell which chat a flood of refusals is about, never the chat itself.
 pub(super) fn tagged(line: String, params: &Value) -> String {
     let id = ["sessionId", "id", "session"].iter().find_map(|key| params[*key].as_str());
-    match id.map(|id| id.strip_prefix("chatgpt::").unwrap_or(id)).filter(|id| !id.is_empty()) {
+    // A draft key is `draft:<uuid>` (or `draft%3A…` once encoded): the tag is the uuid's start, not the prefix.
+    match id.map(|id| id.strip_prefix("chatgpt::").unwrap_or(id)).map(|id| ["draft:", "draft%3A", "draft%3a"].iter().find_map(|prefix| id.strip_prefix(prefix)).unwrap_or(id)).filter(|id| !id.is_empty()) {
         Some(id) => format!("{line} chat={}", id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(8).collect::<String>()),
         None => line,
     }
@@ -31,6 +32,9 @@ mod tests {
 
     #[test]
     fn a_line_names_the_chat_by_its_first_eight_characters_only() {
+        // A draft key shows the start of its uuid, not its prefix (live 23.12: every tag was `draft3A…`).
+        assert_eq!(tagged("x".into(), &json!({"sessionId": "draft%3A6b26ccc5-cc68"})), "x chat=6b26ccc5");
+        assert_eq!(tagged("x".into(), &json!({"sessionId": "chatgpt::draft:6b26ccc5-cc68"})), "x chat=6b26ccc5");
         let line = || "chatgpt rpc method=getSessionMessages error=Unavailable".to_owned();
         assert_eq!(tagged(line(), &json!({"sessionId": "chatgpt::6b26ccc5-cc68-83ed"})), format!("{} chat=6b26ccc5", line()));
         assert_eq!(tagged(line(), &json!({"id": "6b26ccc5-cc68"})), format!("{} chat=6b26ccc5", line()));
