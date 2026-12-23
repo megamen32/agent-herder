@@ -380,3 +380,43 @@ test('a click is settled once the page accepted a newer user message', () => {
     [{clicked, nowMs, landed: true, batchPending: true}, true],
   ]) assert.equal(composer.submissionUnsettled(state), expected, JSON.stringify(state));
 });
+
+// The page's own suggestion lives in an inert ProseMirror widget inside the editor (live 22.12, pro100: "продолжай" +
+// "Press Tab to accept" made every deliver into the chat refuse with draft_present).
+const text = data => ({nodeType: 3, data});
+const node = (tag, attrs, children = []) => ({
+  nodeType: 1, tagName: tag, children: children.filter(child => child.nodeType === 1), childNodes: children,
+  classList: {contains: name => (attrs.class ?? '').split(' ').includes(name)},
+  hasAttribute: name => name in attrs, getAttribute: name => attrs[name] ?? null,
+  get textContent() { return children.map(child => child.nodeType === 3 ? child.data : child.textContent).join(''); },
+  get innerText() { return this.textContent; },
+});
+const suggestion = () => node('SPAN', {class: 'select-none ProseMirror-widget', 'data-cumberbatch': '', inert: '', 'aria-hidden': 'true', contenteditable: 'false'},
+  [node('SPAN', {}, [text('продолжай')]), node('SPAN', {}, [text('Press Tab to accept')])]);
+const editorOf = paragraphs => {
+  const editor = node('DIV', {contenteditable: 'true'}, paragraphs);
+  editor.querySelector = selector => paragraphs.flatMap(p => p.children).find(child => selector.includes('.ProseMirror-widget') && child.classList.contains('ProseMirror-widget')) ?? null;
+  return editor;
+};
+test('a suggestion of the page alone leaves the composer empty', () => {
+  const editor = editorOf([node('P', {'data-empty-paragraph': 'true'}, [suggestion(), node('BR', {})])]);
+  assert.equal(composer.isEmpty(editor), true);
+  assert.equal(composer.composerText(editor), '');
+  assert.equal(composer.draft(editor), '');
+});
+test('a real draft next to the suggestion is the draft, and only the draft', () => {
+  const editor = editorOf([node('P', {}, [text('мой черновик'), suggestion()])]);
+  assert.equal(composer.isEmpty(editor), false);
+  assert.equal(composer.composerText(editor), 'мой черновик');
+  assert.equal(composer.draft(editor), 'мой черновик');
+});
+test('our own text matches after typing even with the suggestion still shown', () => {
+  const editor = editorOf([node('P', {}, [text('первая'), suggestion()]), node('P', {}, [text('вторая')])]);
+  assert.equal(composer.draft(editor), 'первая\nвторая');
+});
+test('a foreign draft is never confused with the suggestion and a plain value editor is unchanged', () => {
+  assert.equal(composer.isEmpty({value: ''}), true);
+  assert.equal(composer.isEmpty({value: 'чужой'}), false);
+  assert.equal(composer.draft({value: 'чужой'}), 'чужой');
+  assert.equal(composer.isEmpty(editorOf([node('P', {}, [text('чужой черновик')])])), false);
+});

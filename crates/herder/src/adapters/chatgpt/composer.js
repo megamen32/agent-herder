@@ -14,15 +14,15 @@ const submissionUnsettled = ({outsideSend, clicked, confirmed, landed, nowMs, ba
 const baselineBlocker = (available, empty, clean, unsettled) =>
   !available ? 'editor_unavailable' : !empty ? 'draft_present' :
   !clean ? 'attachments_pending' : unsettled ? 'attempt_pending' : null;
+const widget = node => node.nodeType === 1 && (node.classList?.contains('ProseMirror-widget') || node.hasAttribute?.('data-cumberbatch') || node.hasAttribute?.('inert') || (node.getAttribute?.('aria-hidden') === 'true' && node.getAttribute?.('contenteditable') === 'false')); // The page's own suggestion ("Press Tab to accept") is such a widget: never text of the draft.
+const composerText = node => node.nodeType === 3 ? (node.data ?? node.textContent ?? '') : widget(node) ? '' : node.childNodes?.length ? Array.from(node.childNodes, composerText).join('') : (node.textContent ?? '');
+const isEmpty = editor => !(typeof editor.value === 'string' ? editor.value : composerText(editor));
 const draft = editor => {
-  if (typeof editor.value === 'string') return editor.value;
-  // CDP inserts one paragraph per line; innerText adds paragraph spacing.
-  const lines = Array.from(editor.childNodes || []);
-  const autoLink = el => el.tagName === 'SPAN' && el.hasAttribute('data-rich-text-generated-autolink') &&
-    el.textContent && el.innerText === el.textContent && el.getAttribute('text-link-href') === el.textContent;
-  const plain = p => p.tagName === 'P' && (Array.from(p.children).every(autoLink) ||
-    (!p.textContent && p.children.length === 1 && p.children[0].tagName === 'BR'));
-  return lines.length > 1 && lines.every(plain) ? lines.map(p => p.textContent).join('\n') : editor.innerText;
+  if (typeof editor.value === 'string') return editor.value; const text = composerText(editor); if (!text) return '';
+  const lines = Array.from(editor.childNodes || []).filter(node => !widget(node)); // CDP inserts one paragraph per line; innerText adds paragraph spacing.
+  const autoLink = el => el.tagName === 'SPAN' && el.hasAttribute('data-rich-text-generated-autolink') && el.textContent && el.innerText === el.textContent && el.getAttribute('text-link-href') === el.textContent;
+  const plain = p => p.tagName === 'P' && (Array.from(p.children).filter(child => !widget(child)).every(autoLink) || (!composerText(p) && p.children.length === 1 && p.children[0].tagName === 'BR'));
+  return lines.length > 1 && lines.every(plain) ? lines.map(composerText).join('\n') : editor.querySelector?.('.ProseMirror-widget,[data-cumberbatch],[inert]') ? text : editor.innerText;
 };
 const attachmentPreflightDecision = ({sameAttempt, outsideSend, contextValid, ready, expired}) => {
   if (sameAttempt !== true) return 'refuse';
@@ -55,7 +55,7 @@ return Object.assign(async function useChatGptComposer(request, {list, firstInve
   const witnessKey = Symbol.for('agent-herder.chatgpt.submission');
   const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
   const renderedMessage = () => document.querySelector('[data-message-author-role],[data-user-message-bubble]');
-  const empty = editor => !(typeof editor.value === 'string' ? editor.value : editor.textContent);
+  const empty = isEmpty;
   const inputs = () => [...document.querySelectorAll('input[type="file"]')];
   const remove = '[data-testid*="remove-file"],[aria-label^="Remove file" i],[aria-label^="Remove attachment" i],' +
     '[aria-label^="Remove image" i],[aria-label^="Удалить файл" i],[aria-label^="Удалить вложение" i],[aria-label^="Удалить изображение" i]';
@@ -601,5 +601,5 @@ return Object.assign(async function useChatGptComposer(request, {list, firstInve
   } finally {
     if (witness.confirmed || witness.interrupted) witness.navigation?.abort();
   }
-}, {draft, allowClear, waitForComposer, baselineBlocker, submissionUnsettled, landedSince, attachmentPreflightDecision, uploadReservationDecision, firstSendWitnessRoute, firstSendBound, firstSendReceiptFresh, insertCommand, pressedMode, chatToggle, chatModeDecision});
+}, {draft, composerText, isEmpty, allowClear, waitForComposer, baselineBlocker, submissionUnsettled, landedSince, attachmentPreflightDecision, uploadReservationDecision, firstSendWitnessRoute, firstSendBound, firstSendReceiptFresh, insertCommand, pressedMode, chatToggle, chatModeDecision});
 })();
