@@ -136,6 +136,30 @@ fn seed(root: &Path, harness: &'static str) {
     }
 }
 
+/// A letter to a session that only the second owner may write to. Hand-written
+/// lines, so the server under test finds them as another agent would leave them.
+fn seed_letter(root: &Path, native: &str) {
+    let session: String = rusqlite::Connection::open(root.join("state.db"))
+        .unwrap()
+        .query_row(
+            "SELECT session_ref FROM session_bindings WHERE native_session_id=?1",
+            [native],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let topics = root.join(".local/state/agent-herder/channels/topics");
+    fs::create_dir_all(&topics).unwrap();
+    let lines = [
+        json!({"type":"join","from":"duet","session":session}),
+        json!({"from":"claude","to":["duet"],"text":"wake up"}),
+    ];
+    fs::write(
+        topics.join("wake.jsonl"),
+        lines.map(|line| format!("{line}\n")).concat(),
+    )
+    .unwrap();
+}
+
 async fn api(
     State(mode): State<Arc<AtomicU8>>,
     uri: axum::http::Uri,
@@ -180,13 +204,23 @@ async fn secondary_and_transport() {
         .unwrap();
     let root = dir.path();
     seed(root, "opencode");
+    seed_letter(root, "ses_Page50");
     let mode = Arc::new(AtomicU8::new(0));
+    let (posted, mut posts) = tokio::sync::mpsc::unbounded_channel();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let app =
         Router::new()
             .fallback(api)
             .with_state(mode.clone())
+            .layer(axum::middleware::from_fn(
+                move |request: axum::extract::Request, next: axum::middleware::Next| {
+                    if request.method() == axum::http::Method::POST {
+                        let _ = posted.send(request.uri().path().to_owned());
+                    }
+                    next.run(request)
+                },
+            ))
             .layer(axum::middleware::map_response(
                 |mut r: axum::response::Response| async move {
                     r.headers_mut()
@@ -245,6 +279,12 @@ async fn secondary_and_transport() {
                 .map(|a| format!("http://{a}/api/sessions"))
         })
         .unwrap();
+    // The letter waits for a session of the second owner, not the first one.
+    let woken = tokio::time::timeout(std::time::Duration::from_secs(10), posts.recv()).await;
+    assert_eq!(
+        woken.expect("no wake-up").as_deref(),
+        Some("/api/session/ses_Page50/prompt")
+    );
     assert_eq!(reqwest::get(&base).await.unwrap().status(), 401);
     let events = base.replace("/sessions", "/events");
     for url in [&events, &format!("{events}/stream")] {
@@ -313,8 +353,11 @@ async fn secondary_and_transport() {
     let _ = native.await;
     let stale = list().await;
     assert_eq!(opened["session"]["hostId"], "secondary");
-    assert_eq!(denied["sessions"], json!([]));
-    assert_eq!(stale["sessions"], json!([]));
+    // A refused adapter leaves only what the registry itself knows.
+    for listing in [&denied, &stale] {
+        let rows = listing["sessions"].as_array().unwrap();
+        assert!(rows.iter().all(|row| row["source"] == "registered"));
+    }
     assert_eq!(stale["degraded"][0]["cached"], false);
     assert!(
         !client

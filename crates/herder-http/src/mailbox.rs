@@ -18,8 +18,10 @@ use herder::{
             mailbox_page::{Page, Params, handle},
             mailbox_wake,
         },
+        fleet::meshd::fanout::unique,
         scoped_stop::mcp_task_server::ScopedTaskServer,
     },
+    domain::address::{InstanceRef, NodeRef},
     mcp::catalog,
 };
 use serde_json::Value;
@@ -174,11 +176,51 @@ impl Waker {
     }
 }
 
-/// Starts waking through the owner's own `deliver_message`.
-pub fn spawn_waker(store: ChannelStore, server: Arc<ScopedTaskServer>) {
-    let deliver = move |args| {
-        let server = server.clone();
+/// The servers a wake-up can go through: a session answers only to its owner.
+pub struct Owners {
+    primary: Arc<ScopedTaskServer>,
+    all: Vec<(InstanceRef, Arc<ScopedTaskServer>)>,
+}
+
+impl Owners {
+    /// `readers` are (node, instance, harness, server) of every owner.
+    pub fn new(
+        primary: Arc<ScopedTaskServer>,
+        readers: &[(String, String, String, ScopedTaskServer)],
+    ) -> Self {
+        let owner = |(node, id, _, server): &(String, String, String, ScopedTaskServer)| {
+            let instance = InstanceRef {
+                node: NodeRef(node.clone()),
+                instance_id: id.clone(),
+            };
+            (instance, Arc::new(server.clone()))
+        };
+        Self {
+            primary,
+            all: readers.iter().map(owner).collect(),
+        }
+    }
+
+    /// The one owner that knows the session. Without a clear answer the primary
+    /// is asked, and its refusal is retried and recorded like any other.
+    fn of(&self, session: &str) -> Arc<ScopedTaskServer> {
+        let known = self.all.iter().map(|(id, s)| s.knows_session(id, session));
+        unique(known)
+            .map_or(&self.primary, |i| &self.all[i].1)
+            .clone()
+    }
+}
+
+/// Starts waking through `deliver_message` of each session's owner.
+pub fn spawn_waker(store: ChannelStore, owners: Owners) {
+    let owners = Arc::new(owners);
+    let deliver = move |args: Value| {
+        let owners = owners.clone();
         async move {
+            let session = args["session_ref"].as_str().unwrap_or_default().to_owned();
+            let server = tokio::task::spawn_blocking(move || owners.of(&session))
+                .await
+                .map_err(|_| "owner_lookup_failed".to_owned())?;
             let request = catalog::dispatch("deliver_message", args)
                 .map_err(|_| "invalid_arguments".to_owned())?;
             let result = server

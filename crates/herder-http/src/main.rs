@@ -443,6 +443,8 @@ async fn serve_http<H: ServerHandler + 'static>(
         sender,
         peers,
     });
+    #[cfg(unix)]
+    let wake_owners = herder_http::mailbox::Owners::new(server.clone(), &readers);
     let sources = if readers.is_empty() {
         vec![panel::Source::new(&fleet.profile, &node, &harness, server.clone())]
     } else {
@@ -560,8 +562,6 @@ async fn serve_http<H: ServerHandler + 'static>(
         Some(store) => protected.merge(herder_http::mailbox::router(store)),
         None => protected,
     };
-    #[cfg(unix)]
-    let waker_server = server.clone();
     let app = protected
         .merge(oauth.routes())
         .merge(hooks::router(hooks::HookState {
@@ -578,7 +578,7 @@ async fn serve_http<H: ServerHandler + 'static>(
     ownership.activate()?;
     #[cfg(unix)]
     if let Some(store) = mailbox {
-        herder_http::mailbox::spawn_waker(store, waker_server);
+        herder_http::mailbox::spawn_waker(store, wake_owners);
     }
     eprintln!("herder-http: listening on {address}");
     ownership.drain.serve(listener, app, shutdown).await?;
