@@ -48,9 +48,13 @@ impl OwnerCoordination {
             let context = mailbox::Context::now(via).map_err(|_| "coordination_unavailable")?;
             mailbox::call(&channels, &name, args, &context)
         });
-        Some(match answer.await.unwrap_or(Err("coordination_unavailable")) {
-            Ok(value) => CallToolResult::structured(value),
-            Err(code) => refused(code),
+        Some(match answer.await {
+            Ok(Ok(value)) => CallToolResult::structured(value),
+            Ok(Err(code)) => refused(code),
+            // The call broke midway: its line may already be in the file.
+            Err(_) => CallToolResult::structured_error(
+                json!({"code":"coordination_unavailable","effect":"unknown"}),
+            ),
         })
     }
 

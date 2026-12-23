@@ -3,7 +3,10 @@
 use super::{Source, local};
 use crate::domain::unfinished::{Good, Listing, Unfinished, newest_first, settle};
 use std::{
-    sync::{Arc, Mutex, OnceLock, PoisonError, mpsc},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, OnceLock, PoisonError, mpsc,
+    },
     time::{Duration, Instant},
 };
 
@@ -12,8 +15,14 @@ const READ_LIMIT: Duration = Duration::from_secs(5);
 
 type Reads = Vec<(&'static str, Result<Vec<Unfinished>, &'static str>)>;
 
+struct Reader {
+    source: Arc<Source>,
+    /// Set while a read runs, also after its caller gave up: a hung disk holds one thread.
+    running: Arc<AtomicBool>,
+}
+
 struct Shelf {
-    sources: Vec<Arc<Source>>,
+    sources: Vec<Reader>,
     seen: Mutex<(Good, Option<(Instant, Listing)>)>,
 }
 
@@ -26,7 +35,7 @@ pub fn here() -> Listing {
 
 impl Shelf {
     fn new(sources: Vec<Source>) -> Self {
-        Self { sources: sources.into_iter().map(Arc::new).collect(), seen: Mutex::default() }
+        Self { sources: sources.into_iter().map(|source| Reader { source: Arc::new(source), running: Arc::default() }).collect(), seen: Mutex::default() }
     }
 
     fn look(&self, fresh: Duration, limit: Duration) -> Listing {
@@ -51,16 +60,33 @@ fn still_fresh(last: Option<&(Instant, Listing)>, now: Instant, fresh: Duration)
     last.filter(|(at, _)| now.saturating_duration_since(*at) < fresh).map(|(_, listing)| listing)
 }
 
+/// Frees the harness for the next read, also after a panic.
+struct Running(Arc<AtomicBool>);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 /// Reads all harnesses at once; a slow one is given up at the limit and hides no other.
-fn read_all(sources: &[Arc<Source>], limit: Duration) -> Reads {
+fn read_all(sources: &[Reader], limit: Duration) -> Reads {
     let until = Instant::now() + limit;
     let running: Vec<_> = sources
         .iter()
-        .map(|source| {
+        .map(|Reader { source, running }| {
             let (answer, read) = mpsc::channel();
             let harness = source.harness;
-            let source = source.clone();
-            std::thread::spawn(move || answer.send(source.read()));
+            if running.swap(true, Ordering::SeqCst) {
+                let _ = answer.send(Err("still_reading"));
+                return (harness, read);
+            }
+            let (source, running) = (source.clone(), Running(running.clone()));
+            std::thread::spawn(move || {
+                let read = source.read();
+                drop(running);
+                answer.send(read)
+            });
             (harness, read)
         })
         .collect();
@@ -81,7 +107,7 @@ fn read_all(sources: &[Arc<Source>], limit: Duration) -> Reads {
 mod tests {
     use super::*;
     use crate::domain::unfinished::{Evidence, State};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
 
     #[test]
     fn an_answer_is_reused_until_it_is_old() {
@@ -123,6 +149,13 @@ mod tests {
         assert_eq!(reads.load(Ordering::SeqCst), 1);
         let second = shelf.look(Duration::ZERO, limit);
         assert_eq!(second.rows, first.rows);
-        assert_eq!(errors(&second)[0], ("flaky", "store_unreadable", true));
+        assert_eq!(
+            errors(&second),
+            [
+                ("flaky", "store_unreadable", true),
+                ("slow", "still_reading", false),
+                ("broken", "worker_failed", false),
+            ]
+        );
     }
 }

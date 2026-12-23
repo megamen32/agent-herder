@@ -8,10 +8,10 @@ use serde_json::{Value, json};
 
 const SHOWN: usize = 20;
 
-/// Work in a folder inside the project counts as work on the project.
+/// Work in a folder or a worktree of the project's checkout counts as work on the project.
 fn in_topic(row: &Unfinished, topic: Option<&str>) -> bool {
-    let named = |part: &str| topic_for_workspace(part).as_deref() == topic;
-    topic.is_none() || row.cwd.as_deref().is_some_and(|cwd| cwd.split(['/', '\\']).any(named))
+    let named = |folder: &String| topic_for_workspace(folder).as_deref() == topic;
+    topic.is_none() || [&row.cwd, &row.root].into_iter().flatten().any(named)
 }
 
 fn of_topic<'a>(listing: &'a Listing, topic: Option<&str>) -> Vec<&'a Unfinished> {
@@ -109,7 +109,11 @@ mod tests {
         Listing {
             rows: vec![
                 work("own", Some("/home/x/Shop")),
-                work("inside", Some("/home/x/shop/.tmp/check")),
+                Unfinished {
+                    root: Some("/home/x/shop".into()),
+                    ..work("inside", Some("/home/x/shop/.tmp/check"))
+                },
+                work("below", Some("/home/shop/payroll")),
                 work("other", Some("/home/x/workshop")),
                 work("nowhere", None),
             ],
@@ -128,7 +132,7 @@ mod tests {
             rows.map(|row| row["id"].as_str().unwrap().into()).collect()
         };
         assert_eq!(ids(Some("shop")), ["own", "inside"]);
-        assert_eq!(ids(None).len(), 4);
+        assert_eq!(ids(None).len(), 5);
         assert!(ids(Some("none")).is_empty());
     }
 

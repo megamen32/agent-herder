@@ -5,6 +5,7 @@ mod claude;
 mod codex;
 mod openchamber;
 mod opencode;
+mod root;
 mod shelf;
 mod sqlite;
 mod zcode;
@@ -29,7 +30,8 @@ impl Source {
     /// Blocking: the stores are files. A harness that is not installed has no rows.
     pub fn read(&self) -> Result<Vec<Unfinished>, &'static str> {
         let evidence = (self.read)()?;
-        Ok(evidence.into_iter().filter_map(|e| row(self.harness, e)).collect())
+        let rooted = |row: Unfinished| Unfinished { root: row.cwd.as_deref().and_then(root::of), ..row };
+        Ok(evidence.into_iter().filter_map(|e| row(self.harness, e)).map(rooted).collect())
     }
 }
 

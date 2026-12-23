@@ -65,6 +65,8 @@ pub struct Unfinished {
     pub state: State,
     pub cwd: Option<String>,
     pub project: Option<String>,
+    /// The checkout around `cwd`, when the reader found one.
+    pub root: Option<String>,
     pub moved_at_ms: i64,
     /// The first open items; `open_count` counts all of them.
     pub remaining: Vec<String>,
@@ -118,10 +120,11 @@ pub fn row(harness: &str, evidence: Evidence) -> Option<Unfinished> {
     let title = clip(&evidence.title, ITEM_CHARS);
     Some(Unfinished {
         harness: harness.to_owned(),
-        title: if title.is_empty() { evidence.id.clone() } else { title },
+        title: if title.is_empty() { clip(&evidence.id, ITEM_CHARS) } else { title },
         goal,
         state,
         project: evidence.cwd.as_deref().and_then(project),
+        root: None,
         moved_at_ms: evidence.moved_at_ms,
         remaining: open
             .iter()
