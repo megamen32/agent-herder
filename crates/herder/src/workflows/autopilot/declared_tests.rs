@@ -70,7 +70,8 @@ fn a_goal_of_an_earlier_task_is_not_shown() {
 
 #[test]
 fn the_leader_decides_the_state_of_a_declared_goal() {
-    let shown = || Some(json!({}));
+    let shown = || Some(json!({"goal": "ship", "check": null}));
+    let other = || Some(json!({"goal": "an earlier goal", "check": null}));
     let cases = [
         ("a correction returns done to work", record_with(0, shown()), record_with(1, shown()), GoalState::Done, Some(GoalState::Active)),
         ("a correction returns blocked to work", record_with(1, shown()), record_with(2, shown()), GoalState::Blocked, Some(GoalState::Active)),
@@ -80,6 +81,9 @@ fn the_leader_decides_the_state_of_a_declared_goal() {
         ("an off cancels it", record_with(1, shown()), stopped("disabled by human"), GoalState::Active, Some(GoalState::Cancelled)),
         ("another stop says nothing", record_with(1, shown()), stopped("turn failed"), GoalState::Active, None),
         ("the goal is of another task", record_with(0, None), record_with(1, None), GoalState::Done, None),
+        ("the accepted result was of a goal the agent has since replaced", record_with(1, other()), stopped("done"), GoalState::Active, None),
+        ("the returned result was of a replaced goal", record_with(0, other()), record_with(1, shown()), GoalState::Done, None),
+        ("an off cancels the replacing goal too", record_with(1, other()), stopped("disabled by human"), GoalState::Active, Some(GoalState::Cancelled)),
         ("an old stop", stopped("done"), stopped("done"), GoalState::Active, None),
     ];
     for (name, before, after, state, expected) in cases {

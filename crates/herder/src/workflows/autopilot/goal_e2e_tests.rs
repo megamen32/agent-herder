@@ -77,3 +77,42 @@ fn a_goal_runs_without_a_summarizer_and_the_leader_checks_the_claim() {
     assert_eq!(delivered.len(), 1);
     assert_eq!(stored(now)["from"], "opencode-1", "the latest change comes first");
 }
+
+/// The agent names its next goal while the leader still reviews the previous one: the verdict is about
+/// what the leader saw, so the new goal stays open.
+#[test]
+fn a_verdict_does_not_close_a_goal_named_during_the_review() {
+    let directory = tempfile::tempdir().unwrap();
+    let herder = Arc::new(Herder::default());
+    let callbacks = Arc::new(Callbacks::default());
+    let application = application(directory.path(), &herder, &callbacks);
+    let channels = ChannelStore::new(directory.path().join("channels"));
+    let set = |text: &str, state: &str, now: u64| {
+        let args = json!({"topic": "agent-herder", "me": "opencode-1", "session": WORK, "text": text, "state": state});
+        mailbox::call(&channels, "goal_set", args, &context(now)).unwrap()
+    };
+    tick(&application, &herder, T0);
+    herder.put(WORK, "user", GOAL_COMMAND, T0 + 10_000, false, "running");
+    tick_with(&application, &herder, Some(&channels), T0 + 10_050);
+    set("страница целей", "done", T0 + 10_060);
+    herder.put(WORK, "assistant", "Всё готово.", T0 + 10_100, true, "idle");
+
+    let mut leader = VecDeque::from([DONE.to_owned()]);
+    let mut asked = Vec::new();
+    let mut now = T0 + 10_200;
+    for _ in 0..40 {
+        tick_with(&application, &herder, Some(&channels), now);
+        if asked.is_empty() && ask_count(&application) > 0 {
+            set("следующая цель", "active", now + 100);
+            tick_with(&application, &herder, Some(&channels), now + 200);
+        }
+        answer_asks(&application, &mut VecDeque::new(), &mut leader, &mut asked);
+        now += 1_000;
+        if !callbacks.attempts.lock().unwrap().is_empty() {
+            break;
+        }
+    }
+    assert_eq!((asked.len(), callbacks.attempts.lock().unwrap().len()), (1, 1), "the run ended with one review");
+    let list = mailbox::call(&channels, "goal_list", json!({"topic": "agent-herder", "all": true}), &context(now)).unwrap();
+    assert_eq!((&list["goals"][0]["text"], &list["goals"][0]["state"]), (&json!("следующая цель"), &json!("active")), "{list}");
+}

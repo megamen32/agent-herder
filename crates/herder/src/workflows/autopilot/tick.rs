@@ -40,7 +40,7 @@ pub struct Run {
     pub callback: Option<String>,
     pub reservation: Reservation,
     pub progress: Option<(String, String)>,
-    /// The executor's claim about its goal, as of the last read (`declared::claim`).
+    /// The executor's claim about its goal (`declared::claim`): the one the leader reviews, else of the last read.
     #[serde(default)]
     pub declared: Option<serde_json::Value>,
 }
@@ -228,7 +228,9 @@ fn decide(chat: &mut ChatRecord, observation: Observation<'_>, now_ms: u64) -> V
         }
         let messages = &snapshot.messages;
         let run = chat.runtime.run.as_mut().unwrap();
-        run.declared = claim(declared, messages, &chat.active.as_ref().unwrap().start.command_id);
+        if !chat.runtime.pending.iter().any(|p| matches!(p.effect, Effect::AskLeader { .. })) {
+            run.declared = claim(declared, messages, &chat.active.as_ref().unwrap().start.command_id);
+        }
         let run = chat.runtime.run.as_ref().unwrap();
         if !baseline::complete_read(snapshot, Some(&run.cursor), fresh, &chat.runtime.own_ids) {
             return fail(chat);
@@ -282,6 +284,7 @@ fn decide(chat: &mut ChatRecord, observation: Observation<'_>, now_ms: u64) -> V
             run.expected_user = Some(last.id.clone());
             run.progress = None;
             run.state.last_progress_at = human_input_progress(&run.state, at);
+            run.declared = claim(declared, messages, &chat.active.as_ref().unwrap().start.command_id);
             chat.runtime.pending.clear();
             apply(chat, Event::HumanInput { at });
         } else if let Some(i) = chat.runtime.pending.iter().position(|p| p.receipt.is_some()) {

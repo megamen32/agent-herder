@@ -70,21 +70,20 @@ pub fn claim(goal: Option<&Goal>, messages: &[NormalizedMessage], command_id: &s
 }
 
 /// Pure: what the tick decided about the executor's goal. A correction returns a closed or blocked goal
-/// to work, an accepted done closes it, an off cancels it. Only a goal the run has shown to the leader changes.
+/// to work, an accepted done closes it, an off cancels it. A decision of the leader changes only the goal the
+/// leader was shown (`Run::declared` before the tick), not one the agent named during the review.
 pub fn verdict_line(before: &ChatRecord, after: &ChatRecord, goal: &Goal) -> Option<GoalLine> {
-    let shown = |record: &ChatRecord| record.runtime.run.as_ref().is_some_and(|run| run.declared.is_some());
-    if !shown(before) && !shown(after) {
-        return None;
-    }
+    let shown = before.runtime.run.as_ref()?.declared.as_ref()?;
+    let reviewed = shown["goal"] == json!(goal.text) && shown["check"] == json!(goal.check);
     let count = |record: &ChatRecord| record.runtime.run.as_ref().map_or(0, |run: &Run| run.state.corrections.len());
     let (state, note) = if after.runtime.run.is_none() {
         let stop = after.last_stop.as_ref().filter(|stop| Some(*stop) != before.last_stop.as_ref())?;
         match stop.reason.as_str() {
-            "done" => (GoalState::Done, "Лидер автопилота принял результат".to_owned()),
+            "done" if reviewed => (GoalState::Done, "Лидер автопилота принял результат".to_owned()),
             "disabled by human" => (GoalState::Cancelled, "Остановлено человеком".to_owned()),
             _ => return None,
         }
-    } else if count(after) > count(before) {
+    } else if reviewed && count(after) > count(before) {
         let text = &after.runtime.run.as_ref()?.state.corrections.last()?.text;
         (GoalState::Active, format!("Лидер автопилота вернул работу: {}", text.chars().take(NOTE_CHARS).collect::<String>()))
     } else {
