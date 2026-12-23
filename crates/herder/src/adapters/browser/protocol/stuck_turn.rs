@@ -28,6 +28,11 @@ pub(super) fn prompt_id(items: &[Value], chat: &str) -> Option<String> {
     mine[start..].iter().rev().find(|event| event["name"] == "prompt").and_then(|event| event["data"]["messageId"].as_str()).map(str::to_owned)
 }
 
+/// Pure: the page shows the prompt of the turn.
+fn has_prompt(rows: &Value, prompt: &str) -> bool {
+    rows.as_array().is_some_and(|rows| rows.iter().any(|row| row["id"] == prompt && row["role"] == "user"))
+}
+
 /// Pure: the page's rows hold the prompt, and after it the last row is a finished final answer.
 pub(super) fn ended_by_rows(rows: &Value, prompt: &str) -> bool {
     let Some(rows) = rows.as_array() else { return false };
@@ -75,7 +80,15 @@ pub(super) async fn settle(config: &Config, params: &Value, chat: Option<&str>, 
     if !first_look(chat, at, now) { return result; }
     if lost { crate::adapters::chatgpt::diag_emit("chatgpt bridge dropped events of the page script during a running turn"); }
     let Some(prompt) = prompt_id(&items, chat) else { return result };
-    let Ok(rows) = super::super::page::settling(sessions.messages(config, session, 6)).await else { return result };
+    let read = super::super::page::settling(sessions.messages(config, session, 6)).await;
+    let rows = match read {
+        Ok(rows) if has_prompt(&rows, &prompt) => rows,
+        // The page does not even show the prompt that was sent from it: its copy of the chat is old. Load it again.
+        _ => match super::super::page::settling(super::super::sessions::reread::reread(config, chat, session, 6, |rows| has_prompt(rows, &prompt))).await {
+            Some(rows) => rows,
+            None => return result,
+        },
+    };
     if ended_by_rows(&rows, &prompt) {
         crate::adapters::chatgpt::diag_emit("chatgpt stuck turn settled by one page read: the answer was there, the end was lost");
         let answer = rows.as_array().and_then(|rows| rows.last()).and_then(|row| row["id"].as_str()).unwrap_or_default();
@@ -146,6 +159,19 @@ mod tests {
             ("not rows", json!({"x": 1}), false),
         ] {
             assert_eq!(ended_by_rows(&rows, "p1"), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn table_a_page_that_does_not_show_the_prompt_has_an_old_copy() {
+        for (rows, expected) in [
+            (json!([{"id": "p1", "role": "user"}]), true),
+            (json!([{"id": "p0", "role": "user"}, {"id": "a0", "role": "assistant"}]), false),
+            (json!([{"id": "p1", "role": "assistant"}]), false),
+            (json!([]), false),
+            (Value::Null, false),
+        ] {
+            assert_eq!(has_prompt(&rows, "p1"), expected, "{rows}");
         }
     }
 
