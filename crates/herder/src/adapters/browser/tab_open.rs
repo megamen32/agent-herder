@@ -86,6 +86,9 @@ async fn resolve(config: &Config, intent: Intent<'_>, allow_create: bool, wait: 
         }).collect();
         let choice = choose(&intent, &scope, remembered, &facts, labels, allow_create);
         if choice == TabChoice::Reject && !allow_create { return Err(RpcError::Unavailable); }
+        if choice == TabChoice::Create && room(&tabs) == Room::Reserve {
+            crate::adapters::chatgpt::diag_emit(&format!("chatgpt tabs over the limit: {} of ours, the reserve is used", tabs.iter().filter(|t| t["routeKey"].as_str().is_some_and(|k| !k.is_empty())).count()));
+        }
         if choice == TabChoice::Create && !below_limit(&tabs) {
             rounds += 1;
             if rounds > super::tab_capacity::LIMIT as u8 { return Err(RpcError::TabAsk); }
@@ -157,8 +160,30 @@ async fn resolve(config: &Config, intent: Intent<'_>, allow_create: bool, wait: 
     Ok(page)
 }
 
+/// A profile never holds more ChatGPT tabs than this, whoever owns them.
+pub(super) const HARD_CEILING: usize = 20;
+/// Tabs beyond `tab_capacity::LIMIT` that a create may use: the anchor and the working tab.
+pub(super) const RESERVE: usize = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Room {
+    Free,
+    /// Over our own limit but inside the reserve: a create goes on, with a warning.
+    Reserve,
+    Full,
+}
+
+/// Pure. Only tabs carrying our route label count against the limit: a tab of the owner's or one nobody can prove
+/// ours must not stop a chat from being created. The ceiling counts every ChatGPT tab.
+pub(super) fn room(tabs: &[Value]) -> Room {
+    let chat = tabs.iter().filter(|tab| tab["url"].as_str().and_then(|s| reqwest::Url::parse(s).ok()).is_none_or(|url| url.host_str() == Some("chatgpt.com"))).count();
+    let own = tabs.iter().filter(|tab| tab["routeKey"].as_str().is_some_and(|key| !key.is_empty())).count();
+    let limit = super::tab_capacity::LIMIT;
+    if chat >= HARD_CEILING || own >= limit + RESERVE { Room::Full } else if own >= limit { Room::Reserve } else { Room::Free }
+}
+
 pub(super) fn below_limit(tabs: &[Value]) -> bool {
-    tabs.iter().filter(|tab| tab["url"].as_str().and_then(|s| reqwest::Url::parse(s).ok()).is_none_or(|url| url.host_str() == Some("chatgpt.com"))).count() < super::tab_capacity::LIMIT
+    room(tabs) != Room::Full
 }
 
 async fn create_guard(config: &Config, browser: &str) -> Result<std::fs::File, RpcError> {
@@ -185,15 +210,22 @@ fn existing_home(tabs: &[TabFact<'_>], scope: &Scope<'_>, remembered: Option<u64
 #[cfg(test)]
 mod tests {
     #[test]
-    fn table_the_profile_has_room_below_the_tab_limit_not_below_a_stale_number() {
-        // Chat tabs count; a tab of another site or the new-tab page does not.
-        let chats = |n: usize| -> Vec<Value> {
-            let mut tabs: Vec<Value> = (0..n).map(|i| json!({"tabId": i, "url": format!("https://chatgpt.com/c/{i}")})).collect();
+    fn table_a_create_is_refused_only_at_the_ceiling_or_beyond_our_own_reserve() {
+        let tab = |i: usize, own: bool| -> Value {
+            if own { json!({"tabId": i, "url": format!("https://chatgpt.com/c/{i}"), "routeKey": format!("chatgpt:{i}")}) } else { json!({"tabId": i, "url": format!("https://chatgpt.com/c/{i}")}) }
+        };
+        let limit = super::super::tab_capacity::LIMIT;
+        let mix = |foreign: usize, own: usize| -> Vec<Value> {
+            let mut tabs: Vec<Value> = (0..foreign).map(|i| tab(i, false)).chain((0..own).map(|i| tab(100 + i, true))).collect();
             tabs.push(json!({"tabId": 999, "url": "chrome://newtab/"}));
             tabs
         };
-        for (open, room) in [(0, true), (7, true), (8, true), (11, true), (12, false), (13, false)] {
-            assert_eq!(below_limit(&chats(open)), room, "{open} chat tabs");
+        for (foreign, own, expected) in [
+            (0, 0, Room::Free), (11, 0, Room::Free), (12, 0, Room::Free), (19, 0, Room::Free), (20, 0, Room::Full),
+            (0, limit - 1, Room::Free), (0, limit, Room::Reserve), (0, limit + 1, Room::Reserve), (0, limit + RESERVE, Room::Full),
+            (6, limit, Room::Reserve), (6, limit + RESERVE, Room::Full), (limit, 0, Room::Free),
+        ] {
+            assert_eq!(room(&mix(foreign, own)), expected, "{foreign} foreign, {own} own");
         }
     }
 
@@ -210,8 +242,8 @@ mod tests {
         assert_eq!(choose(&Intent::Anchor, &scope, None, &[], false, false), TabChoice::Reject);
     }
     #[test]
-    fn cap_counts_all_chatgpt_tabs_even_with_queries() {
-        let mut tabs = vec![json!({"url":"https://chatgpt.com/?model=x"}); super::super::tab_capacity::LIMIT - 1];
+    fn the_ceiling_counts_all_chatgpt_tabs_even_with_queries() {
+        let mut tabs = vec![json!({"url":"https://chatgpt.com/?model=x"}); HARD_CEILING - 1];
         tabs.push(json!({"url":"https://example.org/"}));
         assert!(below_limit(&tabs));
         tabs.push(json!({"url":"https://chatgpt.com/c/abc"}));
@@ -243,7 +275,7 @@ mod tests {
             Ok(match tool {
                 "browser_tabs" if args["action"] == "list" => {
                     if self.fail_after_claim == Some("capacity") {
-                        let tabs: Vec<_> = (1..=super::super::tab_capacity::LIMIT as u64).map(|id| json!({"tabId":id,"windowId":7,"url":"https://chatgpt.com/c/other"})).collect();
+                        let tabs: Vec<_> = (1..=HARD_CEILING as u64).map(|id| json!({"tabId":id,"windowId":7,"url":"https://chatgpt.com/c/other"})).collect();
                         return Ok(json!({"browserId":"profile","tabs":tabs,"leases":[]}));
                     }
                     let created = calls.iter().any(|(t, a)| t == "browser_tabs" && a["action"] == "create");
@@ -289,8 +321,8 @@ mod tests {
         let err = open_now(&config, Intent::Fresh, &[]).await.err().unwrap();
         assert_eq!(err, RpcError::TabAsk);
         let calls = fake.calls.lock().unwrap();
-        assert_eq!(calls.iter().filter(|(tool, _)| *tool == "browser_tab_claim").count(), super::super::tab_capacity::LIMIT, "every tab was probed under a lease");
-        assert!(calls.iter().filter(|(tool, _)| *tool == "browser_tab_release").count() >= super::super::tab_capacity::LIMIT, "every probe released its lease");
+        assert_eq!(calls.iter().filter(|(tool, _)| *tool == "browser_tab_claim").count(), HARD_CEILING, "every tab was probed under a lease");
+        assert!(calls.iter().filter(|(tool, _)| *tool == "browser_tab_release").count() >= HARD_CEILING, "every probe released its lease");
         assert!(calls.iter().all(|(tool, args)| tool != "browser_tabs" || args["action"] == "list"), "nothing was created or closed");
     }
 
@@ -298,6 +330,29 @@ mod tests {
     async fn create_replaces_a_missing_anchor_before_recording_a_draft() {
         let home = tempfile::tempdir().unwrap();
         let fake = Arc::new(Fake { legacy: true, ..Fake::default() });
+        let config = Config {
+            provider: Provider::ChatGpt,
+            identity: CdpTargetIdentity {
+                node_id: "node".into(), instance_id: "instance".into(),
+                browser_context_id: "profile".into(), target_id: "bezbrowser-anchor".into(),
+            },
+            endpoint: "https://chatgpt.com".into(), scope: "a".repeat(64), origin_port: None,
+            extension: None, browser_id: Some("profile".into()), bezbrowser_namespace: Some("binding".into()),
+            bezbrowser_legacy_namespace: None, bezbrowser: Some(fake.clone()),
+            home: home.path().into(), cwd: home.path().into(),
+        };
+        let mut sessions = Sessions::open(&config).await.unwrap();
+        fake.lost.store(true, std::sync::atomic::Ordering::Relaxed);
+        sessions.create(&config, "fixture").await.unwrap();
+        let calls = fake.calls.lock().unwrap();
+        assert_eq!(calls.iter().filter(|(t, a)| t == "browser_tabs" && a["action"] == "create").count(), 2);
+        assert!(!calls.iter().any(|(t, a)| t == "browser_tabs" && a["action"] == "close"));
+    }
+
+    #[tokio::test]
+    async fn create_replaces_a_missing_anchor_when_routes_are_labelled() {
+        let home = tempfile::tempdir().unwrap();
+        let fake = Arc::new(Fake { ..Fake::default() });
         let config = Config {
             provider: Provider::ChatGpt,
             identity: CdpTargetIdentity {
