@@ -10,6 +10,14 @@ pub(super) fn mounted_followup(r: &Value) -> bool {
         )
 }
 
+/// The baseline of a send into a NEW chat (no id, no recovery). It used to list the chats of the account
+/// (`GET /conversations`) as the proof of the new chat: a request of ours that ChatGPT answered with 429 (two cooldowns
+/// in half an hour, 23.12). The chat is bound by the page script's `conversation` and `prompt` events, or by text and
+/// time on the page: the page script gets no permission for the request.
+pub(super) fn first_baseline(r: &Value) -> bool {
+    r["op"] == "baseline" && r["id"].is_null() && r["recovery"].is_null()
+}
+
 pub(in crate::adapters::chatgpt::native) fn prepare(
     args: &mut Value,
     op: &str,
@@ -20,6 +28,9 @@ pub(in crate::adapters::chatgpt::native) fn prepare(
     args["scope"] = json!(scope);
     if bez && mounted_followup(args) {
         args["cachePolicy"] = passive::watchdog_cache_policy();
+        args["gateDenied"] = json!(true);
+    }
+    if first_baseline(args) {
         args["gateDenied"] = json!(true);
     }
     match op {
@@ -72,4 +83,20 @@ fn a_read_that_misses_the_cache_falls_back_to_the_display_whoever_asked() {
     assert_eq!((shown["displayOnly"].clone(), shown["gateDenied"].clone()), (json!(true), json!(true)));
     assert_eq!((shown["id"].clone(), shown["scope"].clone(), shown["cachePolicy"].clone()), (asked["id"].clone(), asked["scope"].clone(), asked["cachePolicy"].clone()));
     assert_eq!(asked["displayOnly"], json!(false), "the original is not changed");
+}
+
+#[test]
+fn the_baseline_of_a_new_chat_never_lists_the_chats_of_the_account() {
+    for (op, id, recovery, denied) in [
+        ("baseline", Value::Null, Value::Null, true),
+        ("baseline", Value::Null, json!({"turnId": "t"}), false),
+        ("fill", Value::Null, Value::Null, false),
+    ] {
+        let mut r = json!({"id": id, "recovery": recovery});
+        prepare(&mut r, op, "scope", false);
+        assert_eq!(r["gateDenied"] == true, denied, "{op} {r}");
+    }
+    let mut r = json!({"id": Value::Null});
+    prepare(&mut r, "baseline", "scope", true);
+    assert_eq!(r["gateDenied"], true, "also through a bezbrowser profile");
 }
