@@ -5,8 +5,8 @@ import vm from 'node:vm';
 
 const [composer, source] = await Promise.all(['composer.js','foreign-draft.js']
   .map(file => readFile(new URL(file, import.meta.url), 'utf8')));
-const {foreignDraftPlan, readableForeignDraft} = vm.runInNewContext(
-  composer + '\n' + source + '\n;({foreignDraftPlan,readableForeignDraft})', {TextEncoder, TextDecoder});
+const {foreignDraftPlan, readableForeignDraft, ownLeftover} = vm.runInNewContext(
+  composer + '\n' + source + '\n;({foreignDraftPlan,readableForeignDraft,ownLeftover})', {TextEncoder, TextDecoder});
 
 test('foreign draft decisions ask or warn rather than fail closed', () => {
   const base = {available:true, clean:true, settled:true, readable:true, text:'ёж\n—',
@@ -25,6 +25,14 @@ test('foreign draft decisions ask or warn rather than fail closed', () => {
     ['do not replace without prior', {action:'restore',text:'our prompt',prior:null}, 'proceed_with_warning'],
     ['attachment after save', {action:'restore',clean:false}, 'proceed_with_warning'],
   ]) assert.equal(foreignDraftPlan({...base,...facts}), expected, name);
+});
+
+test('only text herder typed or is about to send is its own leftover', () => {
+  for (const [raw, known, expected] of [
+    ['продолжай', ['продолжай'], true], ['шаг 2\n\nсразу', ['шаг 2\nсразу', undefined], true],
+    ['шаг 2', ['шаг 3', 'шаг 2'], true], ['шаг 2 и ещё', ['шаг 2'], false],
+    ['', [''], false], [undefined, [undefined], false], ['черновик', [null], false],
+  ]) assert.equal(ownLeftover(raw, known), expected, String(raw));
 });
 
 const text = value => ({nodeType:3,textContent:value});

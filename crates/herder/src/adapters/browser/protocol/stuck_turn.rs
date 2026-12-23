@@ -59,22 +59,27 @@ pub(super) fn first_look(chat: &str, turn_at: u64, now_ms: u64) -> bool {
 }
 
 /// A stuck `running` read once through the page: the turn ends when the page's data say so. Any failure keeps `running`.
-pub(super) async fn settle(config: &Config, params: &Value, sessions: Option<&mut super::Sessions>, result: Result<Value, RpcError>, cooling: Option<u64>) -> Result<Value, RpcError> {
+/// `chat` is the id in the chat's address (the script's events carry it); a session herder created has an id of its own.
+pub(super) async fn settle(config: &Config, params: &Value, chat: Option<&str>, sessions: Option<&mut super::Sessions>, result: Result<Value, RpcError>, cooling: Option<u64>) -> Result<Value, RpcError> {
     let now = chrono::Utc::now().timestamp_millis().max(0) as u64;
-    let (Ok(mut value), Some(sessions)) = (result.clone(), sessions) else { return result };
+    let (Ok(mut value), Some(sessions), Some(chat)) = (result.clone(), sessions, chat) else { return result };
     let (Some(browser), Some(mcp), Ok(session)) = (config.browser_id.as_deref(), config.bezbrowser.clone(), super::session_id(params)) else { return result };
     if value["turn"] != "running" || cooling.is_some() { return result; }
-    let Some(at) = value["turn_at_ms"].as_u64().filter(|at| now.saturating_sub(*at) >= LOOK_AFTER_MS) else { return result };
-    let Some(items) = super::super::page::ring_events(mcp, browser, session.strip_prefix("chatgpt::").unwrap_or(session)).await else { return result };
-    let lost = dropped_since(&items, at);
+    if value["turn_at_ms"].as_u64().is_some_and(|at| now.saturating_sub(at) < LOOK_AFTER_MS) { return result; }
+    let Some(items) = super::super::page::ring_events(mcp, browser, chat).await else { return result };
+    // A status read from the tab itself says `running` without a time: the events know when the turn started.
+    let Some(("running", at)) = super::super::ring_turn::turn_at(&items, chat) else { return result };
+    value["turn_at_ms"] = json!(at);
+    let lost = now.saturating_sub(at) >= LOOK_AFTER_MS && dropped_since(&items, at);
     if !lost && !is_stuck(&value, now, cooling) { return result; }
-    let chat = session.strip_prefix("chatgpt::").unwrap_or(session);
     if !first_look(chat, at, now) { return result; }
     if lost { crate::adapters::chatgpt::diag_emit("chatgpt bridge dropped events of the page script during a running turn"); }
     let Some(prompt) = prompt_id(&items, chat) else { return result };
     let Ok(rows) = super::super::page::settling(sessions.messages(config, session, 6)).await else { return result };
     if ended_by_rows(&rows, &prompt) {
         crate::adapters::chatgpt::diag_emit("chatgpt stuck turn settled by one page read: the answer was there, the end was lost");
+        let answer = rows.as_array().and_then(|rows| rows.last()).and_then(|row| row["id"].as_str()).unwrap_or_default();
+        super::super::page::settled::record(chat, at, now, answer);
         value["turn"] = json!("ended");
         value["turn_at_ms"] = json!(now);
         value["turn_settled"] = json!("page_read");

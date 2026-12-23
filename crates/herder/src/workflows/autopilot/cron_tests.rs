@@ -302,7 +302,7 @@ fn autopilot_cron_reading_table() {
         (Ok(None), Reading::Absent),
         (Err(PassiveError::RateLimited(None)), Reading::Pressure),
         (Err(PassiveError::RateLimited(Some(240_000))), Reading::Cooldown { retry_after_ms: 240_000 }),
-        (Err(PassiveError::Transport), Reading::Pressure),
+        (Err(PassiveError::Transport), Reading::Unread),
         (Err(PassiveError::Duplicate), Reading::Neutral),
         (Err(PassiveError::AccountChanged), Reading::Failed),
         (Err(PassiveError::Duplicate), Reading::Neutral),
@@ -320,7 +320,7 @@ fn autopilot_cron_sweep_readings_table() {
         (vec![found_item(Some("a"), Ok(None), None)], vec![]),
         (vec![found_item(Some("a"), Ok(None), None), found_item(Some("b"), Ok(Some(snapshot())), None)], vec![Reading::Read]),
         (vec![found_item(Some("a"), Ok(None), None), found_item(Some("b"), Err(PassiveError::AccountChanged), None)], vec![Reading::Failed]),
-        (vec![found_item(Some("a"), Err(PassiveError::Transport), None), found_item(Some("b"), Ok(None), None)], vec![Reading::Pressure]),
+        (vec![found_item(Some("a"), Err(PassiveError::Transport), None), found_item(Some("b"), Ok(None), None)], vec![Reading::Unread]),
     ];
     for (found, expected) in cases {
         assert_eq!(sweep_readings(&found), expected, "found={found:?}");

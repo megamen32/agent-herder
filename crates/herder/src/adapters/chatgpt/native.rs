@@ -327,20 +327,6 @@ impl ChatGptReader {
             .await
     }
 
-    pub(crate) async fn submit_guarded(
-        &mut self,
-        conversation_id: Option<&str>,
-        text: &str,
-        attachments: &[BrowserAttachment],
-        recovery: Option<&RecoveryInput>,
-        request_key: Option<&str>,
-    ) -> Result<(String, String), BrowserSubmitError> {
-        self.submit_guarded_with_attempt(
-            conversation_id, text, attachments, recovery, request_key, None, None,
-        )
-        .await
-    }
-
     pub(crate) async fn submit_guarded_with_attempt(
         &mut self,
         conversation_id: Option<&str>,

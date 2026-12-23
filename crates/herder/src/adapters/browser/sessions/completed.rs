@@ -566,9 +566,10 @@ async fn polls_during_a_held_turn_make_no_claim_of_its_tab() {
     impl crate::application::browser_chat_parent::BrowserMcp for Counting {
         fn call(&self, tool: &str, _: Value) -> Result<Value, crate::application::completion::ParentSinkError> {
             self.0.lock().unwrap().push(tool.to_owned());
-            // The page's script says the turn of the chat runs.
+            // The page's script says the turn of the chat runs, since just now.
+            let now = chrono::Utc::now().timestamp_millis();
             Ok(match tool {
-                "browser_script_events" => json!({"events": [{"name": "conversation", "ts": 10, "data": {"conversationId": "6b26ccc5-cc68-83ed-8328-7ccfd1d063c0", "startedAt": 10}}], "next": 1}),
+                "browser_script_events" => json!({"events": [{"name": "conversation", "ts": now, "data": {"conversationId": "6b26ccc5-cc68-83ed-8328-7ccfd1d063c0", "startedAt": 10}}], "next": 1}),
                 _ => Value::Null,
             })
         }

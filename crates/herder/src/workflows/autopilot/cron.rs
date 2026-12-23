@@ -1,7 +1,7 @@
 //! Cron discovery tick. Gate and pacing decisions are pure (`pace`); the edge only calls the
 //! read-only discovery path, which observes already-open chatgpt.com/c/{id} tabs.
 //! It never creates a tab, navigates, or sends its own requests. Each account has its own pace:
-//! a pause after read pressure (Transport) or a cooldown that names its retry, and the last read time of each chat.
+//! a pause after read pressure or a cooldown that names its retry, and the last read time of each chat.
 use super::{
     ChatRecord,
     backoff::Backoff,
@@ -42,7 +42,7 @@ pub fn gate(enabled: bool, pace: &Pace, now_ms: u64) -> Gate {
     }
 }
 
-/// Pure: what one per-chat result says about the account. Transport is rate pressure; a cooldown
+/// Pure: what one per-chat result says about the account. Transport is an unread chat; a cooldown
 /// with its retry waits that long; a duplicate tab is not a failure of the read.
 pub fn reading(result: &Result<Option<ConversationSnapshot>, PassiveError>) -> Reading {
     match result {
@@ -56,7 +56,8 @@ pub fn reading(result: &Result<Option<ConversationSnapshot>, PassiveError>) -> R
 pub fn error_reading(error: &PassiveError) -> Reading {
     match error {
         PassiveError::RateLimited(Some(retry_after_ms)) => Reading::Cooldown { retry_after_ms: *retry_after_ms },
-        PassiveError::RateLimited(None) | PassiveError::Transport => Reading::Pressure,
+        PassiveError::RateLimited(None) => Reading::Pressure,
+        PassiveError::Transport => Reading::Unread,
         PassiveError::Duplicate => Reading::Neutral,
         PassiveError::AccountChanged => Reading::Failed,
     }
@@ -143,7 +144,7 @@ pub fn failure_note(found: &[Found], now_ms: u64) -> Option<FailureNote> {
     let pressed: Vec<(&Found, &PassiveError)> = found
         .iter()
         .filter_map(|item| match &item.result {
-            Err(error) if matches!(error_reading(error), Reading::Pressure | Reading::Cooldown { .. }) => Some((item, error)),
+            Err(error) if matches!(error_reading(error), Reading::Unread | Reading::Pressure | Reading::Cooldown { .. }) => Some((item, error)),
             _ => None,
         })
         .collect();
