@@ -110,7 +110,7 @@ fn store(native: &Path, session: &str, cwd: &str, envelope: &serde_json::Value, 
     let data = json!({"role": "user", "anchor": {"sourceCommandId": command}});
     db.execute(
         "insert into session(id,directory,time_updated) select ?1,?2,5 where not exists(select 1 from session where id=?1)",
-        [session, cwd.trim_end_matches('/')], // the native store keeps no trailing slash
+        [session, cwd],
     )
     .unwrap();
     if promoted {

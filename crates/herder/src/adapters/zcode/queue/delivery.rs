@@ -196,7 +196,7 @@ fn lookup(db: &Path, sid: &str, cwd: &str, input: &str, k: &str) -> Option<Value
         .prepare(
             "select q.status,q.payload,q.promoted_message_id,m.data,q.id from session_input q
         join session s on s.id=q.session_id left join message m on m.session_id=s.id and m.id=q.promoted_message_id
-        where s.id=? and s.directory=? and s.parent_id is null and q.kind='sendText' and q.id in (?,?)",
+        where s.id=? and rtrim(s.directory,'/')=rtrim(?,'/') and s.parent_id is null and q.kind='sendText' and q.id in (?,?)",
         )
         .ok()?;
     let mut rows = stmt.query([sid, cwd, &format!("queue_{input}"), &format!("queue_{AUTO}{input}")]).ok()?;

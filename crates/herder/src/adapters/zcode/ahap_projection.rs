@@ -511,7 +511,7 @@ impl Observer {
                     .map_err(|_| BAD)?
                 {
                     if let Some(path) = path.filter(|s| !s.is_empty()) {
-                        cwd = path;
+                        cwd = bare(&path).to_owned();
                     }
                     updated = time.unwrap_or_default();
                 }

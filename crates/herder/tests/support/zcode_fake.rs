@@ -236,7 +236,7 @@ fn fail(message: &str) -> Answer {
 fn session_payload(session: &str, cwd: &str, draft: bool) -> Value {
     json!({
         "session": {"sessionId": session, "status": "idle", "traceId": "trace-1",
-            "workspace": {"workspacePath": cwd, "workspaceIdentity": cwd.trim_end_matches('/')}},
+            "workspace": {"workspacePath": cwd, "workspaceIdentity": match cwd.trim_end_matches('/') { "" => "/", bare => bare }}},
         "messages": if draft { json!([]) } else { json!([{"id": "m1"}]) },
         "runtime": {"eventSeq": 0, "stateRevision": 1, "pendingRequestIds": [],
             "activeTurnId": null, "activeTurnKind": null},
@@ -273,12 +273,15 @@ fn accepted_input(envelope: &Value, delivery: &Value) -> Answer {
 fn answer(shared: &Shared, method: &str, args: &Value) -> Answer {
     let session = args["sessionId"].as_str().unwrap_or_default().to_owned();
     let cwd = args["workspacePath"].as_str().unwrap_or_default().to_owned();
+    let root = registered_root(&project_tree(&shared.root), &cwd).unwrap_or_else(|| cwd.clone());
     let counters = &shared.counters;
     let mut state = shared.state.lock().unwrap();
     let created = counters
         .drafts.lock().unwrap().iter()
         .find(|(s, _)| s == &session)
         .map(|(_, a)| a.clone());
+    // The native session keeps the directory it was created in, whatever the request names.
+    let home = created.as_ref().map_or(&cwd, |_| &root).to_owned();
     let draft = state.1 || (created.is_some() && !counters.accepted.lock().unwrap().contains(&session));
     match method {
         "readTree" => ok(project_tree(&shared.root)),
@@ -289,9 +292,6 @@ fn answer(shared: &Shared, method: &str, args: &Value) -> Answer {
         }
         "readSession" => {
             let trace = created.as_ref().map(|a| a["sessionTraceId"].clone());
-            // The native session knows its own directory, whatever the request names.
-            let cwd = created.as_ref().map_or(cwd.clone(), |a| a["workspacePath"].as_str().unwrap_or_default().to_owned());
-            let cwd = registered_root(&project_tree(&shared.root), &cwd).unwrap_or(cwd);
             let nth = counters.reads.fetch_add(1, Ordering::SeqCst) + 1;
             if shared.scenario.refuse_read_any_at == Some(nth) {
                 return fail("fixture read refused");
@@ -307,7 +307,7 @@ fn answer(shared: &Shared, method: &str, args: &Value) -> Answer {
             if !state.0 || created.as_ref().is_some_and(|a| a["workspaceKey"] != args["workspaceKey"]) {
                 return fail(RUNTIME_NOT_READY);
             }
-            let mut payload = session_payload(&session, &cwd, draft);
+            let mut payload = session_payload(&session, &root, draft);
             if let Some(trace) = trace {
                 payload["session"]["traceId"] = trace;
             }
@@ -342,7 +342,7 @@ fn answer(shared: &Shared, method: &str, args: &Value) -> Answer {
             counters.sent.lock().unwrap().push(envelope.clone());
             if shared.scenario.refuse_first_send && nth == 1 {
                 let native = shared.root.parent().unwrap().join("cli/db/db.sqlite");
-                store_refused_input(&native, &session, &cwd, &envelope);
+                store_refused_input(&native, &session, &home, &envelope);
                 return ok(json!({"commandId": envelope["commandId"], "status": "failed",
                     "reasonCode": "modelUnavailable", "message": "no such model", "revisionAtDecision": 21}));
             }
@@ -352,7 +352,7 @@ fn answer(shared: &Shared, method: &str, args: &Value) -> Answer {
                 return Answer {
                     after: Some(Box::new(move || {
                         std::thread::sleep(delay);
-                        store_input(&native, &session, &cwd, &envelope);
+                        store_input(&native, &session, &home, &envelope);
                     })),
                     ..accepted_input(&args["envelope"], &json!("startNow"))
                 };

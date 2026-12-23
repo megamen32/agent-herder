@@ -1,6 +1,7 @@
 //! Pure decisions for the ZCode cold Queue continuation. Port of the eligibility,
 //! fingerprint, probe and annotation logic in `src/adapters/zcode-cold-continuation.ts`.
 //! No I/O and no clock: the edge reads rows, probes the runtime, and passes results in.
+use super::directory::bare;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
@@ -263,6 +264,7 @@ pub fn preflight(session_id: &str, p: &Persisted) -> Result<Preflight, Failure> 
     let directory = session
         .get("directory")
         .and_then(text_id)
+        .map(bare)
         .filter(|d| normalized_absolute(d));
     let directory = directory.ok_or(WorkspaceUnverified)?;
     let workspace = session
