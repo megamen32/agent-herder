@@ -113,6 +113,13 @@ pub fn message_time_ms(value: &Value) -> Option<f64> {
     value.as_f64().filter(|ms| ms.is_finite() && *ms > 0.0)
 }
 
+/// Pure: a row's time in ms: `created` (OpenCode, a float of ms), else the RFC 3339 `timestamp` a ChatGPT
+/// runner row carries. None when neither reads as a time.
+pub fn row_time_ms(message: &Value) -> Option<f64> {
+    message_time_ms(&message["created"])
+        .or_else(|| message["timestamp"].as_str().and_then(last_activity_ms).map(|ms| ms as f64))
+}
+
 /// Pure: messages sorted by `created`. A message without `created` is dropped with a warning. An
 /// assistant message is finished only when it completed, is not partial, has phase `stop`, and the
 /// session is not running; only then it carries the end-of-turn marks the chat tick needs.
@@ -128,7 +135,7 @@ pub fn translate(session_ref: &str, page: &Value, status: &Value) -> Translation
             _ => continue,
         };
         let id = message["id"].as_str().unwrap_or_default().to_owned();
-        let Some(created) = message_time_ms(&message["created"]) else {
+        let Some(created) = row_time_ms(message) else {
             warnings.push(format!("session {session_ref}: message {id} has no time; ignored"));
             continue;
         };
@@ -374,6 +381,21 @@ mod tests {
             page["next_cursor"] = flags["next_cursor"].clone();
             page["backwards_cursor"] = flags["backwards_cursor"].clone();
             assert_eq!(translate("session:s", &page, &json!({"status": "idle"})).snapshot.omitted, Some(omitted), "{flags}");
+        }
+    }
+
+    #[test]
+    fn session_source_row_time_table() {
+        // OpenCode rows carry `created` in ms; a ChatGPT runner row carries an RFC 3339 `timestamp`.
+        let cases = [
+            (json!({"created": 1797978325500.0}), Some(1_797_978_325_500.0)),
+            (json!({"created": 1797978325500.0, "timestamp": "2026-12-22T19:54:03Z"}), Some(1_797_978_325_500.0)),
+            (json!({"timestamp": "2026-12-22T22:36:32.421+00:00"}), Some(1_797_978_992_421.0)),
+            (json!({"timestamp": "not a time"}), None),
+            (json!({"text": "no time"}), None),
+        ];
+        for (row, expected) in cases {
+            assert_eq!(row_time_ms(&row), expected, "{row}");
         }
     }
 
