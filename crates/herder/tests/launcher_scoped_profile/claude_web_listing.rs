@@ -1,0 +1,94 @@
+//! One claude.ai runner next to another harness: its sessions are listed like
+//! everyone else's, and its failure never hides the other harness.
+use super::*;
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Write};
+
+const ADAPTER: &str = r#"import json,os,sys
+home=os.environ['HOME'];kind=os.environ['AHAP_HARNESS'];native='session_01'+kind
+for line in sys.stdin:
+ r=json.loads(line);m=r['method']
+ if m=='initialize':v={'harness':kind,'capabilities':{'methods':['init','listSessions','getSession','getSessionMessages','sendMessage'],'deliveryModes':['queue']}}
+ elif m=='init':v=None
+ elif m=='getSession':v={'id':native,'harness':kind,'status':'idle','cwd':home}
+ elif m=='listSessions':v={'broken':True} if os.path.exists(os.path.join(home,'broken')) else [{'id':native,'harness':kind,'status':'idle','title':'from '+kind,'cwd':home}]
+ else:raise Exception(m)
+ print(json.dumps({'jsonrpc':'2.0','id':r['id'],'result':v}),flush=True)
+"#;
+
+fn owner(kind: &str) -> Fixture {
+    let f = Fixture::new();
+    f.migrate_v4();
+    let script = f.root.join("adapter.py");
+    fs::write(&script, ADAPTER).unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    let profile = json!({"database":f.db,"gate":f.gate,"generation":"generation","owner":{
+        "kind":kind,"principal":"owner","node":"node","instance":format!("{kind}-web"),
+        "executable":fs::canonicalize("/usr/bin/python3").unwrap(),"ahap_script":script,
+        "code_home":f.root,"cwd":f.root}});
+    fs::write(&f.profile, profile.to_string()).unwrap();
+    f
+}
+
+#[test]
+fn claude_sessions_are_listed_and_a_broken_runner_hides_nobody() {
+    let (claude, other) = (owner("claude"), owner("chatgpt"));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_herder_native_stdio"))
+        .env_remove("CODEX_THREAD_ID")
+        // No claude.ai login here: only the runner may talk to claude.ai.
+        .env("HERDER_CLAUDE_WEB_CONFIG_DIR", &claude.root)
+        .arg("--trusted-owner-profile")
+        .arg(&claude.profile)
+        .arg("--trusted-owner-profile")
+        .arg(&other.profile)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let meta = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities":{},
+        "io.modelcontextprotocol/clientInfo":{"name":"fixture","version":"1"}});
+    let mut call = |name: &str, args: Value| -> Value {
+        writeln!(input, "{}", json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"_meta":meta,"name":name,"arguments":args}})).unwrap();
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_ne!(reply["result"]["isError"], true, "{name}: {reply}");
+        reply["result"]["structuredContent"].clone()
+    };
+    let titles = |page: &Value| -> Vec<String> {
+        let mut titles: Vec<_> = page["sessions"].as_array().unwrap().iter()
+            .map(|row| {
+                assert!(row["session_ref"].is_string(), "{row}");
+                row["title"].as_str().unwrap_or_default().to_owned()
+            })
+            .collect();
+        titles.sort();
+        titles
+    };
+    for kind in ["claude", "chatgpt"] {
+        call("session_register", json!({"instance_ref":format!("{kind}-web"),
+            "native_session_id":format!("session_01{kind}"),"request_key":"register"}));
+    }
+
+    let own = call("session_list", json!({"node_ref":"node","instance_ref":"claude-web"}));
+    assert_eq!(titles(&own), ["from claude"], "{own}");
+    for args in [json!({}), json!({"scope":"all"})] {
+        let all = call("session_list", args);
+        assert_eq!(titles(&all), ["from chatgpt", "from claude"], "{all}");
+    }
+
+    fs::write(claude.root.join("broken"), "").unwrap();
+    let partial = call("session_list", json!({"scope":"all"}));
+    assert_eq!(titles(&partial), ["from chatgpt"], "{partial}");
+    assert_eq!(partial["complete"], false, "{partial}");
+    let failed = partial["sources"].as_array().unwrap().iter()
+        .find(|source| source["instance_ref"] == "claude-web").unwrap();
+    assert_eq!(failed["error"]["code"], "invalid_source_response", "{partial}");
+
+    drop(input);
+    let _ = child.wait();
+}

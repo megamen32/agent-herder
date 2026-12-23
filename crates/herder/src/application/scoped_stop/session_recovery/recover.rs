@@ -111,7 +111,7 @@ impl SessionRecovery {
                         .recovery_held(harness, &address.native_session_id)
                     && self.profile.owns_target(harness, address, b)
                     && self.profile.owns_ancestors(harness, address, b)
-                    && settings.admits(harness, &address.native_session_id, b)
+                    && settings.admits(harness, &address.native_session_id, b, now_ms())
                     && !self.profile.automation_disarmed(harness, b)
             })
             .map(|b| (settings, b)))

@@ -374,7 +374,17 @@ impl OpenCodeSessionControl {
         if session != current || drains.contains_key(sid) {
             return Ok(None);
         }
-        Ok(derive_observation(session, &recent, switched_from))
+        let mut observed = derive_observation(session, &recent, switched_from);
+        if let Some(observed) = &mut observed
+            && observed.boundary.last_work_at_ms.is_none()
+            && recent.len() == RECENT_LIMIT
+        {
+            // Repeated recovery attempts filled the short page. Look further back once.
+            let path = format!("{base}/message?limit={WORK_LIMIT}&order=desc");
+            let history: Vec<Value> = self.recovery_get(&path, deadline).await?;
+            observed.boundary.last_work_at_ms = last_work_at_ms(&history);
+        }
+        Ok(observed)
     }
 
     pub(super) async fn recovery_get<T: DeserializeOwned>(

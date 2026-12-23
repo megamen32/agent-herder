@@ -136,6 +136,7 @@ fn boundary(turn: &str, input: &str) -> RecoveryBoundary {
         provider: "saved".into(),
         model: Some("model".into()),
         started_at_ms: 1000,
+        last_work_at_ms: Some(1000),
         failure: RecoveryFailure::Throttled,
         ancestors: Vec::new(),
     }

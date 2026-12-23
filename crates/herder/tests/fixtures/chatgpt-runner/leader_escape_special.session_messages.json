@@ -1,0 +1,50 @@
+{
+ "args": {
+  "session_ref": "session:11082a4dacb2a9c64649fba108913bae"
+ },
+ "result": {
+  "native_session_id": "chatgpt::draft%3A23598c3d-dc89-42c0-af21-1c4bd9e0815c",
+  "page": {
+   "complete": false,
+   "limitations": [
+    "Показаны последние сообщения. Прежний API не предоставляет курсор для проверки полноты истории."
+   ],
+   "messages": [
+    {
+     "id": "a5c31dc6-06dc-4007-a430-cb1683826449",
+     "nativeMessageId": "a5c31dc6-06dc-4007-a430-cb1683826449",
+     "parts": [
+      {
+       "text": "Ответь ТОЛЬКО строгим JSON без пояснений с полями verdict, next_prompt, reason: {\"verdict\":\"blocked\",\"next_prompt\":null,\"reason\":\"Нужно проверить a < b && c > d, строку \\\"x\\\" и путь C:\\\\tmp\"}. Верни именно этот JSON дословно.",
+       "type": "text"
+      }
+     ],
+     "role": "user",
+     "sessionId": "chatgpt::draft%3A23598c3d-dc89-42c0-af21-1c4bd9e0815c",
+     "text": "Ответь ТОЛЬКО строгим JSON без пояснений с полями verdict, next_prompt, reason: {\"verdict\":\"blocked\",\"next_prompt\":null,\"reason\":\"Нужно проверить a < b && c > d, строку \\\"x\\\" и путь C:\\\\tmp\"}. Верни именно этот JSON дословно.",
+     "timestamp": "2026-12-22T22:38:44.120+00:00"
+    },
+    {
+     "id": "200a6928-b353-50cb-9fb3-14755387c3c5",
+     "model": "gpt-6-2-thinking-wm",
+     "nativeMessageId": "200a6928-b353-50cb-9fb3-14755387c3c5",
+     "parts": [
+      {
+       "text": "<escape>{\"verdict\":\"blocked\",\"next_prompt\":null,\"reason\":\"Нужно проверить a < b && c > d, строку \\\"x\\\" и путь C:\\\\tmp\"}</escape>",
+       "type": "text"
+      }
+     ],
+     "role": "assistant",
+     "sessionId": "chatgpt::draft%3A23598c3d-dc89-42c0-af21-1c4bd9e0815c",
+     "text": "<escape>{\"verdict\":\"blocked\",\"next_prompt\":null,\"reason\":\"Нужно проверить a < b && c > d, строку \\\"x\\\" и путь C:\\\\tmp\"}</escape>",
+     "timestamp": "2026-12-22T22:38:47.054+00:00"
+    }
+   ],
+   "next_cursor": null
+  },
+  "reference_kind": "session_ref",
+  "requested_reference": "session:11082a4dacb2a9c64649fba108913bae",
+  "session_ref": "session:11082a4dacb2a9c64649fba108913bae"
+ },
+ "tool": "session_messages"
+}

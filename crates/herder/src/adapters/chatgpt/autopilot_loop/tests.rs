@@ -58,11 +58,12 @@ fn off_during_review_ignores_late_verdict() {
     assert_eq!(verdict(s, "1", Verdict::Done, 2).1, Action::Noop);
 }
 #[test]
-fn repeated_correction_stops() {
+fn same_correction_on_a_new_result_is_sent_again() {
     let (s, _) = result(state(), "1", "a", 1);
     let (s, _) = verdict(s, "1", Verdict::Continue("fix  it".into()), 2);
     let (s, _) = result(confirm(s, "1", 3), "2", "b", 4);
-    assert!(matches!(verdict(s, "2", Verdict::Continue(" fix it ".into()), 5).1, Action::Stop { .. }));
+    let (_, a) = verdict(s, "2", Verdict::Continue(" fix it ".into()), 5);
+    assert!(matches!(a, Action::SendCorrection { ref text, .. } if text == " fix it "), "{a:?}");
 }
 #[test]
 fn cycle_a_b_a_stops() {

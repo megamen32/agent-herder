@@ -1,6 +1,6 @@
 //! Pure discovery and admission state. No automation is registered here.
 #![allow(dead_code)]
-mod baseline; mod pace; mod bezbrowser; mod edge; mod off; mod roles; mod discovery; mod backoff; mod ask_queue; mod tick; mod executor; mod cron; mod live; mod live_run; mod live_admit; mod settings; mod cron_state; mod production_edges; pub(super) mod ask_run; mod ask_delivery; mod production_ask; mod production_callback; mod tick_loop; mod chat_run; mod stop_receipt; mod role_guard; mod read_deadline; mod failure_text; mod role_chats; mod visibility; mod stale_active; pub(super) mod tick_edge;
+mod baseline; mod finish; mod effect_receipt; mod pace; mod bezbrowser; mod edge; mod off; mod roles; mod discovery; mod backoff; mod ask_queue; mod tick; mod executor; mod cron; mod live; mod live_run; mod live_admit; mod settings; mod cron_state; mod production_edges; pub(super) mod ask_run; mod ask_delivery; mod production_ask; mod production_callback; mod tick_loop; mod chat_run; mod stop_receipt; mod role_guard; mod read_deadline; mod failure_text; mod role_chats; mod visibility; mod stale_active; pub(super) mod tick_edge;
 #[cfg(test)]
 mod ask_session_tests;
 
@@ -25,6 +25,17 @@ pub struct Start {
 }
 
 impl Start {
+    /// The hint of the command, else the last user message before it.
+    pub fn task(&self) -> Option<String> {
+        let hint = self.hint.as_deref().filter(|hint| !hint.trim().is_empty());
+        let asked = || {
+            let mut messages = self.preceding.iter().rev();
+            let asked = messages.find(|m| m.role == crate::adapters::chatgpt::Role::User)?;
+            Some(asked.text.as_str())
+        };
+        hint.or_else(asked).map(str::to_owned)
+    }
+
     /// A queued start whose task opened the chat and whose first answer has not finished yet: it has
     /// neither an answer nor a block, and it is not claimed until one of them is known.
     pub fn is_awaiting(&self) -> bool {
@@ -62,12 +73,15 @@ pub struct ChatRecord {
 pub struct LastStop {
     pub reason: String,
     pub at: u64,
+    /// What the stopped run worked on: `active` is gone by now.
+    #[serde(default)]
+    pub task: Option<String>,
 }
 
 /// Pure: the stop a tick ended its run with, stamped at `at` seconds. None when no run was stopped.
 pub fn last_stop_of(effects: &[tick::Effect], at: u64) -> Option<LastStop> {
     effects.iter().find_map(|effect| match effect {
-        tick::Effect::StopRun { reason, .. } => Some(LastStop { reason: reason.clone(), at }),
+        tick::Effect::StopRun { reason, .. } => Some(LastStop { reason: reason.clone(), at, task: None }),
         _ => None,
     })
 }
@@ -269,3 +283,5 @@ mod tests;
 mod sequential_read_tests;
 #[cfg(test)]
 mod last_stop_tests;
+#[cfg(test)]
+mod e2e_chain_tests;

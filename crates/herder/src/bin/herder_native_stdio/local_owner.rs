@@ -1,6 +1,4 @@
 //! Shared trusted-profile composition for local transports.
-#[path = "claude_web_sessions.rs"]
-mod claude_web_sessions;
 #[path = "native_reader.rs"]
 mod native_reader;
 #[path = "owner_claude.rs"]

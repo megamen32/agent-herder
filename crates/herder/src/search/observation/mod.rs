@@ -21,7 +21,7 @@ use fields::*;
 use message::*;
 
 pub use eligibility::{message_observations, messages};
-pub use fields::{chronological_observations, ended_message_ids, public_page};
+pub use fields::{chronological_observations, final_message_ids, public_page};
 pub use transcript::{
     codex_turns, transcript, transcript_observation, transcript_observation_with_truncation,
 };

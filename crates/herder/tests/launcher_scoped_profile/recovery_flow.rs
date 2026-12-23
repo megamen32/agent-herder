@@ -36,7 +36,7 @@ styles={'preserve':'openai','quota-reset':'openai','uncertain':'openai','disable
         'unknown-quota':'retired','pending-question':'openai',
         'legacy-uncertain':'openai','outside-cohort':'openai','foreign-project':'openai'}
 if (home/'new-native-chats').exists():
- styles.update(dict.fromkeys(('first','later-page','old','changed','completed','held-new'),'openai'))
+ styles.update(dict.fromkeys(('first','later-page','old','changed','completed','held-new','stale'),'openai'))
 workspace_mode=(home/'workspace-mode').exists()
 if workspace_mode:
  styles.update(dict.fromkeys(('fresh','healthy','legacy-fallback','late-fallback','rerouted','sibling','outside-cohort','held-new'),'opencodex'))
@@ -75,6 +75,10 @@ for line in sys.stdin:
   item['clientId']='input-'+target
   old.update(status='failed',completedAt=started+1,
              error={'codexErrorInfo':{'responseTooManyFailedAttempts':{'httpStatusCode':429}}})
+ if target=='stale':
+  # Listed as fresh, yet its last work ended three hours ago.
+  old.update(status='failed',startedAt=started-10800,completedAt=started-10799,
+             error={'codexErrorInfo':{'responseTooManyFailedAttempts':{'httpStatusCode':429}}})
  turns=[old]
  if starts and target!='uncertain':
   added={'id':'recovered-'+target,'status':'inProgress','startedAt':int(time.time()),
@@ -94,7 +98,7 @@ for line in sys.stdin:
   assert p['sortKey']=='updated_at' and p['sortDirection']=='desc' and p['archived'] is False
   assert p['modelProviders']==[] and 'subAgentThreadSpawn' in p['sourceKinds']
   cursor=p.get('cursor')
-  rows=[('held-new',started-2),('first',started),('completed',started-1)] if cursor is None else [
+  rows=[('held-new',started-2),('first',started),('completed',started-1),('stale',started-1)] if cursor is None else [
         ('later-page',started-4),('changed',started-3),('old',started-3*86400)]
   if workspace_mode:
    rows=[('sibling',started),('outside-cohort',started),('legacy-fallback',started)] if cursor is None else [
@@ -228,17 +232,16 @@ for line in sys.stdin:
     if instance_wide {
         fs::write(f.root.join("new-native-chats"), "").unwrap();
     }
-    fs::write(
-        f.root.join("session-autostart.json"),
-        json!({
+    let write_settings = |within_minutes: u64| {
+        let settings = json!({
             "version":8,"enabled":true,"recoverOnDisconnect":true,"recoverOnFailure":true,
-            "waitForQuota":true,"fallbackForQuota":true,
+            "waitForQuota":true,"fallbackForQuota":true,"recoverWithinMinutes":within_minutes,
             "sessions":[{"harness":"codex","sessionId":"disabled","cwd":f.root,
                          "enabled":false,"updatedAt":"2026-01-01T00:00:00Z"}]
-        })
-        .to_string(),
-    )
-    .unwrap();
+        });
+        fs::write(f.root.join("session-autostart.json"), settings.to_string()).unwrap();
+    };
+    write_settings(60);
     let activation = f.root.join("recovery-enabled.json");
     let stops = f.root.join("human-stops.json");
     let questions = f.root.join("human-requests.json");
@@ -519,6 +522,7 @@ for line in sys.stdin:
             "first\nlater-page\n"
         );
         assert!(!f.root.join("probed-old").exists());
+        assert!(!f.root.join("sent-stale").exists());
         assert!(f.root.join("changed-observed").exists());
         let db = Connection::open(&f.db).unwrap();
         let registered: Vec<String> = db.prepare(
@@ -527,6 +531,11 @@ for line in sys.stdin:
              ORDER BY b.native_session_id"
         ).unwrap().query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
         assert_eq!(registered, ["changed", "first", "later-page"]);
+        write_settings(600);
+        let widened = launch();
+        wait_for(3);
+        close(widened);
+        assert!(f.root.join("sent-stale").exists());
         return;
     }
     for target in [

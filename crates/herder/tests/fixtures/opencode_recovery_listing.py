@@ -1,4 +1,5 @@
 """Loopback native API for the Rust owner's recovery and restart test."""
+import hashlib
 import json
 import os
 import time
@@ -16,6 +17,28 @@ session = {
     "time": {"created": started, "updated": started + 10, "busy": started},
 }
 inbox = []
+
+
+def failed_recoveries(limit):
+    """Newest-first history: a day of failed recovery attempts after work five hours ago."""
+    error, rows, at = {"type": "provider.internal", "status": 503}, [], started + 10
+    for attempt in range(30):
+        key = f"opencode-recovery:{attempt:064x}:fallback"
+        digest = hashlib.sha256(json.dumps(
+            ["herder-opencode-synthetic-queue-v1", session_id, key], separators=(",", ":")).encode()).hexdigest()
+        rows += [
+            {"id": f"msg_Idle{attempt}", "type": "idle", "time": {"created": at}, "outcome": "failed", "error": error},
+            {"id": f"msg_Fail{attempt}", "type": "assistant", "finish": "error", "error": error, "content": [],
+             "model": session["model"], "time": {"created": at - 4, "completed": at - 2}},
+            {"id": "msg_herderauto" + digest, "type": "synthetic", "text": "continue", "time": {"created": at - 6},
+             "description": "Agent Herder completion",
+             "metadata": {"agentHerderInputId": key, "agentHerderSessionId": session_id,
+                          "agentHerderContinuation": "synthetic-queue-v1"}}]
+        at -= 30000
+    rows.append({"id": "msg_Human", "type": "user", "text": "work", "time": {"created": started - 5 * 3600000}})
+    return rows[:limit]
+
+
 cursor = "next+/=&?"
 
 
@@ -51,6 +74,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply({"code": "service_starting"}, 503)
         if path in ("/api/session/ses_Missing", "/api/session/ses_WrongMiss"):
             return self.reply({"_tag": "SessionNotFoundError", "sessionID": "ses_Missing"}, 404)
+        if path == base and Path("recovery-loop").exists():
+            clocks = {"created": started - 6 * 3600000, "updated": started + 10, "busy": started, "idle": started + 10}
+            return self.reply({"data": {**session, "outcome": "failed", "time": clocks}})
         if path == base:
             if inbox and Path("restarted").exists():
                 Path("rechecked").touch()
@@ -59,6 +85,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply({"data": []})
         if path == base + "/inbox":
             return self.reply({"data": inbox})
+        if path == base + "/message" and Path("recovery-loop").exists():
+            Path("history-read").touch()
+            return self.reply({"data": failed_recoveries(int(query["limit"][0]))})
         if path == base + "/message":
             if Path("assistant-only").exists() and query.get("type") == ["user"]:
                 return self.reply({"code": "user_message_unavailable"}, 503)

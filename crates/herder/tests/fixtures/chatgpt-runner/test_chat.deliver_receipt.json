@@ -1,0 +1,52 @@
+{
+ "args": {
+  "request_key": "rc2-fx-deliver-1797979858",
+  "session_ref": "session:13db606f76b09e06285bc7fa3df38067"
+ },
+ "result": {
+  "automatic_continuation": true,
+  "complete": true,
+  "delivery_mode": "queue",
+  "effective_delivery_mode": "queue",
+  "found": true,
+  "native_receipt": null,
+  "payload_hash": "sha256-dispatch-v1:62602a619dcc264e12398de77401812e78f895abf0d03e54cb8d495a35a54586",
+  "request_key": "rc2-fx-deliver-1797979858",
+  "reserved_payload_hash": null,
+  "session_ref": "session:13db606f76b09e06285bc7fa3df38067",
+  "state": "rejected",
+  "target": {
+   "instance_ref": "chatgpt-pro100-srv",
+   "native_session_id": "chatgpt::draft%3A79fd4a38-1ea4-4386-babf-132461d44f63",
+   "node_ref": "node-1"
+  },
+  "task_ref": "mcp-delivery-task:7fd2b985dd664b835402d145dfb5a46ce325e9a476bfd2ca533fee8f4ffad9ed",
+  "task_result": {
+   "content": [
+    {
+     "text": "{\"code\":\"adapter_refused\",\"diagnostic_ref\":null,\"effect\":\"none\",\"expected\":[\"check the configured adapter and request before using a new request key\"],\"field\":null,\"fix\":null,\"reason\":\"chatgpt_draft_present\",\"receipt_ref\":null,\"received\":null,\"retry\":\"forbidden\"}",
+     "type": "text"
+    }
+   ],
+   "isError": true,
+   "resultType": "complete",
+   "structuredContent": {
+    "code": "adapter_refused",
+    "diagnostic_ref": null,
+    "effect": "none",
+    "expected": [
+     "check the configured adapter and request before using a new request key"
+    ],
+    "field": null,
+    "fix": null,
+    "reason": "chatgpt_draft_present",
+    "receipt_ref": null,
+    "received": null,
+    "retry": "forbidden"
+   }
+  },
+  "task_status": "completed",
+  "version": 1
+ },
+ "tool": "deliver_receipt"
+}

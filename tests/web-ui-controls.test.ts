@@ -338,13 +338,13 @@ describe("mobile chat and session controls", () => {
 
     expect(autocontinue).toContain("recoverOnFailure: event.target.checked");
     expect(autocontinue).toContain("recoverOnDisconnect: event.target.checked");
-    expect(autocontinue).toContain("runtimeDraft.watchdogEnabled ?? false");
+    for (const text of ["runtimeDraft.watchdogEnabled ?? false", "runtimeDraft.recoverWithinMinutes ?? 60"]) expect(autocontinue).toContain(text);
     expect(autocontinue).toContain("Завершённые и работающие сессии");
     expect(autocontinue).not.toContain("Продолжить задачу в новой сессии");
     expect(autocontinue).not.toContain("MiniMax проверяет оборванные задачи");
     expect(autocontinue).not.toContain("Модель автопродолжения");
     expect(runtimeSave).toContain("recoverOnFailure: runtimeSettingsDraft.recoverOnFailure ?? true");
-    expect(runtimeSave).toContain("recoverOnDisconnect: runtimeSettingsDraft.recoverOnDisconnect ?? true");
+    expect(runtimeSave).toContain("recoverOnDisconnect: runtimeSettingsDraft.recoverOnDisconnect ?? true, recoverWithinMinutes: runtimeSettingsDraft.recoverWithinMinutes");
     expect(runtimeSave).toContain("rolloverExpiredCache: runtimeSettingsDraft.rolloverExpiredCache ?? false");
     expect(runtimeSave).toContain("movePinnedOnRollover: runtimeSettingsDraft.movePinnedOnRollover ?? false");
   });

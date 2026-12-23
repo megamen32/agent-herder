@@ -2,7 +2,6 @@
 //! deliver port, with the same catalog request and `callback:<sha256>` key that
 //! `McpTaskServer::callback_deliver` builds. The key is the pause episode key, so a retry of
 //! the same episode is the same delivery.
-use super::executor::pause_text;
 use crate::mcp::catalog;
 use crate::workflows::remote_poll::delivery_may_have_landed;
 use rmcp::model::CallToolResult;
@@ -42,10 +41,10 @@ pub fn outcome(received: Option<&CallToolResult>) -> Result<(), &'static str> {
     }
 }
 
-/// Effect: one deliver call through the workflow host. The message is the pause notice.
-pub async fn deliver(app: &crate::workflows::WorkflowApplication, key: &str, thread: &str, reason: &str) -> Result<(), String> {
+/// Effect: one deliver call through the workflow host. The message is the text the step carries.
+pub async fn deliver(app: &crate::workflows::WorkflowApplication, key: &str, thread: &str, text: &str) -> Result<(), String> {
     let host = app.host.as_ref().ok_or(UNREACHABLE)?;
-    let request = callback_request(thread, key, &pause_text(reason));
+    let request = callback_request(thread, key, text);
     let received = host.deliver.call(&host.identity, request).await;
     outcome(received.as_ref()).map_err(str::to_owned)
 }

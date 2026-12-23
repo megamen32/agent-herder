@@ -52,6 +52,7 @@ pub mod adapters {
     pub mod deepseek;
     pub mod external_registry;
     pub mod legacy_launcher;
+    pub mod unfinished;
     pub mod zai;
     pub mod zcode {
         pub mod admission;
@@ -179,6 +180,7 @@ pub mod domain {
     pub mod turn_settings;
     pub mod poll_backoff;
     pub mod session_title;
+    pub mod unfinished;
     pub mod unobserved;
 }
 

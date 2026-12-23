@@ -1,0 +1,17 @@
+{
+ "args": {
+  "session_ref": "session:13db606f76b09e06285bc7fa3df38067"
+ },
+ "result": {
+  "assistant": null,
+  "cacheMiss": "no_mounted_tab",
+  "complete": false,
+  "limitations": [
+   "Нет открытой вкладки этого чата. Текущий статус и ответ недоступны."
+  ],
+  "provider": "chatgpt",
+  "runtimeStatus": "unknown",
+  "status": "unknown"
+ },
+ "tool": "session_status"
+}

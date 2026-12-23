@@ -123,13 +123,15 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
                 Err(e) => return Ok(e.into().diagnostic(&instance.instance_id)),
             };
             let (messages, rows) = native_messages_with_observation(messages, include_observation)?;
+            // The private evidence leaves the page: name the replies the index holds final (an ask on a chat with no tab).
+            let ended = herder::search::observation::final_message_ids(&rows);
             if let Some(expected) = &revision {
                 observe_messages_at(identity, policy, &canonical, &rows, false, expected);
             }
             Ok(json!({"session_ref":canonical.0,"requested_reference":session_ref,
                     "reference_kind":if native_reference{"native_session_id"}else{"session_ref"},
                     "native_session_id":address.native_session_id,
-                    "page":{"messages":messages,"next_cursor":null,
+                    "page":{"messages":messages,"ended_message_ids":ended,"next_cursor":null,
                     "complete":false,"limitations":["Показаны последние сообщения. Прежний API не предоставляет курсор для проверки полноты истории."]}}))
         }
         Request::Session(Session::Context { session_ref }) => {
