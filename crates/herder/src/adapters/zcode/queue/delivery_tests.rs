@@ -194,3 +194,29 @@ fn a_started_input_is_waited_for_longer_than_a_queued_one() {
     // Real promotions took up to 4.4 seconds, in pauses of 100 ms; the owner's call ends at 20 s.
     assert!((45..150).contains(&started) && queued < 45, "{started} {queued}");
 }
+
+#[test]
+fn only_a_proven_native_refusal_is_a_rejection() {
+    let ack = |status: &str| json!({"commandId":"c","status":status,"reasonCode":"modelUnavailable","message":"gone"});
+    let with = |key: &str, value: Value| {
+        let mut other = ack("rejected");
+        other[key] = value;
+        other
+    };
+    let cases = [
+        (ack("rejected"), false, true),
+        (ack("failed"), true, true),
+        (ack("failed"), false, false),
+        (ack("accepted"), true, false),
+        (ack("new-word"), true, false),
+        (with("commandId", json!("other")), true, false),
+        (with("admissionUnknown", json!(true)), true, false),
+        (with("result", json!({"type":"inputAccepted","inputId":"i"})), true, false),
+        (with("result", json!({})), true, true),
+    ];
+    for (ack, dropped, want) in cases {
+        let got = rejection(&ack, "c", || dropped);
+        assert_eq!(got.is_some(), want, "{ack} {dropped}");
+        assert!(got.is_none_or(|r| r.contains("modelUnavailable (gone)")), "{ack}");
+    }
+}

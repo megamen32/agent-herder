@@ -28,7 +28,7 @@ mod frame;
 use frame::{decode, frame};
 #[path = "zcode_store.rs"]
 mod store;
-use store::{native_store, rust_owned_lease, store_input, store_with_held_session};
+use store::{native_store, rust_owned_lease, store_input, store_refused_input, store_with_held_session};
 pub use store::index_task;
 
 pub const HELD: &str = "held-session";
@@ -66,6 +66,9 @@ pub struct Scenario {
     pub store_inputs_after: Option<Duration>,
     /// Every turn fails at once (a provider refusal): the live session reads as `error`.
     pub failed_turns: bool,
+    /// The first `sendConversationCommandV4` is answered `failed` (the model is unavailable):
+    /// the real server keeps the input as cancelled and starts nothing.
+    pub refuse_first_send: bool,
 }
 
 #[derive(Default)]
@@ -339,8 +342,14 @@ fn answer(shared: &Shared, method: &str, args: &Value) -> Answer {
         }
         "sendConversationCommandV4" => {
             let envelope = args["envelope"].clone();
-            counters.sends.fetch_add(1, Ordering::SeqCst);
+            let nth = counters.sends.fetch_add(1, Ordering::SeqCst) + 1;
             counters.sent.lock().unwrap().push(envelope.clone());
+            if shared.scenario.refuse_first_send && nth == 1 {
+                let native = shared.root.parent().unwrap().join("cli/db/db.sqlite");
+                store_refused_input(&native, &session, &cwd, &envelope);
+                return ok(json!({"commandId": envelope["commandId"], "status": "failed",
+                    "reasonCode": "modelUnavailable", "message": "no such model", "revisionAtDecision": 21}));
+            }
             counters.accepted.lock().unwrap().push(session.clone());
             if let Some(delay) = shared.scenario.store_inputs_after {
                 let native = shared.root.parent().unwrap().join("cli/db/db.sqlite");

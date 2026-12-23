@@ -129,6 +129,26 @@ fn receipt(a: &Value, command: &str, sid: &str, input: &str) -> Option<Value> {
     .then(|| json!({"ok":true,"admitted":true,"inputId":input,"pending":r["delivery"]=="queue","nonRetryable":true}))
 }
 
+/// The native reason when the answer proves that the command did not run: `rejected`, or `failed`
+/// for an input the native store shows as dropped without a message. Anything else, such as an
+/// answer that also names an accepted input, stays unknown.
+fn rejection(ack: &Value, command: &str, dropped: impl FnOnce() -> bool) -> Option<String> {
+    let clean = ack["commandId"] == command
+        && ack["admissionUnknown"] != true
+        && ack.get("result").is_none_or(|r| r.is_null() || r == &json!({}));
+    let proven = clean
+        && match ack["status"].as_str() {
+            Some("rejected") => true,
+            Some("failed") => dropped(),
+            _ => false,
+        };
+    proven.then(|| {
+        let code = ack["reasonCode"].as_str().unwrap_or("без кода");
+        let detail = ack["message"].as_str().map(|m| format!(" ({m})")).unwrap_or_default();
+        format!("ZCode не принял сообщение: {code}{detail}. Ход не запущен.")
+    })
+}
+
 pub(crate) fn hash(v: Value) -> String {
     Sha256::digest(v.to_string()).iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -416,7 +436,11 @@ impl Writer<'_> {
                 Ok(receipt)
             })
             .map_err(|_| UNKNOWN)?;
-        result.ok_or(UNKNOWN)
+        let reply = result.ok_or(UNKNOWN)?;
+        match reply["rejected"].as_str() {
+            Some(reason) => Err(refusal(reason)),
+            None => Ok(reply),
+        }
     }
 
     /// Reads and decides the queued write, with no native write and no journal write. A refusal
@@ -503,7 +527,8 @@ impl Writer<'_> {
     }
 
     /// The native command of a staged write, on the proven subscription. Returns the journal
-    /// receipt and the Writer's reply; the reply's reads (admission, stop) follow the send.
+    /// receipt and the Writer's reply; the reply's reads (admission, stop) follow the send. A
+    /// proven native refusal is a settled command too: its reply holds the reason in `rejected`.
     pub(crate) fn native(&self, rt: &Runtime, sub: &mut QueueSubscription, staged: &Staged) -> io::Result<(String, Value)> {
         let t = &mut sub.transport;
         match staged {
@@ -522,10 +547,15 @@ impl Writer<'_> {
                 let ack = rt
                     .block_on(t.rpc("sendConversationCommandV4", json!({"envelope": envelope})))
                     .map_err(|_| io::Error::other("send"))?;
+                let pause = || std::thread::sleep(std::time::Duration::from_millis(100));
+                let stored = |pauses| stored_admission(|| lookup(self.native, sid, self.cwd, input, k), pause, pauses);
+                let dropped = || stored(5).is_some_and(|a| a["state"] == "failed");
+                if let Some(reason) = rejection(&ack, command, dropped) {
+                    return Ok(("rejected".into(), json!({"ok": false, "rejected": reason})));
+                }
                 let r = receipt(&ack, command, sid, input).ok_or(io::Error::other("ack"))?;
                 let mut reply = r.clone();
-                let pause = || std::thread::sleep(std::time::Duration::from_millis(100));
-                if let Some(admission) = stored_admission(|| lookup(self.native, sid, self.cwd, input, k), pause, pauses(&r))
+                if let Some(admission) = stored(pauses(&r))
                     && let Some(anchor) = admission.pointer("/receipt/nativeInputMessageId")
                 {
                     reply["nativeInputMessageId"] = anchor.clone();

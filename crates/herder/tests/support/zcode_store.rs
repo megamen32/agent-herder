@@ -83,6 +83,15 @@ pub fn index_task(home: &Path, session: &str, dir: &Path) {
 /// The rows the native server keeps for an accepted input: its session, the promoted input and
 /// the user message that carries the command id.
 pub fn store_input(native: &Path, session: &str, cwd: &str, envelope: &serde_json::Value) {
+    store(native, session, cwd, envelope, true);
+}
+
+/// The row the native server keeps for an input it refused at once: cancelled, no message.
+pub fn store_refused_input(native: &Path, session: &str, cwd: &str, envelope: &serde_json::Value) {
+    store(native, session, cwd, envelope, false);
+}
+
+fn store(native: &Path, session: &str, cwd: &str, envelope: &serde_json::Value, promoted: bool) {
     let db = rusqlite::Connection::open(native).unwrap();
     db.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
     let command = envelope["commandId"].as_str().unwrap();
@@ -104,15 +113,18 @@ pub fn store_input(native: &Path, session: &str, cwd: &str, envelope: &serde_jso
         [session, cwd],
     )
     .unwrap();
-    db.execute(
-        "insert into message(session_id,id,sequence,time_created,time_updated,data) values(?1,?2,1,0,0,?3)",
-        [session, &message, &data.to_string()],
-    )
-    .unwrap();
+    if promoted {
+        db.execute(
+            "insert into message(session_id,id,sequence,time_created,time_updated,data) values(?1,?2,1,0,0,?3)",
+            [session, &message, &data.to_string()],
+        )
+        .unwrap();
+    }
+    let status = if promoted { "promoted" } else { "cancelled" };
     db.execute(
         "insert into session_input(id,session_id,kind,status,promoted_message_id,admitted_sequence,promoted_sequence,time_updated,payload)
-         values(?1,?2,'sendText','promoted',?3,1,2,5,?4)",
-        [&queue, session, &message, &payload.to_string()],
+         values(?1,?2,'sendText',?5,?3,1,2,5,?4)",
+        rusqlite::params![queue, session, promoted.then_some(message), payload.to_string(), status],
     )
     .unwrap();
 }

@@ -51,6 +51,23 @@ fn a_connection_lost_after_the_send_stays_pending_and_is_not_repeated() {
     assert_eq!(second.sends(), 0);
 }
 
+/// ZCode 4.1.2 answers `failed` when the session's model is gone. Nothing ran, so the caller
+/// gets the reason, and the journal does not stay closed for the next message.
+#[test]
+fn a_send_the_native_server_refuses_names_its_reason_and_does_not_block_the_next_one() {
+    for cold in [false, true] {
+        let fixture = Fixture::new();
+        let fake = Fake::spawn(&fixture.server_root(), Scenario { cold, refuse_first_send: true, ..Scenario::default() });
+        let (_, replies) = run_writer(&fixture, &[queue_send(FREE, "i1"), queue_send(FREE, "i2")]);
+        let refused = &replies[0]["error"];
+        assert_eq!(refused["code"], -32000, "cold {cold}: {refused}");
+        assert!(refused["data"]["reason"].as_str().unwrap().contains("modelUnavailable"), "cold {cold}: {refused}");
+        assert_eq!(replies[1]["result"]["ok"], true, "cold {cold}: {}", replies[1]);
+        assert_eq!(fake.sends(), 2, "cold {cold}");
+        assert!(fixture.journal().pending.is_none(), "cold {cold}");
+    }
+}
+
 #[test]
 fn a_held_cold_session_is_refused_before_any_native_call() {
     let fixture = Fixture::new();

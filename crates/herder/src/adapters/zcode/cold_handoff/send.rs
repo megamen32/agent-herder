@@ -65,9 +65,13 @@ pub fn run(
 }
 
 /// The verdict of the native send. Only an accepted receipt (`ok: true`, not refused) is
-/// kept; a missing reply or any other reply is admission-unknown.
+/// kept, and a proven native refusal is a refusal with its reason; a missing reply or any
+/// other reply is admission-unknown.
 pub fn settle(reply: Option<Value>, input: &str) -> Result<Value, Verdict> {
     match reply {
+        Some(reply) if reply["rejected"].is_string() => {
+            Err(Verdict::Refused(reply["rejected"].as_str().unwrap_or_default().to_owned()))
+        }
         Some(reply) if cold_send::after_send(reply["ok"] == true, false) == Sent::Keep => Ok(reply),
         _ => Err(Verdict::Unknown(format!("{UNKNOWN_SEND} inputId: {input}"))),
     }
@@ -78,7 +82,8 @@ pub fn settle(reply: Option<Value>, input: &str) -> Result<Value, Verdict> {
 pub enum Settled {
     /// Accepted natively and recorded: the reply is the Writer's.
     Accepted(Value),
-    /// Refused before the lifecycle boundary: nothing crossed, so the mark is cleared.
+    /// Refused before the lifecycle boundary, or refused by the native server without a turn:
+    /// nothing ran, so the mark is cleared.
     Absent(String),
     /// Unknown after the boundary, or not provably recorded: the input stays pending.
     Pending(Verdict),
@@ -122,6 +127,12 @@ mod tests {
         for (reply, kept) in cases {
             assert_eq!(settle(reply.clone(), "i1").is_ok(), kept, "{reply:?}");
         }
+    }
+
+    #[test]
+    fn a_native_refusal_keeps_its_reason() {
+        let refused = settle(Some(json!({"ok": false, "rejected": "modelUnavailable"})), "i1");
+        assert!(matches!(refused, Err(Verdict::Refused(reason)) if reason == "modelUnavailable"));
     }
 
     #[test]
