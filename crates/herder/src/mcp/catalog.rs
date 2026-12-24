@@ -1,5 +1,6 @@
 //! Strict v1 tool catalog and typed input dispatch. No operation is executed here.
 use crate::domain::attachment::InlineAttachment;
+use crate::domain::extensions::ExtensionKind;
 use crate::domain::resource::{Attachment, ResourceKind, ResourceRef, ResourceScope};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};

@@ -1,7 +1,7 @@
 use super::*;
 
     /// Raise it only for a tool that no advertised one can cover, and say so in the PR.
-    const MAX_ADVERTISED_TOOLS: usize = 97;
+    const MAX_ADVERTISED_TOOLS: usize = 98;
 
     #[test]
     fn the_advertised_list_does_not_grow_unnoticed() {

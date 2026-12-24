@@ -1,4 +1,6 @@
 use super::*;
+use super::super::owner_policy::extensions;
+use serde_json::Value;
 
 pub(crate) struct OwnerApp {
     pub(crate) models: super::super::owner_policy::models::Reader,
@@ -221,6 +223,11 @@ impl ApplicationPort for OwnerApp {
                 });
             }
             if let Some(result) = self.models.call(identity, &request, &self.policy).await {
+                return Some(result);
+            }
+            if let Some(result) =
+                extensions::call(identity, &request, &self.policy, &Value::Null, extensions::Source::None).await
+            {
                 return Some(result);
             }
             if let catalog::Request::Export(catalog::Export::Export {
