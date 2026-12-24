@@ -96,6 +96,8 @@ pub(super) fn available(provider: Provider, bezbrowser: bool) -> Vec<&'static st
         "chatgptBinding",
         "sessionHandoff",
         "clickHandoff",
+        "listExtensions",
+        "applyExtension",
     ];
     METHODS
         .iter()
@@ -103,7 +105,7 @@ pub(super) fn available(provider: Provider, bezbrowser: bool) -> Vec<&'static st
         .filter(|method| match *method {
             // Only Z.ai archives its own conversation; ChatGPT is hidden in the herder registry.
             "archiveSession" => bezbrowser && provider == Provider::Zai,
-            "watchdogObserve" | "sessionHandoff" | "clickHandoff" => {
+            "watchdogObserve" | "sessionHandoff" | "clickHandoff" | "listExtensions" | "applyExtension" => {
                 bezbrowser && provider == Provider::ChatGpt
             }
             _ => true,
@@ -141,11 +143,11 @@ fn watchdog_observation_is_only_advertised_on_chatgpt_bezbrowser() {
 }
 
 #[test]
-fn handoff_methods_are_only_advertised_on_chatgpt_bezbrowser() {
+fn page_methods_are_only_advertised_on_chatgpt_bezbrowser() {
     for provider in [Provider::ChatGpt, Provider::Zai, Provider::DeepSeek] {
         for bez in [false, true] {
             let methods = available(provider, bez);
-            for method in ["sessionHandoff", "clickHandoff"] {
+            for method in ["sessionHandoff", "clickHandoff", "listExtensions", "applyExtension"] {
                 assert_eq!(
                     methods.contains(&method),
                     bez && provider == Provider::ChatGpt,

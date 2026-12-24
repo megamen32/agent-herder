@@ -57,6 +57,9 @@ impl Runner {
         if !self.ready {
             return Err(RpcError::Protocol);
         }
+        if matches!(method, "listExtensions" | "applyExtension") {
+            return super::super::extensions::dispatch(config, method, params).await;
+        }
         if method == "watchdogObserve" {
             return watchdog::observe(config, params, self.sessions.as_mut()).await;
         }

@@ -47,14 +47,31 @@ fn claude_web(value: &Value) -> Option<String> {
     address("claude-web", &format!("session_{bare}")).filter(|_| plain)
 }
 
+/// The fields whose value is one per chat.
+const CHATS: [&str; 2] = ["openai/session", CLAUDE_WEB];
+
+/// What the GPT Admin hub says about the caller of a call it passes on.
+const HUB: &str = "io.gptadmin/caller";
+
 /// Tells one chat of a shared connection from another. ChatGPT keeps the value
 /// within a chat and never repeats it in another one (seen on 24.12.2026).
-/// Only a hash leaves this function.
+/// Only a hash leaves this function. The hash is the hub's, so a chat has one
+/// mark whether it calls directly, through the hub with its own fields, or
+/// through a hub that kept only the hash.
 pub fn caller_mark(meta: &Map<String, Value>) -> Option<String> {
-    ["openai/session", CLAUDE_WEB].iter().find_map(|key| {
+    let own = CHATS.iter().find_map(|key| {
         let text = meta.get(*key)?.as_str().filter(|text| !text.is_empty())?;
-        Some(format!("{key}#{}", hex(&Sha256::digest(text.as_bytes())[..16])))
-    })
+        let hash = Sha256::digest(format!("{key}\0{text}"));
+        Some(format!("{key}#{}", hex(&hash[..16])))
+    });
+    own.or_else(|| hub_mark(meta.get(HUB)?))
+}
+
+fn hub_mark(caller: &Value) -> Option<String> {
+    let source = caller["session_source"].as_str()?;
+    let hash = caller["session"].as_str()?;
+    let whole = hash.len() == 32 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    (CHATS.contains(&source) && whole).then(|| format!("{source}#{hash}"))
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -143,6 +160,23 @@ mod tests {
         assert_ne!(mark(json!({"openai/session":"v1/OTHER"})), Some(a));
         assert!(mark(json!({"com.anthropic/session":"x"})).is_some());
         for none in [json!({}), json!({"openai/session":""}), json!({"openai/session":7}), json!({"openai/subject":"x"})] {
+            assert_eq!(mark(none), None);
+        }
+    }
+
+    #[test]
+    fn a_chat_has_the_same_mark_through_the_hub() {
+        let mark = |meta: Value| caller_mark(meta.as_object().unwrap());
+        // sha256("openai/session\0v1/chat-a"), as the hub's docs define it.
+        let hash = "0079f80dcd2eac37852224b0f7356889";
+        let hub = |source: &str, session: &str| json!({"io.gptadmin/caller":{"session_source":source,"session":session}});
+        let expected = Some(format!("openai/session#{hash}"));
+        assert_eq!(mark(json!({"openai/session":"v1/chat-a"})), expected);
+        assert_eq!(mark(hub("openai/session", hash)), expected);
+        let mut both = hub("openai/session", &"0".repeat(32));
+        both["openai/session"] = json!("v1/chat-a");
+        assert_eq!(mark(both), expected, "the client's own field is nearer");
+        for none in [hub("other", hash), hub("openai/session", "abc"), hub("openai/session", &hash.to_uppercase()), json!({"io.gptadmin/caller":{"client":"unknown"}})] {
             assert_eq!(mark(none), None);
         }
     }
