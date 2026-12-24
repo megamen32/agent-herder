@@ -110,8 +110,11 @@ pub(in crate::adapters::browser) fn orphaned(scripts: &Value, live_tabs: &std::c
     if live_tabs.is_empty() {
         return Vec::new();
     }
+    // The bridge's answer to a list is a bare array in the text and `{"value": [...]}` in the structured content (live 24.12:
+    // the runner saw no rows, so no script of a closed tab was ever deleted).
     scripts
         .as_array()
+        .or_else(|| scripts["value"].as_array())
         .into_iter()
         .flatten()
         .filter(|script| script["scope"]["browserId"].as_str() == Some(browser))
@@ -224,6 +227,8 @@ fn only_our_scripts_of_closed_tabs_of_this_browser_are_orphans() {
     let later = 1_000 + FRESH_MS;
     assert_eq!(orphaned(&scripts, &live, "b", later), vec!["herder-chatgpt-network-12".to_owned()]);
     assert!(orphaned(&json!({"error": "x"}), &live, "b", later).is_empty());
+    // The structured content of the bridge wraps the array.
+    assert_eq!(orphaned(&json!({"value": scripts}), &live, "b", later), vec!["herder-chatgpt-network-12".to_owned()]);
     // A script younger than a couple of minutes may belong to a tab the list does not show yet.
     assert!(orphaned(&scripts, &live, "b", later - 1).is_empty());
     // A list without any tab is a failed read (browser offline), not a browser that closed everything.
@@ -495,7 +500,10 @@ impl PageConnection {
         let Some(tabs) = tabs["tabs"].as_array() else { return };
         let live = tabs.iter().filter_map(|tab| tab["tabId"].as_u64().or_else(|| tab["id"].as_u64())).collect();
         let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |at| at.as_millis() as u64);
-        for name in orphaned(&scripts, &live, browser_id, now_ms) {
+        let gone = orphaned(&scripts, &live, browser_id, now_ms);
+        if !gone.is_empty() { crate::adapters::chatgpt::diag_emit(&format!("chatgpt scripts of closed tabs deleted: {}", gone.len())); }
+        // At most a few dozen a sweep: every delete is synced to the browsers, and a send waits for this.
+        for name in gone.into_iter().take(40) {
             let _ = call_mcp(mcp.clone(), "browser_script_delete", json!({"name": name})).await;
         }
     }
