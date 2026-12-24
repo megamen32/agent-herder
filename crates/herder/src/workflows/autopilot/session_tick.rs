@@ -187,7 +187,8 @@ async fn settle(
         .into_iter()
         .map(|key| format!("autopilot chat {chat}: callback {key} not confirmed after its attempts; dropped"))
         .collect();
-    let _ = live::execute(&edges, &tick_loop::redrive(&record, runs, now_ms)).await;
+    let redriven = live::execute(&edges, &tick_loop::redrive(&record, runs, now_ms)).await;
+    warnings.extend(redriven.into_iter().filter_map(Result::err).map(|reason| format!("chat {chat}: {reason}")));
     let roles = account.chat_reservation(chat);
     let others = tick_edge::other_reservations(&app.workflows, &edge::key(&account.profile, chat)).map_err(|error| error.to_string())?;
     let callback = account.callback.as_deref();
