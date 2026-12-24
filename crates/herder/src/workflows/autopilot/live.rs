@@ -5,7 +5,7 @@
 use super::{
     ask_queue::Ask,
     executor::{self, Step},
-    effect_receipt, live_admit, session_source, stop_receipt,
+    effect_receipt, live_admit, prompts, session_source, stop_receipt,
     tick::{self, Effect, Intent, Observation},
     ChatRecord,
 };
@@ -16,14 +16,15 @@ use std::collections::HashSet;
 /// by an earlier save come first, so an unfinished one is handed out again on the next tick.
 /// Other intents already pending before the tick are not returned again: they were handed out earlier.
 pub fn plan(chat: ChatRecord, observation: Observation<'_>, now_ms: u64) -> (ChatRecord, Vec<Step>) {
-    plan_with(chat, observation, now_ms, false)
+    plan_with(chat, observation, now_ms, false, None)
 }
 
 /// Pure: `plan` with the delivery policy of the chat's transport. `redeliver` (session transport) hands
 /// out again every delivery and notice without a receipt, under its own key: the chat dedups by key.
 /// A callback is handed out at most `CALLBACK_ATTEMPTS` times; the save counts each handout, and a
 /// callback past the limit is dropped (`exhausted_keys` names it for the sweep warning).
-pub fn plan_with(chat: ChatRecord, observation: Observation<'_>, now_ms: u64, redeliver: bool) -> (ChatRecord, Vec<Step>) {
+/// A correction made by this tick names the app `mention`; the record keeps that text, so a repeat is the same message.
+pub fn plan_with(chat: ChatRecord, observation: Observation<'_>, now_ms: u64, redeliver: bool, mention: Option<&str>) -> (ChatRecord, Vec<Step>) {
     let chat = drop_exhausted(chat);
     let known: HashSet<String> = chat.runtime.pending.iter().chain(&chat.runtime.callbacks).map(|intent| intent.key.clone()).collect();
     let owed: Vec<Step> = stop_receipt::owed_steps(&chat.runtime.pending)
@@ -31,6 +32,11 @@ pub fn plan_with(chat: ChatRecord, observation: Observation<'_>, now_ms: u64, re
         .chain(effect_receipt::owed_callbacks(&chat.runtime.callbacks))
         .collect();
     let (mut next, effects) = tick::tick(chat, observation, now_ms);
+    for intent in next.runtime.pending.iter_mut().filter(|intent| !known.contains(&intent.key)) {
+        if let Effect::SendCorrection { text, .. } = &mut intent.effect {
+            *text = prompts::with_mention(mention, text);
+        }
+    }
     // Redelivery reads the record the tick left: a correction the tick removed (an off, the end of the run) is not sent.
     let redelivery = if redeliver { redelivery_steps(&next.runtime.pending, &known) } else { vec![] };
     let fresh: Vec<Step> = next
@@ -262,10 +268,10 @@ mod tests {
         let mut chat = empty();
         chat.runtime.pending = vec![delivery("dk-1", None), delivery("dk-2", Some("msg-2"))];
         let redeliver = Step::Deliver { key: "dk-1".into(), text: "продолжай".into() };
-        let (_, steps) = plan_with(chat.clone(), Observation::Missing, 0, true);
+        let (_, steps) = plan_with(chat.clone(), Observation::Missing, 0, true, None);
         assert_eq!(steps, vec![redeliver]);
         // The tabs keep the old rule: a delivery without a receipt is never handed out again.
-        let (_, steps) = plan_with(chat.clone(), Observation::Missing, 0, false);
+        let (_, steps) = plan_with(chat.clone(), Observation::Missing, 0, false, None);
         assert!(steps.is_empty());
         assert_eq!(plan(chat, Observation::Missing, 0).1, steps);
     }
@@ -298,7 +304,7 @@ mod tests {
         ];
         for (name, mut chat, redeliver, expected) in cases {
             chat.runtime.pending = vec![delivery("dk-1", None)];
-            let (_, steps) = plan_with(chat, Observation::Missing, 0, redeliver);
+            let (_, steps) = plan_with(chat, Observation::Missing, 0, redeliver, None);
             let deliveries: Vec<String> = steps
                 .iter()
                 .filter_map(|step| match step {
@@ -327,7 +333,7 @@ mod tests {
         for (stored, handed, saved) in cases {
             let mut chat = empty();
             chat.runtime.callbacks = vec![callback(stored)];
-            let (next, steps) = plan_with(chat, Observation::Missing, 0, false);
+            let (next, steps) = plan_with(chat, Observation::Missing, 0, false, None);
             assert_eq!(steps.len(), usize::from(handed), "stored={stored}");
             let kept = next.runtime.callbacks.first().map_or(0, |intent| intent.attempts);
             assert_eq!(kept, saved, "stored={stored}");

@@ -192,7 +192,7 @@ async fn settle(
     let roles = account.chat_reservation(chat);
     let others = tick_edge::other_reservations(&app.workflows, &edge::key(&account.profile, chat)).map_err(|error| error.to_string())?;
     let callback = account.callback.as_deref();
-    let settled = live_run::run_once_with(true, &edge, &edges, &account.profile, chat, now_ms, true, |record| {
+    let settled = live_run::run_once_with(true, &edge, &edges, &account.profile, chat, now_ms, true, account.mention.as_deref(), |record| {
         tick_loop::observe(record, reading, &roles, &others, callback, runs, 0, entry.clone(), Some(brief))
     })
     .await

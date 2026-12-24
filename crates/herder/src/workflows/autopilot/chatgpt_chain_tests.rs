@@ -366,7 +366,7 @@ fn recorded_chatgpt_answers_drive_three_steps_to_done_with_one_callback() {
 fn a_second_chat_of_the_account_starts_while_the_first_runs() {
     let account = Account {
         profile: PROFILE.into(), account: "a".into(), worker: "w".into(), summarizer: "s".into(), leader: "l".into(),
-        callback: None, instance: None,
+        callback: None, instance: None, mention: None,
     };
     let (store, world) = started();
     let first = account.chat_reservation("first-chat");

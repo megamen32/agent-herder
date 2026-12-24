@@ -3,9 +3,10 @@
 //! leader's «continue» was handed out once, was not sent, and nobody repeated or named it. The list row has the shape
 //! of the live `session_list`, the refusal is the recorded one.
 use super::{
-    ChatRecord, DiscoveryEdge, ask_queue::{Ask, Role}, ask_run, chat_run, edge, production_ask, production_edges, settings,
+    ChatRecord, DiscoveryEdge, ask_queue::{Ask, Role}, ask_run, chat_run, edge, production_ask, production_edges, prompts, settings,
     tick::{Effect, Intent}, tick_edge, tick_loop::Account,
 };
+use crate::adapters::chatgpt::autopilot_loop::Phase;
 use crate::adapters::chatgpt::passive::{ConversationSnapshot, PassiveError};
 use crate::auth::identity::{Caller, ConnectionIdentity, PrincipalId, VerifiedPrincipal};
 use crate::mcp::{catalog, transport::{ApplicationFuture, ApplicationPort}};
@@ -332,4 +333,55 @@ async fn a_question_that_waits_for_the_role_chat_is_named_by_the_sweep() {
     let definition = tick_edge::selected(&app.workflows).unwrap();
     let (_, warnings) = tick_edge::settle(&app, &definition, &account(), CHAT, &unread, &[], T0, None).await.unwrap();
     assert!(warnings.iter().any(|line| line.contains(CHAT) && line.contains(ask_run::BEHIND)), "{warnings:?}");
+}
+
+/// Owner 24.12: «продолжай» goes out through the app of the account («продолжай через @gptadmin»). Its name is a
+/// runtime setting, since every user names the app their own way. Without the setting nothing is added.
+#[test]
+fn a_correction_names_the_app_of_the_account_settings() {
+    for (mention, start) in [
+        (json!("gptadmin"), "Продолжай через @gptadmin.\n\n"),
+        (json!("@GPTAdmin"), "Продолжай через @GPTAdmin.\n\n"),
+        (Value::Null, ""),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let owner = Arc::new(Owner { answers: Mutex::new([Answer::Refused, Answer::Sent].into()), ..Owner::default() });
+        let app = application(directory.path(), &owner);
+        // The recorded run one step earlier: the leader has just answered «continue».
+        let store = edge::WorkflowEdge { application: &app, selected: tick_edge::selected(&app.workflows).unwrap(), profile: "maha", chat: CHAT };
+        let (mut asked, token) = store.load("maha", CHAT).unwrap();
+        let start_of_run = asked.active.as_ref().unwrap().start.clone();
+        let answer = start_of_run.previous_answer.clone().unwrap();
+        let run = asked.runtime.run.as_mut().unwrap();
+        run.state.corrections.clear();
+        run.state.phase = Phase::Reviewing { result_id: answer.id.clone() };
+        let leader = run.reservation.leader.clone();
+        asked.version += 1;
+        asked.runtime.pending = vec![Intent {
+            key: "ask-1".into(),
+            effect: Effect::AskLeader { session: leader, result_id: answer.id.clone(), prompt: "p".into() },
+            receipt: Some(json!({"verdict": "continue", "next_prompt": "Выполни шаг 2", "reason": null}).to_string()),
+            attempts: 0,
+        }];
+        assert!(store.compare_and_set(&asked, token).unwrap());
+
+        let section = json!({"enabled": true, "accounts": [{"profile": "maha", "account": "acct", "worker": "w", "mention": mention,
+            "summarizer": "session:658205bab6d4f8df9448eb1a0a302521", "leader": "session:3ad8faa4d779dcaaec0f19e9c892814d"}]});
+        let parsed = settings::parse(&section);
+        assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+        let messages = start_of_run.preceding.iter().cloned().chain([answer]).collect();
+        let page = Ok(Some(ConversationSnapshot { messages, omitted: Some(false), contiguous_tail_start: None }));
+        let definition = tick_edge::selected(&app.workflows).unwrap();
+        // The refused text is sent again as it was: the mention is added once.
+        for step in 1..=2 {
+            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
+                .block_on(tick_edge::settle(&app, &definition, &parsed.accounts[0], CHAT, &page, &[], T0 + step * 60_000, None))
+                .unwrap();
+        }
+        let sent: Vec<String> = owner.calls.lock().unwrap().iter().map(|(_, _, text)| text.clone()).collect();
+        let expected = format!("{start}{}", prompts::correction_text(true, "Выполни шаг 2"));
+        assert_eq!(sent, vec![expected.clone(), expected], "{mention}");
+        // The leader's list of sent corrections keeps its own words.
+        assert_eq!(record(&app).runtime.run.unwrap().state.corrections[0].text, "Выполни шаг 2");
+    }
 }

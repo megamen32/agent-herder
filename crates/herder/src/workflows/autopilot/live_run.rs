@@ -51,12 +51,12 @@ where
     E: Edges,
     F: Fn(&ChatRecord) -> Observation<'a>,
 {
-    run_once_with(enabled, store, edges, profile, chat, now_ms, false, observe).await
+    run_once_with(enabled, store, edges, profile, chat, now_ms, false, None, observe).await
 }
 
 /// `run_once` with the delivery policy of the transport: `redeliver` hands out again the deliveries
 /// without a receipt (`live::plan_with`). Both production transports set it: they send
-/// through herder, which dedups by key.
+/// through herder, which dedups by key. `mention` is the app the corrections name.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_once_with<'a, S, E, F>(
     enabled: bool,
@@ -66,6 +66,7 @@ pub async fn run_once_with<'a, S, E, F>(
     chat: &str,
     now_ms: u64,
     redeliver: bool,
+    mention: Option<&str>,
     observe: F,
 ) -> Result<Settled, S::Error>
 where
@@ -80,7 +81,7 @@ where
     for attempt in 0..ATTEMPTS {
         let (record, token): (ChatRecord, CasToken) = store.load(profile, chat)?;
         let observation = observe(&record);
-        let (next, steps) = live::plan_with(record, observation, now_ms, redeliver);
+        let (next, steps) = live::plan_with(record, observation, now_ms, redeliver, mention);
         let saved = store.compare_and_set(&next, token)?;
         match commit_decision(saved, attempt) {
             Commit::Saved => {
