@@ -177,7 +177,7 @@ impl Sessions {
                 }
             }
         };
-        let writer = match self.writer_for(config, remote, target).await {
+        let writer = match super::super::page::SENDING.scope(true, self.writer_for(config, remote, target)).await {
             Ok(writer) => writer,
             Err(error) => {
                 crate::adapters::chatgpt::diag_emit(&format!("chatgpt send not started: no writer for the chat, cause={}", writer_cause(error)));

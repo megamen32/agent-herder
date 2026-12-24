@@ -6,6 +6,8 @@ tokio::task_local! {
     pub(in crate::adapters::browser) static LANDING: String;
     /// Set around a claim of a tab that herder's own record names: the script stays with that tab, not with the lease.
     pub(in crate::adapters::browser) static OURS: bool;
+    /// Set around the claim of a tab for a send: only then may a tab whose page runs an OLD version of the script be loaded again.
+    pub(in crate::adapters::browser) static SENDING: bool;
 }
 
 /// A plain `/` is sent by ChatGPT to the account's remembered home, which is `/dots/home` on some
