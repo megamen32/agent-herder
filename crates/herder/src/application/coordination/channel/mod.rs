@@ -11,6 +11,7 @@
 //! Spec: https://claude.ai/artifact/SoNSsU7Uxwt4DbbdGJvrSi
 
 mod decide;
+mod deferred;
 mod goal;
 mod memory;
 mod model;
@@ -24,6 +25,7 @@ pub use decide::{
     decide_delete, decide_edit, decide_join, decide_post, decide_read, events_after, key_hash,
     key_matches, topic_for_workspace, unread_for, validate_member, validate_topic, visible,
 };
+pub use deferred::{Standing, busy, due_lines, offers, standing};
 pub use goal::{Goal, GoalLine, GoalState, Todo, TodoState, decide_goal};
 pub use memory::{Anchor, Bound, Memory, MemoryKind, MemoryLine, decide_memory};
 pub use model::{

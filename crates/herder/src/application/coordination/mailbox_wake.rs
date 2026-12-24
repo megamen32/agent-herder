@@ -3,7 +3,7 @@
 //! Letters written by hand into the file wake their addressee as well.
 
 use super::{
-    channel::{Entry, OUTCOME_UNKNOWN, Outcome, Wake, due_wakes, key_hash, render_entry},
+    channel::{Channel, Clock, Entry, OUTCOME_UNKNOWN, Outcome, Wake, due_lines, due_wakes, key_hash, render_entry},
     channel_store::ChannelStore,
     mailbox::{Context, NOT_APPROVAL, topic_key, topic_link},
 };
@@ -42,7 +42,10 @@ impl Scan {
             if !full && self.seen.get(&topic) == Some(&stamp) {
                 continue;
             }
-            let channel = store.read(&path)?;
+            let mut channel = store.read(&path)?;
+            if full && remind_due(store, &path, &topic, &channel, now_ms)? {
+                channel = store.read(&path)?;
+            }
             due.extend(
                 due_wakes(&channel, now_ms)
                     .into_iter()
@@ -55,6 +58,30 @@ impl Scan {
         }
         Ok(due)
     }
+}
+
+/// Writes the letters about items that became due; `true` when it wrote any.
+/// The decision is taken again under the lock, so nothing is written twice.
+fn remind_due(
+    store: &ChannelStore,
+    path: &std::path::Path,
+    topic: &str,
+    channel: &Channel,
+    now_ms: i64,
+) -> io::Result<bool> {
+    let at = super::timestamp(now_ms);
+    let new_id = format!("due-{now_ms}");
+    let clock = Clock { now_ms, at: &at, new_id: &new_id };
+    if due_lines(channel, topic, &clock).is_empty() {
+        return Ok(false);
+    }
+    store.transact(path, |channel| {
+        let lines = due_lines(channel, topic, &clock);
+        Outcome {
+            result: !lines.is_empty(),
+            line: (!lines.is_empty()).then(|| lines.join("\n")),
+        }
+    })
 }
 
 /// The notice names the topic and senders only; the letter itself stays data
