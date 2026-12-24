@@ -98,7 +98,7 @@ impl ServerHandler for NativeServer {
     fn get_info(&self) -> ServerConfig {
         let capabilities = catalog_watch::announce(ServerCapabilities::builder().enable_tools().build());
         ServerConfig::new(capabilities)
-            .with_server_info(Implementation::new("agent-herder", env!("CARGO_PKG_VERSION")))
+            .with_server_info(Implementation::new("agent-herder", crate::VERSION))
     }
     fn accepted_subscription_filter(&self, _: &SubscriptionFilter) -> Option<SubscriptionFilter> {
         catalog_watch::accepted()

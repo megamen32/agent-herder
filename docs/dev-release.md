@@ -63,8 +63,8 @@ tar --zstd -C "$scratch" -xf "$scratch/release-binaries.tar.zst"
 (cd "$scratch" && sha256sum -c SHA256SUMS && test "$(cat SOURCE_SHA)" = "$actual_source_sha")
 ```
 
-Внутри `herder-http`, `herder_native_stdio`, `herder_process_worker` и
-`herder_state_migrate`. Они хранятся 14 дней. Следующий push в `main`
+Внутри `herder-http`, `herder_native_stdio`, `herder_process_worker`,
+`herder_state_migrate`, `herder_zcode_ahap` и `ahap-owner-bootstrap`. Они хранятся 14 дней. Следующий push в `main`
 эту сборку не отменяет.
 
 Это упаковка уже собранных файлов, а не запуск Cargo. Оба бинарника должны
