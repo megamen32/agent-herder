@@ -33,14 +33,15 @@ impl CodexControl {
             return Err(refuse());
         }
         // thread/read can omit the tier. Obtain the same loaded-thread snapshot
-        // as session_settings, preserving the provider. Never cold-resume a thread.
+        // as session_settings, preserving the provider. Never cold-resume a thread
+        // for that: an unloaded one answers from its record, the tier unknown.
         if read.get("serviceTier").is_none()
             && read["thread"].get("serviceTier").is_none()
             && let Some(provider) = read["thread"]["modelProvider"].as_str()
         {
             let mut cursor = Value::Null;
             let mut seen = HashSet::new();
-            loop {
+            let loaded = loop {
                 let page = connection
                     .request(
                         "thread/loaded/list",
@@ -54,23 +55,27 @@ impl CodexControl {
                     .iter()
                     .any(|row| row == id)
                 {
-                    break;
+                    break true;
                 }
                 cursor = page["nextCursor"].clone();
-                let next = cursor.as_str().ok_or_else(refuse)?;
+                let Some(next) = cursor.as_str() else {
+                    break false;
+                };
                 if !seen.insert(next.to_owned()) || seen.len() > 128 {
                     return Err(refuse());
                 }
-            }
-            read = connection
-                .request(
-                    "thread/resume",
-                    json!({"threadId":id,"excludeTurns":true,"modelProvider":provider}),
-                    remaining(),
-                )
-                .map_err(|_| refuse())?;
-            if read["thread"]["id"] != *id {
-                return Err(refuse());
+            };
+            if loaded {
+                read = connection
+                    .request(
+                        "thread/resume",
+                        json!({"threadId":id,"excludeTurns":true,"modelProvider":provider}),
+                        remaining(),
+                    )
+                    .map_err(|_| refuse())?;
+                if read["thread"]["id"] != *id {
+                    return Err(refuse());
+                }
             }
         }
         let field = |key: &str| read.get(key).or_else(|| read["thread"].get(key));

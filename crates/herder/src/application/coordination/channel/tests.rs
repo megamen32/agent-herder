@@ -5,6 +5,7 @@ fn post(from: &str, text: &str) -> PostInput<'static> {
         from: Box::leak(from.to_owned().into_boxed_str()),
         text: Box::leak(text.to_owned().into_boxed_str()),
         kind: Kind::Message,
+        tag: None,
         to: vec![],
         reply_to: None,
         paths: vec![],

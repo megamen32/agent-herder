@@ -22,15 +22,22 @@ pub fn lost(working: &[String], listed: &[Option<String>], now_ms: u64) -> Optio
     (!lost.is_empty()).then(|| lost[turn % lost.len()].clone())
 }
 
+/// Pure: the chats to settle without a read: the ones that wait for their turn, then the work chats that were not
+/// settled in this tick (their tab is closed or their read failed). Each chat once.
+pub fn unread(waiting: &[String], working: &[String], settled: &[String]) -> Vec<String> {
+    let closed = working.iter().filter(|chat| !waiting.contains(chat));
+    waiting.iter().chain(closed).filter(|chat| !settled.contains(chat)).cloned().collect()
+}
+
 /// Effect: reads the chat through the owner's session, which opens a tab for it; the tab of a held chat stays open.
-/// The next tick finds it. A failure is a warning and the next tick tries again.
+/// The next tick finds it. The owner can also answer from what it holds, so an answer does not prove a tab. A failure is a warning and the next tick tries again.
 pub async fn open_again(port: &dyn ApplicationPort, identity: &ConnectionIdentity, instance: &str, chat: &str) -> String {
     let read = match session_edge::session_of_chat(port, identity, instance, chat).await {
         Ok(session) => session_edge::answer_of(port.call(identity, session_edge::messages_request(&session, None)).await.as_ref()),
         Err(reason) => return format!("chat {chat}: its tab is closed and its session was not found: {reason}"),
     };
     match read["code"].as_str() {
-        None => format!("chat {chat}: its tab was closed; opened again"),
+        None => format!("chat {chat}: its tab is closed; the chat was read through its session"),
         Some(code) => format!("chat {chat}: its tab is closed and was not opened again ({code}); tried again on a later minute"),
     }
 }
@@ -64,5 +71,18 @@ mod tests {
         assert_eq!(lost(&working, &listed, 60_000).as_deref(), Some("c"));
         assert_eq!(lost(&chats(&["b"]), &listed, 0), None);
         assert_eq!(lost(&[], &listed, 0), None);
+    }
+
+    #[test]
+    fn autopilot_work_tabs_settle_the_unread_chats_once() {
+        for (waiting, working, settled, expected) in [
+            (&["w"][..], &[][..], &[][..], &["w"][..]),
+            (&[], &["closed"], &[], &["closed"]),
+            (&["w"], &["w", "closed"], &[], &["w", "closed"]),
+            (&["w"], &["read", "closed"], &["read"], &["w", "closed"]),
+            (&[], &["read"], &["read"], &[]),
+        ] {
+            assert_eq!(unread(&chats(waiting), &chats(working), &chats(settled)), chats(expected), "{waiting:?} {working:?} {settled:?}");
+        }
     }
 }

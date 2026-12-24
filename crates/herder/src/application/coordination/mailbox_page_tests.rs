@@ -18,6 +18,15 @@ fn letters_are_quoted_line_by_line() {
     );
 }
 
+#[test]
+fn a_page_shows_tags_and_counts_folded_letters() {
+    let view = json!({"members":[],"posts":[{"seq":3,"from":"a","tag":"plan","text":"x"}],
+        "folded":{"count":4,"open":{"cursor":7,"tags":["report","log"]}}});
+    let text = topic_text("t", "L", "/f", None, &view, "n");
+    assert!(text.contains("[plan] #3 from a\n"), "{text}");
+    assert!(text.contains("Folded: 4 letters tagged report, log. Open them: L?since=7&tags=report,log"));
+}
+
 fn params(pairs: &[(&str, &str)]) -> Params {
     pairs
         .iter()

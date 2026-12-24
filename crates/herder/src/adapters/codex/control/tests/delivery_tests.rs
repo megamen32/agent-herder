@@ -98,6 +98,26 @@ use super::*;
         assert_eq!(result.unwrap().receipt.native_id, "turn-1");
     }
 
+    /// The state of every Codex session whose agent finished and left: on the
+    /// disk, not in the app-server's memory. A wake must still reach it.
+    #[test]
+    fn settings_of_an_unloaded_thread_come_from_its_record_without_loading_it() {
+        let _fixture = fixture_lock();
+        let server = r#"thread={'id':'thread-cold','status':{'type':'notLoaded'},'cwd':'/tmp','modelProvider':'openai','model':'gpt-x','reasoningEffort':'medium'}
+ if m == 'thread/read': result={'thread':thread}
+ if m == 'thread/loaded/list': result={'data':['other'],'nextCursor':None}
+ assert m != 'thread/resume'"#;
+        let fixture = fake_control(&fixture_server(server), Duration::from_secs(2));
+        let target = SessionAddress {
+            instance: fixture.control.instance().clone(),
+            native_session_id: "thread-cold".into(),
+        };
+        let settings = fixture.control.current_settings(&target).unwrap();
+        assert_eq!(settings.model.as_deref(), Some("gpt-x"));
+        assert_eq!(settings.reasoning_effort.as_deref(), Some("medium"));
+        assert_eq!(settings.service_tier, None, "an unknown tier is left to the delivery policy");
+    }
+
     #[tokio::test]
     async fn queue_is_rejected_before_native_submission() {
         let _fixture = fixture_lock();

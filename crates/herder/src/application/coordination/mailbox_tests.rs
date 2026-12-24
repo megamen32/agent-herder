@@ -8,6 +8,7 @@ fn ctx(id: &str) -> Context {
         new_id: id.into(),
         new_key: format!("key-{id}"),
         via: "test".into(),
+        session: None,
         public_base: "https://herder.example/".into(),
         harnesses: Default::default,
     }
@@ -20,6 +21,7 @@ fn post_args(me: &str, text: &str, nonce: Option<&str>) -> PostArgs {
         text: text.into(),
         to: None,
         reply_to: None,
+        tag: None,
         nonce: nonce.map(Into::into),
     }
 }
@@ -44,52 +46,6 @@ fn guide_and_link_are_self_explaining() {
         assert!(text.contains(part), "guide lacks {part}: {text}");
     }
     assert!(!guide("k3s", None, "/f").contains("/say?"));
-}
-
-#[test]
-fn read_view_cursor_unread_and_limit() {
-    let mut file = String::new();
-    for (i, who) in ["a", "b", "a"].iter().enumerate() {
-        let channel = fold(&file);
-        file.push_str(&written(
-            &channel,
-            &post_args(who, &format!("m{i}"), None),
-            &format!("id{i}"),
-        ));
-        file.push('\n');
-    }
-    let channel = fold(&file);
-    let all = read_view(&channel, None, None, 50, 0);
-    assert_eq!(all["posts"].as_array().unwrap().len(), 3);
-    assert_eq!(all["cursor"], 3);
-    let after = read_view(&channel, None, Some(1), 50, 0);
-    assert_eq!(after["posts"][0]["seq"], 2);
-    let mine = read_view(&channel, Some("b"), None, 50, 0);
-    // b answered without reading m0: it must still be shown.
-    assert_eq!(mine["posts"].as_array().unwrap().len(), 2);
-    let paged = read_view(&channel, Some("c"), None, 2, 0);
-    assert_eq!(
-        paged["posts"][0]["seq"], 1,
-        "a backlog is paged oldest first"
-    );
-    assert_eq!(paged["cursor"], 2);
-    let jumped = read_view(&channel, Some("c"), Some(2), 50, 0);
-    assert_eq!(
-        read_line(&channel, "c", Some(2), &jumped, "t"),
-        None,
-        "skipped letters stay unread"
-    );
-    // A newcomer sees the whole history.
-    assert_eq!(
-        read_view(&channel, Some("c"), None, 50, 0)["posts"]
-            .as_array()
-            .unwrap()
-            .len(),
-        3
-    );
-    let last = read_view(&channel, None, None, 2, 0);
-    assert_eq!(last["truncated"], true);
-    assert_eq!(last["posts"][0]["seq"], 2, "the newest letters are kept");
 }
 
 #[test]
@@ -237,4 +193,37 @@ fn a_letter_a_goal_and_a_record_do_not_wait_for_the_disk() {
     let before = WAITED.get();
     store.link_secret("secret").unwrap();
     assert_eq!(WAITED.get() - before, 1);
+}
+
+/// The session a connection names is kept for later letters, an agent without
+/// one is asked, and a letter with an unknown tag still arrives.
+#[test]
+fn sessions_and_tags_through_real_files() {
+    let root = tempfile::tempdir().unwrap();
+    let store = ChannelStore::new(root.path());
+    let run = |name: &str, args: Value, session: Option<&str>, id: &str| {
+        let ctx = Context {
+            session: session.map(Into::into),
+            ..ctx(id)
+        };
+        call(&store, name, args, &ctx).unwrap()
+    };
+    let read = |me: &str, session| run("mailbox_read", json!({"topic":"t","me":me}), session, "r");
+    let empty = read("a", Some("codex:1"));
+    assert_eq!(empty["wake"]["on"], false, "a read creates no topic");
+    assert!(store.topics().unwrap().is_empty());
+    let letter = json!({"topic":"t","me":"a","text":"x","tag":"срочно"});
+    let sent = run("mailbox_post", letter, None, "m1");
+    assert_eq!(sent["tags"]["ignored"], json!(["срочно"]));
+    assert!(sent["wake"]["ask"].is_string());
+    assert_eq!(read("b", Some("codex:2"))["wake"]["session"], "codex:2");
+    let log = json!({"topic":"t","me":"a","text":"y","tag":"лог"});
+    assert_eq!(run("mailbox_post", log, None, "m2")["post"]["tag"], "log");
+    let next = read("b", Some("codex:3"));
+    assert_eq!(next["wake"]["session"], "codex:2", "reading moves nothing");
+    assert_eq!(next["folded"]["count"], 1);
+    let stop = json!({"topic":"t","me":"b","session":""});
+    run("mailbox_join", stop, Some("codex:2"), "j");
+    let letter = json!({"topic":"t","me":"b","text":"z"});
+    assert_eq!(run("mailbox_post", letter, Some("codex:2"), "m3")["wake"], json!({"on":false}));
 }

@@ -74,6 +74,7 @@ pub mod adapters {
     pub mod deepseek;
     pub mod external_registry;
     pub mod legacy_launcher;
+    pub mod caller_meta;
     pub mod unfinished;
     pub mod zai;
     pub mod zcode {
