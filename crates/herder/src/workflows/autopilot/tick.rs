@@ -100,8 +100,8 @@ pub struct Receipt {
     pub body: String,
 }
 pub enum Observation<'a> {
+    /// Nothing was seen of the chat: no open tab, or a page that could not be read.
     Missing,
-    Failed,
     RateLimited {
         base_ms: u64,
         cap_ms: u64,
@@ -322,7 +322,6 @@ fn decide(chat: &mut ChatRecord, observation: Observation<'_>, now_ms: u64) -> V
             chat.runtime.backoff = b;
             vec![Effect::Backoff { until: b.until_ms }]
         }
-        Observation::Failed => fail(chat),
         _ => vec![],
     }
 }

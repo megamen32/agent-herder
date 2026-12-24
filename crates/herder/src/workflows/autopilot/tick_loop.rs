@@ -95,7 +95,8 @@ pub fn pick_receipt(pending: &[Intent], runs: &[RunView]) -> Option<Receipt> {
 }
 
 /// Pure: maps one passive reading of a chat to the observation the tick consumes.
-/// `Ok(None)` (no open tab) waits; a 429 backs off; any other failure fails the chat.
+/// `Ok(None)` (no open tab) waits; a 429 backs off. Any other failure says nothing about the turn (the page is
+/// busy with it, or another tool holds the tab): the chat waits too, and a run without progress ends by its own clock.
 /// `entry_cursor` is the baseline's entry cursor of a chat with no cursor yet (`baseline::entry_for`).
 #[allow(clippy::too_many_arguments)]
 pub fn observe<'a>(
@@ -126,7 +127,7 @@ pub fn observe<'a>(
             cap_ms: cron::RATE_CAP_MS,
             jitter_ms,
         },
-        Err(_) => Observation::Failed,
+        Err(PassiveError::Transport | PassiveError::Duplicate | PassiveError::AccountChanged) => Observation::Missing,
     }
 }
 
@@ -314,7 +315,7 @@ mod tests {
             (&read, "view"),
             (&missing, "missing"),
             (&limited, "rate"),
-            (&broken, "failed"),
+            (&broken, "missing"),
         ];
         for (reading, expected) in cases {
             let observation = observe(&record, reading, &roles, &others, Some("t"), &[], 7, None, None);
@@ -330,7 +331,6 @@ mod tests {
                     assert_eq!((base_ms, cap_ms, jitter_ms), (cron::RATE_BASE_MS, cron::RATE_CAP_MS, 7));
                     "rate"
                 }
-                Observation::Failed => "failed",
             };
             assert_eq!(kind, expected);
         }
