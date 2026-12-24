@@ -24,11 +24,6 @@ on:
   schedule:
     - cron: '47 2 * * *'
   workflow_dispatch:
-    inputs:
-      installed_source_sha:
-        description: 'Optional installed runtime commit; only a main ancestor with no runtime/UI/CI source changes is accepted'
-        required: false
-        type: string
   # A release runs the same full tier on its own commit (release.yml).
   workflow_call:
     inputs:
