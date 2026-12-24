@@ -221,7 +221,8 @@ jobs:
     # The required check of main. It passes when every part passed or the change does not need the browser.
     name: Browser fixture and ChatGPT recovery
     needs: [decide, browser-shard]
-    if: always()
+    # Not always(): a run cancelled by a newer push must not wait for a machine just to turn red.
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
