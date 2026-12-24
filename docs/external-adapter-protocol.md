@@ -181,7 +181,7 @@ reread target state. A JSON-RPC ID is not a deduplication key.
 | `getNativeMessageLinkage` | id | {latestUserId?,finalAssistantId?,finalAssistantNativeParentMessageId?}? | O | read |
 | `readModelCatalog` | forceRefresh?:boolean | ModelObservation | O | read |
 | `listModels` | — | string[] | O | read |
-| `listExtensions` | options?:{kind?:mcp\|skill, cwd?:absolute directory} | Extension[] | O | read |
+| `listExtensions` | options?:{kind?, cwd?} (kind is mcp or skill, cwd an absolute directory) | Extension[] | O | read |
 | `invalidateHistory` | id | null | O | once |
 | `createSession` | options:CreateSessionOptions | AgentSession | O | once |
 | `renameSession` | id, options:{title} | SessionRenameOutcome | O | once |
