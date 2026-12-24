@@ -101,11 +101,18 @@ fn shown_tasks(channel: &Channel, all: bool) -> Vec<&Task> {
     tasks
 }
 
+/// Whether an item changed since then. People write lines by hand, so the time
+/// may be in any zone, or not a time at all.
+fn changed_since(at: Option<&str>, since_ms: i64) -> bool {
+    at.and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+        .is_some_and(|at| at.timestamp_millis() >= since_ms)
+}
+
 /// The shared items of every topic for the owner's screen: the open ones, and
-/// those that changed since `closed_after`. A topic that cannot be read is
+/// those that changed since `closed_after_ms`. A topic that cannot be read is
 /// named and hides nothing else.
 #[cfg(unix)]
-pub fn all_tasks(store: &ChannelStore, closed_after: &str) -> std::io::Result<Value> {
+pub fn all_tasks(store: &ChannelStore, closed_after_ms: i64) -> std::io::Result<Value> {
     let mut tasks = Vec::new();
     let mut failed = Vec::new();
     for topic in store.topics()? {
@@ -118,7 +125,7 @@ pub fn all_tasks(store: &ChannelStore, closed_after: &str) -> std::io::Result<Va
             shown_tasks(&channel, true)
                 .into_iter()
                 .filter(|task| {
-                    task.goal.state.open() || task.goal.at.as_deref() >= Some(closed_after)
+                    task.goal.state.open() || changed_since(task.goal.at.as_deref(), closed_after_ms)
                 })
                 .map(|task| task_json(&topic, task)),
         );
@@ -389,6 +396,17 @@ mod tests {
         let page = goals_text("t", "L", &channel, false, &Listing::default());
         for part in ["pay (nobody, waits for the owner) [open]", "work (a) [active]", "Closed: 1."] {
             assert!(page.contains(part), "{part}: {page}");
+        }
+    }
+
+    #[test]
+    fn times_are_compared_in_any_zone() {
+        let since = 1_797_508_800_000; // 2026-12-17T12:00:00Z
+        for at in ["2026-12-17T12:00:00.000Z", "2026-12-17T11:00:00-02:00"] {
+            assert!(changed_since(Some(at), since), "{at}");
+        }
+        for at in [Some("2026-12-17T13:00:00+03:00"), Some("yesterday"), None] {
+            assert!(!changed_since(at, since), "{at:?}");
         }
     }
 

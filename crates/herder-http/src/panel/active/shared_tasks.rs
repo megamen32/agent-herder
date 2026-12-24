@@ -2,15 +2,15 @@
 //! closed within a week. Read from the topic files on request; nothing is cached.
 use super::{Panel, now_ms};
 use axum::{Json, Router, extract::State, http::StatusCode, routing::get};
-use herder::application::coordination::{channel_store::ChannelStore, goals::all_tasks, timestamp};
+use herder::application::coordination::{channel_store::ChannelStore, goals::all_tasks};
 use serde_json::Value;
 
 const CLOSED_FOR_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
 async fn list(State(store): State<Option<ChannelStore>>) -> Result<Json<Value>, StatusCode> {
     let store = store.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    let since = timestamp(now_ms() - CLOSED_FOR_MS);
-    tokio::task::spawn_blocking(move || all_tasks(&store, &since))
+    let since = now_ms() - CLOSED_FOR_MS;
+    tokio::task::spawn_blocking(move || all_tasks(&store, since))
         .await
         .ok()
         .and_then(Result::ok)

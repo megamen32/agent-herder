@@ -1,3 +1,4 @@
+use super::super::model::MAX_TEXT_BYTES;
 use super::super::{Channel, fold};
 use super::*;
 
@@ -24,6 +25,12 @@ fn filed(from: &str, text: &str, area: Option<&str>) -> TaskLine {
     filed.goal.text = Some(text.into());
     filed.area = area.map(Into::into);
     filed
+}
+
+fn done(from: &str, id: &str) -> TaskLine {
+    let mut done = line(from, id, Some(GoalState::Done));
+    done.goal.note = Some("PR 1".into());
+    done
 }
 
 fn decide(channel: &Channel, line: TaskLine) -> TaskDecision {
@@ -72,9 +79,7 @@ fn a_filed_item_is_taken_ticked_and_closed() {
 
     let (file, taken) = after(&file, line("dot", &id, Some(GoalState::Active)));
     assert_eq!(taken.task.assignee.as_deref(), Some("dot"), "offered is not held");
-    let mut done = line("dot", &id.to_uppercase(), Some(GoalState::Done));
-    done.goal.note = Some("PR 1".into());
-    let (file, closed) = after(&file, done);
+    let (file, closed) = after(&file, done("dot", &id.to_uppercase()));
     assert_eq!(closed.task.assignee.as_deref(), Some("dot"));
     assert_eq!(closed.task.goal.from, "chat", "who filed it stays");
     assert_eq!(fold(&file).tasks[&id].goal.note.as_deref(), Some("PR 1"));
@@ -91,6 +96,9 @@ fn a_held_item_is_not_taken_by_accident() {
     let (file, second) = after(&file, line("b", "X-1", Some(GoalState::Active)));
     assert_eq!(second.held_by.as_deref(), Some("a"));
     assert_eq!(second.line, None);
+    let (file, freed) = after(&file, line("b", "x-1", Some(GoalState::Open)));
+    assert_eq!(freed.held_by.as_deref(), Some("a"), "nor freed to be taken next");
+    assert_eq!(freed.line, None);
     let (file, moved) = after(&file, TaskLine {
         assignee: Some("b".into()),
         ..line("lead", "x-1", None)
@@ -107,7 +115,7 @@ fn filing_the_same_words_twice_keeps_the_work_and_reopens_a_closed_item() {
     let (file, again) = after(&file, filed("chat", "one", None));
     assert_eq!(again.line, None);
     assert_eq!(again.task.assignee.as_deref(), Some("a"));
-    let (file, _) = after(&file, line("a", &new.task.id, Some(GoalState::Done)));
+    let (file, _) = after(&file, done("a", &new.task.id));
     let (_, broken) = after(&file, filed("chat", "one", None));
     assert_eq!(broken.task.goal.state, GoalState::Open);
     let (_, broken) = after(&format!("{TEAM}{file}"), filed("chat", "one", None));
@@ -141,8 +149,8 @@ fn waiting_for_the_owner_ends_when_work_goes_on() {
     assert!(waiting.task.needs_owner);
     let (_, on) = after(&file, line("a", "x", Some(GoalState::Active)));
     assert!(!on.task.needs_owner);
-    let (_, done) = after(&file, line("a", "x", Some(GoalState::Done)));
-    assert!(!done.task.needs_owner);
+    let (_, closed) = after(&file, done("a", "x"));
+    assert!(!closed.task.needs_owner);
 }
 
 #[test]
@@ -152,6 +160,39 @@ fn refusals_name_the_reason() {
     assert_eq!(code(line("a", "", Some(GoalState::Open))), "empty_text");
     assert_eq!(code(line("a", "x y", None)), "invalid_task_id");
     assert_eq!(code(filed("a", "x", Some(&"y".repeat(65)))), "invalid_areas");
+}
+
+#[test]
+fn an_item_is_closed_only_with_a_proof_given_at_that_moment() {
+    let (file, _) = after("", TaskLine {
+        id: "x".into(),
+        ..filed("a", "one", None)
+    });
+    let mut looking = line("a", "x", Some(GoalState::Active));
+    looking.goal.note = Some("looking".into());
+    let (file, _) = after(&file, looking);
+    for note in [None, Some("  ".to_string())] {
+        let mut bare = line("a", "x", Some(GoalState::Done));
+        bare.goal.note = note;
+        let refused = decide_task(&fold(&file), "t", bare, &CLOCK);
+        assert_eq!(refused.unwrap_err(), "proof_required_in_note");
+    }
+    let (file, _) = after(&file, done("a", "x"));
+    let again = after(&file, line("a", "x", Some(GoalState::Done))).1;
+    assert_eq!(again.line, None, "closed already");
+    let dropped = after(&file, line("a", "x", Some(GoalState::Cancelled))).1;
+    assert_eq!(dropped.task.goal.state, GoalState::Cancelled);
+}
+
+#[test]
+fn the_longest_item_still_wakes_its_member() {
+    let mut long = filed("chat", &"ж".repeat(MAX_TEXT_BYTES / 2), None);
+    long.goal.check = Some("ж".repeat(MAX_TEXT_BYTES / 2));
+    let (file, new) = after(TEAM, long);
+    assert_eq!(new.asked.as_deref(), Some("dot"));
+    let channel = fold(&file);
+    assert!(channel.posts[0].text.contains("goal_list"), "where the rest is");
+    assert_eq!(channel.tasks[&new.task.id].goal.text.len(), MAX_TEXT_BYTES);
 }
 
 #[test]

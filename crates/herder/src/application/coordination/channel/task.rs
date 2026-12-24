@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 pub const ANY_AREA: &str = "*";
 pub const MAX_AREAS: usize = 32;
 const MAX_AREA_BYTES: usize = 64;
+/// How much of an item's text and check a letter repeats.
+const MAX_QUOTED_BYTES: usize = 4096;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -149,11 +151,12 @@ pub fn member_for(channel: &Channel, area: Option<&str>) -> Option<String> {
     area.and_then(has).or_else(|| has(ANY_AREA))
 }
 
-/// Who works on it now; taking it away needs an explicit `assignee`.
+/// Who works on it now; taking it away or freeing it needs an explicit `assignee`.
 fn held_by<'a>(current: Option<&'a Task>, line: &TaskLine) -> Option<&'a str> {
     let task = current?;
     let working = matches!(task.goal.state, GoalState::Active | GoalState::Blocked);
-    let taking = line.goal.state == Some(GoalState::Active) && line.assignee.is_none();
+    let moves = matches!(line.goal.state, Some(GoalState::Active | GoalState::Open));
+    let taking = moves && line.assignee.is_none();
     task.assignee
         .as_deref()
         .filter(|holder| working && taking && *holder != line.goal.from)
@@ -176,16 +179,32 @@ pub struct Clock<'a> {
     pub new_id: &'a str,
 }
 
+/// Closing needs the proof in the same call: an older note tells of the work
+/// on the way, not of its end.
+fn lacks_proof(current: Option<&Task>, line: &TaskLine) -> bool {
+    let closed = current.is_some_and(|task| task.goal.state == GoalState::Done);
+    line.goal.state == Some(GoalState::Done) && !closed && given(&line.goal.note).is_none()
+}
+
+/// The start of a text that may be too long for a letter.
+fn start_of(text: &str) -> String {
+    let end = text.floor_char_boundary(MAX_QUOTED_BYTES);
+    if end == text.len() {
+        return text.into();
+    }
+    format!("{}… (the rest is in goal_list)", &text[..end])
+}
+
 fn letter(topic: &str, task: &Task, to: &str) -> String {
     let check = task
         .goal
         .check
         .as_ref()
-        .map_or(String::new(), |check| format!("\nDone when: {check}"));
+        .map_or(String::new(), |check| format!("\nDone when: {}", start_of(check)));
     format!(
         "Shared list \"{topic}\", item {id} is for you:\n{text}{check}\n\nTake it: goal_set {{\"topic\":\"{topic}\",\"me\":\"{to}\",\"id\":\"{id}\",\"state\":\"active\"}}. Then keep todos up to date there, and close it with state done and the proof in note. Cannot take it: state open, and the reason in note.",
         id = task.id,
-        text = task.goal.text,
+        text = start_of(&task.goal.text),
     )
 }
 
@@ -218,6 +237,9 @@ pub fn decide_task(
         && let Some(answer) = unchanged(holder)
     {
         return Ok(answer);
+    }
+    if current.is_some() && lacks_proof(current, &line) {
+        return Err("proof_required_in_note");
     }
     let from = line.goal.from.clone();
     let mut next = next_task(current, line.clone()).ok_or("task_not_found")?;

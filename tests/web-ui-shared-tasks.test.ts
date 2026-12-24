@@ -26,6 +26,11 @@ describe("shared tasks", () => {
     for (const text of ["Не звонит", "dot", "UserIO", "Мост найден", "Осталось пунктов: 2", "Не прочитать темы: game"]) expect(html).toContain(text);
     expect(render([])).toContain("закинь в roadmap");
   });
+  it("does not claim the list is empty when a topic was not read", () => {
+    const html = render([], ["roadmap"]);
+    expect(html).not.toContain("Дел нет");
+    expect(html).toContain("В прочитанных темах дел нет");
+  });
   it("fails loudly when the server refuses", async () => {
     await expect(readSharedTasks((async () => new Response("", { status: 503 })) as typeof fetch)).rejects.toThrow("shared_tasks_503");
   });

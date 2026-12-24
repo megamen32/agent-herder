@@ -433,7 +433,7 @@ export function SharedTasksList({ answer }: { answer: SharedTasksAnswer }) {
   const groups = groupTasks(answer.tasks);
   return <>
     {answer.failed.length > 0 && <p className="unfinished-degraded" role="status">Не прочитать темы: {answer.failed.join(", ")}.</p>}
-    {groups.length === 0 && <p className="unfinished-empty">Дел нет. Напиши в любом чате «закинь в roadmap: …».</p>}
+    {groups.length === 0 && <p className="unfinished-empty">{answer.failed.length > 0 ? "В прочитанных темах дел нет." : "Дел нет."} Напиши в любом чате «закинь в roadmap: …».</p>}
     {groups.map(({ group, tasks }) => <section key={group}>
       <h2 className="shared-task-group">{group} <small>{tasks.length}</small></h2>
       <ul className="unfinished-list">{tasks.map((task) => <TaskRow key={`${task.topic}/${task.id}`} task={task} />)}</ul>
