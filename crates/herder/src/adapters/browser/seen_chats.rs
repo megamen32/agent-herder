@@ -98,10 +98,21 @@ pub(super) fn list_for_test(config: &Config, id: &str) {
     save(config, &Chats::from([(id.to_owned(), Seen::default())])).unwrap();
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Walk {
     since: u64,
     afresh: Instant,
     asked: Instant,
+}
+
+/// Pure: the walk of a look at `now`; `None` while the last look is recent.
+fn next_walk(last: Option<Walk>, now: Instant) -> Option<Walk> {
+    match last {
+        None => Some(Walk { since: 0, afresh: now, asked: now }),
+        Some(walk) if now.duration_since(walk.asked) < PAUSE => None,
+        Some(walk) if now.duration_since(walk.afresh) >= AFRESH => Some(Walk { since: 0, afresh: now, asked: now }),
+        Some(walk) => Some(Walk { asked: now, ..walk }),
+    }
 }
 
 /// Take in what the pages of this browser listed since the last look, and name everything known. No request to the site,
@@ -114,14 +125,8 @@ pub(super) async fn refresh(config: &Config) -> Chats {
     let walks = WALKS.get_or_init(Default::default);
     let since = {
         let mut walks = walks.lock().unwrap_or_else(|e| e.into_inner());
-        let walk = walks.entry(key.clone()).or_insert(Walk { since: 0, afresh: now, asked: now - PAUSE });
-        if now.duration_since(walk.asked) < PAUSE {
-            return before;
-        }
-        walk.asked = now;
-        if now.duration_since(walk.afresh) >= AFRESH {
-            (walk.since, walk.afresh) = (0, now);
-        }
+        let Some(walk) = next_walk(walks.get(&key).copied(), now) else { return before };
+        walks.insert(key.clone(), walk);
         walk.since
     };
     let Some((events, next)) = page::named_events(mcp, browser, "chats", since, RING_PAGE, RING_PAGES).await else { return before };
@@ -176,6 +181,21 @@ mod tests {
             assert_eq!(parse(&event(json!([row.clone()]))), expected.into_iter().collect::<Vec<_>>(), "{row}");
         }
         assert!(parse(&json!({"data": null})).is_empty());
+    }
+
+    #[test]
+    fn table_when_the_ring_is_looked_at_and_from_where() {
+        let start = Instant::now();
+        let last = Walk { since: 7, afresh: start, asked: start };
+        let millisecond = Duration::from_millis(1);
+        for (name, last, now, expected) in [
+            ("first look", None, start, Some(Walk { since: 0, afresh: start, asked: start })),
+            ("too soon", Some(last), start + PAUSE - millisecond, None),
+            ("goes on from the cursor", Some(last), start + PAUSE, Some(Walk { asked: start + PAUSE, ..last })),
+            ("a restarted bridge is read from its start", Some(last), start + AFRESH, Some(Walk { since: 0, afresh: start + AFRESH, asked: start + AFRESH })),
+        ] {
+            assert_eq!(next_walk(last, now), expected, "{name}");
+        }
     }
 
     #[test]
