@@ -12,6 +12,8 @@ pub enum ReadFailure {
     Unsupported,
     Initialization,
     Remote,
+    /// The runner of the owner named why the call was unavailable (`browser::cause`).
+    Why(&'static str),
     Identity,
     Missing,
     RateLimited(Option<u64>),
@@ -88,6 +90,7 @@ impl ReadFailure {
                 match code { "draft_stale" => "draft_stale", "no_mounted_tab" => "no_mounted_tab", _ => "local_read_pause" },
                 error["data"]["retry_after_ms"].as_u64(),
             ),
+            Some(code) if crate::adapters::browser::cause::known(code).is_some() => Self::Why(crate::adapters::browser::cause::known(code).unwrap_or("remote_error")),
             Some("identity_mismatch") => Self::Identity,
             Some("not_found") => Self::Missing,
             _ => Self::Remote,
@@ -104,6 +107,7 @@ impl ReadFailure {
             Self::Unsupported => ("adapter", "unsupported", None),
             Self::Initialization => ("adapter", "initialization_failed", None),
             Self::Remote => ("adapter", "remote_error", None),
+            Self::Why(cause) => ("adapter", cause, None),
             Self::Identity => ("provider", "identity_mismatch", None),
             Self::Missing => ("provider", "not_found", None),
             Self::RateLimited(ms) => ("provider", "rate_limited", ms),
@@ -154,4 +158,13 @@ fn an_own_pause_keeps_its_code_and_its_wait_and_is_not_a_rate_limit() {
         assert_eq!((d["error"].as_str(), d["retry_after_ms"].as_u64(), d["code"].as_str()), (Some(code), Some(ms), Some("source_unavailable")));
     }
     assert!(matches!(ReadFailure::remote(&json!({"data": {"error": "rate_limited", "retry_after_ms": 850}})), ReadFailure::RateLimited(Some(850))));
+}
+
+#[test]
+fn a_cause_the_runner_named_is_shown_and_any_other_text_is_not() {
+    let named = ReadFailure::remote(&json!({"code": -32000, "data": {"error": "draft_limit"}}));
+    assert_eq!(named, ReadFailure::Why("draft_limit"));
+    assert_eq!(named.diagnostic("o")["error"], "draft_limit");
+    assert_eq!(ReadFailure::remote(&json!({"data": {"error": "private text"}})), ReadFailure::Remote);
+    assert_eq!(ReadFailure::remote(&json!({"data": {"error": "runner_busy_with_a_write"}})).diagnostic("o")["stage"], "adapter");
 }

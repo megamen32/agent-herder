@@ -2,7 +2,7 @@
 
 pub mod answer_events; #[cfg(test)] mod read_overlay_test; pub mod answer_ready; pub mod dots; pub mod network_events;
 pub mod answer_ready_edge; pub mod unfinished; pub mod autopilot_commands; pub mod autopilot_loop; pub mod autopilot_review; pub mod autopilot_turn;
-mod handoff; mod native; mod old_copy; pub(crate) use native::diag_emit; pub mod passive; pub use handoff::{Handoff, HandoffClick, MAX_KEY, classify, printable};
+mod handoff; mod native; mod old_copy; pub(crate) mod reload; pub(crate) use native::diag_emit; pub mod passive; pub use handoff::{Handoff, HandoffClick, MAX_KEY, classify, printable};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

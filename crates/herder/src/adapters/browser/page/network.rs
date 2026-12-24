@@ -452,7 +452,10 @@ impl PageConnection {
             return;
         }
         let _ = self.evaluate("window.__herderBoot = true").await;
-        let _ = self.evaluate("location.reload()").await;
+        if !self.reload_guarded().await {
+            crate::adapters::chatgpt::diag_emit("chatgpt network script not loaded in: the page is reading an answer stream");
+            return;
+        }
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
         while std::time::Instant::now() < deadline {
             // `false` only while the old document is still there.
@@ -480,6 +483,15 @@ impl PageConnection {
             Some((events, _)) => ready_since(&events, since_ms),
             None => false,
         }
+    }
+
+    /// The page loads again unless its script reads an answer stream (see `chatgpt::reload`); `false`: nothing was done.
+    pub(in crate::adapters::browser) async fn reload_guarded(&mut self) -> bool {
+        use crate::adapters::chatgpt::reload;
+        let open = self.evaluate(reload::STREAMS_JS).await.ok().and_then(|value| value.as_u64());
+        if !reload::allowed(open) { return false; }
+        let _ = self.evaluate(reload::RELOAD_JS).await;
+        true
     }
 
     /// Delete our network scripts of tabs that are gone (best effort, at most one sweep a quarter of an hour per
