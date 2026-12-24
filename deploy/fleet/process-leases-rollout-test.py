@@ -836,13 +836,13 @@ class ComponentAncestry(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "provenance is unknown"):
             rollout.component_guard(self.repo / ".git", self.before, self.after)
 
-    def adapter_transition(self, previous_zcode):
+    def adapter_transition(self, previous_codex):
         module = load("migration_ancestry_fixtures", "process-leases-adapters-test.py")
         fixture = module.AdapterMigrationContracts()
         fixture.setUp()
         self.addCleanup(fixture.doCleanups)
         fixture.base["component_provenance"].update(core_source_commit=self.core,
-            opencode_source_commit=self.core, zcode_source_commit=previous_zcode, codex_source_commit=self.core)
+            opencode_source_commit=self.core, zcode_source_commit=self.core, codex_source_commit=previous_codex)
         fixture.base_manifest.write_bytes(candidate.encoded(fixture.base))
         fixture.selection["manifest_sha256"] = candidate.digest(fixture.base_manifest)
         fixture.selector.write_bytes(candidate.encoded(fixture.selection))
@@ -850,14 +850,14 @@ class ComponentAncestry(unittest.TestCase):
         fixture.manifest["process_leases_build"]["source_commit"] = self.new
         fixture.manifest["component_provenance"].update(core_source_commit=self.new,
             process_worker_source_commit=self.new, process_config_source_commit=self.new,
-            opencode_source_commit=self.new, zcode_source_commit=self.new, codex_source_commit=self.new)
+            opencode_source_commit=self.new, zcode_source_commit=self.core, codex_source_commit=self.new)
         fixture.migration.update(source_commit=self.new,
             base_manifest_sha256=candidate.digest(fixture.base_manifest),
             base_selector_sha256=candidate.digest(fixture.selector))
         fixture.migration["build"]["source_commit"] = self.new
         for kind, item in fixture.migration["adapters"].items():
             item["source_commit"] = self.new
-            item["previous_source_commit"] = previous_zcode if kind == "zcode" else self.core
+            item["previous_source_commit"] = previous_codex if kind == "codex" else self.core
         fixture.reseal()
         fixture.check()
         return fixture.base, fixture.manifest
@@ -866,8 +866,8 @@ class ComponentAncestry(unittest.TestCase):
         before, after = self.adapter_transition(self.core)
         checked = rollout.component_guard(self.repo / ".git", before, after)
         adapters = {item["component"]: item for item in checked if item["component"].startswith("adapter:")}
-        self.assertEqual(set(adapters), {"adapter:opencode", "adapter:zcode", "adapter:codex"})
-        self.assertEqual(adapters["adapter:zcode"]["previous_source"], self.core)
+        self.assertEqual(set(adapters), {"adapter:opencode", "adapter:codex"})
+        self.assertEqual(adapters["adapter:codex"]["previous_source"], self.core)
 
     def test_typed_migration_cannot_discard_newer_installed_adapter_commits(self):
         before, after = self.adapter_transition(self.adapter)
