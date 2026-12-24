@@ -5,9 +5,11 @@ from pathlib import Path
 import shutil
 import subprocess
 import time
+import uuid
 
 HERE = Path(__file__).resolve().parent
-BROWSER_ID = "fixture-browser"
+# Its own for every run: herder keeps the chats it holds open in one file per browser of the machine (tab_pins).
+BROWSER_ID = f"fixture-{uuid.uuid4()}"
 CHATGPT = "chatgpt-maha-srv"
 OPENCODE = "opencode-local"
 
@@ -29,6 +31,7 @@ class World:
         self.dir = private_dir(root / "world")
         self.log = open(root / "world.err", "w")
         self.process = subprocess.Popen([shutil.which("node"), str(HERE / "world.mjs"), str(self.dir)],
+                                        env={**os.environ, "BROWSER_ID": BROWSER_ID},
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log, text=True)
         self.ready = json.loads(self.process.stdout.readline())
 

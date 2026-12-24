@@ -11,7 +11,8 @@ N is the number of messages sent so far when the fault starts: the page script g
 or loses the start of every turn (--drop-start), the page's query cache stops (--stale), the site cuts the answer streams (--cut), or another program holds every tab for SECONDS (--busy).
 --close-work closes the tab of the working chat once, --net-error closes the tab of
 the summarizer and makes the next page load fail once. --full starts the
-chain in a browser with as many tabs as herder allows, where the working chat is the only tab of herder itself.
+chain in a browser with as many tabs as herder allows, where only the working
+chat and one finished chat are tabs of herder: it must close the finished one to make room.
 """
 import argparse
 from contextlib import ExitStack
@@ -182,7 +183,7 @@ def run(stack, bins, args):
     chats = [send["chat"] for send in world.rows("send")]
     parent, worker = chats[2], chats[3]
     if args.full:
-        world.ask({"only": worker})
+        world.ask({"only": [worker, parent]})
         say("tabs", world.ask({"fill": 20}))
     until, settled, seen, held = time.monotonic() + args.limit, None, 0, {}
     while time.monotonic() < until and (settled is None or time.monotonic() < settled):
