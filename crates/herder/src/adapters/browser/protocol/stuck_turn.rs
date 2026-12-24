@@ -142,7 +142,8 @@ pub(super) async fn settle(config: &Config, params: &Value, chat: Option<&str>, 
         },
     };
     let last = rows.as_array().and_then(|rows| rows.last()).and_then(|row| row["id"].as_str()).unwrap_or_default();
-    if ended_by_rows(&rows, &prompt) && quiet(&rows, now) && !answered_before(&items, chat, at, last) {
+    // Events the bridge dropped (`lost`) are looked at early on purpose: the half-minute of quiet is for a turn that only went silent.
+    if ended_by_rows(&rows, &prompt) && (lost || quiet(&rows, now)) && !answered_before(&items, chat, at, last) {
         crate::adapters::chatgpt::diag_emit("chatgpt stuck turn settled by one page read: the answer was there, the end was lost");
         let answer = rows.as_array().and_then(|rows| rows.last()).and_then(|row| row["id"].as_str()).unwrap_or_default();
         super::super::page::settled::record(chat, at, now, answer);
