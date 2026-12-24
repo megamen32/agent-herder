@@ -1,5 +1,17 @@
 use super::*;
 
+const ENTRY: Duration = Duration::from_secs(12);
+/// One failed load is repeated at once, the next ones after this pause, so a load on its way is not cut off.
+const ENTER_AGAIN: Duration = Duration::from_secs(3);
+const ENTER_AGAIN_TIMES: u32 = 3;
+
+/// Pure: whether the tab shows Chrome's error page and its load is to be repeated now.
+fn enter_again(href: Option<&str>, times: u32, since: Option<Duration>) -> bool {
+    href.is_some_and(|href| href.starts_with("chrome-error://"))
+        && times < ENTER_AGAIN_TIMES
+        && since.is_none_or(|since| since >= ENTER_AGAIN)
+}
+
 impl PageConnection {
     pub(crate) async fn location(&mut self) -> Result<Value, CdpError> {
         match self {
@@ -25,6 +37,28 @@ impl PageConnection {
             Self::Direct(connection) => connection.evaluate("location.href").await,
             _ => Ok(self.location().await?["href"].clone()),
         }
+    }
+
+    /// Wait until a tab that was sent to `url` is there. A load that failed leaves Chrome's own error page, which
+    /// never goes away by itself: the tab is sent to `url` again.
+    pub(super) async fn wait_for_entry(&mut self, origin: &str, url: &str) -> Result<bool, CdpError> {
+        let deadline = Instant::now() + ENTRY;
+        let mut entered = None;
+        let mut again = 0;
+        while Instant::now() < deadline {
+            match self.location().await {
+                Ok(value) if value["origin"].as_str() == Some(origin) => return Ok(true),
+                Ok(value) if enter_again(value["href"].as_str(), again, entered.map(|at: Instant| at.elapsed())) => {
+                    crate::adapters::chatgpt::diag_emit("chatgpt tab shows a network error; entered again");
+                    self.enter(url).await;
+                    again += 1;
+                    entered = Some(Instant::now());
+                }
+                Ok(_) | Err(CdpError::Protocol) => tokio::time::sleep(Duration::from_millis(200)).await,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(false)
     }
 
     pub(crate) async fn wait_for_origin(&mut self, origin: &str) -> Result<bool, CdpError> {
@@ -105,6 +139,28 @@ impl PageConnection {
                     })
                     .collect()
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn table_only_an_error_page_is_entered_again_and_not_more_often_than_the_pause() {
+        let error = Some("chrome-error://chromewebdata/");
+        let after = |ms| Some(Duration::from_millis(ms));
+        for (href, times, since, expected) in [
+            (error, 0, None, true),
+            (error, 1, after(2_999), false),
+            (error, 1, after(3_000), true),
+            (error, 3, after(9_000), false),
+            (Some("about:blank"), 0, None, false),
+            (Some("https://chatgpt.com/"), 0, None, false),
+            (None, 0, None, false),
+        ] {
+            assert_eq!(enter_again(href, times, since), expected, "{href:?} {times} {since:?}");
         }
     }
 }

@@ -3,10 +3,13 @@
 // process reaches the same bridge through proxy.mjs, so they share tabs, leases and events as in production.
 // Usage: node world.mjs <state dir>. Flag files in the state dir: drop-events (the end of a turn is lost),
 // drop-start (the start of a turn is lost: the chat and the prompt),
+// net-error (the next page of the site does not load, once: Chrome shows its own error page),
 // drop-notice (and the bridge says that it dropped events),
 // stale (the page's query cache no longer gets new turns), cut / cut-half (the site cuts the stream of an answer after
 // its last line or in the middle, and nothing names the end of the turn), busy (tab ids another program holds). stdin: {"tab":103,"js":"..."} evaluates in a tab,
-// {"open":url} opens a tab nobody leases, {"close":103} closes one,
+// {"open":url} opens a tab nobody leases, {"close":103} closes one, {"close_chat":id} the tabs of a chat, {"only":id} every other tab,
+// {"fill":20} opens
+// old chats until the browser has that many tabs,
 // {"lease_over":103} the script of the tab belongs to a lease that is over (another process read the chat).
 // README.md describes the chain run.
 import { execFileSync } from "node:child_process";
@@ -117,7 +120,7 @@ const requests = {};
 async function serve(q, s) {
   const { pathname: p } = new URL(q.url, "https://chatgpt.com"); requests[p.replace(/[0-9a-f-]{36}/, ":id")] = (requests[p.replace(/[0-9a-f-]{36}/, ":id")] ?? 0) + 1;
   const json = (b, c = 200) => s.writeHead(c, { "content-type": "application/json", "cache-control": "no-store" }).end(JSON.stringify(b));
-  if (q.method === "GET" && (p === "/" || p.startsWith("/c/"))) { log("document", { p }); return s.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" }).end(render(p === "/" ? null : p.slice(3))); }
+  if (q.method === "GET" && (p === "/" || p.startsWith("/c/"))) { if (flag("net-error")) { rmSync(join(dir, "net-error"), { force: true }); log("net-error", { p }); return q.socket.end("HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n"); /* Chrome repeats a dropped connection by itself */ } log("document", { p }); return s.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" }).end(render(p === "/" ? null : p.slice(3))); }
   if (p === "/chat") return s.writeHead(302, { location: "/" }).end();
   if (p === "/favicon.ico") return s.writeHead(204).end();
   if (p === "/api/auth/session") { log("own-request", { p }); return json({ account: { id: account }, user: { id: user }, accessToken: "local" }); }
@@ -156,7 +159,7 @@ const cert = execFileSync("openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt
 const web = https({ cert, key: readFileSync(key) }, (q, s) => serve(q, s).catch(e => { log("serve-error", { e: String(e.stack) }); try { s.writeHead(500).end(); } catch {} }));
 await new Promise(r => web.listen(0, "127.0.0.1", r));
 const spki = createHash("sha256").update(new X509Certificate(cert).publicKey.export({ type: "spki", format: "der" })).digest("base64");
-const browser = await chromium.launch({ executablePath: process.env.HERDER_FIXTURE_CHROMIUM || undefined, channel: process.env.HERDER_FIXTURE_CHROMIUM ? undefined : "chromium", headless: true, args: ["--no-sandbox", "--no-proxy-server", "--host-resolver-rules=MAP chatgpt.com:443 127.0.0.1:" + web.address().port + ", MAP * ~NOTFOUND", "--ignore-certificate-errors-spki-list=" + spki] });
+const browser = await chromium.launch({ executablePath: process.env.HERDER_FIXTURE_CHROMIUM || undefined, channel: process.env.HERDER_FIXTURE_CHROMIUM ? undefined : "chromium", headless: true, args: ["--no-sandbox", "--disable-auto-reload", "--no-proxy-server", "--host-resolver-rules=MAP chatgpt.com:443 127.0.0.1:" + web.address().port + ", MAP * ~NOTFOUND", "--ignore-certificate-errors-spki-list=" + spki] });
 const context = await browser.newContext();
 // ---- the bridge
 const tabs = new Map(); // tabId -> {page, cdp, lease, fence}
@@ -253,6 +256,9 @@ const bridge = net(socket => {
 createInterface({ input: process.stdin }).on("line", async l => { const m = JSON.parse(l);
   if (m.open) { const t = await addTab(await context.newPage()); await t.page.goto(m.open); return console.log(JSON.stringify(t.id)); } // a tab somebody else opened
   if (m.lease_over) { const own = scripts.get(`herder-chatgpt-network-${m.lease_over}`); own.scope.leaseId = "over"; tabs.get(m.lease_over).lease = null; return console.log("true"); }
+  if (m.close_chat) { const own = [...tabs.values()].filter(t => t.page.url().endsWith("/c/" + m.close_chat)); for (const t of own) await t.page.close(); return console.log(own.length); }
+  if (m.only) { for (const t of [...tabs.values()]) if (!t.page.url().endsWith("/c/" + m.only)) await t.page.close(); return console.log("true"); }
+  if (m.fill) { while (tabs.size < m.fill) { const t = await addTab(await context.newPage()); await t.page.goto("https://chatgpt.com/c/" + randomUUID()); } return console.log(tabs.size); }
   if (m.close) { await tabs.get(m.close).page.close(); return console.log("true"); }
   const t = tabs.get(m.tab); console.log(JSON.stringify((await t.page.evaluate(m.js).catch(e => String(e))) ?? null)); });
 const sock = join(dir, "bridge.sock"); rmSync(sock, { force: true });

@@ -53,20 +53,34 @@ pub(super) fn take(owner: &str) -> Option<Page> {
     SLOT.lock().unwrap_or_else(|e| e.into_inner()).take(owner)
 }
 
-/// Keep a tab that read fine for the next read; close it when the slot is busy or after `IDLE`.
-pub(super) async fn keep(owner: &str, page: Page) {
+/// The tab of a chat a caller works through (`tab_pins`) stays open on it; any other reading tab is closed.
+async fn let_go(owner: &str, chat: &str, page: Page) {
+    if held(owner, chat) { page.release().await } else { page.close_created().await }
+}
+
+fn held(owner: &str, chat: &str) -> bool {
+    super::super::super::tab_pins::current(owner, chrono::Utc::now().timestamp_millis().max(0) as u64).contains(chat)
+}
+
+/// Keep a tab that read fine for the next read; let it go when the slot is busy or after `IDLE`. The tab of a held
+/// chat is let go at once: the next read would take it to another chat.
+pub(super) async fn keep(owner: &str, chat: &str, page: Page) {
+    if held(owner, chat) {
+        return page.release().await;
+    }
     let stored = SLOT.lock().unwrap_or_else(|e| e.into_inner()).put(owner, page);
     match stored {
         Ok(generation) => {
+            let (owner, chat) = (owner.to_owned(), chat.to_owned());
             tokio::spawn(async move {
                 tokio::time::sleep(IDLE).await;
                 let page = SLOT.lock().unwrap_or_else(|e| e.into_inner()).expire(generation);
                 if let Some(page) = page {
-                    page.close_created().await;
+                    let_go(&owner, &chat, page).await;
                 }
             });
         }
-        Err(page) => page.close_created().await,
+        Err(page) => let_go(owner, chat, page).await,
     }
 }
 

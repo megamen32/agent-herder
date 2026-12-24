@@ -177,7 +177,16 @@ impl Sessions {
         Self::with_anchor(config, anchor)
     }
 
-    // Only an explicit create can replace a vanished anchor. No draft or input exists yet.
+    /// A send may replace a vanished anchor too (somebody closed that tab): without it every later send of the runner
+    /// is refused. Not while the anchor holds a reserved draft: that draft is lost with its tab.
+    pub(super) async fn verify_send_anchor(&mut self, config: &Config) -> Result<(), RpcError> {
+        if matches!(self.anchor_slot, Slot::Reserved(_)) {
+            return self.anchor.verify_scope(config).await;
+        }
+        self.verify_create_anchor(config).await
+    }
+
+    // Only an explicit create or send can replace a vanished anchor. No draft or input exists yet.
     pub(super) async fn verify_create_anchor(&mut self, config: &Config) -> Result<(), RpcError> {
         if let Page::ChatGpt(page) = &mut self.anchor
             && config.bezbrowser.is_some()

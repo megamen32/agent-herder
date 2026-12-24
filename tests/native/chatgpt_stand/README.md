@@ -19,7 +19,8 @@
 `chatgpt_old_tab_smoke.py` (в CI): вопрос доходит и ответ виден, хотя скрипт вкладки сохранён на закончившуюся аренду.
 
 `chatgpt_chain_stand.py` (около 10 минут, вручную перед выкатом): вся цепочка `/autopilot` до «ГОТОВО» и одного
-отчёта. Поломки: `--drop-events N`, `--drop-start N`, `--stale N`, `--cut N`, `--busy N:СЕКУНДЫ`. Бинари собирать вне `/tmp`:
+отчёта. Поломки: `--drop-events N`, `--drop-start N`, `--stale N`, `--cut N`, `--busy N:СЕКУНДЫ`,
+`--close-work N` (закрыта вкладка рабочего чата), `--net-error N` (закрыта вкладка сводчика, новая один раз не загрузилась), `--full` (браузер полон). Бинари собирать вне `/tmp`:
 
     T=$HOME/herder-core
     cargo build --manifest-path crates/herder/Cargo.toml --bin herder_native_stdio --bin herder-browser --target-dir $T

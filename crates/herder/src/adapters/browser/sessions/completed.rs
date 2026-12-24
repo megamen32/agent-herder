@@ -361,7 +361,7 @@ async fn with_opened_tab<T: Send + 'static>(
         return Err(RpcError::Paused("local_read_pause", wait));
     }
     let remote = remote.to_owned();
-    let chat = remote.clone();
+    let (chat, shown) = (remote.clone(), remote.clone());
     // Where a tab created for this read enters (the chat itself), and the provider, for the closure that outlives `config`.
     let landing = format!("{}{}", config.provider.origin(), crate::adapters::chatgpt::dots::path(&remote));
     let provider = config.provider;
@@ -422,7 +422,7 @@ async fn with_opened_tab<T: Send + 'static>(
         move |page| Box::pin(async move {
             // A tab that read fine stays for the next read; a failed one is closed.
             match (read_fine.load(Ordering::SeqCst), owner) {
-                (true, Some(owner)) => read_tab::keep(&owner, page).await,
+                (true, Some(owner)) => read_tab::keep(&owner, &shown, page).await,
                 _ => page.close_created().await,
             }
         }),

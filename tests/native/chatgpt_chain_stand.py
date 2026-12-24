@@ -5,10 +5,13 @@ A chat asks for three steps, one per answer. The autopilot finds it, asks the su
 (two more chats), sends «продолжай» and reports to the parent chat once. The minute sweep is real, so a run
 takes about ten minutes: this is a manual run before a rollout, not a CI job.
 
-    chatgpt_chain_stand.py --bin-dir <dir> --output <fresh dir> [--drop-events N] [--drop-start N] [--stale N] [--cut N] [--busy N:SECONDS]
+    chatgpt_chain_stand.py --bin-dir <dir> --output <fresh dir> [--drop-events N] [--drop-start N] [--stale N] [--cut N] [--busy N:SECONDS] [--close-work N] [--net-error N] [--full]
 
 N is the number of messages sent so far when the fault starts: the page script goes silent (--drop-events)
 or loses the start of every turn (--drop-start), the page's query cache stops (--stale), the site cuts the answer streams (--cut), or another program holds every tab for SECONDS (--busy).
+--close-work closes the tab of the working chat once, --net-error closes the tab of
+the summarizer and makes the next page load fail once. --full starts the
+chain in a browser with as many tabs as herder allows, where the working chat is the only tab of herder itself.
 """
 import argparse
 from contextlib import ExitStack
@@ -124,8 +127,8 @@ def baseline_done(herder):
     return any("paused" not in json.dumps(run["result"]) for run in runs)
 
 
-def faults(args, world, sent, held):
-    """Starts each fault once its number of sends is reached; ends the busy one after its time."""
+def faults(args, world, sent, held, worker):
+    """Starts each fault once its number of sends is reached; ends the ones that last a while."""
     if args.drop_events is not None and sent >= args.drop_events:
         world.flag("drop-events")
     if args.drop_start is not None and sent >= args.drop_start:
@@ -138,6 +141,13 @@ def faults(args, world, sent, held):
         held.setdefault("since", time.monotonic())
         over = time.monotonic() - held["since"] > float(args.busy.split(":")[1])
         world.flag("busy", " ".join(str(tab) for tab in range(100, 130)), on=not over)
+
+
+    if args.close_work is not None and sent >= args.close_work and not held.get("closed"):
+        held["closed"] = world.ask({"close_chat": worker})
+    if args.net_error is not None and sent >= args.net_error and "net" not in held:
+        held["net"] = world.ask({"close_chat": world.rows("send")[0]["chat"]})
+        world.flag("net-error")
 
 
 def run(stack, bins, args):
@@ -171,13 +181,16 @@ def run(stack, bins, args):
     herder.create("chain", TASK)
     chats = [send["chat"] for send in world.rows("send")]
     parent, worker = chats[2], chats[3]
+    if args.full:
+        world.ask({"only": worker})
+        say("tabs", world.ask({"fill": 20}))
     until, settled, seen, held = time.monotonic() + args.limit, None, 0, {}
     while time.monotonic() < until and (settled is None or time.monotonic() < settled):
         sends = world.rows("send")
         for send in sends[seen:]:
             say(send["chat"][:8], send["text"][:80].replace("\n", " "), "=>", send["reply"][:60].replace("\n", " "))
         seen = len(sends)
-        faults(args, world, seen, held)
+        faults(args, world, seen, held, worker)
         if settled is None and not verdict(sends, worker, parent):
             settled = time.monotonic() + args.after
         time.sleep(1)
@@ -195,6 +208,9 @@ def main():
     parser.add_argument("--stale", type=int)
     parser.add_argument("--cut", type=int)
     parser.add_argument("--busy", metavar="N:SECONDS")
+    parser.add_argument("--close-work", type=int)
+    parser.add_argument("--net-error", type=int)
+    parser.add_argument("--full", action="store_true")
     parser.add_argument("--limit", type=float, default=1800, help="seconds for the whole chain")
     parser.add_argument("--after", type=float, default=150, help="seconds to watch for a second report")
     args = parser.parse_args()

@@ -154,11 +154,14 @@ impl PageConnection {
             identity,
         };
         let ready = if created {
-            if origin == "https://chatgpt.com" {
+            let ready = if origin == "https://chatgpt.com" {
                 let landing = LANDING.try_with(|url| url.clone()).ok().filter(|url| url.starts_with(origin));
-                connection.enter_with_script(&landing.unwrap_or_else(|| entry_url(origin))).await;
-            }
-            let ready = connection.wait_for_origin(origin).await;
+                let url = landing.unwrap_or_else(|| entry_url(origin));
+                connection.enter_with_script(&url).await;
+                connection.wait_for_entry(origin, &url).await
+            } else {
+                connection.wait_for_origin(origin).await
+            };
             if matches!(ready, Ok(true)) && entry_url(origin) != format!("{origin}/") {
                 connection.wait_for_root().await;
             }
