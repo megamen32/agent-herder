@@ -73,11 +73,13 @@ impl ChatGptReader {
 
     /// The page loads its chat again, unless its script reads an answer stream (see `reload`): `false` then, nothing was done.
     /// The reload destroys the evaluation context; an error here is expected and says nothing.
-    pub(crate) async fn reload_page(&mut self) -> bool {
-        if !super::super::reload::allowed(self.network_streams_open().await) {
-            super::diag::emit("chatgpt page not loaded again: it is reading an answer stream");
+    pub(crate) async fn reload_page(&mut self, why: &'static str) -> bool {
+        let streams = self.network_streams_open().await;
+        if !super::super::reload::allowed(streams) {
+            super::diag::emit(&format!("chatgpt page not loaded again ({why}): it is reading an answer stream"));
             return false;
         }
+        super::diag::emit(&format!("chatgpt page loaded again ({why}) streams={streams:?}"));
         let _ = self.cdp.evaluate(super::super::reload::RELOAD_JS).await;
         true
     }
@@ -87,7 +89,7 @@ impl ChatGptReader {
         if !self.cdp.is_bezbrowser() {
             return Err(first);
         }
-        if !self.reload_page().await {
+        if !self.reload_page("baseline after a page without data").await {
             return Err(first);
         }
         for pause in AFTER_RELOAD_MS {

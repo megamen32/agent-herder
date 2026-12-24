@@ -11,14 +11,14 @@ const PRO_SSE = await readFile(new URL('../tests/fixtures/chatgpt-stream/pro_tur
 const CHAT = '6b2b8c27-fab0-83e8-84e9-782dd4d8bd0c';
 
 // The script in a fake page: the events it emits, and the pure functions it exposes.
-function load(fetchImpl = async () => new Response('')) {
+function load(fetchImpl = async () => new Response(''), globals = {}) {
   const events = [];
   const sockets = [];
-  class FakeSocket { constructor() { this.listeners = []; sockets.push(this); } addEventListener(_, fn) { this.listeners.push(fn); } }
+  class FakeSocket { constructor() { this.listeners = []; this.readyState = 1; sockets.push(this); } addEventListener(_, fn) { this.listeners.push(fn); } }
   const context = vm.createContext({
     bezbrowser: { emit: (name, data) => events.push([name, data]) },
     location: { href: 'https://chatgpt.com/', origin: 'https://chatgpt.com' },
-    fetch: fetchImpl, WebSocket: FakeSocket, __bezbrowserChatgptNetworkStallMs: 30, Response, TextDecoder, URL, setTimeout, clearTimeout, Reflect, Object, Date, JSON,
+    fetch: fetchImpl, WebSocket: FakeSocket, __bezbrowserChatgptNetworkStallMs: 30, ...globals, Response, TextDecoder, URL, setTimeout, clearTimeout, Reflect, Object, Date, JSON,
   });
   vm.runInContext(SCRIPT, context);
   return { events, sockets, context, api: context.__bezbrowserChatgptNetworkAnswers };
@@ -195,6 +195,46 @@ test('after an aborted stream the turn-complete frame ends the turn and names th
   for (const listener of sockets[0].listeners) listener({ data: frame });
   const done = events.find(([name]) => name === 'done')[1];
   same([done.reason, done.currentMessageId], ['turn_complete', answer.messageId]);
+});
+
+// Live 24.12 (pro100): the stream of the page died 4 s into a turn with tools ("network error"), the turn went on and ended 50 s
+// later, told on the user WebSocket. The guess after 15 s ended the script's own answer, so the real end found nobody to tell.
+const cutStream = () => {
+  const cut = lines(SSE).filter(line => !line.includes('[DONE]') && !line.includes('message_stream_complete')).join('\n');
+  let pulls = 0;
+  const body = new ReadableStream({ pull(controller) { if (pulls++ === 0) controller.enqueue(new TextEncoder().encode(cut + '\n')); else controller.error(new Error('aborted')); } });
+  return async () => ({ ok: true, status: 200, clone() { return this; }, body });
+};
+const turnComplete = id => JSON.stringify([{ topic_id: 'conversations', payload: { type: 'conversation-turn-complete', payload: { conversation_id: CHAT, current_message_id: id } } }]);
+const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+test('while the WebSocket is open a cut stream is not ended by a guess, the end on the socket is the end', async () => {
+  const { events, context, sockets } = load(cutStream(), { __bezbrowserChatgptNetworkAbortGraceMs: 20, __bezbrowserChatgptNetworkWsGraceMs: 5000 });
+  vm.runInContext("new WebSocket('wss://ws.chatgpt.com/x')", context);
+  vm.runInContext("fetch('/backend-api/f/conversation', {method: 'POST'})", context);
+  await settle(events, 'stream_end');
+  await wait(100);
+  assert.ok(!events.some(([name]) => name === 'done'), 'no guess while the socket is open');
+  for (const listener of sockets[0].listeners) listener({ data: turnComplete('m1') });
+  const done = events.filter(([name]) => name === 'done');
+  same(done.map(([, data]) => [data.reason, data.uncertain ?? false]), [['turn_complete', false]]);
+});
+
+test('a guess made without a live socket is followed by the real end of the turn when the socket tells it', async () => {
+  const { events, context, sockets } = load(cutStream(), { __bezbrowserChatgptNetworkAbortGraceMs: 20 });
+  vm.runInContext("new WebSocket('wss://ws.chatgpt.com/x')", context);
+  vm.runInContext("fetch('/backend-api/f/conversation', {method: 'POST'})", context);
+  await settle(events, 'stream_end');
+  sockets[0].readyState = 3;
+  await wait(100);
+  assert.equal(events.filter(([name]) => name === 'done').length, 1, 'the guess');
+  assert.equal(events.find(([name]) => name === 'done')[1].uncertain, true);
+  sockets[0].readyState = 1;
+  for (const listener of sockets[0].listeners.filter(fn => fn.length <= 1)) listener({ data: turnComplete('m1') });
+  const done = events.filter(([name]) => name === 'done').map(([, data]) => data);
+  same(done.map(data => [data.reason, data.uncertain ?? false, data.late ?? false]), [['aborted', true, false], ['turn_complete', false, true]]);
+  for (const listener of sockets[0].listeners) listener({ data: turnComplete('m1') });
+  assert.equal(events.filter(([name]) => name === 'done').length, 2, 'told once');
 });
 
 // A follow-up turn names its chat in the request body; its stream carries no line with the chat id before it is cut

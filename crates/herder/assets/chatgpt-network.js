@@ -30,7 +30,14 @@
   const PATH = /^\/backend-api\/(?:f\/)?conversation\/?$/;
   const ID = /"conversation_id"\s*:\s*"([^"\\]+)"/;
   const RANK = { stream_end: 0, message_stream_complete: 1, done: 2 };
-  const ABORT_GRACE_MS = 15000;
+  const ABORT_GRACE_MS = Number(root.__bezbrowserChatgptNetworkAbortGraceMs) || 15000;
+  // While the page's user WebSocket is open the end of a turn whose stream was cut still comes on it (live 24.12: the stream died
+  // after 4 s, the turn ended 50 s later): the fail-open end waits this long for it before it guesses.
+  const WS_GRACE_MS = Number(root.__bezbrowserChatgptNetworkWsGraceMs) || 600000;
+  const sockets = new Set();
+  const wsAlive = () => [...sockets].some(socket => socket.readyState === 1);
+  // Chats whose turn was ended by that guess: the real end, when it comes on the WebSocket later, is told all the same.
+  const guessed = new Set();
   const STALL_MS = Number(root.__bezbrowserChatgptNetworkStallMs) || 30000;
   // One state object per watched request (an answer); `open` maps a chat to its latest open
   // answer, so a follow-up message in the same chat gets its own done.
@@ -207,7 +214,7 @@
     // A follow-up turn names its chat in the request; its stream may be cut before any line does.
     let state = { conversationId: bodyChat ?? null, reason: 'stream_end', startedAt }; let buffer = '';
     const answer = { conversationId: null, finished: false };
-    if (bodyChat) { answer.conversationId = bodyChat; open.set(bodyChat, answer); bezbrowser.emit('conversation', { conversationId: bodyChat, startedAt }); }
+    if (bodyChat) { answer.conversationId = bodyChat; guessed.delete(bodyChat); open.set(bodyChat, answer); bezbrowser.emit('conversation', { conversationId: bodyChat, startedAt }); }
     let answers = emptyAnswers();
     let promptSent = false;
     // The prompt is named as soon as the stream says it took the input (`input_message`), long before the answer ends.
@@ -224,7 +231,7 @@
     const feed = line => {
       answers = reduceAnswers(answers, line);
       const next = scan(state, line); state = next.state;
-      if (state.conversationId && !answer.conversationId) { answer.conversationId = state.conversationId; open.set(answer.conversationId, answer); }
+      if (state.conversationId && !answer.conversationId) { answer.conversationId = state.conversationId; guessed.delete(answer.conversationId); open.set(answer.conversationId, answer); }
       for (const [name, data] of next.emits) bezbrowser.emit(name, data);
       if (line.includes('"input_message"')) sendPrompt();
     };
@@ -259,7 +266,13 @@
     if (conversationId) { const quiet = silentMessages(answers); if (quiet.length) bezbrowser.emit('silent', { conversationId, ids: quiet }); }
     if (reason !== 'aborted') { finish(answer, { reason, status: response.status }); return; }
     bezbrowser.emit('stream_end', { conversationId, reason });
-    if (!answer.finished) setTimeout(() => finish(answer, { reason, status: response.status, uncertain: true }), ABORT_GRACE_MS);
+    const failOpen = waited => {
+      if (answer.finished) return;
+      if (wsAlive() && waited < WS_GRACE_MS) { setTimeout(() => failOpen(waited + ABORT_GRACE_MS), ABORT_GRACE_MS); return; }
+      if (answer.conversationId) guessed.add(answer.conversationId);
+      finish(answer, { reason, status: response.status, uncertain: true });
+    };
+    setTimeout(() => failOpen(ABORT_GRACE_MS), ABORT_GRACE_MS);
   }
 
   // The page's user WebSocket (opened at load, so this needs runAt document_start): only read.
@@ -267,9 +280,16 @@
   if (typeof Socket === 'function') {
     const watch = socket => {
       try {
+        sockets.add(socket);
+        socket.addEventListener('close', () => sockets.delete(socket));
         socket.addEventListener('message', event => {
           if (typeof event.data !== 'string' || !event.data.includes('conversation-turn-complete')) return;
-          for (const turn of wsTurnMessages(event.data)) { const answer = open.get(turn.id); if (answer) finish(answer, { reason: 'turn_complete', ...(typeof turn.messageId === 'string' && turn.messageId ? { currentMessageId: turn.messageId } : {}) }); }
+          for (const turn of wsTurnMessages(event.data)) {
+            const named = typeof turn.messageId === 'string' && turn.messageId ? { currentMessageId: turn.messageId } : {};
+            const answer = open.get(turn.id);
+            if (answer) finish(answer, { reason: 'turn_complete', ...named });
+            else if (guessed.delete(turn.id)) bezbrowser.emit('done', { conversationId: turn.id, reason: 'turn_complete', late: true, ...named });
+          }
         });
       } catch {}
       return socket;

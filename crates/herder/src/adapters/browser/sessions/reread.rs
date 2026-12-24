@@ -12,7 +12,7 @@ pub(in crate::adapters::browser) async fn reread(config: &Config, chat: &str, se
     let mut found = None;
     if let Page::ChatGpt(reader) = &mut page {
         // A tab that reads the answer of a turn that goes on is not loaded again (see `chatgpt::reload`).
-        if !reader.reload_page().await {
+        if !reader.reload_page("settle: the copy of the chat was old").await {
             page.release().await;
             return None;
         }
