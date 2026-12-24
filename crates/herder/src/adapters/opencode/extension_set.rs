@@ -9,10 +9,13 @@ use super::{
     extensions::{self, ExtensionReadError, Place},
 };
 use crate::{
-    adapters::ahap_contract::{Extension, ExtensionOutcome, ExtensionReceipt},
+    adapters::{
+        ahap_contract::{Extension, ExtensionOutcome, ExtensionReceipt},
+        ahap_dispatch::local_extensions,
+    },
     domain::{
-        extension_change::{ExtensionAction, ExtensionChange},
-        extensions::{ExtensionKind, ExtensionScope},
+        extension_change::{ExtensionAction, ExtensionChange, plan_change},
+        extensions::{ExtensionCaps, ExtensionKind, ExtensionScope},
     },
 };
 use reqwest::Url;
@@ -241,6 +244,8 @@ fn set_skill(change: &ExtensionChange, folder: &str, found: Option<&str>, files:
 /// An error means that nothing was changed.
 pub async fn apply(peer: &OpenCodeConnection, change: &ExtensionChange) -> Result<ExtensionReceipt, &'static str> {
     let started = Instant::now();
+    // Whoever calls the adapter, a name never leads out of the skills folder.
+    plan_change(&ExtensionCaps::declared(&local_extensions("opencode")), change)?;
     let unread = |error| match error {
         ExtensionReadError::ProjectNotFound => "project_not_found",
         ExtensionReadError::Unavailable => "source_unavailable",

@@ -76,6 +76,10 @@ fn only_the_named_server_is_removed() {
     let value = apply(CONFIG, "docs", Edit::Remove);
     assert_eq!(value["mcp"]["servers"], json!({"db":{"type":"local","command":["db"],"disabled":true}}));
     assert!(apply(CONFIG, "old", Edit::Remove)["mcp"].get("old").is_none());
+    let server = r#"{"type":"remote","url":"https://h"}"#;
+    let twice = format!(r#"{{"mcp":{{"x":{server},"servers":{{"x":{server},"y":{server}}}}}}}"#);
+    let left = apply(&twice, "x", Edit::Remove);
+    assert_eq!(left["mcp"], json!({"servers":{"y":{"type":"remote","url":"https://h"}}}));
     for absent in ["none", "servers"] {
         assert_eq!(edit(CONFIG, absent, Edit::Remove), Ok(None));
     }

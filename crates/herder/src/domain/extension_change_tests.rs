@@ -22,6 +22,7 @@ fn the_harness_declaration_decides_what_may_change() {
         (&global, &remove, Ok(())),
         (&global, &in_project, Err("only_global_scope_supported")),
         (&both, &in_project, Ok(())),
+        (&caps(json!(["project"]), json!(["remove"])), &remove, Err("project_required")),
     ] {
         assert_eq!(plan_change(caps, change), want, "{change:?}");
     }

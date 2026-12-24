@@ -4,7 +4,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::{self, Write},
-    os::unix::fs::DirBuilderExt,
+    os::unix::fs::{DirBuilderExt, symlink},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -62,28 +62,62 @@ impl Files {
         next.write_all(text.as_bytes())?;
         if let Some(previous) = previous {
             next.as_file().set_permissions(fs::metadata(&path)?.permissions())?;
-            self.keep(&backup_name(&path), previous)?;
         }
         next.as_file().sync_all()?;
         if self.read(&path)?.as_deref() != previous {
             return Err(io::ErrorKind::ResourceBusy.into());
         }
-        next.persist(&path).map_err(|error| error.error)?;
-        Ok(())
+        match previous {
+            Some(previous) => {
+                self.keep(&backup_name(&path), previous)?;
+                next.persist(&path)
+            }
+            // A file that appeared meanwhile is someone's: never overwrite it.
+            None => next.persist_noclobber(&path),
+        }
+        .map(drop)
+        .map_err(|error| match error.error.kind() {
+            io::ErrorKind::AlreadyExists => io::ErrorKind::ResourceBusy.into(),
+            _ => error.error,
+        })
     }
 
     /// Takes a skill folder away from the harness and keeps it whole among the backups.
     pub fn put_away(&self, folder: &Path) -> io::Result<()> {
         self.backup_folder()?;
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
-        fs::rename(folder, self.backups.join(format!("{}-{now}", backup_name(folder))))
+        let kept = self.backups.join(format!("{}-{now}", backup_name(folder)));
+        match fs::rename(folder, &kept) {
+            // The project may be on another disk than the home folder.
+            Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
+                copy_tree(folder, &kept)?;
+                fs::remove_dir_all(folder)
+            }
+            done => done,
+        }
     }
+}
+
+fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
+    fs::create_dir(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let (kind, target) = (entry.file_type()?, to.join(entry.file_name()));
+        if kind.is_symlink() {
+            symlink(fs::read_link(entry.path())?, target)?;
+        } else if kind.is_dir() {
+            copy_tree(&entry.path(), &target)?;
+        } else {
+            fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn equal_names_of_different_folders_keep_separate_copies() {
@@ -111,6 +145,13 @@ mod tests {
 
         let skill = home.path().join("skills/notes");
         files.write(&skill.join("SKILL.md"), None, "text").unwrap();
+        assert!(files.write(&skill.join("SKILL.md"), None, "late").is_err());
+        symlink("SKILL.md", skill.join("link")).unwrap();
+        files.write(&skill.join("more/a.txt"), None, "a").unwrap();
+        let copy = home.path().join("copy");
+        copy_tree(&skill, &copy).unwrap();
+        assert_eq!(fs::read_to_string(copy.join("link")).unwrap(), "text");
+        assert_eq!(fs::read_to_string(copy.join("more/a.txt")).unwrap(), "a");
         files.put_away(&skill).unwrap();
         assert_eq!(files.read(&skill.join("SKILL.md")).unwrap(), None);
         let kept: Vec<_> = fs::read_dir(&files.backups).unwrap().map(|row| row.unwrap().path()).collect();

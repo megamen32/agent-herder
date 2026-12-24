@@ -124,8 +124,12 @@ pub fn plan_change(caps: &ExtensionCaps, change: &ExtensionChange) -> Result<(),
     if !support.actions.iter().any(|action| action == change.change.key()) {
         return Err("action_unsupported");
     }
-    if change.project.is_some() && !support.scopes.iter().any(|scope| scope == "project") {
-        return Err("only_global_scope_supported");
+    let (scope, refusal) = match change.project {
+        Some(_) => ("project", "only_global_scope_supported"),
+        None => ("global", "project_required"),
+    };
+    if !support.scopes.iter().any(|declared| declared == scope) {
+        return Err(refusal);
     }
     if change.project.as_deref().is_some_and(|project| !valid_project(project)) {
         return Err("project_must_be_an_absolute_directory");

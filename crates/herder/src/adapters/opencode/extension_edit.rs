@@ -111,7 +111,13 @@ pub fn edit(text: &str, name: &str, edit: Edit) -> Result<Option<String>, EditEr
             found.entry.set_value(input(server));
         }
         (Edit::Remove, None) => return Ok(None),
-        (Edit::Remove, Some(found)) => found.entry.remove(),
+        // The name may stand both in the new and in the old place.
+        (Edit::Remove, Some(found)) => {
+            found.entry.remove();
+            while let Some(other) = find(&object, name) {
+                other.entry.remove();
+            }
+        }
         (Edit::Enabled(_), None) => return Err(EditError::NotFound),
         (Edit::Enabled(on), Some(found)) => {
             let server = found.entry.object_value().ok_or(EditError::Unreadable)?;
