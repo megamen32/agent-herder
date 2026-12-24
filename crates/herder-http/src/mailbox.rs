@@ -16,7 +16,7 @@ use herder::{
             channel_store::ChannelStore,
             mailbox::Context,
             mailbox_page::{Page, Params, handle},
-            mailbox_wake,
+            mailbox_wake::{self, Lookup, next_lookup},
         },
         fleet::meshd::fanout::unique,
         scoped_stop::mcp_task_server::ScopedTaskServer,
@@ -234,34 +234,34 @@ impl Owners {
             .clone()
     }
 
-    /// Herder's reference for an address in a topic. A session that herder has
-    /// not met yet is registered, which its harness confirms or refuses. Native
-    /// ids are unique, so any owner of that harness that knows one is right.
+    /// Herder's reference for an address in a topic: asks the owners in the
+    /// order `next_lookup` decides. A session that herder has not met yet is
+    /// registered, which its harness confirms or refuses.
     async fn resolve(&self, address: &str) -> Result<String, String> {
         let harnesses = self.all.iter().map(|owner| owner.harness.as_str());
         let Some((harness, native)) = mailbox_wake::native_address(address, harnesses) else {
             return Ok(address.to_owned());
         };
-        let owners = || self.all.iter().filter(|owner| owner.harness == harness);
-        for owner in owners() {
-            let args = json!({"harness": harness, "native_session_id": native});
-            if let Ok(session) = owner.session_ref("session_resolve", args).await {
-                return Ok(session);
-            }
+        let owners: Vec<&Owner> = self.all.iter().filter(|o| o.harness == harness).collect();
+        let mut answers = Vec::new();
+        loop {
+            let answer = match next_lookup(owners.len(), &answers) {
+                Lookup::Done(result) => return result,
+                Lookup::Resolve(i) => {
+                    let args = json!({"harness": harness, "native_session_id": native});
+                    owners[i].session_ref("session_resolve", args).await
+                }
+                Lookup::Register(i) => {
+                    let args = json!({
+                        "instance_ref": owners[i].instance.instance_id,
+                        "native_session_id": native,
+                        "request_key": format!("mailbox-{address}"),
+                    });
+                    owners[i].session_ref("session_register", args).await
+                }
+            };
+            answers.push(answer);
         }
-        let mut refused = "session_not_found".to_owned();
-        for owner in owners() {
-            let args = json!({
-                "instance_ref": owner.instance.instance_id,
-                "native_session_id": native,
-                "request_key": format!("mailbox-{address}"),
-            });
-            match owner.session_ref("session_register", args).await {
-                Ok(session) => return Ok(session),
-                Err(code) => refused = code,
-            }
-        }
-        Err(refused)
     }
 }
 

@@ -112,6 +112,27 @@ pub fn native_address<'a>(
         .then_some((harness, native))
 }
 
+/// The next question about a native session, to the owner with that number.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Lookup {
+    Resolve(usize),
+    Register(usize),
+    Done(Result<String, String>),
+}
+
+/// Every owner of the harness is first asked whether it knows the session,
+/// then to register it. Native ids are unique, so the first owner that names
+/// a session is right; the last refusal explains a failure.
+pub fn next_lookup(owners: usize, answers: &[Result<String, String>]) -> Lookup {
+    match (answers.last(), answers.len()) {
+        (Some(Ok(session)), _) => Lookup::Done(Ok(session.clone())),
+        (_, asked) if asked < owners => Lookup::Resolve(asked),
+        (_, asked) if asked < 2 * owners => Lookup::Register(asked - owners),
+        (Some(Err(code)), _) => Lookup::Done(Err(code.clone())),
+        (None, _) => Lookup::Done(Err("session_not_found".into())),
+    }
+}
+
 /// Records the outcome: delivered, or given up with the reason.
 pub fn record(
     store: &ChannelStore,
@@ -144,6 +165,20 @@ mod tests {
         for other in ["session:abc", "opencode:ses_1", "claude-web:session_1", "codex:", "plain"] {
             assert_eq!(native(other), None, "{other}");
         }
+    }
+
+    #[test]
+    fn all_owners_are_asked_before_any_registers() {
+        let no = |code: &str| Err(code.to_owned());
+        let yes = || Ok("session:1".to_owned());
+        assert_eq!(next_lookup(2, &[]), Lookup::Resolve(0));
+        assert_eq!(next_lookup(2, &[no("x")]), Lookup::Resolve(1));
+        assert_eq!(next_lookup(2, &[no("x"), yes()]), Lookup::Done(yes()));
+        assert_eq!(next_lookup(2, &[no("x"), no("x")]), Lookup::Register(0));
+        let refused = [no("x"), no("x"), no("y"), no("z")];
+        assert_eq!(next_lookup(2, &refused[..3]), Lookup::Register(1));
+        assert_eq!(next_lookup(2, &refused), Lookup::Done(no("z")));
+        assert_eq!(next_lookup(0, &[]), Lookup::Done(no("session_not_found")));
     }
 
     #[test]
