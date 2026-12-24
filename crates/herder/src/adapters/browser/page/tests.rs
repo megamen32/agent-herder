@@ -20,12 +20,16 @@ struct FakeMcp {
     drop_upload: bool,
     guard_unknown: bool,
     lease_lost_once: AtomicBool,
+    refuse_tab_scope: bool,
 }
 
 impl BrowserMcp for FakeMcp {
     fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
         crate::adapters::browser::schema_check::assert_valid(tool, &args);
         self.calls.lock().unwrap().push((tool.into(), args.clone()));
+        if tool == "browser_script_save" && self.refuse_tab_scope && args["scope"]["tabId"].is_u64() {
+            return Err(ParentSinkError::unknown("browser_chat_tool_error"));
+        }
         if tool == "browser_tab_claim" && self.fail_claim {
             return Err(ParentSinkError::unknown("browser_chat_tool_error"));
         }
@@ -579,18 +583,20 @@ async fn the_network_script_is_saved_for_our_tab_so_that_it_outlives_the_lease_a
 }
 
 #[tokio::test]
-async fn a_tab_that_is_not_ours_gets_the_script_bound_to_the_lease_that_ends_with_it() {
-    let fake = Arc::new(FakeMcp::default());
-    let mut page = PageConnection::claim_bezbrowser(
-        fake.clone(), "browser".into(), identity(), None, "https://chatgpt.com", None, None,
-    )
-    .await
-    .unwrap();
-    assert!(page.install_network_script(false).await);
-    let calls = fake.calls.lock().unwrap();
-    let saves: Vec<_> = calls.iter().filter(|(tool, _)| tool == "browser_script_save").collect();
-    let last = saves.last().unwrap();
-    assert_eq!(last.1["scope"]["leaseId"], "lease-1");
-    assert!(last.1["scope"]["tabId"].is_null(), "{:?}", last.1["scope"]);
+async fn a_tab_that_is_not_ours_gets_the_script_bound_to_the_tab_too_and_the_lease_only_when_the_bridge_refuses() {
+    for (refuse, saves, last_scope) in [(false, 1, serde_json::json!({"tabId": 41})), (true, 2, serde_json::json!({"leaseId": "lease-1"}))] {
+        let fake = Arc::new(FakeMcp { refuse_tab_scope: refuse, ..Default::default() });
+        let mut page = PageConnection::claim_bezbrowser(
+            fake.clone(), "browser".into(), identity(), None, "https://chatgpt.com", None, None,
+        )
+        .await
+        .unwrap();
+        let before = fake.calls.lock().unwrap().iter().filter(|(tool, _)| tool == "browser_script_save").count();
+        assert!(page.install_network_script(false).await, "refuse={refuse}");
+        let calls = fake.calls.lock().unwrap();
+        let all: Vec<_> = calls.iter().filter(|(tool, _)| tool == "browser_script_save").collect();
+        assert_eq!(all.len() - before, saves, "refuse={refuse}");
+        assert_eq!(all.last().unwrap().1["scope"], last_scope, "exactly one key (refuse={refuse})");
+    }
 }
 
