@@ -26,6 +26,8 @@ mod protocol;
 #[cfg(unix)]
 mod ring_turn;
 #[cfg(unix)]
+mod seen_chats;
+#[cfg(unix)]
 mod sessions;
 #[cfg(test)]
 pub(crate) mod schema_check;

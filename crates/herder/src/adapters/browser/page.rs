@@ -57,7 +57,7 @@ pub(in crate::adapters::browser) use hold::{settling, turn_protected};
 #[cfg(test)]
 pub(in crate::adapters::browser) use hold::{hold_for_test, release_for_test};
 mod mcp; mod network;
-pub(in crate::adapters::browser) use network::ring_events;
+pub(in crate::adapters::browser) use network::{named_events, ring_events};
 mod read;
 pub(crate) mod settled;
 mod site;

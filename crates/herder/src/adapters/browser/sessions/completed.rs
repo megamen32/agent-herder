@@ -126,6 +126,14 @@ impl Sessions {
         super::super::stream_rows::or_stream(read, super::super::stream_rows::of(config, remote, session, limit).await)
     }
 
+    /// The chat has a tab of its own that is not the anchor, or herder knows it only from the account's lists.
+    fn shown_elsewhere(&self, config: &Config, remote: &str) -> Result<bool, RpcError> {
+        Ok(match self.saved_target(config, remote)? {
+            Some(target) => target != self.anchor.target(),
+            None => super::super::seen_chats::known(config).contains_key(remote),
+        })
+    }
+
     async fn read_messages_for_remote(
         &mut self,
         config: &Config,
@@ -144,8 +152,7 @@ impl Sessions {
                 .1
                 .messages(remote, session, limit)
                 .await?
-        } else if let Some(target) = self.saved_target(config, remote)?
-            && target != self.anchor.target()
+        } else if self.shown_elsewhere(config, remote)?
             // Chrome can restore the same conversation under a new tab id.
             && !self.anchor.on_route(config.provider, remote).await?
         {

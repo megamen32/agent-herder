@@ -141,6 +141,10 @@ impl Sessions {
     pub(in crate::adapters::browser) fn listing(config: &Config, limit: usize, native: Vec<String>) -> Result<Value, RpcError> {
         let drafts = Self::store(config).list().map_err(stored_error)?;
         let bound: HashSet<_> = drafts.iter().filter_map(|d| d.remote_id.as_deref()).collect();
+        let mut chats = super::super::seen_chats::known(config);
+        for id in native {
+            chats.entry(id).or_default();
+        }
         let local = drafts.iter().map(|d| {
             observed::session(
                 config,
@@ -150,19 +154,55 @@ impl Sessions {
                 d.remote_id.as_deref(),
             )
         });
-        let remote = native
+        let remote = chats
             .iter()
-            .filter(|id| valid_route(id) && !bound.contains(id.as_str()))
-            .map(|id| {
-                observed::session(
-                    config,
-                    &config.provider.public_route(id),
-                    &crate::domain::session_title::session_title(None, None, id),
-                    BrowserActivity::Unknown,
-                    Some(id),
-                )
-            });
+            .filter(|(id, _)| valid_route(id) && !bound.contains(id.as_str()))
+            .map(|(id, seen)| Self::seen_row(config, id, seen));
         Ok(Value::Array(local.chain(remote).take(limit).collect()))
     }
 
+    fn seen_row(config: &Config, id: &str, seen: &super::super::seen_chats::Seen) -> Value {
+        let title = crate::domain::session_title::session_title(seen.title.as_deref(), None, id);
+        let mut row = observed::session(config, &config.provider.public_route(id), &title, BrowserActivity::Unknown, Some(id));
+        // No tab of ours shows it: a send opens the chat, a listing never does.
+        if row["status"] == "unknown" && config.bezbrowser.is_some() {
+            row["meta"]["noOpenTab"] = json!(true);
+        }
+        super::super::seen_chats::describe(row, seen)
+    }
+
+    /// The chats and Dots the account's own lists named: what herder may register without being asked.
+    pub(in crate::adapters::browser) async fn inventory(config: &Config) -> Value {
+        Self::unbound(config, &super::super::seen_chats::refresh(config).await)
+    }
+
+    /// The same without a look at the browser: the answer while a write holds the runner.
+    pub(in crate::adapters::browser) fn known_inventory(config: &Config) -> Value {
+        Self::unbound(config, &super::super::seen_chats::known(config))
+    }
+
+    fn unbound(config: &Config, chats: &super::super::seen_chats::Chats) -> Value {
+        let bound: HashSet<_> = Self::store(config).list().unwrap_or_default().into_iter().filter_map(|draft| draft.remote_id).collect();
+        Value::Array(chats.iter().filter(|(id, _)| !bound.contains(*id)).map(|(id, seen)| Self::seen_row(config, id, seen)).collect())
+    }
+
+    /// The row of a chat herder knows only from the account's lists, when no tab shows it: none is opened for it.
+    pub(in crate::adapters::browser) async fn untouched_row(config: &Config, id: &str) -> Option<Value> {
+        let row = Self::listed_row(config, id)?;
+        let Ok(SessionId::Remote(remote)) = config.provider.parse_id(id) else { return None };
+        super::completed::tab_showing(config, remote).await.is_none().then_some(row)
+    }
+
+    /// `None` for a chat that a draft is bound to and for one nobody listed.
+    pub(in crate::adapters::browser) fn listed_row(config: &Config, id: &str) -> Option<Value> {
+        let Ok(SessionId::Remote(remote)) = config.provider.parse_id(id) else { return None };
+        let chats = super::super::seen_chats::known(config);
+        let seen = chats.get(remote)?;
+        let bound = Self::store(config).list().ok()?.iter().any(|draft| draft.remote_id.as_deref() == Some(remote));
+        (!bound).then(|| {
+            let mut row = Self::seen_row(config, remote, seen);
+            row["id"] = json!(id);
+            row
+        })
+    }
 }
