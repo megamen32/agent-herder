@@ -55,7 +55,7 @@ impl ChatGptReader {
         if !self.cdp.calm().await || !book(chat, &prompt, super::network_events::turn_at(&items, chat), now) {
             return Ok(first);
         }
-        if !self.reload_page().await {
+        if !self.reload_page("sweep: data lack the turn the page shows").await {
             return Ok(first);
         }
         for pause in LOOKS_MS {

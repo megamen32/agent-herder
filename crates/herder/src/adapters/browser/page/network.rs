@@ -452,7 +452,7 @@ impl PageConnection {
             return;
         }
         let _ = self.evaluate("window.__herderBoot = true").await;
-        if !self.reload_guarded().await {
+        if !self.reload_guarded("script version").await {
             crate::adapters::chatgpt::diag_emit("chatgpt network script not loaded in: the page is reading an answer stream");
             return;
         }
@@ -486,10 +486,11 @@ impl PageConnection {
     }
 
     /// The page loads again unless its script reads an answer stream (see `chatgpt::reload`); `false`: nothing was done.
-    pub(in crate::adapters::browser) async fn reload_guarded(&mut self) -> bool {
+    pub(in crate::adapters::browser) async fn reload_guarded(&mut self, why: &'static str) -> bool {
         use crate::adapters::chatgpt::reload;
         let open = self.evaluate(reload::STREAMS_JS).await.ok().and_then(|value| value.as_u64());
         if !reload::allowed(open) { return false; }
+        crate::adapters::chatgpt::diag_emit(&format!("chatgpt page loaded again ({why}) streams={open:?}"));
         let _ = self.evaluate(reload::RELOAD_JS).await;
         true
     }

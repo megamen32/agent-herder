@@ -24,7 +24,7 @@ function drawnText(node) {
   const labels = Array.from(node.querySelectorAll?.('button') ?? []).map(button => (button.innerText ?? '').trim()).filter(Boolean);
   return labels.reverse().reduce((text, label) => text.endsWith(label) ? text.slice(0, -label.length).trim() : text, (node.innerText ?? '').trim());
 }
-async function readChatGpt(request, {list, activity, conversation, newestFirst, messageText, validId, publicMessage, readFailedBoundary, filesOf, sameAccount, fail, exact}) {
+async function readChatGpt(request, {list, activity, conversation, newestFirst, messageText, validId, publicMessage, readFailedBoundary, filesOf, sameAccount, fail, exact, surface}) {
   if (request.op === 'list') {
     const ids = new Set();
     const size = Math.min(100, request.limit);
@@ -136,6 +136,21 @@ async function readChatGpt(request, {list, activity, conversation, newestFirst, 
         extra.push(...pair);
         known.add(answer);
         prompt = null;
+      }
+    }
+    // The page's data end at the prompt (a turn whose stream was cut: its data have no text of the answer, live 24.12) and the page
+    // shows a finished answer after it: the text of the answer as drawn. Only the text, no claim about the end of the turn
+    // (`endTurn` unset): the end is told by the stream or the socket. Never while the page shows a stop button.
+    let busy = false; try { busy = surface().busy; } catch {}
+    if (!extra.length && last && messages.at(-1)?.message.id === last && anchor >= 0 && !busy) {
+      const answers = nodes.slice(anchor + 1).filter(n => n.matches('[data-response-body]') && n.closest('[data-final-response]'));
+      const shown = answers.at(-1);
+      const answer = shown?.querySelector('[data-dil-message-id]')?.getAttribute('data-dil-message-id');
+      const text = shown?.innerText?.trim();
+      if (text && validId(answer) && !known.has(answer)) {
+        const row = {id:answer, role:'assistant', text, attachments:[], phase:'final'};
+        used += bytes.encode(JSON.stringify(row)).length + 1;
+        if (used <= budget) extra.push(row);
       }
     }
     if (extra.length) {
