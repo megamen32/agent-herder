@@ -86,6 +86,22 @@ test('passive snapshots and sidebar work offline, reject stale or unrelated data
   context.document.querySelectorAll=()=>[promptNode('unrelated','other'),finalNode];
   assert.equal((await display()).value.messages.length,1);
   context.document.querySelectorAll=()=>[user,answer];
+  // The page's data are an old copy; the read also carries what the page itself shows, with the prompts' texts.
+  const shown=(attributes,innerText,extra={})=>({innerText,getAttribute:k=>attributes[k]??null,...extra});
+  const folded=shown({},'long text\nПоказать ещё',{querySelectorAll:()=>[{innerText:'Показать ещё'}]});
+  context.document.querySelectorAll=()=>[shown({'data-accepted-prompt-id':'m'},'hello'),
+    shown({'data-message-author-role':'user','data-message-id':'p1'},'',{querySelector:()=>folded}),shown({'data-dil-message-id':'a1'},'done')];
+  const read1=JSON.parse(JSON.stringify((await run('read')).value));
+  assert.deepEqual(read1.messages.map(m=>m.id),['m']);
+  assert.deepEqual(read1.page_nodes,[{accepted:'m',role:null,id:null,response:null,text:'hello',buttons:[]},
+    {accepted:null,role:'user',id:'p1',response:null,text:'long text\nПоказать ещё',buttons:['Показать ещё']},{accepted:null,role:null,id:null,response:'a1'}]);
+  // The nodes are an aid: however long the page is, they stay far below what the bridge carries, the newest first.
+  context.document.querySelectorAll=()=>Array.from({length:50},(_,i)=>shown({'data-accepted-prompt-id':'p'+i},'x'.repeat(70000),{querySelectorAll:()=>[{innerText:'y'.repeat(9000)}]}));
+  const longPage=JSON.parse(JSON.stringify((await run('read')).value));
+  assert.ok(JSON.stringify(longPage.page_nodes).length<400000);
+  assert.equal(longPage.page_nodes.at(-1).accepted,'p49');
+  assert.ok(longPage.page_nodes.at(-1).text.length>65536,'a cut prompt says that it is cut');
+  context.document.querySelectorAll=()=>[user,answer];
   const watchdogRead = () => native(read,{op:'read',id:'abc',watchdogCacheOnly:true,gateDenied:true,cachePolicy:{maxAge:30000,reuse:15000,localOnly:true,mounted:true,sidebar:false},scope:createHash('sha256').update('fixture').digest('hex')});
   assert.equal((await watchdogRead()).value?.messages[0]?.id,'m');
   assert.equal((await watchdogRead()).value?.watchdog_nodes.at(-1).text,'streamed answer');

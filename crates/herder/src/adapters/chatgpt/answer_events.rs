@@ -82,17 +82,98 @@ pub fn confirmed_turns(items: &[Value], chat: &str) -> Vec<Confirmed> {
     turns(items, chat).iter().filter_map(|turn| ended(turn)).collect()
 }
 
-/// Pure: the events of each turn of `chat`: what follows one `conversation` event up to the next.
+/// Pure: the events of each turn of `chat`: what follows one `conversation` event up to the next. The bridge may lose the
+/// start of a turn (live 24.12: `conversation` and `prompt` of the last one): a new message after an ended turn starts one too.
 fn turns<'a>(items: &'a [Value], chat: &str) -> Vec<Vec<&'a Value>> {
     let mut turns: Vec<Vec<&Value>> = Vec::new();
     for event in items.iter().filter(|event| chat_of(event) == Some(chat)) {
-        match (event["name"] == "conversation", turns.last_mut()) {
+        let starts = event["name"] == "conversation" || turns.last().is_some_and(|turn| follows_an_end(turn, event));
+        match (starts, turns.last_mut()) {
+            (true, Some(over)) if event["name"] != "conversation" => {
+                let own = after_the_answer(over).filter(|known| known["name"] == "prompt").chain([event]).collect();
+                turns.push(own);
+            }
             (true, _) => turns.push(Vec::new()),
             (false, Some(turn)) => turn.push(event),
             (false, None) => (),
         }
     }
     turns
+}
+
+/// Pure: the events of the turn after the last piece of its answers. A prompt among them asks for the next answer: the end
+/// of a cut stream comes late, and the chat may be asked again before it.
+fn after_the_answer<'a, 'b>(turn: &'b [&'a Value]) -> impl Iterator<Item = &'a Value> + use<'a, 'b> {
+    turn[answered_at(turn)..].iter().copied()
+}
+
+/// Pure: how many events of the turn there are up to the last piece of its answers.
+fn answered_at(turn: &[&Value]) -> usize {
+    turn.iter().rposition(|event| event["name"] == "answer").map_or(0, |at| at + 1)
+}
+
+/// Pure: `event` brings a message the turn does not know, after the turn was over with an answer (see `ended`).
+fn follows_an_end(turn: &[&Value], event: &Value) -> bool {
+    let Some(id) = event["data"]["messageId"].as_str().filter(|_| event["name"] == "prompt" || event["name"] == "answer") else { return false };
+    !turn.iter().any(|known| known["data"]["messageId"] == id) && ended(turn).is_some()
+}
+
+/// One message node of the page, as `read.js` found it (`page_nodes`).
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct PageNode {
+    accepted: Option<String>,
+    role: Option<String>,
+    id: Option<String>,
+    response: Option<String>,
+    text: String,
+    buttons: Vec<String>,
+}
+
+/// The longest prompt taken from the page, in UTF-16 units; `read.js` sends one more, so that a cut prompt shows.
+const PAGE_PROMPT_UNITS: usize = 65_536;
+
+/// A prompt the page shows and the messages after it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PagePrompt {
+    pub id: String,
+    pub text: String,
+    pub answers: Vec<String>,
+}
+
+/// Pure: the prompts of the page with the messages that follow each. A long prompt is folded under a button, whose label is
+/// the end of the bubble's text and no part of the prompt. A cut one is no prompt: half a `/goal` must not start work.
+pub fn page_prompts(nodes: &[PageNode]) -> Vec<PagePrompt> {
+    let valid = |id: &Option<String>| id.clone().filter(|id| super::native::check_id(id).is_ok());
+    let mut prompts: Vec<PagePrompt> = Vec::new();
+    let mut cut: Vec<String> = Vec::new();
+    for node in nodes {
+        let own = node.id.clone().filter(|_| node.role.as_deref() == Some("user"));
+        if let Some(id) = valid(&node.accepted.clone().or(own)) {
+            if node.text.encode_utf16().count() > PAGE_PROMPT_UNITS {
+                cut.push(id.clone());
+            }
+            // The marked element and the message inside it are one prompt.
+            if prompts.last().is_none_or(|last| last.id != id) {
+                let text = node.buttons.iter().rev().fold(node.text.trim(), |text, label| match label.trim() {
+                    "" => text,
+                    label => text.strip_suffix(label).unwrap_or(text).trim(),
+                });
+                prompts.push(PagePrompt { id, text: text.to_owned(), answers: Vec::new() });
+            }
+        } else if let (Some(id), Some(prompt)) = (valid(&node.response.clone().or(node.id.clone())), prompts.last_mut()) {
+            prompt.answers.push(id);
+        }
+    }
+    prompts.retain(|prompt| !prompt.text.is_empty() && !cut.contains(&prompt.id));
+    prompts
+}
+
+/// Pure: a turn whose prompt the stream did not name takes the one the page shows before its answer.
+pub fn with_page_prompts(turns: Vec<Confirmed>, page: &[PagePrompt]) -> Vec<Confirmed> {
+    let shown = |answer: &str| page.iter().find(|prompt| prompt.answers.iter().any(|id| id == answer));
+    let named = |prompt: &PagePrompt| Answer { message_id: prompt.id.clone(), text: prompt.text.clone() };
+    turns.into_iter().map(|turn| Confirmed { prompt: turn.prompt.or_else(|| shown(&turn.answer.message_id).map(named)), ..turn }).collect()
 }
 
 /// Pure: the prompt and the answer of one turn that ended (see `confirmed`).
@@ -114,7 +195,7 @@ fn ended(turn: &[&Value]) -> Option<Confirmed> {
         Some(id) => answers.into_iter().find(|(known, _)| known == id).map(|(_, answer)| answer),
         None => answers.into_iter().last().map(|(_, answer)| answer),
     }?;
-    let prompt = assembled(turn, "prompt", false).into_iter().last().map(|(_, prompt)| prompt);
+    let prompt = assembled(&turn[..answered_at(turn)], "prompt", false).into_iter().last().map(|(_, prompt)| prompt);
     Some(Confirmed { prompt, answer, at_ms: done["ts"].as_u64() })
 }
 
@@ -249,6 +330,64 @@ mod tests {
     }
     fn text_of(found: Option<Confirmed>) -> Option<(String, String)> {
         found.map(|found| (found.answer.message_id, found.answer.text))
+    }
+
+    #[test]
+    fn a_turn_whose_start_was_lost_is_a_turn_of_its_own_and_takes_its_prompt_from_the_page() {
+        let prompt = |id: &str| json!({"name": "prompt", "data": {"conversationId": CHAT, "messageId": id, "part": 1, "parts": 1, "text": id}});
+        // Live 24.12: neither `conversation` nor `prompt` of the last turn reached herder.
+        let events = [conversation(CHAT), prompt("p2"), answer(CHAT, "a2", 1, 1, "two", true), done(CHAT, "turn_complete", Some("a2"), false),
+            answer(CHAT, "a3", 1, 1, "three", true), done(CHAT, "turn_complete", Some("a3"), false)];
+        let ids = |turns: &[Confirmed]| turns.iter().map(|turn| (turn.prompt.as_ref().map(|p| p.message_id.clone()), turn.answer.message_id.clone())).collect::<Vec<_>>();
+        let turns = confirmed_turns(&events, CHAT);
+        assert_eq!(ids(&turns), [(Some("p2".into()), "a2".to_owned()), (None, "a3".to_owned())]);
+        let shown = |id: &str, text: &str, answers: &[&str]| PagePrompt { id: id.into(), text: text.into(), answers: answers.iter().map(|id| id.to_string()).collect() };
+        let page = [shown("x", "other", &["a2"]), shown("p3", "third", &["t", "a3"])];
+        let named = with_page_prompts(turns, &page);
+        assert_eq!(ids(&named), [(Some("p2".into()), "a2".to_owned()), (Some("p3".into()), "a3".to_owned())]);
+        assert_eq!(named[1].prompt.as_ref().unwrap().text, "third");
+        // Not a new turn: the end came before its answer, or the stream was cut before the answer ended.
+        for (events, turns) in [
+            (vec![conversation(CHAT), done(CHAT, "turn_complete", Some("a1"), false), answer(CHAT, "a1", 1, 1, "one", true)], 1),
+            (vec![conversation(CHAT), done(CHAT, "done", None, false), answer(CHAT, "a1", 1, 1, "one", true)], 1),
+            (vec![conversation(CHAT), answer(CHAT, "a1", 1, 1, "one", true), done(CHAT, "done", None, false), answer(CHAT, "a2", 1, 1, "two", true)], 2),
+            (vec![conversation(CHAT), answer(CHAT, "a1", 1, 1, "one", true), done(CHAT, "aborted", None, true), answer(CHAT, "a2", 1, 1, "two", true)], 2),
+            (vec![conversation(CHAT), answer(CHAT, "c1", 1, 1, "c", false), done(CHAT, "aborted", None, true), answer(CHAT, "a1", 1, 1, "one", true), done(CHAT, "turn_complete", Some("a1"), false)], 1),
+        ] {
+            assert_eq!(super::turns(&events, CHAT).len(), turns, "{events:?}");
+        }
+    }
+
+    #[test]
+    fn a_prompt_that_came_after_the_answer_belongs_to_the_next_answer() {
+        let prompt = |id: &str| json!({"name": "prompt", "data": {"conversationId": CHAT, "messageId": id, "part": 1, "parts": 1, "text": id}});
+        // The end of a cut stream comes late: the owner has asked again by then, and the next `conversation` was lost.
+        let events = [conversation(CHAT), prompt("p1"), answer(CHAT, "a1", 1, 1, "one", true), prompt("p2"), done(CHAT, "aborted", None, true),
+            answer(CHAT, "a2", 1, 1, "two", true), done(CHAT, "done", None, false)];
+        let pairs = |events: &[Value]| confirmed_turns(events, CHAT).iter().map(|turn| (turn.prompt.as_ref().map(|p| p.message_id.clone()), turn.answer.message_id.clone())).collect::<Vec<_>>();
+        let first = (Some("p1".to_owned()), "a1".to_owned());
+        assert_eq!(pairs(&events), [first.clone(), (Some("p2".into()), "a2".into())]);
+        assert_eq!(pairs(&events[..5]), [first], "before the next answer");
+    }
+
+    #[test]
+    fn table_the_page_shows_which_prompt_a_message_follows() {
+        let accepted = |id: &str, text: &str| json!({"accepted": id, "role": null, "id": null, "response": null, "text": text, "buttons": []});
+        let response = |id: &str| json!({"accepted": null, "role": null, "id": null, "response": id});
+        for (name, nodes, expected) in [
+            ("the new layout", vec![accepted("p1", " one "), response("t1"), response("a1")], vec![("p1", "one", vec!["t1", "a1"])]),
+            ("roles", vec![json!({"role": "user", "id": "p1", "text": "one"}), json!({"role": "assistant", "id": "a1"})], vec![("p1", "one", vec!["a1"])]),
+            ("a marked element around its message", vec![accepted("p1", "one"), json!({"role": "user", "id": "p1", "text": "one"}), response("a1")], vec![("p1", "one", vec!["a1"])]),
+            ("a folded prompt", vec![json!({"accepted": "p1", "text": "one\nMore", "buttons": ["", "More"]}), response("a1")], vec![("p1", "one", vec!["a1"])]),
+            ("an answer above the first prompt", vec![response("a0"), accepted("p1", "one")], vec![("p1", "one", vec![])]),
+            ("a prompt longer than the page is asked for", vec![accepted("p1", &"я".repeat(65537)), response("a1")], vec![]),
+            ("a prompt without text or with a bad id", vec![accepted("p1", ""), accepted("/x y", "two")], vec![]),
+        ] {
+            let nodes: Vec<PageNode> = serde_json::from_value(Value::Array(nodes)).unwrap();
+            let found = page_prompts(&nodes);
+            let found: Vec<_> = found.iter().map(|p| (p.id.as_str(), p.text.as_str(), p.answers.iter().map(String::as_str).collect::<Vec<_>>())).collect();
+            assert_eq!(found, expected, "{name}");
+        }
     }
 
     #[test]

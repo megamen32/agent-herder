@@ -394,7 +394,9 @@ impl ChatGptReader {
         // The cache of a tab that streamed the turn lacks the end of its answer; the stream the page's script copied has it.
         // Also for the display read: `read_conversation` (the messages of a session) asks for it, and had no overlay before.
         if !cache_only {
-            super::answer_events::overlay_turns(&mut messages, &self.confirmed_turns(id).await);
+            let page = serde_json::from_value::<Vec<super::answer_events::PageNode>>(value["page_nodes"].take()).unwrap_or_default();
+            let turns = super::answer_events::with_page_prompts(self.confirmed_turns(id).await, &super::answer_events::page_prompts(&page));
+            super::answer_events::overlay_turns(&mut messages, &turns);
         }
         let live = mounted::turn(&value["watchdog_nodes"]);
         if cache_only && live.is_none() {
