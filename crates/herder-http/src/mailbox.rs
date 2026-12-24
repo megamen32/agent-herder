@@ -26,11 +26,11 @@ use herder::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap},
     sync::Arc,
     time::Duration,
 };
-use tokio::task::JoinSet;
+use tokio::task::{self, JoinSet};
 
 pub fn router(store: ChannelStore) -> Router {
     Router::new()
@@ -118,13 +118,6 @@ const WAKE_TICK: Duration = Duration::from_secs(15);
 /// Every Nth tick reads all topics again, for hourly re-wakes.
 const FULL_SCAN_TICKS: u64 = 40;
 
-/// A delivery that ended: what was sent, the letters in it, how it went.
-struct Done {
-    due: TopicWake,
-    given: Vec<u64>,
-    outcome: Result<(), String>,
-}
-
 /// The waking state between rounds: seen files, deliveries on their way and
 /// failed ones. A delivery may take minutes, so nothing waits for it.
 #[derive(Default)]
@@ -132,9 +125,9 @@ pub struct Waker {
     scan: mailbox_wake::Scan,
     /// (topic, member) of deliveries to try again.
     pending: BTreeMap<(String, String), Pending>,
-    /// Sessions that take a delivery now.
-    busy: HashSet<String>,
-    tasks: JoinSet<Done>,
+    tasks: JoinSet<Result<(), String>>,
+    /// What each running delivery carries, and the letters it gives in full.
+    sending: HashMap<task::Id, (TopicWake, Vec<u64>)>,
     /// Something ended, so letters held back by it may go.
     rescan: bool,
 }
@@ -161,15 +154,15 @@ impl Waker {
             due.iter()
                 .any(|d| d.topic == *topic && d.wake.member == *member)
         });
+        let busy = self.sending.values().map(|(due, _)| due.wake.session.clone()).collect();
         let pending = |due: &TopicWake| self.pending.get(&id(due)).copied();
-        for due in mailbox_wake::startable(due, &self.busy, |due| may_try(pending(due), now_ms)) {
+        for due in mailbox_wake::startable(due, busy, |due| may_try(pending(due), now_ms)) {
             let refusals = pending(&due).map_or(0, |pending| pending.failures);
             let Some((args, given)) = mailbox_wake::delivery(store, &due, refusals, &context) else {
                 continue;
             };
-            self.busy.insert(due.wake.session.clone());
-            let sending = deliver(args);
-            self.tasks.spawn(async move { Done { due, given, outcome: sending.await } });
+            let task = self.tasks.spawn(deliver(args));
+            self.sending.insert(task.id(), (due, given));
         }
         Ok(())
     }
@@ -177,16 +170,16 @@ impl Waker {
     /// Waits for the next delivery to end and records it in its topic; `false`
     /// when none is on its way.
     pub async fn settle(&mut self, store: &ChannelStore) -> std::io::Result<bool> {
-        let Some(done) = self.tasks.join_next().await else {
-            return Ok(false);
+        let (task, outcome) = match self.tasks.join_next_with_id().await {
+            None => return Ok(false),
+            Some(Ok(done)) => done,
+            // It broke off, perhaps after the letter was sent.
+            Some(Err(error)) => (error.id(), Err(OUTCOME_UNKNOWN.to_owned())),
         };
         self.rescan = true;
-        let Ok(Done { due, given, outcome }) = done else {
-            // It broke off, and nobody can tell for which session.
-            self.busy.clear();
-            return Err(std::io::Error::other("a delivery broke off"));
+        let Some((due, given)) = self.sending.remove(&task) else {
+            return Ok(true);
         };
-        self.busy.remove(&due.wake.session);
         let id = id(&due);
         if let Err(reason) = &outcome {
             let what = if reason == OUTCOME_UNKNOWN { "unconfirmed" } else { "failed" };

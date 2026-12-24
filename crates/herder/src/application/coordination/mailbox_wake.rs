@@ -65,10 +65,9 @@ impl Scan {
 /// `busy` are the sessions that still take an earlier delivery.
 pub fn startable(
     due: Vec<TopicWake>,
-    busy: &HashSet<String>,
+    mut busy: HashSet<String>,
     may_try: impl Fn(&TopicWake) -> bool,
 ) -> Vec<TopicWake> {
-    let mut busy = busy.clone();
     let mut free = |due: &TopicWake| may_try(due) && busy.insert(due.wake.session.clone());
     due.into_iter().filter(|due| free(due)).collect()
 }
@@ -202,7 +201,7 @@ mod tests {
         };
         let all = vec![due("a", "1"), due("b", "1"), due("a", "2"), due("a", "3"), due("later", "4")];
         let busy = HashSet::from(["2".to_owned()]);
-        let started = startable(all, &busy, |due| due.topic != "later");
+        let started = startable(all, busy, |due| due.topic != "later");
         assert_eq!(started, [due("a", "1"), due("a", "3")]);
     }
 

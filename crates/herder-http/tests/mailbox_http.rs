@@ -354,3 +354,36 @@ async fn a_slow_session_does_not_hold_the_letters_of_others() {
     assert_eq!([first, second], ["session:slow", "session:fast"]);
     assert!(seen.try_recv().is_err(), "one delivery at a time for a session");
 }
+
+/// A delivery that broke off may have arrived: it is noted, not repeated, and
+/// the one still on its way keeps its session.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_broken_delivery_frees_only_its_own_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ChannelStore::new(dir.path());
+    let context = Context::now("mcp:test".into()).unwrap();
+    let call = |name: &str, args| mailbox::call(&store, name, args, &context).unwrap();
+    for me in ["broken", "slow"] {
+        call("mailbox_join", serde_json::json!({"topic":"t","me":me,"session":me}));
+    }
+    let letter = || call("mailbox_post", serde_json::json!({"topic":"t","me":"c","text":"1","to":["broken","slow"]}));
+    letter();
+    let sent = std::sync::Mutex::new(Vec::new());
+    let deliver = |args: serde_json::Value| {
+        let session = args["session_ref"].as_str().unwrap().to_owned();
+        sent.lock().unwrap().push(session.clone());
+        async move {
+            assert_ne!(session, "broken", "breaks off on purpose");
+            std::future::pending::<Result<(), String>>().await
+        }
+    };
+    let mut waker = Waker::default();
+    waker.round(&store, true, deliver).await.unwrap();
+    assert!(waker.settle(&store).await.unwrap());
+    waker.round(&store, true, deliver).await.unwrap();
+    letter();
+    waker.round(&store, true, deliver).await.unwrap();
+    assert_eq!(*sent.lock().unwrap(), ["broken", "slow", "broken"], "the new letter, once");
+    let file = std::fs::read_to_string(store.topic_path("t").unwrap()).unwrap();
+    assert!(file.contains("\"unconfirmed\":true"), "{file}");
+}
