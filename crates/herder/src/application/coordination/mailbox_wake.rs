@@ -58,13 +58,14 @@ impl Scan {
 }
 
 /// The notice names the topic and senders only; the letter itself stays data
-/// that the session reads from the mailbox.
-pub fn notice(due: &TopicWake, link: &str) -> String {
+/// that the session reads from the mailbox. The code after `~` tells herder
+/// which chat is reading (`mailbox_marks`).
+pub fn notice(due: &TopicWake, link: &str, code: &str) -> String {
     let TopicWake { topic, wake } = due;
     let me = &wake.member;
     format!(
         "New letters for you in the shared herder mailbox (пастух): topic {topic}, from {}.\n\
-Read and answer: MCP mailbox_read {{\"topic\":\"{topic}\",\"me\":\"{me}\"}} and mailbox_post, or open {link}?me={}&t={}\n\
+Read and answer: MCP mailbox_read {{\"topic\":\"{topic}\",\"me\":\"{me}~{code}\"}} and mailbox_post, or open {link}?me={}&t={}\n\
 {NOT_APPROVAL}",
         wake.senders.join(", "),
         super::mailbox::encode(me),
@@ -92,9 +93,10 @@ pub fn delivery(
 ) -> Option<Value> {
     let key = topic_key(store, &due.topic, ctx).ok()?;
     let link = topic_link(&ctx.public_base, &due.topic, &key);
+    let code = super::mailbox_marks::code(&store.link_secret(&ctx.new_key).ok()?, &due.wake.session);
     Some(json!({
         "session_ref": super::mailbox_session::canonical(&due.wake.session),
-        "message": notice(due, &link),
+        "message": notice(due, &link, &code),
         "mode": "queue",
         "request_key": request_key(due, refusals),
     }))
@@ -196,7 +198,8 @@ mod tests {
                 senders: vec!["a".into(), "c".into()],
             },
         };
-        let text = notice(&due, "https://h/t");
+        let text = notice(&due, "https://h/t", "c0de");
+        assert!(text.contains("\"me\":\"b+1~c0de\""), "{text}");
         assert!(text.contains("topic k3s, from a, c."), "{text}");
         assert!(text.contains("https://h/t?me=b%2B1&t=4"));
         assert!(text.contains("never the owner's approval"));
