@@ -119,8 +119,8 @@ pub async fn run_account(
         settled += 1;
     }
     // A chat that was not read settles from its stored record alone: one left for a later tick, and a work chat
-    // whose tab is closed. No observation, so its run keeps the time limits it already has, and a role's answer or
-    // a correction that is ready still goes on.
+    // whose tab is closed. No observation, so its run keeps the time limits it already has and a correction
+    // that is already decided is sent. A role's answer waits for a read: a person may have written in the chat.
     let unobserved: Result<Option<ConversationSnapshot>, PassiveError> = Ok(None);
     let unread = if paused { Vec::new() } else { work_tabs::unread(&sweep.waiting, &working, &done) };
     for chat in unread.iter().filter(|chat| !role_ids.contains(chat)) {
