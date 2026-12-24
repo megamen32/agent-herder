@@ -390,9 +390,7 @@ impl WaitAutomationApplication {
         };
         let idle_only = crate::adapters::ahap_dispatch::manifest::caps(self.source.harness()).idle_continuation;
         if idle_only && !enabled { return Ok(()); }
-        // An open question to a person holds the session (`Selection::Skip`): the chat is not read for it. The question
-        // lives in the local request store, so this costs no read of the page and no write gate.
-        if questions.has_outstanding(&human)? { return Ok(()); }
+        if questions.has_outstanding(&human)? { return Ok(()); } // an open question holds the session: no chat read for it
         let control = w.control.clone();
         let observation = tokio::task::spawn_blocking(move || control.watchdog_observe(&address))
             .await
@@ -478,8 +476,7 @@ impl WaitAutomationApplication {
                 break 'decided Err((observed_address.clone(), expected));
             }
             let Some(value) = value else {
-                // A chat last sent to a day ago or more, whose page cannot be read: no blind continuation (the step is told
-                // the session is not ours to continue) and no look more often than every half an hour.
+                // Sent to a day ago or more and unreadable: no blind continuation, no look sooner than half an hour.
                 let stale = park::stale(park::last_sent_age(writer.connection(), &session.0, now));
                 match fail_open::step(&turn, &writer, &mut s, &input.0, observed, enabled && !stale, busy)? {
                     fail_open::Step::Deliver(key) => break 'decided Ok(key),
