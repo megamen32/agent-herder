@@ -7,6 +7,10 @@ use std::{collections::HashMap, sync::{Mutex, OnceLock}, time::{Duration, Instan
 
 /// How long a tab of ours may stand unused.
 pub(super) const IDLE: Duration = Duration::from_secs(5 * 60);
+/// A tab of ours that was used (taken, or its lease released after a turn) less than this ago is not closed to make room
+/// and not swept: live 24.12 a chat created by the autopilot lost its tab 18 s after its turn ended and the next read
+/// had nothing to read from.
+pub(super) const RECENT: Duration = Duration::from_secs(2 * 60);
 /// How often the sweep looks, at most.
 pub(super) const EVERY: Duration = Duration::from_secs(60);
 /// How many tabs one sweep closes (each close is a page probe under a lease).
@@ -43,6 +47,19 @@ pub(super) fn unused_for(last: Option<Instant>, process_start: Instant, now: Ins
 pub(super) fn idle_for(browser: &str, tab: u64) -> Duration {
     let last = used().lock().ok().and_then(|map| map.get(&(browser.to_owned(), tab)).copied());
     unused_for(last, started(), Instant::now())
+}
+
+/// Pure: tabs of ours used lately are pinned, whatever they are (never closed to make room, shown as pinned to the owner).
+pub(super) fn protect_recent(slots: Vec<Slot>, unused: &dyn Fn(u64) -> Duration, recent: Duration) -> Vec<Slot> {
+    slots
+        .into_iter()
+        .map(|mut slot| {
+            if slot.herder && matches!(slot.used, Use::Read | Use::Unread | Use::Home) && unused(slot.id) < recent {
+                slot.used = Use::Pinned;
+            }
+            slot
+        })
+        .collect()
 }
 
 /// Pure: the tabs to close now, oldest first, at most `max`. Only a tab herder owns (a label, its own lease records or a
@@ -86,6 +103,25 @@ mod tests {
         let left: Vec<_> = slots.iter().filter(|s| !first.contains(&s.id)).cloned().collect();
         assert_eq!(pick(&left, &old, IDLE, 99).len(), 8);
         assert!(!pick(&slots, &old, IDLE, 99).contains(&1));
+    }
+
+    #[test]
+    fn a_chat_created_a_moment_ago_is_never_the_tab_that_makes_room_for_the_next_request() {
+        use super::super::tab_capacity::{Plan, eviction_plan};
+        let fresh = |id: u64| if id == 30 { 18 * Duration::from_secs(1) } else { 10 * MIN };
+        let full = vec![
+            slot(30, &chat(30), Use::Read, Lease::Free, true), // the new chat: its turn ended 18 s ago
+            slot(31, &chat(31), Use::Read, Lease::Free, true), // read ten minutes ago
+        ];
+        let slots = protect_recent(full.clone(), &fresh, RECENT);
+        assert_eq!(eviction_plan(&slots, 0, 0, &std::collections::HashSet::new()), Plan::Evict(31), "the older tab goes, not the new chat");
+        // Nothing else to close: the request asks instead of closing the new chat.
+        let only_new = protect_recent(vec![full[0].clone()], &fresh, RECENT);
+        assert_eq!(eviction_plan(&only_new, 0, 0, &std::collections::HashSet::new()), Plan::Ask);
+        // An unread chat, a home page of ours: the same; the owner's own tab and a tab used long ago are as they were.
+        let unread = protect_recent(vec![slot(30, &chat(30), Use::Unread, Lease::Free, true), slot(32, "/", Use::Foreign, Lease::Free, false)], &|_| Duration::ZERO, RECENT);
+        assert_eq!((unread[0].used, unread[1].used), (Use::Pinned, Use::Foreign));
+        assert!(pick(&only_new, &|_| 10 * MIN, IDLE, 9).is_empty(), "a pinned tab is not swept either");
     }
 
     #[test]
