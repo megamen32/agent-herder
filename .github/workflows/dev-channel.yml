@@ -1,0 +1,74 @@
+name: Dev channel
+
+# Every push to main that passed the full CI replaces the files of the prerelease `dev`. The tag `dev` itself never
+# moves (a moved tag breaks `git fetch --tags`); the commit of the build is in the release text and in SOURCE_SHA.
+# Rules: docs/release-channels.md.
+on:
+  workflow_run:
+    workflows: ['Fleet session routing']
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dev-channel
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: >-
+      github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      SHA: ${{ github.event.workflow_run.head_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Is this build newer than the published one
+        id: decide
+        run: |
+          # The title of the release `dev` is `dev <commit>`; before the first build there is no such release.
+          title=$(gh api "repos/$GH_REPO/releases/tags/dev" --jq .name 2>"$RUNNER_TEMP/error") || {
+            grep -q 'HTTP 404' "$RUNNER_TEMP/error" || { cat "$RUNNER_TEMP/error" >&2; exit 1; }
+            title=
+          }
+          published=$(sed -n 's/^dev //p' <<< "$title")
+          python3 scripts/release_channel.py dev "$SHA" "$published" | tee -a "$GITHUB_OUTPUT"
+          echo "exists=$([ -n "$title" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+      - name: Pack
+        if: steps.decide.outputs.publish == 'true'
+        run: |
+          mkdir -p in/bin in/web out
+          gh run download "${{ github.event.workflow_run.id }}" -n release-binaries -D in
+          gh run download "${{ github.event.workflow_run.id }}" -n web-static -D in/web
+          tar --zstd -C in/bin -xf in/release-binaries.tar.zst
+          (cd in/bin && sha256sum -c SHA256SUMS && test "$(cat SOURCE_SHA)" = "$SHA")
+          version="dev-$(TZ=UTC git show -s --format=%cd --date=format-local:%Y%m%d.%H%M "$SHA")-${SHA:0:8}"
+          python3 scripts/release_channel.py pack in/bin in/web "$version" "$SHA" out
+      - uses: actions/attest-build-provenance@v2
+        if: steps.decide.outputs.publish == 'true'
+        with:
+          subject-path: out/*
+      - name: Publish
+        if: steps.decide.outputs.publish == 'true'
+        run: |
+          notes="Latest build of main that passed the full CI: commit $SHA. The tag and the source archives below stay at the first dev build; only the attached files are updated. Stable versions: https://github.com/$GH_REPO/releases/latest"
+          if [ "${{ steps.decide.outputs.exists }}" != true ]; then
+            gh release create dev --prerelease --latest=false --target "$SHA" --title "dev" --notes "$notes"
+          fi
+          gh release upload dev out/* --clobber
+          gh release edit dev --title "dev $SHA" --notes "$notes" --prerelease --latest=false

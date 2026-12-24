@@ -1,4 +1,5 @@
 use super::*;
+use crate::adapters::caller_meta;
 
 fn check_metadata(ctx: &RequestContext<RoleServer>) -> Result<(), ErrorData> {
     match ctx.meta.protocol_version() {
@@ -34,6 +35,20 @@ fn check_metadata(ctx: &RequestContext<RoleServer>) -> Result<(), ErrorData> {
         }
     }
     Ok(())
+}
+
+/// Names of metadata keys and the client's program, never their values.
+fn unnamed_caller(tool: &str, ctx: &RequestContext<RoleServer>) -> String {
+    let agent = ctx
+        .extensions
+        .get::<http::request::Parts>()
+        .and_then(|parts| parts.headers.get("user-agent"))
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("-");
+    let keys: Vec<&str> = ctx.meta.keys().map(String::as_str).take(16).collect();
+    let mut line = format!("mailbox caller names no session tool={tool} agent={agent:?} meta={keys:?}");
+    line.truncate(line.floor_char_boundary(600));
+    line
 }
 
 fn tools() -> Vec<Tool> {
@@ -98,7 +113,7 @@ impl ServerHandler for NativeServer {
     fn get_info(&self) -> ServerConfig {
         let capabilities = catalog_watch::announce(ServerCapabilities::builder().enable_tools().build());
         ServerConfig::new(capabilities)
-            .with_server_info(Implementation::new("agent-herder", env!("CARGO_PKG_VERSION")))
+            .with_server_info(Implementation::new("agent-herder", crate::VERSION))
     }
     fn accepted_subscription_filter(&self, _: &SubscriptionFilter) -> Option<SubscriptionFilter> {
         catalog_watch::accepted()
@@ -138,6 +153,15 @@ impl ServerHandler for NativeServer {
             // Declared parent, not transport-verified self binding.
             server.identity = server.identity.clone().with_caller_session(Some(parent.0.clone()));
         }
+        let declared = caller_meta::session_address(&ctx.meta).or_else(|| {
+            let peer = server.identity.caller_session()?;
+            caller_meta::address(&peer.harness, &peer.native_session_id)
+        });
+        if declared.is_none() && request.name.starts_with("mailbox_") {
+            // Shows which clients cannot be woken without naming their session.
+            crate::application::log_queue::line(unnamed_caller(&request.name, &ctx));
+        }
+        server.identity = server.identity.with_declared_session(declared);
         let mut request = request;
         crate::application::human_request::accept_input(&mut request)?;
         let interactive = crate::application::human_request::is_interactive(&request)

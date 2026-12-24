@@ -248,6 +248,11 @@ pub(super) struct MailboxRead {
     /// Show letters after this seq instead of the unread ones.
     cursor: Option<u64>,
     limit: Option<u64>,
+    /// Only letters with these tags, read or not: important, question, plan,
+    /// report, log. Opens the reports and logs that an answer counts in `folded`.
+    tags: Option<Vec<String>>,
+    /// Show reports and logs in full as well.
+    all: Option<bool>,
 }
 #[derive(JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -259,6 +264,11 @@ pub(super) struct MailboxPost {
     /// Ids this letter is for. A named member with a session is woken.
     to: Option<Vec<String>>,
     reply_to: Option<u64>,
+    /// Tag every letter. important: broken or concerns everyone. question: you
+    /// wait for an answer. plan: you are about to restart, deploy or do something
+    /// risky, and until when. report: what you did and how to undo it. log:
+    /// progress nobody has to read. Reports and logs are folded for readers.
+    tag: Option<String>,
     /// Any random string; the same nonce from the same id writes once.
     nonce: Option<String>,
 }
@@ -275,6 +285,8 @@ pub(super) struct MailboxJoin {
     topic: String,
     me: String,
     about: Option<String>,
+    /// Needed only when an answer asks for it in `wake.ask`; Codex and OpenCode
+    /// connected to herder directly are recognised by themselves.
     /// Your herder session_ref (session_context shows it); in a claude.ai cloud
     /// session it is `claude-web:session_…` with your own id. Herder then sends a
     /// notice there when a letter names you in `to` or answers yours. Empty
@@ -423,9 +435,16 @@ pub(super) fn flat_schema(row: &Flat) -> serde_json::Value {
     }
     if let Some(mut schema) = legacy_schema(row.tool) {
         crate::mcp::lax_int::widen_integers(&mut schema);
-        return row
+        let mut schema = row
             .action
             .map_or(schema.clone(), |action| variant_schema(schema, action));
+        if row.name == "search_transcripts" {
+            schema["properties"]["session_ref"] = serde_json::json!({"type":["string","null"],
+                "description":"Search only this session."});
+            schema["properties"]["around"] = serde_json::json!({"type":["integer","null"],"minimum":0,"maximum":3,
+                "description":"With session_ref: neighbouring messages around each hit."});
+        }
+        return schema;
     }
     let schema = coordination_schema(row.name).expect("flat coordination schema exists");
     with_properties(schema)

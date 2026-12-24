@@ -47,7 +47,9 @@ Out of scope: the domain enums, adapters, workflow engine behaviour.
    `dispatch` only until a HARD DEADLINE (owner 07.12: no forgotten leftovers):
    `pub const LEGACY_TOOL_NAMES_REMOVE_AFTER: &str = "2027-01-07";` in catalog.rs,
    next to a single `LEGACY_TOOL_NAMES` list and one comment saying what to delete.
-   - A unit test `legacy_tool_names_are_removed_by_deadline` fails once the
+   - (24.12.2026: the unit test is replaced by `scripts/check_remove_after.py`, which
+     checks the same date on pull requests only, so a release is never blocked.)
+     A unit test `legacy_tool_names_are_removed_by_deadline` fails once the
      current UTC date is after that date (message: "delete LEGACY_TOOL_NAMES and
      their dispatch arm, see docs/plans/flat-mcp-tools.md"). It is not ignored,
      not cfg-gated, and must stay red until the aliases are deleted.

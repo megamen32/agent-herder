@@ -17,7 +17,7 @@ use crate::{
         create::ZcodeCreateTransport,
         create_args::{SessionRequest, rename_args, session_args, session_id, validate_request},
         create_mcp::gptadmin_mcp_servers,
-        create_model::verify_pin,
+        create_model::{unavailable, verify_pin},
         create_project::{NativeProject, not_open_as_project, resolve_project},
     },
     application::target::NativeCreateOutcome,
@@ -73,7 +73,7 @@ pub(crate) async fn prepare<T: ZcodeCreateTransport>(
                 .call("model-selection", "getView", json!([]))
                 .await
                 .map_err(|_| "ZCode model registry is unavailable".to_owned())?;
-            Some(verify_pin(pin, &view).map_err(str::to_owned)?)
+            Some(verify_pin(pin, &view).map_err(|_| unavailable(pin, &view))?)
         }
     };
     Ok(Prepared {

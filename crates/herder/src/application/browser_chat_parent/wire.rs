@@ -137,16 +137,22 @@ const COOLDOWN_CODES: [&str; 2] = ["owner_read_cooling_down", "rate_limited"];
 pub fn tool_error(content: &Value) -> ParentSinkError {
     let owner = content["code"].as_str();
     let retry_after_ms = owner.filter(|code| COOLDOWN_CODES.contains(code)).and(content["retry_after_ms"].as_u64());
+    // A command to a tab that is gone answers with Chrome's own words (`CHROME_ERROR`, "No tab with id: N."), a claim with
+    // `TAB_NOT_FOUND`: both are the same fact (live 24.12: the window was closed and the runner never learned that its tabs
+    // were gone, because only the second kind was known).
+    let gone = content["error"]["code"] == "CHROME_ERROR" && content["error"]["message"].as_str().is_some_and(|text| text.starts_with("No tab with id"));
     ParentSinkError {
         code: "browser_chat_tool_error",
         retry_at: None,
         retry_after_ms,
-        message: content["error"]["code"]
-            .as_str()
-            .or_else(|| content["error"]["message"].as_str())
-            .or(owner)
-            .unwrap_or("tool error")
-            .into(),
+        message: if gone { "TAB_NOT_FOUND" } else {
+            content["error"]["code"]
+                .as_str()
+                .or_else(|| content["error"]["message"].as_str())
+                .or(owner)
+                .unwrap_or("tool error")
+        }
+        .into(),
     }
 }
 
@@ -212,11 +218,15 @@ mod tests {
             "effect": "none", "retry_after_ms": 250, "message": "Owner queue is full"});
         let no_retry = json!({"code": "owner_read_cooling_down", "owner": "a", "stage": "owner", "error": "cooling_down", "effect": "none"});
         let tab_missing = json!({"error": {"code": "TAB_NOT_FOUND"}});
+        let tab_gone = json!({"error": {"code": "CHROME_ERROR", "message": "No tab with id: 895859061."}});
+        let other_chrome = json!({"error": {"code": "CHROME_ERROR", "message": "Cannot access a chrome:// URL"}});
         let cases = [
             (cooldown, Some(240_000), "owner_read_cooling_down"),
             (queue_full, None, "owner_queue_full"),
             (no_retry, None, "owner_read_cooling_down"),
             (tab_missing, None, "TAB_NOT_FOUND"),
+            (tab_gone, None, "TAB_NOT_FOUND"),
+            (other_chrome, None, "CHROME_ERROR"),
         ];
         for (structured, retry, message) in cases {
             let error = failed(structured.clone()).unwrap_err();

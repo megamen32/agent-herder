@@ -286,6 +286,7 @@ fn answer(shared: &Shared, method: &str, args: &Value) -> Answer {
     match method {
         "readTree" => ok(project_tree(&shared.root)),
         "loadMcpFromUserDirectory" => ok(json!({"servers": []})),
+        "getView" => ok(json!({"providers": [{"providerId": "prov", "models": [{"modelId": "glm", "config": {"optionSpecs": {"reasoningLevel": {"values": ["low", "high"]}}}}]}]})),
         "renameTask" => {
             counters.renames.lock().unwrap().push(args.clone());
             ok(json!({}))

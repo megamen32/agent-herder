@@ -16,6 +16,8 @@ pub mod harness_lists;
 pub mod mailbox;
 #[cfg(unix)]
 pub mod mailbox_page;
+pub mod mailbox_session;
+pub mod mailbox_view;
 #[cfg(unix)]
 pub mod mailbox_wake;
 pub mod memory_check;

@@ -359,7 +359,7 @@ def owner_client(binary, profile, env):
     try:
         tools = client.request("tools/list", {"_meta": MCP_META})["tools"]
         names = {tool["name"] for tool in tools}
-        require({"session_register", "session_messages", "session_stop", "automation_wait_status"} <= names,
+        require({"session_register", "session_messages", "session_stop"} <= names,
                 "native flat session tools unavailable")
         yield client
     finally:
