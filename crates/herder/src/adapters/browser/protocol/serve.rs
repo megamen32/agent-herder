@@ -155,7 +155,9 @@ async fn run_call<D: Dispatcher>(
     let busy = dispatcher.busy();
     let answer_busy = |busy: &D::Busy, call: &Call| D::answer_while_busy(busy, &call.method, &call.params);
     let result = {
-        let mut flight = Box::pin(super::super::cause::scoped(dispatcher.dispatch(&call.method, &call.params)));
+        // The call is boxed first: its state is large, and moving it by value into another future overflows a debug stack.
+        let work = Box::pin(dispatcher.dispatch(&call.method, &call.params));
+        let mut flight = Box::pin(super::super::cause::scoped(work));
         let due = sleep_until(Instant::now() + grace);
         tokio::pin!(due);
         let mut late = false;
