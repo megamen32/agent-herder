@@ -3,6 +3,7 @@ use crate::{
     adapters::ahap_dispatch::{Call, Fault},
     application::claude_web_parent::valid_session,
 };
+use base64::{Engine, engine::general_purpose::STANDARD};
 use reqwest::{Client, redirect::Policy};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::{Path, PathBuf}, time::Duration};
@@ -131,7 +132,7 @@ impl Web {
                 Ok(Value::Array(found.into_values().collect()))
             }
             "cancelTurn" => self.fetch(&format!("{id}/interrupt"), &[], true).await,
-            "getSessionMessages" | "getTranscript" => {
+            "getSessionMessages" | "getTranscript" | "getRawTranscript" => {
                 let mut messages: Vec<_> = self
                     .pages(&events, None)
                     .await?
@@ -142,12 +143,22 @@ impl Web {
                 if call.method() == "getTranscript" {
                     return Ok(transcript(&messages));
                 }
+                if call.method() == "getRawTranscript" {
+                    return Ok(web_raw(id, &messages));
+                }
                 let n = call.params.limit.unwrap_or(u32::MAX) as usize;
                 Ok(Value::Array(messages.split_off(messages.len().saturating_sub(n))))
             }
             _ => Ok(Value::Null),
         }
     }
+}
+
+/// Search and export read a session as raw text: one message per line.
+fn web_raw(id: &str, messages: &[Value]) -> Value {
+    let lines = messages.iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
+    json!({"bytes_base64":STANDARD.encode(lines),"complete":true,"timestampCoverage":"none",
+        "source":{"kind":"native-api","location":id,"format":"jsonl"}})
 }
 
 pub(super) fn references(events: &[Value], parent: &str, found: &BTreeMap<String, Value>) -> Vec<String> {
@@ -253,6 +264,8 @@ pub(in crate::adapters) async fn request(
     call: Call,
     local: Vec<Value>,
 ) -> (Value, Call, Result<Value, Fault>) {
+    let cli = PathBuf::from(std::env::var_os("CLAUDE_BIN").unwrap_or_else(|| "claude".into()));
+    futures_util::future::join_all(dirs.iter().map(|dir| super::login::renew(&cli, dir))).await;
     let result = across(API, &dirs, &call).await;
     let result = if call.method() == "listSessions" {
         Ok(merge(local, result, call.params.options.as_ref().and_then(|o| o["cwd"].as_str())))
@@ -338,6 +351,38 @@ mod account_tests {
                 dir
             })
             .collect()
+    }
+
+    /// Search and export take a session as raw text; a web session has no file.
+    #[tokio::test]
+    async fn a_web_session_has_a_raw_transcript() {
+        use crate::adapters::ahap_dispatch::{Action, Phase, Profile};
+        use std::io::{BufRead, BufReader, Write};
+        let root = tempfile::tempdir().unwrap();
+        let dirs = accounts(root.path())[..1].to_vec();
+        let socket = crate::test_ports::loopback_listener();
+        let api = format!("http://{}/v1/sessions/", socket.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = socket.accept().unwrap();
+            let line = BufReader::new(&stream).lines().map(Result::unwrap).take_while(|s| !s.is_empty()).next();
+            let body = json!({"has_more":false,"data":[
+                {"type":"user","uuid":"u1","message":{"role":"user","content":"найди иголку"}},
+                {"type":"assistant","uuid":"u2","message":{"role":"assistant","content":[
+                    {"type":"tool_use","name":"mcp__hearthbot__post_message","input":{"text":"Готово"}}]}}]})
+            .to_string();
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            line.unwrap()
+        });
+        let profile = Profile::new("claude", &["init", "getRawTranscript"]).unwrap();
+        let input = br#"{"jsonrpc":"2.0","id":1,"method":"getRawTranscript","params":{"id":"session_ABC"}}"#;
+        let (_, Ok(Action::Invoke(call))) = profile.dispatch(Phase::Ready, input) else { panic!() };
+        let raw = across(&api, &dirs, &call).await.unwrap();
+        let text = String::from_utf8(STANDARD.decode(raw["bytes_base64"].as_str().unwrap_or_default()).unwrap()).unwrap();
+        let rows: Vec<Value> = text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(rows.iter().map(|r| r["text"].as_str().unwrap()).collect::<Vec<_>>(), ["найди иголку", "Готово"]);
+        assert_eq!(raw["complete"], true);
+        assert_eq!(raw["source"], json!({"kind":"native-api","location":"session_ABC","format":"jsonl"}));
+        assert!(server.join().unwrap().starts_with("GET /v1/sessions/session_ABC/events"));
     }
 
     /// An interrupt goes once, to the account that owns the session; the
