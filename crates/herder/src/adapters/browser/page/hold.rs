@@ -51,11 +51,13 @@ pub(super) fn done_since(items: &[Value], chat: &str, since_ms: u64) -> bool {
 pub(super) const END_GRACE_MS: u64 = 8_000;
 
 /// Pure: the turn is over for the hold: its `done` is in, and the stream has ended too (an `answer` or `stream_end` of the chat
-/// at or after the send), or the grace after the `done` has passed.
+/// at or after the send, whole), or the grace after the `done` has passed.
 pub(super) fn turn_over(items: &[Value], chat: &str, since_ms: u64, now_ms: u64) -> bool {
     let mine = |name: &str| items.iter().filter(move |event| event["name"] == name && event["data"]["conversationId"] == chat && event["ts"].as_u64().is_some_and(|at| at.saturating_add(2_000) >= since_ms));
     let Some(done_at) = mine("done").filter_map(|event| event["ts"].as_u64()).max() else { return false };
-    mine("answer").next().is_some() || mine("stream_end").next().is_some() || now_ms >= done_at.saturating_add(END_GRACE_MS)
+    // `stream_end` proves nothing: it may come before the answer or outlive its loss. A whole answer (or the `silent` list of a
+    // turn without text) of this send does.
+    mine("answer").any(|event| event["data"]["complete"] == true) || mine("silent").next().is_some() || now_ms >= done_at.saturating_add(END_GRACE_MS)
 }
 
 pub(super) fn is_held(browser: &str, tab: u64) -> bool {
@@ -188,16 +190,21 @@ mod tests {
     #[test]
     fn table_the_hold_waits_for_the_stream_end_after_a_done_but_not_for_ever() {
         let ev = |name: &str, ts: u64| serde_json::json!({"name": name, "ts": ts, "data": {"conversationId": CHAT}});
+        let answer_whole = |ts: u64| serde_json::json!({"name": "answer", "ts": ts, "data": {"conversationId": CHAT, "complete": true}});
         for (items, now, expected) in [
             (vec![], 20_000, false),
             (vec![ev("conversation", 10_000)], 20_000, false),
             // The turn-complete frame came first: the stream (and the answer) is not here yet.
             (vec![ev("done", 19_000)], 20_000, false),
             (vec![ev("done", 19_000)], 19_000 + END_GRACE_MS, true),
-            (vec![ev("done", 19_000), ev("stream_end", 19_500)], 20_000, true),
-            (vec![ev("answer", 19_100), ev("done", 19_200)], 20_000, true),
+            // The stream's end does not prove the answer arrived.
+            (vec![ev("done", 19_000), ev("stream_end", 19_500)], 20_000, false),
+            (vec![ev("done", 19_000), ev("stream_end", 19_500)], 19_000 + END_GRACE_MS, true),
+            (vec![ev("answer", 19_100), ev("done", 19_200)], 20_000, false),
+            (vec![answer_whole(19_100), ev("done", 19_200)], 20_000, true),
+            (vec![ev("silent", 19_100), ev("done", 19_200)], 20_000, true),
             // An answer without a done does not end it.
-            (vec![ev("answer", 19_100)], 20_000, false),
+            (vec![answer_whole(19_100)], 20_000, false),
         ] {
             assert_eq!(turn_over(&items, CHAT, 9_000, now), expected, "{items:?} at {now}");
         }
