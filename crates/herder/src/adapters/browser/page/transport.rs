@@ -35,3 +35,15 @@ impl PageConnection {
         cdp_value(result)
     }
 }
+
+impl PageConnection {
+    /// A tab created blank has a lease without an origin, and the bridge binds a route label only under a lease at the
+    /// observed origin: take the tab again (a new lease, same owner) after the page loaded, and put the page script back
+    /// under it (live 24.12: every anchor created for a label failed `LEASE_REQUIRED`, so no read or send could start).
+    pub(in crate::adapters::browser) async fn reclaim_after_load(&mut self, origin: &str) -> Result<(), CdpError> {
+        let Self::Bezbrowser { mcp, browser_id, tab, lease, .. } = self else { return Err(CdpError::Protocol) };
+        reclaim_lease(mcp, browser_id, *tab, lease).await?;
+        self.ensure_network_script(origin, true).await;
+        Ok(())
+    }
+}

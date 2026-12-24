@@ -140,8 +140,20 @@ async fn resolve(config: &Config, intent: Intent<'_>, allow_create: bool, wait: 
         if created {
             let lease = page.connection().owned_hint_lease(std::time::Instant::now()).ok_or(RpcError::Unavailable)?;
             let window = tab["windowId"].as_u64().ok_or(RpcError::Unavailable)?;
-            let result = call_mcp(mcp, "browser_tab_label_set", json!({"browserId":browser,"tabId":id,"windowId":window,"leaseId":lease.lease_id,"routeKey":route_key})).await;
-            if !result.is_ok_and(|v| v["bound"] == true) { return Err(RpcError::Unavailable); }
+            let set = |lease_id: String| call_mcp(mcp.clone(), "browser_tab_label_set", json!({"browserId":browser,"tabId":id,"windowId":window,"leaseId":lease_id,"routeKey":route_key}));
+            let mut result = set(lease.lease_id).await;
+            if !result.as_ref().is_ok_and(|v| v["bound"] == true) {
+                // The lease of a tab created blank has no origin yet: take the tab again under the loaded page and repeat once.
+                crate::adapters::chatgpt::diag_emit(&format!("chatgpt route label refused ({:?}): the tab is claimed again and the label repeated once", result.as_ref().err()));
+                if page.connection().reclaim_after_load(config.provider.origin()).await.is_ok() && let Some(lease) = page.owned_hint_lease(std::time::Instant::now()) {
+                    result = set(lease.lease_id).await;
+                }
+            }
+            // Fail open: the label is a convenience (the tab is remembered by its id as well); a tab that cannot be labelled is
+            // still our own fresh tab, so the work goes on with a warning instead of refusing every read and send.
+            if !result.is_ok_and(|v| v["bound"] == true) {
+                crate::adapters::chatgpt::diag_emit("chatgpt route label not bound after a second try: the fresh tab is used without it");
+            }
         } else {
             let url = reqwest::Url::parse(tab["url"].as_str().ok_or(RpcError::Identity)?).map_err(|_| RpcError::Identity)?;
             if !url.username().is_empty() || url.password().is_some() || url.query().is_some() || url.fragment().is_some() { return Err(RpcError::Identity); }
@@ -263,7 +275,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     #[derive(Default)]
-    struct Fake { calls: Mutex<Vec<(String, Value)>>, legacy: bool, invalidated: bool, fail_after_claim: Option<&'static str>, fail_label: bool, busy: bool, lost: std::sync::atomic::AtomicBool }
+    struct Fake { calls: Mutex<Vec<(String, Value)>>, legacy: bool, invalidated: bool, fail_after_claim: Option<&'static str>, fail_label: bool, label_needs_claim: bool, busy: bool, lost: std::sync::atomic::AtomicBool }
     impl BrowserMcp for Fake {
         fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
             crate::adapters::browser::schema_check::assert_valid(tool, &args);
@@ -287,6 +299,7 @@ mod tests {
                 }
                 "browser_tabs" if args["action"] == "create" => json!({"tab":{"tabId":9},"lease":{"leaseId":"lease"},"sessionId":"session"}),
                 "browser_tab_claim" => json!({"lease":{"leaseId":"lease"},"sessionId":"session"}),
+                "browser_tab_label_set" if self.label_needs_claim && !claimed => return Err(ParentSinkError { code: "browser_chat_tool_error", message: "LEASE_REQUIRED".into(), retry_at: None, retry_after_ms: None }),
                 "browser_tab_label_set" => json!({"bound":!self.fail_label}),
                 "browser_tab_release" => Value::Null,
                 // The network script is not armed in these fixtures: the flow stays as it was.
@@ -421,13 +434,36 @@ mod tests {
         }
     }
 
+    fn config_with(fake: Arc<Fake>, home: &std::path::Path) -> Config {
+        Config { provider: Provider::ChatGpt, identity: CdpTargetIdentity { node_id:"node".into(), instance_id:"instance".into(), browser_context_id:"profile".into(), target_id:"bezbrowser-anchor".into() }, endpoint:"https://chatgpt.com".into(), scope:"a".repeat(64), origin_port:None, extension:None, browser_id:Some("profile".into()), bezbrowser_namespace:Some("binding".into()), bezbrowser_legacy_namespace:None, bezbrowser:Some(fake), home:home.into(), cwd:home.into() }
+    }
+
+    fn count(fake: &Fake, tool: &str, action: Option<&str>) -> usize {
+        fake.calls.lock().unwrap().iter().filter(|(t, a)| t == tool && action.is_none_or(|x| a["action"] == x)).count()
+    }
+
     #[tokio::test]
-    async fn failed_label_closes_created_anchor() {
+    async fn a_label_that_cannot_be_bound_does_not_stop_the_work() {
+        // Fail open (24.12): the fresh tab is used without the label, tried twice, and never closed for it.
         let home = tempfile::tempdir().unwrap();
-        let fake = Arc::new(Fake { fail_label:true, ..Default::default() });
-        let config = Config { provider: Provider::ChatGpt, identity: CdpTargetIdentity { node_id:"node".into(), instance_id:"instance".into(), browser_context_id:"profile".into(), target_id:"bezbrowser-anchor".into() }, endpoint:"https://chatgpt.com".into(), scope:"a".repeat(64), origin_port:None, extension:None, browser_id:Some("profile".into()), bezbrowser_namespace:Some("binding".into()), bezbrowser_legacy_namespace:None, bezbrowser:Some(fake.clone()), home:home.path().into(), cwd:home.path().into() };
-        assert!(Sessions::open(&config).await.is_err());
-        assert_eq!(fake.calls.lock().unwrap().iter().filter(|(tool, args)| tool == "browser_tabs" && args["action"] == "close").count(), 1);
+        let fake = Arc::new(Fake { fail_label: true, ..Default::default() });
+        let sessions = Sessions::open(&config_with(fake.clone(), home.path())).await;
+        assert!(sessions.is_ok());
+        assert_eq!(count(&fake, "browser_tab_label_set", None), 2);
+        assert_eq!(count(&fake, "browser_tabs", Some("close")), 0);
+    }
+
+    #[tokio::test]
+    async fn a_tab_created_blank_is_claimed_again_when_the_bridge_wants_a_lease_at_the_loaded_origin() {
+        // Live 24.12: `browser_tab_label_set` answered LEASE_REQUIRED to the lease of a tab created at about:blank.
+        let home = tempfile::tempdir().unwrap();
+        let fake = Arc::new(Fake { label_needs_claim: true, ..Default::default() });
+        assert!(Sessions::open(&config_with(fake.clone(), home.path())).await.is_ok());
+        let calls = fake.calls.lock().unwrap();
+        let labels: Vec<_> = calls.iter().enumerate().filter(|(_, (t, _))| t == "browser_tab_label_set").map(|(i, _)| i).collect();
+        assert_eq!(labels.len(), 2);
+        assert!(calls[labels[0]..labels[1]].iter().any(|(t, _)| t == "browser_tab_claim"), "claimed again between the two tries");
+        assert!(calls.iter().all(|(t, a)| !(t == "browser_tabs" && a["action"] == "close")));
     }
 
     #[tokio::test]

@@ -175,6 +175,9 @@ jobs:
           /usr/bin/python3 -uB tests/native/chatgpt_hydrate_smoke.py \
             --bin-dir "$RUNNER_TEMP/herder-recovery-core/debug" \
             --output "$RUNNER_TEMP/browser-tabs-hydrate"
+          /usr/bin/python3 -uB tests/native/chatgpt_gone_tabs_smoke.py \
+            --bin-dir "$RUNNER_TEMP/herder-recovery-core/debug" \
+            --output "$RUNNER_TEMP/browser-tabs-gone-tabs"
           /usr/bin/python3 -uB tests/native/chatgpt_lost_end_smoke.py \
             --bin-dir "$RUNNER_TEMP/herder-recovery-core/debug" \
             --output "$RUNNER_TEMP/browser-tabs-lost-end"

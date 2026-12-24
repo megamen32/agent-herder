@@ -218,15 +218,18 @@ async function addTab(page) {
 const ok = p => ({ content: [{ type: "text", text: JSON.stringify(p) }], structuredContent: Array.isArray(p) ? { value: p } : p, isError: false });
 const bad = (code, message = code, details) => { const p = { error: { code, message, ...(details ? { details } : {}) } }; return { content: [{ type: "text", text: JSON.stringify(p) }], structuredContent: p, isError: true }; };
 const row = t => { const l = live(t); return { id: t.id, tabId: t.id, windowId: 1, browserId: BROWSER_ID, url: t.page.url(), title: "", active: false, leased: !!l, ...(l ? { owner: l.owner, leaseId: l.leaseId, lease: { leaseId: l.leaseId, owner: l.owner, tabId: t.id, fence: t.fence } } : {}) }; };
+// Like the live bridge 0.8.6 (24.12): a lease keeps the origin the tab showed when it was taken; a tab created blank has none.
+const originOf = t => { try { const u = new URL(t.page.url()); return u.protocol === "about:" ? null : u.origin; } catch { return null; } };
 function claim(t, a, client) {
-  const cur = live(t); const same = cur && (a.leaseId === cur.leaseId || cur.client === client && cur.owner === (a.owner ?? "agent"));
-  if (cur && !same && !a.force) { if (MODE !== "0.8.3") return bad("TAB_LEASED", "tab is leased", { owner: cur.owner, holder: cur.client }); }
-  t.lease = same && MODE !== "0.8.3" ? { ...cur, until: Date.now() + (a.ttlMs ?? 300000) } : { leaseId: randomUUID(), owner: a.owner ?? "agent", client, until: Date.now() + (a.ttlMs ?? 300000) };
+  const cur0 = live(t); const cur = cur0 && cur0.origin !== undefined && cur0.origin !== originOf(t) && cur0.client === client ? null : cur0;
+  const same = cur && (a.leaseId === cur.leaseId || cur.client === client && cur.owner === (a.owner ?? "agent"));
+  if (cur && !same && !a.force) { if (MODE !== "0.8.3") return bad("TAB_LEASED", "This tab has an active lease held by another owner. Use its leaseId, wait for expiry, or explicitly request force:true.", { tabId: t.id, fence: t.fence, owner: cur.owner, holder: cur.client, ttlMs: 300000 }); }
+  t.lease = same && MODE !== "0.8.3" ? { ...cur, until: Date.now() + (a.ttlMs ?? 300000) } : { leaseId: randomUUID(), owner: a.owner ?? "agent", client, origin: originOf(t), until: Date.now() + (a.ttlMs ?? 300000) };
   if (!same || MODE === "0.8.3") t.fence++;
   return ok({ lease: { leaseId: t.lease.leaseId, owner: t.lease.owner, tabId: t.id, fence: t.fence }, sessionId: "s-" + client, tab: row(t) });
 }
 async function call(name, a, client) {
-  if (a.browserId !== undefined && a.browserId !== BROWSER_ID) return bad("ROUTE_MISMATCH");
+  if (a.browserId !== undefined && a.browserId !== BROWSER_ID) return bad("BROWSER_OFFLINE", "The requested browser is not connected.", { browserId: a.browserId });
   if (name === "browser_status") return ok({ browsers: [{ browserId: BROWSER_ID, connected: true, userScripts: "available" }] });
   if (name === "browser_profiles") return ok({ profiles: [{ browserId: BROWSER_ID }] });
   if (name === "browser_script_list") return ok([...scripts.values()].map(({ code, ...s }) => s));
@@ -252,11 +255,16 @@ async function call(name, a, client) {
     if (a.action === "close") { const t = tabs.get(a.tabId); if (!t) return bad("TAB_NOT_FOUND"); await t.page.close(); return ok({ closed: true }); }
     return bad("UNSUPPORTED_ACTION");
   }
-  const t = tabs.get(a.tabId); if (!t) return bad("TAB_NOT_FOUND");
+  // Like the live bridge (24.12): a claim of a gone tab says TAB_NOT_FOUND, a release says that no lease is held, and every
+  // command to it carries Chrome's own words.
+  const t = tabs.get(a.tabId);
+  if (!t && name === "browser_tab_claim") return bad("TAB_NOT_FOUND", "The requested tab is not in this connected browser.", { tabId: a.tabId });
+  if (!t && name === "browser_tab_release") return bad("LEASE_REQUIRED", "The current leaseId is required to release a tab.", { browserId: BROWSER_ID, tabId: a.tabId });
+  if (!t) return bad("CHROME_ERROR", `No tab with id: ${a.tabId}.`);
   if (name === "browser_tab_claim") return claim(t, a, client);
   if (name === "browser_tab_release") { const l = live(t); if (l && a.leaseId && l.leaseId !== a.leaseId) return bad("LEASE_INVALID"); t.lease = null; return ok({ released: !!l }); }
   const l = live(t); if (a.leaseId && l?.leaseId !== a.leaseId) return bad("LEASE_INVALID", "stale lease");
-  if (name === "browser_tab_label_set") return ok({ bound: true });
+  if (name === "browser_tab_label_set") return l && l.origin && l.origin === originOf(t) ? ok({ bound: true }) : bad("LEASE_REQUIRED", "A live lease at the observed origin is required.", {});
   try {
     if (name === "browser_cdp") { if (flag("hydrate") && !t.hydrated && /herder\.chatgpt\.(ready|model|baseline)/.test(String(a.params?.expression ?? ""))) { t.hydrated = true; await t.cdp.send("Runtime.evaluate", { expression: "window.__hydrate && window.__hydrate()" }); } const r = await t.cdp.send(a.method, a.params ?? {}); if (process.env.TRACE) { const x = String(a.params?.expression ?? JSON.stringify(a.params ?? {})), k = a.method + x.slice(0, 60) + "…" + x.slice(-260) + " => " + JSON.stringify(r).slice(0, 500); if (k !== t.last) { t.last = k; log("cdp", { tab: t.id, k }); }
       if (x.includes('"op":"fill"') && r.result?.value?.value === false || x.includes('"op":"fill"') && JSON.stringify(r).includes("false")) log("fill-refused", { tab: t.id, html: await t.page.evaluate(() => document.querySelector("#prompt-textarea").innerHTML), inner: await t.page.evaluate(() => document.querySelector("#prompt-textarea").innerText), req: x.slice(-1500) }); } return ok(r); }
