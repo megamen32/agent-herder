@@ -16,6 +16,8 @@ pub const MAX_TODO_BYTES: usize = 2 * 1024;
 pub enum GoalState {
     #[default]
     Active,
+    /// A shared item nobody works on yet.
+    Open,
     Blocked,
     #[serde(alias = "completed")]
     Done,
@@ -24,7 +26,7 @@ pub enum GoalState {
 
 impl GoalState {
     pub fn open(self) -> bool {
-        matches!(self, Self::Active | Self::Blocked)
+        matches!(self, Self::Open | Self::Active | Self::Blocked)
     }
 }
 
