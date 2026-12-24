@@ -86,7 +86,7 @@ impl BrowserMcp for ActivityBrowser {
             "browser_cdp" => Ok(json!({})),
             // The network script of a created tab; it is not armed in these fixtures.
             "browser_script_save" | "browser_script_delete" => Ok(json!({"armed": false})),
-            "browser_script_list" => Ok(json!([])),
+            "browser_script_list" => Ok(json!({"value": []})),
             "browser_script_events" => Ok(json!({"events": [], "next": 0})),
             _ => panic!("unexpected operation: {tool}"),
         }

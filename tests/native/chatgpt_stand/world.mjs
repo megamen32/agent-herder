@@ -214,7 +214,8 @@ async function addTab(page) {
   page.on("close", () => tabs.delete(id)); page.on("dialog", d => d.dismiss().catch(() => {}));
   return t;
 }
-const ok = p => ({ content: [{ type: "text", text: JSON.stringify(p) }], structuredContent: p, isError: false });
+// Like the bridge: the text holds the result, the structured content an object (an array is wrapped as {value}).
+const ok = p => ({ content: [{ type: "text", text: JSON.stringify(p) }], structuredContent: Array.isArray(p) ? { value: p } : p, isError: false });
 const bad = (code, message = code, details) => { const p = { error: { code, message, ...(details ? { details } : {}) } }; return { content: [{ type: "text", text: JSON.stringify(p) }], structuredContent: p, isError: true }; };
 const row = t => { const l = live(t); return { id: t.id, tabId: t.id, windowId: 1, browserId: BROWSER_ID, url: t.page.url(), title: "", active: false, leased: !!l, ...(l ? { owner: l.owner, leaseId: l.leaseId, lease: { leaseId: l.leaseId, owner: l.owner, tabId: t.id, fence: t.fence } } : {}) }; };
 function claim(t, a, client) {
