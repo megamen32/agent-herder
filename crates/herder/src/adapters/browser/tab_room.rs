@@ -27,7 +27,7 @@ async fn classify(config: &Config, memory: &TabMemory, listing: &Value) -> Resul
     let drafts = Sessions::store(config).list().map_err(|_| RpcError::Unavailable)?;
     let slots = tab_capacity::slots(listing, &entries, &drafts, browser, now_ms());
     let slots = super::tab_pins::pin(slots, &super::tab_pins::current(browser, now_ms()));
-    Ok(super::idle_tabs::protect_recent(slots, &|id| super::idle_tabs::idle_for(browser, id), super::idle_tabs::RECENT))
+    Ok(super::idle_tabs::protect_recent(slots, &|id| super::idle_tabs::used_ago(browser, id), super::idle_tabs::RECENT))
 }
 
 async fn snapshot(config: &Config) -> Result<Vec<Slot>, RpcError> {
