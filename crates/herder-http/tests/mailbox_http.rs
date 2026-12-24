@@ -336,8 +336,9 @@ async fn a_slow_session_does_not_hold_the_letters_of_others() {
     let (sent, mut seen) = tokio::sync::mpsc::unbounded_channel();
     let deliver = |args: serde_json::Value| {
         let session = args["session_ref"].as_str().unwrap().to_owned();
-        sent.send(session.clone()).unwrap();
+        let sent = sent.clone();
         async move {
+            sent.send(session.clone()).unwrap();
             if session == "session:slow" {
                 std::future::pending::<()>().await;
             }
@@ -347,11 +348,10 @@ async fn a_slow_session_does_not_hold_the_letters_of_others() {
     let mut waker = Waker::default();
     let limit = std::time::Duration::from_secs(5);
     tokio::time::timeout(limit, waker.round(&store, true, deliver)).await.expect("held").unwrap();
+    assert_eq!(seen.recv().await.unwrap(), "session:slow");
     call("mailbox_post", serde_json::json!({"topic":"t","me":"c","text":"2","to":["b-fast", "a-slow"]}));
     tokio::time::timeout(limit, waker.round(&store, true, deliver)).await.expect("held").unwrap();
-    let first = seen.recv().await.unwrap();
-    let second = seen.recv().await.unwrap();
-    assert_eq!([first, second], ["session:slow", "session:fast"]);
+    assert_eq!(seen.recv().await.unwrap(), "session:fast");
     assert!(seen.try_recv().is_err(), "one delivery at a time for a session");
 }
 

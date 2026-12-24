@@ -26,7 +26,7 @@ use herder::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
     time::Duration,
 };
@@ -118,6 +118,14 @@ const WAKE_TICK: Duration = Duration::from_secs(15);
 /// Every Nth tick reads all topics again, for hourly re-wakes.
 const FULL_SCAN_TICKS: u64 = 40;
 
+/// A running delivery: what it carries, the letters it gives in full, and the
+/// refusals before it.
+struct Sending {
+    due: TopicWake,
+    given: Vec<u64>,
+    pending: Option<Pending>,
+}
+
 /// The waking state between rounds: seen files, deliveries on their way and
 /// failed ones. A delivery may take minutes, so nothing waits for it.
 #[derive(Default)]
@@ -126,8 +134,7 @@ pub struct Waker {
     /// (topic, member) of deliveries to try again.
     pending: BTreeMap<(String, String), Pending>,
     tasks: JoinSet<Result<(), String>>,
-    /// What each running delivery carries, and the letters it gives in full.
-    sending: HashMap<task::Id, (TopicWake, Vec<u64>)>,
+    sending: HashMap<task::Id, Sending>,
     /// Something ended, so letters held back by it may go.
     rescan: bool,
 }
@@ -154,15 +161,21 @@ impl Waker {
             due.iter()
                 .any(|d| d.topic == *topic && d.wake.member == *member)
         });
-        let busy = self.sending.values().map(|(due, _)| due.wake.session.clone()).collect();
+        let mut busy: HashSet<String> =
+            self.sending.values().map(|sending| sending.due.wake.session.clone()).collect();
         let pending = |due: &TopicWake| self.pending.get(&id(due)).copied();
-        for due in mailbox_wake::startable(due, busy, |due| may_try(pending(due), now_ms)) {
-            let refusals = pending(&due).map_or(0, |pending| pending.failures);
+        for due in mailbox_wake::startable(due, &busy, |due| may_try(pending(due), now_ms)) {
+            let pending = pending(&due);
+            let refusals = pending.map_or(0, |pending| pending.failures);
+            if busy.contains(&due.wake.session) {
+                continue;
+            }
             let Some((args, given)) = mailbox_wake::delivery(store, &due, refusals, &context) else {
                 continue;
             };
+            busy.insert(due.wake.session.clone());
             let task = self.tasks.spawn(deliver(args));
-            self.sending.insert(task.id(), (due, given));
+            self.sending.insert(task.id(), Sending { due, given, pending });
         }
         Ok(())
     }
@@ -177,7 +190,7 @@ impl Waker {
             Some(Err(error)) => (error.id(), Err(OUTCOME_UNKNOWN.to_owned())),
         };
         self.rescan = true;
-        let Some((due, given)) = self.sending.remove(&task) else {
+        let Some(Sending { due, given, pending }) = self.sending.remove(&task) else {
             return Ok(true);
         };
         let id = id(&due);
@@ -187,7 +200,7 @@ impl Waker {
         }
         let now_ms = Context::now("wake".into())?.now_ms;
         let outcome = outcome.as_ref().copied().map_err(|reason| reason.as_str());
-        match after_delivery(self.pending.get(&id).copied(), outcome, now_ms) {
+        match after_delivery(pending, outcome, now_ms) {
             Step::Retry(next) => {
                 self.pending.insert(id, next);
             }

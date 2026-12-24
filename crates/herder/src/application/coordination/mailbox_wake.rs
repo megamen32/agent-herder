@@ -61,15 +61,21 @@ impl Scan {
     }
 }
 
-/// The wakes to start now: those allowed to try, one at a time for a session.
-/// `busy` are the sessions that still take an earlier delivery.
+/// The wakes that may start now, the longest waiting letter first, so that a
+/// busy topic does not keep another one out of a session they share. `busy`
+/// are the sessions that still take an earlier delivery.
 pub fn startable(
-    due: Vec<TopicWake>,
-    mut busy: HashSet<String>,
+    mut due: Vec<TopicWake>,
+    busy: &HashSet<String>,
     may_try: impl Fn(&TopicWake) -> bool,
 ) -> Vec<TopicWake> {
-    let mut free = |due: &TopicWake| may_try(due) && busy.insert(due.wake.session.clone());
-    due.into_iter().filter(|due| free(due)).collect()
+    due.retain(|due| may_try(due) && !busy.contains(&due.wake.session));
+    due.sort_by(|a, b| waits_since(a).cmp(&waits_since(b)));
+    due
+}
+
+fn waits_since(due: &TopicWake) -> Option<&str> {
+    due.wake.letters.first()?.at.as_deref()
 }
 
 /// Writes the letters about items that became due; `true` when it wrote any.
@@ -191,18 +197,20 @@ pub fn record(
 
 #[cfg(test)]
 mod tests {
+    use super::super::channel::Post;
     use super::*;
 
     #[test]
-    fn a_session_takes_one_delivery_at_a_time() {
-        let due = |topic: &str, session: &str| TopicWake {
-            topic: topic.into(),
-            wake: Wake { member: "m".into(), session: session.into(), up_to: 1, letters: vec![] },
+    fn the_longest_waiting_letter_goes_first_and_busy_sessions_wait() {
+        let due = |topic: &str, session: &str, at: &str| {
+            let letter = Post { at: Some(at.into()), ..Post::default() };
+            let wake = Wake { member: "m".into(), session: session.into(), up_to: 1, letters: vec![letter] };
+            TopicWake { topic: topic.into(), wake }
         };
-        let all = vec![due("a", "1"), due("b", "1"), due("a", "2"), due("a", "3"), due("later", "4")];
+        let all = vec![due("a", "1", "T3"), due("b", "1", "T1"), due("c", "2", "T0"), due("later", "3", "T0")];
         let busy = HashSet::from(["2".to_owned()]);
-        let started = startable(all, busy, |due| due.topic != "later");
-        assert_eq!(started, [due("a", "1"), due("a", "3")]);
+        let started = startable(all, &busy, |due| due.topic != "later");
+        assert_eq!(started, [due("b", "1", "T1"), due("a", "1", "T3")]);
     }
 
     #[test]
