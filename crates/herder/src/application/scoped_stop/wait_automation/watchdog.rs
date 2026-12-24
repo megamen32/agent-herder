@@ -475,12 +475,18 @@ impl WaitAutomationApplication {
                 break 'decided Err((observed_address.clone(), expected));
             }
             let Some(value) = value else {
-                match fail_open::step(&turn, &writer, &mut s, &input.0, observed, enabled, busy)? {
+                // A chat last sent to a day ago or more, whose page cannot be read: no blind continuation (the step is told
+                // the session is not ours to continue) and no look more often than every half an hour.
+                let stale = park::stale(park::last_sent_age(writer.connection(), &session.0, now));
+                match fail_open::step(&turn, &writer, &mut s, &input.0, observed, enabled && !stale, busy)? {
                     fail_open::Step::Deliver(key) => break 'decided Ok(key),
                     fail_open::Step::Saved => return Ok(()),
                     fail_open::Step::Retry => {}
                 }
                 s.due = sample::skip_until(&s, &session.0, reason, observation.as_ref(), enabled, now, interval);
+                if stale {
+                    s.due = s.due.max(now.saturating_add(park::STALE_PARK));
+                }
                 s.interrupted_sample = true;
                 return save(&writer, &s);
             };
