@@ -22,12 +22,21 @@ fn count(key: &(String, u64)) -> usize {
     USERS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).as_ref().and_then(|map| map.get(key).copied()).unwrap_or(0)
 }
 
+/// The key of a tab's users. The fakes of parallel tests share browser and tab ids but not tabs, so a test build
+/// also keys by the test's own thread: otherwise one test looks like a second user of another test's lease.
+fn key(browser: &str, tab: u64) -> (String, u64) {
+    if cfg!(test) {
+        return (format!("{browser}@{:?}", std::thread::current().id()), tab);
+    }
+    (browser.to_owned(), tab)
+}
+
 /// One counted user of a tab's lease; dropping it ends the use.
 pub(crate) struct LeaseUser(Option<(String, u64)>);
 
 impl LeaseUser {
     pub(super) fn join(browser: &str, tab: u64) -> Self {
-        let key = (browser.to_owned(), tab);
+        let key = key(browser, tab);
         change(&key, true);
         Self(Some(key))
     }
@@ -53,7 +62,7 @@ impl Drop for LeaseUser {
 
 /// Whether any connection of the runner uses the lease of this tab now.
 pub(super) fn active(browser: &str, tab: u64) -> bool {
-    count(&(browser.to_owned(), tab)) > 0
+    count(&key(browser, tab)) > 0
 }
 
 #[cfg(test)]
@@ -75,5 +84,15 @@ mod tests {
         drop(other_tab);
         assert!(!active("browser-users", 1) && !active("browser-users", 2));
         assert!(!LeaseUser::none().shared());
+    }
+
+    #[test]
+    fn parallel_tests_with_the_same_ids_are_not_users_of_one_lease() {
+        let mine = LeaseUser::join("browser-parallel", 9);
+        std::thread::spawn(|| {
+            let other = LeaseUser::join("browser-parallel", 9);
+            assert!(!other.shared());
+        }).join().unwrap();
+        assert!(!mine.shared() && active("browser-parallel", 9));
     }
 }

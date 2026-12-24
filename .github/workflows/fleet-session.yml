@@ -264,7 +264,9 @@ jobs:
             elif [ "${{ matrix.part }}" = others ]; then
               echo "::group::$c"
               cargo check --locked --manifest-path "$m" --all-targets
-              [ "$c" = herder ] || cargo test --locked --manifest-path "$m" --lib --bins
+              # `--lib` is an error for a crate that has only a binary.
+              lib=; [ ! -f "crates/$c/src/lib.rs" ] || lib=--lib
+              [ "$c" = herder ] || cargo test --locked --manifest-path "$m" $lib --bins
               echo "::endgroup::"
             fi
           done
