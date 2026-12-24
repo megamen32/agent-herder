@@ -12,6 +12,7 @@ use super::{
     tick_loop::status_of,
 };
 use crate::adapters::chatgpt::{NormalizedMessage, Role, autopilot_loop::delivery_key, passive::ConversationSnapshot};
+use serde_json::json;
 use std::{cell::{Cell, RefCell}, collections::VecDeque};
 
 const PROFILE: &str = "maha";
@@ -335,4 +336,36 @@ fn autopilot_chain_carries_a_task_of_many_steps_to_done() {
     assert_eq!(log.iter().filter(|line| line.starts_with("deliver:")).count(), steps - 1, "log: {log:?}");
     assert_eq!(log.iter().filter(|line| line.starts_with("stop:")).collect::<Vec<_>>(), [&format!("stop:{}:done", run_key())]);
     assert_eq!(log.iter().filter(|line| line.starts_with("callback:")).count(), 1);
+}
+
+/// Production 24.12.2026 21:16: the ninth question to the leader carried 8 earlier corrections and weighed 16461
+/// bytes. The page took 16000 then, so nothing was sent, and the role chat was closed to every run for ten minutes.
+/// The page counts UTF-16 units now; an answer with a build log is still longer.
+#[test]
+fn autopilot_chain_every_question_of_a_long_run_fits_one_message() {
+    let (store, world) = started_chat();
+    let before = [user("old", "Вопрос"), answer("old-answer", &"Длинная прошлая переписка. ".repeat(1_000))];
+    world.messages.borrow_mut().splice(0..0, before);
+    let goal = format!("Сделать шаги по порядку. {}", "Условие задачи. ".repeat(190));
+    let correction = json!({"verdict": "continue", "next_prompt": "Покажи diff и статус проверок. ".repeat(16), "reason": null}).to_string();
+    let mut bodies = vec![goal.as_str()];
+    bodies.extend([correction.as_str(); 12]);
+    world.script(&bodies);
+    let mut asked = std::collections::BTreeMap::new();
+    for second in 1..=45 {
+        tick(&store, &world, second * 1_000);
+        for intent in &store.stored.borrow().runtime.pending {
+            if let Effect::AskSummarizer { prompt, .. } | Effect::AskLeader { prompt, .. } = &intent.effect {
+                asked.insert(intent.key.clone(), prompt.clone());
+            }
+        }
+        if world.messages.borrow().last().unwrap().role == Role::User {
+            // One of the answers is a whole build log.
+            let size = if asked.len() == 5 { 2_000 } else { 60 };
+            world.say(false, &format!("Начало {second}. {} Итог {second}.", "Проверка идёт. ".repeat(size)));
+        }
+    }
+    assert_eq!(asked.len(), 14, "the goal and thirteen reviews");
+    let sizes: Vec<usize> = asked.values().map(|prompt| prompt.encode_utf16().count()).collect();
+    assert!(sizes.iter().all(|size| *size <= crate::domain::attachment::BROWSER_MESSAGE_UNITS), "{sizes:?}");
 }

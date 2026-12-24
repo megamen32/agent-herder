@@ -1,6 +1,6 @@
 //! Pure text the chat tick sends to the models: the first correction of a run, and the goal prompt
 //! of the summarizer. The leader prompt is built in `adapters::chatgpt::autopilot_review`.
-use crate::adapters::chatgpt::{NormalizedMessage, autopilot_review::EXECUTOR_NOTE};
+use crate::adapters::chatgpt::{NormalizedMessage, autopilot_review::EXECUTOR_NOTE, prompt_fit::{QUESTION_UNITS, elide, newest, units}};
 use serde_json::json;
 
 /// The first correction of a run tells the executor who gave the task. Later corrections keep the text only.
@@ -24,14 +24,22 @@ pub fn goal_prompt(
     owner_messages: Option<&str>,
     executor_result: &str,
 ) -> String {
-    let data = json!({
-        "history": history,
-        "hint": hint,
-        "owner_messages": owner_messages,
-        "executor_model_result": executor_result,
-    });
-    format!("Извлеки из данных цель всей задачи целиком, со всеми шагами и условиями, а не только следующий шаг. Если она неясна, ответь одним словом {UNCLEAR}. {EXECUTOR_NOTE}\n{data}")
+    let question = |history: &[NormalizedMessage]| {
+        let data = json!({
+            "history": history,
+            "hint": hint.map(|hint| elide(hint, FIELD_UNITS)),
+            "owner_messages": owner_messages.map(|text| elide(text, FIELD_UNITS)),
+            "executor_model_result": elide(executor_result, FIELD_UNITS),
+        });
+        format!("Извлеки из данных цель всей задачи целиком, со всеми шагами и условиями, а не только следующий шаг. Если она неясна, ответь одним словом {UNCLEAR}. {EXECUTOR_NOTE}\n{data}")
+    };
+    let shown: Vec<_> = history.iter().map(|message| NormalizedMessage { text: elide(&message.text, FIELD_UNITS), ..message.clone() }).collect();
+    let left = QUESTION_UNITS.saturating_sub(units(&question(&[])));
+    question(newest(&shown, shown.len(), left))
 }
+
+/// What one text in the summarizer's question takes at most, in units.
+const FIELD_UNITS: usize = 3_500;
 
 /// The summarizer's word for "no goal". Not an empty text: an ask waits for a reply with text, so an empty one
 /// looks like no reply at all.
