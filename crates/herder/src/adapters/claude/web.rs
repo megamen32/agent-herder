@@ -291,6 +291,8 @@ pub(super) fn plan(method: &str) -> Plan {
 const ACCOUNT: Duration = Duration::from_secs(15);
 
 async fn web(api: &str, dir: &Path) -> Result<Web, Fault> {
+    let cli = PathBuf::from(std::env::var_os("CLAUDE_BIN").unwrap_or_else(|| "claude".into()));
+    super::login::renew(&cli, dir).await;
     let bytes = tokio::fs::read(dir.join(".credentials.json")).await.map_err(|_| ERROR)?;
     let auth: Value = serde_json::from_slice(&bytes).map_err(|_| ERROR)?;
     let token = auth["claudeAiOauth"]["accessToken"].as_str().filter(|s| !s.is_empty()).ok_or(ERROR)?.to_owned();
@@ -313,8 +315,6 @@ pub(in crate::adapters) async fn request(
     call: Call,
     local: Vec<Value>,
 ) -> (Value, Call, Result<Value, Fault>) {
-    let cli = PathBuf::from(std::env::var_os("CLAUDE_BIN").unwrap_or_else(|| "claude".into()));
-    futures_util::future::join_all(dirs.iter().map(|dir| super::login::renew(&cli, dir))).await;
     let result = across(API, &dirs, &call).await;
     let result = if call.method() == "listSessions" {
         Ok(merge(local, result, call.params.options.as_ref().and_then(|o| o["cwd"].as_str())))

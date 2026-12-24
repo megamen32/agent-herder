@@ -72,8 +72,8 @@ pub(super) async fn renew(cli: &Path, dir: &Path) {
         .kill_on_drop(true)
         .spawn();
     let Ok(mut child) = child else { return };
-    tokio::spawn(async move { tokio::time::timeout(CLI_LIMIT, child.wait()).await.is_ok() });
-    while now.elapsed() < WAIT && stale(dir).await {
+    let run = tokio::spawn(async move { tokio::time::timeout(CLI_LIMIT, child.wait()).await.is_ok() });
+    while !run.is_finished() && now.elapsed() < WAIT && stale(dir).await {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
@@ -123,12 +123,13 @@ mod tests {
         assert_eq!(std::fs::read_to_string(dir.join("calls")).unwrap(), "mcp list\n");
     }
 
-    /// Two accounts expired at once and the CLI hangs: reads wait once, not twice.
+    /// Two accounts expired at once and the CLI renews neither: reads wait
+    /// for one run of it, not for two in a row and not longer than it runs.
     #[tokio::test]
     async fn accounts_do_not_wait_for_each_other() {
         let root = tempfile::tempdir().unwrap();
         let cli = root.path().join("claude");
-        std::fs::write(&cli, "#!/bin/sh\nexec sleep 1\n").unwrap();
+        std::fs::write(&cli, "#!/bin/sh\nexec sleep 2\n").unwrap();
         std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
         let dirs = ["one", "two"].map(|name| root.path().join(name));
         for dir in &dirs {
@@ -137,6 +138,6 @@ mod tests {
         }
         let began = Instant::now();
         tokio::join!(renew(&cli, &dirs[0]), renew(&cli, &dirs[1]));
-        assert!(began.elapsed() < WAIT + WAIT / 2, "{:?}", began.elapsed());
+        assert!(began.elapsed() < Duration::from_millis(3500), "{:?}", began.elapsed());
     }
 }

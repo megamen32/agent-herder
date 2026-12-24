@@ -6,9 +6,8 @@ the remaining characters are alphanumeric. The caller still needs the owner
 instance's existing delivery authorization. Use `mode: "start"`;
 attachments, settings and `expected_turn` are rejected.
 
-To read such a session, register its ID once with `session_register`
-(`instance_ref` of the `claude` owner) and call `session_messages`. Replies go
-to `claude-web:<session_id>`, not to the registered `session:` reference.
+A registered session is read with `session_messages`. A reply may go to
+`claude-web:<session_id>` or to its registered `session:` reference.
 
 Herder invokes Claude Code noninteractively with `claude -p --cloud`. Set
 `HERDER_CLAUDE_WEB_CONFIG_DIRS` to a colon-separated list of authenticated
@@ -26,11 +25,21 @@ or a project route with a previously discovered session binding, may provide a
 browser fallback when the CLI reports `cloud_session_not_found` or
 `cloud_sender_unreachable`. Legacy wildcard browser routes are ignored.
 
-## Каналы, треды и Duet
+## Channels, threads and Duet
 
-Инстанс `claude-web` сам регистрирует всё, что есть в подключённых аккаунтах (`HERDER_CLAUDE_WEB_CONFIG_DIRS`); `session_register` нужен только как запасной путь.
+The `claude-web` instance registers everything the connected accounts hold by
+itself; `session_register` is only a fallback.
 
-- Канал (проект или комната Duet) = сессия `chan_…`. Она переживает смену сессии координатора: чтение берёт ленту канала, `deliver_message` на `claude-web:chan_…` (или на её `session_ref`) уходит в сессию, которая отвечает там сейчас.
-- Тред = его сессия `session_…`; если своей сессии у него нет (так в Duet), то сообщение `cmsg_…`, а отвечает на него сессия канала. Канал записан родителем: `session_list parent=chan_…`.
-- Проекты claude.ai отдаёт списком. Комнаты Duet ни в одном списке не значатся, поэтому ищутся по упоминаниям в известных каналах и запоминаются в `$HOME/claude-channels.json` раннера. Комнату, на которую никто не ссылался, добавляет один `session_register` с её `chan_…`.
-- Список отдаётся из памяти раннера и обновляется в фоне не чаще раза в 90 секунд; новое появляется в следующем `session_list`. Сбой одного аккаунта остальные не задевает.
+- A channel (a project or a Duet room) is the session `chan_…`. It outlives the
+  sessions that answer in it: reads take the channel's timeline, and a message
+  to `claude-web:chan_…` or to its `session_ref` goes to the session that
+  answers there now.
+- A thread is its own `session_…`. Without one, as in Duet, it is the message
+  `cmsg_…` and the channel's session answers for it. The channel is its parent:
+  `session_list parent=chan_…`.
+- claude.ai lists projects but no Duet rooms. Rooms are found by their mentions
+  in known channels and kept in `$HOME/claude-channels.json` of the runner. A
+  room nobody mentions takes one `session_register` with its `chan_…`.
+- The list is served from memory and renewed behind the answer, at most every
+  90 seconds, so something new shows up in the next `session_list`. One failing
+  account does not affect the others.
