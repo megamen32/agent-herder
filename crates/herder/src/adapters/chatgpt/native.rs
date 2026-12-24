@@ -1,5 +1,5 @@
 pub(crate) fn diag_emit(line: &str) { diag::emit(line); }
-mod dots; mod dots_page; mod rendered; mod refresh; mod reopen; mod turn_signals; mod foreign_draft; mod network_step; mod model; mod model_step; mod receipt_step; mod send_ready; mod diag; mod extension_step;
+mod dots; mod dots_page; mod rendered; mod refresh; mod reopen; mod turn_signals; mod foreign_draft; mod network_step; mod model; mod model_step; mod receipt_step; mod send_ready; mod diag; mod extension_step; mod extensions_page;
 use std::{hash::{BuildHasher, RandomState}, time::Duration};
 
 use base64::{Engine, engine::general_purpose::STANDARD};

@@ -75,8 +75,20 @@ fn only_one_exact_name_is_found() {
     assert_eq!(named(&whole, "Docs"), Ok(None));
     assert_eq!(named(&whole, "twice"), Err("name_is_not_unique"));
     let cut = listing(answer(false)).unwrap();
-    assert!(named(&cut, "docs").unwrap().is_some());
-    assert_eq!(named(&cut, "other"), Err("chatgpt_plugin_list_is_not_complete"));
+    for name in ["docs", "other"] {
+        assert_eq!(named(&cut, name), Err("chatgpt_plugin_list_is_not_complete"));
+    }
+}
+
+#[test]
+fn only_a_whole_list_proves_a_deletion() {
+    for (complete, id, expected) in [
+        (true, "plugin_asdk_app_9", true),
+        (true, "plugin_asdk_app_1", false),
+        (false, "plugin_asdk_app_9", false),
+    ] {
+        assert_eq!(gone(&listing(answer(complete)).unwrap(), id), expected, "{complete} {id}");
+    }
 }
 
 #[test]

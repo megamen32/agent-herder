@@ -37,7 +37,10 @@ function pageMain(account, plugins, app, oauth) {
     return;
   }
   cache(["plugins", "installed", "local", "hosted", account], [{ displayName: "GitHub", servicePlugin: { id: "plugin_github", scope: "GLOBAL" } }, ...plugins.map(p => ({ servicePlugin: p }))], 400);
-  cache(["plugins", "directory", "local", "personal-category", "created", "user", account], { pages: [{ cursor: { userPageToken: null }, plugins }], pageParams: [null] }, 700);
+  // The list comes in parts of two (nine on the site); the page's own loader brings the next one.
+  const parts = []; for (let i = 0; i === 0 || i < plugins.length; i += 2) parts.push({ cursor: { userPageToken: i + 2 < plugins.length ? "part-" + i : null }, plugins: plugins.slice(i, i + 2) });
+  cache(["plugins", "directory", "local", "personal-category", "created", "user", account], { pages: parts.slice(0, 1), pageParams: [null] }, 700);
+  const list = rows.at(-1); list.observers = [{ fetchNextPage: async () => { await wait(200); list.state = { ...list.state, data: { pages: parts.slice(0, list.state.data.pages.length + 1) } }; } }];
   const plus = el("button", { type: "button", "aria-haspopup": "menu", "aria-label": "Add" }, "+");
   menu(plus, [["Create plugin"], ["Upload plugin archive"], ["Add custom MCP server", form]]); setTimeout(() => main.append(plus), 500);
   function form() {

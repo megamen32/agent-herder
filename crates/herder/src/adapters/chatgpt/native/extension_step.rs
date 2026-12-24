@@ -1,9 +1,9 @@
-//! Runs one step of `extensions.js` in the page (effects only; decisions live in `chatgpt/extensions.rs`).
+//! Runs one step of `extensions_page.rs` in the page (effects only; decisions live in `chatgpt/extensions.rs`).
 use super::super::{ChatGptReadError, ChatGptReader};
 use super::{NATIVE, rendered};
 use serde_json::{Value, json};
 
-const STEPS: &str = concat!("(() => {\n", include_str!("extensions.js"), "\nreturn chatGptExtensions;\n})()");
+const STEPS: &str = super::extensions_page::PAGE;
 
 impl ChatGptReader {
     /// The page makes every provider request itself, so no gate of our own reads applies here.

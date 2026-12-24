@@ -161,10 +161,7 @@ async fn delete(page: &mut ChatGptReader, plugin: &Plugin, touched: &mut bool) -
         return Err(Stop::Said(code));
     }
     go(page, decide::PLUGINS).await?;
-    match listing(page).await?.plugins.iter().any(|left| left.id == plugin.id) {
-        true => Err(Stop::Said("chatgpt_delete_not_confirmed")),
-        false => Ok(()),
-    }
+    if decide::gone(&listing(page).await?, &plugin.id) { Ok(()) } else { Err(Stop::Said("chatgpt_delete_not_confirmed")) }
 }
 
 async fn apply(

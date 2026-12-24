@@ -1,6 +1,6 @@
 //! MCP servers a person or an agent adds to a ChatGPT account ("custom MCP server").
 //!
-//! The page steps are in `native/extensions.js`, the order of the steps in
+//! The page steps are in `native/extensions_page.rs`, the order of the steps in
 //! `adapters/browser/extensions.rs`; this file decides over what the page said.
 use crate::{
     adapters::ahap_contract::{Extension, ExtensionLogin, ExtensionOutcome, ExtensionReceipt},
@@ -80,14 +80,19 @@ pub(crate) fn listing(answer: Value) -> Option<Listing> {
         .filter(|listing| listing.plugins.iter().all(|plugin| plain_id(&plugin.id)))
 }
 
-/// The app of this name. A list that was cut or two equal names never lead to a deletion.
+/// The app of this name. The rest of a cut list may hold another one, so nothing is decided over it.
 pub(crate) fn named<'a>(listing: &'a Listing, name: &str) -> Result<Option<&'a Plugin>, &'static str> {
     let mut found = listing.plugins.iter().filter(|plugin| plugin.name == name);
     match (found.next(), found.next()) {
         (Some(_), Some(_)) => Err("name_is_not_unique"),
-        (None, _) if !listing.complete => Err("chatgpt_plugin_list_is_not_complete"),
+        _ if !listing.complete => Err("chatgpt_plugin_list_is_not_complete"),
         (one, _) => Ok(one),
     }
+}
+
+/// Only a whole list proves that an app is gone.
+pub(crate) fn gone(listing: &Listing, id: &str) -> bool {
+    listing.complete && listing.plugins.iter().all(|plugin| plugin.id != id)
 }
 
 pub(crate) fn rows(listing: &Listing) -> Vec<Extension> {

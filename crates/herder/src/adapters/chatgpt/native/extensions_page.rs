@@ -1,3 +1,7 @@
+//! The page side of the ChatGPT Plugins pages: a projection that runs inside `chatGptNative` (see
+//! `native.js`). Every operation does one step and says what it saw; the order of the steps is in
+//! `adapters/browser/extensions.rs`, and every decision over the answers in `chatgpt/extensions.rs`.
+pub(super) const PAGE: &str = r#"(() => {
 // The Plugins pages of ChatGPT: what the account has attached, and the steps of the "custom MCP server" form.
 // Runs inside chatGptNative. Every operation does one step and says what it saw; decisions are made in extensions.rs.
 // A control that is not found is named in `missing`, and nothing is pressed instead of it.
@@ -72,12 +76,22 @@ async function chatGptExtensions(request, {fail, visible}) {
 
   if (request.op === 'extList') {
     if (location.pathname !== '/plugins') fail('identity');
+    const pages = () => loaded('plugins', 'directory', 'created', 'user').at(-1);
+    const more = () => pages()?.state.data?.pages?.at(-1)?.cursor?.userPageToken;
     const read = () => {
-      const created = loaded('plugins', 'directory', 'created', 'user').at(-1)?.state.data?.pages;
+      const created = pages()?.state.data?.pages;
       const installed = loaded('plugins', 'installed').sort((a, b) => a.state.dataUpdatedAt - b.state.dataUpdatedAt).at(-1)?.state.data;
       return Array.isArray(created) && Array.isArray(installed) && {created, installed};
     };
-    const found = await until(read, request.waitMs);
+    if (!await until(read, request.waitMs)) return missing('plugin_list');
+    // The page loads the next part itself when it is scrolled to; the same loader is asked for the rest.
+    for (let i = 0; i < 20 && more(); i++) {
+      const token = more(), observer = pages().observers?.find(observer => typeof observer.fetchNextPage === 'function');
+      if (!observer) break;
+      await observer.fetchNextPage();
+      if (!await until(() => pages() && more() !== token, 5000)) break;
+    }
+    const found = await until(read, 3000);
     if (!found) return missing('plugin_list');
     const installed = new Set(found.installed.map(row => row?.servicePlugin?.id));
     return {complete: !found.created.at(-1)?.cursor?.userPageToken,
@@ -179,3 +193,5 @@ async function chatGptExtensions(request, {fail, visible}) {
   if (request.op === 'extLinked') return {answer: seen().linked ?? null, open: !!dialog(), connect: !!(dialog() && connecting())};
   fail('invalid');
 }
+return chatGptExtensions;
+})()"#;
