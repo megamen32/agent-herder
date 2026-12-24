@@ -154,7 +154,7 @@ impl Sessions {
                 .await?
         } else if self.shown_elsewhere(config, remote)?
             // Chrome can restore the same conversation under a new tab id.
-            && !self.anchor.on_route(config.provider, remote).await.map_err(|e| { crate::adapters::chatgpt::diag_emit(&format!("chatgpt read step=anchor_on_route error={e:?}")); e })?
+            && !self.anchor.on_route(config.provider, remote).await.unwrap_or(false) // a vanished anchor shows nothing: the chat is read through its own tab
         {
             // The page cache belongs to the mounted conversation, not the owner's anchor.
             match mounted_page(config, remote).await.map_err(|e| { crate::adapters::chatgpt::diag_emit(&format!("chatgpt read step=mounted_page error={e:?}")); e })? {

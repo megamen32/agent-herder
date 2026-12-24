@@ -27,6 +27,21 @@ pub(super) async fn discard(page: &mut Page) {
     let _ = page.connection().evaluate("sessionStorage.removeItem('herder.reserved')").await;
 }
 
+/// Pure: the tab to attach to for a chat bound to `target`: none when the bridge called it gone (see `dead_targets`). The chat
+/// stays bound: a read still goes through `read_in_opened_tab`, which needs the binding and not the tab (24.12: filtering the
+/// binding itself sent every chat with a dead tab to the anchor, which cannot read it, and none of them was read).
+fn attachable(target: Option<String>, is_dead: &dyn Fn(&str) -> bool) -> Option<String> {
+    target.filter(|target| !is_dead(target))
+}
+
+#[test]
+fn a_dead_tab_is_not_attached_to_but_the_binding_of_the_chat_stays() {
+    let dead = |target: &str| target == "bezbrowser-tab-1";
+    assert_eq!(attachable(Some("bezbrowser-tab-1".into()), &dead), None);
+    assert_eq!(attachable(Some("bezbrowser-tab-2".into()), &dead), Some("bezbrowser-tab-2".into()));
+    assert_eq!(attachable(None, &dead), None);
+}
+
 fn read_binding(draft: Draft) -> (Option<String>, Option<String>) {
     match (draft.state, draft.chatgpt_attempt) {
         (DraftState::Uncertain, Some(attempt)) => (attempt.remote, Some(attempt.target)),
@@ -37,9 +52,7 @@ fn read_binding(draft: Draft) -> (Option<String>, Option<String>) {
 fn saved(drafts: &DraftStore, remote: &str) -> Result<Option<String>, RpcError> {
     let mut ids = drafts.list().map_err(stored_error)?.into_iter()
         .filter(|d| d.remote_id.as_deref() == Some(remote) && d.state == DraftState::Admitted)
-        .filter_map(|d| d.target_id)
-        // A tab the bridge called gone is not a binding any more (see `dead_targets`).
-        .filter(|target| !super::super::dead_targets::is_dead(target));
+        .filter_map(|d| d.target_id);
     let first = ids.next();
     if ids.next().is_some() { return Err(RpcError::Identity); }
     Ok(first)
@@ -65,7 +78,7 @@ impl Sessions {
                 read_binding(draft)
             }
         };
-        if let (Some(remote), Some(target)) = (&remote, target)
+        if let (Some(remote), Some(target)) = (&remote, attachable(target, &super::super::dead_targets::is_dead))
             && let Ok(mut page) = Page::attach(config, &target).await
         {
             if page.on_route(config.provider, remote).await == Ok(true) {
