@@ -222,3 +222,25 @@ fn change_model_checks_the_model_and_the_session() {
         Plan::Set("Lite")
     ));
 }
+
+#[test]
+fn models_filters_non_model_lines() {
+    let cases: [(&str, &[&str]); 7] = [
+        ("Model\nModels\nqoder-pro", &["qoder-pro"]),
+        ("----\nqoder-pro", &["qoder-pro"]),
+        ("error reading model list\nqoder-pro", &["qoder-pro"]),
+        ("", &[]),
+        ("  qoder-pro  \n\tqoder-lite\t", &["qoder-pro", "qoder-lite"]),
+        (
+            "qoder-pro\nqoder-lite\nvendor/model:v2",
+            &["qoder-pro", "qoder-lite", "vendor/model:v2"],
+        ),
+        (
+            "Model\n----\nerror reading model list\nModels\nqoder-pro\nqoder-pro",
+            &["qoder-pro"],
+        ),
+    ];
+    for (raw, expected) in cases {
+        assert_eq!(models(raw), expected, "input: {raw:?}");
+    }
+}
