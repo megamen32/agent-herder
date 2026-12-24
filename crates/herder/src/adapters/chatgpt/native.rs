@@ -382,7 +382,7 @@ impl ChatGptReader {
         let args =
             json!({"id": conversation_id, "text": text, "ticket": ticket, "recovery": recovery});
         let (wait, window) = Self::ready_window(); let window_end = Instant::now() + window;
-        self.wait_ready(conversation_id, wait).await;
+        let mark = self.wait_ready(conversation_id, wait).await;
         self.select_model(conversation_id).await; let mut baseline = args.clone();
         if conversation_id.is_none() && let Some((priors, until)) = prior_homes {
             baseline["priorHomes"] = json!(priors); baseline["clearBefore"] = until.into();
@@ -451,7 +451,7 @@ impl ChatGptReader {
             }
             other => {
                 diag::emit(&diag::fill_refused(&other));
-                if let Some(error) = Option::<BrowserSubmitError>::from(self.refill(conversation_id, text, &baseline, &fill, window_end).await) {
+                if let Some(error) = Option::<BrowserSubmitError>::from(self.refill(conversation_id, text, &baseline, &fill, mark, window_end).await) {
                     if error == Unknown { self.fresh_blank = false; }
                     return Err(error);
                 }

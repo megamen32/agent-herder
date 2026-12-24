@@ -50,6 +50,11 @@ fn settled(run: u32, picker: bool, expired: bool) -> bool {
     run >= 2 && (picker || run >= NO_PICKER_LOOKS || expired)
 }
 
+/// Pure: the page drew its box again since the mark was taken (a box that has no mark yet counts as new).
+fn redrawn(mark: Option<&str>, now: Option<&str>) -> bool {
+    now.is_some() && now != mark
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Refilled { Filled, Unknown, Refused }
 
@@ -61,17 +66,20 @@ impl ChatGptReader {
     }
 
     /// Waits until `settled` or `wait` is over. Fail open: the send goes on either way, with a line saying why.
-    pub(super) async fn wait_ready(&mut self, id: Option<&str>, wait: Duration) {
+    /// The mark of the box it ended with (`None`: there was none).
+    pub(super) async fn wait_ready(&mut self, id: Option<&str>, wait: Duration) -> Option<String> {
         let until = Instant::now() + wait;
         let (mut before, mut run) = (Look::default(), 0);
         loop {
-            let Some(now) = self.native("ready", json!({"id": id})).await.ok().map(|value| look(&value)) else { return };
+            let now = self.native("ready", json!({"id": id})).await.ok().map(|value| look(&value))?;
+            // No box at all: the baseline waits for it (and refuses when there is none), nothing to settle here.
+            now.editor.as_ref()?;
             let expired = Instant::now() >= until;
             run = run_of_looks(&before, run, &now);
-            if settled(run, now.picker, expired) { return; }
+            if settled(run, now.picker, expired) { return now.editor; }
             if expired {
                 diag::emit(&format!("chatgpt send: the page did not settle in {}ms (box={} picker={}); sending anyway", wait.as_millis(), now.editor.is_some(), now.picker));
-                return;
+                return now.editor;
             }
             before = now;
             sleep(Duration::from_millis(POLL_MS)).await;
@@ -80,10 +88,14 @@ impl ChatGptReader {
 
     /// The fill was refused before the click, so nothing is sent: try again on the box the page has now, until `until`.
     /// What is left of our own text is taken out first (only text that is exactly ours); a person's draft stays.
-    pub(super) async fn refill(&mut self, id: Option<&str>, text: &str, baseline: &Value, fill: &Value, until: Instant) -> Refilled {
+    /// Only when the box is not the one the baseline saw (`mark`): the page drew it again. Any other refusal stays one.
+    pub(super) async fn refill(&mut self, id: Option<&str>, text: &str, baseline: &Value, fill: &Value, mark: Option<String>, until: Instant) -> Refilled {
+        let mut mark = mark;
         while Instant::now() < until {
+            let now = self.native("ready", json!({"id": id})).await.ok().map(|value| look(&value)).unwrap_or_default().editor;
+            if !redrawn(mark.as_deref(), now.as_deref()) { return Refilled::Refused; }
             sleep(Duration::from_millis(POLL_MS * 2)).await;
-            self.wait_ready(id, Duration::from_millis(POLL_MS * 8)).await;
+            mark = self.wait_ready(id, Duration::from_millis(POLL_MS * 8)).await.or(now);
             let _ = self.native("clearDraft", json!({"id": id, "text": text})).await;
             if !self.native("baseline", baseline.clone()).await.is_ok_and(|value| value.is_array()) { continue; }
             match self.native("fill", fill.clone()).await {
@@ -133,5 +145,18 @@ fn table_a_box_the_page_drew_again_starts_the_count_anew() {
         (look(Some("a")), 5, look(None), 0),
     ] {
         assert_eq!(run_of_looks(&before, run, &now), expected, "{before:?} {run} {now:?}");
+    }
+}
+
+#[test]
+fn table_only_a_box_that_is_not_the_one_the_baseline_saw_makes_a_refused_fill_worth_trying_again() {
+    for (mark, now, expected) in [
+        (Some("a"), Some("b"), true),
+        (Some("a"), Some("a"), false), // the same box refused: something else, not a page that loads
+        (Some("a"), None, false),      // no box now
+        (None, Some("b"), true),       // the box appeared after the look
+        (None, None, false),
+    ] {
+        assert_eq!(redrawn(mark, now), expected, "{mark:?} {now:?}");
     }
 }
