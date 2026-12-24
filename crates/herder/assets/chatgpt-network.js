@@ -64,7 +64,7 @@
   // {o:"patch", v:[{p, o, v}...]}, {v:[...]} (a list continues), {p, o, v} (one), or {v:"text"} (appends to the last path).
   // Only the text, status and end_turn of each message are kept; every other path (metadata and so on) is ignored.
   const TEXT = '/message/content/parts/0';
-  const emptyAnswers = () => ({ byId: {}, order: [], current: null, path: null });
+  const emptyAnswers = () => ({ byId: {}, order: [], current: null, path: null, chans: {}, chan: null });
   // Pure: one SSE line -> the next state.
   const reduceAnswers = (state, line) => {
     if (typeof line !== 'string' || !line.startsWith('data:')) return state;
@@ -73,13 +73,17 @@
     let data; try { data = JSON.parse(body); } catch { return state; }
     if (!data || typeof data !== 'object' || data.type) return state;
     const v = data.v;
+    // Every message of the stream has a channel (`c`); a frame names it when it switches, and one without goes on in the channel
+    // before it. Messages stream at the same time (a note and the answer): a patch belongs to the message of ITS channel.
+    const chan = Number.isInteger(data.c) ? data.c : null;
     const message = v && typeof v === 'object' && !Array.isArray(v) ? v.message : null;
     if (message && typeof message === 'object' && typeof message.id === 'string') {
       const parts = message.content?.parts;
-      const entry = { id: message.id, role: message.author?.role ?? null, channel: typeof message.channel === 'string' ? message.channel : null,
+      const entry = { id: message.id, textual: Array.isArray(parts), role: message.author?.role ?? null, channel: typeof message.channel === 'string' ? message.channel : null,
         text: Array.isArray(parts) && typeof parts[0] === 'string' ? parts[0] : '', status: typeof message.status === 'string' ? message.status : null,
         endTurn: typeof message.end_turn === 'boolean' ? message.end_turn : null };
       return { ...state, byId: { ...state.byId, [entry.id]: entry }, order: state.order.includes(entry.id) ? state.order : [...state.order, entry.id],
+        chans: chan === null ? state.chans : { ...state.chans, [chan]: entry.id }, chan: chan ?? state.chan,
         // A message without `parts` (thoughts, editable context) takes none of the patches that follow: the page's own data holds
         // them in the text message opened before (live 23.12, pro100).
         current: Array.isArray(parts) ? entry.id : state.current };
@@ -89,10 +93,14 @@
     else if (typeof data.p === 'string') ops = [{ p: data.p, o: data.o, v }];
     else if (typeof v === 'string') ops = [{ p: state.path, o: 'append', v }];
     else ops = [];
-    let next = state;
+    let next = { ...state, chan: chan ?? state.chan };
+    // The message of the channel takes the patches when it has text; otherwise (no channel named, or a message without `parts`)
+    // the last message that has text does.
+    const owner = state.chans[chan ?? state.chan];
+    const target = owner && state.byId[owner]?.textual ? owner : state.current;
     for (const op of ops) {
       const path = typeof op.p === 'string' && op.p ? op.p : next.path;
-      const entry = next.current ? next.byId[next.current] : null;
+      const entry = target ? next.byId[target] : null;
       let changed = entry;
       if (entry && path === TEXT && typeof op.v === 'string') changed = { ...entry, text: (op.o ?? 'append') === 'append' ? entry.text + op.v : op.v };
       else if (entry && path === '/message/status' && typeof op.v === 'string') changed = { ...entry, status: op.v };

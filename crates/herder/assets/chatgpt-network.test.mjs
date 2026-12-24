@@ -95,6 +95,34 @@ test('a turn with tools keeps every assistant message by its id and ignores othe
   same(api.answerEvents(CHAT, reduce(api, two)).map(([, data]) => data.messageId), ['f1', 'f2']);
 });
 
+// Live (24.12): a commentary message and the final one stream at the same time; every frame names its message's channel
+// (`c`), a frame without `c` goes on in the channel before it. Both texts began with the same letters, and the answer came out
+// as the two of them mixed (`КомКомандыанды успешно…`).
+test('two messages that stream at once keep their own text: a frame goes to the message of its channel', () => {
+  const { api } = load();
+  const message = (c, id, channel) => ({ c, ...announce(id, 'assistant', channel) });
+  const stream = sse(
+    message(2, 'note', 'commentary'),
+    { c: 2, v: [{ p: '/message/content/parts/0', o: 'append', v: 'Ком' }] },
+    message(9, 'final', 'final'),
+    { c: 9, v: [{ p: '/message/content/parts/0', o: 'append', v: 'Команды' }] },
+    { c: 2, p: '/message/content/parts/0', o: 'append', v: 'анды' }, { v: ' запущены' },
+    { c: 9, p: '/message/content/parts/0', o: 'append', v: ' успешно' }, { v: ' выполнены' },
+    { c: 2, v: [{ p: '/message/status', o: 'replace', v: 'finished_successfully' }] },
+    { c: 9, v: [{ p: '/message/status', o: 'replace', v: 'finished_successfully' }, { p: '/message/end_turn', o: 'replace', v: true }] },
+  );
+  const state = reduce(api, stream);
+  assert.equal(state.byId.note.text, 'Команды запущены');
+  assert.equal(state.byId.final.text, 'Команды успешно выполнены');
+  same(api.answerEvents(CHAT, state).map(([, data]) => [data.messageId, data.text, data.complete]), [['final', 'Команды успешно выполнены', true]]);
+});
+
+test('frames without a channel behave as before: the last message that has text takes the patches', () => {
+  const { api } = load();
+  const stream = sse(announce('c1', 'assistant', 'commentary'), append('looking'), announce('t1', 'assistant', null, {}), append('more'));
+  assert.equal(reduce(api, stream).byId.t1.text, 'more');
+});
+
 test('the short form continues the last path of the same message, and only that path', () => {
   const { api } = load();
   const stream = sse(
