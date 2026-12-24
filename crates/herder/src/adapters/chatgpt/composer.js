@@ -573,8 +573,7 @@ return Object.assign(async function useChatGptComposer(request, {list, firstInve
       return {id: target, messageId: null};
     }
     if (!bound()) fail('preflight');
-    const before = request.before;
-    const anchor = before.at(-1);
+    const before = request.before, anchor = before.at(-1);
     const position = anchor === undefined ? -1 : users.findIndex(m => m.id === anchor);
     if (anchor !== undefined && position === -1) fail('preflight');
     const after = users.slice(position + 1);
