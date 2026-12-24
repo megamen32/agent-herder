@@ -8,7 +8,18 @@ use tokio::time::{Instant, sleep};
 use super::{ChatGptReader, Value, diag, json};
 use crate::adapters::browser::BrowserSubmitError;
 
-pub(super) const READY: &str = concat!("(() => {\n", include_str!("../ready.js"), "\nreturn chatGptReady;\n})()");
+/// DOM reads only (decisions are in this file): the mark of the message box (it stays on the same element, so a box the page
+/// draws again gets another one) and whether the model picker is there yet.
+pub(super) const READY: &str = r#"(() => {
+async function chatGptReady(request, {surface, visible, exact}) {
+  if (request.id && !exact(request.id)) return {editor: null, picker: false};
+  const editor = surface().editor;
+  if (editor && !editor.__herderReadyMark) editor.__herderReadyMark = Math.random().toString(36).slice(2);
+  const picker = [...document.querySelectorAll('button[data-selected-reasoning-effort]')].some(visible);
+  return {editor: editor ? editor.__herderReadyMark : null, picker};
+}
+return chatGptReady;
+})()"#;
 const DEFAULT_WAIT_MS: u64 = 20_000;
 const POLL_MS: u64 = 500;
 
