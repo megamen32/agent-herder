@@ -19,16 +19,22 @@ struct NoTab {
     /// The tab that shows the chat cannot tell its activity (the page is not readable).
     unreadable: std::sync::atomic::AtomicBool,
     reloads: AtomicUsize,
+    /// Somebody closed the anchor tab while the runner held it.
+    anchor_closed: AtomicUsize,
 }
 
 impl BrowserMcp for NoTab {
     fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
         let tab = args["tabId"].as_u64().unwrap_or(0);
         let on_chat = self.navigated.lock().unwrap().contains(&tab) || tab == 777;
+        let closed = self.anchor_closed.load(Ordering::SeqCst) as u64;
+        if closed != 0 && tab == closed {
+            return Err(ParentSinkError { code: "browser_chat_tool_error", message: "TAB_NOT_FOUND".into(), retry_at: None, retry_after_ms: None });
+        }
         Ok(match tool {
             // The one tab the profile has: a blank home page (the anchor).
             "browser_tabs" if args["action"] == "list" => json!({"browserId":args["browserId"],"routeLabelsVersion":1,"leases":[],
-                "tabs":std::iter::once(json!({"tabId":1,"windowId":7,"routeKey":self.anchor_key,"url":"https://chatgpt.com/"}))
+                "tabs":std::iter::once(json!({"tabId":1,"windowId":7,"routeKey":self.anchor_key,"url":"https://chatgpt.com/"})).filter(|_| closed != 1)
                     .chain(self.chat_tab_says.lock().unwrap().as_ref().map(|_| json!({"tabId":777,"windowId":7,"url":format!("https://chatgpt.com/c/{REMOTE}")}))).collect::<Vec<_>>()}),
             "browser_tabs" if args["action"] == "create" => {
                 let tab = self.created.fetch_add(1, Ordering::SeqCst) as u64 + 100;
@@ -95,7 +101,7 @@ fn no_tab_config(home: &std::path::Path, name: &str) -> (Config, Arc<NoTab>) {
     let mut config = config(home, Arc::new(Browser::default()));
     config.browser_id = Some(name.into());
     let route = DraftStore::target_binding("chatgpt", &config.scope, "fixture", "node", "instance", "anchor");
-    let browser = Arc::new(NoTab { created: AtomicUsize::new(0), navigated: Default::default(), clicks: AtomicUsize::new(0), anchor_key: format!("chatgpt:{route}"), loading_probes: AtomicUsize::new(0), probes: AtomicUsize::new(0), chat_tab_says: Default::default(), needs_reload: Default::default(), keep_broken: Default::default(), unreadable: Default::default(), reloads: AtomicUsize::new(0) });
+    let browser = Arc::new(NoTab { created: AtomicUsize::new(0), navigated: Default::default(), clicks: AtomicUsize::new(0), anchor_key: format!("chatgpt:{route}"), loading_probes: AtomicUsize::new(0), probes: AtomicUsize::new(0), chat_tab_says: Default::default(), needs_reload: Default::default(), keep_broken: Default::default(), unreadable: Default::default(), reloads: AtomicUsize::new(0), anchor_closed: AtomicUsize::new(0) });
     config.bezbrowser = Some(browser.clone());
     (config, browser)
 }
@@ -165,6 +171,22 @@ async fn a_running_runner_sends_to_a_bound_chat_without_a_tab_too() {
     assert_eq!(receipt.unwrap(), "receipt");
     assert_eq!(browser.clicks.load(Ordering::SeqCst), 1);
     assert_eq!(browser.created.load(Ordering::SeqCst), 1, "one tab for the chat");
+    sessions.close().await;
+}
+
+/// The runner lives for days and its anchor is an ordinary tab: when somebody closed it, every later send was refused
+/// (`browser_scope_check_failed`) until the runner was restarted.
+#[tokio::test]
+async fn a_running_runner_whose_anchor_tab_was_closed_still_sends() {
+    let home = tempfile::tempdir().unwrap();
+    let (config, browser) = no_tab_config(home.path(), "no-tab-anchor-closed");
+    let id = bound_draft(&config);
+    let mut sessions = Sessions::for_request(&config, &id, true).await.unwrap();
+    let anchor = sessions.anchor.target().strip_prefix("bezbrowser-tab-").unwrap().parse().unwrap();
+    browser.anchor_closed.store(anchor, Ordering::SeqCst);
+    let receipt = sessions.send(&config, &id, "followup", "hello", &[], None, None).await;
+    assert_eq!(receipt.unwrap(), "receipt");
+    assert_eq!(browser.clicks.load(Ordering::SeqCst), 1);
     sessions.close().await;
 }
 

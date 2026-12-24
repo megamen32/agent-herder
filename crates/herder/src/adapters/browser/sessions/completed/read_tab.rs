@@ -2,7 +2,7 @@
 //! instead of opening (and later closing) a tab of its own, which is ~4.5 s of the ~10 s a read takes.
 //! The tab is closed again once it has been idle for `IDLE`, so it never lingers.
 use super::super::super::port::Page;
-use std::{sync::Mutex, time::Duration};
+use std::{collections::HashSet, sync::Mutex, time::Duration};
 
 pub(super) const IDLE: Duration = Duration::from_secs(60);
 
@@ -53,26 +53,76 @@ pub(super) fn take(owner: &str) -> Option<Page> {
     SLOT.lock().unwrap_or_else(|e| e.into_inner()).take(owner)
 }
 
-/// Keep a tab that read fine for the next read; close it when the slot is busy or after `IDLE`.
-pub(super) async fn keep(owner: &str, page: Page) {
+/// What becomes of a reading tab.
+#[derive(Debug, PartialEq)]
+enum Fate {
+    /// It stays open on its chat, without a lease of ours.
+    Leave,
+    /// It waits for the next read, which takes it to another chat.
+    Hold,
+    Close,
+}
+
+/// Pure: the tab of a chat a caller works through (`tab_pins`) stays; any other is held until it was idle for `IDLE`.
+fn fate(chat: &str, pinned: &HashSet<String>, idle: bool) -> Fate {
+    match (pinned.contains(chat), idle) {
+        (true, _) => Fate::Leave,
+        (false, false) => Fate::Hold,
+        (false, true) => Fate::Close,
+    }
+}
+
+fn pinned(owner: &str) -> HashSet<String> {
+    super::super::super::tab_pins::current(owner, chrono::Utc::now().timestamp_millis().max(0) as u64)
+}
+
+async fn let_go(fate: Fate, page: Page) {
+    match fate {
+        Fate::Leave => page.release().await,
+        Fate::Hold | Fate::Close => page.close_created().await,
+    }
+}
+
+/// Keep a tab that read fine for the next read; let it go when the slot is busy or after `IDLE`.
+pub(super) async fn keep(owner: &str, chat: &str, page: Page) {
+    let fate_now = fate(chat, &pinned(owner), false);
+    if fate_now == Fate::Leave {
+        return let_go(fate_now, page).await;
+    }
     let stored = SLOT.lock().unwrap_or_else(|e| e.into_inner()).put(owner, page);
     match stored {
         Ok(generation) => {
+            let (owner, chat) = (owner.to_owned(), chat.to_owned());
             tokio::spawn(async move {
                 tokio::time::sleep(IDLE).await;
                 let page = SLOT.lock().unwrap_or_else(|e| e.into_inner()).expire(generation);
                 if let Some(page) = page {
-                    page.close_created().await;
+                    let_go(fate(&chat, &pinned(&owner), true), page).await;
                 }
             });
         }
-        Err(page) => page.close_created().await,
+        Err(page) => let_go(Fate::Close, page).await,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn table_the_tab_of_a_pinned_chat_stays_and_any_other_is_held_then_closed() {
+        let pinned = HashSet::from(["work".to_owned()]);
+        for (chat, pins, idle, expected) in [
+            ("work", &pinned, false, Fate::Leave),
+            ("work", &pinned, true, Fate::Leave),
+            ("other", &pinned, false, Fate::Hold),
+            ("other", &pinned, true, Fate::Close),
+            // The published set ran out: it holds nothing.
+            ("work", &HashSet::new(), true, Fate::Close),
+        ] {
+            assert_eq!(fate(chat, pins, idle), expected, "{chat} idle={idle}");
+        }
+    }
 
     #[test]
     fn a_stored_value_is_handed_back_once_and_only_to_its_owner() {

@@ -20,7 +20,7 @@ use super::{
     settings,
     stale_active::{self, RunLookup},
     tick_loop::{self, Account},
-    visibility,
+    visibility, work_tabs,
 };
 use crate::adapters::cdp::CdpTargetIdentity;
 use crate::adapters::chatgpt::passive::{ConversationSnapshot, PassiveError};
@@ -289,6 +289,13 @@ pub async fn run_native(app: &WorkflowApplication, now_ms: u64) -> Result<Value,
         let discovered = listed_chats(&sweep);
         let (to_settle, guard_warnings) = role_chats::settle_chats(&discovered, &role_ids);
         warnings.extend(guard_warnings);
+        // The chats settled now are held before the settle: the question it hands out must not take their tabs.
+        let read: Vec<String> = sweep.found.iter().filter_map(|found| found.chat.clone()).filter(|chat| to_settle.contains(chat)).collect();
+        crate::adapters::browser::tab_pins::publish(&binding.browser_id, &work_tabs::held(&working, &read), crate::workflows::util::unix_ms());
+        if let Some(chat) = work_tabs::lost(&working, &discovered, now_ms).filter(|_| !paused) {
+            let instance = bezbrowser::instance_name(&account.profile);
+            warnings.push(work_tabs::open_again(session_tick::port_of(host).as_ref(), &host.identity, &instance, &chat).await);
+        }
         let mut done: Vec<String> = Vec::new();
         for found in &sweep.found {
             let Some(chat) = &found.chat else { continue };

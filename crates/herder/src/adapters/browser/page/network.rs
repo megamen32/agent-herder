@@ -362,10 +362,14 @@ impl PageConnection {
     pub(in crate::adapters::browser) async fn enter_with_script(&mut self, url: &str) {
         self.sweep_network_scripts().await;
         let armed = self.install_network_script(true).await;
-        let _ = self.evaluate(&format!("location.assign({}), 0", serde_json::Value::String(url.to_owned()))).await;
+        self.enter(url).await;
         if !armed {
             crate::adapters::chatgpt::diag_emit("chatgpt network script armed=false (the tab is entered without it)");
         }
+    }
+
+    pub(super) async fn enter(&mut self, url: &str) {
+        let _ = self.evaluate(&format!("location.assign({}), 0", serde_json::Value::String(url.to_owned()))).await;
     }
 
     /// Say in the log whether the script runs in the document that is loaded now.

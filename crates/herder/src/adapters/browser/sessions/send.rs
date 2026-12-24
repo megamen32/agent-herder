@@ -154,8 +154,7 @@ impl Sessions {
             return Err(BeforeSend);
         }
         let session = config.provider.parse_id(id).map_err(|_| BeforeSend)?;
-        self.anchor
-            .verify_scope(config)
+        self.verify_send_anchor(config)
             .await
             .map_err(|_| BrowserSubmitError::Refused(super::super::Refusal::Scope))?;
         let draft;

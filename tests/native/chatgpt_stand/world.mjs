@@ -3,10 +3,13 @@
 // process reaches the same bridge through proxy.mjs, so they share tabs, leases and events as in production.
 // Usage: node world.mjs <state dir>. Flag files in the state dir: drop-events (the end of a turn is lost),
 // drop-start (the start of a turn is lost: the chat and the prompt),
+// net-error (the next page of the site does not load, once: Chrome shows its own error page),
 // drop-notice (and the bridge says that it dropped events),
 // stale (the page's query cache no longer gets new turns), cut / cut-half (the site cuts the stream of an answer after
 // its last line or in the middle, and nothing names the end of the turn), busy (tab ids another program holds). stdin: {"tab":103,"js":"..."} evaluates in a tab,
-// {"open":url} opens a tab nobody leases, {"close":103} closes one,
+// {"open":url} opens a tab nobody leases, {"close":103} closes one, {"close_chat":id} the tabs of a chat, {"only":[id]} every other tab,
+// {"fill":20} opens
+// old chats until the browser has that many tabs,
 // {"lease_over":103} the script of the tab belongs to a lease that is over (another process read the chat).
 // README.md describes the chain run.
 import { execFileSync } from "node:child_process";
@@ -19,6 +22,7 @@ import { createInterface } from "node:readline";
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright-core");
 const dir = process.argv[2];            // state directory
 const MODE = process.env.BRIDGE ?? "0.8.4"; // or 0.8.3: a claim always makes a new lease; no lease = events lost
+const BROWSER_ID = process.env.BROWSER_ID;
 const flag = name => existsSync(join(dir, name));
 const log = (kind, data) => appendFileSync(join(dir, "world.jsonl"), JSON.stringify({ t: Date.now(), kind, ...data }) + "\n");
 const account = "acct-fixture", user = "user-fixture";
@@ -117,7 +121,7 @@ const requests = {};
 async function serve(q, s) {
   const { pathname: p } = new URL(q.url, "https://chatgpt.com"); requests[p.replace(/[0-9a-f-]{36}/, ":id")] = (requests[p.replace(/[0-9a-f-]{36}/, ":id")] ?? 0) + 1;
   const json = (b, c = 200) => s.writeHead(c, { "content-type": "application/json", "cache-control": "no-store" }).end(JSON.stringify(b));
-  if (q.method === "GET" && (p === "/" || p.startsWith("/c/"))) { log("document", { p }); return s.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" }).end(render(p === "/" ? null : p.slice(3))); }
+  if (q.method === "GET" && (p === "/" || p.startsWith("/c/"))) { if (flag("net-error")) { rmSync(join(dir, "net-error"), { force: true }); log("net-error", { p }); return q.socket.end("HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n"); /* Chrome repeats a dropped connection by itself */ } log("document", { p }); return s.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" }).end(render(p === "/" ? null : p.slice(3))); }
   if (p === "/chat") return s.writeHead(302, { location: "/" }).end();
   if (p === "/favicon.ico") return s.writeHead(204).end();
   if (p === "/api/auth/session") { log("own-request", { p }); return json({ account: { id: account }, user: { id: user }, accessToken: "local" }); }
@@ -156,7 +160,7 @@ const cert = execFileSync("openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt
 const web = https({ cert, key: readFileSync(key) }, (q, s) => serve(q, s).catch(e => { log("serve-error", { e: String(e.stack) }); try { s.writeHead(500).end(); } catch {} }));
 await new Promise(r => web.listen(0, "127.0.0.1", r));
 const spki = createHash("sha256").update(new X509Certificate(cert).publicKey.export({ type: "spki", format: "der" })).digest("base64");
-const browser = await chromium.launch({ executablePath: process.env.HERDER_FIXTURE_CHROMIUM || undefined, channel: process.env.HERDER_FIXTURE_CHROMIUM ? undefined : "chromium", headless: true, args: ["--no-sandbox", "--no-proxy-server", "--host-resolver-rules=MAP chatgpt.com:443 127.0.0.1:" + web.address().port + ", MAP * ~NOTFOUND", "--ignore-certificate-errors-spki-list=" + spki] });
+const browser = await chromium.launch({ executablePath: process.env.HERDER_FIXTURE_CHROMIUM || undefined, channel: process.env.HERDER_FIXTURE_CHROMIUM ? undefined : "chromium", headless: true, args: ["--no-sandbox", "--disable-auto-reload", "--no-proxy-server", "--host-resolver-rules=MAP chatgpt.com:443 127.0.0.1:" + web.address().port + ", MAP * ~NOTFOUND", "--ignore-certificate-errors-spki-list=" + spki] });
 const context = await browser.newContext();
 // ---- the bridge
 const tabs = new Map(); // tabId -> {page, cdp, lease, fence}
@@ -173,15 +177,15 @@ async function addTab(page) {
     const bound = scripts.get(e.script)?.scope.leaseId;
     const lost = (MODE === "0.8.3" && !live(t)) || (bound && live(t)?.leaseId !== bound) || (flag("drop-events") && ["answer", "done"].includes(e.name)) || (flag("drop-start") && ["conversation", "prompt"].includes(e.name));
     log("event", { tab: id, name: e.name, chat: e.data?.conversationId, lost });
-    if (lost && flag("drop-notice") && e.name === "done") events.push({ seq: ++seq, name: "bezbrowser.dropped", data: { count: 2 }, tabId: id, browserId: "fixture-browser", ts: Date.now() });
-    if (!lost) events.push({ seq: ++seq, script: e.script, name: e.name, data: e.data, tabId: id, browserId: "fixture-browser", ts: Date.now() });
+    if (lost && flag("drop-notice") && e.name === "done") events.push({ seq: ++seq, name: "bezbrowser.dropped", data: { count: 2 }, tabId: id, browserId: BROWSER_ID, ts: Date.now() });
+    if (!lost) events.push({ seq: ++seq, script: e.script, name: e.name, data: e.data, tabId: id, browserId: BROWSER_ID, ts: Date.now() });
   });
   page.on("close", () => tabs.delete(id)); page.on("dialog", d => d.dismiss().catch(() => {}));
   return t;
 }
 const ok = p => ({ content: [{ type: "text", text: JSON.stringify(p) }], structuredContent: p, isError: false });
 const bad = (code, message = code, details) => { const p = { error: { code, message, ...(details ? { details } : {}) } }; return { content: [{ type: "text", text: JSON.stringify(p) }], structuredContent: p, isError: true }; };
-const row = t => { const l = live(t); return { id: t.id, tabId: t.id, windowId: 1, browserId: "fixture-browser", url: t.page.url(), title: "", active: false, leased: !!l, ...(l ? { owner: l.owner, leaseId: l.leaseId, lease: { leaseId: l.leaseId, owner: l.owner, tabId: t.id, fence: t.fence } } : {}) }; };
+const row = t => { const l = live(t); return { id: t.id, tabId: t.id, windowId: 1, browserId: BROWSER_ID, url: t.page.url(), title: "", active: false, leased: !!l, ...(l ? { owner: l.owner, leaseId: l.leaseId, lease: { leaseId: l.leaseId, owner: l.owner, tabId: t.id, fence: t.fence } } : {}) }; };
 function claim(t, a, client) {
   const cur = live(t); const same = cur && (a.leaseId === cur.leaseId || cur.client === client && cur.owner === (a.owner ?? "agent"));
   if (cur && !same && !a.force) { if (MODE !== "0.8.3") return bad("TAB_LEASED", "tab is leased", { owner: cur.owner, holder: cur.client }); }
@@ -190,9 +194,9 @@ function claim(t, a, client) {
   return ok({ lease: { leaseId: t.lease.leaseId, owner: t.lease.owner, tabId: t.id, fence: t.fence }, sessionId: "s-" + client, tab: row(t) });
 }
 async function call(name, a, client) {
-  if (a.browserId !== undefined && a.browserId !== "fixture-browser") return bad("ROUTE_MISMATCH");
-  if (name === "browser_status") return ok({ browsers: [{ browserId: "fixture-browser", connected: true, userScripts: "available" }] });
-  if (name === "browser_profiles") return ok({ profiles: [{ browserId: "fixture-browser" }] });
+  if (a.browserId !== undefined && a.browserId !== BROWSER_ID) return bad("ROUTE_MISMATCH");
+  if (name === "browser_status") return ok({ browsers: [{ browserId: BROWSER_ID, connected: true, userScripts: "available" }] });
+  if (name === "browser_profiles") return ok({ profiles: [{ browserId: BROWSER_ID }] });
   if (name === "browser_script_list") return ok([...scripts.values()].map(({ code, ...s }) => s));
   if (name === "browser_script_get") return scripts.has(a.name) ? ok(scripts.get(a.name)) : bad("SCRIPT_NOT_FOUND");
   if (name === "browser_script_delete") { scripts.delete(a.name); for (const t of tabs.values()) { const i = t.inject.get(a.name); if (i) { t.inject.delete(a.name); await t.cdp.send("Page.removeScriptToEvaluateOnNewDocument", { identifier: i }).catch(() => {}); } } return ok({ deleted: true }); }
@@ -207,11 +211,11 @@ async function call(name, a, client) {
     const src = `(()=>{const bezbrowser={emit:(name,data)=>globalThis.__bzEmit?.(JSON.stringify({script:${JSON.stringify(a.name)},name,data}))};if(location.origin!=="https://chatgpt.com")return;${a.code}\n})()`;
     const old = t.inject.get(a.name); if (old) await t.cdp.send("Page.removeScriptToEvaluateOnNewDocument", { identifier: old });
     t.inject.set(a.name, (await t.cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: src })).identifier);
-    scripts.set(a.name, { name: a.name, code: a.code, scope: { browserId: "fixture-browser", tabId: t.id, ...(a.scope.leaseId && a.scope.tabId === undefined ? { leaseId: a.scope.leaseId } : {}) }, updatedAt: Date.now() });
+    scripts.set(a.name, { name: a.name, code: a.code, scope: { browserId: BROWSER_ID, tabId: t.id, ...(a.scope.leaseId && a.scope.tabId === undefined ? { leaseId: a.scope.leaseId } : {}) }, updatedAt: Date.now() });
     return ok({ revision: ++revision, armed: a.scope.leaseId !== undefined });
   }
   if (name === "browser_tabs") {
-    if (a.action === "list" || !a.action) return ok({ browserId: "fixture-browser", tabs: [...tabs.values()].map(row), leases: [...tabs.values()].filter(live).map(t => ({ tabId: t.id, owner: t.lease.owner, leaseId: t.lease.leaseId })) });
+    if (a.action === "list" || !a.action) return ok({ browserId: BROWSER_ID, tabs: [...tabs.values()].map(row), leases: [...tabs.values()].filter(live).map(t => ({ tabId: t.id, owner: t.lease.owner, leaseId: t.lease.leaseId })) });
     if (a.action === "create") { const page = await context.newPage(); const t = await addTab(page); if (a.url && a.url !== "about:blank") page.goto(a.url).catch(() => {}); const c = claim(t, a, client).structuredContent; return ok({ tab: { ...row(t), url: a.url ?? "about:blank" }, lease: c.lease, sessionId: c.sessionId }); }
     if (a.action === "close") { const t = tabs.get(a.tabId); if (!t) return bad("TAB_NOT_FOUND"); await t.page.close(); return ok({ closed: true }); }
     return bad("UNSUPPORTED_ACTION");
@@ -254,6 +258,9 @@ const bridge = net(socket => {
 createInterface({ input: process.stdin }).on("line", async l => { const m = JSON.parse(l);
   if (m.open) { const t = await addTab(await context.newPage()); await t.page.goto(m.open); return console.log(JSON.stringify(t.id)); } // a tab somebody else opened
   if (m.lease_over) { const own = scripts.get(`herder-chatgpt-network-${m.lease_over}`); own.scope.leaseId = "over"; tabs.get(m.lease_over).lease = null; return console.log("true"); }
+  if (m.close_chat) { const own = [...tabs.values()].filter(t => t.page.url().endsWith("/c/" + m.close_chat)); for (const t of own) await t.page.close(); return console.log(own.length); }
+  if (m.only) { for (const t of [...tabs.values()]) if (!m.only.some(id => t.page.url().endsWith("/c/" + id))) await t.page.close(); return console.log("true"); }
+  if (m.fill) { while (tabs.size < m.fill) { const t = await addTab(await context.newPage()); await t.page.goto("https://chatgpt.com/c/" + randomUUID()); } return console.log(tabs.size); }
   if (m.close) { await tabs.get(m.close).page.close(); return console.log("true"); }
   const t = tabs.get(m.tab); console.log(JSON.stringify((await t.page.evaluate(m.js).catch(e => String(e))) ?? null)); });
 const sock = join(dir, "bridge.sock"); rmSync(sock, { force: true });
