@@ -14,6 +14,7 @@ on:
       - 'deploy/**'
       - 'scripts/**'
       - '.github/workflows/fleet-session.yml'
+      - '.github/workflows/routing.yml'
       - 'package*.json'
       - 'tsconfig*.json'
       - 'vite.config.ts'
@@ -40,7 +41,7 @@ permissions:
   contents: read
 
 # Fast tier (every PR): routing on ubuntu + arch-guard + cargo check/unit tests of affected crates. Full tier (push to main,
-# nightly, manual, a release, or a PR labelled `full-ci`): macOS, Rust core, native recovery, and the browser
+# nightly, manual, a release, or a PR labelled `full-ci`): Rust core, native recovery, and the browser
 # fixture on main and releases. A green push to main becomes the dev build (dev-channel.yml), see docs/release-channels.md.
 concurrency:
   # Each push to main keeps its own run: the rollout takes that commit's binaries.
@@ -49,78 +50,9 @@ concurrency:
 
 jobs:
   routing:
-    strategy:
-      fail-fast: false
-      matrix:
-        # Intel macOS: GitHub is short of arm64 machines and gave up on the job after 15-20 minutes in the queue
-        # ("not acquired by Runner"), which turned main red. These checks do not depend on the CPU.
-        os: ${{ fromJSON((github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')) && '["ubuntu-latest","macos-15-intel"]' || '["ubuntu-latest"]') }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      # TS/Node checks run on PRs only when the diff touches TS/JS or package manifests;
-      # always on main/nightly/manual and on full-ci PRs. Pure function of the changed-file list.
-      - name: Detect TS/Node changes
-        id: ts
-        run: |
-          if [ "${{ github.event_name }}" != "pull_request" ] || [ "${{ contains(github.event.pull_request.labels.*.name, 'full-ci') }}" = "true" ]; then
-            echo "run=true" >> "$GITHUB_OUTPUT"; exit 0
-          fi
-          if git diff --name-only "origin/${{ github.base_ref }}...HEAD" | grep -Eq '\.(ts|tsx|mts|cts|mjs|cjs)$|(^|/)package(-lock)?\.json$|(^|/)tsconfig[^/]*\.json$|^vite\.config\.ts$|^vitest\.config\.ts$|^\.github/workflows/fleet-session\.yml$'; then
-            echo "run=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "run=false" >> "$GITHUB_OUTPUT"
-            echo "No TS/Node changes in the diff: skipping tsc and vitest"
-          fi
-      - uses: actions/setup-node@v4
-        if: steps.ts.outputs.run == 'true'
-        with:
-          node-version: '22'
-          cache: npm
-      # The lockfile pins a public Git dependency using an SSH URL; hosted
-      # runners have no SSH identity, so fetch that public dependency over HTTPS.
-      - run: git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
-        if: steps.ts.outputs.run == 'true'
-      - run: npm ci
-        if: steps.ts.outputs.run == 'true'
-      - run: npm run build:core
-        if: steps.ts.outputs.run == 'true'
-      - name: Typecheck Agent Herder source and tests
-        if: steps.ts.outputs.run == 'true'
-        run: npx tsc --noEmit --pretty false
-      - name: Verify web UI controls, loading states, and message activity
-        if: steps.ts.outputs.run == 'true'
-        run: npx vitest run --root . --config vitest.config.ts tests/web-ui-controls.test.ts tests/web-ui-message-activity.test.ts
-      - name: Verify peer transport, owner authentication, and process generation
-        if: steps.ts.outputs.run == 'true'
-        run: npx vitest run --root . --config vitest.config.ts tests/harness-mesh-fleet-transport.test.ts
-      - name: Verify Rust-first cross-host fake OpenCode delivery
-        if: steps.ts.outputs.run == 'true'
-        run: npx vitest run --root . --config vitest.config.ts tests/harness-mesh-exact-route.test.ts tests/harness-mesh-remote-notes.test.ts
-      - name: Verify logs console model
-        if: steps.ts.outputs.run == 'true'
-        run: npx vitest run --root . --config vitest.config.ts tests/web-ui-logs.test.ts tests/web-ui-unfinished.test.ts tests/herder-http-transcript-contract.test.ts tests/remote-session-view-transcript.test.ts tests/mcp-connection-section.test.ts tests/session-source-unavailable.test.ts
-      - name: Verify portable native configuration and V1 release report gate
-        run: |
-          python3 -m unittest discover -s tests/native -p test_runner_config.py
-          python3 -m unittest discover -s tests/native -p test_candidate_release_gate.py
-          python3 -m unittest discover -s tests/native -p test_merge_job_history.py
-          python3 deploy/fleet/shared-resource-test.py
-          python3 -m unittest discover -s tests/native -p test_release_channel.py
-          python3 -m unittest discover -s tests/native -p 'test*zcode_*.py'
-
-      - name: Verify installed browser collector, helper and rendered identity (TS)
-        if: steps.ts.outputs.run == 'true'
-        run: |
-          npx vitest run --root . --config vitest.config.ts tests/installed-browser-smoke.test.ts tests/installed-codex-proof.test.ts tests/installed-zcode-proof.test.ts tests/installed-owned-cleanup.test.ts tests/session-sidebar.test.tsx tests/session-detail-identity.test.ts
-          node --test tests/native/ci-browser-fixture.test.mjs crates/herder/assets/chatgpt-network.test.mjs crates/herder/src/adapters/chatgpt/foreign-draft-policy.test.mjs crates/herder/src/adapters/chatgpt/handoff.test.mjs
-      - name: Verify installed browser helper (Python)
-        run: |
-          python3 -m unittest discover -s tests/native -p test_installed_smoke_helper.py
-          python3 -m unittest discover -s tests/native -p test_installed_smoke_provision.py
+    uses: ./.github/workflows/routing.yml
+    with:
+      os: ubuntu-latest
 
   browser-full:
     # On a PR the browser workflow decides for itself, and it has its own nightly run.

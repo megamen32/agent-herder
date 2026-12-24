@@ -1,0 +1,28 @@
+name: macOS checks
+
+# Apart from the full CI on purpose: GitHub often has no free macOS machine and drops the job after 15-20 minutes
+# ("not acquired by Runner"), on arm64 and on Intel alike. The dev build and releases ship Linux binaries and must not
+# wait for it. A red run here with failed steps is a real macOS breakage.
+on:
+  push:
+    branches: [main]
+    paths: ['src/**', 'packages/**', 'tests/**', 'scripts/**', 'crates/**/*.mjs', 'package*.json', 'tsconfig*.json', 'vite*.config.ts', '.github/workflows/routing.yml', '.github/workflows/macos.yml']
+  pull_request:
+    types: [labeled, synchronize]
+  schedule:
+    - cron: '27 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos:
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
+    uses: ./.github/workflows/routing.yml
+    with:
+      os: macos-15-intel

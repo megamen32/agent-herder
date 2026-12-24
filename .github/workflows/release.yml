@@ -39,7 +39,7 @@ jobs:
           VERSION: ${{ inputs.version || github.ref_name }}
         run: |
           set -o pipefail
-          gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name' > "$RUNNER_TEMP/published"
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name' > "$RUNNER_TEMP/published"
           python3 scripts/release_channel.py release "$VERSION" < "$RUNNER_TEMP/published" | tee -a "$GITHUB_OUTPUT"
 
   full-ci:
