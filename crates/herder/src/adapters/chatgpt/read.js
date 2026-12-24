@@ -11,12 +11,13 @@ function contiguousTailStart(messages) {
 // a page that cannot be looked at does not fail the read.
 function pageNodes() {
   const nodes = document.querySelectorAll?.('main [data-accepted-prompt-id], main [data-message-author-role], main [data-dil-message-id]');
-  return Array.from(nodes ?? []).slice(-400).map(node => {
+  let room = 300000;
+  return Array.from(nodes ?? []).slice(-400).reverse().map(node => {
     const accepted = node.getAttribute('data-accepted-prompt-id'), role = node.getAttribute('data-message-author-role');
     const bubble = accepted || role === 'user' ? node.querySelector?.('[data-user-message-bubble]') ?? node : null;
     return {accepted, role, id: node.getAttribute('data-message-id'), response: node.getAttribute('data-dil-message-id'),
-      ...(bubble && {text: (bubble.innerText ?? '').slice(0, 65536), buttons: Array.from(bubble.querySelectorAll?.('button') ?? []).map(button => button.innerText ?? '')})};
-  });
+      ...(bubble && {text: (bubble.innerText ?? '').slice(0, 65537), buttons: Array.from(bubble.querySelectorAll?.('button') ?? []).slice(-4).map(button => (button.innerText ?? '').slice(0, 200))})};
+  }).filter(node => (room -= JSON.stringify(node).length) >= 0).reverse();
 }
 async function readChatGpt(request, {list, activity, conversation, newestFirst, messageText, validId, publicMessage, readFailedBoundary, filesOf, sameAccount, fail, exact}) {
   if (request.op === 'list') {
