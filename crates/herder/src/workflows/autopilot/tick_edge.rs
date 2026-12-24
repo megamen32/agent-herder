@@ -379,7 +379,7 @@ pub(super) async fn settle(
     let candidate = account.chat_reservation(chat);
     let callback = account.callback.as_deref();
     let settled = live_run::run_once_with(true, &edge, &production, &account.profile, chat, now_ms, true, account.mention.as_deref(), |record| {
-        tick_loop::observe(record, reading, &candidate, &others, callback, runs, 0, entry.clone(), None)
+        tick_loop::observe(record, reading, &candidate, &others, callback, runs, 0, entry.clone(), None, now_ms)
     })
     .await
     .map_err(|error| error.to_string())?;
