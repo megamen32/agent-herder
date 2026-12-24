@@ -73,6 +73,8 @@ The goal is kept: its run begins with the first answer in that session. A turn a
 - A work chat whose tab is closed is opened again, one chat a minute. Until then its run is
   kept by the stored record: a correction that is already decided is sent, and the time limit still counts. An answer of
   the summarizer or the leader waits for the tab, because a person may have written in the chat meanwhile.
+- A new chat is held the same way until its first read, for at most an hour after the sweep first saw it: its
+  `/autopilot` is not known before that read. Chats that were open when the autopilot was first turned on are not.
 - The executor's words about the owner are not the owner. The leader can end the run as stopped by the owner only with the id of a
   message a person wrote in the session; otherwise it is asked once more, and then the thread that gave the task is.
 - After 5 returned "done" or "blocked" claims the run pauses and asks that thread.

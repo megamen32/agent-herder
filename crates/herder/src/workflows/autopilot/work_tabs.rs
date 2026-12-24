@@ -1,17 +1,41 @@
 //! The tabs of the chats a run works through. The browser holds a limited number of tabs and herder closes its own
 //! old ones to make room, while a sweep sees only open tabs: a work chat without its tab would never be read again.
 //! So the chats are held from the tick that starts them, and a chat that lost its tab all the same is opened again.
-use super::session_edge;
+use super::{ChatRecord, baseline::{Baseline, established}, session_edge};
 use crate::auth::identity::ConnectionIdentity;
 use crate::mcp::transport::ApplicationPort;
 
 const MINUTE_MS: u64 = 60_000;
+/// How long a new chat is held for its first read. Its first turn can run for many minutes; a chat nobody could
+/// read for an hour is left alone, so an old chat is never opened again.
+const FIRST_READ_MS: u64 = 3_600_000;
 
 /// Pure: the chats to hold before a settle: the ones the account already works through and the ones settled now
 /// (a settle can start a run and hand out its first question, which needs a tab, before the next tick).
 pub fn held(working: &[String], read: &[String]) -> Vec<String> {
     let new = read.iter().filter(|chat| !working.contains(chat));
     working.iter().chain(new).cloned().collect()
+}
+
+/// Pure: the record a tick works on. One that was never saved is first seen now; a saved one keeps its time, and one
+/// saved before the time was stored keeps none, so an old chat is never taken for a new one.
+pub fn first_seen(record: ChatRecord, saved: bool, now_ms: u64) -> ChatRecord {
+    if saved { record } else { ChatRecord { seen_ms: Some(now_ms), ..record } }
+}
+
+/// Pure: the chats still waiting for their first read, which may hold a new `/autopilot`: the listed ones without a
+/// record, and the ones first seen within the last hour whose record has no established cursor. The chats of the
+/// baseline were there before the autopilot and are not held.
+pub fn awaiting_first_read(records: &[ChatRecord], listed: &[String], baseline: Option<&Baseline>, now_ms: u64) -> Vec<String> {
+    let unread = |record: &&ChatRecord| {
+        !established(record.cursor.as_deref()) && record.seen_ms.is_some_and(|seen| now_ms < seen.saturating_add(FIRST_READ_MS))
+    };
+    let known = |chat: &String| records.iter().any(|record| record.chat == *chat);
+    let seen = records.iter().filter(unread).map(|record| &record.chat);
+    seen.chain(listed.iter().filter(|chat| !known(chat)))
+        .filter(|chat| !baseline.is_some_and(|baseline| baseline.chats.contains(chat)))
+        .cloned()
+        .collect()
 }
 
 /// Pure: the work chat to open again in this tick, one a minute. Several take turns, so one that cannot be opened
@@ -59,6 +83,32 @@ mod tests {
             (&["old"], &[], &["old"]),
         ] {
             assert_eq!(held(&chats(working), &chats(read)), chats(expected), "{working:?} {read:?}");
+        }
+    }
+
+    #[test]
+    fn autopilot_work_tabs_stamp_only_a_record_that_was_never_saved() {
+        for (saved, seen_ms, expected) in [(false, None, Some(9)), (true, Some(5), Some(5)), (true, None, None)] {
+            let record = ChatRecord { seen_ms, ..ChatRecord::new("p", "a") };
+            assert_eq!(first_seen(record, saved, 9).seen_ms, expected, "{saved} {seen_ms:?}");
+        }
+    }
+
+    #[test]
+    fn autopilot_work_tabs_wait_for_the_first_read_of_a_new_chat_for_an_hour() {
+        let record = |cursor: Option<&str>, seen_ms| ChatRecord { cursor: cursor.map(str::to_owned), seen_ms, ..ChatRecord::new("p", "a") };
+        let old = Baseline { at_ms: 0, chats: chats(&["a", "b"]) };
+        let hour = FIRST_READ_MS;
+        for (name, records, listed, baseline, now, expected) in [
+            ("just seen, tab closed", vec![record(None, Some(5))], &[][..], None, 6, &["a"][..]),
+            ("the first read was cut short", vec![record(Some(""), Some(5))], &[], None, 6, &["a"]),
+            ("read", vec![record(Some("m1"), Some(5))], &["a"], None, 6, &[]),
+            ("the hour is over", vec![record(None, Some(5))], &["a"], None, 5 + hour, &[]),
+            ("a record without the time", vec![record(None, None)], &["a"], None, 6, &[]),
+            ("listed for the first time", vec![], &["b"], None, 6, &["b"]),
+            ("there before the autopilot", vec![record(None, Some(5))], &["b"], Some(&old), 6, &[]),
+        ] {
+            assert_eq!(awaiting_first_read(&records, &chats(listed), baseline, now), chats(expected), "{name}");
         }
     }
 

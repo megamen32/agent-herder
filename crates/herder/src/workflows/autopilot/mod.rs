@@ -81,6 +81,9 @@ pub struct ChatRecord {
     /// The start whose failed first turn was reported, by its manual key (`first_turn`).
     #[serde(default)]
     pub failed_start: Option<String>,
+    /// When the sweep first saved the chat. None on records written before the field existed.
+    #[serde(default)]
+    pub seen_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -135,6 +138,7 @@ impl ChatRecord {
             last_stop: None,
             read_activity_ms: None,
             failed_start: None,
+            seen_ms: None,
         }
     }
 }
