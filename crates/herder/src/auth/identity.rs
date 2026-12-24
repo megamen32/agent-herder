@@ -45,6 +45,7 @@ pub struct ConnectionIdentity {
     self_binding: Option<VerifiedSelfBinding>,
     caller_session: Option<crate::mcp::catalog::DeliveryPeer>,
     declared_session: Option<String>,
+    caller_mark: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,6 +62,7 @@ impl ConnectionIdentity {
             self_binding,
             caller_session: None,
             declared_session: None,
+            caller_mark: None,
         }
     }
 
@@ -81,6 +83,16 @@ impl ConnectionIdentity {
     pub fn with_declared_session(mut self, session: Option<String>) -> Self {
         self.declared_session = session;
         self
+    }
+
+    /// What tells the client's chat from others when it names no session.
+    pub fn with_caller_mark(mut self, mark: Option<String>) -> Self {
+        self.caller_mark = mark;
+        self
+    }
+
+    pub fn caller_mark(&self) -> Option<&str> {
+        self.caller_mark.as_deref()
     }
 
     pub fn declared_session(&self) -> Option<&str> {

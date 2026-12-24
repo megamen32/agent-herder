@@ -195,7 +195,8 @@
     const chats = rows.map(row => row?.item && typeof row.item === 'object' ? row.item : row)
       .filter(row => row && typeof row === 'object' && typeof row.id === 'string')
       .map(row => dots
-        ? /^[0-9a-f]{64}~[0-9a-f]{32}$/.test(row.id) && (row.status ?? 'active') === 'active'
+        // Which ids are Dots is decided by the reader (`dots::session_id`): the prefix differs between accounts.
+        ? row.id.length <= 128 && (row.status ?? 'active') === 'active'
           ? { dot: row.id, title: heading(row.title) ?? heading(row.display_name) ?? heading(row.name), primary: row.is_primary === true } : null
         : /^[0-9a-f-]{36}$/.test(row.id) && row.is_archived !== true && row.is_temporary_chat !== true
           ? { id: row.id, title: heading(row.title), at: row.update_time ?? row.create_time ?? null, origin: heading(row.conversation_origin) } : null)

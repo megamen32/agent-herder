@@ -9,6 +9,7 @@ fn ctx(id: &str) -> Context {
         new_key: format!("key-{id}"),
         via: "test".into(),
         session: None,
+        mark: None,
         public_base: "https://herder.example/".into(),
         harnesses: Default::default,
     }

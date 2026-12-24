@@ -38,6 +38,7 @@ pub fn is_read(name: &str) -> bool {
 }
 
 /// Everything the shell supplies from the outside world.
+#[derive(Clone)]
 pub struct Context {
     pub now_ms: i64,
     pub at: String,
@@ -47,6 +48,8 @@ pub struct Context {
     pub via: String,
     /// The caller's session, when its connection names it (`mailbox_session`).
     pub session: Option<String>,
+    /// What tells the caller's chat from others when it names no session.
+    pub mark: Option<String>,
     /// Public origin for topic links, e.g. `https://agent.bezrabotnyi.com`.
     pub public_base: String,
     /// Reads the lists other harnesses keep; called only when a caller asks for goals.
@@ -65,6 +68,7 @@ impl Context {
             new_key: random_hex::<24>()?,
             via,
             session: None,
+            mark: None,
             public_base: std::env::var("AGENT_HERDER_PUBLIC_URL")
                 .unwrap_or_else(|_| "https://agent.bezrabotnyi.com".into()),
             harnesses: crate::adapters::unfinished::here,
@@ -336,7 +340,8 @@ pub fn invite_key(store: &ChannelStore, ctx: &Context) -> Result<String, Code> {
 }
 
 #[cfg(unix)]
-pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Result<Value, Code> {
+pub fn call(store: &ChannelStore, name: &str, mut args: Value, ctx: &Context) -> Result<Value, Code> {
+    let ctx = &super::mailbox_marks::recognise(store, &mut args, ctx);
     match name {
         "mailbox_list" => {
             let args: ListArgs = decode(args)?;
