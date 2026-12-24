@@ -125,7 +125,28 @@ fn rows_by_registered_id(registered: &BTreeSet<&str>, rows: &[Value]) -> ReadRes
         }
     }
     by_bare_id.extend(exact);
+    for row in by_bare_id.values_mut() {
+        // The parent is named as it is registered too, or its children are not found under it.
+        if let Some(bare) = row["parentThreadId"].as_str().filter(|id| !registered.contains(id)).and_then(|id| id.split_once("::")).map(|(_, bare)| bare)
+            && registered.contains(bare)
+        {
+            row["parentThreadId"] = json!(bare);
+        }
+    }
     Ok(by_bare_id)
+}
+
+#[test]
+fn table_a_parent_is_named_as_it_is_registered() {
+    for (name, registered, parent, expected) in [
+        ("registered by its bare id", ["h::task", "dot"], json!("h::dot"), json!("dot")),
+        ("registered by its full id", ["h::task", "h::dot"], json!("h::dot"), json!("h::dot")),
+        ("not registered", ["h::task", "other"], json!("h::dot"), json!("h::dot")),
+        ("no parent", ["h::task", "dot"], json!(null), json!(null)),
+    ] {
+        let rows = rows_by_registered_id(&BTreeSet::from(registered), &[json!({"id": "h::task", "parentThreadId": parent})]).unwrap();
+        assert_eq!(rows["h::task"]["parentThreadId"], expected, "{name}");
+    }
 }
 
 #[test]

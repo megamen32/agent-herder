@@ -35,7 +35,10 @@ impl Sessions {
         limit: usize,
     ) -> Result<Value, RpcError> {
         match config.provider.parse_id(id)? {
-            SessionId::Remote(remote) => self.messages_for_remote(config, remote, id, limit).await,
+            SessionId::Remote(remote) => match super::tasks::known(config, remote) {
+                Some(seen) => self.task_messages(config, remote, &seen, id, limit).await,
+                None => self.messages_for_remote(config, remote, id, limit).await,
+            },
             SessionId::Draft(key) => {
                 let draft = self.drafts.get(&key).map_err(stored_error)?;
                 if let Some(remote) = &draft.remote_id {

@@ -119,7 +119,7 @@ impl Sessions {
         session: &str,
         limit: usize,
     ) -> Result<Value, RpcError> {
-        let read = self.read_messages_for_remote(config, remote, session, limit).await;
+        let read = self.read_messages_for_remote(config, (remote, remote), session, limit).await;
         if !matches!(read, Err(RpcError::RateLimited(_) | RpcError::Paused(..) | RpcError::Unavailable)) || config.provider != Provider::ChatGpt {
             return read;
         }
@@ -134,23 +134,21 @@ impl Sessions {
         })
     }
 
-    async fn read_messages_for_remote(
+    /// `place`: what is read on the tab of `remote`, the chat itself or a task of the Dot.
+    pub(super) async fn read_messages_for_remote(
         &mut self,
         config: &Config,
-        remote: &str,
+        (remote, place): (&str, &str),
         session: &str,
         limit: usize,
     ) -> Result<Value, RpcError> {
-        let writing = writer_owns_route(
-            self.writer.as_ref().map(|(route, _)| route.as_str()),
-            remote,
-        );
+        let writing = writer_owns_route(self.writer.as_ref().map(|(route, _)| route.as_str()), remote);
         let rows = if writing {
             self.writer
                 .as_mut()
                 .ok_or(RpcError::Unavailable)?
                 .1
-                .messages(remote, session, limit)
+                .messages(place, session, limit)
                 .await?
         } else if self.shown_elsewhere(config, remote)?
             // Chrome can restore the same conversation under a new tab id.
@@ -159,14 +157,14 @@ impl Sessions {
             // The page cache belongs to the mounted conversation, not the owner's anchor.
             match mounted_page(config, remote).await.map_err(|e| { crate::adapters::chatgpt::diag_emit(&format!("chatgpt read step=mounted_page error={e:?}")); e })? {
                 Some(mut page) => {
-                    let result = page.messages(remote, session, limit).await;
+                    let result = page.messages(place, session, limit).await;
                     page.release().await;
                     result?
                 }
-                None => read_in_opened_tab(config, remote, session, limit).await.map_err(|e| { crate::adapters::chatgpt::diag_emit(&format!("chatgpt read step=opened_tab error={e:?}")); e })?,
+                None => read_in_opened_tab(config, remote, place, session, limit).await.map_err(|e| { crate::adapters::chatgpt::diag_emit(&format!("chatgpt read step=opened_tab error={e:?}")); e })?,
             }
         } else {
-            self.anchor.messages(remote, session, limit).await.map_err(|e| super::read_step::anchor_failed(e))?
+            self.anchor.messages(place, session, limit).await.map_err(|e| super::read_step::anchor_failed(e))?
         };
         if config.provider == Provider::ChatGpt
             && config.bezbrowser.is_some()
@@ -231,8 +229,8 @@ pub(in crate::adapters::browser) async fn mounted_page(config: &Config, remote: 
 const WARM_POLLS: usize = 20;
 const WARM_POLL: std::time::Duration = std::time::Duration::from_millis(400);
 
-async fn read_in_opened_tab(config: &Config, remote: &str, session: &str, limit: usize) -> Result<Value, RpcError> {
-    let (chat, session) = (remote.to_owned(), session.to_owned());
+async fn read_in_opened_tab(config: &Config, remote: &str, place: &str, session: &str, limit: usize) -> Result<Value, RpcError> {
+    let (chat, session) = (place.to_owned(), session.to_owned());
     with_opened_tab(config, remote, "messages", move |page: &mut Page| {
         Box::pin(async move {
             let rows = page.messages(&chat, &session, limit).await;

@@ -39,13 +39,100 @@ async function chatGptDots(request, {get, fail, sameAccount, visible}) {
   }
   const onPage = location.pathname === '/dots/' + request.tbo && !location.search && !location.hash;
   if (!onPage) fail('identity');
-  const rows = () => Array.from(document.querySelectorAll('article.message-row[data-message-id]')).map(row => ({
+  // A task of the Dot opens beside the room as a dialog with a transcript and a composer of its own: every operation
+  // looks either at the room or, with request.task, only at the opened task.
+  const labelled = (...labels) => Array.from(document.querySelectorAll('button[aria-label]')).filter(button => labels.includes(button.getAttribute('aria-label')));
+  const closer = () => labelled('Close replies', 'Закрыть ответы')[0];
+  const opened = () => closer() && Array.from(document.querySelectorAll('[role="dialog"][aria-label]'))
+    .find(dialog => dialog.querySelector('article.message-row, [contenteditable="true"][role="textbox"]'));
+  const wanted = element => { const task = opened(); return request.task ? !!task?.contains(element) : !task?.contains(element); };
+  // One operation ends well before the 20 s its caller waits for it (what it opened is closed after that).
+  const last = performance.now() + 14000;
+  const until = async (test, ms, end = Math.min(performance.now() + ms, last)) => {
+    for (; performance.now() < end; await new Promise(next => setTimeout(next, 100))) {
+      const found = test();
+      if (found) return found;
+    }
+    return test();
+  };
+  const closeTask = async () => { closer()?.click(); return !!await until(() => !closer(), 3000); };
+  const rows = () => Array.from(document.querySelectorAll('article.message-row[data-message-id]')).filter(wanted).map(row => ({
     id: row.getAttribute('data-message-id'), own: row.classList.contains('self'),
     // The body also holds a screen-reader sender heading ("You"); the words are in .message-text.
     text: ((row.querySelector('.message-text') ?? row.querySelector('.message-body'))?.innerText ?? '').trim(),
   }));
-  const editors = () => Array.from(document.querySelectorAll('[contenteditable="true"][role="textbox"]')).filter(visible);
-  const sends = () => Array.from(document.querySelectorAll('button[aria-label="Send"],button[aria-label="Отправить"]')).filter(visible);
+  const editors = () => Array.from(document.querySelectorAll('[contenteditable="true"][role="textbox"]')).filter(visible).filter(wanted);
+  const sends = () => Array.from(document.querySelectorAll('button[aria-label="Send"],button[aria-label="Отправить"]')).filter(visible).filter(wanted);
+  if (request.op === 'dotTaskClose') return {closed: await closeTask()};
+  if (request.op === 'dotTasks') {
+    // The page loads the tasks itself when its Summary panel opens, and a task's transcript when the task is opened
+    // there: open them, look at the answers it gets, and close them again. No request of ours.
+    const summary = () => labelled('Summary', 'Сводка').find(button => button.hasAttribute('aria-expanded'));
+    const shown = () => summary()?.getAttribute('aria-expanded') === 'true';
+    if (!await until(summary, 10000)) return {tasks: null, reason: 'no_summary'};
+    const list = '/backend-api/tbo/' + request.tbo + '/activity/topics', tasks = new Map(), transcripts = new Map();
+    let pending = 0, listed = false, watching = true, refused = null;
+    const take = (path, body) => {
+      if (path === list) {
+        listed = true;
+        for (const row of Array.isArray(body?.data) ? body.data : []) if (typeof row?.id === 'string') tasks.set(row.id, {
+          id: row.id, title: row.title, description: typeof row.description === 'string' ? row.description.slice(0, 2000) : null,
+          status: row.status, last_activity_at: row.last_activity_at,
+        });
+      } else if (Array.isArray(body?.messages)) transcripts.set(path.split('/').at(-2), {
+        messages: body.messages.map(({id, at, speaker, text}) => ({id, at, speaker, text})), more: !!body.before,
+      });
+    };
+    const native = window.fetch;
+    const observed = function fetch(input) {
+      const answer = native.apply(this, arguments);
+      try {
+        const {pathname} = new URL(typeof input === 'string' ? input : input?.url ?? String(input), location.href);
+        if (watching && (pathname === list || /^\/backend-api\/messaging\/rooms\/[^/]+\/activity\/topics\/[^/]+\/messages$/.test(pathname))) {
+          pending++;
+          answer.then(async response => {
+            if (response.ok) return take(pathname, await response.clone().json());
+            if (refused?.status !== 429) refused = {status: response.status, retryAfter: response.headers.get('Retry-After')?.slice(0, 128)};
+          }).catch(() => {}).finally(() => pending--);
+        }
+      } catch {}
+      return answer;
+    };
+    window.fetch = observed;
+    const wasShown = shown(), wasOpen = !!closer();
+    let task = null;
+    try {
+      if (wasShown) { summary().click(); await until(() => !shown(), 2000); }
+      summary().click();
+      await until(() => (listed || refused) && !pending, 6000);
+      if (request.topic) {
+        const row = await until(() => Array.from(document.querySelectorAll('[data-activity-topic-id]'))
+          .find(row => row.getAttribute('data-activity-topic-id') === request.topic), 2000);
+        // Another task may stand open, even one of the same title: only a dialog that opens after it is closed is this one.
+        const cleared = await closeTask();
+        if (cleared) row?.click();
+        const title = row?.getAttribute('aria-label');
+        const mine = () => cleared && row && opened()?.getAttribute('aria-label') === title;
+        if (await until(mine, 4000)) {
+          // The page may still have the transcript from the last time and not load it again: then it is what it shows.
+          await until(() => transcripts.has(request.topic) || opened()?.querySelector('article.message-row'), 5000);
+          await until(() => !pending, 2000);
+          request.task = true;
+          task = transcripts.get(request.topic) ?? {rows: rows()};
+        }
+      }
+    } finally {
+      watching = false;
+      if (window.fetch === observed) window.fetch = native;
+      if (shown()) { summary().click(); await until(() => !shown(), 2000); }
+      if ((request.topic || !wasOpen) && !(request.keep && task)) await closeTask();
+    }
+    // What the site refused the page is told like a refusal of our own request: the profile cools down after a 429.
+    if (refused && !task && (request.topic || !listed || refused.status === 429)) {
+      try { fail('provider'); } catch (error) { throw Object.assign(error, refused); }
+    }
+    return {tasks: listed ? Array.from(tasks.values()) : null, task};
+  }
   if (request.op === 'dotRows') return {rows: rows()};
   if (request.op === 'dotComposer') {
     const editor = editors();
