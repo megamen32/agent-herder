@@ -12,7 +12,7 @@ or loses the start of every turn (--drop-start), the page's query cache stops (-
 --close-work closes the tab of the working chat once, --net-error closes the tab of
 the summarizer and makes the next page load fail once. --full starts the
 chain in a browser with as many tabs as herder allows, where only the working
-chat and one finished chat are tabs of herder: it must close the finished one to make room.
+chat and two finished ones are tabs of herder: it must close a finished one to make room.
 """
 import argparse
 from contextlib import ExitStack
@@ -183,7 +183,7 @@ def run(stack, bins, args):
     chats = [send["chat"] for send in world.rows("send")]
     parent, worker = chats[2], chats[3]
     if args.full:
-        world.ask({"only": [worker, parent]})
+        world.ask({"only": [chats[1], parent, worker]})
         say("tabs", world.ask({"fill": 20}))
     until, settled, seen, held = time.monotonic() + args.limit, None, 0, {}
     while time.monotonic() < until and (settled is None or time.monotonic() < settled):
