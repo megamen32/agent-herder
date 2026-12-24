@@ -21,6 +21,8 @@ impl PageConnection {
                 if lease.user.shared() {
                     return;
                 }
+                // The last use of the tab: it stays out of the way of the eviction for a while.
+                crate::adapters::browser::idle_tabs::touch(&browser_id, tab);
                 if renew_lease(&mcp, &browser_id, &session_id, tab, &mut lease)
                     .await
                     .is_ok()

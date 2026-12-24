@@ -3,6 +3,7 @@
 //! that belongs to the topic instead of a member, so a `task` line is a `goal`
 //! line with an id.
 
+use super::deferred::{ANSWER_MS, Standing, parse_due, quiet_for, standing};
 use super::decide::{Code, PostDecision, PostInput, decide_post, validate_member};
 use super::goal::{Goal, GoalLine, GoalState, check_goal_line, next_goal};
 use super::model::{Channel, Entry, Kind};
@@ -30,6 +31,9 @@ pub struct TaskLine {
     /// It waits for the owner; `note` says for what.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub needs_owner: Option<bool>,
+    /// Not before this time: until then nobody is asked to do it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due: Option<String>,
     #[serde(flatten)]
     pub goal: GoalLine,
 }
@@ -45,6 +49,8 @@ pub struct Task {
     pub assignee: Option<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub needs_owner: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub due: Option<String>,
     #[serde(flatten)]
     pub goal: Goal,
 }
@@ -77,6 +83,9 @@ pub fn check_task_line(line: &TaskLine) -> Result<(), Code> {
     validate_member(&line.id).map_err(|_| "invalid_task_id")?;
     if let Some(assignee) = given(&line.assignee) {
         validate_member(assignee)?;
+    }
+    if given(&line.due).is_some_and(|due| parse_due(due).is_none()) {
+        return Err("invalid_due");
     }
     given(&line.area).map_or(Ok(()), |area| check_areas(&[area.into()]))
 }
@@ -115,7 +124,8 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
     let assignee = match (&line.assignee, asked) {
         (Some(_), _) => given(&line.assignee).map(Into::into),
         (None, Some(GoalState::Active)) => Some(from),
-        (None, Some(GoalState::Open)) => None,
+        // Who puts work off knows it best and is asked first when it is due.
+        (None, Some(GoalState::Open)) => given(&line.due).map(|_| from),
         (None, Some(_)) => holder.or(Some(from)),
         (None, None) => holder,
     };
@@ -128,6 +138,7 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
         id: current.map_or(line.id, |task| task.id.clone()),
         area: kept(&line.area, current.and_then(|task| task.area.clone())),
         assignee,
+        due: kept(&line.due, current.and_then(|task| task.due.clone())),
         needs_owner: goal.state.open()
             && line
                 .needs_owner
@@ -152,8 +163,8 @@ pub fn member_for(channel: &Channel, area: Option<&str>) -> Option<String> {
 }
 
 /// Who works on it now; taking it away or freeing it needs an explicit `assignee`.
-fn held_by<'a>(current: Option<&'a Task>, line: &TaskLine) -> Option<&'a str> {
-    let task = current?;
+fn held_by<'a>(current: Option<&'a Task>, line: &TaskLine, now_ms: i64) -> Option<&'a str> {
+    let task = current.filter(|task| standing(task, now_ms) != Standing::Free)?;
     let working = matches!(task.goal.state, GoalState::Active | GoalState::Blocked);
     let moves = matches!(line.goal.state, Some(GoalState::Active | GoalState::Open));
     let taking = moves && line.assignee.is_none();
@@ -187,7 +198,7 @@ fn lacks_proof(current: Option<&Task>, line: &TaskLine) -> bool {
 }
 
 /// The start of a text that may be too long for a letter.
-fn start_of(text: &str) -> String {
+pub(super) fn start_of(text: &str) -> String {
     let end = text.floor_char_boundary(MAX_QUOTED_BYTES);
     if end == text.len() {
         return text.into();
@@ -232,7 +243,7 @@ pub fn decide_task(
         })
     };
     let refiled = filed && current.is_some_and(|task| task.goal.state.open());
-    let holder = held_by(current, &line);
+    let holder = held_by(current, &line, clock.now_ms);
     if (refiled || holder.is_some())
         && let Some(answer) = unchanged(holder)
     {
@@ -245,7 +256,7 @@ pub fn decide_task(
     let mut next = next_task(current, line.clone()).ok_or("task_not_found")?;
     // A closed item that is filed again is as new.
     let known = current.filter(|task| task.goal.state.open());
-    if known.is_none() && next.goal.state == GoalState::Open && line.assignee.is_none() {
+    if known.is_none() && next.goal.state == GoalState::Open && next.assignee.is_none() && line.assignee.is_none() {
         // Offered, not taken: the state stays open and anyone may start it.
         line.assignee = member_for(channel, next.area.as_deref());
         next.assignee = line.assignee.clone();
@@ -257,13 +268,18 @@ pub fn decide_task(
         };
         *task == Task { goal, ..next.clone() }
     });
-    if same && let Some(answer) = unchanged(None) {
+    // Saying again that it is in work keeps the item from becoming free.
+    let renews = line.goal.state == Some(GoalState::Active)
+        && current.is_some_and(|task| quiet_for(task, clock.now_ms) >= ANSWER_MS);
+    if same && !renews && let Some(answer) = unchanged(None) {
         return Ok(answer);
     }
     let asked = next
         .assignee
         .clone()
         .filter(|to| *to != from && next.goal.state.open())
+        // Its letter comes when it is due.
+        .filter(|_| standing(&next, clock.now_ms) != Standing::Later)
         .filter(|to| known.and_then(|task| task.assignee.as_ref()) != Some(to));
     let post = asked.as_deref().and_then(|to| {
         let input = PostInput {

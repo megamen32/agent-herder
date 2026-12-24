@@ -270,3 +270,44 @@ async fn a_filed_item_wakes_the_member_of_its_area_and_is_closed_with_proof() {
     let all = call("goal_list", serde_json::json!({"all": true}));
     assert_eq!(all["tasks"][0]["note"], "вызов дошёл");
 }
+
+/// Work put off by a session wakes that session when it is due; when nobody
+/// answers, whoever comes to the project next gets it.
+#[tokio::test(flavor = "multi_thread")]
+async fn put_off_work_returns_to_its_author_and_then_to_a_newcomer() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ChannelStore::new(dir.path());
+    let mut context = Context::now("mcp:test".into()).unwrap();
+    let call = |context: &Context, name: &str, mut args: serde_json::Value| {
+        args["topic"] = "herder".into();
+        mailbox::call(&store, name, args, context)
+    };
+    call(&context, "mailbox_join", serde_json::json!({"me":"author","session":"session:author"})).unwrap();
+    let due = "2020-01-02T09:00:00+03:00";
+    let put_off = serde_json::json!({"me":"author","state":"open","text":"rotate the keys","due":due});
+    let filed = call(&context, "goal_set", put_off).unwrap();
+    assert_eq!((&filed["task"]["assignee"], &filed["task"]["standing"]), (&"author".into(), &"asked".into()));
+    assert!(filed["hint"].as_str().unwrap().contains("without your chat"), "{filed}");
+    let wrong = serde_json::json!({"me":"author","state":"open","text":"x","due":"завтра"});
+    assert_eq!(call(&context, "goal_set", wrong), Err("invalid_due"));
+
+    let sent = std::sync::Mutex::new(Vec::new());
+    let deliver = |args: serde_json::Value| {
+        sent.lock().unwrap().push(args["session_ref"].clone());
+        async { Ok(()) }
+    };
+    Waker::default().round(&store, true, deliver).await.unwrap();
+    Waker::default().round(&store, true, deliver).await.unwrap();
+    assert_eq!(*sent.lock().unwrap(), ["session:author"], "asked once");
+    let early = call(&context, "mailbox_join", serde_json::json!({"me":"early"})).unwrap();
+    assert!(early["freeWork"].is_null(), "the author still has time: {early}");
+
+    context.now_ms += 2 * 60 * 60 * 1000;
+    let joined = call(&context, "mailbox_join", serde_json::json!({"me":"new"})).unwrap();
+    assert_eq!(joined["freeWork"]["items"][0]["text"], "rotate the keys", "{joined}");
+    let id = &joined["freeWork"]["items"][0]["id"];
+    let taken = call(&context, "goal_set", serde_json::json!({"me":"new","id":id,"state":"active"})).unwrap();
+    assert_eq!(taken["task"]["assignee"], "new");
+    let letter = call(&context, "mailbox_post", serde_json::json!({"me":"other","text":"hello"})).unwrap();
+    assert!(letter["freeWork"].is_null(), "taken work is offered to nobody: {letter}");
+}

@@ -75,6 +75,11 @@ The goal is kept: its run begins with the first answer in that session. A turn a
   the summarizer or the leader waits for the tab, because a person may have written in the chat meanwhile.
 - A new chat is held the same way until its first read, for at most an hour after the sweep first saw it: its
   `/autopilot` is not known before that read. Chats that were open when the autopilot was first turned on are not.
+- One leader reviews every chat. If it gives no answer to a result for 4 minutes, the chat is told to go on with its next
+  step, up to 3 results in a row; an answer that comes later is ignored. A result the executor itself declared done or blocked
+  always waits for the leader, and a question that never reached the leader is asked again instead.
+- A question to the leader or the summarizer always fits one message (15000 of the 16000 UTF-16 units a page takes). What is too long
+  loses its oldest corrections first, then the middle of the result, and the middle of the goal last; a gap names its size.
 - The executor's words about the owner are not the owner. The leader can end the run as stopped by the owner only with the id of a
   message a person wrote in the session; otherwise it is asked once more, and then the thread that gave the task is.
 - After 5 returned "done" or "blocked" claims the run pauses and asks that thread.

@@ -63,7 +63,7 @@ impl From<AhapError> for ReadFailure {
 }
 
 /// Short codes only (never the message): what the owner process answered to a failed read.
-fn remote_line(error: &Value) -> String {
+fn remote_line(error: &Value, method: &str) -> String {
     let code = |v: &Value| -> String {
         match v {
             Value::String(s) => s.chars().filter(|c| !c.is_control()).take(60).collect(),
@@ -71,19 +71,31 @@ fn remote_line(error: &Value) -> String {
             _ => "-".into(),
         }
     };
-    format!("code={} data_error={} stage={}", code(&error["code"]), code(&error["data"]["error"]), code(&error["data"]["stage"]))
+    let busy = match error["data"]["busyMethod"].as_str() {
+        Some(held) => format!(" held_by={} held_ms={}", held.chars().filter(|c| c.is_ascii_alphanumeric()).take(40).collect::<String>(), code(&error["data"]["busyForMs"])),
+        None => String::new(),
+    };
+    let method: String = method.chars().filter(|c| c.is_ascii_alphanumeric()).take(40).collect();
+    format!("method={method} code={} data_error={} stage={}{busy}", code(&error["code"]), code(&error["data"]["error"]), code(&error["data"]["stage"]))
 }
 
 #[test]
 fn the_remote_line_carries_codes_and_never_the_message() {
-    let line = remote_line(&json!({"code": -32000, "message": "private text", "data": {"error": "preflight", "stage": "read\nx"}}));
-    assert_eq!(line, "code=-32000 data_error=preflight stage=readx");
-    assert_eq!(remote_line(&json!({})), "code=- data_error=- stage=-");
+    let line = remote_line(&json!({"code": -32000, "message": "private text", "data": {"error": "preflight", "stage": "read\nx"}}), "getSessionMessages");
+    assert_eq!(line, "method=getSessionMessages code=-32000 data_error=preflight stage=readx");
+    assert_eq!(remote_line(&json!({}), "x y"), "method=xy code=- data_error=- stage=-");
+    let busy = remote_line(&json!({"code": -32000, "data": {"error": "runner_busy_with_a_write", "busyMethod": "createSession", "busyForMs": 8246}}), "getSessionMessages");
+    assert!(busy.ends_with("held_by=createSession held_ms=8246"), "{busy}");
 }
 
 impl ReadFailure {
     pub(super) fn remote(error: &Value) -> Self {
-        crate::application::log_queue::line(format!("ahap: remote read error {}", remote_line(error)));
+        Self::remote_of(error, "-")
+    }
+
+    /// The failure a runner answered to the read `method`; the line names the method and, for a busy refusal, the call in flight.
+    pub(super) fn remote_of(error: &Value, method: &str) -> Self {
+        crate::application::log_queue::line(format!("ahap: remote read error {}", remote_line(error, method)));
         match error["data"]["error"].as_str() {
             Some("rate_limited") => Self::RateLimited(error["data"]["retry_after_ms"].as_u64()),
             Some(code @ ("draft_stale" | "no_mounted_tab" | "local_read_pause")) => Self::Paused(

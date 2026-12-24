@@ -346,6 +346,10 @@ pub(super) struct GoalSet {
     /// Shared item: it waits for a decision or action of the owner; say in note
     /// which one.
     needs_owner: Option<bool>,
+    /// Shared item to do later, e.g. `2026-12-25T09:00:00+03:00` or a date. At
+    /// that time herder asks you first; without an answer within an hour any
+    /// agent of the project may take it. Empty string: no time.
+    due: Option<String>,
 }
 #[derive(JsonSchema)]
 #[serde(rename_all = "snake_case")]
