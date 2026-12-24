@@ -44,8 +44,10 @@ permissions:
 # nightly, manual, a release, or a PR labelled `full-ci`): Rust core, native recovery, and the browser
 # fixture on main and releases. A green push to main becomes the dev build (dev-channel.yml), see docs/release-channels.md.
 concurrency:
-  # Each push to main keeps its own run: the rollout takes that commit's binaries.
-  group: ${{ github.workflow }}-fleet-session-${{ github.event_name == 'push' && github.sha || github.ref }}
+  # A running check of main is never cancelled; of the pushes waiting behind it GitHub keeps only the newest, so merges
+  # in a row do not queue a full run each. The rollout takes the last green main. A build of a skipped commit is
+  # started by hand on a temporary branch (docs/dev-release.md).
+  group: ${{ github.workflow }}-fleet-session-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -106,7 +108,7 @@ jobs:
             manifest: crates/herder/Cargo.toml
             files: herder_native_stdio herder_process_worker herder_state_migrate herder_zcode_ahap
     env:
-      HERDER_RELEASE_VERSION: ${{ inputs.version || (github.event_name == 'push' && format('dev-{0}', github.sha)) || '' }}
+      HERDER_RELEASE_VERSION: ${{ inputs.version || (contains(fromJSON('["push","workflow_dispatch"]'), github.event_name) && format('dev-{0}', github.sha)) || '' }}
       CARGO_TARGET_DIR: ${{ github.workspace }}/target-rust-core
     steps:
       - uses: actions/checkout@v4
