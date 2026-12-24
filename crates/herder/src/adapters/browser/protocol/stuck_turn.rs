@@ -76,6 +76,13 @@ fn quiet(rows: &Value, now_ms: u64) -> bool {
     at.is_none_or(|at| now_ms.saturating_sub(at) >= QUIET_MS)
 }
 
+/// Pure: `answer` is a message the script named for a turn BEFORE the one that started at `at` (live 24.12: a page copy
+/// mixed from cache and drawn rows ended with the final answer of the turn before, after the prompt of the new one).
+fn answered_before(items: &[Value], chat: &str, at: u64, answer: &str) -> bool {
+    items.iter().any(|event| event["name"] == "answer" && event["data"]["conversationId"] == chat && event["data"]["messageId"] == answer
+        && event["ts"].as_u64().is_some_and(|ts| ts < at))
+}
+
 /// Looks per turn: the first at once when the turn is stuck, then one every [`LOOK_EVERY_MS`], at most [`LOOKS`].
 const LOOK_EVERY_MS: u64 = 120_000;
 const LOOKS: u8 = 5;
@@ -134,7 +141,8 @@ pub(super) async fn settle(config: &Config, params: &Value, chat: Option<&str>, 
             None => return result,
         },
     };
-    if ended_by_rows(&rows, &prompt) && quiet(&rows, now) {
+    let last = rows.as_array().and_then(|rows| rows.last()).and_then(|row| row["id"].as_str()).unwrap_or_default();
+    if ended_by_rows(&rows, &prompt) && quiet(&rows, now) && !answered_before(&items, chat, at, last) {
         crate::adapters::chatgpt::diag_emit("chatgpt stuck turn settled by one page read: the answer was there, the end was lost");
         let answer = rows.as_array().and_then(|rows| rows.last()).and_then(|row| row["id"].as_str()).unwrap_or_default();
         super::super::page::settled::record(chat, at, now, answer);
@@ -205,6 +213,16 @@ mod tests {
         ] {
             assert_eq!(ended_by_rows(&rows, "p1"), expected, "{name}");
         }
+    }
+
+    #[test]
+    fn the_answer_of_an_earlier_turn_after_the_prompt_of_this_one_is_not_its_end() {
+        let answer = |id: &str, ts: u64| json!({"name": "answer", "ts": ts, "data": {"conversationId": CHAT, "messageId": id}});
+        let items = [answer("old", 100), answer("older", 50)];
+        assert!(answered_before(&items, CHAT, 200, "old"));
+        assert!(!answered_before(&items, CHAT, 200, "new"), "an answer the events do not know");
+        assert!(!answered_before(&items, CHAT, 100, "old"), "an answer of this very turn");
+        assert!(!answered_before(&items, "other", 200, "old"), "another chat");
     }
 
     #[test]
