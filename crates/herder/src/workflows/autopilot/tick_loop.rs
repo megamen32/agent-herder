@@ -5,6 +5,7 @@ use super::{
     ask_run::{self, RunView},
     cron,
     executor::{self, Step},
+    leader_silent,
     roles::Reservation,
     tick::{Effect, Intent, Observation, Receipt},
     ChatRecord,
@@ -100,6 +101,7 @@ pub fn pick_receipt(pending: &[Intent], runs: &[RunView]) -> Option<Receipt> {
 /// Pure: maps one passive reading of a chat to the observation the tick consumes.
 /// `Ok(None)` (no open tab) waits; a 429 backs off. Any other failure says nothing about the turn (the page is
 /// busy with it, or another tool holds the tab): the chat waits too, and a run without progress ends by its own clock.
+/// A leader that is silent for too long is answered for (`leader_silent`).
 /// `entry_cursor` is the baseline's entry cursor of a chat with no cursor yet (`baseline::entry_for`).
 #[allow(clippy::too_many_arguments)]
 pub fn observe<'a>(
@@ -112,6 +114,7 @@ pub fn observe<'a>(
     jitter_ms: u64,
     entry_cursor: Option<String>,
     declared: Option<super::declared::Brief<'a>>,
+    now_ms: u64,
 ) -> Observation<'a> {
     match reading {
         Ok(Some(snapshot)) => Observation::View {
@@ -120,7 +123,8 @@ pub fn observe<'a>(
             roles,
             others,
             callback,
-            receipt: pick_receipt(&record.runtime.pending, runs),
+            receipt: pick_receipt(&record.runtime.pending, runs)
+                .or_else(|| leader_silent::receipt(&record.runtime, runs, status_of(&snapshot.messages), now_ms)),
             entry_cursor,
             declared,
         },
@@ -321,7 +325,7 @@ mod tests {
             (&broken, "missing"),
         ];
         for (reading, expected) in cases {
-            let observation = observe(&record, reading, &roles, &others, Some("t"), &[], 7, None, None);
+            let observation = observe(&record, reading, &roles, &others, Some("t"), &[], 7, None, None, 0);
             let kind = match observation {
                 Observation::View { status, callback, receipt, .. } => {
                     assert_eq!(status, Status::Ended);
@@ -353,7 +357,7 @@ mod tests {
             contiguous_tail_start: None,
         }));
         let runs = [run("ask", ask_run::Phase::Completed, json!("done"))];
-        match observe(&record, &reading, &roles, &[], None, &runs, 0, None, None) {
+        match observe(&record, &reading, &roles, &[], None, &runs, 0, None, None, 0) {
             Observation::View { receipt: Some(receipt), .. } => {
                 assert_eq!((receipt.key.as_str(), receipt.body.as_str()), ("ask", "done"));
             }
