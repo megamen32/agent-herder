@@ -253,3 +253,6 @@ TS-адаптер `ZcodeAdapter` и раннер `src/ahap-zcode-runner.ts` уд
 - [ ] `deploy/fleet/build-v1-core.py`: `RUNNERS` ссылается на `ahap-{opencode,browser,codex}-runner.ts`, которых в `src/` нет (уже на main). Сборка без них не проходит. Вне этого PR.
 - [ ] `docs/zcode-workspace-recovery.md` ссылается на `tests/zcode-workspace-lifecycle.test.ts`, которого нет на main. Переписать на Rust-тест или удалить ссылку.
 - [ ] Мёртвый TS (только компиляция, без рантайм-пути от точек входа веб-UI, скриптов, пакетов, deploy): ~90 файлов `src/`, список получен статическим обходом импортов. Включая `src/herder-jobs.ts` (только тесты и типы; ZCode-часть удалена в этом PR), `src/human-stop-store.ts` (формат читает Rust), `src/session-delivery-response.ts`, `src/mesh/*`, `src/autopilot/*`, `src/resume/*`. Удалять отдельными PR после проверки.
+
+# ChatGPT: конец хода без текста ответа (2026-12-24)
+- Если сокет страницы назвал конец хода (`turn_complete`), а поток оборван посередине, herder считает ход законченным и не перечитывает страницу (`stuck_turn::settle` смотрит только `running` и `ended_guess`). Для запроса, упавшего целиком, это уже закрыто пометкой `uncertain`.

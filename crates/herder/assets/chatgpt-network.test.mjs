@@ -197,6 +197,27 @@ test('the chat of a request body: a follow-up names it, a new chat, a bad body o
 const requestBody = (chat, id = 'cc25ccfd-1e14-4ddd-8da5-9eb94ee2afc8', text = 'second prompt') =>
   JSON.stringify({ conversation_id: chat, messages: [{ id, author: { role: 'user' }, content: { content_type: 'text', parts: [text, { asset_pointer: 'x' }] } }] });
 
+// Live 24.12, the summarizer of the autopilot: "Failed to fetch", while the site had the question and answered it.
+test('a request that failed without a response is a cut turn of its chat with an unconfirmed prompt', async () => {
+  const { events, context, sockets } = load(async () => { throw new TypeError('Failed to fetch'); });
+  vm.runInContext("new WebSocket('wss://ws.chatgpt.com/x')", context);
+  const post = body => vm.runInContext(`fetch('/backend-api/f/conversation', {method: 'POST', body: ${JSON.stringify(body)}}).catch(() => {})`, context);
+  post(requestBody(CHAT));
+  await settle(events, 'done');
+  same(events.map(([name]) => name), ['ready', 'error', 'conversation', 'prompt', 'done']);
+  same(events[1][1], { message: 'Failed to fetch' });
+  same([events[2][1].conversationId, events[3][1].text, events[3][1].unconfirmed], [CHAT, 'second prompt', true]);
+  same(events[4][1], { conversationId: CHAT, reason: 'aborted', uncertain: true }, 'at once: a running chat is not read');
+  const frame = JSON.stringify([{ topic_id: 'conversations', payload: { type: 'conversation-turn-complete', payload: { conversation_id: CHAT, current_message_id: 'a1' } } }]);
+  for (const listener of sockets[0].listeners) listener({ data: frame });
+  same(events.at(-1), ['done', { conversationId: CHAT, reason: 'turn_complete', currentMessageId: 'a1', uncertain: true }], 'nobody read the answer: the page is asked');
+  // A new chat has no id yet: only the failure is told.
+  const count = events.length;
+  post(requestBody(undefined));
+  await new Promise(resolve => setTimeout(resolve, 20));
+  same(events.slice(count).map(([name]) => name), ['error']);
+});
+
 test('a follow-up turn reports its prompt, with the id the page gave it, before any line of the stream', async () => {
   const { events, context } = load(async () => new Response(withoutChatId, { status: 200 }));
   vm.runInContext(`fetch('/backend-api/f/conversation', {method: 'POST', body: ${JSON.stringify(requestBody(CHAT))}})`, context);

@@ -19,6 +19,11 @@ function pageNodes() {
       ...(bubble && {text: (bubble.innerText ?? '').slice(0, 65537), buttons: Array.from(bubble.querySelectorAll?.('button') ?? []).slice(-4).map(button => (button.innerText ?? '').slice(0, 200))})};
   }).filter(node => (room -= JSON.stringify(node).length) >= 0).reverse();
 }
+// Pure: the text of a drawn message without the labels of the buttons at its end (a long prompt is folded under one).
+function drawnText(node) {
+  const labels = Array.from(node.querySelectorAll?.('button') ?? []).map(button => (button.innerText ?? '').trim()).filter(Boolean);
+  return labels.reverse().reduce((text, label) => text.endsWith(label) ? text.slice(0, -label.length).trim() : text, (node.innerText ?? '').trim());
+}
 async function readChatGpt(request, {list, activity, conversation, newestFirst, messageText, validId, publicMessage, readFailedBoundary, filesOf, sameAccount, fail, exact}) {
   if (request.op === 'list') {
     const ids = new Set();
@@ -109,7 +114,7 @@ async function readChatGpt(request, {list, activity, conversation, newestFirst, 
     const extra = [];
     for (const n of anchor >= 0 ? nodes.slice(anchor + 1) : []) {
       const input = n.getAttribute('data-accepted-prompt-id');
-      const text = n.innerText?.trim();
+      const text = input ? drawnText(n) : n.innerText?.trim();
       if (input) {
         if (prompt || !text || !validId(input) || known.has(input)) break;
         prompt = {id:input, role:'user', text, attachments:[]};

@@ -8,6 +8,7 @@
 //   answer       {conversationId, messageId, channel, status, endTurn, complete, part, parts, text}
 //                                                    the assistant's final-channel text built from the stream's delta
 //                                                    patches, in chunks of at most CHUNK characters, once per stream end
+//                                                    (unconfirmed:true when the request failed: the site may not have it)
 //   error        {status} | {message}               when the request fails
 // Live ChatGPT (checked 19.12.2026) aborts its own SSE body before the answer is over and
 // announces the end of the turn as "conversation-turn-complete" on the user WebSocket it opened
@@ -15,6 +16,8 @@
 // of the stream (reason done | message_stream_complete | stream_end), or that WebSocket message
 // for a chat this tab started (reason turn_complete). If the stream was aborted and no socket
 // message arrives within 15 s, done still fires with reason aborted and uncertain:true (fail open).
+// A request that failed without a response ("Failed to fetch") may still have reached the site, which then answers the chat
+// (live 24.12): a turn of a known chat is reported like one whose stream was cut, and herder asks the page how it ended.
 // It never makes a request of its own: it reads clones of what the page itself receives.
 (() => {
   const root = globalThis;
@@ -36,7 +39,7 @@
     if (answer.finished) return;
     answer.finished = true;
     if (open.get(answer.conversationId) === answer) open.delete(answer.conversationId);
-    bezbrowser.emit('done', { conversationId: answer.conversationId, ...data });
+    bezbrowser.emit('done', { conversationId: answer.conversationId, ...data, ...(answer.unread ? { uncertain: true } : {}) });
   };
 
   // Pure: chat ids whose turn completed, from one user-WebSocket text frame.
@@ -167,6 +170,22 @@
     return { state: { ...state, conversationId, reason }, emits };
   };
 
+  // Pure: the prompt of a request body as the events to emit.
+  const bodyPromptEvents = (conversationId, prompt, extra = {}) => pieces(prompt.text).map((text, index, all) =>
+    ['prompt', { conversationId, messageId: prompt.id, part: index + 1, parts: all.length, text, ...extra }]);
+  // The request failed before any response.
+  const lost = (error, startedAt, conversationId, prompt) => {
+    bezbrowser.emit('error', { message: String(error?.message ?? error) });
+    if (!conversationId) return;
+    // Nobody here will read the answer, so the uncertain end is told at once: a chat that is said to run is not read, and
+    // the delivery itself could not be confirmed. The socket may still name the end: that one is told too.
+    const answer = { conversationId, finished: false, unread: true };
+    open.set(conversationId, answer);
+    bezbrowser.emit('conversation', { conversationId, startedAt });
+    for (const [name, data] of prompt ? bodyPromptEvents(conversationId, prompt, { unconfirmed: true }) : []) bezbrowser.emit(name, data);
+    bezbrowser.emit('done', { conversationId, reason: 'aborted', uncertain: true });
+  };
+
   async function follow(response, startedAt, bodyChat, bodyMsg) {
     if (!response.ok) { bezbrowser.emit('error', { status: response.status }); return; }
     const reader = response.body?.getReader();
@@ -182,7 +201,7 @@
     const sendPrompt = () => {
       if (promptSent || !state.conversationId) return;
       // The request names the prompt before any line of the stream does: its id and text are the ones to report.
-      const events = bodyMsg ? pieces(bodyMsg.text).map((text, index, all) => ['prompt', { conversationId: state.conversationId, messageId: bodyMsg.id, part: index + 1, parts: all.length, text }])
+      const events = bodyMsg ? bodyPromptEvents(state.conversationId, bodyMsg)
         : promptEvents(state.conversationId, answers);
       if (!events.length) return;
       promptSent = true;
@@ -258,7 +277,7 @@
         const startedAt = Date.now();
         const bodyChat = bodyChatId(init?.body), bodyMsg = bodyPrompt(init?.body);
         promise.then(response => { try { void follow(response.clone(), startedAt, bodyChat, bodyMsg); } catch {} },
-          error => bezbrowser.emit('error', { message: String(error?.message ?? error) }));
+          error => lost(error, startedAt, bodyChat, bodyMsg));
       }
     } catch {}
     return promise;

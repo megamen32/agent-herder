@@ -379,6 +379,11 @@ impl PageConnection {
         crate::adapters::chatgpt::diag_emit(&format!("chatgpt network script ready={ready}"));
     }
 
+    /// Whether nothing is going on in the page (see `CALM_JS`): it may be loaded again.
+    pub(crate) async fn calm(&mut self) -> bool {
+        self.evaluate(CALM_JS).await.ok().and_then(|value| value.as_bool()).unwrap_or(false)
+    }
+
     /// When the loaded document began (epoch ms); 0 when the page cannot say.
     async fn document_start_ms(&mut self) -> u64 {
         self.evaluate("Math.round(performance.timeOrigin)").await.ok().and_then(|value| value.as_u64().or_else(|| value.as_f64().map(|ms| ms as u64))).unwrap_or(0)
@@ -400,7 +405,7 @@ impl PageConnection {
             self.keep_network_script_heard(ours).await;
             return;
         }
-        let calm = self.evaluate(CALM_JS).await.ok().and_then(|value| value.as_bool()).unwrap_or(false);
+        let calm = self.calm().await;
         let ago = RELOADED.get_or_init(Default::default).lock().ok().and_then(|map| map.get(&key).map(|at| at.elapsed().as_millis() as u64));
         if !needs_reload(false, calm, ago) {
             crate::adapters::chatgpt::diag_emit(&format!("chatgpt network script ready=false (not reloaded: calm={calm} reloaded_ms_ago={ago:?})"));

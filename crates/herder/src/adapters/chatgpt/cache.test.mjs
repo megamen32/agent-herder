@@ -83,6 +83,10 @@ test('passive snapshots and sidebar work offline, reject stale or unrelated data
   // turn runs and its DOM lags (live 23.12). Only data of the page or its stream can say that a turn ended.
   const pong=live.messages.find(m=>m.text==='PONG'), ping=live.messages.find(m=>m.text==='ping');
   assert.deepEqual([pong.completionStatus,pong.endTurn,ping.completionStatus,ping.endTurn],[undefined,undefined,undefined,undefined]);
+  // The label of the button that folds a long prompt is no part of it.
+  const more={innerText:'Показать ещё'}, folding={...promptNode('next','ping\nПоказать ещё'),querySelectorAll:()=>[more]};
+  context.document.querySelectorAll=()=>[promptNode('m','hello'),folding,finalNode];
+  assert.equal((await display()).value.messages.find(m=>m.id==='next').text,'ping');
   context.document.querySelectorAll=()=>[promptNode('unrelated','other'),finalNode];
   assert.equal((await display()).value.messages.length,1);
   context.document.querySelectorAll=()=>[user,answer];

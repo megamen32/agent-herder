@@ -39,9 +39,18 @@ enum AfterRead { Judge(Value), Reload }
 
 /// Pure: rows that show the prompt are judged. A failed read, or a page without the prompt that was sent from it (its
 /// copy of the chat is old), leads to one reload. After a cut stream (`cut`) rows without the end of the answer do too:
-/// the page got no more of it than the stream did.
-fn after_read(read: Option<Value>, prompt: &str, cut: bool) -> AfterRead {
-    read.filter(|rows| if cut { ended_by_rows(rows, prompt) } else { has_prompt(rows, prompt) }).map_or(AfterRead::Reload, AfterRead::Judge)
+/// the page got no more of it than the stream did. So does an answer the page only drew (`doubted`: events were dropped, or
+/// an earlier look has seen the same): its data stopped before this turn and will never tell the end.
+fn after_read(read: Option<Value>, prompt: &str, cut: bool, doubted: bool) -> AfterRead {
+    let enough = |rows: &Value| if cut { ended_by_rows(rows, prompt) } else { has_prompt(rows, prompt) && !(doubted && only_drawn(rows, prompt)) };
+    read.filter(enough).map_or(AfterRead::Reload, AfterRead::Judge)
+}
+
+/// Pure: the last answer after the prompt comes from the drawn page: the page's data gives every message a status.
+fn only_drawn(rows: &Value, prompt: &str) -> bool {
+    let Some(rows) = rows.as_array() else { return false };
+    let at = rows.iter().position(|row| row["id"] == prompt);
+    at.is_some_and(|at| rows[at + 1..].last().is_some_and(|last| last["role"] == "assistant" && last["_herder_index"]["completionStatus"].is_null()))
 }
 
 /// The word of a turn whose stream the site cut and whose end nothing named.
@@ -67,14 +76,14 @@ pub(super) fn look_due(count: u8, last_ms: u64, now_ms: u64) -> bool {
 
 static TRIED: Mutex<Option<HashMap<String, (u64, u8, u64)>>> = Mutex::new(None);
 
-/// Books a look of the turn of `chat` (named by the time of its start) when one is due.
-pub(super) fn first_look(chat: &str, turn_at: u64, now_ms: u64) -> bool {
+/// Books a look of the turn of `chat` (named by the time of its start) when one is due: how many were made before it.
+pub(super) fn book_look(chat: &str, turn_at: u64, now_ms: u64) -> Option<u8> {
     let mut tried = TRIED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let map = tried.get_or_insert_with(HashMap::new);
     let (count, last) = match map.get(chat) { Some((at, count, last)) if *at == turn_at => (*count, *last), _ => (0, 0) };
-    if !look_due(count, last, now_ms) { return false; }
+    if !look_due(count, last, now_ms) { return None; }
     map.insert(chat.to_owned(), (turn_at, count + 1, now_ms));
-    true
+    Some(count)
 }
 
 /// A read of the messages was refused, perhaps because the turn is thought to run: whether that turn is over after all.
@@ -103,11 +112,11 @@ pub(super) async fn settle(config: &Config, params: &Value, chat: Option<&str>, 
     value["turn_at_ms"] = json!(at);
     let lost = now.saturating_sub(at) >= LOOK_AFTER_MS && (cut || dropped_since(&items, at));
     if !lost && !is_stuck(&value, now, cooling) { return result; }
-    if !first_look(chat, at, now) { return result; }
+    let Some(earlier) = book_look(chat, at, now) else { return result };
     if lost { crate::adapters::chatgpt::diag_emit(if cut { "chatgpt answer stream was cut before its end; the page is asked" } else { "chatgpt bridge dropped events of the page script during a running turn" }); }
     let Some(prompt) = prompt_id(&items, chat) else { return result };
     let read = super::super::page::settling(sessions.messages(config, session, 6)).await;
-    let rows = match after_read(read.ok(), &prompt, cut) {
+    let rows = match after_read(read.ok(), &prompt, cut, lost || earlier > 0) {
         AfterRead::Judge(rows) => rows,
         AfterRead::Reload => match super::super::page::settling(super::super::sessions::reread::reread(config, chat, session, 6, |rows| has_prompt(rows, &prompt))).await {
             Some(rows) => rows,
@@ -198,25 +207,40 @@ mod tests {
         ] {
             assert_eq!(has_prompt(&rows, "p1"), expected, "{rows}");
             let next = if expected { AfterRead::Judge(rows.clone()) } else { AfterRead::Reload };
-            assert_eq!(after_read(Some(rows), "p1", false), next);
+            assert_eq!(after_read(Some(rows), "p1", false, false), next);
         }
-        assert_eq!(after_read(None, "p1", false), AfterRead::Reload, "a failed read");
+        assert_eq!(after_read(None, "p1", false, false), AfterRead::Reload, "a failed read");
     }
 
     #[test]
     fn after_a_cut_stream_only_a_page_with_the_end_of_the_answer_is_not_loaded_again() {
         let rows = |end: bool| json!([{"id": "p1", "role": "user"}, {"id": "a1", "role": "assistant", "_herder_index": {"completionStatus": "finished_successfully", "endTurn": end, "phase": "final"}}]);
-        assert_eq!(after_read(Some(rows(true)), "p1", true), AfterRead::Judge(rows(true)));
-        assert_eq!(after_read(Some(rows(false)), "p1", true), AfterRead::Reload);
-        assert_eq!(after_read(Some(rows(false)), "p1", false), AfterRead::Judge(rows(false)), "a running turn is left to write");
+        assert_eq!(after_read(Some(rows(true)), "p1", true, true), AfterRead::Judge(rows(true)));
+        assert_eq!(after_read(Some(rows(false)), "p1", true, true), AfterRead::Reload);
+        assert_eq!(after_read(Some(rows(false)), "p1", false, true), AfterRead::Judge(rows(false)), "a running turn is left to write");
+    }
+
+    #[test]
+    fn table_an_answer_the_page_only_drew_is_loaded_again_when_its_end_is_in_doubt() {
+        let drawn = json!([{"id": "p1", "role": "user"}, {"id": "a1", "role": "assistant", "_herder_index": {"completionStatus": null}}]);
+        let known = json!([{"id": "p1", "role": "user"}, {"id": "a1", "role": "assistant", "_herder_index": {"completionStatus": "in_progress"}}]);
+        for (name, rows, doubted, reload) in [
+            ("drawn, the end may be lost", &drawn, true, true),
+            ("drawn, the first look: it may still be written", &drawn, false, false),
+            ("the page's data has it", &known, true, false),
+            ("no answer yet", &json!([{"id": "p1", "role": "user"}]), true, false),
+        ] {
+            let expected = if reload { AfterRead::Reload } else { AfterRead::Judge(rows.clone()) };
+            assert_eq!(after_read(Some(rows.clone()), "p1", false, doubted), expected, "{name}");
+        }
     }
 
     #[test]
     fn a_stuck_turn_is_looked_at_with_a_backoff_and_a_cap() {
-        assert!(first_look("chat-back", 10, 1_000));
-        assert!(!first_look("chat-back", 10, 60_000), "too soon");
-        assert!(first_look("chat-back", 10, 121_000));
-        assert!(first_look("chat-back", 20, 122_000), "the next turn starts anew");
+        assert_eq!(book_look("chat-back", 10, 1_000), Some(0));
+        assert_eq!(book_look("chat-back", 10, 60_000), None, "too soon");
+        assert_eq!(book_look("chat-back", 10, 121_000), Some(1));
+        assert_eq!(book_look("chat-back", 20, 122_000), Some(0), "the next turn starts anew");
         for (count, last, now, due) in [(0, 0, 0, true), (1, 0, 119_999, false), (1, 0, 120_000, true), (5, 0, 10_000_000, false)] {
             assert_eq!(look_due(count, last, now), due, "{count} {last} {now}");
         }
