@@ -16,7 +16,7 @@ use herder::{
             channel_store::ChannelStore,
             mailbox::Context,
             mailbox_page::{Page, Params, handle},
-            mailbox_wake::{self, Lookup, next_lookup},
+            mailbox_wake::{self, Lookup, TopicWake, next_lookup},
         },
         fleet::meshd::fanout::unique,
         scoped_stop::mcp_task_server::ScopedTaskServer,
@@ -25,7 +25,12 @@ use herder::{
     mcp::catalog,
 };
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::task::JoinSet;
 
 pub fn router(store: ChannelStore) -> Router {
     Router::new()
@@ -113,17 +118,30 @@ const WAKE_TICK: Duration = Duration::from_secs(15);
 /// Every Nth tick reads all topics again, for hourly re-wakes.
 const FULL_SCAN_TICKS: u64 = 40;
 
-/// The waking state between rounds: seen files and failed deliveries.
+/// A delivery that ended: what was sent, the letters in it, how it went.
+struct Done {
+    due: TopicWake,
+    given: Vec<u64>,
+    outcome: Result<(), String>,
+}
+
+/// The waking state between rounds: seen files, deliveries on their way and
+/// failed ones. A delivery may take minutes, so nothing waits for it.
 #[derive(Default)]
 pub struct Waker {
     scan: mailbox_wake::Scan,
     /// (topic, member) of deliveries to try again.
     pending: BTreeMap<(String, String), Pending>,
+    /// Sessions that take a delivery now.
+    busy: HashSet<String>,
+    tasks: JoinSet<Done>,
+    /// Something ended, so letters held back by it may go.
+    rescan: bool,
 }
 
 impl Waker {
-    /// One pass: delivers what is due and records it in the topics. `deliver`
-    /// takes the arguments of `deliver_message`.
+    /// One pass: starts the deliveries that are due; `settle` records them.
+    /// `deliver` takes the arguments of `deliver_message`.
     pub async fn round<F, R>(
         &mut self,
         store: &ChannelStore,
@@ -132,50 +150,65 @@ impl Waker {
     ) -> std::io::Result<()>
     where
         F: Fn(Value) -> R,
-        R: Future<Output = Result<(), String>>,
+        R: Future<Output = Result<(), String>> + Send + 'static,
     {
         let context = Context::now("wake".into())?;
         let now_ms = context.now_ms;
-        let full = full || !self.pending.is_empty();
+        let full = full || self.rescan || !self.pending.is_empty();
         let due = tokio::task::block_in_place(|| self.scan.due(store, now_ms, full))?;
+        self.rescan = false;
         self.pending.retain(|(topic, member), _| {
             due.iter()
                 .any(|d| d.topic == *topic && d.wake.member == *member)
         });
-        for wake in &due {
-            let id = (wake.topic.clone(), wake.wake.member.clone());
-            let pending = self.pending.get(&id).copied();
-            if !may_try(pending, now_ms) {
-                continue;
-            }
-            let refusals = pending.map_or(0, |pending| pending.failures);
-            let Some((args, given)) = mailbox_wake::delivery(store, wake, refusals, &context) else {
+        let pending = |due: &TopicWake| self.pending.get(&id(due)).copied();
+        for due in mailbox_wake::startable(due, &self.busy, |due| may_try(pending(due), now_ms)) {
+            let refusals = pending(&due).map_or(0, |pending| pending.failures);
+            let Some((args, given)) = mailbox_wake::delivery(store, &due, refusals, &context) else {
                 continue;
             };
-            let outcome = deliver(args).await;
-            if let Err(reason) = &outcome {
-                let what = if reason == OUTCOME_UNKNOWN { "unconfirmed" } else { "failed" };
-                herder::qlog!(
-                    "mailbox wake {what} topic={} member={} reason={reason}",
-                    id.0, id.1
-                );
-            }
-            match after_delivery(
-                pending,
-                outcome.as_ref().copied().map_err(|r| r.as_str()),
-                now_ms,
-            ) {
-                Step::Retry(next) => {
-                    self.pending.insert(id, next);
-                }
-                Step::Record(failed) => {
-                    self.pending.remove(&id);
-                    mailbox_wake::record(store, wake, &given, failed.as_deref(), now_ms)?;
-                }
-            }
+            self.busy.insert(due.wake.session.clone());
+            let sending = deliver(args);
+            self.tasks.spawn(async move { Done { due, given, outcome: sending.await } });
         }
         Ok(())
     }
+
+    /// Waits for the next delivery to end and records it in its topic; `false`
+    /// when none is on its way.
+    pub async fn settle(&mut self, store: &ChannelStore) -> std::io::Result<bool> {
+        let Some(done) = self.tasks.join_next().await else {
+            return Ok(false);
+        };
+        self.rescan = true;
+        let Ok(Done { due, given, outcome }) = done else {
+            // It broke off, and nobody can tell for which session.
+            self.busy.clear();
+            return Err(std::io::Error::other("a delivery broke off"));
+        };
+        self.busy.remove(&due.wake.session);
+        let id = id(&due);
+        if let Err(reason) = &outcome {
+            let what = if reason == OUTCOME_UNKNOWN { "unconfirmed" } else { "failed" };
+            herder::qlog!("mailbox wake {what} topic={} member={} reason={reason}", id.0, id.1);
+        }
+        let now_ms = Context::now("wake".into())?.now_ms;
+        let outcome = outcome.as_ref().copied().map_err(|reason| reason.as_str());
+        match after_delivery(self.pending.get(&id).copied(), outcome, now_ms) {
+            Step::Retry(next) => {
+                self.pending.insert(id, next);
+            }
+            Step::Record(failed) => {
+                self.pending.remove(&id);
+                mailbox_wake::record(store, &due, &given, failed.as_deref(), now_ms)?;
+            }
+        }
+        Ok(true)
+    }
+}
+
+fn id(due: &TopicWake) -> (String, String) {
+    (due.topic.clone(), due.wake.member.clone())
 }
 
 struct Owner {
@@ -305,11 +338,19 @@ pub fn spawn_waker(store: ChannelStore, owners: Owners) {
         let mut waker = Waker::default();
         for round in 0u64.. {
             let full = round.is_multiple_of(FULL_SCAN_TICKS);
-            if let Err(error) = waker.round(&store, full, &deliver).await {
-                herder::qlog!("mailbox wake round failed: {error}");
-                waker = Waker::default();
+            let mut outcome = waker.round(&store, full, &deliver).await;
+            let tick = tokio::time::sleep(WAKE_TICK);
+            tokio::pin!(tick);
+            loop {
+                if let Err(error) = &outcome {
+                    herder::qlog!("mailbox wake round failed: {error}");
+                    waker.rescan = true;
+                }
+                outcome = tokio::select! {
+                    () = &mut tick => break,
+                    settled = waker.settle(&store), if !waker.tasks.is_empty() => settled.map(drop),
+                };
             }
-            tokio::time::sleep(WAKE_TICK).await;
         }
     });
 }

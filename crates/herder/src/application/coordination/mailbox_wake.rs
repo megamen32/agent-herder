@@ -9,7 +9,7 @@ use super::{
     mailbox_notice::{Notice, notice},
 };
 use serde_json::{Value, json};
-use std::{collections::HashMap, io, time::SystemTime};
+use std::{collections::{HashMap, HashSet}, io, time::SystemTime};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TopicWake {
@@ -59,6 +59,18 @@ impl Scan {
         }
         Ok(due)
     }
+}
+
+/// The wakes to start now: those allowed to try, one at a time for a session.
+/// `busy` are the sessions that still take an earlier delivery.
+pub fn startable(
+    due: Vec<TopicWake>,
+    busy: &HashSet<String>,
+    may_try: impl Fn(&TopicWake) -> bool,
+) -> Vec<TopicWake> {
+    let mut busy = busy.clone();
+    let mut free = |due: &TopicWake| may_try(due) && busy.insert(due.wake.session.clone());
+    due.into_iter().filter(|due| free(due)).collect()
 }
 
 /// Writes the letters about items that became due; `true` when it wrote any.
@@ -181,6 +193,18 @@ pub fn record(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_session_takes_one_delivery_at_a_time() {
+        let due = |topic: &str, session: &str| TopicWake {
+            topic: topic.into(),
+            wake: Wake { member: "m".into(), session: session.into(), up_to: 1, letters: vec![] },
+        };
+        let all = vec![due("a", "1"), due("b", "1"), due("a", "2"), due("a", "3"), due("later", "4")];
+        let busy = HashSet::from(["2".to_owned()]);
+        let started = startable(all, &busy, |due| due.topic != "later");
+        assert_eq!(started, [due("a", "1"), due("a", "3")]);
+    }
 
     #[test]
     fn only_a_served_name_makes_a_native_address() {

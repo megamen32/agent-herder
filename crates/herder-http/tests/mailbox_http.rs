@@ -29,6 +29,15 @@ async fn get(url: &str, params: &[(&str, &str)]) -> (u16, String) {
     (response.status().as_u16(), response.text().await.unwrap())
 }
 
+/// One round and the end of every delivery it started.
+async fn wake<R>(waker: &mut Waker, store: &ChannelStore, full: bool, deliver: impl Fn(serde_json::Value) -> R)
+where
+    R: Future<Output = Result<(), String>> + Send + 'static,
+{
+    waker.round(store, full, deliver).await.unwrap();
+    while waker.settle(store).await.unwrap() {}
+}
+
 #[tokio::test]
 async fn two_agents_talk_by_links_and_survive_a_restart() {
     let dir = tempfile::tempdir().unwrap();
@@ -158,15 +167,15 @@ async fn a_letter_wakes_its_addressee_once_even_when_written_by_hand() {
     };
     let mut waker = Waker::default();
     write(r#"{"from":"claude","text":"всем"}"#);
-    waker.round(&store, false, deliver).await.unwrap();
+    wake(&mut waker, &store, false, deliver).await;
     assert_eq!(sent.lock().unwrap().len(), 0);
     write(r#"{"from":"claude","text":"тебе","to":["duet"]}"#);
-    waker.round(&store, false, deliver).await.unwrap();
-    waker.round(&store, true, deliver).await.unwrap();
+    wake(&mut waker, &store, false, deliver).await;
+    wake(&mut waker, &store, true, deliver).await;
     // A restarted herder reads the wake line and stays quiet.
     let restarted = ChannelStore::new(dir.path());
     let mut fresh = Waker::default();
-    fresh.round(&restarted, true, deliver).await.unwrap();
+    wake(&mut fresh, &restarted, true, deliver).await;
     let sent = sent.lock().unwrap();
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0]["session_ref"], "session:1");
@@ -256,7 +265,7 @@ async fn a_filed_item_wakes_the_member_of_its_area_and_is_closed_with_proof() {
         sent.lock().unwrap().push(args["session_ref"].clone());
         async { Ok(()) }
     };
-    Waker::default().round(&store, false, deliver).await.unwrap();
+    wake(&mut Waker::default(), &store, false, deliver).await;
     assert_eq!(*sent.lock().unwrap(), ["session:phone"]);
 
     call("goal_set", serde_json::json!({"me":"phone","id":id,"state":"active"}));
@@ -296,8 +305,8 @@ async fn put_off_work_returns_to_its_author_and_then_to_a_newcomer() {
         sent.lock().unwrap().push(args["session_ref"].clone());
         async { Ok(()) }
     };
-    Waker::default().round(&store, true, deliver).await.unwrap();
-    Waker::default().round(&store, true, deliver).await.unwrap();
+    wake(&mut Waker::default(), &store, true, deliver).await;
+    wake(&mut Waker::default(), &store, true, deliver).await;
     assert_eq!(*sent.lock().unwrap(), ["session:author"], "asked once");
     let early = call(&context, "mailbox_join", serde_json::json!({"me":"early"})).unwrap();
     assert!(early["freeWork"].is_null(), "the author still has time: {early}");
@@ -310,4 +319,38 @@ async fn put_off_work_returns_to_its_author_and_then_to_a_newcomer() {
     assert_eq!(taken["task"]["assignee"], "new");
     let letter = call(&context, "mailbox_post", serde_json::json!({"me":"other","text":"hello"})).unwrap();
     assert!(letter["freeWork"].is_null(), "taken work is offered to nobody: {letter}");
+}
+
+/// Seen live on 25.12: a ChatGPT chat took 2.5 minutes to accept a letter, and
+/// every other member waited for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_session_does_not_hold_the_letters_of_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ChannelStore::new(dir.path());
+    let context = Context::now("mcp:test".into()).unwrap();
+    let call = |name: &str, args| mailbox::call(&store, name, args, &context).unwrap();
+    for (me, session) in [("a-slow", "session:slow"), ("b-fast", "session:fast")] {
+        call("mailbox_join", serde_json::json!({"topic":"t","me":me,"session":session}));
+    }
+    call("mailbox_post", serde_json::json!({"topic":"t","me":"c","text":"1","to":["a-slow"]}));
+    let (sent, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let deliver = |args: serde_json::Value| {
+        let session = args["session_ref"].as_str().unwrap().to_owned();
+        sent.send(session.clone()).unwrap();
+        async move {
+            if session == "session:slow" {
+                std::future::pending::<()>().await;
+            }
+            Ok(())
+        }
+    };
+    let mut waker = Waker::default();
+    let limit = std::time::Duration::from_secs(5);
+    tokio::time::timeout(limit, waker.round(&store, true, deliver)).await.expect("held").unwrap();
+    call("mailbox_post", serde_json::json!({"topic":"t","me":"c","text":"2","to":["b-fast", "a-slow"]}));
+    tokio::time::timeout(limit, waker.round(&store, true, deliver)).await.expect("held").unwrap();
+    let first = seen.recv().await.unwrap();
+    let second = seen.recv().await.unwrap();
+    assert_eq!([first, second], ["session:slow", "session:fast"]);
+    assert!(seen.try_recv().is_err(), "one delivery at a time for a session");
 }
