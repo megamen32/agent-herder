@@ -66,6 +66,9 @@ The goal is kept: its run begins with the first answer in that session. A turn a
 - Before a review herder collects facts itself: the branch, uncommitted files and unpushed commits of the folder the session was
   opened in, the state and checks of the pull requests the answer links (`gh` of herder's user), and whether the files it names
   exist. What could not be read is `unknown` and stops nothing.
+- `mention` of an account in the `autopilot` runtime settings is the name of the app the executor works through, with or
+  without `@`: every message the autopilot sends then starts with «Продолжай через @name.». Users name their app
+  differently, so there is no default, and without the setting nothing is added. The file is read on every sweep.
 - The executor's words about the owner are not the owner. The leader can end the run as stopped by the owner only with the id of a
   message a person wrote in the session; otherwise it is asked once more, and then the thread that gave the task is.
 - After 5 returned "done" or "blocked" claims the run pauses and asks that thread.

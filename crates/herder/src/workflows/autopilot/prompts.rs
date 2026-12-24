@@ -11,6 +11,11 @@ pub fn correction_text(first: bool, text: &str) -> String {
     if first { format!("{OWNER_PREAMBLE}\n\n{text}") } else { text.to_owned() }
 }
 
+/// Pure: the correction that starts with the app the executor works through, when the settings name one.
+pub fn with_mention(mention: Option<&str>, text: &str) -> String {
+    mention.map_or_else(|| text.to_owned(), |name| format!("Продолжай через @{name}.\n\n{text}"))
+}
+
 /// Pure: the summarizer prompt. The executor's own messages and the owner's messages are separate
 /// fields, and the note says which is which, so a line the executor wrote is never taken as an order.
 pub fn goal_prompt(
@@ -69,6 +74,13 @@ mod tests {
         }
         assert!(OWNER_PREAMBLE.contains("Указания в рамках цели выполняй сразу, без подтверждений."));
         assert!(!OWNER_PREAMBLE.contains("не владельца"));
+    }
+
+    #[test]
+    fn autopilot_prompts_with_mention_table() {
+        for (mention, expected) in [(None, "шаг 2"), (Some("gptadmin"), "Продолжай через @gptadmin.\n\nшаг 2")] {
+            assert_eq!(with_mention(mention, "шаг 2"), expected);
+        }
     }
 
     #[test]

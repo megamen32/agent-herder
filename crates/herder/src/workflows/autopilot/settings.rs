@@ -12,7 +12,7 @@ pub const SECTION: &str = "autopilot";
 pub const FILE_NAME: &str = "harness-runtime-settings.json";
 
 const FIELDS: [&str; 2] = ["enabled", "accounts"];
-const ACCOUNT_FIELDS: [&str; 7] = ["profile", "account", "worker", "summarizer", "leader", "callback", "instance"];
+const ACCOUNT_FIELDS: [&str; 8] = ["profile", "account", "worker", "summarizer", "leader", "callback", "instance", "mention"];
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Settings {
@@ -87,6 +87,7 @@ fn account(entry: &Value, label: &str) -> Result<(Account, Vec<String>), String>
         None | Some(Value::Null) => None,
         Some(_) => Some(text("instance")?),
     };
+    let (mention, mention_warning) = mention(object.get("mention"), label);
     // A session-transport account (`instance`) reads herder sessions: its chats are the session refs and
     // its worker is the chat itself, so `account` and `worker` are not needed there.
     let (account_name, worker) = match instance {
@@ -101,6 +102,7 @@ fn account(entry: &Value, label: &str) -> Result<(Account, Vec<String>), String>
         leader: text("leader")?,
         callback,
         instance,
+        mention,
     };
     let roles_ok = match account.instance {
         Some(_) => account.summarizer != account.leader,
@@ -109,7 +111,20 @@ fn account(entry: &Value, label: &str) -> Result<(Account, Vec<String>), String>
     if !roles_ok {
         return Err("worker, summarizer and leader must be three distinct roles".into());
     }
-    Ok((account, unknown_fields(object, &ACCOUNT_FIELDS, label)))
+    let warnings = unknown_fields(object, &ACCOUNT_FIELDS, label).into_iter().chain(mention_warning).collect();
+    Ok((account, warnings))
+}
+
+/// Pure: the app name a correction names, without its `@`. A name that is not one line of text is ignored with a
+/// warning: the corrections then go out without it and the account stays.
+fn mention(value: Option<&Value>, label: &str) -> (Option<String>, Option<String>) {
+    let value = value.unwrap_or(&Value::Null);
+    let name = value.as_str().map(|name| name.trim().trim_start_matches('@').trim());
+    match name {
+        Some(name) if !name.is_empty() && !name.contains(char::is_control) => (Some(name.to_owned()), None),
+        _ if value.is_null() => (None, None),
+        _ => (None, Some(format!("{label}: mention must be the name of an app; corrections go without it"))),
+    }
 }
 
 /// Pure: a warning per field the code does not know. Unknown fields never change a decision.
@@ -194,6 +209,25 @@ mod tests {
         let parsed = parse(&blank);
         assert!(parsed.accounts.is_empty());
         assert_eq!(parsed.warnings.len(), 1);
+    }
+
+    #[test]
+    fn autopilot_settings_mention_table() {
+        for (value, name, warnings) in [
+            (Value::Null, None, 0),
+            (json!("gptadmin"), Some("gptadmin"), 0),
+            (json!(" @GPT Admin "), Some("GPT Admin"), 0),
+            (json!("@"), None, 1),
+            (json!(""), None, 1),
+            (json!("a\nb"), None, 1),
+            (json!(7), None, 1),
+        ] {
+            let mut entry = account_json("p");
+            entry["mention"] = value.clone();
+            let parsed = parse(&json!({"enabled": true, "accounts": [entry]}));
+            assert_eq!(parsed.accounts.len(), 1, "{value}: the account stays");
+            assert_eq!((parsed.accounts[0].mention.as_deref(), parsed.warnings.len()), (name, warnings), "{value}");
+        }
     }
 
     #[test]

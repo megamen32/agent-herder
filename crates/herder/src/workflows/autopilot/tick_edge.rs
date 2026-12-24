@@ -491,7 +491,7 @@ pub(super) async fn settle(
         .map_err(|error| error.to_string())?;
     let candidate = account.chat_reservation(chat);
     let callback = account.callback.as_deref();
-    let settled = live_run::run_once_with(true, &edge, &production, &account.profile, chat, now_ms, true, |record| {
+    let settled = live_run::run_once_with(true, &edge, &production, &account.profile, chat, now_ms, true, account.mention.as_deref(), |record| {
         tick_loop::observe(record, reading, &candidate, &others, callback, runs, 0, entry.clone(), None)
     })
     .await
@@ -545,7 +545,7 @@ mod tests {
             summarizer: "session:sum".into(),
             leader: "session:lead".into(),
             callback: None,
-            instance: None,
+            instance: None, mention: None,
         };
         let resolver = role_chats::FixedRoles(vec![
             ("session:sum", "summarizer-chat"),
