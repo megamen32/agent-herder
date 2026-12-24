@@ -38,10 +38,26 @@ pub(super) fn next(done: bool, now: Instant, deadline: Instant) -> Next {
 }
 
 /// Pure: a `done` of `chat` at or after `since_ms` (the send), among the ring's events of that chat.
+#[cfg(test)]
 pub(super) fn done_since(items: &[Value], chat: &str, since_ms: u64) -> bool {
     items.iter().any(|event| {
         event["name"] == "done" && event["data"]["conversationId"] == chat && event["ts"].as_u64().is_some_and(|at| at.saturating_add(2_000) >= since_ms)
     })
+}
+
+/// How long after a `done` the hold waits for the stream's own end (`stream_end` or the `answer`): the page's WebSocket often
+/// says "turn complete" a second before the stream ends, and the script emits the answer when the stream ends (live 24.12, pro100:
+/// the hold released on the `done`, the answer was emitted into the unleased gap and lost).
+pub(super) const END_GRACE_MS: u64 = 8_000;
+
+/// Pure: the turn is over for the hold: its `done` is in, and the stream has ended too (an `answer` or `stream_end` of the chat
+/// at or after the send, whole), or the grace after the `done` has passed.
+pub(super) fn turn_over(items: &[Value], chat: &str, since_ms: u64, now_ms: u64) -> bool {
+    let of_send = |name: &'static str| items.iter().filter(move |event| event["name"] == name && event["data"]["conversationId"] == chat && event["ts"].as_u64().is_some_and(|at| at.saturating_add(2_000) >= since_ms));
+    let Some(done_at) = of_send("done").filter_map(|event| event["ts"].as_u64()).max() else { return false };
+    // `stream_end` proves nothing: it may come before the answer or outlive its loss. A whole answer (or the `silent` list of a
+    // turn without text) of this send does.
+    of_send("answer").any(|event| event["data"]["complete"] == true) || of_send("silent").next().is_some() || now_ms >= done_at.saturating_add(END_GRACE_MS)
 }
 
 pub(super) fn is_held(browser: &str, tab: u64) -> bool {
@@ -132,7 +148,7 @@ impl PageConnection {
                     None => return,
                 };
                 let items = ring_events(mcp.clone(), &browser, &chat).await.unwrap_or_default();
-                if next(done_since(&items, &chat, since), Instant::now(), deadline) == Next::Release {
+                if next(turn_over(&items, &chat, since, chrono::Utc::now().timestamp_millis().max(0) as u64), Instant::now(), deadline) == Next::Release {
                     forget(&browser, tab);
                     // An operation of the runner still uses the lease: its own close releases it.
                     if super::lease_users::active(&browser, tab) {
@@ -168,6 +184,29 @@ mod tests {
     fn table_only_a_running_turn_of_the_last_minutes_keeps_reads_away() {
         for (label, now, expected) in [("running", 10, true), ("running", 10 + PROTECT_MS - 1, true), ("running", 10 + PROTECT_MS, false), ("ended", 10, false)] {
             assert_eq!(protects(label, 10, now), expected, "{label} {now}");
+        }
+    }
+
+    #[test]
+    fn table_the_hold_waits_for_the_stream_end_after_a_done_but_not_for_ever() {
+        let ev = |name: &str, ts: u64| serde_json::json!({"name": name, "ts": ts, "data": {"conversationId": CHAT}});
+        let answer_whole = |ts: u64| serde_json::json!({"name": "answer", "ts": ts, "data": {"conversationId": CHAT, "complete": true}});
+        for (items, now, expected) in [
+            (vec![], 20_000, false),
+            (vec![ev("conversation", 10_000)], 20_000, false),
+            // The turn-complete frame came first: the stream (and the answer) is not here yet.
+            (vec![ev("done", 19_000)], 20_000, false),
+            (vec![ev("done", 19_000)], 19_000 + END_GRACE_MS, true),
+            // The stream's end does not prove the answer arrived.
+            (vec![ev("done", 19_000), ev("stream_end", 19_500)], 20_000, false),
+            (vec![ev("done", 19_000), ev("stream_end", 19_500)], 19_000 + END_GRACE_MS, true),
+            (vec![ev("answer", 19_100), ev("done", 19_200)], 20_000, false),
+            (vec![answer_whole(19_100), ev("done", 19_200)], 20_000, true),
+            (vec![ev("silent", 19_100), ev("done", 19_200)], 20_000, true),
+            // An answer without a done does not end it.
+            (vec![answer_whole(19_100)], 20_000, false),
+        ] {
+            assert_eq!(turn_over(&items, CHAT, 9_000, now), expected, "{items:?} at {now}");
         }
     }
 
