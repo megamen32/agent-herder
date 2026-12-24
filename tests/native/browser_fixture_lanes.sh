@@ -49,10 +49,13 @@ lane_pages() {
 
 if [ $# -gt 0 ]; then "lane_$1"; exit; fi
 
-run_user="/run/user/$(id -u)"
+# A mount namespace only: in a user namespace / is owned by "nobody" and herder's ownership checks refuse it.
+as_root=(); [ "$(id -u)" = 0 ] || as_root=(sudo -E env "PATH=$PATH" "HOME=$HOME")
+private_run_user='mount -t tmpfs -o mode=0755 tmpfs /run/user && install -d -m 0700 -o "$1" -g "$2" "/run/user/$1" &&
+  exec setpriv --reuid "$1" --regid "$2" --init-groups "${@:3}"'
 declare -A pids
 for lane in recovery sends pages; do
-  bwrap --die-with-parent --dev-bind / / --tmpfs /run/user --perms 0700 --dir "$run_user" \
+  "${as_root[@]}" unshare --mount bash -c "$private_run_user" lane "$(id -u)" "$(id -g)" \
     "$PWD/$native/browser_fixture_lanes.sh" "$lane" > "$OUT/lane-$lane.log" 2>&1 &
   pids[$lane]=$!
 done
