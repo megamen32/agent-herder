@@ -92,7 +92,7 @@ impl Sessions {
         if mounted {
             read_gap::book(profile, remote, now_ms()).map_err(|wait| RpcError::Paused("local_read_pause", wait))?;
         }
-        let read = self.read_messages_for_remote(config, &task.dot, &dot_tasks::place(task), session, limit).await;
+        let read = self.read_messages_for_remote(config, (&task.dot, &dot_tasks::place(task)), session, limit).await;
         if mounted {
             read_gap::settle(profile, remote, read.is_ok());
         }

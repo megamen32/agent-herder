@@ -119,7 +119,7 @@ impl Sessions {
         session: &str,
         limit: usize,
     ) -> Result<Value, RpcError> {
-        let read = self.read_messages_for_remote(config, remote, remote, session, limit).await;
+        let read = self.read_messages_for_remote(config, (remote, remote), session, limit).await;
         if !matches!(read, Err(RpcError::RateLimited(_) | RpcError::Paused(..) | RpcError::Unavailable)) || config.provider != Provider::ChatGpt {
             return read;
         }
@@ -138,15 +138,11 @@ impl Sessions {
     pub(super) async fn read_messages_for_remote(
         &mut self,
         config: &Config,
-        remote: &str,
-        place: &str,
+        (remote, place): (&str, &str),
         session: &str,
         limit: usize,
     ) -> Result<Value, RpcError> {
-        let writing = writer_owns_route(
-            self.writer.as_ref().map(|(route, _)| route.as_str()),
-            remote,
-        );
+        let writing = writer_owns_route(self.writer.as_ref().map(|(route, _)| route.as_str()), remote);
         let rows = if writing {
             self.writer
                 .as_mut()
