@@ -183,7 +183,7 @@ reread target state. A JSON-RPC ID is not a deduplication key.
 | `readModelCatalog` | forceRefresh?:boolean | ModelObservation | O | read |
 | `listModels` | — | string[] | O | read |
 | `listExtensions` | options?:{kind?, cwd?} (kind is mcp or skill, cwd an absolute directory) | Extension[] | O | read |
-| `applyExtension` | options:{change, kind, name, project?, server?, content?, force?} (change is add, remove, enable or disable; server is a remote `{url, headers?}` or a local `{command, environment?, cwd?}`; content is SKILL.md) | ExtensionReceipt {outcome, changed, scope, status?, error?, source?} | O | mutation |
+| `applyExtension` | options:{change, kind, name, project?, server?, content?, force?} (change is add, remove, enable or disable; server is a remote `{url, headers?}` or a local `{command, environment?, cwd?}`; content is SKILL.md) | ExtensionReceipt {outcome, changed, scope, status?, error?, source?} | O | once |
 | `invalidateHistory` | id | null | O | once |
 | `createSession` | options:CreateSessionOptions | AgentSession | O | once |
 | `renameSession` | id, options:{title} | SessionRenameOutcome | O | once |

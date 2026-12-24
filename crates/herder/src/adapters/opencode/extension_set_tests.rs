@@ -114,58 +114,108 @@ fn a_receipt_names_the_file_and_never_guesses() {
 }
 
 #[test]
-fn a_change_touches_exactly_the_files_it_needs() {
-    let root = tempfile::tempdir().unwrap();
-    let path = |name: &str| root.path().join(name).to_string_lossy().into_owned();
-    let (home, project) = (path("home"), path("proj"));
-    let files = Files::new(&home);
-    let place = at(&project, Some(&home));
-    let server = json!({"url":"https://h"});
-    let step = |change_name: &str, config: &Value, force: bool| {
-        let mut value = json!({"change":change_name,"kind":"mcp","name":"m","project":project,"force":force});
-        if change_name == "add" {
-            value["server"] = server.clone();
-        }
-        change_server(&change(value), config, &place, &files)
-    };
-    // Nothing there yet: the project's main config is created.
-    let created = step("add", &json!([]), false).unwrap();
-    assert_eq!((created.len(), &created[0].0, &created[0].1), (1, &PathBuf::from(path("proj/opencode.json")), &None));
-    assert_eq!(step("enable", &json!([]), false), Err("not_found_in_scope"));
-    assert_eq!(step("remove", &json!([]), false), Ok(vec![]));
-
-    let (low, high) = (path("proj/opencode.json"), path("proj/.opencode/opencode.jsonc"));
-    for file in [&low, &high] {
-        files.write(&PathBuf::from(file), None, r#"{"mcp":{"servers":{"m":{"type":"local","command":["x"]}}}}"#).unwrap();
+fn a_change_goes_into_the_file_that_decides() {
+    use ExtensionAction::*;
+    let paths = |names: &[&str]| names.iter().map(PathBuf::from).collect::<Vec<_>>();
+    for (action, declaring, existing, want) in [
+        (Add, vec![], vec![], Ok(vec!["/p/opencode.json"])),
+        (Add, vec![], vec!["/p/opencode.jsonc"], Ok(vec!["/p/opencode.jsonc"])),
+        (Add, vec!["/a", "/b"], vec!["/p/opencode.json"], Ok(vec!["/b"])),
+        (Disable, vec!["/a", "/b"], vec![], Ok(vec!["/b"])),
+        (Enable, vec![], vec!["/p/opencode.json"], Err("not_found_in_scope")),
+        (Remove, vec!["/a", "/b"], vec![], Ok(vec!["/a", "/b"])),
+        (Remove, vec![], vec!["/p/opencode.json"], Ok(vec![])),
+    ] {
+        let got = server_targets(action, &declaring, "/p", &paths(&existing));
+        assert_eq!(got, want.map(|want| paths(&want)), "{action:?} {declaring:?}");
     }
-    let both = json!([document(&low, &["m"]), document(&high, &["m"])]);
-    let touched = |rewrites: Vec<Rewrite>| rewrites.into_iter().map(|row| row.0).collect::<Vec<_>>();
-    assert_eq!(touched(step("disable", &both, false).unwrap()), [PathBuf::from(&high)]);
-    assert_eq!(touched(step("remove", &both, false).unwrap()), [PathBuf::from(&low), PathBuf::from(&high)]);
-    assert_eq!(step("add", &both, false), Err("name_taken"));
-    assert_eq!(touched(step("add", &both, true).unwrap()), [PathBuf::from(&high)]);
+}
 
-    let text = |body: &str| format!("---\nname: m\ndescription: d\n---\n{body}");
-    let skill = |action: &str, content: Option<String>, force: bool, source: Option<&str>| {
-        let mut value = json!({"change":action,"kind":"skill","name":"m","project":project,"force":force});
-        if let Some(content) = content {
-            value["content"] = json!(content);
+#[test]
+fn only_files_that_really_change_are_rewritten() {
+    let with = r#"{"mcp":{"servers":{"m":{"type":"remote","url":"https://h"}}}}"#;
+    let seen = |text: Option<&str>| vec![(PathBuf::from("/c"), text.map(str::to_owned))];
+    for (value, text, want) in [
+        (json!({"change":"add","kind":"mcp","name":"m","server":{"url":"https://h"}}), None, Ok(1)),
+        (json!({"change":"add","kind":"mcp","name":"m","server":{"url":"https://h"}}), Some(with), Ok(0)),
+        (json!({"change":"add","kind":"mcp","name":"m","server":{"url":"https://x"}}), Some(with), Err("name_taken")),
+        (json!({"change":"add","kind":"mcp","name":"m","server":{"url":"https://x"},"force":true}), Some(with), Ok(1)),
+        (json!({"change":"add","kind":"mcp","name":"m"}), Some(with), Err("server_required")),
+        (json!({"change":"enable","kind":"mcp","name":"m"}), Some(with), Ok(0)),
+        (json!({"change":"disable","kind":"mcp","name":"m"}), Some(with), Ok(1)),
+        (json!({"change":"remove","kind":"mcp","name":"m"}), Some(with), Ok(1)),
+        (json!({"change":"remove","kind":"mcp","name":"m"}), Some("{"), Err("config_unreadable")),
+    ] {
+        let got = server_rewrites(&change(value.clone()), seen(text));
+        assert_eq!(got.as_ref().map(Vec::len).map_err(|code| *code), want, "{value}");
+        if let Ok([(_, previous, _)]) = got.as_deref() {
+            assert_eq!(previous.as_deref(), text);
         }
-        let mut found = row("skill", "m", "project", "loaded");
-        found.source = source.map(str::to_owned);
-        let rows = source.map(|_| vec![found]).unwrap_or_default();
-        change_skill(&change(value), &place, &rows, &files)
+    }
+}
+
+#[test]
+fn a_skill_is_written_once_and_a_shared_one_is_not_taken_away() {
+    let text = "---\nname: m\ndescription: d\n---\n";
+    let step = |action: &str, force: bool, path: &str, found: bool, previous: Option<&str>| {
+        let content = (action == "add").then_some(text);
+        let change = change(json!({"change":action,"kind":"skill","name":"m","force":force,"content":content}));
+        skill_step(&change, found, (PathBuf::from(path), previous.map(str::to_owned)))
     };
-    let own = path("proj/.opencode/skills/m/SKILL.md");
-    assert_eq!(skill("add", Some(text("1")), false, None), Ok(Some(own.clone())));
-    assert_eq!(skill("add", Some(text("1")), false, Some(&own)), Ok(None));
-    assert_eq!(skill("add", Some(text("2")), false, Some(&own)), Err("name_taken"));
-    assert_eq!(skill("add", Some(text("2")), true, Some(&own)), Ok(Some(own.clone())));
-    let common = path("proj/.agents/skills/m/SKILL.md");
-    assert_eq!(skill("remove", None, false, Some(&common)), Err("shared_with_other_harnesses"));
-    assert_eq!(skill("remove", None, false, Some("/x/loose.md")), Err("skill_folder_not_recognized"));
-    assert_eq!(skill("remove", None, false, Some(&own)), Ok(Some(own.clone())));
-    assert_eq!(files.read(&PathBuf::from(&own)).unwrap(), None);
-    assert_eq!(skill("remove", None, false, None), Ok(None));
-    assert_eq!(skill("enable", None, false, Some(&own)), Err("action_unsupported"));
+    let own = "/p/.opencode/skills/m/SKILL.md";
+    let common = "/p/.agents/skills/m/SKILL.md";
+    let write = |previous: Option<&str>| {
+        Ok(SkillStep::Write((PathBuf::from(own), previous.map(str::to_owned), text.to_owned())))
+    };
+    assert_eq!(step("add", false, own, false, None), write(None));
+    assert_eq!(step("add", false, own, true, Some(text)), Ok(SkillStep::Nothing));
+    assert_eq!(step("add", false, own, true, Some("other")), Err("name_taken"));
+    assert_eq!(step("add", true, own, true, Some("other")), write(Some("other")));
+    assert_eq!(step("remove", false, own, false, None), Ok(SkillStep::Nothing));
+    assert_eq!(step("remove", false, own, true, Some(text)), Ok(SkillStep::PutAway("/p/.opencode/skills/m".into())));
+    assert_eq!(step("remove", false, common, true, Some(text)), Err("shared_with_other_harnesses"));
+    assert_eq!(step("remove", true, common, true, Some(text)), Ok(SkillStep::PutAway("/p/.agents/skills/m".into())));
+    assert_eq!(step("enable", false, own, true, Some(text)), Err("action_unsupported"));
+}
+
+#[test]
+fn a_skill_lives_where_opencode_found_it() {
+    let change = change(json!({"change":"remove","kind":"skill","name":"m"}));
+    for (found, want) in [
+        (None, Ok("/g/skills/m/SKILL.md")),
+        (Some("/x/.agents/skills/m/SKILL.md"), Ok("/x/.agents/skills/m/SKILL.md")),
+        (Some("/x/loose.md"), Err("skill_folder_not_recognized")),
+    ] {
+        assert_eq!(skill_target(&change, "/g", found), want.map(PathBuf::from));
+    }
+}
+
+#[test]
+fn only_an_instance_of_this_machine_is_edited() {
+    for (endpoint, want) in [
+        ("http://127.0.0.1:4096/", true),
+        ("http://localhost:4096/", true),
+        ("http://[::1]:4096/", true),
+        ("http://10.0.0.5:4096/", false),
+        ("https://opencode.example/", false),
+    ] {
+        assert_eq!(same_host(&Url::parse(endpoint).unwrap()), want, "{endpoint}");
+    }
+}
+
+#[test]
+fn files_follow_the_decisions() {
+    let root = tempfile::tempdir().unwrap();
+    let files = Files::new(root.path().to_str().unwrap());
+    let (config, folder) = (root.path().join("opencode.json"), root.path().to_str().unwrap());
+    let add = change(json!({"change":"add","kind":"mcp","name":"m","server":{"url":"https://h"}}));
+    assert_eq!(set_server(&add, vec![config.clone()], &files), Ok(Some(config.clone())));
+    assert_eq!(set_server(&add, vec![config.clone()], &files), Ok(None));
+    let text = "---\nname: m\ndescription: d\n---\n";
+    let skill = change(json!({"change":"add","kind":"skill","name":"m","content":text}));
+    let path = set_skill(&skill, folder, None, &files).unwrap().unwrap();
+    assert_eq!(files.read(&path).unwrap().as_deref(), Some(text));
+    let remove = change(json!({"change":"remove","kind":"skill","name":"m"}));
+    assert_eq!(set_skill(&remove, folder, path.to_str(), &files), Ok(Some(path.clone())));
+    assert_eq!(files.read(&path).unwrap(), None);
 }
