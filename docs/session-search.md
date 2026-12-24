@@ -107,6 +107,12 @@ on its old schema. Repeating it on a validated v5 authority reports
 Existing v3/v4 stores remain readable by their established paths until an explicit
 upgrade; v5 message indexing requires the new schema.
 
+Global search covers Codex, OpenCode, ZCode, ChatGPT and Claude sessions. It
+refreshes a few transcripts of the local harnesses before answering; ChatGPT and
+Claude chats are found only by the messages herder has already read, because a
+search never opens their pages. `semantic: "not_indexed"` means that a harness
+has no vectors, and its exact matches are the whole answer.
+
 Global search retains session-oriented results and authorization before counting
 or pagination. Ordinary multiword queries and explicit `AND`, `OR`, `NOT`, and
 parenthesized expressions combine matching session sets. Terms may occur in

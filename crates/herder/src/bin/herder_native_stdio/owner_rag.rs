@@ -11,8 +11,20 @@ pub(super) struct Stages {
     pub mode: SearchMode,
     pub limit: usize,
     pub semantic: Result<Vec<rag::Hit>, String>,
-    pub run: Value,
 }
+
+/// Why the vector index has nothing to say about this harness, if so.
+fn semantic_refusal(options: &Value, harness: &str) -> Option<&'static str> {
+    match &options["harnesses"][harness] {
+        Value::Null => Some(NOT_INDEXED),
+        chosen if options["enabled"] == true && *chosen == true => None,
+        _ => Some("semantic search disabled"),
+    }
+}
+/// The harness never had vectors: its exact hits are the whole answer, and the
+/// semantic search of the other harnesses still works.
+const NOT_INDEXED: &str = "no semantic index for this harness";
+
 impl Stages {
     pub(super) fn fetch(
         input: &IndexedSearch,
@@ -53,10 +65,8 @@ impl Stages {
         let settings = rag::settings();
         let semantic = if input.mode == SearchMode::Exact || ids.is_empty() {
             Ok(vec![])
-        } else if settings["options"]["enabled"] != true
-            || settings["options"]["harnesses"][harness] != true
-        {
-            Err("semantic search disabled".into())
+        } else if let Some(reason) = semantic_refusal(&settings["options"], harness) {
+            Err(reason.into())
         } else {
             std::thread::scope(|scope| {
                 scope
@@ -84,10 +94,6 @@ impl Stages {
             mode: input.mode,
             limit,
             semantic,
-            run: settings.get("run").map_or(
-                Value::Null,
-                |r| json!({"status":r["status"],"processed":r["processed"],"indexed":r["indexed"]}),
-            ),
         })
     }
 
@@ -117,6 +123,7 @@ impl Stages {
             }
         }
         let available = self.semantic.is_ok();
+        let not_indexed = self.semantic.as_ref().is_err_and(|reason| reason == NOT_INDEXED);
         if let Err(reason) = &self.semantic {
             output["searchError"] = json!(reason);
         }
@@ -145,6 +152,8 @@ impl Stages {
         if self.mode != SearchMode::Exact {
             output["semantic"] = json!(if available {
                 "available"
+            } else if not_indexed {
+                "not_indexed"
             } else {
                 "unavailable"
             });
@@ -157,7 +166,6 @@ impl Stages {
         output["mode"] = json!(self.mode);
         output["timings"] =
             json!({"exactMs":exact_ms,"semanticMs":semantic_ms,"totalMs":exact_ms+semantic_ms});
-        output["run"] = self.run;
         output["hits"] = json!(
             results
                 .iter()
@@ -166,6 +174,15 @@ impl Stages {
         );
         output["results"] = json!(results);
     }
+}
+
+/// The texts the index holds for a session: one document in v4, a row per message in v5.
+fn session_contents(db: &rusqlite::Connection, key: &str) -> rusqlite::Result<Vec<String>> {
+    let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    let table = if version == 5 { "session_search_messages" } else { "session_search_fts" };
+    db.prepare(&format!("SELECT content FROM {table} WHERE session_ref=?1"))?
+        .query_map([key], |r| r.get(0))?
+        .collect()
 }
 
 /// TS points have no owner/node field. Project text only when it occurs in
@@ -178,17 +195,15 @@ pub(super) fn scoped_payload(
     let Ok(key) = serde_json::to_string(address) else {
         return false;
     };
-    let Ok(content) = db.query_row(
-        "SELECT content FROM session_search_fts WHERE session_ref=?1",
-        [key],
-        |r| r.get::<_, String>(0),
-    ) else {
+    let Ok(contents) = session_contents(db, &key) else {
         return false;
     };
     let present = |text: &str| {
         let encoded = json!(text).to_string();
         !text.is_empty()
-            && (content.contains(text) || content.contains(&encoded[1..encoded.len() - 1]))
+            && contents.iter().any(|content| {
+                content.contains(text) || content.contains(&encoded[1..encoded.len() - 1])
+            })
     };
     if !row["text"].as_str().is_some_and(present) {
         return false;
@@ -395,7 +410,6 @@ mod tests {
             mode: SearchMode::Semantic,
             limit: 2,
             semantic: Err("Qdrant unreachable".into()),
-            run: Value::Null,
         }
         .combine(&mut exact, allowed.clone(), "codex", 1, 2, |_, _| true);
         assert_eq!(exact["semantic"], "unavailable");
@@ -409,11 +423,42 @@ mod tests {
             mode: SearchMode::Semantic,
             limit: 2,
             semantic: Ok(Vec::from(hits)),
-            run: Value::Null,
         }
         .combine(&mut semantic, allowed, "codex", 1, 2, |_, _| true);
         assert_eq!(semantic["results"].as_array().unwrap().len(), 1);
         assert_eq!(semantic["results"][0]["session_id"], "local");
         assert_eq!(semantic["results"][0]["source"], "semantic");
+    }
+
+    #[test]
+    fn a_harness_without_vectors_is_told_apart_from_an_outage() {
+        let options = json!({"enabled":true,"harnesses":{"codex":true,"zcode":false}});
+        assert_eq!(semantic_refusal(&options, "codex"), None);
+        assert_eq!(semantic_refusal(&options, "zcode"), Some("semantic search disabled"));
+        assert_eq!(semantic_refusal(&options, "chatgpt"), Some(NOT_INDEXED));
+        let off = json!({"enabled":false,"harnesses":{"codex":true}});
+        assert_eq!(semantic_refusal(&off, "codex"), Some("semantic search disabled"));
+
+        let mut output = json!({"hits":[{"session_ref":"allowed","excerpt":"needle"}],"coverage":"partial","total_hits":1});
+        Stages { mode: SearchMode::Hybrid, limit: 2, semantic: Err(NOT_INDEXED.into()) }
+            .combine(&mut output, BTreeMap::from([("local", "allowed")]), "chatgpt", 1, 2, |_, _| true);
+        assert_eq!(output["semantic"], "not_indexed");
+        assert_eq!(output["results"][0]["session_id"], "local");
+    }
+
+    #[test]
+    fn a_semantic_hit_in_any_message_of_a_v5_session_is_kept() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE session_search_messages(session_ref TEXT, content TEXT); PRAGMA user_version=5;").unwrap();
+        let address: herder::domain::address::SessionAddress = serde_json::from_value(
+            json!({"instance":{"node":"n","instance_id":"i"},"native_session_id":"local"}),
+        ).unwrap();
+        let key = serde_json::to_string(&address).unwrap();
+        for text in ["the first message", "the second message"] {
+            db.execute("INSERT INTO session_search_messages VALUES(?1,?2)", [key.as_str(), text]).unwrap();
+        }
+        let mut row = json!({"session_id":"local","text":"the second message"});
+        assert!(scoped_payload(&db, &address, &mut row));
+        assert!(!scoped_payload(&db, &address, &mut json!({"session_id":"local","text":"foreign"})));
     }
 }

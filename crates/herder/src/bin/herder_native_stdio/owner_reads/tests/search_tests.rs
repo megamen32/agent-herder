@@ -319,3 +319,26 @@ use super::*;
             3
         );
     }
+    fn indexed(query: &str) -> catalog::Request {
+        catalog::Request::Search(catalog::Search::Indexed(catalog::IndexedSearch {
+            query: query.into(),
+            project: None,
+            harnesses: Some(vec!["chatgpt".into()]),
+            from: None,
+            to: None,
+            limit: None,
+            mode: catalog::SearchMode::Exact,
+        }))
+    }
+    #[test]
+    fn a_web_chat_is_found_in_the_index_and_its_page_is_not_read() {
+        let mut f = Fixture::new();
+        f.policy.harness = "chatgpt".into();
+        let own = f.own();
+        f.index(&[(own, "webneedle in a chat read before")]);
+        let result = payload(f.invoke(indexed("webneedle"), never));
+        assert_eq!(result["hits"][0]["session_ref"], "owned", "{result}");
+        assert_eq!(result["coverage"], "partial", "{result}");
+        assert_eq!(result["refresh"]["indexed"], 0);
+        assert!(result.get("run").is_none(), "no process updates the run state: {result}");
+    }
