@@ -195,9 +195,12 @@ pub(super) fn scoped_payload(
     let Ok(key) = serde_json::to_string(address) else {
         return false;
     };
-    let Ok(contents) = session_contents(db, &key) else {
-        return false;
-    };
+    session_contents(db, &key).is_ok_and(|contents| scope_payload(&contents, row))
+}
+
+/// Pure: keeps a hit whose text is in one of the session's own texts, and blanks
+/// the labels that are not.
+fn scope_payload(contents: &[String], row: &mut Value) -> bool {
     let present = |text: &str| {
         let encoded = json!(text).to_string();
         !text.is_empty()
@@ -444,6 +447,18 @@ mod tests {
             .combine(&mut output, BTreeMap::from([("local", "allowed")]), "chatgpt", 1, 2, |_, _| true);
         assert_eq!(output["semantic"], "not_indexed");
         assert_eq!(output["results"][0]["session_id"], "local");
+    }
+
+    #[test]
+    fn a_payload_keeps_only_what_the_session_texts_contain() {
+        let texts = ["first \"quoted\"".to_owned(), "second in /own/dir".to_owned()];
+        let mut row = json!({"session_id":"local","text":"second","title":"foreign","directory":"/own/dir","project":"/foreign"});
+        assert!(scope_payload(&texts, &mut row));
+        assert_eq!(row, json!({"session_id":"local","text":"second","title":"local","directory":"/own/dir","project":""}));
+        assert!(!scope_payload(&texts, &mut json!({"session_id":"local","text":"foreign"})));
+        assert!(!scope_payload(&texts, &mut json!({"session_id":"local","text":""})));
+        let json_text = [r#"{"text":"a \"b\""}"#.to_owned()];
+        assert!(scope_payload(&json_text, &mut json!({"session_id":"local","text":"a \"b\""})));
     }
 
     #[test]
