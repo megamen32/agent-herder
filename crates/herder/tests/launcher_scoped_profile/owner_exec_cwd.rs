@@ -1,12 +1,33 @@
 use super::*;
+use std::path::Path;
 
-/// Production incident 21.12: one owner's workspace directory was deleted, so
+/// Production incident 25.12: an age-based sweep deleted the empty workspace
+/// directory of the OpenCode owner. The next restart left that owner offline
+/// with `exec_invalid_cwd` and the rollout rolled back. A deleted workspace is
+/// created again, and the owner serves as before.
+#[test]
+fn deleted_owner_workspace_is_created_again() {
+    start_with_first_workspace(|root| root.join("deleted/workspace"), true);
+}
+
+/// Production incident 21.12: one owner's workspace could not be opened, so
 /// its default native exec policy failed with `exec_invalid_cwd` and the whole
-/// multi-owner core exited. A missing exec workspace must only remove native
+/// multi-owner core exited. An unusable workspace must only remove native
 /// exec from the offline fallback of that owner; the other owners keep serving.
 /// Run it unprivileged (as CI does): root skips the default native exec.
 #[test]
-fn missing_owner_workspace_does_not_stop_multi_owner_startup() {
+fn unusable_owner_workspace_does_not_stop_multi_owner_startup() {
+    start_with_first_workspace(
+        |root| {
+            fs::write(root.join("occupied"), "").unwrap();
+            root.join("occupied/workspace")
+        },
+        false,
+    );
+}
+
+/// Start a real core with two owners; only the first one gets `workspace`.
+fn start_with_first_workspace(workspace: impl Fn(&Path) -> PathBuf, serves: bool) {
     let fixtures = [Fixture::new(), Fixture::new()];
     for (i, f) in fixtures.iter().enumerate() {
         f.migrate_v4();
@@ -24,7 +45,7 @@ for line in sys.stdin:
 "#).unwrap();
         fs::set_permissions(&adapter, fs::Permissions::from_mode(0o700)).unwrap();
         let cwd = if i == 0 {
-            f.root.join("deleted-workspace")
+            workspace(&f.root)
         } else {
             f.root.clone()
         };
@@ -40,8 +61,9 @@ for line in sys.stdin:
     }
     let driver = fixtures[1].root.join("probe-cwd.py");
     fs::write(&driver, r#"import json,os,select,signal,subprocess,sys,time
+serves=sys.argv[2]=='true'
 args=[sys.argv[1]]
-for profile in sys.argv[2:]:args+=['--trusted-owner-profile',profile]
+for profile in sys.argv[3:]:args+=['--trusted-owner-profile',profile]
 p=subprocess.Popen(args,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,start_new_session=True)
 pending=b'';seq=0
 meta={'io.modelcontextprotocol/protocolVersion':'2026-07-28','io.modelcontextprotocol/clientCapabilities':{},'io.modelcontextprotocol/clientInfo':{'name':'cwd-fixture','version':'1'}}
@@ -64,11 +86,16 @@ try:
  healthy=next(row for row in rows if row['instance_ref']=='cwd-1')
  assert healthy.get('availability','available')!='unavailable',healthy
  degraded=next(row for row in rows if row['instance_ref']=='cwd-0')
- assert degraded['availability']=='unavailable' and degraded.get('reason'),degraded
+ if serves:assert degraded.get('availability','available')!='unavailable',degraded
+ else:assert degraded['availability']=='unavailable' and degraded.get('reason'),degraded
  result=call('tools/call',{'name':'session_list','arguments':{'instance_ref':'cwd-1','node_ref':'node'}})
  assert not result.get('isError'),result
- result=call('tools/call',{'name':'session_create','arguments':{'instance_ref':'cwd-0','prompt':'must not be sent','request_key':'offline-once'}})
- assert result['isError'] and result['structuredContent']['code']=='owner_adapter_unavailable',result
+ if serves:
+  result=call('tools/call',{'name':'session_list','arguments':{'instance_ref':'cwd-0','node_ref':'node'}})
+  assert not result.get('isError'),result
+ else:
+  result=call('tools/call',{'name':'session_create','arguments':{'instance_ref':'cwd-0','prompt':'must not be sent','request_key':'offline-once'}})
+  assert result['isError'] and result['structuredContent']['code']=='owner_adapter_unavailable',result
 finally:
  try:os.killpg(p.pid,signal.SIGKILL)
  except ProcessLookupError:pass
@@ -77,7 +104,8 @@ finally:
 # default policy is skipped before the cwd check, so the warning is absent.
 if os.geteuid()!=0 and os.getegid()!=0:
  err=p.stderr.read().decode()
- assert 'owner native exec unavailable instance=cwd-0 cause=exec_invalid_cwd' in err,err
+ if serves:assert 'owner workspace was missing, created again instance=cwd-0' in err,err
+ else:assert 'owner native exec unavailable instance=cwd-0 cause=exec_invalid_cwd' in err,err
 "#).unwrap();
     let binary = std::env::var_os("HERDER_V1_CANDIDATE_BINARY")
         .unwrap_or_else(|| env!("CARGO_BIN_EXE_herder_native_stdio").into());
@@ -85,6 +113,7 @@ if os.geteuid()!=0 and os.getegid()!=0:
         .env_remove("CODEX_THREAD_ID")
         .arg(driver)
         .arg(binary)
+        .arg(serves.to_string())
         .args(fixtures.iter().map(|f| &f.profile))
         .output()
         .unwrap();

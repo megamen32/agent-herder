@@ -1,5 +1,6 @@
 //! Strict v1 tool catalog and typed input dispatch. No operation is executed here.
 use crate::domain::attachment::InlineAttachment;
+use crate::domain::extension_change::{ExtensionAction, McpServer};
 use crate::domain::extensions::ExtensionKind;
 use crate::domain::resource::{Attachment, ResourceKind, ResourceRef, ResourceScope};
 use schemars::JsonSchema;

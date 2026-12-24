@@ -15,8 +15,8 @@ pub(crate) fn declarations(name: &str) -> Value {
         CREATE_MODEL_OWNER => {
             json!({"modelAtCreate":true,"noticeHold":true,"callbackAlias":"openchamber","idleContinuation":true,
                 "extensions":{
-                    "mcp":{"scopes":["global","project"],"transports":["stdio","http"],"actions":["list"]},
-                    "skill":{"scopes":["global","project"],"actions":["list"]}}})
+                    "mcp":{"scopes":["global","project"],"transports":["stdio","http"],"actions":["list","add","remove","enable","disable"]},
+                    "skill":{"scopes":["global","project"],"actions":["list","add","remove"]}}})
         }
         "claude" => json!({"cloudParentHost":"claude-web"}),
         "chatgpt" => json!({"singleTurn":true,"sendDiagnostics":true,"foreignDraftWarnings":true,"genUiHandoff":true}),

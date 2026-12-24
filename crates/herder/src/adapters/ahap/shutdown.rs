@@ -13,7 +13,7 @@ impl AhapClient {
             .process_group
             .ok_or_else(|| io::Error::other("unknown AHAP group"))?;
         // EOF lets the adapter reap native children before the group is checked.
-        state.writer = std::sync::mpsc::sync_channel(0).0;
+        state.writer = std::sync::mpsc::channel().0;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         loop {
             if state.child.try_wait()?.is_some() {

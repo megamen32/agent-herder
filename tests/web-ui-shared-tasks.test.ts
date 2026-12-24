@@ -21,6 +21,12 @@ describe("shared tasks", () => {
     expect(whoText(task({ assignee: "dot" }))).toBe("Предложено dot");
     expect(whoText(task({ assignee: "dot", state: "active" }))).toBe("dot");
   });
+  it("keeps put-off work apart from what nobody took", () => {
+    const later = task({ assignee: "dot", standing: "later", due: "2026-12-25T06:00:00Z" });
+    expect(groupTasks([later, task({ standing: "free" })]).map((entry) => entry.group)).toEqual(["Никто не взял", "Отложено"]);
+    expect(whoText(later)).toBe("Отложил dot");
+    expect(render([later])).toContain("Не раньше");
+  });
   it("shows the item, who has it, the reason and unread topics", () => {
     const html = render([task({ state: "active", assignee: "dot", area: "UserIO", note: "Мост найден", left: 2 })], ["game"]);
     for (const text of ["Не звонит", "dot", "UserIO", "Мост найден", "Осталось пунктов: 2", "Не прочитать темы: game"]) expect(html).toContain(text);

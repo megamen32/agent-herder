@@ -259,6 +259,13 @@ methods![
         ListExtensions, Vec<Extension>
     ),
     (
+        "applyExtension",
+        "ahap_apply_extension",
+        Optional,
+        Mutation,
+        ApplyExtension, ExtensionReceipt
+    ),
+    (
         "invalidateHistory",
         "ahap_invalidate_history",
         Optional,

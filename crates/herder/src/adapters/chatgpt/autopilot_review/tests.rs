@@ -177,3 +177,30 @@ fn only_a_shown_message_is_the_owners() {
         assert_eq!(is_owner_message(id, count), expected, "{id} {count}");
     }
 }
+
+/// A question that is too long loses its oldest corrections first, then the middle of the result, and the goal last.
+#[test]
+fn a_long_context_fits_one_question() {
+    let data = |text: &str| -> serde_json::Value { serde_json::from_str(text.rsplit_once('\n').unwrap().1).unwrap() };
+    let goal = "Условие задачи. ".repeat(190);
+    let corrections: Vec<String> = (1..=10).map(|n| format!("{n}: {}", "Покажи diff. ".repeat(110))).collect();
+    let corrections: Vec<&str> = corrections.iter().map(String::as_str).collect();
+    let log = format!("НАЧАЛО {} ИТОГ: 5 failed", "строка журнала\n".repeat(3_000));
+
+    let review = review_context(Some(&goal), Some("короткий"), &corrections, None, &[], 8, None, None);
+    let shown = data(&review)["sent_corrections"].as_array().unwrap().len();
+    assert!(units(&review) <= QUESTION_UNITS && (1..10).contains(&shown), "{} {shown}", units(&review));
+    assert_eq!(data(&review)["sent_corrections"][shown - 1], corrections[9]);
+    assert_eq!(data(&review)["goal"], goal);
+
+    let review = review_context(Some(&goal), Some(&log), &corrections, None, &[], 8, None, None);
+    assert!(units(&review) <= QUESTION_UNITS, "{}", units(&review));
+    let result = data(&review)["executor_model_result"].as_str().unwrap().to_owned();
+    assert!(result.starts_with("НАЧАЛО") && result.ends_with("ИТОГ: 5 failed") && result.contains("пропущено"));
+    assert_eq!(data(&review)["goal"], goal);
+
+    let owner = vec!["да ".repeat(5_000); 3];
+    let review = review_context(Some(&goal.repeat(5)), Some(&log), &corrections, Some(&log), &owner, 8, None, None);
+    assert!(units(&review) <= QUESTION_UNITS, "{}", units(&review));
+    assert_eq!(data(&review)["owner_messages"].as_array().unwrap().len(), 3, "the ids of the owner's messages stay");
+}
