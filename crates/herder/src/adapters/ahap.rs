@@ -70,7 +70,7 @@ struct State {
     child: Child,
     #[cfg(unix)]
     process_group: Option<i32>,
-    writer: mpsc::SyncSender<(Vec<u8>, mpsc::SyncSender<Result<(), ()>>)>,
+    writer: mpsc::Sender<(Vec<u8>, mpsc::SyncSender<Result<(), ()>>)>,
     rx: Receiver<Result<Value, FrameError>>,
     side: std::sync::Arc<Side>,
     next_id: u64,
@@ -223,7 +223,7 @@ fn rpc(
         return Err(AhapError::BeforeSend);
     }
     let (ack, ack_rx) = mpsc::sync_channel(1);
-    if s.writer.try_send((data, ack)).is_err() {
+    if s.writer.send((data, ack)).is_err() {
         s.usable = false;
         return Err(AhapError::BeforeSend);
     }
@@ -385,7 +385,10 @@ impl AhapClient {
         let input = child.stdin.take().ok_or(AhapError::BeforeSend)?;
         let out = child.stdout.take().ok_or(AhapError::BeforeSend)?;
         let (tx, rx) = mpsc::sync_channel(32);
-        let (writer, write_rx) = mpsc::sync_channel(1);
+        // Side reads and the connection's own call share this queue. It has no bound on purpose: a full one refused a read
+        // that merely came at the same moment, and made the connection unusable for a call. Every sender waits for its own
+        // acknowledgement within its deadline, so there is at most one entry per waiting caller.
+        let (writer, write_rx) = mpsc::channel();
         let side = Side::new(writer.clone());
         let pump_side = side.clone();
         thread::spawn(move || frames(out, tx, pump_side));

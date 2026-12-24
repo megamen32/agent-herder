@@ -471,3 +471,26 @@ fn a_read_overtakes_a_long_call_only_for_a_runner_that_can_answer_it() {
         assert!(client.call("getSessionMessages", json!({"id":"s"})).is_ok());
     }
 }
+
+/// Reads that start in the same moment (the recovery scan and a caller's own read) share one pipe to the runner. The pipe
+/// being busy for a moment is no refusal: every read waits for its turn within its own deadline.
+#[test]
+fn reads_that_start_together_all_reach_the_runner() {
+    let (_fixture, client) = fixture(&CONCURRENT.replace("CONC", "True"), Duration::from_secs(10));
+    let gate = std::sync::Barrier::new(8);
+    let failures: Vec<String> = thread::scope(|scope| {
+        let readers: Vec<_> = (0..8)
+            .map(|_| {
+                scope.spawn(|| {
+                    gate.wait();
+                    (0..50)
+                        .filter_map(|_| client.call("getSessionMessages", json!({"id":"s"})).err())
+                        .map(|error| format!("{error:?}"))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        readers.into_iter().flat_map(|reader| reader.join().unwrap()).collect()
+    });
+    assert!(failures.is_empty(), "{} of 400 reads refused, first: {:?}", failures.len(), failures.first());
+}

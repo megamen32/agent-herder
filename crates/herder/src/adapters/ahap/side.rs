@@ -25,7 +25,7 @@ pub(super) fn overtakes(method: &str) -> bool {
     matches!(method, "listSessions" | "getSession" | "getSessionMessages" | "watchdogObserve")
 }
 
-type Writer = mpsc::SyncSender<(Vec<u8>, mpsc::SyncSender<Result<(), ()>>)>;
+type Writer = mpsc::Sender<(Vec<u8>, mpsc::SyncSender<Result<(), ()>>)>;
 
 pub(super) struct Side {
     writer: Writer,
@@ -69,7 +69,7 @@ impl Side {
     fn exchange(&self, data: Vec<u8>, answered: &mpsc::Receiver<Value>, deadline: Instant) -> Result<Value, AhapError> {
         let unavailable = || AhapError::Read(ReadFailure::Unavailable);
         let (ack, acked) = mpsc::sync_channel(1);
-        self.writer.try_send((data, ack)).map_err(|_| unavailable())?;
+        self.writer.send((data, ack)).map_err(|_| unavailable())?;
         match acked.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(Ok(())) => (),
             Err(mpsc::RecvTimeoutError::Timeout) => return Err(AhapError::Read(ReadFailure::RpcTimeout)),
