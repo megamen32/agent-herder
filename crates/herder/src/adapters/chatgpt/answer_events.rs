@@ -208,7 +208,8 @@ pub fn accepted_prompt(items: &[Value], chat: &str, text: &str, clicked_ms: u64)
         chunks: BTreeMap<usize, String>,
     }
     let mut groups: Vec<(String, Group)> = Vec::new();
-    for event in items.iter().filter(|event| event["name"] == "prompt" && chat_of(event) == Some(chat)) {
+    // A prompt of a request that failed is no proof of delivery: the site may never have got it.
+    for event in items.iter().filter(|event| event["name"] == "prompt" && chat_of(event) == Some(chat) && event["data"]["unconfirmed"] != true) {
         let data = &event["data"];
         let (Some(id), Some(part), Some(parts), Some(piece)) =
             (data["messageId"].as_str(), data["part"].as_u64(), data["parts"].as_u64(), data["text"].as_str())
@@ -559,6 +560,7 @@ mod tests {
             ("another chat", vec![{ let mut e = named(100_500, "u2", "second prompt"); e["data"]["conversationId"] = json!(OTHER); e }], None),
             ("the newest of two with that text", vec![named(100_100, "u2", "second prompt"), named(100_900, "u3", "second prompt")], Some("u3")),
             ("a piece missing", vec![json!({"name": "prompt", "ts": 100_500, "data": {"conversationId": CHAT, "messageId": "u2", "part": 2, "parts": 2, "text": "prompt"}})], None),
+            ("the request failed", vec![{ let mut e = named(100_500, "u2", "second prompt"); e["data"]["unconfirmed"] = json!(true); e }], None),
             ("nothing", vec![], None),
         ] {
             assert_eq!(accepted_prompt(&items, CHAT, "second prompt", click).as_deref(), expected, "{name}");

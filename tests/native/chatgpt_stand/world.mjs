@@ -4,6 +4,7 @@
 // Usage: node world.mjs <state dir>. Flag files in the state dir: drop-events (the end of a turn is lost),
 // drop-start (the start of a turn is lost: the chat and the prompt),
 // net-error (the next page of the site does not load, once: Chrome shows its own error page),
+// lost-reply (the site takes the question and answers it, but the page's request fails: Failed to fetch),
 // drop-notice (and the bridge says that it dropped events),
 // stale (the page's query cache no longer gets new turns), cut / cut-half (the site cuts the stream of an answer after
 // its last line or in the middle, and nothing names the end of the turn), busy (tab ids another program holds). stdin: {"tab":103,"js":"..."} evaluates in a tab,
@@ -100,7 +101,10 @@ function pageMain(initial, sidebar, account) {
     event.preventDefault(); if (send.disabled) return;
     const text = typed(), id = crypto.randomUUID();
     blank(); controls(); append("user", id, text); running(true);
-    const response = await window.fetch("/backend-api/f/conversation", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ action: "next", ...(chatId() ? { conversation_id: chatId() } : {}), messages: [{ id, author: { role: "user" }, content: { content_type: "text", parts: [text] } }] }) });
+    // Like the site after a failed request: the page shows the answer it gets another way, its data do not get the turn.
+    const lost = async () => { const answer = await (await fetch("/fixture/answer/" + chatId())).json(); append("assistant", answer.id, answer.text); running(false); };
+    const response = await window.fetch("/backend-api/f/conversation", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ action: "next", ...(chatId() ? { conversation_id: chatId() } : {}), messages: [{ id, author: { role: "user" }, content: { content_type: "text", parts: [text] } }] }) }).catch(() => null);
+    if (!response) return lost();
     // A stream the site cut is read as far as it came.
     let body = ""; try { for await (const part of response.body.pipeThrough(new TextDecoderStream())) body += part; } catch {}
     const chat = /"conversation_id":"([^"]+)"/.exec(body)[1];
@@ -118,10 +122,13 @@ function render(id) {
   <button type="button" data-stop data-testid="stop-button" aria-label="Stop generating" hidden>Stop</button></form><script>(${pageMain})(...${args})</script></html>`;
 }
 const requests = {};
+// A reply Chrome refuses (it repeats a dropped connection by itself).
+const BROKEN = "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n";
 async function serve(q, s) {
   const { pathname: p } = new URL(q.url, "https://chatgpt.com"); requests[p.replace(/[0-9a-f-]{36}/, ":id")] = (requests[p.replace(/[0-9a-f-]{36}/, ":id")] ?? 0) + 1;
   const json = (b, c = 200) => s.writeHead(c, { "content-type": "application/json", "cache-control": "no-store" }).end(JSON.stringify(b));
-  if (q.method === "GET" && (p === "/" || p.startsWith("/c/"))) { if (flag("net-error")) { rmSync(join(dir, "net-error"), { force: true }); log("net-error", { p }); return q.socket.end("HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n"); /* Chrome repeats a dropped connection by itself */ } log("document", { p }); return s.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" }).end(render(p === "/" ? null : p.slice(3))); }
+  if (q.method === "GET" && (p === "/" || p.startsWith("/c/"))) { if (flag("net-error")) { rmSync(join(dir, "net-error"), { force: true }); log("net-error", { p }); return q.socket.end(BROKEN); } log("document", { p }); return s.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" }).end(render(p === "/" ? null : p.slice(3))); }
+  if (p.startsWith("/fixture/answer/")) return json(chats.get(p.slice(16)).at(-1));
   if (p === "/chat") return s.writeHead(302, { location: "/" }).end();
   if (p === "/favicon.ico") return s.writeHead(204).end();
   if (p === "/api/auth/session") { log("own-request", { p }); return json({ account: { id: account }, user: { id: user }, accessToken: "local" }); }
@@ -136,6 +143,10 @@ async function serve(q, s) {
     const answer = { id: randomUUID(), text: reply(text) };
     log("send", { chat: id, message: m.id, answer: answer.id, text: text.slice(0, 90), reply: answer.text.slice(0, 90) });
     chats.get(id).push({ id: m.id, role: "user", text, time: Date.now() / 1000 });
+    if (flag("lost-reply")) {
+      chats.get(id).push({ id: answer.id, role: "assistant", text: answer.text, time: Date.now() / 1000 });
+      return q.socket.end(BROKEN);
+    }
     s.writeHead(200, { "content-type": "text/event-stream" });
     const line = d => s.write("data: " + (typeof d === "string" ? d : JSON.stringify(d)) + "\n\n");
     line({ type: "resume_conversation_token", conversation_id: id });

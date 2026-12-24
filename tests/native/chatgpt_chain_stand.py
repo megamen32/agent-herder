@@ -5,10 +5,11 @@ A chat asks for three steps, one per answer. The autopilot finds it, asks the su
 (two more chats), sends «продолжай» and reports to the parent chat once. The minute sweep is real, so a run
 takes about ten minutes: this is a manual run before a rollout, not a CI job.
 
-    chatgpt_chain_stand.py --bin-dir <dir> --output <fresh dir> [--drop-events N] [--drop-start N] [--stale N] [--cut N] [--busy N:SECONDS] [--close-work N] [--net-error N] [--full]
+    chatgpt_chain_stand.py --bin-dir <dir> --output <fresh dir> [--drop-events N] [--drop-start N] [--stale N] [--cut N] [--lost-reply N] [--busy N:SECONDS] [--close-work N] [--net-error N] [--full]
 
 N is the number of messages sent so far when the fault starts: the page script goes silent (--drop-events)
-or loses the start of every turn (--drop-start), the page's query cache stops (--stale), the site cuts the answer streams (--cut), or another program holds every tab for SECONDS (--busy).
+or loses the start of every turn (--drop-start), the page's query cache stops (--stale), the site cuts the answer streams (--cut),
+the page's requests fail although the site answers them (--lost-reply), or another program holds every tab for SECONDS (--busy).
 --close-work closes the tab of the working chat once, --net-error closes the tab of
 the summarizer and makes the next page load fail once. --full starts the
 chain in a browser with as many tabs as herder allows, where only the working
@@ -138,6 +139,8 @@ def faults(args, world, sent, held, worker):
         world.flag("stale")
     if args.cut is not None and sent >= args.cut:
         world.flag("cut")
+    if args.lost_reply is not None and sent >= args.lost_reply:
+        world.flag("lost-reply")
     if args.busy and sent >= int(args.busy.split(":")[0]):
         held.setdefault("since", time.monotonic())
         over = time.monotonic() - held["since"] > float(args.busy.split(":")[1])
@@ -208,6 +211,7 @@ def main():
     parser.add_argument("--drop-start", type=int)
     parser.add_argument("--stale", type=int)
     parser.add_argument("--cut", type=int)
+    parser.add_argument("--lost-reply", type=int)
     parser.add_argument("--busy", metavar="N:SECONDS")
     parser.add_argument("--close-work", type=int)
     parser.add_argument("--net-error", type=int)

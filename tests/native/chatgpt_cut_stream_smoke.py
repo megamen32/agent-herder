@@ -5,7 +5,8 @@ Live 24.12, the summarizer of the autopilot: the stream brought the whole answer
 the page's socket named no end of the turn, and the page's data never got the turn. herder had the answer in its
 events and waited for it until the run timed out. A stream cut in the middle leaves only the page: loaded again,
 it shows the rest. Several turns that only the stream brought are all in the chat: the page's old copy with the last
-turn alone hid the one between, and the autopilot, which had stopped there, gave the run up as failed.
+turn alone hid the one between, and the autopilot, which had stopped there, gave the run up as failed. A request that
+failed after the site had taken the question has no stream at all: the script must still name the turn.
 """
 import sys
 
@@ -48,6 +49,11 @@ def run(stack, bins, root):
     world.flag("cut")
     world.flag("cut-half")
     exact(ask(world, rpc, session, "Вопрос с обрывом посередине", 60), 1, "pages loaded for an answer the stream lost")
+    # The request itself failed after the site had taken the question (live 24.12, "Failed to fetch"): no line of a stream.
+    world.flag("cut-half", on=False)
+    world.flag("cut", on=False)
+    world.flag("lost-reply")
+    exact(ask(world, rpc, session, "Вопрос с оборванным запросом", 60), 1, "pages loaded for an answer without a stream")
     return {"chat": world.rows("send")[0]["chat"]}
 
 
