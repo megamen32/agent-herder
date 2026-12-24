@@ -29,6 +29,10 @@ class FixturePreparation(unittest.TestCase):
             rule = personal['config']['providerConfigRules']['providerRules'][0]
             self.assertEqual(rule['config']['api']['baseUrl'], 'http://127.0.0.1:1234/v1')
             self.assertEqual(rule['providerId'], 'fixture')
+            # ZCode 4.1.2 does not start without a private credential secret of its own home.
+            secret = home / '.zcode/v2/credential-secret'
+            self.assertEqual(secret.stat().st_mode & 0o777, 0o600)
+            self.assertTrue(32 <= secret.stat().st_size <= 4096)
 
     def test_refuses_non_loopback_model(self):
         with tempfile.TemporaryDirectory() as tmp:

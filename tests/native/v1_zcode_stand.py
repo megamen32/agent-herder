@@ -83,6 +83,9 @@ def prepare_official_fixture(home, official_entry, model_url):
     config = home / '.zcode/v2'
     config.mkdir(mode=0o700, parents=True)
     (config / 'provider_config.json').write_text(json.dumps(personal))
+    secret = os.open(config / 'credential-secret', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(secret, 'w') as out:
+        out.write(os.urandom(32).hex())
     return entry
 
 
