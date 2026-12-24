@@ -150,6 +150,10 @@ pub(super) fn scan(
                 polled_index += 1;
                 read_backoff::in_turn(index, polled_total, window_start, read_backoff::PASS_BUDGET)
             };
+            // After a restart the pauses are gone: a child whose callback for its turn is already recorded starts settled.
+            if read_backoff::polled(child_owner) && read_backoff::starts_settled(None, completion_recorded(child_owner, &tracked_child)) && !read_backoff::has_entry(&key) {
+                read_backoff::settle(&key, read_backoff::Read::Settled, now());
+            }
             let backed_off = read_backoff::polled(child_owner) && (!in_turn || !read_backoff::is_due(&key, now(), || read_store(&child_owner.policy).ok().and_then(|db| read_backoff::last_send_ms(&db, &policy.principal.0, &tracked_child.reference))));
             let selected_child = included && !backed_off && read_backoff::pass_has_room(full_reads) && (!matches!(kind, ScanKind::InputPolling) || tracked_child.completion.is_some())
                 && (child_owner.callback_control.is_none() || selected.remove(&key));
@@ -204,7 +208,7 @@ pub(super) fn scan(
                     );
                     if read_backoff::polled(child_owner) {
                         let recorded: Vec<bool> = observation.as_ref().map(|seen| seen.turns.iter().map(|turn| callback_recorded(child_owner, &reference, &turn.turn_id)).collect()).unwrap_or_default();
-                        read_backoff::settle(&key, read_backoff::read_kind(observation.is_ok(), &recorded), now());
+                        read_backoff::settle(&key, read_backoff::read_kind(observation.is_ok(), completion.is_some(), &recorded), now());
                     }
                     if let (Some(stamp), Ok(observed)) = (stamp, &observation) {
                         seen.insert(key.clone(), callback_stamp(previous, stamp, observed.index_enrichment));
@@ -272,4 +276,9 @@ pub(super) fn scan(
         }
     }
     (tracked, full_reads)
+}
+
+/// Whether the callback registered for this child's turn is recorded in the outbox already.
+fn completion_recorded(owner: &BoundOwner, child: &TrackedChild) -> bool {
+    child.completion.as_ref().is_some_and(|callback| callback_recorded(owner, &child.reference, &callback.turn_id))
 }
