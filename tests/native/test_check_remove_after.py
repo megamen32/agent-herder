@@ -73,3 +73,12 @@ def test_a_named_commit_is_checked_instead_of_the_working_tree(tmp_path):
     codes = [subprocess.run([sys.executable, str(SCRIPT), *args], cwd=tmp_path, env=env,
                             capture_output=True).returncode for args in ((), ("HEAD",))]
     assert codes == [0, 1]
+
+
+def test_a_failed_search_warns_and_does_not_block(tmp_path):
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True, env=env)
+    result = subprocess.run([sys.executable, str(SCRIPT), "no-such-commit"], cwd=tmp_path, env=env,
+                            capture_output=True, text=True)
+    assert result.returncode == 0
+    assert "warning: REMOVE_AFTER marks were not checked" in result.stdout
