@@ -279,9 +279,8 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
             let mut refreshed = 0usize;
             let mut partial_snapshot = false;
             let mut failures = Vec::new();
-            let refresh_start = std::time::Instant::now();
-            let in_time = |(tried, _): &(usize, _)| may_refresh(*tried, refresh_start.elapsed());
-            for (_, (session, address)) in allowed_rows.iter().enumerate().take_while(in_time) {
+            let turn = RefreshTurn::new(&policy.db, &instance.instance_id, allowed_rows.len());
+            for (session, address) in turn.map(|n| allowed_rows[n]) {
                 // Recheck before each exact read, even though enumeration already
                 // authorized this immutable binding. No discovery ID is granted.
                 let outcome = (|| {
