@@ -4,13 +4,14 @@
 
 use super::model::{Answer, Channel, Edit, Entry, Kind, MAX_TEXT_BYTES, Member, Post, Target};
 use super::tag::Tag;
+use super::task::check_areas;
 use super::parse::render_entry;
 use sha2::{Digest, Sha256};
 
 pub type Code = &'static str;
 
-/// What one channel transaction wants written: at most one line, plus the
-/// caller's result.
+/// What one channel transaction wants written: one line, or a few joined
+/// by newlines, plus the caller's result.
 pub struct Outcome<R> {
     pub line: Option<String>,
     pub result: R,
@@ -207,10 +208,12 @@ pub fn decide_join(channel: &Channel, member: Member) -> Result<JoinDecision, Co
     {
         return Err("invalid_session");
     }
+    check_areas(member.areas.as_deref().unwrap_or_default())?;
     let current = channel.members.get(&member.from);
     let changes = current.is_none_or(|known| {
         (member.about.is_some() && member.about != known.about)
             || (member.session.is_some() && member.session != known.session)
+            || (member.areas.is_some() && member.areas != known.areas)
     });
     Ok(if changes {
         JoinDecision::Append(render_entry(&Entry::Join(member)))

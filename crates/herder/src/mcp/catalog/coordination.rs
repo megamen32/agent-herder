@@ -251,8 +251,13 @@ pub(super) struct MailboxRead {
     /// Only letters with these tags, read or not: important, question, plan,
     /// report, log. Opens the reports and logs that an answer counts in `folded`.
     tags: Option<Vec<String>>,
-    /// Show reports and logs in full as well.
+    /// Show every letter in full, reports and logs as well.
     all: Option<bool>,
+    /// Short reading: only important letters and those for you; the rest is
+    /// counted in `folded`.
+    mine: Option<bool>,
+    /// Show the instructions and the member list again; a first read has them.
+    help: Option<bool>,
 }
 #[derive(JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -292,6 +297,10 @@ pub(super) struct MailboxJoin {
     /// notice there when a letter names you in `to` or answers yours. Empty
     /// string stops the notices.
     session: Option<String>,
+    /// Parts of the project you take: new shared items (`goal_set`) of these
+    /// areas come to you as letters. `*`: whatever nobody else declared. The
+    /// whole list; empty stops it.
+    areas: Option<Vec<String>>,
 }
 #[derive(JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -327,11 +336,24 @@ pub(super) struct GoalSet {
     todos: Option<Vec<GoalTodo>>,
     /// Your herder session_ref, if you know it.
     session: Option<String>,
+    /// Changes the shared item with this id instead of your own goal. A new id
+    /// with `text` files a new item; without an id, `state: open` files one.
+    id: Option<String>,
+    /// Shared item: the part of the project it belongs to, e.g. `UserIO`.
+    area: Option<String>,
+    /// Shared item: hand it to this member. Empty string: to nobody.
+    assignee: Option<String>,
+    /// Shared item: it waits for a decision or action of the owner; say in note
+    /// which one.
+    needs_owner: Option<bool>,
 }
 #[derive(JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[allow(dead_code)]
 pub(super) enum GoalStateArg {
+    /// Shared items only: nobody works on it.
+    Open,
+    /// With an id: you take the item.
     Active,
     Blocked,
     Done,

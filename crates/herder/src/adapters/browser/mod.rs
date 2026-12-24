@@ -7,6 +7,8 @@ mod extension;
 mod refusal;
 pub use refusal::Refusal;
 #[cfg(unix)]
+pub(in crate::adapters::browser) mod idle_tabs;
+#[cfg(unix)]
 mod tab_capacity;
 mod tab_choice;
 #[cfg(unix)]

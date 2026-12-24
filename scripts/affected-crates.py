@@ -11,7 +11,7 @@ from pathlib import Path
 
 CRATES = "crates"
 # Files that affect every crate when they change.
-GLOBAL = ("rust-toolchain.toml", ".cargo/")
+GLOBAL = ("rust-toolchain.toml", ".cargo/", ".github/workflows/fleet-session.yml")
 
 
 def parse_path_deps(cargo_toml: str) -> set:

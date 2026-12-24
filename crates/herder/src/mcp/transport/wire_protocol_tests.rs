@@ -307,6 +307,16 @@ async fn legacy_initialize_handshake_negotiates_a_revision_and_serves_without_in
         .all(|name| names.contains(name)),
         "{listing}"
     );
+    let hints = |name: &str| {
+        let tools = listing["result"]["tools"].as_array().unwrap();
+        tools.iter().find(|tool| tool["name"] == name).unwrap()["annotations"].clone()
+    };
+    // Codex that cannot ask for approval refuses a write without these hints.
+    assert_eq!(
+        hints("mailbox_post"),
+        json!({"readOnlyHint":false,"destructiveHint":false,"openWorldHint":false})
+    );
+    assert_eq!(hints("deliver_message"), json!({"readOnlyHint":false}));
     let call = json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"discover_nodes","arguments":{}}});
     let response = wire_exchange(&mut write, &mut lines, &call).await;
     assert_eq!(

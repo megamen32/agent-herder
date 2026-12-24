@@ -1,5 +1,6 @@
 use super::goal::{check_goal_line, next_goal};
 use super::memory::{check_memory_line, next_memory};
+use super::task::{check_areas, check_task_line, next_task, task_key};
 use super::model::{Channel, Entry, Kind, MAX_TEXT_BYTES, Member, Post, Question};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -40,8 +41,11 @@ pub fn parse_line(line: &str) -> Parsed {
                 && !post.text.is_empty()
                 && post.text.len() <= MAX_TEXT_BYTES
         }
-        Entry::Join(Member { from, .. })
-        | Entry::Read { from, .. }
+        Entry::Join(member) => {
+            !member.from.trim().is_empty()
+                && check_areas(member.areas.as_deref().unwrap_or_default()).is_ok()
+        }
+        Entry::Read { from, .. }
         | Entry::Wake { from, .. }
         | Entry::Edit(super::model::Edit { from, .. })
         | Entry::Delete(super::model::Target { from, .. })
@@ -50,6 +54,7 @@ pub fn parse_line(line: &str) -> Parsed {
             !answer.from.trim().is_empty() && answer.text.len() <= MAX_TEXT_BYTES
         }
         Entry::Goal(goal) => check_goal_line(goal).is_ok(),
+        Entry::Task(task) => check_task_line(task).is_ok(),
         Entry::Memory(memory) => {
             if memory.id.is_empty() {
                 memory.id = line_id(trimmed);
@@ -201,6 +206,13 @@ fn apply(channel: &mut Channel, entry: Entry) -> bool {
                 });
             channel.goals.insert(from, goal);
         }
+        Entry::Task(line) => {
+            let key = task_key(&line.id);
+            let Some(task) = next_task(channel.tasks.get(&key), line) else {
+                return false;
+            };
+            channel.tasks.insert(key, task);
+        }
         Entry::Join(member) => {
             let slot = channel
                 .members
@@ -211,6 +223,7 @@ fn apply(channel: &mut Channel, entry: Entry) -> bool {
                 });
             slot.about = member.about.or(slot.about.take());
             slot.session = member.session.or(slot.session.take());
+            slot.areas = member.areas.or(slot.areas.take());
             slot.at = slot.at.take().or(member.at);
             slot.via = slot.via.take().or(member.via);
         }

@@ -26,8 +26,10 @@ pub(super) fn after(entry: Option<(u32, u64)>, ok: bool, now: u64) -> Option<(u3
 /// What one read of a polled child showed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Read {
-    /// The read failed.
+    /// The read failed and something waits for the chat: look again after a growing pause.
     Failed,
+    /// The read failed and nothing waits for the chat (no callback registered): there is no hurry to try again.
+    Hopeless,
     /// A turn is running, or a finished turn is not recorded yet: look again soon.
     Active,
     /// Every finished turn it shows is recorded already: nothing waits for this chat.
@@ -39,19 +41,27 @@ pub(super) enum Read {
 /// reads per two seconds kept the serial runner busy and opened a tab for each).
 pub(super) const SETTLED_FAILURES: u32 = 6;
 
-/// Pure: whether a polled child's reads show it settled: it has finished turns and each one is recorded.
-pub(super) fn read_kind(ok: bool, turns_recorded: &[bool]) -> Read {
+/// Pure: what a read of a polled child showed. `waited`: a callback is registered for the child's turn.
+pub(super) fn read_kind(ok: bool, waited: bool, turns_recorded: &[bool]) -> Read {
     match (ok, turns_recorded.is_empty() || turns_recorded.iter().any(|recorded| !recorded)) {
+        (false, _) if !waited => Read::Hopeless,
         (false, _) => Read::Failed,
         (true, true) => Read::Active,
         (true, false) => Read::Settled,
     }
 }
 
+/// Pure: a child whose callback for its turn is recorded needs no read at the start (the book is empty after a restart):
+/// it begins as settled instead of being read once to find that out.
+pub(super) fn starts_settled(entry: Option<(u32, u64)>, waited_turn_recorded: bool) -> bool {
+    entry.is_none() && waited_turn_recorded
+}
+
 /// Pure: the entry after one more read.
 pub(super) fn after_read(entry: Option<(u32, u64)>, read: Read, now: u64) -> Option<(u32, u64)> {
     match read {
         Read::Failed => after(entry, false, now),
+        Read::Hopeless => Some((SETTLED_FAILURES, now)),
         Read::Active => None,
         Read::Settled => Some((SETTLED_FAILURES, now)),
     }
@@ -104,6 +114,10 @@ pub(super) fn due_or_sent(entry: Option<(u32, u64)>, now: u64, sent_ms: impl FnO
     due(entry, now) || entry.is_some_and(|(_, at)| sent_ms().is_some_and(|sent| sent > at))
 }
 
+pub(super) fn has_entry(key: &RegistrationKey) -> bool {
+    book().lock().is_ok_and(|book| book.contains_key(key))
+}
+
 pub(super) fn is_due(key: &RegistrationKey, now: u64, sent_ms: impl FnOnce() -> Option<u64>) -> bool {
     let entry = book().lock().ok().and_then(|book| book.get(key).copied());
     due_or_sent(entry, now, sent_ms)
@@ -136,10 +150,13 @@ mod tests {
 
     #[test]
     fn table_a_settled_chat_is_read_about_every_sixteen_minutes_and_an_active_one_at_once() {
-        assert_eq!(read_kind(false, &[true]), Read::Failed);
-        assert_eq!(read_kind(true, &[]), Read::Active, "a running turn shows no finished turn");
-        assert_eq!(read_kind(true, &[true, false]), Read::Active, "a finished turn that is not recorded yet");
-        assert_eq!(read_kind(true, &[true]), Read::Settled);
+        assert_eq!(read_kind(false, true, &[true]), Read::Failed);
+        assert_eq!(read_kind(true, true, &[]), Read::Active, "a running turn shows no finished turn");
+        assert_eq!(read_kind(true, true, &[true, false]), Read::Active, "a finished turn that is not recorded yet");
+        assert_eq!(read_kind(true, true, &[true]), Read::Settled);
+        assert_eq!(read_kind(false, false, &[]), Read::Hopeless, "nothing waits for the chat and it cannot be read");
+        assert_eq!(after_read(None, Read::Hopeless, 7), Some((SETTLED_FAILURES, 7)), "a pause of sixteen minutes at the first failure");
+        assert!(starts_settled(None, true) && !starts_settled(None, false) && !starts_settled(Some((1, 0)), true), "after a restart a recorded turn begins settled");
         let settled = after_read(None, Read::Settled, 1_000);
         assert_eq!(settled, Some((SETTLED_FAILURES, 1_000)));
         assert!(!due(settled, 1_000 + 959_999) && due(settled, 1_000 + 960_000));
@@ -163,7 +180,7 @@ mod tests {
                 if !due_or_sent(book[index], now, || sent(index, now)) { continue; }
                 reads[index].push(now);
                 // The fake chat: finished, its turn recorded.
-                book[index] = after_read(book[index], read_kind(true, &[true]), now);
+                book[index] = after_read(book[index], read_kind(true, true, &[true]), now);
             }
         }
         reads

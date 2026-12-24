@@ -8,6 +8,7 @@ use super::*;
 use chrono::{DateTime, SecondsFormat};
 
 mod target;
+mod shared_tasks;
 mod unfinished;
 
 /// How long one observation of the list status counts as current.
@@ -256,6 +257,7 @@ pub(super) fn routes() -> Router<Panel> {
         .route("/api/sessions/active", get(list_active))
         .route("/api/sessions/activity/goals", get(goals))
         .merge(target::routes())
+        .merge(shared_tasks::routes())
         .merge(unfinished::routes())
 }
 

@@ -252,7 +252,6 @@ TS-адаптер `ZcodeAdapter` и раннер `src/ahap-zcode-runner.ts` уд
 - [ ] AHAP: после гибели раннера его поднимает только чтение, а запись до этого получает `AHAP request not sent` без причины.
 - [ ] `deploy/fleet/process-leases-candidate.py`: `--adapter-update zcode` и `ADAPTER_UPDATES` ещё принимают zcode, но TS-раннера для сборки больше нет (`bundle_adapters` упадёт). Убрать вариант и переписать тест миграции профиля zcode (`process-leases-adapters-test.py`).
 - [ ] `deploy/fleet/build-v1-core.py`: `RUNNERS` ссылается на `ahap-{opencode,browser,codex}-runner.ts`, которых в `src/` нет (уже на main). Сборка без них не проходит. Вне этого PR.
-- [ ] `docs/zcode-workspace-recovery.md` ссылается на `tests/zcode-workspace-lifecycle.test.ts`, которого нет на main. Переписать на Rust-тест или удалить ссылку.
 - [ ] Мёртвый TS (только компиляция, без рантайм-пути от точек входа веб-UI, скриптов, пакетов, deploy): ~90 файлов `src/`, список получен статическим обходом импортов. Включая `src/herder-jobs.ts` (только тесты и типы; ZCode-часть удалена в этом PR), `src/human-stop-store.ts` (формат читает Rust), `src/session-delivery-response.ts`, `src/mesh/*`, `src/autopilot/*`, `src/resume/*`. Удалять отдельными PR после проверки.
 
 # ChatGPT: конец хода без текста ответа (2026-12-24)

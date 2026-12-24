@@ -310,9 +310,9 @@ test('a page that does not name its account still asks the site, as before', asy
 test('a final message with end_turn before the tool calls of its turn is not the end of the turn', async () => {
   const dataset={themeAccountId:'fixture',themeUserId:'user'};
   const location={origin:'https://chatgpt.com',pathname:'/c/abc',href:'https://chatgpt.com/c/abc'};
-  const node=(id,parent,author,extra={})=>({id,parent,message:{id,author:{role:author},content:{content_type:'text',parts:[extra.text??'']},status:'finished_successfully',end_turn:extra.end??null,channel:extra.channel??null,recipient:extra.recipient??'all',create_time:extra.t??1}});
+  const node=(id,parent,author,extra={})=>({id,parent,message:{id,author:{role:author},content:{content_type:'text',parts:[extra.text??'']},status:'finished_successfully',end_turn:extra.end??null,channel:extra.channel??null,recipient:extra.recipient??'all',create_time:extra.t??1,...(extra.sources&&{metadata:{is_merged_message:true,source_message_ids:extra.sources}})}});
   const mapping={
-    u0:node('u0',null,'user',{text:'first prompt'}),f0:node('f0','u0','assistant',{text:'old answer',end:true,channel:'final',t:2}),
+    u0:node('u0',null,'user',{text:'first prompt'}),f0:node('f0','u0','assistant',{text:'old answer',end:true,channel:'final',t:2,sources:['p1','p2']}),
     u1:node('u1','f0','user',{text:'second prompt',t:3}),
     f1:node('f1','u1','assistant',{text:'step one',end:true,channel:'final',t:4}),
     c1:node('c1','f1','assistant',{recipient:'api_tool.call_tool',t:5}),
@@ -332,6 +332,8 @@ test('a final message with end_turn before the tool calls of its turn is not the
     await context.fetch('/backend-api/conversation/abc');
     const result=await native(readJs,{op:'read',id:'abc',gateDenied:true,cachePolicy:{localOnly:false,reuse:15000,maxAge:30000,observeBytes:1048576},scope:createHash('sha256').update('fixture').digest('hex')});
     if(!result.value) throw new Error(JSON.stringify(result));
+    // The site joined two finals of the older turn into one: the reading names the parts.
+    assert.equal(JSON.stringify(result.value.merged),'[{"id":"f0","sources":["p1","p2"]}]');
     return Object.fromEntries(result.value.messages.filter(m=>m.role==='assistant').map(m=>[m.id,m.endTurn]));
   };
   // In the middle of the turn: the tool result is the tip of the branch.

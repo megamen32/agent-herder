@@ -352,6 +352,7 @@ fn topic(
                 limit: PAGE_LETTERS,
                 tags: &tags,
                 all: param(params, "all") == Some("1"),
+                mine: false,
             };
             let view = store
                 .transact(&path, |channel| {

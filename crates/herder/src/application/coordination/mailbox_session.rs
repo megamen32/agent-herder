@@ -2,7 +2,7 @@
 //! name their session in every call are bound without asking; the others are
 //! asked once, and herder never guesses.
 
-use super::channel::Channel;
+use super::channel::{Channel, Post};
 use serde_json::{Value, json};
 
 /// The session to write down for a member, when that changes anything. An empty
@@ -15,6 +15,42 @@ pub fn rebind<'a>(known: Option<&str>, caller: Option<&'a str>, writes: bool) ->
         Some("") => None,
         Some(known) => (writes && known != caller).then_some(caller),
     }
+}
+
+/// The address of a claude.ai room or session however it was written down: a
+/// page link, a bare id or the address itself. Anything else stays as it is.
+pub fn canonical(session: &str) -> String {
+    let from_page = session.starts_with("https://claude.ai/");
+    let mut parts = session.split(['/', '?', '#', '&']).filter(|_| from_page);
+    let id = parts.find_map(cloud_id).or_else(|| cloud_id(session));
+    id.unwrap_or_else(|| session.to_owned())
+}
+
+fn cloud_id(text: &str) -> Option<String> {
+    let known = ["chan_", "session_", "cse_"];
+    let rest = known.iter().find_map(|prefix| text.strip_prefix(prefix))?;
+    let plain = !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphanumeric());
+    let room = text.starts_with("chan_");
+    plain.then(|| format!("claude-web:{}_{rest}", if room { "chan" } else { "session" }))
+}
+
+/// Whom the letter is meant for but does not wake, and why, for its writer.
+pub fn asleep(channel: &Channel, post: &Post) -> Vec<Value> {
+    let answered = post.reply_to.filter(|_| post.to.is_empty());
+    let author = answered.and_then(|seq| channel.posts.iter().find(|known| known.seq == seq));
+    let meant = post.to.iter().chain(author.map(|known| &known.from));
+    meant
+        .filter(|id| **id != post.from)
+        .filter_map(|id| {
+            let why = match channel.members.get(id).map(|member| member.session.as_deref()) {
+                Some(Some("")) => "it switched notices off and sees the letter when it reads the mailbox",
+                Some(Some(_)) => return None,
+                Some(None) => "herder does not know its session; it sees the letter when it reads the mailbox",
+                None => "nobody has used this id in this topic yet; check the spelling",
+            };
+            Some(json!({"id": id, "why": why}))
+        })
+        .collect()
 }
 
 /// Tells the reader or writer whether a letter will wake it, and asks for the
@@ -51,6 +87,38 @@ mod tests {
         assert_eq!(rebind(Some("old"), Some("new"), false), None);
         assert_eq!(rebind(Some("old"), Some("new"), true), Some("new"));
         assert_eq!(rebind(Some("s"), Some("s"), true), None);
+    }
+
+    #[test]
+    fn a_claude_room_is_found_in_whatever_was_written() {
+        let page = "https://claude.ai/duet/chan_01A?pane=tasks&task=ue2";
+        assert_eq!(canonical(page), "claude-web:chan_01A");
+        assert_eq!(canonical("https://claude.ai/code/session_01B"), "claude-web:session_01B");
+        assert_eq!(canonical("cse_01B"), "claude-web:session_01B");
+        for same in ["", "session:46cb", "codex:01a2-7", "claude-web:session_01B", "https://evil/chan_1", "chan_"] {
+            assert_eq!(canonical(same), same);
+        }
+    }
+
+    #[test]
+    fn a_writer_learns_who_sleeps_and_why() {
+        let channel = fold(
+            "{\"type\":\"join\",\"from\":\"on\",\"session\":\"codex:1\"}\n{\"type\":\"join\",\"from\":\"off\",\"session\":\"\"}\n{\"from\":\"plain\",\"text\":\"x\"}\n",
+        );
+        let ids = |to: &[&str], reply_to| {
+            let post = Post {
+                from: "me".into(),
+                to: to.iter().map(|id| (*id).into()).collect(),
+                reply_to,
+                ..Post::default()
+            };
+            let rows = asleep(&channel, &post);
+            rows.iter().map(|row| row["id"].as_str().unwrap().to_owned()).collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&["on", "off", "plain", "typo", "me"], None), ["off", "plain", "typo"]);
+        assert_eq!(ids(&[], Some(1)), ["plain"], "an answer is meant for its author");
+        assert_eq!(ids(&["on"], Some(1)), Vec::<String>::new());
+        assert_eq!(ids(&[], None), Vec::<String>::new());
     }
 
     #[test]
