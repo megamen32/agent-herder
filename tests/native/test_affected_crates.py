@@ -26,6 +26,9 @@ class AffectedCrates(unittest.TestCase):
     def test_global_file_means_all(self):
         self.assertEqual(len(m.affected(["rust-toolchain.toml"], DEPS)), 4)
 
+    def test_ci_workflow_change_runs_every_crate(self):
+        self.assertEqual(len(m.affected([".github/workflows/fleet-session.yml"], DEPS)), 4)
+
     def test_prefix_is_not_substring(self):
         self.assertEqual(m.affected(["crates/herder-extra/x.rs"], DEPS), [])
 

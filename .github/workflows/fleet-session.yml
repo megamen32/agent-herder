@@ -200,11 +200,21 @@ jobs:
 
   rust-fast:
     # Fast tier for PRs: debug check + unit tests only for crates the diff touches
-    # and the crates that depend on them (scripts/affected-crates.py).
-    name: Rust affected crates (fast)
+    # and the crates that depend on them (scripts/affected-crates.py). Two halves side by side:
+    # the tests of `herder` itself, and the check of all its targets plus the other crates.
+    name: Rust affected crates (fast, ${{ matrix.part }})
     if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [herder, others]
+    env:
+      # Same profile and target directory as rust-core-tests, so its cache from main fits here.
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target-rust-core
     steps:
       - uses: actions/checkout@v4
         with:
@@ -214,24 +224,24 @@ jobs:
         id: affected
         run: |
           python3 -m unittest tests/native/test_affected_crates.py
-          crates=$(python3 scripts/affected-crates.py "origin/${{ github.base_ref }}" | tr '\n' ' ')
+          crates=$(python3 scripts/affected-crates.py "origin/${{ github.base_ref }}" | tr '\n' ' ' | sed 's/ *$//')
           echo "crates=$crates" >> "$GITHUB_OUTPUT"
           echo "affected: ${crates:-none}"
       - uses: actions/setup-node@v4
         if: steps.affected.outputs.crates != ''
         with:
           node-version: '22'
+      # Read only: a cache saved by a PR is invisible to other PRs and evicts the one of main.
       - uses: Swatinem/rust-cache@v2
         if: steps.affected.outputs.crates != ''
         with:
           workspaces: |
-            crates/herder
-            crates/herder-http
-            crates/herder-compat
-            crates/cd-updater-core
-            crates/codex-rollout-page
-            crates/load-watch
-          shared-key: rust-fast
+            crates/herder -> ../../target-rust-core
+            crates/herder-http -> ../../target-rust-core
+            crates/cd-updater-core -> ../../target-rust-core
+            crates/load-watch -> ../../target-rust-core
+          shared-key: rust-core-tests
+          save-if: false
       - name: TypeScript for the workflow compiler tests
         if: steps.affected.outputs.crates != ''
         run: npm install --prefix "$RUNNER_TEMP/ts" --no-save --no-audit --no-fund typescript@5.9.3
@@ -241,20 +251,24 @@ jobs:
           AGENT_HERDER_TYPESCRIPT_MODULE: ${{ runner.temp }}/ts/node_modules/typescript/lib/typescript.js
         run: |
           for c in ${{ steps.affected.outputs.crates }}; do
-            echo "::group::$c"
             m="crates/$c/Cargo.toml"
-            cargo check --locked --manifest-path "$m" --all-targets
-            cargo test --locked --manifest-path "$m" --lib --bins
-            # The watchdog and auto-continue scenarios live in an integration target that no other job runs.
-            if [ "$c" = herder ]; then
+            if [ "$c" = herder ] && [ "${{ matrix.part }}" = herder ]; then
+              cargo test --locked --manifest-path "$m" --lib --bins
+              # The watchdog and auto-continue scenarios live in an integration target that no other job runs.
               cargo test --locked --manifest-path "$m" --test canonical_waits
               # Runs unprivileged (GitHub runner user): root skips default native exec.
               cargo test --locked --manifest-path "$m" --test launcher_scoped_profile owner_exec_cwd
               # Parity with the removed TS ZCode runner (zcode_ts_parity).
               cargo test --locked --manifest-path "$m" --test zcode_ts_parity
               cargo test --locked --manifest-path "$m" --test zcode_create_stdio
+            elif [ "${{ matrix.part }}" = others ]; then
+              echo "::group::$c"
+              cargo check --locked --manifest-path "$m" --all-targets
+              # `--lib` is an error for a crate that has only a binary.
+              lib=; [ ! -f "crates/$c/src/lib.rs" ] || lib=--lib
+              [ "$c" = herder ] || cargo test --locked --manifest-path "$m" $lib --bins
+              echo "::endgroup::"
             fi
-            echo "::endgroup::"
           done
 
   native-recovery:
