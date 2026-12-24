@@ -14,18 +14,6 @@ use super::*;
     }
 
     #[test]
-    fn legacy_tool_names_are_removed_by_deadline() {
-        let today = chrono::Utc::now().date_naive().to_string();
-        // The same deadline removes aliases and their mixed-version retry path.
-        for item in LEGACY_REMOVAL_ITEMS {
-            assert!(
-                today.as_str() <= LEGACY_TOOL_NAMES_REMOVE_AFTER,
-                "delete {item} and its dispatch arm, see docs/plans/flat-mcp-tools.md"
-            );
-        }
-    }
-
-    #[test]
     fn independent_schema_validator_agrees_with_dispatch_on_nested_extra_fields() {
         let cases = [
             (
@@ -202,7 +190,7 @@ use super::*;
     #[test]
     fn attachments_are_typed_on_create_session_delivery_and_public_envelope() {
         let peer = json!({"hostId":"node","harness":"chatgpt","nativeSessionId":"native"});
-        let tools = discovery();
+        let tools = definitions(FLAT);
         for (tool, mut args) in [
             (
                 "session_create",
@@ -263,7 +251,7 @@ use super::*;
             other => panic!("unexpected request: {other:?}"),
         }
 
-        let schema = &discovery()
+        let schema = &definitions(FLAT)
             .into_iter()
             .find(|tool| tool.name == "deliver_envelope")
             .unwrap()

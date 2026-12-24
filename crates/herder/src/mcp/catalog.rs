@@ -15,6 +15,10 @@ mod flat;
 mod flat_rows_a;
 #[path = "catalog/flat_rows_b.rs"]
 mod flat_rows_b;
+#[path = "catalog/flat_rows_internal.rs"]
+mod flat_rows_internal;
+#[path = "catalog/flat_rows_retired.rs"]
+mod flat_rows_retired;
 #[path = "catalog/routing.rs"]
 mod routing;
 #[allow(dead_code)]
@@ -34,6 +38,8 @@ pub use delivery::*;
 pub use flat::*;
 use flat_rows_a::*;
 use flat_rows_b::*;
+use flat_rows_internal::*;
+pub use flat_rows_retired::*;
 pub use routing::*;
 pub use registry::*;
 pub use session_requests::*;

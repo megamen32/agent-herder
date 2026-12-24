@@ -1,0 +1,59 @@
+# Что умеет herder
+
+Herder (BezHarness, репозиторий `agent-herder`) видит сессии всех ИИ-агентов на ваших машинах и управляет ими из одного места: создаёт, читает, пишет в них, будит, останавливает и передаёт работу между ними. Агенты разных программ работают через один и тот же набор команд.
+
+Пользоваться им можно тремя способами:
+
+- **веб-панель**: чаты, задачи, расписание, квоты, логи, настройки;
+- **MCP** (`/mcp`): те же возможности для агентов, список инструментов ниже;
+- **команды в сессии**: `/autopilot` и `/goal`.
+
+## Функции
+
+| Что | Как это работает | Подробнее |
+| --- | --- | --- |
+| Сессии | Единый список чатов со статусом, историей, поиском, детьми и экспортом | [sessions-and-history](system/sessions-and-history.md) |
+| Доставка сообщений | Сообщение попадает в нужный чат один раз. Повтор с тем же ключом не отправит второе, итог лежит в квитанции | [delivery](system/delivery.md) |
+| Колбэки и ожидания | Сессия засыпает и просыпается по таймеру, концу другой сессии, запуску workflow или процессу | [canonical-waits](canonical-waits-and-resume.md) |
+| Автовозобновление | Продолжает ход, оборванный ошибкой, лимитом или перезапуском | [recovery](system/recovery.md) |
+| Автопилот и цели | После каждого хода решает, продолжать ли работу, и ведёт её к цели | [autopilot](autopilot.md) |
+| Workflow | Сохранённые сценарии на TypeScript с шагами, повторами, расписанием и вопросами человеку | [workflow-native-exec](workflow-native-exec.md), [cadence](cadence-scheduler.md) |
+| Квоты и модели | Остатки лимитов по аккаунтам, запасная модель, передача работы при лимите | [models-and-routing](system/models-and-routing.md), [limit-handoff](limit-handoff.md) |
+| Общая почта, цели, память проекта | Агенты переписываются по темам, показывают цели и списки дел, хранят факты о проекте | инструменты `mailbox_*`, `goal_*`, `project_memory_*` |
+| Общие ресурсы | Очередь и аренда того, что нельзя трогать вдвоём: рестарт, профиль браузера, телефон | [resources-and-leases](system/resources-and-leases.md) |
+| Вопросы человеку и разрешения | Вопрос агента доходит до владельца, ответ возвращается в ту же сессию | [human-requests](system/human-requests.md) |
+| Остановка | Стоп от человека держится, автоматика его не обходит | [stop-and-permissions](system/stop-and-permissions.md) |
+| Несколько машин | Один центральный herder, сессии живут на своих машинах | [fleet-routing](system/fleet-routing.md) |
+| Нагрузка | Отдельная программа `loadwatch` показывает, кто грузит машину | [load-watch](load-watch.md) |
+
+**Какие агенты подключаются.** В коде есть адаптеры Codex, OpenCode, Claude (включая сессии claude.ai), ZCode, ChatGPT и Z.ai через браузер, Hermes, Qoder, MiniMax Code. Новый подключается отдельным процессом по [протоколу AHAP](external-adapter-protocol.md). Что подключено на конкретной установке и что умеет каждый, отвечает `discover_instances`.
+
+## Инструменты MCP
+
+| Группа | Инструменты |
+| --- | --- |
+| Что есть вокруг | `discover_nodes`, `discover_instances`, `discover_models`, `discover_projects`, `discover_model_quotas`, `account_list` |
+| Найти и прочитать сессию | `session_list`, `session_inventory`, `session_status`, `session_messages`, `session_last_assistant`, `session_attachment`, `session_context`, `session_resolve`, `session_export`, `search_sessions` (по названию), `search_transcripts` (по тексту; с `session_ref` внутри одной сессии) |
+| Создать и вести сессию | `session_create`, `session_create_cloud`, `session_register`, `session_set_settings`, `session_set_workspace`, `session_stop`, `session_resume`, `session_archive`, `session_unarchive` |
+| Написать | `deliver_message`, `deliver_receipt` |
+| Дождаться | `wait_register` (разбудить потом), `wait_await` (ждать сейчас) |
+| Правила пробуждений | `automation_list`, `automation_get`, `automation_create`, `automation_update`, `automation_pause`, `automation_delete`, `automation_cancel_execution` |
+| Следить | `watch_list`, `watch_status`, `watch_pin`, `watch_unpin`, `watch_mark_reported` |
+| Workflow: сценарии | `workflow_list`, `workflow_get`, `workflow_save`, `workflow_delete`, `workflow_revisions`, `workflow_block_list`, `workflow_block_get`, `workflow_block_save` |
+| Workflow: запуски | `workflow_run`, `workflow_runs`, `workflow_status`, `workflow_cancel`, `workflow_resume`, `workflow_answer`, `workflow_artifact`, `workflow_automations`, `workflow_automation_update`, `workflow_state_list`, `workflow_state_set`, `workflow_state_delete` |
+| Фоновые задания | `job_list`, `job_get`, `job_cancel` |
+| Почта, цели, память | `mailbox_read`, `mailbox_post`, `mailbox_list`, `mailbox_join`, `mailbox_share`, `mailbox_invite`, `goal_set`, `goal_list`, `project_memory_read`, `project_memory_write` |
+| Общие ресурсы | `resource_list`, `resource_get`, `resource_status`, `resource_register`, `resource_update`, `resource_claim`, `resource_renew`, `resource_release`, `resource_declare`, `resource_bind`, `resource_acquire`, `resource_heartbeat`, `resource_lease_release`, `resource_cancel` |
+| Человек | `human_request_create`, `human_request_get`, `human_request_resolve`, `human_request_resolve_interactive`, `permission_get`, `permission_respond` |
+| Настройки | `config_get`, `config_set` |
+
+Тест каталога сверяет эту таблицу с кодом: новый инструмент без строки здесь не пройдёт CI.
+
+## Как убираем старое
+
+1. Новый инструмент добавляем, только если его не покрывает существующий. Число видимых инструментов ограничено тестом (`MAX_ADVERTISED_TOOLS`).
+2. Лишний инструмент переносим в `crates/herder/src/mcp/catalog/flat_rows_retired.rs`. Он сразу пропадает из списка, но старые клиенты могут звать его по имени до даты `remove_after` (обычно 90 дней); если ответ структурный, в нём есть поле `deprecated` с заменой и датой.
+3. Любой другой устаревший код помечаем комментарием `REMOVE_AFTER(ГГГГ-ММ-ДД): что удалить и чем заменено`.
+4. `scripts/check_remove_after.py` проверяет даты на каждом PR: за 14 дней предупреждает, со следующего дня после даты PR красный, пока старое не удалят. Срочное исправление проходит с меткой `expired-ok`. На выпуск и на `main` проверка не влияет.
+
+Вызовы собственных частей herder (панель, хуки, другие машины) лежат в `flat_rows_internal.rs`: они работают по имени, в списке их нет.

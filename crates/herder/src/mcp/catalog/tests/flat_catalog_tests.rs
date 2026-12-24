@@ -37,6 +37,9 @@ use super::*;
     fn public_catalog_uses_flat_workflow_accounts_and_session_operations() {
         let names: std::collections::HashSet<_> = TOOL_NAMES.iter().copied().collect();
         assert!(names.contains("workflow_block_list"));
+        for hidden in FLAT.iter().skip(ADVERTISED.len()) {
+            assert!(!names.contains(hidden.name), "{}", hidden.name);
+        }
         assert!(names.contains("account_list"));
         assert!(!names.contains("block"));
         assert!(!names.contains("session_queue"));
@@ -77,7 +80,7 @@ use super::*;
 
     #[test]
     fn session_search_flat_tools_are_read_only_and_default_to_bounded_reads() {
-        let tools = discovery();
+        let tools = definitions(FLAT);
         for name in ["session_search", "session_last_assistant"] {
             let tool = tools
                 .iter()
@@ -139,11 +142,11 @@ use super::*;
 
     #[test]
     fn discovery_and_dispatch_agree_on_flat_rows() {
-        assert_eq!(TOOL_NAMES.len(), FLAT.len());
-        assert_eq!(discovery().len(), FLAT.len());
+        assert_eq!(discovery().len(), ADVERTISED.len());
+        let tools = definitions(FLAT);
         for row in FLAT {
-            let tool = discovery()
-                .into_iter()
+            let tool = tools
+                .iter()
                 .find(|tool| tool.name == row.name)
                 .unwrap();
             assert_eq!(tool.input_schema["type"], "object", "{}", row.name);
@@ -256,7 +259,7 @@ use super::*;
 
     #[test]
     fn every_tool_advertises_a_non_stub_object_schema() {
-        for tool in discovery() {
+        for tool in definitions(FLAT) {
             let schema = &tool.input_schema;
             assert_eq!(schema["type"], "object", "{}", tool.name);
             assert!(

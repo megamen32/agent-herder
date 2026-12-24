@@ -93,6 +93,8 @@ use super::*;
 
 #[path = "tests/flat_catalog_tests.rs"]
 mod flat_catalog_tests;
+#[path = "tests/hidden_tools_tests.rs"]
+mod hidden_tools_tests;
 #[path = "tests/legacy_dispatch_tests.rs"]
 mod legacy_dispatch_tests;
 #[path = "tests/typed_input_tests.rs"]

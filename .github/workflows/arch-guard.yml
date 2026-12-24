@@ -1,6 +1,7 @@
 name: Architecture guard
 on:
   pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
 
 jobs:
   arch-guard:
@@ -14,3 +15,11 @@ jobs:
           persist-credentials: false
       - name: Check architecture limits
         run: scripts/arch-guard.sh
+      # Only on pull requests: an expired date must not stop a release or a push to main.
+      - name: Check removal dates of deprecated code
+        env:
+          REMOVE_AFTER_OK: ${{ contains(github.event.pull_request.labels.*.name, 'expired-ok') && '1' || '0' }}
+        run: |
+          python3 -m pip install --quiet pytest
+          python3 -m pytest -q tests/native/test_check_remove_after.py
+          python3 scripts/check_remove_after.py

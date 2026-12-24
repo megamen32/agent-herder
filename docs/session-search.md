@@ -9,6 +9,8 @@ session reads promise zero provider-history calls.
 
 ## MCP tools
 
+`session_search` is retired: call `search_transcripts` with `session_ref` and the same arguments.
+
 Both tools are flat names in the catalog and advertise `readOnlyHint: true`.
 
 ### session_search
