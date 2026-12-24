@@ -582,10 +582,7 @@ return Object.assign(async function useChatGptComposer(request, {list, firstInve
     if (id === null && after.length && witness.degraded) {
       const age = Math.abs(after[0].created * 1000 - witness.clicked);
       if (!Number.isFinite(after[0].created) || !(age <= 180_000)) fail('preflight');
-    } else if (id === null && after.length && request.offline === true) {
-      // An offline receipt makes no request of ours (no conversation list): the message must be as new as the click.
-      const age = Math.abs(after[0].created * 1000 - witness.clicked);
-      if (!Number.isFinite(after[0].created) || !(age <= 180_000)) fail('preflight');
+    } else if (id === null && after.length && request.offline === true) { if (!Number.isFinite(after[0].created) || !(Math.abs(after[0].created * 1000 - witness.clicked) <= 180_000)) fail('preflight'); // no list of ours: as new as the click
     } else if (id === null && after.length) {
       const now = await inventory();
       if (!bound()) fail('preflight');
