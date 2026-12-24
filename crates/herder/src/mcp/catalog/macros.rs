@@ -31,7 +31,10 @@ macro_rules! catalog {
             )*
         ];
         pub fn discovery() -> Vec<ToolDefinition> {
-            FLAT.iter().map(|row| {
+            definitions(ADVERTISED)
+        }
+        pub(super) fn definitions(rows: &[Flat]) -> Vec<ToolDefinition> {
+            rows.iter().map(|row| {
                 let mut schema = flat_schema(row);
                 crate::mcp::lax_int::widen_integers(&mut schema);
                 ToolDefinition { name: row.name, description: row.description, read_only_hint: row.read_only, input_schema: object_input_schema(schema) }
@@ -39,6 +42,12 @@ macro_rules! catalog {
         }
         pub fn dispatch(mut name: &str, input: serde_json::Value) -> Result<Dispatched, DispatchError> {
             let mut input = input;
+            if name == "search_transcripts"
+                && let Some(fields) = input.as_object_mut()
+            {
+                fields.retain(|key, value| !(value.is_null() && matches!(key.as_str(), "session_ref" | "around")));
+            }
+            name = narrowed(name, &input);
             let flat_request = flat(name).is_some();
             if let Some(row) = flat(name) {
                 let fields = input.as_object_mut().ok_or(DispatchError::UnclassifiedAction)?;

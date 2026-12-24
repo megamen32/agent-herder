@@ -28,16 +28,15 @@ describe('v1 Codex completion hook', () => {
         const req = JSON.parse(String(init?.body));
         const result = req.method === 'notifications/initialized' ? null
           : req.method === 'initialize' ? { protocolVersion: '2025-03-26', serverInfo: { name: 'fixture', version: '1' } }
-          : req.method === 'tools/list' ? { tools: [{ name: 'automation_reconcile', inputSchema: {} }] }
             : {};
-        const sse = req.method === 'tools/list';
+        const sse = req.method === 'tools/call';
         return new Response(req.method === 'notifications/initialized' ? null : sse
           ? `event: message\ndata: ${JSON.stringify({ jsonrpc: '2.0', id: req.id, result })}\n\n`
           : JSON.stringify({ jsonrpc: '2.0', id: req.id, result }),
           { status: req.method === 'notifications/initialized' ? 204 : 200,
             headers: { 'content-type': sse ? 'text/event-stream' : 'application/json', 'mcp-session-id': 'session-fixture' } });
       } });
-      expect(calls).toHaveLength(4);
+      expect(calls).toHaveLength(3);
       const requests = (calls as Array<{ url: string; init: RequestInit }>).map(({ url, init }, index) => {
         expect(url).toBe(MCP_ENDPOINT);
         expect(init.method).toBe('POST');
@@ -46,9 +45,9 @@ describe('v1 Codex completion hook', () => {
         if (index > 0) expect((init.headers as Record<string, string>)['mcp-session-id']).toBe('session-fixture');
         return JSON.parse(String(init.body));
       });
-      expect(requests.map((r) => r.method)).toEqual(['initialize', 'notifications/initialized', 'tools/list', 'tools/call']);
-      const call = calls[3] as { url: string; init: RequestInit };
-      const request = requests[3];
+      expect(requests.map((r) => r.method)).toEqual(['initialize', 'notifications/initialized', 'tools/call']);
+      const call = calls[2] as { url: string; init: RequestInit };
+      const request = requests[2];
       expect(request.params).toEqual({ name: 'automation_reconcile', arguments: {
         child_ref: 'child-ref', rule_ref: 'rule-ref',
         event_id: expect.any(String),
@@ -85,13 +84,12 @@ describe('v1 Codex completion hook', () => {
         const req = JSON.parse(String(init?.body)); calls.push(req);
         const result = req.method === 'notifications/initialized' ? null
           : req.method === 'initialize' ? { protocolVersion: '2025-03-26', serverInfo: { name: 'fixture', version: '1' } }
-          : req.method === 'tools/list' ? { tools: [{ name: 'automation_reconcile', inputSchema: {} }] }
             : {};
         return new Response(req.method === 'notifications/initialized' ? null : JSON.stringify({ jsonrpc: '2.0', id: req.id, result }),
           { status: req.method === 'notifications/initialized' ? 204 : 200,
             headers: { 'content-type': 'application/json' } });
       } });
-      expect((calls[3] as { params: { arguments: { event_id: string } } }).params.arguments.event_id).toBe(exact.turn_id);
+      expect((calls[2] as { params: { arguments: { event_id: string } } }).params.arguments.event_id).toBe(exact.turn_id);
     });
   });
 
@@ -104,17 +102,17 @@ describe('v1 Codex completion hook', () => {
     });
   });
 
-  it('discovers absent reconcile support and does not send tools/call', async () => {
+  it('asks once when the server does not know the call', async () => {
     await fixture(async (configPath, calls) => {
       await reconcileCompletion(input, { configPath, fetchImpl: async (_url, init) => {
         const req = JSON.parse(String(init?.body)); calls.push(req.method);
         const result = req.method === 'initialize' ? { protocolVersion: '2025-03-26', serverInfo: { name: 'fixture', version: '1' } }
-          : req.method === 'tools/list' ? { tools: [{ name: 'automation_list', inputSchema: {} }] }
             : {};
-        return new Response(req.method === 'notifications/initialized' ? null : JSON.stringify({ jsonrpc: '2.0', id: req.id, result }),
+        return new Response(req.method === 'notifications/initialized' ? null : JSON.stringify(req.method === 'tools/call'
+          ? { jsonrpc: '2.0', id: req.id, error: { code: -32602, message: 'unknown tool' } } : { jsonrpc: '2.0', id: req.id, result }),
           { status: req.method === 'notifications/initialized' ? 204 : 200, headers: { 'content-type': 'application/json' } });
       } });
-      expect(calls).toEqual(['initialize', 'notifications/initialized', 'tools/list']);
+      expect(calls).toEqual(['initialize', 'notifications/initialized', 'tools/call']);
     });
   });
 
@@ -128,14 +126,13 @@ describe('v1 Codex completion hook', () => {
         const req = JSON.parse(String(init?.body)); calls.push(req.method);
         const result = req.method === 'notifications/initialized' ? null
           : req.method === 'initialize' ? { protocolVersion: '2025-03-26', serverInfo: { name: 'fixture', version: '1' } }
-          : req.method === 'tools/list' ? { tools: [{ name: 'automation_reconcile', inputSchema: {} }] }
             : (++reconcileCalls === 1 ? { isError: true, structuredContent: { code: 'completion_unconfirmed', effect: 'none' } }
               : { structuredContent: { event_id: input.turn_id, admission: 'admitted' } });
         return new Response(req.method === 'notifications/initialized' ? null : JSON.stringify({ jsonrpc: '2.0', id: req.id, result }),
           { status: req.method === 'notifications/initialized' ? 204 : 200, headers: { 'content-type': 'application/json' } });
       } });
       expect(reconcileCalls).toBe(2);
-      expect(calls).toEqual(['initialize', 'notifications/initialized', 'tools/list', 'tools/call', 'tools/call']);
+      expect(calls).toEqual(['initialize', 'notifications/initialized', 'tools/call', 'tools/call']);
     });
   });
 
@@ -149,13 +146,12 @@ describe('v1 Codex completion hook', () => {
         const req = JSON.parse(String(init?.body)); calls.push(req.method);
         const result = req.method === 'notifications/initialized' ? null
           : req.method === 'initialize' ? { protocolVersion: '2025-03-26', serverInfo: { name: 'fixture', version: '1' } }
-          : req.method === 'tools/list' ? { tools: [{ name: 'automation_reconcile', inputSchema: {} }] }
             : (++callsToTool, { isError: true, structuredContent: { code: 'completion_source_unavailable', effect: 'none' } });
         return new Response(req.method === 'notifications/initialized' ? null : JSON.stringify({ jsonrpc: '2.0', id: req.id, result }),
           { status: req.method === 'notifications/initialized' ? 204 : 200, headers: { 'content-type': 'application/json' } });
       } });
       expect(callsToTool).toBe(1);
-      expect(calls).toHaveLength(4);
+      expect(calls).toHaveLength(3);
     });
   });
 
@@ -169,7 +165,6 @@ describe('v1 Codex completion hook', () => {
         const req = JSON.parse(String(init?.body)); calls.push(req.method);
         const result = req.method === 'notifications/initialized' ? null
           : req.method === 'initialize' ? { protocolVersion: '2025-03-26', serverInfo: { name: 'fixture', version: '1' } }
-            : req.method === 'tools/list' ? { tools: [{ name: 'automation_reconcile', inputSchema: {} }] }
               : (++toolCalls, { isError: true, structuredContent: { code: 'completion_unconfirmed' } });
         return new Response(req.method === 'notifications/initialized' ? null : JSON.stringify({ jsonrpc: '2.0', id: req.id, result }),
           { status: req.method === 'notifications/initialized' ? 204 : 200, headers: { 'content-type': 'application/json' } });
@@ -202,12 +197,11 @@ describe('v1 Codex completion hook', () => {
       { configPath, fetchImpl: async (_url, init) => {
         const req = JSON.parse(String(init?.body)); calls.push(req.method);
         const result = req.method === 'notifications/initialized' ? null
-          : req.method === 'initialize' ? { protocolVersion: '2025-03-26', serverInfo: { name: 'fixture', version: '1' } }
-          : req.method === 'tools/list' ? { tools: [{ name: 'automation_reconcile', inputSchema: {} }] } : {};
+          : req.method === 'initialize' ? { protocolVersion: '2025-03-26', serverInfo: { name: 'fixture', version: '1' } } : {};
         return new Response(req.method === 'notifications/initialized' ? null : JSON.stringify({ jsonrpc: '2.0', id: req.id, result }),
           { status: req.method === 'notifications/initialized' ? 204 : 200 });
       } });
-      expect(calls).toHaveLength(4);
+      expect(calls).toHaveLength(3);
       const files = await readdir(receiptDir);
       expect(files).toHaveLength(1);
       expect(files[0]).toMatch(/^[a-f0-9]{64}\.json$/);

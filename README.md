@@ -11,6 +11,8 @@ flowchart LR
   A["Coding sessions"] --> B["BezHarness"] --> C["Web console or MCP"]
 ```
 
+[Everything it does, on one page (Russian)](docs/overview.md)
+
 ## Install
 
 ```sh

@@ -58,13 +58,6 @@ pub(super) const FLAT_ROWS_A: &[Flat] = &[
         read_only: true,
     },
     Flat {
-        name: "session_watch_snapshot",
-        tool: "session",
-        action: Some("watch_snapshot"),
-        description: "Read the owner snapshot used for session watch decisions.",
-        read_only: true,
-    },
-    Flat {
         name: "session_resolve",
         tool: "session",
         action: Some("resolve"),
@@ -86,13 +79,6 @@ pub(super) const FLAT_ROWS_A: &[Flat] = &[
         read_only: false,
     },
     Flat {
-        name: "session_recent",
-        tool: "session",
-        action: Some("recent"),
-        description: "Read recent turns for a session.",
-        read_only: true,
-    },
-    Flat {
         name: "session_context",
         tool: "session",
         action: Some("context"),
@@ -104,13 +90,6 @@ pub(super) const FLAT_ROWS_A: &[Flat] = &[
         tool: "session",
         action: Some("messages"),
         description: "Read paginated messages for a session; for OpenCode use cursor last_assistant for its latest assistant reply.",
-        read_only: true,
-    },
-    Flat {
-        name: "session_search",
-        tool: "session",
-        action: Some("search"),
-        description: "Search indexed messages in one session with bounded highlighted excerpts and nearby context; never fetches the full transcript.",
         read_only: true,
     },
     Flat {
@@ -142,31 +121,10 @@ pub(super) const FLAT_ROWS_A: &[Flat] = &[
         read_only: false,
     },
     Flat {
-        name: "session_queue_get",
-        tool: "session",
-        action: Some("queue_get"),
-        description: "Read the queued delivery state for a native session.",
-        read_only: true,
-    },
-    Flat {
-        name: "session_queue_resume",
-        tool: "session",
-        action: Some("queue_resume"),
-        description: "Resume one queued delivery by its revision and input key.",
-        read_only: false,
-    },
-    Flat {
         name: "session_create",
         tool: "create",
         action: Some("create"),
         description: "Create a native session and submit its first prompt.",
-        read_only: false,
-    },
-    Flat {
-        name: "session_create_named",
-        tool: "create",
-        action: Some("named"),
-        description: "Create a named session in an owner workspace.",
         read_only: false,
     },
     Flat {
@@ -184,25 +142,11 @@ pub(super) const FLAT_ROWS_A: &[Flat] = &[
         read_only: false,
     },
     Flat {
-        name: "deliver_reply",
-        tool: "deliver",
-        action: Some("reply_to"),
-        description: "Deliver a reply to the session named by a reply reference.",
-        read_only: false,
-    },
-    Flat {
         name: "deliver_receipt",
         tool: "deliver",
         action: Some("receipt"),
         description: "Read the durable receipt for a delivery request.",
         read_only: true,
-    },
-    Flat {
-        name: "deliver_envelope",
-        tool: "deliver",
-        action: None,
-        description: "Deliver an attributed cross-host envelope using inputId as its idempotency key.",
-        read_only: false,
     },
     Flat {
         name: "session_resume",
@@ -222,14 +166,14 @@ pub(super) const FLAT_ROWS_A: &[Flat] = &[
         name: "search_sessions",
         tool: "search",
         action: Some("search"),
-        description: "Search registered session metadata.",
+        description: "Find a session by its title, project or other metadata; search_transcripts searches the messages.",
         read_only: true,
     },
     Flat {
         name: "search_transcripts",
         tool: "search",
         action: Some("indexed"),
-        description: "Search indexed Herder transcripts.",
+        description: "Search what was said in sessions: all indexed transcripts, or one session when session_ref is given (then only query, limit up to 20 and around, the number of neighbouring messages, apply).",
         read_only: true,
     },
     Flat {
@@ -289,13 +233,6 @@ pub(super) const FLAT_ROWS_A: &[Flat] = &[
         read_only: true,
     },
     Flat {
-        name: "automation_wait_status",
-        tool: "automation",
-        action: Some("wait_status"),
-        description: "Read the status of an automation wait route.",
-        read_only: true,
-    },
-    Flat {
         name: "automation_create",
         tool: "automation",
         action: Some("create"),
@@ -321,20 +258,6 @@ pub(super) const FLAT_ROWS_A: &[Flat] = &[
         tool: "automation",
         action: Some("delete"),
         description: "Delete an automation rule at its expected revision.",
-        read_only: false,
-    },
-    Flat {
-        name: "automation_reconcile",
-        tool: "automation",
-        action: Some("reconcile"),
-        description: "Reconcile one automation child event.",
-        read_only: false,
-    },
-    Flat {
-        name: "automation_reconcile_process",
-        tool: "automation",
-        action: Some("reconcile_process"),
-        description: "Reconcile a durable process automation.",
         read_only: false,
     },
     Flat {
@@ -384,13 +307,6 @@ pub(super) const FLAT_ROWS_A: &[Flat] = &[
         tool: "workflow",
         action: Some("cancel"),
         description: "Cancel a durable workflow run on the engine selected by instance_ref.",
-        read_only: false,
-    },
-    Flat {
-        name: "workflow_trigger",
-        tool: "workflow",
-        action: Some("trigger"),
-        description: "Trigger saved workflows from an event.",
         read_only: false,
     },
     Flat {

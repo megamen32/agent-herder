@@ -423,9 +423,16 @@ pub(super) fn flat_schema(row: &Flat) -> serde_json::Value {
     }
     if let Some(mut schema) = legacy_schema(row.tool) {
         crate::mcp::lax_int::widen_integers(&mut schema);
-        return row
+        let mut schema = row
             .action
             .map_or(schema.clone(), |action| variant_schema(schema, action));
+        if row.name == "search_transcripts" {
+            schema["properties"]["session_ref"] = serde_json::json!({"type":["string","null"],
+                "description":"Search only this session."});
+            schema["properties"]["around"] = serde_json::json!({"type":["integer","null"],"minimum":0,"maximum":3,
+                "description":"With session_ref: neighbouring messages around each hit."});
+        }
+        return schema;
     }
     let schema = coordination_schema(row.name).expect("flat coordination schema exists");
     with_properties(schema)

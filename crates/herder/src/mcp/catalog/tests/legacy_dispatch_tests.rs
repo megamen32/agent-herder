@@ -55,7 +55,7 @@ use super::*;
 
     #[test]
     fn every_flat_row_dispatches_like_its_legacy_route() {
-        let tools = discovery();
+        let tools = definitions(FLAT);
         for row in FLAT {
             let tool = tools
                 .iter()
