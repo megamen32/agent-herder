@@ -1,24 +1,34 @@
 use super::*;
+use crate::store::authority::{self, AuthorityStore};
 
-    /// Several owners write one store. A neighbour that holds the gate for a
-    /// moment must delay an index write, not lose it.
-    fn while_gate_is_briefly_held<T>(fixture: &Fixture, write: impl FnOnce() -> T) -> T {
-        let gate = fixture.root.path().join("gate");
-        let meta = fs::metadata(&gate).unwrap();
-        let guard = acquire_pinned(&gate, meta.dev(), meta.ino()).unwrap();
+    /// Several owners write one store. A neighbour that holds the writer for a
+    /// moment must delay an index write, not lose it. The neighbour lets go only
+    /// after it has seen the write arrive and find the store busy.
+    fn while_store_is_briefly_held<T>(fixture: &Fixture, write: impl FnOnce() -> T) -> T {
+        let db = fixture.root.path().join("state.db");
+        let file = fs::metadata(&db).unwrap();
+        authority::register(&db, (file.dev(), file.ino())).unwrap();
+        let arrivals = || {
+            let stats = authority::store(&db).stats().unwrap();
+            stats.waits + stats.writer_try_busy
+        };
+        let held = fixture.authority.lock().unwrap();
+        let before = arrivals();
         std::thread::scope(|scope| {
-            scope.spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(100));
-                drop(guard);
+            scope.spawn(|| {
+                while arrivals() == before {
+                    std::thread::yield_now();
+                }
+                drop(held);
             });
             write()
         })
     }
 
     #[test]
-    fn index_writes_wait_for_a_briefly_busy_gate() {
+    fn index_writes_wait_for_a_briefly_busy_store() {
         let fixture = Fixture::new();
-        let snapshot = while_gate_is_briefly_held(&fixture, || {
+        let snapshot = while_store_is_briefly_held(&fixture, || {
             fixture.authority.index_transcript_snapshot(
                 &fixture.identity,
                 &fixture.grants,
@@ -30,7 +40,7 @@ use super::*;
             )
         });
         assert_eq!(snapshot.unwrap(), crate::search::index::IndexOutcome::Updated);
-        let messages = while_gate_is_briefly_held(&fixture, || {
+        let messages = while_store_is_briefly_held(&fixture, || {
             fixture.authority.observe_session_messages(
                 &fixture.identity,
                 &fixture.grants,
