@@ -486,8 +486,8 @@ impl ChatGptReader {
                 let read = self.native("receipt", json!({
                     "id": conversation_id, "observedId": observed, "before": before, "text": text, "ticket": ticket,
                     // The receipt of a send is the page's own event; this read asks the page for what it already holds and
-                    // makes no request of ours (a request of ours got a 429 and a cooldown of the profile, live 24.12).
-                    "offline": true,
+                    // makes no request of ours (a request of ours got a 429 and a cooldown of the profile, live 24.12); only where the page's events reach us (bezbrowser).
+                    "offline": self.cdp.is_bezbrowser(), // other transports (the extension) have no events of the page to wait for
                 })).await.ok();
                 let read = rendered::receipt_dom::upgrade(self, read, conversation_id, before, text).await;
                 if attempt % 5 == 0 { diag::emit(&diag::receipt(attempt, read.as_ref())); }
