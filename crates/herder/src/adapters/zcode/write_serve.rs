@@ -121,8 +121,7 @@ fn verdict_fault(verdict: Verdict) -> Fault {
 /// does not settle keeps refusing with its reason.
 fn close_abandoned_create(store: &Store, generation: u64) {
     if let Ok(journal) = store.load()
-        && journal.generation == generation
-        && let Some(closed) = abandoned_create(&journal)
+        && let Some(closed) = abandoned_create(&journal, generation)
         && store.reconcile(&journal, || Ok(closed)).is_ok()
     {
         eprintln!("herder_zcode_ahap: closed a create left unknown by the previous runner");

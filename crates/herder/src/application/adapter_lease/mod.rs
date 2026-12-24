@@ -117,8 +117,12 @@ pub const CREATE_UNKNOWN: &str = "create-unknown";
 
 /// Closes the pending create of a writer that is gone: its outcome stays unknown and it is never
 /// repeated. A pending send is left alone, because native history can still prove its admission.
-pub fn abandoned_create(j: &Journal) -> Option<Step> {
-    let input = j.pending.as_ref().filter(|input| input.starts_with("create:"))?;
+/// `generation` is the caller's own: a runner of an older generation settles nothing.
+pub fn abandoned_create(j: &Journal, generation: u64) -> Option<Step> {
+    let input = j
+        .pending
+        .as_ref()
+        .filter(|input| j.generation == generation && input.starts_with("create:"))?;
     Some(Step::Closed { input: input.clone(), receipt: CREATE_UNKNOWN.into() })
 }
 

@@ -57,7 +57,7 @@ pub fn plan(journal: &Journal, lock: Lock) -> Plan {
     }
     match (&journal.pending, journal.owner) {
         (Some(_), Backend::Rust) => {
-            let Some(closed) = abandoned_create(journal) else {
+            let Some(closed) = abandoned_create(journal, journal.generation) else {
                 return Plan::Keep;
             };
             let settled = Journal { pending: None, ..journal.clone() };
@@ -327,6 +327,21 @@ mod tests {
         ];
         for (name, journal, lock, expected) in cases {
             assert_eq!(plan(&journal, lock), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn only_a_pending_create_of_the_own_generation_is_abandoned() {
+        let cases = [
+            ("own create", Some("create:t"), 2, Some(closed_create("create:t"))),
+            ("the journal moved past this runner", Some("create:t"), 1, None),
+            ("a runner ahead of the journal", Some("create:t"), 3, None),
+            ("a pending send waits for its admission", Some("send:t"), 2, None),
+            ("nothing pending", None, 2, None),
+        ];
+        for (name, pending, generation, expected) in cases {
+            let journal = journal(2, 7, Backend::Rust, Phase::Active, pending);
+            assert_eq!(abandoned_create(&journal, generation), expected, "{name}");
         }
     }
 
