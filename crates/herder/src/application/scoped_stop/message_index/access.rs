@@ -13,6 +13,9 @@ pub(super) fn failure(code: &'static str) -> CallToolResult {
         "index_empty" => {
             "No messages are indexed for this session. A normal transcript read or write populates the index; search never fetches history."
         }
+        "index_upgrade_required" => {
+            "This owner store predates the message index, so no session can be searched. The operator must stop herder and run `herder_state_migrate upgrade-search --trusted-owner-profile <profile>` once."
+        }
         "no_completed_assistant" => {
             "The indexed messages contain no proven completed assistant answer."
         }
@@ -62,7 +65,7 @@ pub(super) fn v5(connection: &Connection) -> Result<(), &'static str> {
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .map_err(|_| "index_unavailable")?;
     if version != 5 {
-        return Err("index_empty");
+        return Err("index_upgrade_required");
     }
     Ok(())
 }

@@ -57,6 +57,9 @@ impl ScopedAuthority {
     /// How long the phases after the admission wait for the gate. The intent
     /// is already claimed, so the operation continues instead of failing.
     pub(super) const CONTENTION_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+    /// How long a search index write waits behind another owner of the same
+    /// store. The index is best effort, so a longer queue skips this update.
+    pub(super) const INDEX_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
     /// Hold the same canonical gate from before native creation until the
     /// immutable mapping, all root scopes and scope generation commit together.
     pub fn create_fresh_root<

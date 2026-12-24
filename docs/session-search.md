@@ -37,6 +37,7 @@ The response also reports `coverage` (`complete` or
 `partial`) and whether numbers describe the full normalized transcript or only
 observed messages.
 
+A store that is still on schema v4 returns `index_upgrade_required` (see the migration below).
 A known session without indexed message rows returns `index_empty`; an unknown
 or unavailable session returns `session_unavailable`. A valid query that has no
 match in a nonempty index returns an empty match list.
