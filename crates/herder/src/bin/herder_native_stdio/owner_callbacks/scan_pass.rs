@@ -150,7 +150,7 @@ pub(super) fn scan(
                 polled_index += 1;
                 read_backoff::in_turn(index, polled_total, window_start, read_backoff::PASS_BUDGET)
             };
-            let backed_off = read_backoff::polled(child_owner) && (!in_turn || !read_backoff::is_due(&key, now()));
+            let backed_off = read_backoff::polled(child_owner) && (!in_turn || !read_backoff::is_due(&key, now(), || read_store(&child_owner.policy).ok().and_then(|db| read_backoff::last_send_ms(&db, &policy.principal.0, &tracked_child.reference))));
             let selected_child = included && !backed_off && read_backoff::pass_has_room(full_reads) && (!matches!(kind, ScanKind::InputPolling) || tracked_child.completion.is_some())
                 && (child_owner.callback_control.is_none() || selected.remove(&key));
             let TrackedChild { reference, parent, target, completion } = tracked_child;

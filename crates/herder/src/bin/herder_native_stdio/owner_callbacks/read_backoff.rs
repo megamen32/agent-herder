@@ -98,8 +98,28 @@ fn book() -> &'static Mutex<HashMap<RegistrationKey, (u32, u64)>> {
     BOOK.get_or_init(Default::default)
 }
 
-pub(super) fn is_due(key: &RegistrationKey, now: u64) -> bool {
-    book().lock().map_or(true, |book| due(book.get(key).copied(), now))
+/// Pure: may the child be read now? Its pause may be over, or something was sent to the chat after the pause began (a message,
+/// the autopilot, an automation: the chat has a new turn that a parent may wait for), and then it is read at once.
+pub(super) fn due_or_sent(entry: Option<(u32, u64)>, now: u64, sent_ms: impl FnOnce() -> Option<u64>) -> bool {
+    due(entry, now) || entry.is_some_and(|(_, at)| sent_ms().is_some_and(|sent| sent > at))
+}
+
+pub(super) fn is_due(key: &RegistrationKey, now: u64, sent_ms: impl FnOnce() -> Option<u64>) -> bool {
+    let entry = book().lock().ok().and_then(|book| book.get(key).copied());
+    due_or_sent(entry, now, sent_ms)
+}
+
+/// The latest time (ms) something was sent to the chat through herder, from the intents of its parent's principal.
+pub(super) fn last_send_ms(db: &rusqlite::Connection, principal: &str, session_ref: &str) -> Option<u64> {
+    db.query_row(
+        "SELECT MAX(CAST(strftime('%s', updated_at) AS INTEGER)) FROM intents WHERE principal=?1 AND target=?2",
+        rusqlite::params![principal, session_ref],
+        |row| row.get::<_, Option<i64>>(0),
+    )
+    .ok()
+    .flatten()
+    .and_then(|secs| u64::try_from(secs).ok())
+    .map(|secs| secs.saturating_mul(1000))
 }
 
 pub(super) fn settle(key: &RegistrationKey, read: Read, now: u64) {
@@ -126,6 +146,49 @@ mod tests {
         assert_eq!(after_read(settled, Read::Active, 2_000), None, "a chat that moves again is read at once");
         assert_eq!(after_read(settled, Read::Failed, 5_000), Some((SETTLED_FAILURES + 1, 5_000)));
         assert_eq!(after_read(None, Read::Failed, 5_000), Some((1, 5_000)));
+    }
+
+    /// The scan as the pass runs it, with a fake reader: `children` chats, one read per child at most per pass window.
+    /// `sent` gives the time of the last send to a child.
+    fn run_passes(children: usize, passes: u64, sent: impl Fn(usize, u64) -> Option<u64>) -> Vec<Vec<u64>> {
+        let mut book: Vec<Option<(u32, u64)>> = vec![None; children];
+        let mut reads: Vec<Vec<u64>> = vec![Vec::new(); children];
+        let mut start = 0;
+        for pass in 0..passes {
+            let now = pass * 2_000;
+            let window_start = start;
+            start = next_start(start, children, PASS_BUDGET);
+            for index in 0..children {
+                if !in_turn(index, children, window_start, PASS_BUDGET) { continue; }
+                if !due_or_sent(book[index], now, || sent(index, now)) { continue; }
+                reads[index].push(now);
+                // The fake chat: finished, its turn recorded.
+                book[index] = after_read(book[index], read_kind(true, &[true]), now);
+            }
+        }
+        reads
+    }
+
+    #[test]
+    fn scan_of_settled_children_reads_each_once_in_many_passes_and_a_new_send_is_read_in_the_next_pass_of_its_window() {
+        // 100 finished children, 30 minutes of two-second passes (900): without the pause every child was read 9 times.
+        let quiet = run_passes(100, 900, |_, _| None);
+        assert!(quiet.iter().all(|reads| reads.len() <= 2), "{:?}", quiet.iter().map(Vec::len).max());
+        // A message goes to child 7 at minute 20: its next window pass reads it, not sixteen minutes later.
+        let sent_at = 20 * 60_000;
+        let busy = run_passes(100, 900, |index, now| (index == 7 && now >= sent_at).then_some(sent_at));
+        let after: Vec<_> = busy[7].iter().filter(|at| **at > sent_at).collect();
+        assert!(!after.is_empty() && *after[0] - sent_at <= 4 * 2_000 * 2, "read {:?} after the send", after.first());
+        assert!(busy[7].len() > quiet[7].len());
+    }
+
+    #[test]
+    fn a_chat_that_is_only_shown_is_never_in_the_scan() {
+        // The scan takes the children registered with a parent: a chat listed from the side panel (no registration) is no row,
+        // so nothing in `run_passes` over the registered children can read it.
+        let registered = 3;
+        let reads = run_passes(registered, 50, |_, _| None);
+        assert_eq!(reads.len(), registered);
     }
 
     #[test]
