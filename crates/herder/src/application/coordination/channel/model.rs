@@ -53,6 +53,9 @@ pub enum Entry {
         /// Why the notice could not be delivered, when it was given up.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         failed: Option<String>,
+        /// The harness has not shown the notice yet: a busy one does later.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        unconfirmed: bool,
     },
     Share {
         #[serde(rename = "keyHash", default, skip_serializing_if = "Option::is_none")]

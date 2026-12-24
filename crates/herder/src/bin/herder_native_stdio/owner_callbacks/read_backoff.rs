@@ -23,6 +23,40 @@ pub(super) fn after(entry: Option<(u32, u64)>, ok: bool, now: u64) -> Option<(u3
     (!ok).then(|| (entry.map_or(0, |(failures, _)| failures).saturating_add(1), now))
 }
 
+/// What one read of a polled child showed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Read {
+    /// The read failed.
+    Failed,
+    /// A turn is running, or a finished turn is not recorded yet: look again soon.
+    Active,
+    /// Every finished turn it shows is recorded already: nothing waits for this chat.
+    Settled,
+}
+
+/// The pause of a settled chat is the pause of this many failures in a row (480 s... see `gap_ms`): a chat nobody waits for
+/// costs a read, and so a tab of the runner, about every sixteen minutes instead of every pass (live 24.12: 630 children, 25
+/// reads per two seconds kept the serial runner busy and opened a tab for each).
+pub(super) const SETTLED_FAILURES: u32 = 6;
+
+/// Pure: whether a polled child's reads show it settled: it has finished turns and each one is recorded.
+pub(super) fn read_kind(ok: bool, turns_recorded: &[bool]) -> Read {
+    match (ok, turns_recorded.is_empty() || turns_recorded.iter().any(|recorded| !recorded)) {
+        (false, _) => Read::Failed,
+        (true, true) => Read::Active,
+        (true, false) => Read::Settled,
+    }
+}
+
+/// Pure: the entry after one more read.
+pub(super) fn after_read(entry: Option<(u32, u64)>, read: Read, now: u64) -> Option<(u32, u64)> {
+    match read {
+        Read::Failed => after(entry, false, now),
+        Read::Active => None,
+        Read::Settled => Some((SETTLED_FAILURES, now)),
+    }
+}
+
 /// An owner that has no event feed and no input polling is scanned by thread reads on every tick: those reads back off.
 pub(super) fn polled(owner: &BoundOwner) -> bool {
     owner.callback_events.is_none() && !profiles::profile(&owner.harness).callback_inputs
@@ -64,13 +98,33 @@ fn book() -> &'static Mutex<HashMap<RegistrationKey, (u32, u64)>> {
     BOOK.get_or_init(Default::default)
 }
 
-pub(super) fn is_due(key: &RegistrationKey, now: u64) -> bool {
-    book().lock().map_or(true, |book| due(book.get(key).copied(), now))
+/// Pure: may the child be read now? Its pause may be over, or something was sent to the chat after the pause began (a message,
+/// the autopilot, an automation: the chat has a new turn that a parent may wait for), and then it is read at once.
+pub(super) fn due_or_sent(entry: Option<(u32, u64)>, now: u64, sent_ms: impl FnOnce() -> Option<u64>) -> bool {
+    due(entry, now) || entry.is_some_and(|(_, at)| sent_ms().is_some_and(|sent| sent > at))
 }
 
-pub(super) fn settle(key: &RegistrationKey, ok: bool, now: u64) {
+pub(super) fn is_due(key: &RegistrationKey, now: u64, sent_ms: impl FnOnce() -> Option<u64>) -> bool {
+    let entry = book().lock().ok().and_then(|book| book.get(key).copied());
+    due_or_sent(entry, now, sent_ms)
+}
+
+/// The latest time (ms) something was sent to the chat through herder, from the intents of its parent's principal.
+pub(super) fn last_send_ms(db: &rusqlite::Connection, principal: &str, session_ref: &str) -> Option<u64> {
+    db.query_row(
+        "SELECT MAX(CAST(strftime('%s', updated_at) AS INTEGER)) FROM intents WHERE principal=?1 AND target=?2",
+        rusqlite::params![principal, session_ref],
+        |row| row.get::<_, Option<i64>>(0),
+    )
+    .ok()
+    .flatten()
+    .and_then(|secs| u64::try_from(secs).ok())
+    .map(|secs| secs.saturating_mul(1000))
+}
+
+pub(super) fn settle(key: &RegistrationKey, read: Read, now: u64) {
     let Ok(mut book) = book().lock() else { return };
-    match after(book.get(key).copied(), ok, now) {
+    match after_read(book.get(key).copied(), read, now) {
         Some(entry) => { book.insert(key.clone(), entry); }
         None => { book.remove(key); }
     }
@@ -79,6 +133,63 @@ pub(super) fn settle(key: &RegistrationKey, ok: bool, now: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn table_a_settled_chat_is_read_about_every_sixteen_minutes_and_an_active_one_at_once() {
+        assert_eq!(read_kind(false, &[true]), Read::Failed);
+        assert_eq!(read_kind(true, &[]), Read::Active, "a running turn shows no finished turn");
+        assert_eq!(read_kind(true, &[true, false]), Read::Active, "a finished turn that is not recorded yet");
+        assert_eq!(read_kind(true, &[true]), Read::Settled);
+        let settled = after_read(None, Read::Settled, 1_000);
+        assert_eq!(settled, Some((SETTLED_FAILURES, 1_000)));
+        assert!(!due(settled, 1_000 + 959_999) && due(settled, 1_000 + 960_000));
+        assert_eq!(after_read(settled, Read::Active, 2_000), None, "a chat that moves again is read at once");
+        assert_eq!(after_read(settled, Read::Failed, 5_000), Some((SETTLED_FAILURES + 1, 5_000)));
+        assert_eq!(after_read(None, Read::Failed, 5_000), Some((1, 5_000)));
+    }
+
+    /// The scan as the pass runs it, with a fake reader: `children` chats, one read per child at most per pass window.
+    /// `sent` gives the time of the last send to a child.
+    fn run_passes(children: usize, passes: u64, sent: impl Fn(usize, u64) -> Option<u64>) -> Vec<Vec<u64>> {
+        let mut book: Vec<Option<(u32, u64)>> = vec![None; children];
+        let mut reads: Vec<Vec<u64>> = vec![Vec::new(); children];
+        let mut start = 0;
+        for pass in 0..passes {
+            let now = pass * 2_000;
+            let window_start = start;
+            start = next_start(start, children, PASS_BUDGET);
+            for index in 0..children {
+                if !in_turn(index, children, window_start, PASS_BUDGET) { continue; }
+                if !due_or_sent(book[index], now, || sent(index, now)) { continue; }
+                reads[index].push(now);
+                // The fake chat: finished, its turn recorded.
+                book[index] = after_read(book[index], read_kind(true, &[true]), now);
+            }
+        }
+        reads
+    }
+
+    #[test]
+    fn scan_of_settled_children_reads_each_once_in_many_passes_and_a_new_send_is_read_in_the_next_pass_of_its_window() {
+        // 100 finished children, 30 minutes of two-second passes (900): without the pause every child was read 9 times.
+        let quiet = run_passes(100, 900, |_, _| None);
+        assert!(quiet.iter().all(|reads| reads.len() <= 2), "{:?}", quiet.iter().map(Vec::len).max());
+        // A message goes to child 7 at minute 20: its next window pass reads it, not sixteen minutes later.
+        let sent_at = 20 * 60_000;
+        let busy = run_passes(100, 900, |index, now| (index == 7 && now >= sent_at).then_some(sent_at));
+        let after: Vec<_> = busy[7].iter().filter(|at| **at >= sent_at).collect();
+        assert!(!after.is_empty() && *after[0] - sent_at <= 4 * 2_000 * 2, "read {:?} after the send", after.first());
+        assert!(busy[7].len() > quiet[7].len());
+    }
+
+    #[test]
+    fn a_chat_that_is_only_shown_is_never_in_the_scan() {
+        // The scan takes the children registered with a parent: a chat listed from the side panel (no registration) is no row,
+        // so nothing in `run_passes` over the registered children can read it.
+        let registered = 3;
+        let reads = run_passes(registered, 50, |_, _| None);
+        assert_eq!(reads.len(), registered);
+    }
 
     #[test]
     fn table_the_pause_after_failed_reads() {

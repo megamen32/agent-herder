@@ -227,3 +227,56 @@ fn sessions_and_tags_through_real_files() {
     let letter = json!({"topic":"t","me":"b","text":"z"});
     assert_eq!(run("mailbox_post", letter, Some("codex:2"), "m3")["wake"], json!({"on":false}));
 }
+
+/// What agents asked for on 24.12: a reader gets the instructions once, never
+/// more than fits one answer, and a writer learns who will not notice.
+#[cfg(unix)]
+#[test]
+fn reading_is_short_and_a_writer_learns_who_sleeps() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ChannelStore::new(dir.path());
+    let calls = std::cell::Cell::new(0);
+    let run = |name: &str, args: Value| {
+        calls.set(calls.get() + 1);
+        call(&store, name, args, &ctx(&format!("m{}", calls.get()))).unwrap()
+    };
+    let read = |args: Value| run("mailbox_read", args);
+    let say = |from: &str, text: &str, more: Value| {
+        let mut args = json!({"topic":"t","me":from,"text":text});
+        args.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        run("mailbox_post", args)
+    };
+    let sent = say("a", "one", json!({"to":["b","ghost","a"]}));
+    let sleepers = |sent: &Value| -> Vec<String> {
+        let rows = sent["asleep"].as_array().cloned().unwrap_or_default();
+        rows.iter().map(|row| row["id"].as_str().unwrap().to_owned()).collect()
+    };
+    assert_eq!(sleepers(&sent), ["b", "ghost"], "{sent}");
+    run("mailbox_join", json!({"topic":"t","me":"b","session":"https://claude.ai/duet/chan_01A?pane=tasks"}));
+    let sent = say("a", "two", json!({"to":["b"]}));
+    assert_eq!((sleepers(&sent).len(), &sent["wakes"]), (0, &json!(["b"])));
+
+    let first = read(json!({"topic":"t","me":"c"}));
+    assert!(first["guide"].is_string() && first["members"].is_array());
+    let later = read(json!({"topic":"t","me":"c"}));
+    assert!(later["guide"].is_null() && later["members"].is_null(), "{later}");
+    assert!(read(json!({"topic":"t","me":"c","help":true}))["guide"].is_string());
+    for noise in ["id", "nonce", "via"] {
+        assert!(first["posts"][0].get(noise).is_none(), "{noise} is of no use to a reader");
+    }
+
+    for _ in 0..40 {
+        say("a", &"д".repeat(1000), json!({}));
+    }
+    say("a", "watch out", json!({"tag":"important"}));
+    say("a", "for c", json!({"to":["c"]}));
+    let mine = read(json!({"topic":"t","me":"c","mine":true,"cursor":2}));
+    assert_eq!(mine["posts"].as_array().unwrap().len(), 2, "{mine}");
+    assert_eq!(mine["folded"]["count"], 40);
+    assert_eq!(mine["folded"]["open"], json!({"cursor":2,"all":true}));
+    let long = read(json!({"topic":"t","me":"d","limit":200}));
+    assert_eq!(long["truncated"], true);
+    assert!(long.to_string().len() < 50_000, "{}", long.to_string().len());
+    let next = read(json!({"topic":"t","me":"d","limit":200}));
+    assert_eq!(next["posts"][0]["seq"], long["cursor"].as_u64().unwrap() + 1);
+}

@@ -154,8 +154,9 @@ impl Waker {
             };
             let outcome = deliver(args).await;
             if let Err(reason) = &outcome {
+                let what = if reason == OUTCOME_UNKNOWN { "unconfirmed" } else { "failed" };
                 herder::qlog!(
-                    "mailbox wake failed topic={} member={} reason={reason}",
+                    "mailbox wake {what} topic={} member={} reason={reason}",
                     id.0, id.1
                 );
             }
