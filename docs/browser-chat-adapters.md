@@ -334,7 +334,7 @@ helper but keep their own composer and Send selectors. Drafts are stored
 in mode-0600 JSON files inside mode-0700 directories, split by provider
 and SHA-256 account scope. Neither tokens, cookies nor prompt text are
 stored in draft metadata. The number of drafts never
-stops a create; a list shows the newest 1000 of an account.
+stops a create, and none is dropped.
 
 An aborted pre-click operation returns the draft to pending. Once a click
 may have occurred, a missing response or missing native route is marked

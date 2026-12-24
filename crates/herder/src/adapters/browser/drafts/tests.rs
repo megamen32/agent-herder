@@ -473,11 +473,14 @@ fn missing_reads_stay_read_only_and_files_are_private() {
 }
 
 #[test]
-fn concurrent_creates_past_a_full_list_all_land_and_the_list_keeps_the_newest() {
+fn concurrent_creates_past_many_records_all_land_and_the_list_shows_every_record() {
+    const OLD: usize = 1000;
     let home = Home::new();
     let old = |n: usize| format!("draft:d0010000-0000-4000-8000-{n:012}");
-    for n in 0..LISTED_DRAFTS {
-        home.legacy("zai", &json!({"id":old(n),"title":"old","state":"pending","createdAt":format!("2026-01-01T00:00:00.{n:09}Z")}));
+    for n in 0..OLD {
+        // The oldest record is a first send that an earlier process left in flight.
+        let state = if n == 0 { "sending" } else { "pending" };
+        home.legacy("zai", &json!({"id":old(n),"title":"old","state":state,"createdAt":format!("2026-01-01T00:00:00.{n:09}Z")}));
     }
     let go = Arc::new(Barrier::new(2));
     let created: Vec<_> = thread::scope(|threads| {
@@ -494,10 +497,11 @@ fn concurrent_creates_past_a_full_list_all_land_and_the_list_keeps_the_newest() 
     });
     let store = home.store("zai");
     let list = store.list().unwrap();
-    assert_eq!(list.len(), LISTED_DRAFTS);
+    assert_eq!(list.len(), OLD + 2);
     assert!(list[..2].iter().all(|draft| created.contains(&draft.id)));
-    assert!(!list.iter().any(|draft| draft.id == old(0)));
-    assert_eq!(store.get(&old(0)).unwrap().title, "old");
+    assert_eq!(list.last().unwrap().id, old(0));
+    store.recover_orphaned_sends();
+    assert_eq!(store.get(&old(0)).unwrap().state, DraftState::Uncertain);
 }
 
 #[test]
