@@ -231,7 +231,6 @@
 - [ ] Канарейка Hermes переведена на AHAP (`scripts/native-hermes-herder.mjs` говорит с `herder_hermes_ahap` по JSON-RPC, `native-hermes-canary.py` считает хеш бинаря). Живой прогон на сервере-44 не делался. Проверить на стенде. Отличия от TS-версии: терминальное событие `nativeType` теперь `cli-completed` (TS давал `cli-exit`), проверка транскрипта идёт через `JSON.stringify`, потому что Rust отдаёт массив строк, а не строку.
 - [ ] Hermes, Rust-паритет (`docs/plans/hermes-rust-parity.md`): в job-режиме нет `getRawTranscript` (нужен буфер stdout/stderr и `redactSensitive`), нет observation-фолбэка для чужого id в `getSession`/`listSessions`/`getSessionMessages`/`getTranscript`, нет чтения HumanStop-стора, нет `pending` в `getCoordinationMessageAdmission`, нет событий gateway и MCP-уведомлений, нет `init` с пробой `conversations_list`.
 - [ ] Qoder, Rust-паритет (`docs/plans/qoder-rust-parity.md`): `qoderArgs`, `cwd`, `env` из TS-конструктора не переносятся; таймаут `--list-models` 3 с вместо 2400 мс; общий `runtime::run` режет stdout на 64 КБ.
-- [ ] Qoder: правило фильтра `--list-models` (строки `Model`, `----`, `error reading model list`) раньше проверял TS-тест `tests/model-catalog-parsers.test.ts`, который удалён вместе с парсером. Добавить Rust-тест на `qoder_port::models`.
 - [ ] TS, оставшийся после удаления: `packages/agent-resume/src/hermes/wake.ts` (Hermes wake, отдельный пакет) и ZCode/MiniMax. Правило владельца «на TS остаются только веб-UI и bezbrowser» пока не выполнено; ZCode и MiniMax вне этого PR.
 - bezbrowser (bridge): the events of a tab-scoped page script (`bezbrowser.emit` from the MAIN world) reach `browser_script_events` only while the tab is leased, whichever scope the script has (found 23.12: a turn whose lease was released right after the click gave no event, with the script running in the page). Herder keeps the lease for the length of a turn (`page::hold`); a bridge that relays the events of a tab-scoped script without a lease would make that unnecessary.
 
@@ -269,3 +268,7 @@ TS-адаптер `ZcodeAdapter` и раннер `src/ahap-zcode-runner.ts` уд
 # Удаление старых имён MCP (срок 2027-01-07)
 
 - [ ] До 07.01.2027 удалить старые мультиплексные имена (`LEGACY_TOOL_NAMES` в `crates/herder/src/mcp/catalog/flat.rs`) вместе с их разбором, тестами и `LEGACY_TOOL_NAMES_REMOVE_AFTER`. С 08.01 `scripts/check_remove_after.py` красит новые PR. Перед удалением проверить журнал: строк `deprecated herder MCP tool` с этими именами быть не должно.
+
+# Живой ночной прогон через веб-интерфейс (2026-12-24)
+
+- [ ] По ночам никто не проверяет живой путь через веб-интерфейс на настоящих аккаунтах: создать чат, получить ответ, продолжить, увидеть в UI. Прежняя проверка «Installed Vibe functional smoke» удалена: она была привязана к стёртому TS-релизу и падала на подготовке каждую ночь с 07.12. Стенды в CI проверяют тот же путь с поддельным ChatGPT. Вернуться после трёх настоящих задач ChatGPT подряд до PR; новую проверку писать через MCP herder.

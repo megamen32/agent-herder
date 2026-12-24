@@ -466,3 +466,45 @@ fn a_new_chat_that_lost_its_tab_before_its_first_read_is_opened_again() {
         assert_eq!(*owner.opened.lock().unwrap(), expected, "{minutes_later}: {warnings:?}");
     }
 }
+
+/// Live 24.12.2026 20:50: the leader's answer was not seen for 12 minutes, and both work chats stood still all that
+/// time. The question stays open; its late answer is about a result the chat has already left.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_goes_on_when_its_leader_is_silent() {
+    let directory = tempfile::tempdir().unwrap();
+    let owner = Arc::new(Owner { answers: Mutex::new([Answer::Sent, Answer::Sent].into()), ..Owner::default() });
+    let app = application(directory.path(), &owner);
+    let store = edge::WorkflowEdge { application: &app, selected: tick_edge::selected(&app.workflows).unwrap(), profile: "maha", chat: CHAT };
+    let (mut asked, token) = store.load("maha", CHAT).unwrap();
+    let start = asked.active.as_ref().unwrap().start.clone();
+    let answer = start.previous_answer.clone().unwrap();
+    let run = asked.runtime.run.as_mut().unwrap();
+    run.state.corrections.clear();
+    run.state.phase = Phase::Reviewing { result_id: answer.id.clone() };
+    run.state.last_progress_at = T0 / 1000;
+    let ask = Ask { key: format!("{}:7:0", start.manual_key), session: run.reservation.leader.clone(), role: Role::Leader, prompt: "p".into() };
+    asked.version += 1;
+    asked.runtime.pending = vec![Intent {
+        key: ask.key.clone(),
+        effect: Effect::AskLeader { session: ask.session.clone(), result_id: answer.id.clone(), prompt: ask.prompt.clone() },
+        receipt: None,
+        attempts: 0,
+    }];
+    assert!(store.compare_and_set(&asked, token).unwrap());
+    production_ask::admit_ask(&app, &ask).unwrap();
+
+    let messages = start.preceding.iter().cloned().chain([answer]).collect();
+    let page = Ok(Some(ConversationSnapshot { messages, omitted: Some(false), contiguous_tail_start: None }));
+    let definition = tick_edge::selected(&app.workflows).unwrap();
+    let mut sent = Vec::new();
+    for minute in 1..=5 {
+        let runs = production_ask::run_views(&app).unwrap();
+        tick_edge::settle(&app, &definition, &account(), CHAT, &page, &runs, T0 + minute * 60_000, None).await.unwrap();
+        sent.push(owner.calls.lock().unwrap().iter().filter(|(session, ..)| session == SESSION).count());
+    }
+
+    assert_eq!(sent, [0, 0, 0, 1, 1], "the leader has four minutes, then the chat goes on once");
+    let text = owner.calls.lock().unwrap().iter().find(|(session, ..)| session == SESSION).unwrap().2.clone();
+    assert_eq!(text, prompts::correction_text(true, super::leader_silent::GO_ON));
+    assert!(record(&app).active.is_some());
+}
