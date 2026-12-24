@@ -222,8 +222,6 @@
 - Следом: ask по принятому промпту без явного end-of-turn завершается по стабильности чата; при появлении перехвата (A) заменить стабильность признаком done/conversation-turn-complete.
 - Очередь записи SQLite при медленном диске: watchdog.rs:327 занимал очередь записи (за минуту 64 захвата, 56 с суммарно вместо 3–5; queue_timeout до 20 с; session_create получал create_queue_unavailable). Писать только при изменении или пачкой, не держать запись во время чтения, создание сессий выше watchdog; начать с падающего теста с искусственно медленной записью.
 
-### Изоляция теста role_chats (23.12)
-- `workflows::autopilot::role_chats::tests::autopilot_role_chats_sent_draft_route_is_the_chat_the_autopilot_holds` стабильно красный локально в рабочих деревьях на server-100 (route_of_draft возвращает None), в CI зелёный. Вероятно зависит от окружения разработчика (HOME / каталоги draft-хранилища). Воспроизвести, изолировать tempdir-ом.
 
 
 - Tab labels and the lanes of a runner (found 2026-12-23 on pro100): read tabs (`with_opened_tab`) and tabs opened to send into a chat nobody has open (`open_chat_tab`) are created without a route label, so a runner that dies between "open" and "close" leaves them for good; they count only toward the ceiling now. Give them a label (kind read) at creation, make the label principal the same for the main and the `-quick` lane of one profile, and let a restarted runner close its own unleased orphans. Nothing unlabeled is closed automatically.
