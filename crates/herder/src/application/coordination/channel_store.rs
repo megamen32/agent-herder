@@ -53,6 +53,21 @@ impl ChannelStore {
         Ok(secret.trim().into())
     }
 
+    /// The chats known by their marks (`mailbox_marks`), one JSON line each.
+    pub fn callers(&self) -> io::Result<String> {
+        match fs::read(self.root.join("callers.jsonl")) {
+            Ok(bytes) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn add_caller(&self, line: &str) -> io::Result<()> {
+        let mut file = open(&self.root.join("callers.jsonl"))?;
+        let _lock = Lock::exclusive(&file)?;
+        append(&mut file, line)
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }
