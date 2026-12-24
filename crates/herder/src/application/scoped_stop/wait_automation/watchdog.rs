@@ -390,6 +390,9 @@ impl WaitAutomationApplication {
         };
         let idle_only = crate::adapters::ahap_dispatch::manifest::caps(self.source.harness()).idle_continuation;
         if idle_only && !enabled { return Ok(()); }
+        // An open question to a person holds the session (`Selection::Skip`): the chat is not read for it. The question
+        // lives in the local request store, so this costs no read of the page and no write gate.
+        if questions.has_outstanding(&human)? { return Ok(()); }
         let control = w.control.clone();
         let observation = tokio::task::spawn_blocking(move || control.watchdog_observe(&address))
             .await
