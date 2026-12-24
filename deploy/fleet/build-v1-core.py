@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Package prebuilt V1 core/bootstrap and four TS runners; never install/switch.
+"""Package prebuilt V1 core/bootstrap, the Rust ZCode AHAP binary and TS runners; never install/switch.
 
 From the checkout root:
   python3 deploy/fleet/build-v1-core.py --output /absolute/new/candidate \
@@ -24,7 +24,9 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
-RUNNERS = ("opencode", "zcode", "browser", "codex")
+RUNNERS = ("opencode", "browser", "codex")
+# ZCode is served only by the Rust binary; it is pinned as-is, never bundled or node-checked.
+RUST_ADAPTERS = {"zcode": "herder_zcode_ahap"}
 CORE_RELEASE_SCHEMA = "agent-family.core-release.v1"
 CORE_ID = "agent-platform-rust-core"
 CORE_VERSION = "1"
@@ -48,7 +50,7 @@ async function bundleEntry(input, output) {
 '''
 BUNDLE = BUNDLE_RUNTIME + r'''
 const [compiled, output] = process.argv.slice(1);
-for (const name of ['opencode', 'zcode', 'browser', 'codex']) {
+for (const name of ['opencode', 'browser', 'codex']) {
   await bundleEntry(`${compiled}/ahap-${name}-runner.js`, `${output}/ahap-${name}-runner.mjs`);
 }
 '''
@@ -124,11 +126,12 @@ def build(args):
         ["git", "rev-parse", "--verify", "--end-of-options", args.source_sha + "^{commit}"],
         cwd=ROOT, text=True).strip()
     core, bootstrap, node = map(executable, (args.core, args.bootstrap, args.node))
+    zcode_ahap = executable(args.zcode_ahap)
     compat = executable(args.compat) if args.compat else None
     compiled = args.compiled_dir.resolve(strict=True)
     entries = {name: compiled / f"ahap-{name}-runner.js" for name in RUNNERS}
     entry_hashes = {name: digest(path) for name, path in entries.items()}
-    inputs = {"core": core, "bootstrap": bootstrap, "node": node}
+    inputs = {"core": core, "bootstrap": bootstrap, "node": node, "zcode": zcode_ahap}
     if compat is not None:
         inputs["compat"] = compat
     input_hashes = {name: digest(path) for name, path in inputs.items()}
@@ -136,7 +139,7 @@ def build(args):
     fixture = output / "fixture"
     fixture.mkdir(mode=0o700)
     names = {"core": "herder_native_stdio", "bootstrap": "ahap-owner-bootstrap",
-             "node": "node", "compat": "herder-compat"}
+             "node": "node", "compat": "herder-compat", "zcode": RUST_ADAPTERS["zcode"]}
     shipped = {}
     for name, source in inputs.items():
         target = fixture / names[name]
@@ -151,6 +154,7 @@ def build(args):
     if entry_hashes != {name: digest(path) for name, path in entries.items()}:
         raise RuntimeError("Compiled entrypoint changed while bundling")
     adapters = {name: fixture / f"ahap-{name}-runner.mjs" for name in RUNNERS}
+    adapters["zcode"] = shipped["zcode"]
     if set(fixture.iterdir()) != set(shipped.values()) | set(adapters.values()):
         raise RuntimeError("Bundler emitted unexpected files; refusing an unpinned component")
     # The browser entrypoint is shared; harness identity remains explicit at launch.
@@ -158,7 +162,9 @@ def build(args):
     hashes = {name: digest(path) for name, path in shipped.items()}
     hashes["adapter"] = digest(adapters["opencode"])
     hashes["adapters"] = {name: digest(path) for name, path in adapters.items()}
-    for path in set(adapters.values()):
+    for name, path in adapters.items():
+        if name in RUST_ADAPTERS:
+            continue
         subprocess.run([str(shipped["node"]), "--check", str(path)],
                        check=True, env={"PATH": os.defpath}, timeout=30)
         path.chmod(0o400)
@@ -248,6 +254,8 @@ def main():
     parser.add_argument("--node", type=Path, required=True)
     parser.add_argument("--core", type=Path, default=ROOT / "crates/herder/target/debug/herder_native_stdio")
     parser.add_argument("--bootstrap", type=Path, default=ROOT / "crates/herder/target/debug/ahap-owner-bootstrap")
+    parser.add_argument("--zcode-ahap", type=Path, default=ROOT / "crates/herder/target/debug/herder_zcode_ahap",
+                        help="Rust herder_zcode_ahap binary served as the zcode adapter")
     parser.add_argument("--compiled-dir", type=Path, default=ROOT / ".tmp/v1-dist")
     parser.add_argument("--compat", type=Path, default=None,
                         help="optional herder-compat translator binary to pin in the manifest")

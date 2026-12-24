@@ -582,7 +582,7 @@ def inside(release, source, configuration):
             else:
                 raise RuntimeError('official ZCode supervisor readiness timeout')
             phase = 'project_setup'
-            setup = setup_official_project(node, home, project, home, release / 'dist')
+            setup = setup_official_project(home, project, home)
             phase = 'herder_start'
             herder = subprocess.Popen([str(node), str(release / 'dist/index.js')], cwd=project, env=env,
                                      stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)

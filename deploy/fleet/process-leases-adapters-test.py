@@ -1216,8 +1216,8 @@ class NativeProfileMigrationContracts(MigrationFixture):
         candidate.create(path, b"")
         self.save_profile(path, zcode)
         self.seal_baseline()
-        path = self.new / "fixture/ahap-zcode-runner.mjs"
-        candidate.create(path, b"new ZCode runner", 0o400)
+        path = self.new / "fixture/herder_zcode_ahap"
+        candidate.create(path, b"new ZCode runner", 0o500)
         old = self.base["adapters"]["zcode"]
         self.migration_key = "adapter_migration"
         self.migration = candidate.stage_adapter_migration(self.base, self.manifest, self.selection,
@@ -1265,7 +1265,7 @@ class FreshBundlerContract(unittest.TestCase):
                 "src/herder-process-remote-bridge.ts": 'import { evidence } from "agent-resume-mcp"; export const result = evidence + "-remote";\n',
                 "deploy/fleet/build-v1-core.py": Path(__file__).with_name("build-v1-core.py").read_text(),
             }
-            for kind in ("opencode", "zcode", "browser", "codex"):
+            for kind in ("opencode", "browser", "codex"):
                 files["src/ahap-" + kind + "-runner.ts"] = 'import { evidence } from "agent-resume-mcp"; export const receipt = evidence;\n'
             for name, data in files.items():
                 path = source / name
@@ -1280,12 +1280,12 @@ class FreshBundlerContract(unittest.TestCase):
             old = root / "old.mjs"
             candidate.create(old, b"previous adapter")
             base = {"node": str(node), "sha256": {"node": candidate.digest(node),
-                    "adapters": {kind: candidate.digest(old) for kind in ("opencode", "zcode", "codex")}},
-                    "adapters": {kind: str(old) for kind in ("opencode", "zcode", "codex")}, "source_commit": sha}
+                    "adapters": {kind: candidate.digest(old) for kind in ("opencode", "codex")}},
+                    "adapters": {kind: str(old) for kind in ("opencode", "codex")}, "source_commit": sha}
             compilation = candidate.compile_typescript(source, output, sha, base)
-            adapters, evidence = candidate.bundle_adapters(source, output, sha, base, ["opencode", "zcode", "codex"], compilation)
+            adapters, evidence = candidate.bundle_adapters(source, output, sha, base, ["opencode", "codex"], compilation)
             remote = candidate.bundle_process_remote_bridge(source, output, sha, base, compilation)
-            self.assertEqual(set(adapters), {"opencode", "zcode", "codex"})
+            self.assertEqual(set(adapters), {"opencode", "codex"})
             self.assertEqual(evidence["source_commit"], sha)
             self.assertEqual(git("status", "--porcelain"), "")
             for item in adapters.values():

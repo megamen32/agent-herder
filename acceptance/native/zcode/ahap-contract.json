@@ -1,7 +1,7 @@
 {
   "contract": "AHAP/0.1",
   "harness": "zcode",
-  "composition": "src/ahap-zcode-runner.ts -> existing src/adapters/zcode.ts ZcodeAdapter -> existing native ZCode app-server driver",
+  "composition": "crates/herder/src/bin/herder_zcode_ahap.rs -> crates/herder/src/adapters/zcode (Rust observer and writer) -> existing native ZCode official-server driver",
   "provenance": {
     "ci_task": "/home/roomhacker/agents-projects/agent-herder/.agents/tasks/20261105-deterministic-harness-ci/leaves/L45.json",
     "ci_result": "dcb01f5e",
@@ -10,16 +10,27 @@
     "model_requests": 5,
     "elapsed_seconds": 26.6
   },
-  "argv": ["$AHAP_ZCODE_SERVER_NODE", "$AHAP_ZCODE_SERVER_ENTRY"],
+  "argv": [
+    "$HERDER_ZCODE_AHAP"
+  ],
   "cwd": "$AHAP_ZCODE_CWD",
   "required_environment": {
     "AHAP_VERSION": "0.1",
     "AHAP_HARNESS": "zcode",
-    "AHAP_ZCODE_SERVER_NODE": "absolute executable path",
-    "AHAP_ZCODE_SERVER_ENTRY": "absolute legacy CI ZCode server entry path",
-    "AHAP_ZCODE_CWD": "absolute working directory for the native driver"
+    "AHAP_ZCODE_TRANSPORT": "official-server (the only transport; custom-stdio is not ported to Rust)",
+    "AHAP_ZCODE_CWD": "absolute working directory for the native driver",
+    "AHAP_ZCODE_STATE_DIR": "absolute lease state directory; writer methods need it with AHAP_ZCODE_LEASE_GENERATION",
+    "AHAP_ZCODE_LEASE_GENERATION": "positive lease generation; without it the process serves reads only"
   },
-  "exposed_methods": ["initialize", "init", "createSession", "sendMessage", "getSession", "getSessionMessages", "shutdown"],
+  "exposed_methods": [
+    "initialize",
+    "init",
+    "createSession",
+    "sendMessage",
+    "getSession",
+    "getSessionMessages",
+    "shutdown"
+  ],
   "send_policy": "Queue only; preserves caller inputId separately from native receipt; ambiguous create/send is UNKNOWN and never retried",
   "receipt_contract": {
     "nativeInputMessageId": "Only the exact ZCode native user message row whose sourceCommandId matches the adapter-derived native command ID; read-only zcodeNativeAdmission lookup",
@@ -27,6 +38,6 @@
     "without_native_user_message_anchor": "Return the original admitted/pending/inputId fields without nativeInputMessageId; AHAP core keeps the receipt UNKNOWN",
     "caller_input_id": "Never renamed, hashed, or copied into nativeInputMessageId"
   },
-  "source_contract_command": "npx vitest run --root . --config vitest.config.ts tests/ahap-zcode-runner.test.ts",
+  "source_contract_command": "cd crates/herder && CARGO_TARGET_DIR=/tmp/ts2rs-target CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 cargo test --locked --test zcode_ts_parity --test zcode_ahap",
   "native_acceptance": "NOT RUN; separate leaf V078; do not replay V072D/V072E UNKNOWN"
 }
