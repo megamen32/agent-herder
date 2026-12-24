@@ -257,7 +257,7 @@ impl Record {
                 provider != Provider::ChatGpt
                     || self.state == DraftState::Pending
                     || !valid_message(&a.input)
-                    || a.text.len() > 16_000
+                    || !crate::domain::attachment::browser_message_fits(&a.text)
                     || a.text.contains('\0')
                     || a.ticket
                         .as_deref()

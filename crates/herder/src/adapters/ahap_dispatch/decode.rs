@@ -86,7 +86,7 @@ pub(super) fn params(method: &str, mut v: Value, browser: bool) -> Result<Params
         "sendMessage" | "sendActiveMessage" => {
             o["message"]
                 .as_str()
-                .is_some_and(|s| !s.is_empty() && (!browser || s.encode_utf16().count() <= 16000))
+                .is_some_and(|s| !s.is_empty() && (!browser || crate::domain::attachment::browser_message_fits(s)))
                 && o.get("queue").is_none_or(Value::is_boolean)
                 && o.get("inputId").is_none_or(exact)
                 && (method != "sendActiveMessage"

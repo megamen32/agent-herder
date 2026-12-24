@@ -8,6 +8,46 @@ pub(super) fn cold_refusal(provider: Provider, params: &super::Value) -> Result<
         "reason":super::BrowserSubmitError::BeforeSend.refusal_reason()}))
 }
 
+/// Pure: what is wrong with the send options, as a short code for the log (never the text itself).
+pub(super) fn options_problem(provider: Provider, options: &super::Value) -> &'static str {
+    let Some(object) = options.as_object() else { return "options_not_an_object" };
+    match object.get("message").and_then(super::Value::as_str) {
+        None => "message_missing",
+        Some(text) if !crate::domain::attachment::browser_message_fits(text) => "message_too_long",
+        Some(text) if text.trim().is_empty() && !object.contains_key("attachments") => "message_empty",
+        Some(text) if provider == Provider::Zai && !crate::domain::attachment::has_browser_caption(text) => "caption_missing",
+        Some(_) => "options_not_accepted",
+    }
+}
+
+/// Options the runner refuses before any tab is touched: nothing was sent, so the answer says so (a bare `Invalid` was read by
+/// the owner as an unknown outcome and held the session for ten minutes, live 24.12), and the log names the problem.
+pub(super) fn refused_options(provider: Provider, id: &str, options: &super::Value) -> super::Value {
+    let problem = options_problem(provider, options);
+    crate::adapters::chatgpt::diag_emit(&format!("chatgpt sendMessage refused before any send: {problem}"));
+    let key = options.get("inputId").and_then(super::Value::as_str).filter(|k| !k.is_empty() && k.len() <= 4096 && !k.chars().any(char::is_control)).unwrap_or("-");
+    let units = options.get("message").and_then(super::Value::as_str).map(|text| text.encode_utf16().count());
+    serde_json::json!({"inputId":key,"sessionId":id,"harness":provider.name(),
+        "ok":false,"notSubmitted":true,"admission":"not_submitted",
+        "reason":super::BrowserSubmitError::BeforeSend.refusal_reason(),
+        // What the sender needs to shorten the text (numbers and a code, never the text).
+        "detail":{"code":problem,"units":units,"limitUnits":crate::domain::attachment::BROWSER_MESSAGE_UNITS}})
+}
+
+#[test]
+fn a_refused_send_names_its_problem_and_says_that_nothing_was_sent() {
+    use serde_json::json;
+    let long = json!({"message":"я".repeat(16_001),"inputId":"k"});
+    assert_eq!(options_problem(Provider::ChatGpt, &long), "message_too_long");
+    assert_eq!(options_problem(Provider::ChatGpt, &json!({"inputId":"k"})), "message_missing");
+    assert_eq!(options_problem(Provider::ChatGpt, &json!({"message":"  ","inputId":"k"})), "message_empty");
+    assert_eq!(options_problem(Provider::ChatGpt, &json!("x")), "options_not_an_object");
+    let result = refused_options(Provider::ChatGpt, "chat", &long);
+    assert_eq!((result["notSubmitted"].as_bool(), result["admission"].as_str(), result["inputId"].as_str()), (Some(true), Some("not_submitted"), Some("k")));
+    assert!(result.get("admissionUnknown").is_none());
+    assert_eq!((result["detail"]["code"].as_str(), result["detail"]["units"].as_u64(), result["detail"]["limitUnits"].as_u64()), (Some("message_too_long"), Some(16_001), Some(16_000)));
+}
+
 #[test]
 fn cold_miss_preserves_not_submitted_evidence() {
     let result = cold_refusal(Provider::ChatGpt, &serde_json::json!({"id":"missing","options":{"inputId":"once","message":"hello"}})).unwrap();
@@ -145,10 +185,13 @@ pub(super) fn limit(
 }
 #[test]
 fn chatgpt_message_byte_limit() {
-    for (size, accepted) in [(12_000, true), (16_001, false)] {
+    for (size, accepted) in [(12_000, true), (16_000, true), (16_001, false)] {
         let value = serde_json::json!({"message":"x".repeat(size),"inputId":"key"});
         assert_eq!(super::send_options(super::Provider::ChatGpt, &value).is_ok(), accepted);
     }
+    // The size of the autopilot's questions of 24.12: 9,000 Russian characters, 15 KB. In units this is fine.
+    let russian = serde_json::json!({"message":"я".repeat(9_000),"inputId":"key"});
+    assert!(super::send_options(super::Provider::ChatGpt, &russian).is_ok());
 }
 pub(super) fn read_error(reason: super::RpcError, id: &serde_json::Value) -> serde_json::Value {
     use super::RpcError;
