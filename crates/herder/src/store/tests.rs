@@ -530,3 +530,29 @@ fn an_unchanged_schema_is_compared_once_and_a_changed_one_again() {
     Connection::open(&path).unwrap().execute_batch("DROP TABLE foreign_object").unwrap();
     assert!(check().0);
 }
+
+/// The production owner stores live behind a symlinked directory; the gate lock
+/// accepts that path, so the upgrade must accept it too.
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn v5_upgrade_accepts_a_store_reached_through_a_symlinked_directory() {
+    use std::os::unix::fs::MetadataExt;
+    let (_root, path, gate) = test_support::v4_fixture();
+    drop(gate);
+    let links = tempfile::tempdir().unwrap();
+    let link = links.path().join("authority");
+    std::os::unix::fs::symlink(path.parent().unwrap(), &link).unwrap();
+    let gate_path = link.join("gate");
+    let meta = std::fs::symlink_metadata(&gate_path).unwrap();
+    let gate = crate::application::target_gate::acquire_pinned(&gate_path, meta.dev(), meta.ino()).unwrap();
+    Writer::open_file(&link.join("state.db")).unwrap().migrate_search_v5(&gate).unwrap();
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn v5_upgrade_refusal_names_its_reason() {
+    let (_root, path, _gate) = test_support::v4_fixture();
+    let (_other_root, _, other_gate) = test_support::v4_fixture();
+    let error = Writer::open_file(&path).unwrap().migrate_search_v5(&other_gate).unwrap_err();
+    assert!(error.to_string().contains("directory of its gate"), "{error}");
+}

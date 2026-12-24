@@ -36,7 +36,7 @@ fn main() -> ExitCode {
         [command, flag, profile]
             if command == "upgrade-search" && flag == "--trusted-owner-profile" =>
         {
-            upgrade_search(Path::new(profile))
+            return upgrade_search_report(Path::new(profile));
         }
         [command, flag, profile]
             if command == "close-stale-outbox" && flag == "--trusted-owner-profile" =>
@@ -64,15 +64,35 @@ fn main() -> ExitCode {
     }
 }
 
+/// The upgrade names the step that failed and the cause behind it.
+fn upgrade_search_report(profile: &Path) -> ExitCode {
+    match upgrade_search(profile) {
+        Ok(report) => {
+            println!("{report}");
+            ExitCode::SUCCESS
+        }
+        Err((step, cause)) => {
+            eprintln!("{}", serde_json::json!({"error":step,"detail":cause}));
+            ExitCode::from(2)
+        }
+    }
+}
+
+type UpgradeFailure = (&'static str, String);
+
 /// This explicit maintenance command is separate from all session read paths.
 /// The trusted profile selects an existing authority; its generation and both
 /// pinned file identities are rechecked before a schema upgrade is attempted.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn upgrade_search(profile: &Path) -> Result<serde_json::Value, &'static str> {
+fn upgrade_search(profile: &Path) -> Result<serde_json::Value, UpgradeFailure> {
     use herder::application::scoped_stop::ScopedAuthority;
     use rusqlite::{Connection, OpenFlags};
     use serde::Deserialize;
     use std::{fs, path::PathBuf, time::Duration};
+
+    fn failed(step: &'static str, cause: &dyn std::fmt::Debug) -> UpgradeFailure {
+        (step, format!("{cause:?}"))
+    }
 
     #[derive(Deserialize)]
     struct SearchProfile {
@@ -82,38 +102,38 @@ fn upgrade_search(profile: &Path) -> Result<serde_json::Value, &'static str> {
     }
 
     let profile: SearchProfile =
-        serde_json::from_slice(&fs::read(profile).map_err(|_| "profile_unavailable")?)
-            .map_err(|_| "invalid_profile")?;
+        serde_json::from_slice(&fs::read(profile).map_err(|e| failed("profile_unavailable", &e))?)
+            .map_err(|e| failed("invalid_profile", &e))?;
     let authority =
         ScopedAuthority::new(profile.database.clone(), profile.gate, profile.generation)
-            .map_err(|_| "invalid_authority")?;
+            .map_err(|e| failed("invalid_authority", &e))?;
     let (gate, writer) = authority
         .lock_bounded(Duration::from_secs(5))
-        .map_err(|_| "authority_unavailable")?;
+        .map_err(|e| failed("authority_unavailable", &e))?;
     let read = Connection::open_with_flags(&profile.database, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(|_| "authority_unavailable")?;
+        .map_err(|e| failed("authority_unavailable", &e))?;
     let version: i32 = read
         .pragma_query_value(None, "user_version", |r| r.get(0))
-        .map_err(|_| "authority_unavailable")?;
+        .map_err(|e| failed("authority_unavailable", &e))?;
     drop(read);
     match version {
         4 => {
             writer
                 .migrate_search_v5(&gate)
-                .map_err(|_| "search_migration_failed")?;
+                .map_err(|e| failed("search_migration_failed", &e))?;
             // Reopen through the exact-schema validator before reporting success.
             herder::store::Writer::open_file(&profile.database)
-                .map_err(|_| "search_migration_verification_failed")?;
+                .map_err(|e| failed("search_migration_verification_failed", &e))?;
             Ok(serde_json::json!({"schema_version":5,"previous_version":4,"changed":true}))
         }
         5 => Ok(serde_json::json!({"schema_version":5,"previous_version":5,"changed":false})),
-        _ => Err("search_migration_requires_v4"),
+        other => Err(("search_migration_requires_v4", format!("the store has schema {other}"))),
     }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn upgrade_search(_profile: &Path) -> Result<serde_json::Value, &'static str> {
-    Err("search_migration_unsupported_platform")
+fn upgrade_search(_profile: &Path) -> Result<serde_json::Value, UpgradeFailure> {
+    Err(("search_migration_unsupported_platform", String::new()))
 }
 
 /// Dry-run by default. `--apply` closes stale callback outbox rows under the
