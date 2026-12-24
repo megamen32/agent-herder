@@ -199,7 +199,7 @@ impl Sessions {
     }
 }
 
-async fn mounted_page(config: &Config, remote: &str) -> Result<Option<Page>, RpcError> {
+pub(in crate::adapters::browser) async fn mounted_page(config: &Config, remote: &str) -> Result<Option<Page>, RpcError> {
     use crate::adapters::chatgpt::passive::{observe_cached, PassiveError};
     // The tab of a running turn is not claimed by a read: each claim is a new lease and loses the page script's events.
     if let (Some(browser), Some(mcp)) = (config.browser_id.as_deref(), config.bezbrowser.clone())

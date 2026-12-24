@@ -6,6 +6,7 @@ mod text_binding;
 mod bounded_read;
 mod read_gap;
 mod read_step;
+mod anchor_pause;
 pub(super) mod reread;
 mod observed;
 mod foreign_draft;

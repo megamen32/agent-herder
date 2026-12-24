@@ -281,7 +281,7 @@ fn rpc(
                 return Err(protocol_failure(s, method));
             }
             return Err(if safe_read(method) {
-                AhapError::Read(ReadFailure::remote(&object["error"]))
+                AhapError::Read(ReadFailure::remote_of(&object["error"], method))
             } else if let Some(reason) = tab_limit::rejected(harness, method, object) {
                 AhapError::ChatGptTabLimit(reason)
             } else if object.len() == 3

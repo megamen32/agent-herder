@@ -277,7 +277,7 @@ async fn a_read_is_answered_while_a_write_is_in_flight_and_writes_keep_their_ord
     impl Dispatcher for Fake {
         type Busy = ();
         fn busy(&self) {}
-        fn answer_while_busy(_: &(), method: &str, _: &Value) -> Option<Result<Value, RpcError>> {
+        async fn answer_while_busy(_: &(), method: &str, _: &Value) -> Option<Result<Value, RpcError>> {
             match method {
                 "listSessions" => Some(Ok(json!(["drafts only"]))),
                 "getSession" | "getSessionMessages" => Some(Err(RpcError::Unavailable)),
@@ -334,6 +334,67 @@ async fn a_read_is_answered_while_a_write_is_in_flight_and_writes_keep_their_ord
         write.shutdown().await.unwrap();
         let order = timeout(Duration::from_secs(5), serving).await.unwrap().unwrap();
         assert_eq!(order, ["createSession", "sendMessage", "archiveSession"]);
+    }).await;
+}
+
+/// Three chats at once, one with a long send: the chat a tab shows is read at once from that tab, the chat nobody shows is
+/// refused as busy with the name of the call that holds the runner and for how long (it is not a failure of the chat).
+#[tokio::test]
+async fn a_chat_that_a_tab_shows_is_read_while_another_chat_is_written_and_the_other_is_told_what_holds_the_runner() {
+    use super::serve::{Dispatcher, serve_with};
+    use std::sync::Arc;
+    use tokio::{io::{AsyncBufReadExt, AsyncWriteExt, BufReader}, sync::Notify, time::{Duration, timeout}};
+
+    struct Fake { started: Arc<Notify>, gate: Arc<Notify> }
+    impl Dispatcher for Fake {
+        type Busy = ();
+        fn busy(&self) {}
+        async fn answer_while_busy(_: &(), method: &str, params: &Value) -> Option<Result<Value, RpcError>> {
+            match (method, params["id"].as_str()) {
+                ("getSessionMessages", Some("shown")) => Some(Ok(json!([{"id": "m1", "role": "assistant"}]))),
+                ("getSessionMessages", _) => Some(Err(RpcError::Busy)),
+                _ => None,
+            }
+        }
+        async fn dispatch(&mut self, method: &str, _: &Value) -> Result<Value, RpcError> {
+            if method == "sendMessage" {
+                self.started.notify_one();
+                self.gate.notified().await;
+            }
+            Ok(json!({"method": method}))
+        }
+        async fn tab_ask(&self, _: &Value) -> Value { Value::Null }
+        async fn finish(&mut self) -> std::io::Result<()> { Ok(()) }
+    }
+
+    tokio::task::LocalSet::new().run_until(async {
+        let (started, gate) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let (client, server) = tokio::io::duplex(16 * 1024);
+        let (read, mut write) = tokio::io::split(client);
+        let (server_read, server_write) = tokio::io::split(server);
+        let mut fake = Fake { started: started.clone(), gate: gate.clone() };
+        let serving = tokio::task::spawn_local(async move {
+            serve_with(&mut fake, BufReader::new(server_read), server_write, Duration::from_millis(100)).await.unwrap();
+        });
+        let send = |id: u64, method: &str, chat: &str| format!("{}\n", json!({"jsonrpc":"2.0","id":id,"method":method,"params":{"id":chat}}));
+        write.write_all(send(1, "sendMessage", "writing").as_bytes()).await.unwrap();
+        timeout(Duration::from_secs(5), started.notified()).await.expect("the send started");
+        write.write_all(send(2, "getSessionMessages", "shown").as_bytes()).await.unwrap();
+        write.write_all(send(3, "getSessionMessages", "nobody-shows").as_bytes()).await.unwrap();
+        let mut lines = BufReader::new(read).lines();
+        async fn next<R: tokio::io::AsyncBufRead + Unpin>(lines: &mut tokio::io::Lines<R>) -> Value {
+            serde_json::from_str(&timeout(Duration::from_secs(5), lines.next_line()).await.expect("answered while the send waited").unwrap().unwrap()).unwrap()
+        }
+        let shown = next(&mut lines).await;
+        assert_eq!((shown["id"].as_u64(), shown["result"][0]["id"].as_str()), (Some(2), Some("m1")), "read from its tab, not refused");
+        let refused = next(&mut lines).await;
+        assert_eq!(refused["id"].as_u64(), Some(3));
+        assert_eq!(refused["error"]["data"]["error"], "runner_busy_with_a_write");
+        assert_eq!(refused["error"]["data"]["busyMethod"], "sendMessage", "the refusal names the call in flight");
+        assert!(refused["error"]["data"]["busyForMs"].as_u64().is_some());
+        gate.notify_one();
+        write.shutdown().await.unwrap();
+        timeout(Duration::from_secs(5), serving).await.unwrap().unwrap();
     }).await;
 }
 
