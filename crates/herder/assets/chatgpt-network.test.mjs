@@ -418,3 +418,27 @@ test('a list that is not what we know is silence, and a long one comes in pages'
   const many = Array.from({ length: 120 }, (_, n) => ({ id: CHAT.slice(0, -3) + String(n).padStart(3, '0') }));
   same(chatEvents({ items: many }, false).map(([, data]) => data.chats.length), [50, 50, 20]);
 });
+
+// Live 24.12: a fresh document gets the first page of the sidebar inside its HTML, not with a request. The site streams it as
+// `streamController.enqueue("P21:[…]\n")`: the arrays of all lines are one table, an object names its keys and values by place.
+test('the list that comes inside the HTML names the chats too', () => {
+  const other = CHAT.replace('6b2b', '6b2c');
+  const enqueue = text => ({ textContent: `window.__reactRouterContext.streamController.enqueue(${JSON.stringify(text)});` });
+  const first = [{ _1: 2 }, 'loaderData', { _3: 4 }, 'root', 'x', 'P21'];
+  // Places 6…: the list, its keys and two chats; -5 is null.
+  const list = [{ _7: 8 }, 'items', [9, 10], { _11: 12, _13: 14, _15: 16, _17: 18, _19: -5 }, { _11: 20, _13: 21, _15: 16, _17: 22 },
+    'id', CHAT, 'title', 'Чат "в кавычках"', 'update_time', '2026-12-24T10:00:00Z', 'is_archived', false, 'conversation_origin', other, 'Старый', true];
+  const whole = JSON.stringify(first) + '\nP21:' + JSON.stringify(list) + '\nP22:7\n';
+  const scripts = [{ textContent: 'var a = "enqueue"' }, enqueue(whole.slice(0, 90)), enqueue(whole.slice(90)), { textContent: 'window.__reactRouterContext.streamController.enqueue(' }];
+  const listeners = [];
+  const document = { readyState: 'loading', scripts: [], addEventListener: (name, fn) => listeners.push([name, fn]) };
+  const { events } = load(undefined, { document });
+  const chats = () => events.filter(([name]) => name === 'chats').map(([, data]) => data.chats);
+  same(chats(), [], 'the HTML is still coming');
+  document.scripts = scripts;
+  for (const [name, fn] of listeners) if (name === 'DOMContentLoaded') fn();
+  const expected = [[{ id: CHAT, title: 'Чат "в кавычках"', at: '2026-12-24T10:00:00Z', origin: null }]];
+  same(chats(), expected);
+  const late = load(undefined, { document: { readyState: 'complete', scripts } });
+  same(late.events.filter(([name]) => name === 'chats').map(([, data]) => data.chats), expected, 'a script saved into a loaded page reads it at once');
+});

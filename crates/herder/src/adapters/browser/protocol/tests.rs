@@ -387,3 +387,33 @@ async fn chats_the_page_listed_are_in_the_inventory_without_a_tab() {
     let calls = browser.0.lock().unwrap();
     assert!(calls.iter().all(|call| call == "browser_script_events:" || call == "browser_tabs:list"), "no tab, no request: {calls:?}");
 }
+
+/// An account whose runner is always at work is still looked at: the listing answers with what is known and looks behind the answer.
+#[tokio::test]
+async fn a_listing_while_the_runner_is_busy_takes_in_what_the_page_listed() {
+    use crate::application::{browser_chat_parent::BrowserMcp, completion::ParentSinkError};
+    const CHAT: &str = "6b26a218-9318-83eb-be97-1b9b22e4ae43";
+    struct Ring;
+    impl BrowserMcp for Ring {
+        fn call(&self, _: &str, _: Value) -> Result<Value, ParentSinkError> {
+            Ok(json!({"events": [{"name": "chats", "data": {"chats": [{"id": CHAT, "title": "Чат"}]}}], "next": 1}))
+        }
+    }
+    let home = tempfile::tempdir().unwrap();
+    let mut cfg = config(Provider::ChatGpt);
+    cfg.browser_id = Some("fixture".into());
+    cfg.bezbrowser = Some(std::sync::Arc::new(Ring));
+    cfg.home = home.path().into();
+    let ask = || super::serve::busy_read(&cfg, "listSessions", &json!({"options": {"inventory": true}})).unwrap().unwrap();
+    assert_eq!(ask(), json!([]), "the answer does not wait for the browser");
+    // The look is a task of this runtime: give it turns until it is done; the limit only turns a hang into a failure.
+    let rows = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        loop {
+            match ask() {
+                rows if rows == json!([]) => tokio::task::yield_now().await,
+                rows => break rows,
+            }
+        }
+    }).await.expect("the look behind the answer never ended");
+    assert_eq!(rows[0]["title"], "Чат", "{rows}");
+}
