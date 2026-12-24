@@ -1,6 +1,5 @@
 //! Stale active starts. A chat record keeps `active` and its role reservation until the tick stops
-//! the run. The tick reads a record only when a sweep sees its chat tab, and the run's own progress
-//! timeout is evaluated only there. When the chat-run job ends outside the tick (a herder restart,
+//! the run. When the chat-run job ends outside the tick (a herder restart,
 //! a cancel), nothing else writes the record, so its roles stay reserved. This module decides from
 //! the job state whether an active start is stale. All functions are pure; the reads and the CAS
 //! save are in `tick_edge::clear_stale_active`.

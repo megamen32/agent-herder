@@ -67,8 +67,12 @@ The goal is kept: its run begins with the first answer in that session. A turn a
   opened in, the state and checks of the pull requests the answer links (`gh` of herder's user), and whether the files it names
   exist. What could not be read is `unknown` and stops nothing.
 - `mention` of an account in the `autopilot` runtime settings is the name of the app the executor works through, with or
-  without `@`: every message the autopilot sends then starts with «Продолжай через @name.». Users name their app
-  differently, so there is no default, and without the setting nothing is added. The file is read on every sweep.
+  without `@`: every new correction then starts with «Продолжай через @name.» (a pause notice does not, and a
+  repeated delivery keeps the text it was created with). Users name their app differently, so there is no default, and
+  without the setting nothing is added. The file is read on every sweep.
+- A work chat whose tab is closed is opened again, one chat a minute. Until then its run is
+  kept by the stored record: a correction that is already decided is sent, and the time limit still counts. An answer of
+  the summarizer or the leader waits for the tab, because a person may have written in the chat meanwhile.
 - The executor's words about the owner are not the owner. The leader can end the run as stopped by the owner only with the id of a
   message a person wrote in the session; otherwise it is asked once more, and then the thread that gave the task is.
 - After 5 returned "done" or "blocked" claims the run pauses and asks that thread.

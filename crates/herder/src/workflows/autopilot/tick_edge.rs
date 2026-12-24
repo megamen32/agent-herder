@@ -3,26 +3,22 @@
 //! sweep through `cron::tick`, then settles each discovered chat with `run_once`. Every decision
 //! is in `settings`, `tick_loop`, `cron` and `live`; this file only loads, calls and saves.
 use super::{
-    ChatRecord, DiscoveryEdge, ask_delivery, baseline, bezbrowser,
+    ChatRecord, DiscoveryEdge, ask_delivery, baseline, bezbrowser, browser_tick,
     ask_run::RunView,
     chat_run, cron,
-    cron_state::WorkflowPace,
-    pace,
     edge::{self, WorkflowEdge},
     live,
     live_run::{self, Settled},
-    production_ask,
     production_edges::Production,
     role_chats,
     role_guard,
     roles::{self, Reservation},
-    session_source, session_tick,
+    session_tick,
     settings,
     stale_active::{self, RunLookup},
     tick_loop::{self, Account},
-    visibility, work_tabs,
+    visibility,
 };
-use crate::adapters::cdp::CdpTargetIdentity;
 use crate::adapters::chatgpt::passive::{ConversationSnapshot, PassiveError};
 use crate::application::{coordination::channel_store::ChannelStore, autopilot_hold};
 use crate::workflows::{WorkflowApplication, WorkflowDefinition, WorkflowRepository};
@@ -136,7 +132,7 @@ mod startup_tests {
 }
 
 /// Pure: every chat the sweep listed, in sweep order: the read ones first, then the waiting ones.
-fn listed_chats(sweep: &cron::Sweep) -> Vec<Option<String>> {
+pub(super) fn listed_chats(sweep: &cron::Sweep) -> Vec<Option<String>> {
     sweep
         .found
         .iter()
@@ -183,8 +179,8 @@ pub async fn run_native(app: &WorkflowApplication, now_ms: u64) -> Result<Value,
     let (bound, skipped) = bezbrowser::plan(&browser, &sources, crate::application::browser_mcp::load);
     let mut warnings = settings.warnings;
     warnings.extend(skipped);
-    // Stale starts are cleared before the sweep: a chat whose tab is closed is never settled, so this is
-    // the only place where its dead run releases its roles. A failed check only warns (fail open).
+    // Stale starts are cleared before the sweep: a run whose job ended outside the tick releases
+    // its roles here, also when nothing of its chat can be read. A failed check only warns (fail open).
     for account in &accounts {
         match clear_stale_active(app, &account.profile, now_ms) {
             Ok(chats) => warnings.extend(chats.iter().map(|chat| {
@@ -194,8 +190,6 @@ pub async fn run_native(app: &WorkflowApplication, now_ms: u64) -> Result<Value,
         }
     }
     let host = app.host.as_ref().ok_or("workflow host is unavailable")?;
-    let store = WorkflowPace { repository: &app.workflows, workflow: WORKFLOW };
-    let baselines = baseline::WorkflowBaseline { repository: &app.workflows, workflow: WORKFLOW };
     let mut settled = 0usize;
     let mut swept = false;
     // Session accounts: their chats are herder sessions, read through the session port. A failure of one
@@ -218,118 +212,11 @@ pub async fn run_native(app: &WorkflowApplication, now_ms: u64) -> Result<Value,
         }
     }
     for (account, binding) in &bound {
-        let identity = CdpTargetIdentity {
-            node_id: host.instance_ref.clone(),
-            instance_id: binding.browser_id.clone(),
-            // Claiming a tab fills the per-tab fields; this value only names the browser.
-            browser_context_id: binding.browser_id.clone(),
-            target_id: "bezbrowser".into(),
-        };
-        // Each account has its own pace: its pause and its per-chat read times are stored under its profile.
-        // `active` is read before the sweep turn is waited for, so it can be a little stale: a run that starts
-        // while this tick waits is seen by the next sweep. It only picks the per-chat interval of this sweep
-        // (the shorter one for an open run), so a stale list delays or shortens one read at most.
-        // The chats this account still works through, queued starts included: they are read first, and their
-        // tabs are not closed to make room for another tab.
-        let working = protected_chats(&app.workflows, &account.profile).map_err(|error| error.to_string())?;
-        crate::adapters::browser::tab_pins::publish(&binding.browser_id, &working, crate::workflows::util::unix_ms());
-        let outcome = cron::tick(true, &store, crate::workflows::util::unix_ms, &cron::SWEEP_TURN, binding.mcp.clone(), identity.clone(), &account.profile, &account.account, &working)
-            .await
-            .map_err(|error| error.to_string())?;
-        let sweep = match outcome {
-            cron::Outcome::Off => continue,
-            cron::Outcome::Paused { until_ms, last_failure } => {
-                warnings.push(pace::paused_warning(&account.profile, until_ms, last_failure.as_ref()));
-                continue;
-            }
-            cron::Outcome::Swept(sweep) => sweep,
-        };
-        swept = true;
-        // A paused account keeps its pause, but the chats read successfully in this sweep are still settled
-        // (`cron::settles`); the failed reads send nothing and write nothing.
-        let paused = cron::paused_after_sweep(&sweep);
-        // The first listed sweep of an account stores its chats as the baseline. Those chats keep the
-        // first-observation exemption; a chat first seen later is new and its history is read.
-        // The baseline holds every listed chat, the ones waiting for their turn included.
-        let listed = baseline::listed_chats(&listed_chats(&sweep));
-        let stored = baselines.load(&account.profile).map_err(|error| error.to_string())?;
-        let fresh = baseline::first_sweep(stored.as_ref(), now_ms, listed.as_deref());
-        // A paused account saves no baseline; the unsaved one still judges the settles of this sweep.
-        if let Some(created) = cron::baseline_to_save(paused, fresh.clone())
-            && let Err(error) = baselines.save(&account.profile, &created)
-        {
-            warnings.push(format!("autopilot account {}: baseline not saved: {error}", account.profile));
-        }
-        let known = fresh.or(stored);
-        let definition = selected(&app.workflows)?;
-        // The roles and the ask runs are read only when a chat is settled: a paused sweep settles its successful
-        // reads alone, and that settle needs them to skip role chats and to redrive asks. The configured summarizer
-        // and leader are resolved through the owner's session registry. The draft root comes from the instance
-        // profile, as its runner derives it, not from this process's HOME. An unresolved reference only warns,
-        // with the reason (fail open).
-        let (runs, role_ids) = if cron::needs_settle_context(paused, &sweep.found) {
-            let runs = production_ask::run_views(app)?;
-            let resolver = role_chats::RegistryRoleChats {
-                db: app.session_db.clone(),
-                drafts: role_chats::draft_routes(&account.profile, &sources),
-            };
-            let roles = role_chats::inspect_roles(&resolver, account);
-            warnings.extend(role_guard::unresolved_warning(&account.profile, &role_chats::unresolved_reasons(&roles)));
-            (runs, role_guard::role_chats(&role_chats::chats_of(&roles)))
-        } else {
-            (Vec::new(), Vec::new())
-        };
-        if paused {
-            warnings.extend(cron::paused_sweep_warnings(&account.profile, &sweep));
-        } else {
-            warnings.extend(visibility::sweep_warning(&account.profile, sweep.listed));
-            warnings.extend(visibility::waiting_warning(&account.profile, sweep.waiting.len()));
-            warnings.extend(cron::found_warnings(&account.profile, &sweep.found));
-        }
-        let discovered = listed_chats(&sweep);
-        let (to_settle, guard_warnings) = role_chats::settle_chats(&discovered, &role_ids);
-        warnings.extend(guard_warnings);
-        // The chats settled now are held before the settle: the question it hands out must not take their tabs.
-        let read: Vec<String> = sweep.found.iter().filter_map(|found| found.chat.clone()).filter(|chat| to_settle.contains(chat)).collect();
-        crate::adapters::browser::tab_pins::publish(&binding.browser_id, &work_tabs::held(&working, &read), crate::workflows::util::unix_ms());
-        if let Some(chat) = work_tabs::lost(&working, &discovered, now_ms).filter(|_| !paused) {
-            let instance = bezbrowser::instance_name(&account.profile);
-            warnings.push(work_tabs::open_again(session_tick::port_of(host).as_ref(), &host.identity, &instance, &chat).await);
-        }
-        let mut done: Vec<String> = Vec::new();
-        for found in &sweep.found {
-            let Some(chat) = &found.chat else { continue };
-            if !to_settle.contains(chat) || !cron::settles(paused, &found.result) {
-                continue;
-            }
-            let (_, chat_warnings) =
-                settle(app, &definition, account, chat, &found.result, &runs, now_ms, known.as_ref()).await?;
-            warnings.extend(chat_warnings);
-            done.push(chat.clone());
-            settled += 1;
-        }
-        // A chat left for a later tick settles from its stored record alone: no observation, so its run
-        // keeps the pending steps and the time limits it already has.
-        let unobserved: Result<Option<ConversationSnapshot>, PassiveError> = Ok(None);
-        for chat in &sweep.waiting {
-            if paused || !to_settle.contains(chat) {
-                continue;
-            }
-            let (_, chat_warnings) =
-                settle(app, &definition, account, chat, &unobserved, &runs, now_ms, known.as_ref()).await?;
-            warnings.extend(chat_warnings);
-            done.push(chat.clone());
-            settled += 1;
-        }
-        // A chat that owes a callback and was not settled above (its tab may be closed) gets the callback from
-        // its record alone, without a read, as the session transport does (`session_tick::run_account`).
-        let records = session_tick::chat_records(&app.workflows, &account.profile).map_err(|error| error.to_string())?;
-        for chat in session_source::owed_callback_chats(&account.profile, &records, &done) {
-            let (_, chat_warnings) =
-                settle(app, &definition, account, &chat, &unobserved, &runs, now_ms, known.as_ref()).await?;
-            warnings.extend(chat_warnings);
-            settled += 1;
-        }
+        let (count, ran, account_warnings) =
+            browser_tick::run_account(app, account, &binding.browser_id, binding.mcp.clone(), &sources, now_ms).await?;
+        settled += count;
+        swept |= ran;
+        warnings.extend(account_warnings);
     }
     Ok(json!({"chats": settled, "sweep": swept, "warnings": warnings}))
 }
@@ -371,7 +258,7 @@ fn publish_holds(app: &WorkflowApplication, accounts: &[Account], sources: &[bez
 }
 
 /// Effect: the chats of one profile the autopilot still needs open, from the stored chat records.
-fn protected_chats(repository: &WorkflowRepository, profile: &str) -> io::Result<Vec<String>> {
+pub(super) fn protected_chats(repository: &WorkflowRepository, profile: &str) -> io::Result<Vec<String>> {
     let file = repository.read()?;
     let records: Vec<serde_json::Value> = file
         .state
