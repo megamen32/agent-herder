@@ -413,7 +413,7 @@ async fn with_opened_tab<T: Send + 'static>(
                     Ok(())
                 } else {
                     match &mut *page {
-                        Page::ChatGpt(reader) if reused.load(Ordering::SeqCst) => reader.reopen_conversation(&remote).await.map_err(Into::into),
+                        Page::ChatGpt(reader) if reused.load(Ordering::SeqCst) => { reader.mark_navigated(); reader.reopen_conversation(&remote).await.map_err(Into::into) } // a kept tab is no blank home, whatever it was opened as
                         _ => open_waiting(page, &remote).await,
                     }
                 };
