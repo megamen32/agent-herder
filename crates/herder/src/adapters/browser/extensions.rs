@@ -8,7 +8,7 @@ use crate::{
         ahap_contract::{ExtensionOutcome, ExtensionReceipt, ListExtensionsOptions},
         chatgpt::{
             ChatGptReader,
-            extensions::{self as decide, AppPage, Existing, Listing, Place, Plugin},
+            extensions::{self as decide, AppPage, Existing, Listing, Place, Plugin, Submitted},
         },
     },
     domain::{
@@ -187,6 +187,7 @@ async fn apply(
         ExtensionAction::Add => decide::server_url(change).map_err(Stop::Said)?,
         _ => return Err(Stop::Said("action_unsupported")),
     };
+    let mut replaced = false;
     if let Some(plugin) = found {
         let shown = app_page(page, plugin, true).await?;
         match decide::existing(&shown, url, change.force).map_err(Stop::Said)? {
@@ -194,32 +195,47 @@ async fn apply(
                 let outcome = if decide::connected(&shown) == Some(true) { ExtensionOutcome::Working } else { ExtensionOutcome::NotConfirmed };
                 return Ok(decide::receipt(outcome, false));
             }
-            Existing::Same => return connect(page, config, target, change, false).await,
-            Existing::Replace => delete(page, plugin, touched).await?,
+            Existing::Same => return connect(page, config, target, change, false, touched).await,
+            Existing::Replace => {
+                delete(page, plugin, touched).await?;
+                replaced = true;
+            }
         }
     }
     let form = step(page, "extForm", json!({"name": change.name, "url": url})).await?;
     if form["ready"] != true || form["name"] != change.name.as_str() || form["url"] != url {
         return Err(Stop::Said("chatgpt_form_not_accepted"));
     }
-    let created = press(page, "extCreate", json!({}), touched).await?;
-    if created["answer"].is_null() {
-        return Err(Stop::Said("chatgpt_create_not_answered"));
+    let mut outcome = submit(page, "OAUTH", touched).await?;
+    if outcome == Submitted::WithoutLogin {
+        outcome = submit(page, "NONE", touched).await?;
     }
-    if created["answer"]["ok"] != true {
-        return Ok(ExtensionReceipt { error: Some(decide::refusal_text(&created["answer"])), ..decide::receipt(ExtensionOutcome::NotConnected, false) });
+    match outcome {
+        Submitted::Created { connect: true } => connect(page, config, target, change, true, touched).await,
+        Submitted::Created { connect: false } => Ok(decide::receipt(ExtensionOutcome::NotConfirmed, true)),
+        // After `force` the former app is gone, though the new one was refused.
+        Submitted::Refused(text) => Ok(ExtensionReceipt { error: Some(text), ..decide::receipt(ExtensionOutcome::NotConnected, replaced) }),
+        Submitted::WithoutLogin | Submitted::Unanswered => Err(Stop::Said("chatgpt_create_not_answered")),
     }
-    if created["connect"] != true {
-        return Ok(decide::receipt(ExtensionOutcome::NotConfirmed, true));
-    }
-    connect(page, config, target, change, true).await
+}
+
+async fn submit(page: &mut ChatGptReader, auth: &str, touched: &mut bool) -> Result<Submitted, Stop> {
+    press(page, "extCreate", json!({"auth": auth}), touched).await.map(|answer| decide::submitted(&answer))
 }
 
 /// Presses "Connect" and follows the tab: to the end, or to the login page of the server.
-async fn connect(page: &mut ChatGptReader, config: &Config, target: &str, change: &ExtensionChange, changed: bool) -> Result<ExtensionReceipt, Stop> {
-    step(page, "extConnect", json!({})).await?;
+async fn connect(
+    page: &mut ChatGptReader,
+    config: &Config,
+    target: &str,
+    change: &ExtensionChange,
+    changed: bool,
+    touched: &mut bool,
+) -> Result<ExtensionReceipt, Stop> {
+    // The page of an app opens the same question that the form ends with; the answer to it is given once.
+    let mut submitted = press(page, "extConnect", json!({}), touched).await?["submitted"] == true;
     let browser = config.browser_id.as_deref().unwrap_or_default();
-    let (mut login, mut again, mut away) = (None, true, false);
+    let (mut login, mut away) = (None, false);
     let end = Instant::now() + CONNECT;
     while Instant::now() < end {
         sleep(LOOK).await;
@@ -235,10 +251,8 @@ async fn connect(page: &mut ChatGptReader, config: &Config, target: &str, change
                 if shown["answer"]["ok"] == true {
                     return Ok(decide::receipt(ExtensionOutcome::Working, changed));
                 }
-                // The page of an app opens the same question that the form ends with.
-                if again && !changed && shown["connect"] == true {
-                    again = false;
-                    step(page, "extConnect", json!({})).await?;
+                if !submitted && shown["connect"] == true {
+                    submitted = press(page, "extConnect", json!({}), touched).await?["submitted"] == true;
                 }
             }
         }

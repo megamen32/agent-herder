@@ -149,3 +149,21 @@ fn a_refusal_is_one_line_of_the_provider() {
     assert_eq!(refusal_text(&json!({"error":"Unsafe\n URL","status":400})), "Unsafe URL");
     assert_eq!(refusal_text(&json!({"error":null,"status":502})), "ChatGPT answered with status 502");
 }
+
+#[test]
+fn a_submitted_form_is_judged_by_the_answers_of_the_site() {
+    let refused = |text: &str| Submitted::Refused(text.into());
+    for (created, discovered, expected) in [
+        (json!({"ok":true,"status":200}), json!({"ok":true,"status":200}), Submitted::Created { connect: true }),
+        (json!({"ok":false,"status":400,"error":"Unsafe"}), Value::Null, refused("Unsafe")),
+        // The request broke off: the app may exist.
+        (json!({"ok":false,"status":0}), Value::Null, Submitted::Unanswered),
+        (Value::Null, json!({"ok":false,"status":404}), Submitted::WithoutLogin),
+        (Value::Null, json!({"ok":false,"status":502}), refused("ChatGPT answered with status 502")),
+        (Value::Null, json!({"ok":true,"status":200}), Submitted::Unanswered),
+        (Value::Null, Value::Null, Submitted::Unanswered),
+    ] {
+        let answer = json!({"created":created,"discovered":discovered,"connect":true});
+        assert_eq!(submitted(&answer), expected, "{answer}");
+    }
+}

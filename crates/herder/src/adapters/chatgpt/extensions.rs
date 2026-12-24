@@ -135,6 +135,30 @@ pub(crate) fn existing(page: &AppPage, wanted: &str, force: bool) -> Result<Exis
     }
 }
 
+/// What a submitted form led to.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Submitted {
+    /// `connect`: the question to connect the new app is open.
+    Created { connect: bool },
+    /// The server has no OAuth. Nothing was created; the form is still open.
+    WithoutLogin,
+    /// The words of the site; nothing was created.
+    Refused(String),
+    Unanswered,
+}
+
+pub(crate) fn submitted(answer: &Value) -> Submitted {
+    let (created, discovered) = (&answer["created"], &answer["discovered"]);
+    match (created["ok"].as_bool(), discovered["ok"].as_bool()) {
+        (Some(true), _) => Submitted::Created { connect: answer["connect"] == true },
+        (Some(false), _) if created["status"] == 0 => Submitted::Unanswered,
+        (Some(false), _) => Submitted::Refused(refusal_text(created)),
+        (None, Some(false)) if discovered["status"] == 404 => Submitted::WithoutLogin,
+        (None, Some(false)) => Submitted::Refused(refusal_text(discovered)),
+        _ => Submitted::Unanswered,
+    }
+}
+
 /// `None`: the page showed neither a login nor a button that asks for one.
 pub(crate) fn connected(page: &AppPage) -> Option<bool> {
     match &page.links {
@@ -180,7 +204,7 @@ pub(crate) fn login_receipt(changed: bool, url: String, browser: &str, target: &
 }
 
 /// ChatGPT's own words about a refusal, on one line.
-pub(crate) fn refusal_text(answer: &Value) -> String {
+fn refusal_text(answer: &Value) -> String {
     match answer["error"].as_str().map(|text| super::printable(text, 300)).filter(|text| !text.is_empty()) {
         Some(text) => text,
         None => format!("ChatGPT answered with status {}", answer["status"].as_u64().unwrap_or(0)),

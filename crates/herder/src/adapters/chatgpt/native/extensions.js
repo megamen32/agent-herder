@@ -156,30 +156,25 @@ async function chatGptExtensions(request, {fail, visible}) {
   if (request.op === 'extCreate') {
     const submit = () => dialog()?.querySelector('form button[type="submit"]');
     const auth = authentication(dialog()?.querySelector('form'));
-    if (!enabled(submit()) || !auth) return missing('submit_button');
-    // On submit the page asks the server for its OAuth settings first. A server without OAuth (404) leaves the form
-    // as it was, with nothing created, and is submitted once more as one that needs no login.
+    if (!auth) return missing('authentication_field');
+    set(auth, request.auth);
+    if (!await until(() => enabled(submit()), 5000)) return missing('submit_button');
+    observe();
     submit().click();
-    const refused = () => seen().discovered && !seen().discovered.ok;
-    await until(() => seen().created || refused(), request.waitMs);
-    if (!seen().created && refused()) {
-      if (seen().discovered.status !== 404) return {pressed: true, answer: seen().discovered};
-      set(auth, 'NONE');
-      if (!await until(() => enabled(submit()), 5000)) return {pressed: true, answer: seen().discovered};
-      submit().click();
-      await until(() => seen().created, request.waitMs);
-    }
-    const answer = seen().created;
-    if (!answer?.ok) return {pressed: true, answer: answer ?? null};
-    return {pressed: true, answer, connect: !!await until(() => dialog() && connecting(), 15000)};
+    // With OAuth the page asks the server for its settings first, and creates nothing when that fails.
+    await until(() => seen().created || (seen().discovered && !seen().discovered.ok), request.waitMs);
+    const {created = null, discovered = null} = seen();
+    return {created, discovered, connect: !!created?.ok && !!await until(() => dialog() && connecting(), 15000)};
   }
   if (request.op === 'extConnect') {
     observe();
     const connect = await until(connecting, request.waitMs);
     if (!connect) return missing('connect_button');
+    // In the question the button connects; on the page of the app it only opens that question.
+    const submitted = !!dialog();
     // The page may leave for the server's login: the answer goes first.
     setTimeout(() => connect.click(), 50);
-    return {pressed: true};
+    return {submitted};
   }
   if (request.op === 'extLinked') return {answer: seen().linked ?? null, open: !!dialog(), connect: !!(dialog() && connecting())};
   fail('invalid');

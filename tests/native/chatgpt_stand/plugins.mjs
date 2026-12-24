@@ -94,6 +94,8 @@ export async function servePlugins(q, s, { account, user, log }) {
     if (asked.mcp_url.startsWith(BAD)) return json({ detail: "The server is not safe" }, 400), true;
     return json({ connector: { id: add(asked.name, asked.mcp_url, asked.auth_request.supported_auth[0].type === "OAUTH", null), name: asked.name } }), true;
   }
+  // Slower than herder's look at the page, and the button of the question stays enabled meanwhile.
+  if (p.startsWith("/backend-api/aip/connectors/links/")) { log("connect", { p }); await new Promise(r => setTimeout(r, 1800)); }
   if (p === "/backend-api/aip/connectors/links/noauth") { apps.get(JSON.parse(await body(q)).connector_id).link = "ACTIVE"; return json({ id: "link_1", actions: [] }), true; }
   if (p === "/backend-api/aip/connectors/links/oauth") { const id = at.searchParams.get("connector_id"); return json({ redirect_url: `${LOGIN}/oauth/authorize?client_id=c&state=${id}` }), true; }
   if (q.method === "DELETE" && p.startsWith("/backend-api/ps/plugins/plugin_")) { const id = p.slice(31); log("delete", { name: apps.get(id)?.name }); apps.delete(id); return s.writeHead(204).end(), true; }

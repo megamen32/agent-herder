@@ -57,13 +57,17 @@ def run(stack, bins, root):
 
     exact(listed(), {"gptadmin": "installed", "docs": "installed", "private": "installed"}, "the list after")
     exact(change("private", url=OPEN, force=True)[:2], ("working", True), "replaced by force")
+    exact(len(world.rows("connect")), 4, "every question to connect is answered once")
+    refused = change("docs", url="https://bad.fixture/mcp", force=True)
+    exact(refused[:2], ("not_connected", True), "a refused replacement: the former app is gone")
+    exact(change("docs", url=OPEN)[:2], ("working", True), "attached again")
     for name in ("docs", "private"):
         exact(change(name, "remove")[:2], ("removed", True), f"{name} removed")
     exact(change("docs", "remove")[:2], ("removed", False), "removed before")
     exact(change("local", url=None, server={"command": ["npx", "x"]})[0], "only_url_servers_supported", "a local program")
     exact(change("docs", url=OPEN, project="/srv/x")[0], "only_global_scope_supported", "a project")
     exact(listed(), {"gptadmin": "installed"}, "nobody else's app was touched")
-    exact([row["name"] for row in world.rows("create")], ["docs", "bad", "private", "private"], "one request for every app")
+    exact([row["name"] for row in world.rows("create")], ["docs", "bad", "private", "private", "docs", "docs"], "one request for every app")
     return {"created": len(world.rows("create")), "deleted": len(world.rows("delete"))}
 
 
