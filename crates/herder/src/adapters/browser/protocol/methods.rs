@@ -118,7 +118,11 @@ fn handoff_methods_are_only_advertised_on_chatgpt_bezbrowser() {
 pub(in crate::adapters::browser) fn stored_error(error: std::io::Error) -> super::RpcError {
     match error.kind() {
         std::io::ErrorKind::NotFound => super::RpcError::Missing,
-        _ => super::RpcError::Unavailable,
+        _ => {
+            // The store refuses a hundredth draft: that one is told apart, it filled up with our own chats (live 24.12).
+            super::super::cause::note(if error.to_string().contains("100 drafts") { "draft_limit" } else { "draft_store_failed" });
+            super::RpcError::Unavailable
+        }
     }
 }
 

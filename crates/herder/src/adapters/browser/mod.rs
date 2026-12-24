@@ -21,6 +21,7 @@ pub(crate) mod page;
 #[cfg(unix)]
 mod port;
 #[cfg(unix)]
+pub(crate) mod cause;
 mod protocol;
 #[cfg(unix)]
 mod ring_turn;

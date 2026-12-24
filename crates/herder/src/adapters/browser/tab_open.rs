@@ -24,9 +24,10 @@ pub(super) async fn existing_anchor(config: &Config) -> Result<Page, RpcError> {
 }
 
 pub(super) async fn list_tabs(config: &Config) -> Result<Value, RpcError> {
-    let mcp = config.bezbrowser.clone().ok_or(RpcError::Unavailable)?;
-    let browser = config.browser_id.as_deref().ok_or(RpcError::Unavailable)?;
-    let listing = call_mcp(mcp, "browser_tabs", json!({"action":"list", "browserId":browser})).await.map_err(|_| RpcError::Unavailable)?;
+    let unbound = || { super::cause::note("no_bezbrowser_binding"); RpcError::Unavailable };
+    let mcp = config.bezbrowser.clone().ok_or_else(unbound)?;
+    let browser = config.browser_id.as_deref().ok_or_else(unbound)?;
+    let listing = call_mcp(mcp, "browser_tabs", json!({"action":"list", "browserId":browser})).await.map_err(|_| { super::cause::note("browser_tabs_unreadable"); RpcError::Unavailable })?;
     if listing["browserId"].as_str().is_some_and(|id| id != browser) { return Err(RpcError::Identity); }
     Ok(listing)
 }
@@ -193,10 +194,10 @@ async fn create_guard(config: &Config, browser: &str) -> Result<std::fs::File, R
     let digest = <sha2::Sha256 as sha2::Digest>::digest(browser);
     let path = root.join(format!("herder-{:x?}.lock", &digest[..16]));
     let file = std::fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path).map_err(|_| RpcError::Unavailable)?;
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path).map_err(|_| { super::cause::note("tab_create_queue_timeout"); RpcError::Unavailable })?;
     // A parallel create queues behind the one holding the guard (a snapshot plus one tab create).
     let until = tokio::time::Instant::now() + super::sessions::lease_wait::QUEUE_WAIT;
-    super::sessions::lease_wait::acquire(until, || file.try_lock().map_err(std::io::Error::from)).await.map_err(|_| RpcError::Unavailable)?;
+    super::sessions::lease_wait::acquire(until, || file.try_lock().map_err(std::io::Error::from)).await.map_err(|_| { super::cause::note("tab_create_queue_timeout"); RpcError::Unavailable })?;
     Ok(file)
 }
 

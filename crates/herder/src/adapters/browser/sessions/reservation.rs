@@ -13,7 +13,7 @@ pub(super) async fn reserve(config: &Config, store: &DraftStore, title: &str, pa
     let id = page.target().strip_prefix("bezbrowser-tab-").and_then(|v| v.parse().ok()).ok_or(RpcError::Identity)?;
     let uuid = super::super::drafts::new_uuid().map_err(stored_error)?;
     let key = format!("draft:{uuid}");
-    if !marker(page, &key, true).await { return Err(RpcError::Unavailable); }
+    if !marker(page, &key, true).await { super::super::cause::note("reserve_marker_failed"); return Err(RpcError::Unavailable); }
     tab_open::memory(config)?.remember_tab(&key, id).map_err(stored_error)?;
     store.create_reserved(title, uuid).map_err(stored_error)
 }

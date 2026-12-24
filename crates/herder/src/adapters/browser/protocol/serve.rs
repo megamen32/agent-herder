@@ -75,7 +75,7 @@ pub(super) fn busy_read(config: &Config, method: &str, params: &Value) -> Option
         // A draft is described by the store, so a create that is still confirming does not hide the others.
         "getSession" => Some(super::session_id(params).and_then(|id| Sessions::local_row(config, id))),
         "watchdogObserve" => Some(super::watchdog::while_busy(params)),
-        "getSessionMessages" => Some(Err(RpcError::Unavailable)),
+        "getSessionMessages" => Some(Err(RpcError::Busy)),
         _ => None,
     }
 }
@@ -155,7 +155,7 @@ async fn run_call<D: Dispatcher>(
     let busy = dispatcher.busy();
     let answer_busy = |busy: &D::Busy, call: &Call| D::answer_while_busy(busy, &call.method, &call.params);
     let result = {
-        let mut flight = Box::pin(dispatcher.dispatch(&call.method, &call.params));
+        let mut flight = Box::pin(super::super::cause::scoped(dispatcher.dispatch(&call.method, &call.params)));
         let due = sleep_until(Instant::now() + grace);
         tokio::pin!(due);
         let mut late = false;
@@ -189,6 +189,7 @@ async fn run_call<D: Dispatcher>(
             }
         }
     };
+    let (result, cause) = result;
     let shutdown = call.method == "shutdown" && result.is_ok();
     let id = &call.id;
     let response = match result {
@@ -200,7 +201,7 @@ async fn run_call<D: Dispatcher>(
             RpcError::TabLimit([0; 8]).frame(id)
         }
         Err(RpcError::TabAsk) => dispatcher.tab_ask(id).await,
-        Err(error) => error.frame(id),
+        Err(error) => error.frame_with_cause(id, cause),
     };
     write_response(output, id, response).await?;
     Ok(shutdown)

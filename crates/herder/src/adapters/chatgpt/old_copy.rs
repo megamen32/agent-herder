@@ -55,7 +55,9 @@ impl ChatGptReader {
         if !self.cdp.calm().await || !book(chat, &prompt, super::network_events::turn_at(&items, chat), now) {
             return Ok(first);
         }
-        self.reload_page().await;
+        if !self.reload_page().await {
+            return Ok(first);
+        }
         for pause in LOOKS_MS {
             tokio::time::sleep(Duration::from_millis(pause)).await;
             if let Ok((again, _, None)) = self.snapshot_page(chat, false, false).await
