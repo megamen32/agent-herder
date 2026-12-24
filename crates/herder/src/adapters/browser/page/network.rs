@@ -161,6 +161,25 @@ fn heard(scope: &Value, lease: &str) -> bool {
     scope["tabId"].is_u64() && scope["leaseId"].as_str().is_none_or(|saved| saved == lease)
 }
 
+/// Pure: a script of a tab of ours that still names a lease (saved before bridge 0.8.6) is saved again for the tab, so
+/// that it survives a release. A found tab keeps the script bound to its lease on purpose.
+fn rebind_needed(scope: &Value, ours: bool) -> bool {
+    ours && scope["leaseId"].is_string()
+}
+
+#[test]
+fn only_a_script_of_our_own_tab_that_still_names_a_lease_is_bound_again() {
+    use serde_json::json;
+    for (scope, ours, expected) in [
+        (json!({"tabId": 41, "leaseId": "l1"}), true, true),
+        (json!({"tabId": 41}), true, false),
+        (json!({"tabId": 41, "leaseId": "l1"}), false, false),
+        (Value::Null, true, false),
+    ] {
+        assert_eq!(rebind_needed(&scope, ours), expected, "{scope} ours={ours}");
+    }
+}
+
 #[test]
 fn table_a_script_is_heard_under_its_own_lease_or_when_saved_for_the_tab() {
     use serde_json::json;
@@ -343,7 +362,10 @@ impl PageConnection {
     async fn keep_network_script_heard(&mut self, ours: bool) {
         let Self::Bezbrowser { mcp, tab, lease, .. } = &*self else { return };
         let saved = call_mcp(mcp.clone(), "browser_script_get", json!({"name": script_name(*tab)})).await.unwrap_or_default();
-        if !heard(&saved["scope"], &lease.id) && !self.install_network_script(ours).await {
+        // A script of our tab still bound to a lease is saved for the tab, but only while nothing goes on in the page.
+        let heard_now = heard(&saved["scope"], &lease.id);
+        let rebind = rebind_needed(&saved["scope"], ours) && self.calm().await;
+        if (rebind || !heard_now) && !self.install_network_script(ours).await {
             crate::adapters::chatgpt::diag_emit("chatgpt network script armed=false (its events may be lost)");
         }
     }
@@ -398,6 +420,8 @@ impl PageConnection {
         static RELOADED: OnceLock<Mutex<HashMap<(String, u64), Instant>>> = OnceLock::new();
         let Self::Bezbrowser { browser_id, tab, .. } = &*self else { return };
         let key = (browser_id.clone(), *tab);
+        // Scripts of tabs that are gone: a claim of an existing tab is the usual moment, a new tab is rare (one sweep a quarter of an hour).
+        self.sweep_network_scripts().await;
         let started = self.document_start_ms().await;
         let for_send = super::SENDING.try_with(|sending| *sending).unwrap_or(false);
         let state = self.network_script_state(started).await;
