@@ -579,7 +579,7 @@ async fn the_network_script_is_saved_for_our_tab_so_that_it_outlives_the_lease_a
 }
 
 #[tokio::test]
-async fn a_tab_that_is_not_ours_gets_the_script_for_the_lease_and_the_tab_at_once() {
+async fn a_tab_that_is_not_ours_gets_the_script_bound_to_the_lease_that_ends_with_it() {
     let fake = Arc::new(FakeMcp::default());
     let mut page = PageConnection::claim_bezbrowser(
         fake.clone(), "browser".into(), identity(), None, "https://chatgpt.com", None, None,
@@ -590,7 +590,7 @@ async fn a_tab_that_is_not_ours_gets_the_script_for_the_lease_and_the_tab_at_onc
     let calls = fake.calls.lock().unwrap();
     let saves: Vec<_> = calls.iter().filter(|(tool, _)| tool == "browser_script_save").collect();
     let last = saves.last().unwrap();
-    // Bridge 0.8.6: both keys inject the script into the loaded page now and keep the scope of the tab after the lease ends.
-    assert_eq!(last.1["scope"], serde_json::json!({"leaseId": "lease-1", "tabId": 41}));
+    assert_eq!(last.1["scope"]["leaseId"], "lease-1");
+    assert!(last.1["scope"]["tabId"].is_null(), "{:?}", last.1["scope"]);
 }
 
