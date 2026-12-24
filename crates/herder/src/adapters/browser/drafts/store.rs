@@ -170,7 +170,7 @@ impl DraftStore {
                     self.legacy_target_binding.as_deref(),
                 ),
             );
-            if newest.len() > MAX_DRAFTS {
+            if newest.len() > LISTED_DRAFTS {
                 newest.pop_first();
             }
         }
@@ -184,21 +184,6 @@ impl DraftStore {
     pub(in super::super) fn create_reserved(&self, title: &str, id: String) -> io::Result<Draft> {
         let (provider, dir, guard) = self.directory(true)?;
         guard.lock()?;
-        // Count under the same lock as the rename. A damaged record still occupies its slot.
-        let mut count = 0;
-        for entry in fs::read_dir(&dir)? {
-            let name = entry?.file_name();
-            if name
-                .to_str()
-                .and_then(|s| s.strip_suffix(".json"))
-                .is_some_and(uuid)
-            {
-                count += 1;
-                if count >= MAX_DRAFTS {
-                    return Err(io::Error::other("browser account has 100 drafts"));
-                }
-            }
-        }
         let record = Record::pending(provider, title, id, SystemTime::now());
         match fs::symlink_metadata(dir.join(filename(&record.id)?)) {
             Ok(_) => return Err(conflict()),
