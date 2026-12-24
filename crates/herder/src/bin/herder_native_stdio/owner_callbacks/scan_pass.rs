@@ -202,7 +202,10 @@ pub(super) fn scan(
                             .as_ref()
                             .map(|callback| callback.turn_id.as_str()),
                     );
-                    if read_backoff::polled(child_owner) { read_backoff::settle(&key, observation.is_ok(), now()); }
+                    if read_backoff::polled(child_owner) {
+                        let recorded: Vec<bool> = observation.as_ref().map(|seen| seen.turns.iter().map(|turn| callback_recorded(child_owner, &reference, &turn.turn_id)).collect()).unwrap_or_default();
+                        read_backoff::settle(&key, read_backoff::read_kind(observation.is_ok(), &recorded), now());
+                    }
                     if let (Some(stamp), Ok(observed)) = (stamp, &observation) {
                         seen.insert(key.clone(), callback_stamp(previous, stamp, observed.index_enrichment));
                     } else if let (Some(stamp), Err("observation_busy")) = (stamp, &observation) {

@@ -23,6 +23,40 @@ pub(super) fn after(entry: Option<(u32, u64)>, ok: bool, now: u64) -> Option<(u3
     (!ok).then(|| (entry.map_or(0, |(failures, _)| failures).saturating_add(1), now))
 }
 
+/// What one read of a polled child showed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Read {
+    /// The read failed.
+    Failed,
+    /// A turn is running, or a finished turn is not recorded yet: look again soon.
+    Active,
+    /// Every finished turn it shows is recorded already: nothing waits for this chat.
+    Settled,
+}
+
+/// The pause of a settled chat is the pause of this many failures in a row (480 s... see `gap_ms`): a chat nobody waits for
+/// costs a read, and so a tab of the runner, about every sixteen minutes instead of every pass (live 24.12: 630 children, 25
+/// reads per two seconds kept the serial runner busy and opened a tab for each).
+pub(super) const SETTLED_FAILURES: u32 = 6;
+
+/// Pure: whether a polled child's reads show it settled: it has finished turns and each one is recorded.
+pub(super) fn read_kind(ok: bool, turns_recorded: &[bool]) -> Read {
+    match (ok, turns_recorded.is_empty() || turns_recorded.iter().any(|recorded| !recorded)) {
+        (false, _) => Read::Failed,
+        (true, true) => Read::Active,
+        (true, false) => Read::Settled,
+    }
+}
+
+/// Pure: the entry after one more read.
+pub(super) fn after_read(entry: Option<(u32, u64)>, read: Read, now: u64) -> Option<(u32, u64)> {
+    match read {
+        Read::Failed => after(entry, false, now),
+        Read::Active => None,
+        Read::Settled => Some((SETTLED_FAILURES, now)),
+    }
+}
+
 /// An owner that has no event feed and no input polling is scanned by thread reads on every tick: those reads back off.
 pub(super) fn polled(owner: &BoundOwner) -> bool {
     owner.callback_events.is_none() && !profiles::profile(&owner.harness).callback_inputs
@@ -68,9 +102,9 @@ pub(super) fn is_due(key: &RegistrationKey, now: u64) -> bool {
     book().lock().map_or(true, |book| due(book.get(key).copied(), now))
 }
 
-pub(super) fn settle(key: &RegistrationKey, ok: bool, now: u64) {
+pub(super) fn settle(key: &RegistrationKey, read: Read, now: u64) {
     let Ok(mut book) = book().lock() else { return };
-    match after(book.get(key).copied(), ok, now) {
+    match after_read(book.get(key).copied(), read, now) {
         Some(entry) => { book.insert(key.clone(), entry); }
         None => { book.remove(key); }
     }
@@ -79,6 +113,20 @@ pub(super) fn settle(key: &RegistrationKey, ok: bool, now: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn table_a_settled_chat_is_read_about_every_sixteen_minutes_and_an_active_one_at_once() {
+        assert_eq!(read_kind(false, &[true]), Read::Failed);
+        assert_eq!(read_kind(true, &[]), Read::Active, "a running turn shows no finished turn");
+        assert_eq!(read_kind(true, &[true, false]), Read::Active, "a finished turn that is not recorded yet");
+        assert_eq!(read_kind(true, &[true]), Read::Settled);
+        let settled = after_read(None, Read::Settled, 1_000);
+        assert_eq!(settled, Some((SETTLED_FAILURES, 1_000)));
+        assert!(!due(settled, 1_000 + 959_999) && due(settled, 1_000 + 960_000));
+        assert_eq!(after_read(settled, Read::Active, 2_000), None, "a chat that moves again is read at once");
+        assert_eq!(after_read(settled, Read::Failed, 5_000), Some((SETTLED_FAILURES + 1, 5_000)));
+        assert_eq!(after_read(None, Read::Failed, 5_000), Some((1, 5_000)));
+    }
 
     #[test]
     fn table_the_pause_after_failed_reads() {
