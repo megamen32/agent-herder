@@ -7,32 +7,16 @@ function contiguousTailStart(messages) {
   }
   return contiguous ? messages[messages.length - contiguous].message.id : null;
 }
-// Which prompt on the page each answer follows, for the latest turns. The page's data may be an old copy of the chat, and
-// the stream may have lost the start of a turn; the page itself still shows both. An aid only: any surprise gives nothing.
-function pagePrompts(validId) {
-  try {
-    const turns = [];
-    const nodes = document.querySelectorAll('main [data-accepted-prompt-id], main [data-message-author-role], main [data-dil-message-id]');
-    for (const node of Array.from(nodes).slice(-400)) {
-      const own = node.getAttribute('data-message-id');
-      const prompt = node.getAttribute('data-accepted-prompt-id') ?? (node.getAttribute('data-message-author-role') === 'user' ? own : null);
-      if (validId(prompt)) {
-        if (turns.at(-1)?.id === prompt) continue;
-        const bubble = node.querySelector?.('[data-user-message-bubble]') ?? node;
-        let text = bubble.innerText?.trim() ?? '';
-        // A long prompt is folded under a button, whose label is part of the bubble's text.
-        for (const button of Array.from(bubble.querySelectorAll?.('button') ?? []).reverse()) {
-          const label = button.innerText?.trim();
-          if (label && text.endsWith(label)) text = text.slice(0, -label.length).trim();
-        }
-        turns.push({id: prompt, text: text.slice(0, 65536), answers: []});
-        continue;
-      }
-      const answer = node.getAttribute('data-dil-message-id') ?? own;
-      if (validId(answer)) turns.at(-1)?.answers.push(answer);
-    }
-    return turns.filter(turn => turn.text && turn.answers.length).slice(-8);
-  } catch { return []; }
+// The latest messages of the page, as they stand on it. What they mean is decided by `page_prompts` in Rust. An aid:
+// a page that cannot be looked at does not fail the read.
+function pageNodes() {
+  const nodes = document.querySelectorAll?.('main [data-accepted-prompt-id], main [data-message-author-role], main [data-dil-message-id]');
+  return Array.from(nodes ?? []).slice(-400).map(node => {
+    const accepted = node.getAttribute('data-accepted-prompt-id'), role = node.getAttribute('data-message-author-role');
+    const bubble = accepted || role === 'user' ? node.querySelector?.('[data-user-message-bubble]') ?? node : null;
+    return {accepted, role, id: node.getAttribute('data-message-id'), response: node.getAttribute('data-dil-message-id'),
+      ...(bubble && {text: (bubble.innerText ?? '').slice(0, 65536), buttons: Array.from(bubble.querySelectorAll?.('button') ?? []).map(button => button.innerText ?? '')})};
+  });
 }
 async function readChatGpt(request, {list, activity, conversation, newestFirst, messageText, validId, publicMessage, readFailedBoundary, filesOf, sameAccount, fail, exact}) {
   if (request.op === 'list') {
@@ -167,9 +151,10 @@ async function readChatGpt(request, {list, activity, conversation, newestFirst, 
       if (role === 'user' || accepted) break;
     }
   }
-  const page_prompts = !request.watchdogCacheOnly && exact(id) ? pagePrompts(validId) : [];
+  let page_nodes = [];
+  if (!request.watchdogCacheOnly && exact(id)) try { page_nodes = pageNodes(); } catch {}
   if (!await sameAccount()) fail('account');
-  return {id, messages: messages.map(item => item.message), ...(page_prompts.length && {page_prompts}), omitted: count === 180 || messages.length !== count || traversed === 1024,
+  return {id, messages: messages.map(item => item.message), ...(page_nodes.length && {page_nodes}), omitted: count === 180 || messages.length !== count || traversed === 1024,
     contiguous_tail_start: contiguousTailStart(messages), ...(watchdog_nodes && {watchdog_nodes})};
 }
 return readChatGpt;

@@ -104,12 +104,48 @@ fn follows_an_end(turn: &[&Value], event: &Value) -> bool {
     !turn.iter().any(|known| known["data"]["messageId"] == id) && ended(turn).is_some()
 }
 
-/// A prompt the page shows and the messages after it (`page_prompts` of `read.js`).
-#[derive(Debug, Clone, serde::Deserialize)]
+/// One message node of the page, as `read.js` found it (`page_nodes`).
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct PageNode {
+    accepted: Option<String>,
+    role: Option<String>,
+    id: Option<String>,
+    response: Option<String>,
+    text: String,
+    buttons: Vec<String>,
+}
+
+/// A prompt the page shows and the messages after it.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PagePrompt {
     pub id: String,
     pub text: String,
     pub answers: Vec<String>,
+}
+
+/// Pure: the prompts of the page with the messages that follow each. A long prompt is folded under a button, whose label is
+/// the end of the bubble's text and no part of the prompt.
+pub fn page_prompts(nodes: &[PageNode]) -> Vec<PagePrompt> {
+    let valid = |id: &Option<String>| id.clone().filter(|id| super::native::check_id(id).is_ok());
+    let mut prompts: Vec<PagePrompt> = Vec::new();
+    for node in nodes {
+        let own = node.id.clone().filter(|_| node.role.as_deref() == Some("user"));
+        if let Some(id) = valid(&node.accepted.clone().or(own)) {
+            // The marked element and the message inside it are one prompt.
+            if prompts.last().is_none_or(|last| last.id != id) {
+                let text = node.buttons.iter().rev().fold(node.text.trim(), |text, label| match label.trim() {
+                    "" => text,
+                    label => text.strip_suffix(label).unwrap_or(text).trim(),
+                });
+                prompts.push(PagePrompt { id, text: text.to_owned(), answers: Vec::new() });
+            }
+        } else if let (Some(id), Some(prompt)) = (valid(&node.response.clone().or(node.id.clone())), prompts.last_mut()) {
+            prompt.answers.push(id);
+        }
+    }
+    prompts.retain(|prompt| !prompt.text.is_empty());
+    prompts
 }
 
 /// Pure: a turn whose prompt the stream did not name takes the one the page shows before its answer.
@@ -284,7 +320,8 @@ mod tests {
         let ids = |turns: &[Confirmed]| turns.iter().map(|turn| (turn.prompt.as_ref().map(|p| p.message_id.clone()), turn.answer.message_id.clone())).collect::<Vec<_>>();
         let turns = confirmed_turns(&events, CHAT);
         assert_eq!(ids(&turns), [(Some("p2".into()), "a2".to_owned()), (None, "a3".to_owned())]);
-        let page: Vec<PagePrompt> = serde_json::from_value(json!([{"id": "x", "text": "other", "answers": ["a2"]}, {"id": "p3", "text": "third", "answers": ["t", "a3"]}])).unwrap();
+        let shown = |id: &str, text: &str, answers: &[&str]| PagePrompt { id: id.into(), text: text.into(), answers: answers.iter().map(|id| id.to_string()).collect() };
+        let page = [shown("x", "other", &["a2"]), shown("p3", "third", &["t", "a3"])];
         let named = with_page_prompts(turns, &page);
         assert_eq!(ids(&named), [(Some("p2".into()), "a2".to_owned()), (Some("p3".into()), "a3".to_owned())]);
         assert_eq!(named[1].prompt.as_ref().unwrap().text, "third");
@@ -297,6 +334,25 @@ mod tests {
             (vec![conversation(CHAT), answer(CHAT, "c1", 1, 1, "c", false), done(CHAT, "aborted", None, true), answer(CHAT, "a1", 1, 1, "one", true), done(CHAT, "turn_complete", Some("a1"), false)], 1),
         ] {
             assert_eq!(super::turns(&events, CHAT).len(), turns, "{events:?}");
+        }
+    }
+
+    #[test]
+    fn table_the_page_shows_which_prompt_a_message_follows() {
+        let accepted = |id: &str, text: &str| json!({"accepted": id, "role": null, "id": null, "response": null, "text": text, "buttons": []});
+        let response = |id: &str| json!({"accepted": null, "role": null, "id": null, "response": id});
+        for (name, nodes, expected) in [
+            ("the new layout", vec![accepted("p1", " one "), response("t1"), response("a1")], vec![("p1", "one", vec!["t1", "a1"])]),
+            ("roles", vec![json!({"role": "user", "id": "p1", "text": "one"}), json!({"role": "assistant", "id": "a1"})], vec![("p1", "one", vec!["a1"])]),
+            ("a marked element around its message", vec![accepted("p1", "one"), json!({"role": "user", "id": "p1", "text": "one"}), response("a1")], vec![("p1", "one", vec!["a1"])]),
+            ("a folded prompt", vec![json!({"accepted": "p1", "text": "one\nMore", "buttons": ["", "More"]}), response("a1")], vec![("p1", "one", vec!["a1"])]),
+            ("an answer above the first prompt", vec![response("a0"), accepted("p1", "one")], vec![("p1", "one", vec![])]),
+            ("a prompt without text or with a bad id", vec![accepted("p1", ""), accepted("/x y", "two")], vec![]),
+        ] {
+            let nodes: Vec<PageNode> = serde_json::from_value(Value::Array(nodes)).unwrap();
+            let found = page_prompts(&nodes);
+            let found: Vec<_> = found.iter().map(|p| (p.id.as_str(), p.text.as_str(), p.answers.iter().map(String::as_str).collect::<Vec<_>>())).collect();
+            assert_eq!(found, expected, "{name}");
         }
     }
 
