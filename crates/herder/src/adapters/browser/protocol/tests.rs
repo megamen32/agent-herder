@@ -406,13 +406,14 @@ async fn a_listing_while_the_runner_is_busy_takes_in_what_the_page_listed() {
     cfg.home = home.path().into();
     let ask = || super::serve::busy_read(&cfg, "listSessions", &json!({"options": {"inventory": true}})).unwrap().unwrap();
     assert_eq!(ask(), json!([]), "the answer does not wait for the browser");
-    let mut rows = json!([]);
-    for _ in 0..100 {
-        rows = ask();
-        if rows != json!([]) {
-            break;
+    // The look is a task of this runtime: give it turns until it is done; the limit only turns a hang into a failure.
+    let rows = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        loop {
+            match ask() {
+                rows if rows == json!([]) => tokio::task::yield_now().await,
+                rows => break rows,
+            }
         }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
+    }).await.expect("the look behind the answer never ended");
     assert_eq!(rows[0]["title"], "Чат", "{rows}");
 }
