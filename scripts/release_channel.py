@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""Release channels: which version a tag means, which channel it goes to, when a dev build is published.
+
+Pure decisions (parse_version, check_release, dev_decision, bundle_name) and a thin CLI for CI.
+The rules are described in docs/release-channels.md.
+
+    release_channel.py release vX.Y.Z[-rc.N]   -> checks the version, prints GITHUB_OUTPUT lines
+    release_channel.py dev <new-sha> <published-sha or "">  -> publish=true|false
+    release_channel.py pack <binaries-dir> <web-dir> <version> <sha> <out-dir>
+"""
+import hashlib
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+
+TARGET = "x86_64-unknown-linux-gnu"
+VERSION = re.compile(r"v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-rc\.([1-9]\d*))?")
+
+
+def parse_version(tag):
+    """`v1.2.3` -> (1, 2, 3, inf), `v1.2.3-rc.4` -> (1, 2, 3, 4); None if it is not a release tag."""
+    match = VERSION.fullmatch(tag)
+    if not match:
+        return None
+    major, minor, patch, rc = match.groups()
+    return int(major), int(minor), int(patch), int(rc) if rc else float("inf")
+
+
+def check_release(tag, on_main, published):
+    """Error text, or None when `tag` may be released. `published`: tags of existing releases."""
+    version = parse_version(tag)
+    if version is None:
+        return f"{tag}: expected vX.Y.Z (stable) or vX.Y.Z-rc.N (trial build)"
+    if not on_main:
+        return f"{tag}: the commit is not in main; merge it first, releases are cut from main"
+    if tag in published:
+        return f"{tag} is already released; released versions never change, take the next patch number"
+    newer = [other for other in published if (parse_version(other) or ()) > version]
+    if newer:
+        newest = max(newer, key=parse_version)
+        return f"{tag} is older than the released {newest}; stable only moves forward"
+    return None
+
+
+def dev_decision(new, published, new_descends_from_published):
+    """Publish a green main build unless a newer one is already there (runs finish out of order)."""
+    return not published or (new != published and new_descends_from_published)
+
+
+def bundle_name():
+    return f"agent-herder-{TARGET}.tar.gz"
+
+
+def git_ok(*args):
+    return subprocess.run(["git", *args], capture_output=True).returncode == 0
+
+
+def release(tag, published):
+    on_main = git_ok("merge-base", "--is-ancestor", "HEAD", "origin/main")
+    error = check_release(tag, on_main, published)
+    if error:
+        raise SystemExit(f"::error::{error}")
+    prerelease = parse_version(tag)[3] != float("inf")
+    print(f"version={tag}\nprerelease={str(prerelease).lower()}")
+
+
+def sha256(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def pack(binaries, web, version, sha, out):
+    root = out / "agent-herder"
+    (root / "bin").mkdir(parents=True)
+    for source in sorted(p for p in binaries.iterdir() if p.name not in ("SOURCE_SHA", "SHA256SUMS")):
+        shutil.copy(source, root / "bin" / source.name)
+        (root / "bin" / source.name).chmod(0o755)
+    shutil.copytree(web, root / "web-static")
+    repo = Path(__file__).resolve().parents[1]
+    shutil.copy(repo / "LICENSE", root / "LICENSE")
+    shutil.copy(repo / "scripts/install.sh", root / "install.sh")
+    (root / "VERSION").write_text(version + "\n")
+    (root / "SOURCE_SHA").write_text(sha + "\n")
+    bundle = out / bundle_name()
+    with tarfile.open(bundle, "w:gz") as archive:
+        archive.add(root, "agent-herder")
+    (out / (bundle.name + ".sha256")).write_text(f"{sha256(bundle)}  {bundle.name}\n")
+    shutil.copy(repo / "scripts/install.sh", out / "install.sh")
+    shutil.rmtree(root)
+
+
+def main(argv):
+    command, args = argv[0], argv[1:]
+    if command == "release":
+        release(args[0], sys.stdin.read().split())
+    elif command == "dev":
+        new, published = args
+        descends = bool(published) and git_ok("merge-base", "--is-ancestor", published, new)
+        print(f"publish={str(dev_decision(new, published, descends)).lower()}")
+    elif command == "pack":
+        pack(Path(args[0]), Path(args[1]), args[2], args[3], Path(args[4]))
+    else:
+        raise SystemExit(__doc__)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

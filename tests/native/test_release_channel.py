@@ -1,0 +1,106 @@
+"""Release channels: pure rules, then one pass of the real bundle through the real installer."""
+import hashlib
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
+import release_channel as m  # noqa: E402
+
+
+class Rules(unittest.TestCase):
+    def test_parse_version(self):
+        final = float("inf")
+        for tag, expected in {
+            "v1.2.3": (1, 2, 3, final), "v0.3.0-rc.2": (0, 3, 0, 2),
+            "1.2.3": None, "v1.2": None, "v01.2.3": None, "v1.2.3-beta": None,
+            "v1.2.3-rc.0": None, "v1.2.3\n": None, "archive/x": None, "dev": None,
+        }.items():
+            with self.subTest(tag):
+                self.assertEqual(m.parse_version(tag), expected)
+
+    def test_check_release(self):
+        published = ["dev", "v0.3.0-rc.1", "v0.3.0", "v0.10.0"]
+        for tag, on_main, fragment in [
+            ("v0.10.1", True, None), ("v0.11.0-rc.1", True, None),
+            ("v0.10.1", False, "not in main"), ("0.11", True, "expected vX.Y.Z"),
+            ("v0.10.0", True, "already released"), ("v0.9.0", True, "older than the released v0.10.0"),
+            ("v0.10.0-rc.1", True, "older than the released v0.10.0"),
+        ]:
+            with self.subTest(tag=tag, on_main=on_main):
+                error = m.check_release(tag, on_main, published)
+                self.assertIsNone(error) if fragment is None else self.assertIn(fragment, error)
+
+    def test_dev_decision(self):
+        for new, published, descends, expected in [
+            ("b", "", False, True), ("b", "a", True, True), ("a", "a", True, False), ("a", "b", False, False),
+        ]:
+            with self.subTest(new=new, published=published):
+                self.assertEqual(m.dev_decision(new, published, descends), expected)
+
+
+@unittest.skipUnless(sys.platform == "linux" and os.uname().machine == "x86_64", "the installer serves Linux x86_64")
+class Installer(unittest.TestCase):
+    def test_channels_update_and_rollback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            home = tmp / "home"
+
+            def publish(place, version):
+                binaries, web, out = (tmp / version / name for name in ("bin", "web", "out"))
+                for folder in (binaries, web, out):
+                    folder.mkdir(parents=True)
+                (binaries / "herder-http").write_text(f"#!/bin/sh\necho {version}\n")
+                (binaries / "SHA256SUMS").write_text("internal")
+                (web / "index.html").write_text(version)
+                m.pack(binaries, web, version, "a" * 40, out)
+                target = tmp / "releases" / place
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.unlink(missing_ok=True)
+                target.symlink_to(out)
+
+            def install(*args, ok=True):
+                done = subprocess.run(
+                    ["sh", str(ROOT / "scripts/install.sh"), *args], capture_output=True, text=True,
+                    env={"PATH": os.environ["PATH"], "HOME": str(tmp), "AGENT_HERDER_HOME": str(home),
+                         "AGENT_HERDER_RELEASES_URL": f"file://{tmp}/releases"})
+                self.assertEqual(done.returncode == 0, ok, done.stdout + done.stderr)
+                return done.stdout + done.stderr
+
+            def running():
+                return subprocess.run([home / "current/bin/herder-http"], capture_output=True, text=True).stdout.strip()
+
+            publish("latest/download", "v0.3.0")
+            publish("download/dev", "dev-1")
+            install()
+            self.assertEqual(running(), "v0.3.0")
+            self.assertEqual((home / "current/web-static/index.html").read_text(), "v0.3.0")
+            self.assertFalse((home / "current/bin/SHA256SUMS").exists())
+            self.assertIn("already installed", install())
+
+            install("--channel", "dev")
+            self.assertEqual(running(), "dev-1")
+            publish("download/dev", "dev-2")
+            install()  # the channel is remembered
+            self.assertEqual(running(), "dev-2")
+            install("--rollback")
+            self.assertEqual(running(), "dev-1")
+
+            bundle = tmp / "releases/download/dev" / m.bundle_name()
+            bundle.write_bytes(bundle.read_bytes() + b"x")
+            self.assertIn("checksum mismatch", install(ok=False))
+            self.assertEqual(running(), "dev-1")
+            self.assertIn("unknown channel", install("--channel", "beta", ok=False))
+            self.assertEqual([p.name for p in home.glob(".*")], [])
+
+            recorded = (tmp / "releases/latest/download" / (m.bundle_name() + ".sha256")).read_text().split()[0]
+            stable = (tmp / "releases/latest/download" / m.bundle_name()).read_bytes()
+            self.assertEqual(recorded, hashlib.sha256(stable).hexdigest())
+
+
+if __name__ == "__main__":
+    unittest.main()

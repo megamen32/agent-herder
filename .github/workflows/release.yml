@@ -1,0 +1,91 @@
+name: Release
+
+# The stable channel. Push a tag `vX.Y.Z` on a commit of main, or run this workflow by hand with the version
+# (it creates the tag after the checks). `vX.Y.Z-rc.N` is a trial build: a prerelease that stable never picks up.
+# Rules: docs/release-channels.md.
+on:
+  push:
+    tags: ['v[0-9]*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'vX.Y.Z (stable) or vX.Y.Z-rc.N (trial build)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      prerelease: ${{ steps.check.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version || github.ref_name }}
+        run: |
+          set -o pipefail
+          gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name' > "$RUNNER_TEMP/published"
+          python3 scripts/release_channel.py release "$VERSION" < "$RUNNER_TEMP/published" | tee -a "$GITHUB_OUTPUT"
+
+  full-ci:
+    needs: check
+    permissions:
+      contents: read
+      pull-requests: read
+    uses: ./.github/workflows/fleet-session.yml
+    with:
+      version: ${{ needs.check.outputs.version }}
+
+  publish:
+    needs: [check, full-ci]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-binaries
+          path: in
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-static
+          path: in/web
+      - name: Pack
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          mkdir in/bin out
+          tar --zstd -C in/bin -xf in/release-binaries.tar.zst
+          (cd in/bin && sha256sum -c SHA256SUMS && test "$(cat SOURCE_SHA)" = "$GITHUB_SHA")
+          python3 scripts/release_channel.py pack in/bin in/web "$VERSION" "$GITHUB_SHA" out
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: out/*
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.check.outputs.version }}
+          PRERELEASE: ${{ needs.check.outputs.prerelease }}
+        run: |
+          gh release create "$VERSION" out/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "$VERSION" --generate-notes --prerelease="$PRERELEASE" --latest="$([ "$PRERELEASE" = true ] && echo false || echo true)"
