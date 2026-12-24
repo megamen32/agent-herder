@@ -45,7 +45,11 @@ pub struct AdapterProfile {
     pub observe_messages: bool,
     pub cached_status: bool,
     pub rollout: bool,
+    /// Global search covers the messages that herder has read from this harness.
     pub indexed_search: bool,
+    /// A search may read transcripts to refresh the index: local and cheap, so
+    /// never a web page of an account.
+    pub search_refresh: bool,
     pub jobs: bool,
     pub native_queue: bool,
     pub task_index: bool,
@@ -76,6 +80,7 @@ pub fn profile(name: &str) -> AdapterProfile {
             thread_binding: true,
             rollout: true,
             indexed_search: true,
+            search_refresh: true,
             reference: true,
             label: Some("Codex"),
             ..P::default()
@@ -86,6 +91,7 @@ pub fn profile(name: &str) -> AdapterProfile {
             delivery_audit: true,
             http_binding: true,
             indexed_search: true,
+            search_refresh: true,
             reference: true,
             label: Some("OpenCode"),
             sqlite: Some(("OPENCODE_DB_PATH", ".local/share/opencode/opencode.db")),
@@ -106,6 +112,7 @@ pub fn profile(name: &str) -> AdapterProfile {
             }),
             task_index: true,
             indexed_search: true,
+            search_refresh: true,
             reference: true,
             sqlite: Some(("ZCODE_DB_PATH", ".zcode/cli/db/db.sqlite")),
             ..P::default()
@@ -114,6 +121,7 @@ pub fn profile(name: &str) -> AdapterProfile {
             session_keys: true,
             registration: true,
             web_inventory: true,
+            indexed_search: true,
             self_registering: true,
             native_runner: true,
             reference: true,
@@ -134,6 +142,7 @@ pub fn profile(name: &str) -> AdapterProfile {
             callback_inputs: name == ENROLL_OWNER,
             observe_messages: name == ENROLL_OWNER,
             cached_status: name == ENROLL_OWNER,
+            indexed_search: name == ENROLL_OWNER,
             self_registering: name == ENROLL_OWNER,
             reference: true,
             ..P::default()
@@ -263,6 +272,17 @@ fn offline_sources_and_reader_aliases() {
         let p = profile(name);
         assert_eq!(p.reader, reader);
         assert!(!p.indexed_search && !p.rollout && p.sqlite.is_none());
+    }
+    for (name, indexed, refresh) in [
+        ("codex", true, true),
+        ("opencode", true, true),
+        ("zcode", true, true),
+        ("chatgpt", true, false),
+        ("claude", true, false),
+        ("zai", false, false),
+    ] {
+        let p = profile(name);
+        assert_eq!((p.indexed_search, p.search_refresh), (indexed, refresh), "{name}");
     }
     assert!(profile("codex").rollout);
     assert!(profile("claude").web_inventory);
