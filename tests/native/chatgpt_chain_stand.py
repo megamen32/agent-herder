@@ -5,10 +5,10 @@ A chat asks for three steps, one per answer. The autopilot finds it, asks the su
 (two more chats), sends «продолжай» and reports to the parent chat once. The minute sweep is real, so a run
 takes about ten minutes: this is a manual run before a rollout, not a CI job.
 
-    chatgpt_chain_stand.py --bin-dir <dir> --output <fresh dir> [--drop-events N] [--stale N] [--cut N] [--busy N:SECONDS]
+    chatgpt_chain_stand.py --bin-dir <dir> --output <fresh dir> [--drop-events N] [--drop-start N] [--stale N] [--cut N] [--busy N:SECONDS]
 
-N is the number of messages sent so far when the fault starts: the page script goes silent (--drop-events),
-the page's query cache stops (--stale), the site cuts the answer streams (--cut), or another program holds every tab for SECONDS (--busy).
+N is the number of messages sent so far when the fault starts: the page script goes silent (--drop-events)
+or loses the start of every turn (--drop-start), the page's query cache stops (--stale), the site cuts the answer streams (--cut), or another program holds every tab for SECONDS (--busy).
 """
 import argparse
 from contextlib import ExitStack
@@ -128,6 +128,8 @@ def faults(args, world, sent, held):
     """Starts each fault once its number of sends is reached; ends the busy one after its time."""
     if args.drop_events is not None and sent >= args.drop_events:
         world.flag("drop-events")
+    if args.drop_start is not None and sent >= args.drop_start:
+        world.flag("drop-start")
     if args.stale is not None and sent >= args.stale:
         world.flag("stale")
     if args.cut is not None and sent >= args.cut:
@@ -189,6 +191,7 @@ def main():
     parser.add_argument("--bin-dir", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--drop-events", type=int)
+    parser.add_argument("--drop-start", type=int)
     parser.add_argument("--stale", type=int)
     parser.add_argument("--cut", type=int)
     parser.add_argument("--busy", metavar="N:SECONDS")

@@ -36,6 +36,16 @@ def run(stack, bins, root):
     exact(ask(world, rpc, session, "Ещё вопрос с обрывом в конце", 40), 0, "pages loaded for the next one")
     said = [row["reply"] for row in world.rows("send")]
     exact([text for text in texts(rpc, session) if text in said], said, "every turn is in the chat")
+    # The bridge lost the start of a turn (live 24.12): the turn before it must not disappear, nor its own question.
+    world.flag("cut", on=False)
+    world.flag("drop-start")
+    asked = ["Вопрос до потери", "Вопрос с потерянным началом"]
+    for question in asked:
+        ask(world, rpc, session, question, 40)
+    pairs = [text for row in world.rows("send")[-2:] for text in (row["text"], row["reply"])]
+    exact(texts(rpc, session)[-4:], pairs, "both turns with their questions")
+    world.flag("drop-start", on=False)
+    world.flag("cut")
     world.flag("cut-half")
     exact(ask(world, rpc, session, "Вопрос с обрывом посередине", 60), 1, "pages loaded for an answer the stream lost")
     return {"chat": world.rows("send")[0]["chat"]}

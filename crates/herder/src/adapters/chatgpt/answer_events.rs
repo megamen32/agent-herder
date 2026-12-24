@@ -82,17 +82,41 @@ pub fn confirmed_turns(items: &[Value], chat: &str) -> Vec<Confirmed> {
     turns(items, chat).iter().filter_map(|turn| ended(turn)).collect()
 }
 
-/// Pure: the events of each turn of `chat`: what follows one `conversation` event up to the next.
+/// Pure: the events of each turn of `chat`: what follows one `conversation` event up to the next. The bridge may lose the
+/// start of a turn (live 24.12: `conversation` and `prompt` of the last one): a new message after an ended turn starts one too.
 fn turns<'a>(items: &'a [Value], chat: &str) -> Vec<Vec<&'a Value>> {
     let mut turns: Vec<Vec<&Value>> = Vec::new();
     for event in items.iter().filter(|event| chat_of(event) == Some(chat)) {
-        match (event["name"] == "conversation", turns.last_mut()) {
+        let starts = event["name"] == "conversation" || turns.last().is_some_and(|turn| follows_an_end(turn, event));
+        match (starts, turns.last_mut()) {
+            (true, _) if event["name"] != "conversation" => turns.push(vec![event]),
             (true, _) => turns.push(Vec::new()),
             (false, Some(turn)) => turn.push(event),
             (false, None) => (),
         }
     }
     turns
+}
+
+/// Pure: `event` brings a message the turn does not know, after the turn was over with an answer (see `ended`).
+fn follows_an_end(turn: &[&Value], event: &Value) -> bool {
+    let Some(id) = event["data"]["messageId"].as_str().filter(|_| event["name"] == "prompt" || event["name"] == "answer") else { return false };
+    !turn.iter().any(|known| known["data"]["messageId"] == id) && ended(turn).is_some()
+}
+
+/// A prompt the page shows and the messages after it (`page_prompts` of `read.js`).
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct PagePrompt {
+    pub id: String,
+    pub text: String,
+    pub answers: Vec<String>,
+}
+
+/// Pure: a turn whose prompt the stream did not name takes the one the page shows before its answer.
+pub fn with_page_prompts(turns: Vec<Confirmed>, page: &[PagePrompt]) -> Vec<Confirmed> {
+    let shown = |answer: &str| page.iter().find(|prompt| prompt.answers.iter().any(|id| id == answer));
+    let named = |prompt: &PagePrompt| Answer { message_id: prompt.id.clone(), text: prompt.text.clone() };
+    turns.into_iter().map(|turn| Confirmed { prompt: turn.prompt.or_else(|| shown(&turn.answer.message_id).map(named)), ..turn }).collect()
 }
 
 /// Pure: the prompt and the answer of one turn that ended (see `confirmed`).
@@ -249,6 +273,31 @@ mod tests {
     }
     fn text_of(found: Option<Confirmed>) -> Option<(String, String)> {
         found.map(|found| (found.answer.message_id, found.answer.text))
+    }
+
+    #[test]
+    fn a_turn_whose_start_was_lost_is_a_turn_of_its_own_and_takes_its_prompt_from_the_page() {
+        let prompt = |id: &str| json!({"name": "prompt", "data": {"conversationId": CHAT, "messageId": id, "part": 1, "parts": 1, "text": id}});
+        // Live 24.12: neither `conversation` nor `prompt` of the last turn reached herder.
+        let events = [conversation(CHAT), prompt("p2"), answer(CHAT, "a2", 1, 1, "two", true), done(CHAT, "turn_complete", Some("a2"), false),
+            answer(CHAT, "a3", 1, 1, "three", true), done(CHAT, "turn_complete", Some("a3"), false)];
+        let ids = |turns: &[Confirmed]| turns.iter().map(|turn| (turn.prompt.as_ref().map(|p| p.message_id.clone()), turn.answer.message_id.clone())).collect::<Vec<_>>();
+        let turns = confirmed_turns(&events, CHAT);
+        assert_eq!(ids(&turns), [(Some("p2".into()), "a2".to_owned()), (None, "a3".to_owned())]);
+        let page: Vec<PagePrompt> = serde_json::from_value(json!([{"id": "x", "text": "other", "answers": ["a2"]}, {"id": "p3", "text": "third", "answers": ["t", "a3"]}])).unwrap();
+        let named = with_page_prompts(turns, &page);
+        assert_eq!(ids(&named), [(Some("p2".into()), "a2".to_owned()), (Some("p3".into()), "a3".to_owned())]);
+        assert_eq!(named[1].prompt.as_ref().unwrap().text, "third");
+        // Not a new turn: the end came before its answer, or the stream was cut before the answer ended.
+        for (events, turns) in [
+            (vec![conversation(CHAT), done(CHAT, "turn_complete", Some("a1"), false), answer(CHAT, "a1", 1, 1, "one", true)], 1),
+            (vec![conversation(CHAT), done(CHAT, "done", None, false), answer(CHAT, "a1", 1, 1, "one", true)], 1),
+            (vec![conversation(CHAT), answer(CHAT, "a1", 1, 1, "one", true), done(CHAT, "done", None, false), answer(CHAT, "a2", 1, 1, "two", true)], 2),
+            (vec![conversation(CHAT), answer(CHAT, "a1", 1, 1, "one", true), done(CHAT, "aborted", None, true), answer(CHAT, "a2", 1, 1, "two", true)], 2),
+            (vec![conversation(CHAT), answer(CHAT, "c1", 1, 1, "c", false), done(CHAT, "aborted", None, true), answer(CHAT, "a1", 1, 1, "one", true), done(CHAT, "turn_complete", Some("a1"), false)], 1),
+        ] {
+            assert_eq!(super::turns(&events, CHAT).len(), turns, "{events:?}");
+        }
     }
 
     #[test]

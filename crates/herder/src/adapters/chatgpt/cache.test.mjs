@@ -86,6 +86,18 @@ test('passive snapshots and sidebar work offline, reject stale or unrelated data
   context.document.querySelectorAll=()=>[promptNode('unrelated','other'),finalNode];
   assert.equal((await display()).value.messages.length,1);
   context.document.querySelectorAll=()=>[user,answer];
+  // The page's data are an old copy; the page shows which prompt each later answer follows, without the label of the fold.
+  const shown=(attributes,innerText,extra={})=>({innerText,getAttribute:k=>attributes[k]??null,...extra});
+  const folded=shown({},'long text\nПоказать ещё',{querySelectorAll:()=>[{innerText:'Показать ещё'}]});
+  context.document.querySelectorAll=()=>[shown({'data-accepted-prompt-id':'m'},'hello'),shown({'data-dil-message-id':'a0'},'hi'),
+    shown({'data-message-author-role':'user','data-message-id':'p1'},'',{querySelector:()=>folded}),
+    shown({'data-dil-message-id':'thought'},''),shown({'data-dil-message-id':'a1'},'done'),shown({'data-accepted-prompt-id':'p2'},'no answer yet')];
+  const paired=JSON.parse(JSON.stringify((await run('read')).value));
+  assert.deepEqual(paired.messages.map(m=>m.id),['m']);
+  assert.deepEqual(paired.page_prompts,[{id:'m',text:'hello',answers:['a0']},{id:'p1',text:'long text',answers:['thought','a1']}]);
+  context.document.querySelectorAll=()=>{throw Error('no page');};
+  assert.equal((await run('read')).value.page_prompts,undefined);
+  context.document.querySelectorAll=()=>[user,answer];
   const watchdogRead = () => native(read,{op:'read',id:'abc',watchdogCacheOnly:true,gateDenied:true,cachePolicy:{maxAge:30000,reuse:15000,localOnly:true,mounted:true,sidebar:false},scope:createHash('sha256').update('fixture').digest('hex')});
   assert.equal((await watchdogRead()).value?.messages[0]?.id,'m');
   assert.equal((await watchdogRead()).value?.watchdog_nodes.at(-1).text,'streamed answer');
