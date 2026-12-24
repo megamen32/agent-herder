@@ -91,6 +91,7 @@ impl Page {
             owner, expected,
         )
         .await
+        .map_err(|error| { crate::adapters::chatgpt::diag_emit(&format!("chatgpt tab claim failed target={} error={error:?}", target.unwrap_or("new"))); error })
         .map_err(|error| if matches!(error, crate::adapters::cdp::CdpError::InvalidIdentity) { super::cause::note("tab_identity_failed"); RpcError::Missing } else { super::cause::note("tab_claim_failed"); RpcError::Unavailable })?;
         let created = connection.owns_target(); let mut page = Self::from_extension(config, connection, created);
         if let Err(error) = page.verify_scope(config).await {

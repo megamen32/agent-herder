@@ -15,6 +15,13 @@ pub(super) fn is_lease_lost(error: &ParentSinkError) -> bool {
     error.code == "browser_chat_tool_error" && matches!(error.message.as_str(), "LEASE_REQUIRED" | "LEASE_EXPIRED" | "LEASE_INVALID" | "LEASE_LOST")
 }
 
+/// Pure: the native-diag line for a refusal of the bridge, with the code and the message as they came (bridge codes and
+/// fixed texts only, cut to 160 printable characters; never a chat).
+pub(super) fn refusal_line(tool: &str, error: &ParentSinkError) -> String {
+    let text: String = error.message.chars().filter(|c| !c.is_control()).take(160).collect();
+    format!("chatgpt bridge refused tool={tool} kind={} message={text}", error.code)
+}
+
 pub(super) fn map_mcp_error(error: ParentSinkError) -> CdpError {
     if let Some(retry_after_ms) = error.retry_after_ms {
         return CdpError::RateLimited { retry_after_ms };
@@ -111,6 +118,13 @@ impl BrowserSubmitError {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_bridge_refusal_line_keeps_the_real_code_and_text_cut_and_clean() {
+        let error = crate::application::completion::ParentSinkError { code: "browser_chat_tool_error", retry_at: None, retry_after_ms: None, message: format!("PROFILE_GATED\n{}", "x".repeat(300)) };
+        let line = super::refusal_line("browser_tab_claim", &error);
+        assert!(line.starts_with("chatgpt bridge refused tool=browser_tab_claim kind=browser_chat_tool_error message=PROFILE_GATEDxxx"));
+        assert!(!line.contains('\n') && line.len() < 260);
+    }
     #[test]
     fn table_a_lost_lease_is_told_from_the_other_refusals() {
         let refusal = |code: &'static str, message: &str| super::ParentSinkError { code, retry_at: None, retry_after_ms: None, message: message.into() };

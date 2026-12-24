@@ -97,7 +97,15 @@ impl Sessions {
         }
         // A home tab cannot prove ownership of the requested conversation.
         if sending { return Err(RpcError::Unavailable); }
-        Self::open_read_only(config).await
+        match Self::open_read_only(config).await {
+            // Every tab of the runner is gone (closed by hand, a lost window): a read opens the anchor itself instead of
+            // refusing every chat until a write comes (fail open; the tab ceiling still applies to the new tab).
+            Err(RpcError::Unavailable | RpcError::Missing) => {
+                crate::adapters::chatgpt::diag_emit("chatgpt read found no anchor tab: opening one");
+                Self::open(config).await.inspect_err(|error| crate::adapters::chatgpt::diag_emit(&format!("chatgpt anchor open for a read failed: {error:?} cause={:?}", crate::adapters::browser::cause::current())))
+            }
+            other => other,
+        }
     }
 
     pub(super) async fn restore_if_needed(&mut self, config: &Config, key: &str) -> Result<(), RpcError> {
