@@ -304,6 +304,8 @@ pub fn build_with_registry(
         p if p.http_binding => {
             create.with_opencode_owner(policy.principal.0.clone(), opened.owner.restrict_cwd)
         }
+        // The working directory stays the owner's own: a project cannot be named here.
+        p if p.model_at_create => create.with_opencode_owner(policy.principal.0.clone(), true),
         _ => create,
     });
     let config = herder::application::process_bindings::ProcessRuntimeConfig::from_environment()?;

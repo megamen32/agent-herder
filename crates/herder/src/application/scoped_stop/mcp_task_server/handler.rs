@@ -1,6 +1,7 @@
 //! Scoped task server MCP handler (ServerHandler).
 
 use super::resolver::*;
+use super::super::mcp_create::model_fallback::carry_warnings;
 use super::types::*;
 use crate::mcp::catalog_watch;
 use rmcp::{
@@ -151,12 +152,13 @@ impl ServerHandler for ScopedTaskServer {
                 && let Ok(result) =
                     tokio::time::timeout_at(deadline, self.completed_tool_result(id, true)).await
             {
-                return Ok(result.into());
+                return Ok(carry_warnings(result, content).into());
             }
             let session = self
                 .authority
                 .create_session_ref(&self.identity, &self.grants, id);
-            return Ok(super::working::pending_create_result(id, session.as_deref()).into());
+            let pending = super::working::pending_create_result(id, session.as_deref());
+            return Ok(carry_warnings(pending, content).into());
         }
         Ok(self.completed_tool_result(id, is_create).await.into())
     }

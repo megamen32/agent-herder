@@ -395,6 +395,7 @@ where
                             payload,
                             &options,
                             CreatePromptOutcome::CreateQueued,
+                            &model_warnings,
                         )
                     },
                 );
@@ -417,6 +418,7 @@ where
             };
             let queued = pending.is_some();
             let inline = matches!(&pending, Some((_, _, _, Some(_))));
+            let task_warnings = model_warnings.clone();
             let execute = move || {
                 let payload = SendPayload::new(&prompt, &attachments)
                     .map_err(GateError::InvalidAttachments)?
@@ -432,6 +434,7 @@ where
                         payload,
                         &options,
                         outcome.clone(),
+                        &task_warnings,
                     );
                     if queued && matches!(result, Err(GateError::Busy)) {
                         std::thread::sleep(std::time::Duration::from_millis(25));

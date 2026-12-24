@@ -79,20 +79,35 @@ pub fn listed_models(catalog: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Why a pin was refused, with every model that can be asked for: `provider/model$level|level`.
-pub fn unavailable(pin: &str, view: &Value) -> String {
+/// Every model with its reasoning levels, from one native registry view.
+fn models_with_levels(view: &Value) -> Vec<(String, Vec<String>)> {
     let catalog = native_catalog(view);
     let entries = catalog.pointer("/settings/model/available").and_then(Value::as_array);
-    let known: Vec<String> = entries
+    entries
         .into_iter()
         .flatten()
         .zip(listed_models(&catalog))
         .map(|(entry, name)| {
             let levels = entry.pointer("/reasoning/levels").and_then(Value::as_array);
-            let levels: Vec<&str> =
-                levels.into_iter().flatten().filter_map(|level| level["value"].as_str()).collect();
-            format!("{name}${}", levels.join("|"))
+            let levels = levels.into_iter().flatten().filter_map(|level| level["value"].as_str());
+            (name, levels.map(str::to_owned).collect())
         })
+        .collect()
+}
+
+/// Every pin a create accepts: `provider/model$level`.
+pub fn pins(view: &Value) -> Vec<String> {
+    models_with_levels(view)
+        .iter()
+        .flat_map(|(name, levels)| levels.iter().map(move |level| format!("{name}${level}")))
+        .collect()
+}
+
+/// Why a pin was refused, with every model that can be asked for: `provider/model$level|level`.
+pub fn unavailable(pin: &str, view: &Value) -> String {
+    let known: Vec<String> = models_with_levels(view)
+        .iter()
+        .map(|(name, levels)| format!("{name}${}", levels.join("|")))
         .collect();
     format!("Модель {pin} недоступна в ZCode. Есть: {}.", known.join(", "))
 }
@@ -155,6 +170,18 @@ mod tests {
             ]},
             {"providerId": "", "models": [{"modelId": "orphan"}]},
         ]})
+    }
+
+    #[test]
+    fn pins_name_every_level_of_every_enabled_model() {
+        let levels = |values: Value| json!({"optionSpecs": {"reasoningLevel": {"values": values}}});
+        let view = json!({"providers": [{"providerId": "p", "models": [
+            {"modelId": "a", "config": levels(json!(["low", "high"]))},
+            {"modelId": "b", "config": levels(json!([]))},
+            {"modelId": "c", "config": {"enabled": false}},
+        ]}]});
+        assert_eq!(pins(&view), ["p/a$low", "p/a$high"]);
+        assert!(pins(&json!({})).is_empty());
     }
 
     #[test]

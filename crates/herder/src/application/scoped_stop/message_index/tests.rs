@@ -20,6 +20,7 @@ mod numbering_tests;
 mod indexed_read_tests;
 mod observation_tests;
 mod metadata_tests;
+mod write_path_tests;
 
     use crate::{
         application::{
@@ -88,6 +89,9 @@ mod metadata_tests;
     }
     impl Fixture {
         fn new() -> Self {
+            Self::with_schema(5)
+        }
+        fn with_schema(version: u8) -> Self {
             let root = tempfile::Builder::new().permissions(fs::Permissions::from_mode(0o700)).tempdir().unwrap();
             let db = root.path().join("state.db");
             let gate = root.path().join("gate");
@@ -127,10 +131,12 @@ mod metadata_tests;
                 .unwrap()
                 .migrate_search_v4(&guard)
                 .unwrap();
-            Writer::open_file(&db)
-                .unwrap()
-                .migrate_search_v5(&guard)
-                .unwrap();
+            if version == 5 {
+                Writer::open_file(&db)
+                    .unwrap()
+                    .migrate_search_v5(&guard)
+                    .unwrap();
+            }
             drop(guard);
             let authority = ScopedAuthority::new(db, gate, "generation".into()).unwrap();
             let instance = InstanceRef {

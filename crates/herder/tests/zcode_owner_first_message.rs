@@ -54,8 +54,23 @@ impl Owner {
     }
 
     fn tool(&mut self, tasks: bool, name: &str, arguments: Value) -> Value {
-        let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
-            "params":{"_meta":meta(tasks),"name":name,"arguments":arguments}});
+        self.call("tools/call", json!({"_meta":meta(tasks),"name":name,"arguments":arguments}))
+    }
+
+    /// The result of a task, once it has one.
+    fn finished(&mut self, id: &Value) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let task = self.call("tasks/get", json!({"_meta":meta(true),"taskId":id}));
+            if task["status"] == "completed" || Instant::now() > deadline {
+                return task;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn call(&mut self, method: &str, params: Value) -> Value {
+        let call = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
         let input = self.input.as_mut().unwrap();
         writeln!(input, "{call}").unwrap();
         input.flush().unwrap();
@@ -92,16 +107,20 @@ fn profile(fixture: &Fixture, cwd: &Path) -> PathBuf {
     path
 }
 
+fn private_fixture() -> Fixture {
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let dir = tempfile::Builder::new().prefix("herder-zcode-owner-").tempdir_in(home).unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    Fixture::in_dir(dir)
+}
+
 /// ZCode 4.1.2 took 1.5 to 4.4 seconds to turn an accepted input into a message.
 const STORED_AFTER: Duration = Duration::from_secs(3);
 
 /// The first turn fails (as with a refused provider key), which must not close the session.
 #[test]
 fn the_first_prompt_and_a_queued_message_reach_the_native_server_once() {
-    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
-    let dir = tempfile::Builder::new().prefix("herder-zcode-owner-").tempdir_in(home).unwrap();
-    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
-    let fixture = Fixture::in_dir(dir);
+    let fixture = private_fixture();
     let cwd = fixture.cwd.clone();
     let fake = Fake::spawn(
         &fixture.server_root(),
@@ -140,4 +159,57 @@ fn the_first_prompt_and_a_queued_message_reach_the_native_server_once() {
     // Closing the owner ends every send in flight, so a duplicate could not come later.
     drop(owner);
     assert_eq!(texts(), ["first", "second"]);
+}
+
+/// A model ZCode does not have never refuses the create: the session starts on the default one,
+/// and every form of the answer says so.
+#[test]
+fn an_unknown_model_starts_on_the_default_with_a_warning_in_every_answer() {
+    let fixture = private_fixture();
+    let cwd = fixture.cwd.clone();
+    let fake = Fake::spawn(
+        &fixture.server_root(),
+        Scenario { store_inputs_after: Some(Duration::from_millis(100)), ..Scenario::default() },
+    );
+    register_projects(&fixture.server_root(), &[("p-work", cwd.to_str().unwrap())]);
+    index_task(&fixture.home, NEW_SESSION, &cwd);
+    let mut owner = Owner::start(&profile(&fixture, &cwd), &fixture.stops);
+    let ask = json!({"instance_ref":"zcode-fixture","prompt":"first","request_key":"unknown","model":"prov/other$high"});
+    let task = owner.tool(true, "session_create", ask.clone());
+    let task = owner.finished(&task["taskId"]);
+    let plain = owner.tool(false, "session_create", ask);
+    drop(owner);
+    assert_eq!(fake.creates(), 1, "{plain}");
+    assert_eq!(fake.created()[0].get("model"), None, "{plain}");
+    for result in [&task["result"], &plain] {
+        assert_eq!(result["structuredContent"]["warnings"][0]["code"], "unsupported_model", "{result}");
+        assert_eq!(result["structuredContent"]["warnings"][0]["model"], "prov/other$high", "{result}");
+        assert!(result["content"][0]["text"].as_str().unwrap().contains("unsupported_model"), "{result}");
+    }
+}
+
+/// ZCode names a model `provider/model$level`. The owner must hand it to the runner as it is.
+#[test]
+fn a_create_through_the_owner_reaches_the_native_server_with_the_model_it_asks_for() {
+    let fixture = private_fixture();
+    let cwd = fixture.cwd.clone();
+    let fake = Fake::spawn(
+        &fixture.server_root(),
+        Scenario { store_inputs_after: Some(Duration::from_millis(100)), ..Scenario::default() },
+    );
+    register_projects(&fixture.server_root(), &[("p-work", cwd.to_str().unwrap())]);
+    index_task(&fixture.home, NEW_SESSION, &cwd);
+    let mut owner = Owner::start(&profile(&fixture, &cwd), &fixture.stops);
+    let mut create = |key: &str, model: &str| {
+        let ask = json!({"instance_ref":"zcode-fixture","prompt":"first","request_key":key,"model":model});
+        owner.tool(false, "session_create", ask)["structuredContent"].clone()
+    };
+    let reply = create("known", "prov/glm$high");
+    drop(owner);
+    assert_eq!(fake.creates(), 1, "{reply}");
+    assert_eq!(
+        fake.created()[0]["model"],
+        json!({"providerId":"prov","modelId":"glm","options":{"reasoningLevel":"high"}}),
+        "{reply}"
+    );
 }
