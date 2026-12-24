@@ -22,7 +22,7 @@ fn unknown_here(channel: &Channel, ids: &[String]) -> Vec<String> {
 fn known_elsewhere(channels: &[Channel], id: &str) -> Option<Member> {
     let told = channels.iter().filter_map(|channel| channel.members.get(id));
     told.filter(|member| member.session.is_some())
-        .max_by(|a, b| a.at.cmp(&b.at))
+        .max_by(|a, b| a.session_at.cmp(&b.session_at))
         .filter(|member| member.session.as_deref() != Some(""))
         .cloned()
 }
@@ -77,5 +77,9 @@ mod tests {
         assert_eq!(found(&[new.clone(), old.clone(), silent.clone()]).as_deref(), Some("s:new"));
         assert_eq!(found(&[old, off, new]), None, "it switched notices off last");
         assert_eq!(found(&[silent]), None);
+        let changed_its_mind = fold(&(join("a", "s:first", "2026-12-24T09:00:00Z") + &join("a", "", "2026-12-24T13:00:00Z")));
+        assert_eq!(found(&[changed_its_mind, fold(&join("a", "s:new", "2026-12-24T11:00:00Z"))]), None, "not the first join counts");
+        let copied = r#"{"type":"join","from":"a","session":"s:old","at":"2026-12-24T14:00:00Z","sessionAt":"2026-12-24T10:00:00Z"}"#;
+        assert_eq!(found(&[fold(copied), fold(&join("a", "s:new", "2026-12-24T11:00:00Z"))]).as_deref(), Some("s:new"), "a copy is as old as its source");
     }
 }

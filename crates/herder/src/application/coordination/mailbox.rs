@@ -438,6 +438,7 @@ pub fn call(store: &ChannelStore, name: &str, mut args: Value, ctx: &Context) ->
                 areas: args.areas,
                 via: Some(ctx.via.clone()),
                 at: Some(ctx.at.clone()),
+                ..Member::default()
             };
             store
                 .transact(&path, |channel| {
