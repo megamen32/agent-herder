@@ -72,6 +72,7 @@ mod tests {
         assert!(second.get("letter").is_none());
         let posts = mail.read(&mail.topic_path(lease_queue::TOPIC).unwrap()).unwrap().posts;
         assert_eq!(posts.len(), 1);
+        assert_eq!(serde_json::to_value(&posts[0]).unwrap()["tag"], "plan");
         let listed = lease_queue::peek(&leases, "chrome-maha", 302).unwrap();
         assert_eq!(listed["holder"]["session_id"], "a");
         assert_eq!(listed["queue"][0]["session_id"], "b");

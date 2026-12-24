@@ -48,6 +48,7 @@ pub fn letter(resource: &str, answer: &Value) -> Option<Value> {
     let reason = purpose(answer).unwrap_or("причина не указана");
     Some(json!({
         "topic": TOPIC,
+        "tag": "plan",
         // An address has no spaces, a holder name may.
         "me": holder.split_whitespace().collect::<Vec<_>>().join("-"),
         "nonce": format!("lease:{queue_id}"),
