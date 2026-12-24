@@ -20,6 +20,12 @@ pub(super) fn park_until(now: u64, age: Option<u64>) -> u64 {
     }
 }
 
+/// Pure: the session was last sent to a day ago or more. Such a chat gets no blind continuation and a look at most every
+/// half an hour while its page cannot be read (its state will not change by itself). Unknown age is not old.
+pub(super) fn stale(age: Option<u64>) -> bool {
+    age.is_some_and(|age| age >= STALE_AFTER)
+}
+
 /// Seconds since the newest intent sent to `session`; `None` when there is none or its time cannot be read.
 pub(super) fn last_sent_age(conn: &Connection, session: &str, now: u64) -> Option<u64> {
     let at: String = conn
@@ -43,6 +49,13 @@ mod tests {
             (Some(30 * STALE_AFTER), 1_000 + STALE_PARK),
         ] {
             assert_eq!(park_until(1_000, age), expected, "{age:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_known_old_age_is_stale() {
+        for (age, expected) in [(None, false), (Some(0), false), (Some(STALE_AFTER - 1), false), (Some(STALE_AFTER), true)] {
+            assert_eq!(stale(age), expected, "{age:?}");
         }
     }
 
