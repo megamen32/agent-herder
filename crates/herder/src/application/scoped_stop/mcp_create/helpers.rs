@@ -25,13 +25,14 @@ pub(super) fn input_error(
     value["correction"] = json!(correction);
     CallToolResult::structured_error(value)
 }
+/// A model id as harnesses write it: `gpt-x`, `provider/model`, `provider/model$level`.
 pub(super) fn valid_owner_model(model: &str) -> bool {
     !model.is_empty()
         && model.len() <= 128
         && model.as_bytes()[0].is_ascii_alphanumeric()
         && model
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._-/:".contains(&b))
+            .all(|b| b.is_ascii_alphanumeric() || b"._-/:$".contains(&b))
 }
 pub(super) fn first_message_settings(
     settings: Option<crate::domain::turn_settings::TurnSettings>,

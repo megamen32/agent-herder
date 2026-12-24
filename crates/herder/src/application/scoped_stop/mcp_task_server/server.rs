@@ -1,5 +1,6 @@
 //! Scoped task server routing for task-eligible tools.
 
+use super::super::mcp_create::model_fallback::carry_warnings;
 use super::types::*;
 use super::working::*;
 use crate::{
@@ -260,10 +261,10 @@ impl ScopedTaskServer {
     ) -> Option<CallToolResult> {
         let result = self.inner.call_application_entry(request).await?;
         if result.is_error != Some(true)
-            && let Some((id, is_create)) =
-                result.structured_content.as_ref().and_then(Self::task_id)
+            && let Some(handle) = result.structured_content.as_ref()
+            && let Some((id, is_create)) = Self::task_id(handle)
         {
-            return Some(self.completed_tool_result(id, is_create).await);
+            return Some(carry_warnings(self.completed_tool_result(id, is_create).await, handle));
         }
         Some(result)
     }

@@ -59,6 +59,8 @@ pub struct AdapterProfile {
     pub lease_writer: Option<LeaseWriter>,
     pub thread_binding: bool,
     pub http_binding: bool,
+    /// `createSession` takes the model the caller asks for and refuses an unknown one by name.
+    pub model_at_create: bool,
     pub reference: bool,
     pub reader: Reader,
     pub label: Option<&'static str>,
@@ -94,6 +96,7 @@ pub fn profile(name: &str) -> AdapterProfile {
             registration: true,
             jobs: true,
             native_queue: true,
+            model_at_create: true,
             lease_writer: Some(LeaseWriter {
                 journal_instance: crate::adapters::zcode::ahap_config::INSTANCE_ID,
                 host_env: "AHAP_HOST_ID",

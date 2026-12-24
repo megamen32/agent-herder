@@ -92,16 +92,20 @@ fn profile(fixture: &Fixture, cwd: &Path) -> PathBuf {
     path
 }
 
+fn private_fixture() -> Fixture {
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let dir = tempfile::Builder::new().prefix("herder-zcode-owner-").tempdir_in(home).unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    Fixture::in_dir(dir)
+}
+
 /// ZCode 4.1.2 took 1.5 to 4.4 seconds to turn an accepted input into a message.
 const STORED_AFTER: Duration = Duration::from_secs(3);
 
 /// The first turn fails (as with a refused provider key), which must not close the session.
 #[test]
 fn the_first_prompt_and_a_queued_message_reach_the_native_server_once() {
-    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
-    let dir = tempfile::Builder::new().prefix("herder-zcode-owner-").tempdir_in(home).unwrap();
-    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
-    let fixture = Fixture::in_dir(dir);
+    let fixture = private_fixture();
     let cwd = fixture.cwd.clone();
     let fake = Fake::spawn(
         &fixture.server_root(),
@@ -140,4 +144,35 @@ fn the_first_prompt_and_a_queued_message_reach_the_native_server_once() {
     // Closing the owner ends every send in flight, so a duplicate could not come later.
     drop(owner);
     assert_eq!(texts(), ["first", "second"]);
+}
+
+/// ZCode names a model `provider/model$level`. The owner must hand it to the runner as it is.
+#[test]
+fn a_create_through_the_owner_reaches_the_native_server_with_the_model_it_asks_for() {
+    let fixture = private_fixture();
+    let cwd = fixture.cwd.clone();
+    let fake = Fake::spawn(
+        &fixture.server_root(),
+        Scenario { store_inputs_after: Some(Duration::from_millis(100)), ..Scenario::default() },
+    );
+    register_projects(&fixture.server_root(), &[("p-work", cwd.to_str().unwrap())]);
+    index_task(&fixture.home, NEW_SESSION, &cwd);
+    let mut owner = Owner::start(&profile(&fixture, &cwd), &fixture.stops);
+    let mut create = |key: &str, model: &str| {
+        let ask = json!({"instance_ref":"zcode-fixture","prompt":"first","request_key":key,"model":model});
+        owner.tool(false, "session_create", ask)["structuredContent"].clone()
+    };
+    let refused = create("unknown", "prov/other$high");
+    let reply = create("known", "prov/glm$high");
+    // A name that is no model id at all starts on the default model, and the reply says so.
+    let warned = create("malformed", "no such model");
+    drop(owner);
+    assert!(refused.to_string().contains("prov/glm$low|high"), "{refused}");
+    assert_eq!(warned["warnings"][0]["code"], "model_not_supported", "{warned}");
+    assert_eq!(fake.creates(), 2, "the refused model created nothing: {reply}");
+    assert_eq!(
+        fake.created()[0]["model"],
+        json!({"providerId":"prov","modelId":"glm","options":{"reasoningLevel":"high"}}),
+        "{reply}"
+    );
 }
