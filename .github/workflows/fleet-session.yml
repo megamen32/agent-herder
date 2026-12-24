@@ -28,15 +28,23 @@ on:
         description: 'Optional installed runtime commit; only a main ancestor with no runtime/UI/CI source changes is accepted'
         required: false
         type: string
+  # A release runs the same full tier on its own commit (release.yml).
+  workflow_call:
+    inputs:
+      version:
+        description: 'Release version the binaries report'
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 # Fast tier (every PR): routing on ubuntu + arch-guard + cargo check/unit tests of affected crates. Full tier (push to main,
-# nightly, manual, or a PR labelled `full-ci`): macOS, Rust core, native recovery.
+# nightly, manual, a release, or a PR labelled `full-ci`): macOS, Rust core, native recovery, and the browser
+# fixture on main and releases. A green push to main becomes the dev build (dev-channel.yml), see docs/release-channels.md.
 concurrency:
   # Each push to main keeps its own run: the rollout takes that commit's binaries.
-  group: fleet-session-${{ github.event_name == 'push' && github.sha || github.ref }}
+  group: ${{ github.workflow }}-fleet-session-${{ github.event_name == 'push' && github.sha || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -46,7 +54,8 @@ jobs:
       matrix:
         os: ${{ fromJSON((github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')) && '["ubuntu-latest","macos-latest"]' || '["ubuntu-latest"]') }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    # Waiting for a hosted macOS runner counts too (over 15 minutes on a busy day); the job itself takes two.
+    timeout-minutes: ${{ matrix.os == 'macos-latest' && 90 || 15 }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -99,6 +108,7 @@ jobs:
           python3 -m unittest discover -s tests/native -p test_candidate_release_gate.py
           python3 -m unittest discover -s tests/native -p test_merge_job_history.py
           python3 deploy/fleet/shared-resource-test.py
+          python3 -m unittest discover -s tests/native -p test_release_channel.py
           python3 -m unittest discover -s tests/native -p 'test*zcode_*.py'
 
       - name: Verify installed browser collector, helper and rendered identity (TS)
@@ -111,6 +121,38 @@ jobs:
           python3 -m unittest discover -s tests/native -p test_installed_smoke_helper.py
           python3 -m unittest discover -s tests/native -p test_installed_smoke_provision.py
 
+  browser-full:
+    # On a PR the browser workflow decides for itself, and it has its own nightly run.
+    name: Browser fixture (full tier)
+    if: github.event_name != 'pull_request' && github.event_name != 'schedule'
+    permissions:
+      contents: read
+      pull-requests: read
+    uses: ./.github/workflows/fleet-session-browser.yml
+
+  web-static:
+    if: (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci'))
+    name: Web UI release build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
+      - run: npm ci --ignore-scripts
+      - run: npx vite build --config vite.config.ts
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-static
+          path: dist/web-static
+          retention-days: 14
+          if-no-files-found: error
+
   rust-core:
     if: (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci'))
     # The deployed binary is herder-http; nothing else in this workflow built it,
@@ -119,6 +161,8 @@ jobs:
     # The server runs glibc 2.35: a binary linked on a newer image does not start there.
     runs-on: ubuntu-22.04
     timeout-minutes: 30
+    env:
+      HERDER_RELEASE_VERSION: ${{ inputs.version || (github.event_name == 'push' && format('dev-{0}', github.sha)) || '' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -154,10 +198,10 @@ jobs:
         run: |
           mkdir release-binaries
           cd target-rust-core/release
-          cp herder-http herder_native_stdio herder_process_worker herder_state_migrate herder_zcode_ahap ../../release-binaries/
+          cp herder-http herder_native_stdio herder_process_worker herder_state_migrate herder_zcode_ahap ahap-owner-bootstrap ../../release-binaries/
           cd ../../release-binaries
           git rev-parse HEAD > SOURCE_SHA
-          sha256sum herder* > SHA256SUMS
+          sha256sum herder* ahap-owner-bootstrap > SHA256SUMS
           tar --zstd -cf ../release-binaries.tar.zst *
       - uses: actions/upload-artifact@v4
         with:

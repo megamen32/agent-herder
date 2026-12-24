@@ -17,12 +17,14 @@ on:
         type: string
   schedule:
     - cron: '17 2 * * *'
+  # Part of the full tier on main and on releases (fleet-session.yml).
+  workflow_call:
 
 permissions:
   contents: read
 
 concurrency:
-  group: fleet-browser-${{ github.ref }}
+  group: ${{ github.workflow }}-fleet-browser-${{ github.event_name == 'push' && github.sha || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -199,6 +201,7 @@ jobs:
     if: >-
       github.repository == 'megamen32/agent-herder' &&
       github.ref == 'refs/heads/main' &&
+      github.workflow == 'Fleet session browser fixtures' &&
       (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')
     # This exact label is registered by provision-installed-smoke-runner.py.
     runs-on: [self-hosted, Linux, X64, agent-herder-installed-server100]

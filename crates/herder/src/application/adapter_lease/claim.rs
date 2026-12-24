@@ -13,7 +13,7 @@
 //! alive. The runner also exits when its stdin reaches EOF, so an orphan normally releases
 //! the lock within moments of its owner's death. Descendants of the runner must not inherit
 //! the descriptor: it is close-on-exec everywhere except the one spawn that passes it on.
-use super::{Journal, Phase, Step, Store};
+use super::{Journal, Phase, Step, Store, abandoned_create};
 use crate::adapters::external_registry::Backend;
 use std::{fs, io, os::unix::fs::DirBuilderExt, path::Path};
 
@@ -33,7 +33,7 @@ pub enum Lock {
     Held,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Move {
     Observe(Step),
     Start,
@@ -56,7 +56,16 @@ pub fn plan(journal: &Journal, lock: Lock) -> Plan {
         return Plan::Refuse(WRITER_HELD);
     }
     match (&journal.pending, journal.owner) {
-        (Some(_), Backend::Rust) => return Plan::Keep,
+        (Some(_), Backend::Rust) => {
+            let Some(closed) = abandoned_create(journal, journal.generation) else {
+                return Plan::Keep;
+            };
+            let settled = Journal { pending: None, ..journal.clone() };
+            return match plan(&settled, lock) {
+                Plan::Moves(moves) => Plan::Moves([vec![Observe(closed)], moves].concat()),
+                refused => refused,
+            };
+        }
         (Some(_), _) => return Plan::Refuse(PENDING_FOREIGN),
         (None, _) => {}
     }
@@ -160,6 +169,7 @@ fn claim(store: Store) -> Result<Claim, String> {
 fn apply(store: &Store, mut journal: Journal, moves: Vec<Move>) -> Result<Journal, String> {
     for step in moves {
         journal = match step {
+            Move::Observe(closed @ Step::Closed { .. }) => store.reconcile(&journal, move || Ok(closed)),
             Move::Observe(observed) => store.lifecycle(&journal, move || Ok(observed)),
             Move::Start => store.start(&journal, Backend::Rust, |_| Ok(())),
         }
@@ -172,6 +182,10 @@ fn apply(store: &Store, mut journal: Journal, moves: Vec<Move>) -> Result<Journa
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    fn closed_create(input: &str) -> Step {
+        Step::Closed { input: input.into(), receipt: "create-unknown".into() }
+    }
 
     fn journal(
         generation: u64,
@@ -257,6 +271,24 @@ mod tests {
                 Plan::Keep,
             ),
             (
+                "a create cut by a dead writer is closed and the next generation starts",
+                journal(2, 7, Rust, Active, Some("create:t")),
+                Acquired,
+                Plan::Moves(vec![Observe(closed_create("create:t")), Observe(Step::WriterExited), Start]),
+            ),
+            (
+                "a cut create in a stopped journal is closed too",
+                journal(2, 7, Rust, Stopped, Some("create:t")),
+                Acquired,
+                Plan::Moves(vec![Observe(closed_create("create:t")), Start]),
+            ),
+            (
+                "a held lock keeps a pending create",
+                journal(2, 7, Rust, Active, Some("create:t")),
+                Held,
+                Plan::Refuse(WRITER_HELD),
+            ),
+            (
                 "pending send of another owner is refused",
                 journal(2, 7, Ts, Active, Some("i1")),
                 Acquired,
@@ -295,6 +327,21 @@ mod tests {
         ];
         for (name, journal, lock, expected) in cases {
             assert_eq!(plan(&journal, lock), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn only_a_pending_create_of_the_own_generation_is_abandoned() {
+        let cases = [
+            ("own create", Some("create:t"), 2, Some(closed_create("create:t"))),
+            ("the journal moved past this runner", Some("create:t"), 1, None),
+            ("a runner ahead of the journal", Some("create:t"), 3, None),
+            ("a pending send waits for its admission", Some("send:t"), 2, None),
+            ("nothing pending", None, 2, None),
+        ];
+        for (name, pending, generation, expected) in cases {
+            let journal = journal(2, 7, Backend::Rust, Phase::Active, pending);
+            assert_eq!(abandoned_create(&journal, generation), expected, "{name}");
         }
     }
 

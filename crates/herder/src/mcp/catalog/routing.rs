@@ -107,6 +107,15 @@ pub(super) fn flat(name: &str) -> Option<Flat> {
     FLAT.iter().copied().find(|row| row.name == name)
 }
 
+/// `search_transcripts` limited to one session is that session's own index read.
+pub(super) fn narrowed<'a>(name: &'a str, input: &serde_json::Value) -> &'a str {
+    if name == "search_transcripts" && input["session_ref"].is_string() {
+        "session_search"
+    } else {
+        name
+    }
+}
+
 pub fn routed_tool(name: &str) -> &str {
     match name {
         "agent_herder_search" => return "search",
@@ -210,6 +219,12 @@ pub(super) fn legacy_flat(name: &str, input: &serde_json::Value) -> Option<Flat>
 }
 
 pub fn legacy_deprecation(name: &str, input: &serde_json::Value) -> Option<serde_json::Value> {
+    if let Some(group) = retired(name) {
+        return Some(serde_json::json!({
+            "use": group.replaced_by,
+            "removed_after": group.remove_after,
+        }));
+    }
     legacy_flat(name, input).map(|row| {
         let mut hint = serde_json::json!({
             "use": row.name,
