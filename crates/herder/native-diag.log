@@ -918,3 +918,80 @@ chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=Non
 1798026571 chatgpt read-open stage=messages ms=11257 failed Unavailable
 1798026571 chatgpt read-open stage=done ms=11259 failed Unavailable
 1798026575 chatgpt native op=baseline error=cache_miss
+1798129243 chatgpt rpc method=sendMessage error=Protocol
+1798129243 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798129243 chatgpt rpc method=getSession error=Protocol chat=unknown
+1798129243 chatgpt rpc method=interrupt error=Unsupported
+1798129243 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798129243 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798129243 chatgpt rpc method=sendMessage error=Protocol
+1798129243 chatgpt rpc method=getSession error=Protocol chat=unknown
+1798129243 chatgpt rpc method=interrupt error=Unsupported
+1798129243 chatgpt network script armed=false (the tab is entered without it)
+1798129243 chatgpt network script armed=false (the tab is entered without it)
+1798129243 chatgpt network script armed=false (the tab is entered without it)
+1798129243 chatgpt network script armed=false (the tab is entered without it)
+1798129243 chatgpt network script ready=false
+1798129243 chatgpt network script armed=false (the tab is entered without it)
+1798129243 chatgpt network script armed=false (the tab is entered without it)
+1798129243 chatgpt network script ready=false
+1798129243 chatgpt network script ready=false
+1798129243 chatgpt network script armed=false (the tab is entered without it)
+17981292431798129243  chatgpt network script armed=false (the tab is entered without it)chatgpt network script ready=false
+
+1798129243 chatgpt network script ready=false
+1798129243 chatgpt network script ready=false
+1798129243 chatgpt network script ready=false
+1798129243 chatgpt network script ready=false
+1798129243 chatgpt route label refused (None): the tab is claimed again and the label repeated once
+1798129243 chatgpt bridge refused tool=browser_tab_label_set kind=browser_chat_tool_error message=LEASE_REQUIRED
+17981292431798129243  chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)chatgpt route label refused (Some(Protocol)): the tab is claimed again and the label repeated once
+
+1798129243 chatgpt network script armed=false (the tab is entered without it)
+1798129243 chatgpt network script ready=false
+1798129243 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798129243 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798129243 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798129243 chatgpt route label not bound after a second try: the fresh tab is used without it
+1798129243 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798129243 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798129243 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798129243 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798129243 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798129243 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798129243 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798129243 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798129243 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798129243 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798129243 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798129243 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798129243 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798129243 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798129243 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798129243 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798129243 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798129243 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798129244 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798129244 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798129244 chatgpt network script armed=false (the tab is entered without it)
+1798129244 chatgpt network script ready=false
+1798129244 chatgpt network script armed=false (the tab is entered without it)
+1798129244 chatgpt network script ready=false
+1798129244 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798129244 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798129244 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798129244 chatgpt bridge refused tool=browser_tabs kind=fixture message=fixture
+1798129244 chatgpt network script armed=false (the tab is entered without it)
+1798129244 chatgpt network script ready=false
+1798129244 chatgpt network script armed=false (the tab is entered without it)
+1798129244 chatgpt network script ready=false
+1798129244 chatgpt network script armed=false (the tab is entered without it)
+1798129244 chatgpt network script ready=false
+1798129244 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798129244 chatgpt network script armed=false (the tab is entered without it)
+1798129244 chatgpt network script ready=false
+1798129244 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798129244 chatgpt network script armed=false (the tab is entered without it)
+1798129244 chatgpt network script ready=false
+1798129244 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798129245 chatgpt rpc method=getSession error=Unavailable cause=draft_store_failed chat=6b26a218
