@@ -63,7 +63,7 @@ async function readChatGpt(request, {list, activity, conversation, newestFirst, 
       .some(node => !known.has(node.getAttribute('data-accepted-prompt-id')));
     if (ahead) data = await conversation(id, 60, true, true).catch(() => data);
   }
-  const messages = [];
+  const messages = [], merged = [];
   const bytes = new TextEncoder();
   const budget = 512 * 1024;
   const latestRoles = new Set();
@@ -92,6 +92,8 @@ async function readChatGpt(request, {list, activity, conversation, newestFirst, 
     if (typeof m.channel === 'string') message.phase = m.channel;
     if (typeof m.status === 'string') message.completionStatus = m.status;
     if (typeof m.end_turn === 'boolean') message.endTurn = m.end_turn && !(toolsAfter && role === 'assistant');
+    // The site joins the final messages of a finished turn into one with a new id and names the parts (live 24.12).
+    if (Array.isArray(m.metadata?.source_message_ids)) merged.push({id: m.id, sources: m.metadata.source_message_ids.filter(validId).slice(0, 64)});
     const size = message.text.length > budget ? budget + 1 : bytes.encode(JSON.stringify(message)).length + 1;
     const item = {message, size, order: count++};
     if (!latestRoles.has(role)) {
@@ -155,7 +157,7 @@ async function readChatGpt(request, {list, activity, conversation, newestFirst, 
     }
     if (extra.length) {
       if (!exact(id) || !await sameAccount()) fail('account');
-      return {id, messages:messages.map(item=>item.message).concat(extra), omitted:true, contiguous_tail_start:null};
+      return {id, messages:messages.map(item=>item.message).concat(extra), ...(merged.length && {merged}), omitted:true, contiguous_tail_start:null};
     }
   }
   let watchdog_nodes;
@@ -182,7 +184,7 @@ async function readChatGpt(request, {list, activity, conversation, newestFirst, 
   let page_nodes = [];
   if (!request.watchdogCacheOnly && exact(id)) try { page_nodes = pageNodes(); } catch {}
   if (!await sameAccount()) fail('account');
-  return {id, messages: messages.map(item => item.message), ...(page_nodes.length && {page_nodes}), omitted: count === 180 || messages.length !== count || traversed === 1024,
+  return {id, messages: messages.map(item => item.message), ...(page_nodes.length && {page_nodes}), ...(merged.length && {merged}), omitted: count === 180 || messages.length !== count || traversed === 1024,
     contiguous_tail_start: contiguousTailStart(messages), ...(watchdog_nodes && {watchdog_nodes})};
 }
 return readChatGpt;

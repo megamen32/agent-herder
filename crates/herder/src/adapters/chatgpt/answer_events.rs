@@ -238,6 +238,16 @@ pub fn accepted_prompt(items: &[Value], chat: &str, text: &str, clicked_ms: u64)
         .map(|(id, _)| id)
 }
 
+/// Pure: where the rows of the turn of `prompt` end: at the next prompt, or at the end of the rows when they do not show it.
+/// The site may keep an answer under another id than its stream named (live 24.12), so a turn whose answer the rows lack
+/// is not always the last one.
+fn end_of_turn(rows: &[NormalizedMessage], prompt: Option<&Answer>) -> usize {
+    prompt
+        .and_then(|prompt| rows.iter().position(|row| row.id == prompt.message_id))
+        .and_then(|at| rows[at + 1..].iter().position(|row| row.role == Role::User).map(|next| at + 1 + next))
+        .unwrap_or(rows.len())
+}
+
 /// Pure: lay the turn over the rows: the row of the answer gets the whole text and the end of the turn; a cache that does
 /// not know the answer (or the prompt) yet gets rows for them, the prompt before the answer, never twice by id.
 pub fn overlay(rows: &mut Vec<NormalizedMessage>, confirmed: &Confirmed) {
@@ -249,7 +259,7 @@ pub fn overlay(rows: &mut Vec<NormalizedMessage>, confirmed: &Confirmed) {
             row.completion_status = Some("finished_successfully".into());
             row.phase.get_or_insert_with(|| "final".into());
         }
-        None => rows.push(NormalizedMessage {
+        None => rows.insert(end_of_turn(rows, prompt.as_ref()), NormalizedMessage {
             id: answer.message_id.clone(),
             role: Role::Assistant,
             text: answer.text.clone(),

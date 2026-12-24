@@ -394,16 +394,16 @@ impl ChatGptReader {
             ));
         }
         let omitted = value["omitted"].as_bool();
-        let contiguous_tail_start = value["contiguous_tail_start"].as_str().map(str::to_owned);
+        let mut contiguous_tail_start = value["contiguous_tail_start"].as_str().map(str::to_owned);
         let mut messages: Vec<super::NormalizedMessage> = serde_json::from_value(value["messages"].take())
             .map_err(|_| ChatGptReadError::InvalidResponse)?;
         // The cache of a tab that streamed the turn lacks the end of its answer; the stream the page's script copied has it.
         // Also for the display read: `read_conversation` (the messages of a session) asks for it, and had no overlay before.
         let mut missing = None;
         if !cache_only {
-            let page = serde_json::from_value::<Vec<super::answer_events::PageNode>>(value["page_nodes"].take()).unwrap_or_default();
-            let page = super::answer_events::page_prompts(&page);
-            let turns = super::answer_events::with_page_prompts(self.confirmed_turns(id).await, &page);
+            let page = super::answer_events::page_prompts(&serde_json::from_value::<Vec<super::answer_events::PageNode>>(value["page_nodes"].take()).unwrap_or_default());
+            let mut turns = super::answer_events::with_page_prompts(self.confirmed_turns(id).await, &page);
+            super::merged_answer::keep_stream_ids(&mut messages, &mut turns, &value["merged"], &mut contiguous_tail_start);
             super::answer_events::overlay_turns(&mut messages, &turns);
             missing = super::old_copy::missing_turn(&messages, &page);
         }
