@@ -47,6 +47,37 @@ fn claude_web(value: &Value) -> Option<String> {
     address("claude-web", &format!("session_{bare}")).filter(|_| plain)
 }
 
+/// The fields whose value is one per chat.
+const CHATS: [&str; 2] = ["openai/session", CLAUDE_WEB];
+
+/// What the GPT Admin hub says about the caller of a call it passes on.
+const HUB: &str = "io.gptadmin/caller";
+
+/// Tells one chat of a shared connection from another. ChatGPT keeps the value
+/// within a chat and never repeats it in another one (seen on 24.12.2026).
+/// Only a hash leaves this function. The hash is the hub's, so a chat has one
+/// mark whether it calls directly, through the hub with its own fields, or
+/// through a hub that kept only the hash.
+pub fn caller_mark(meta: &Map<String, Value>) -> Option<String> {
+    let own = CHATS.iter().find_map(|key| {
+        let text = meta.get(*key)?.as_str().filter(|text| !text.is_empty())?;
+        let hash = Sha256::digest(format!("{key}\0{text}"));
+        Some(format!("{key}#{}", hex(&hash[..16])))
+    });
+    own.or_else(|| hub_mark(meta.get(HUB)?))
+}
+
+fn hub_mark(caller: &Value) -> Option<String> {
+    let source = caller["session_source"].as_str()?;
+    let hash = caller["session"].as_str()?;
+    let whole = hash.len() == 32 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    (CHATS.contains(&source) && whole).then(|| format!("{source}#{hash}"))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 /// Values that may tell callers of one connection apart, for the journal. An
 /// id is shown as it is; anything else only as length and fingerprint, which
 /// is enough to see whether it stays the same within a session.
@@ -66,8 +97,7 @@ fn is_uuid(text: &str) -> bool {
 }
 
 fn fingerprint(text: &str) -> String {
-    let hash = Sha256::digest(text.as_bytes());
-    format!("len{}#{:02x}{:02x}{:02x}{:02x}", text.len(), hash[0], hash[1], hash[2], hash[3])
+    format!("len{}#{}", text.len(), hex(&Sha256::digest(text.as_bytes())[..4]))
 }
 
 /// The address form shared with other ways of learning the session.
@@ -119,6 +149,36 @@ mod tests {
         assert_eq!(fingerprint("a"), fingerprint("a"));
         assert_ne!(fingerprint("a"), fingerprint("b"));
         assert_eq!(marks(json!({"sessionId":7})), "");
+    }
+
+    #[test]
+    fn a_mark_tells_chats_apart_without_showing_the_value() {
+        let mark = |meta: Value| caller_mark(meta.as_object().unwrap());
+        let a = mark(json!({"openai/session":"v1/SECRET","openai/subject":"x"})).unwrap();
+        assert!(a.starts_with("openai/session#") && !a.contains("SECRET"), "{a}");
+        assert_eq!(mark(json!({"openai/session":"v1/SECRET"})), Some(a.clone()));
+        assert_ne!(mark(json!({"openai/session":"v1/OTHER"})), Some(a));
+        assert!(mark(json!({"com.anthropic/session":"x"})).is_some());
+        for none in [json!({}), json!({"openai/session":""}), json!({"openai/session":7}), json!({"openai/subject":"x"})] {
+            assert_eq!(mark(none), None);
+        }
+    }
+
+    #[test]
+    fn a_chat_has_the_same_mark_through_the_hub() {
+        let mark = |meta: Value| caller_mark(meta.as_object().unwrap());
+        // sha256("openai/session\0v1/chat-a"), as the hub's docs define it.
+        let hash = "0079f80dcd2eac37852224b0f7356889";
+        let hub = |source: &str, session: &str| json!({"io.gptadmin/caller":{"session_source":source,"session":session}});
+        let expected = Some(format!("openai/session#{hash}"));
+        assert_eq!(mark(json!({"openai/session":"v1/chat-a"})), expected);
+        assert_eq!(mark(hub("openai/session", hash)), expected);
+        let mut both = hub("openai/session", &"0".repeat(32));
+        both["openai/session"] = json!("v1/chat-a");
+        assert_eq!(mark(both), expected, "the client's own field is nearer");
+        for none in [hub("other", hash), hub("openai/session", "abc"), hub("openai/session", &hash.to_uppercase()), json!({"io.gptadmin/caller":{"client":"unknown"}})] {
+            assert_eq!(mark(none), None);
+        }
     }
 
     #[test]

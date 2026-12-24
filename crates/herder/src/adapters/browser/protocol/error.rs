@@ -20,6 +20,8 @@ pub(in crate::adapters::browser) enum RpcError {
     TabAsk,
     TooLarge,
     Parse,
+    /// A change of the account that was refused before anything was changed, and why.
+    NothingChanged(&'static str),
 }
 impl RpcError {
     pub(super) fn frame(self, id: &Value) -> Value {
@@ -43,6 +45,8 @@ impl RpcError {
             Self::Unavailable | Self::Busy => (-32000, "scoped browser operation unavailable"),
             Self::TabLimit(ids) => return json!({"jsonrpc":"2.0","id":id,"error":crate::adapters::ahap::tab_limit::error(&ids[..ids.partition_point(|id| *id != 0)])}),
             Self::TabAsk => return json!({"jsonrpc":"2.0","id":id,"error":crate::adapters::ahap::tab_limit::ask(&Value::Null)}),
+            Self::NothingChanged(reason) => return json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"nothing was changed",
+                "data":{"outcome":"not_submitted","notSubmitted":true,"admitted":false,"reason":reason}}}),
             Self::TooLarge => (-32001, "AHAP frame exceeds 4 MiB"),
         };
         json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
@@ -78,6 +82,8 @@ mod cause_tests {
         assert_eq!(RpcError::Busy.frame(&id)["error"]["data"]["error"], "runner_busy_with_a_write");
         let busy = busy_frame(&id, "getSessionMessages\n; drop", 8_246);
         assert_eq!((busy["error"]["data"]["error"].as_str(), busy["error"]["data"]["busyMethod"].as_str(), busy["error"]["data"]["busyForMs"].as_u64()), (Some("runner_busy_with_a_write"), Some("getSessionMessagesdrop"), Some(8_246)));
+        let refused = RpcError::NothingChanged("name_taken").frame(&id);
+        assert_eq!(refused["error"]["data"], json!({"outcome":"not_submitted","notSubmitted":true,"admitted":false,"reason":"name_taken"}));
         // A cause belongs to `Unavailable` only: another error keeps its own frame.
         assert_eq!(RpcError::Missing.frame_with_cause(&id, Some("draft_limit")), RpcError::Missing.frame(&id));
     }

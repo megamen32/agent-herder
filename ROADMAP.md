@@ -249,7 +249,6 @@ TS-адаптер `ZcodeAdapter` и раннер `src/ahap-zcode-runner.ts` уд
 - [ ] ZCode: `discover_models` читает список из старого `config.json`, а создание сверяет модель с живым реестром ZCode (`model-selection.getView`). Брать список из реестра, вместе с уровнями рассуждения.
 - [ ] ZCode: ожидание занятого раннера и сам `createSession` делят один срок AHAP (10 с), поэтому под нагрузкой раннер убивают посреди создания (24.12, исход неизвестен). Журнал теперь отпускается сам, но причину стоит убрать.
 - [ ] AHAP: после гибели раннера его поднимает только чтение, а запись до этого получает `AHAP request not sent` без причины.
-- [ ] `deploy/fleet/process-leases-candidate.py`: `--adapter-update zcode` и `ADAPTER_UPDATES` ещё принимают zcode, но TS-раннера для сборки больше нет (`bundle_adapters` упадёт). Убрать вариант и переписать тест миграции профиля zcode (`process-leases-adapters-test.py`).
 - [ ] `deploy/fleet/build-v1-core.py`: `RUNNERS` ссылается на `ahap-{opencode,browser,codex}-runner.ts`, которых в `src/` нет (уже на main). Сборка без них не проходит. Вне этого PR.
 - [ ] Мёртвый TS (только компиляция, без рантайм-пути от точек входа веб-UI, скриптов, пакетов, deploy): ~90 файлов `src/`, список получен статическим обходом импортов. Включая `src/herder-jobs.ts` (только тесты и типы; ZCode-часть удалена в этом PR), `src/human-stop-store.ts` (формат читает Rust), `src/session-delivery-response.ts`, `src/mesh/*`, `src/autopilot/*`, `src/resume/*`. Удалять отдельными PR после проверки.
 

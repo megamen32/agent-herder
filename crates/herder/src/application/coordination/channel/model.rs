@@ -56,6 +56,9 @@ pub enum Entry {
         /// The harness has not shown the notice yet: a busy one does later.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         unconfirmed: bool,
+        /// Letters the notice carried in full.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        given: Vec<u64>,
     },
     Share {
         #[serde(rename = "keyHash", default, skip_serializing_if = "Option::is_none")]
@@ -200,6 +203,10 @@ pub struct Channel {
     pub read: BTreeMap<String, u64>,
     /// Last wake of each member: newest letter covered and when.
     pub woken: BTreeMap<String, (u64, i64)>,
+    /// Letters sent to each member in full inside a notice, and whether that
+    /// notice surely arrived.
+    #[serde(skip)]
+    pub given: BTreeMap<String, BTreeMap<u64, bool>>,
     pub questions: BTreeMap<String, Question>,
     /// The current goal of each member that set one.
     pub goals: BTreeMap<String, Goal>,

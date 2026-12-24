@@ -182,7 +182,7 @@ async fn tool(url: &str, name: &str, arguments: Value, meta: Value) -> Value {
 /// the session in every call. The second one was never registered in herder.
 /// An agent behind a connection that names no session is asked for it once. A
 /// room is written down by the instance that serves it, not by its harness.
-async fn mail_finds_the_caller(url: &str, posts: &mut tokio::sync::mpsc::UnboundedReceiver<String>) {
+async fn mail_finds_the_caller(url: &str, posts: &mut tokio::sync::mpsc::UnboundedReceiver<(String, String)>) {
     let read = json!({"topic":"wake","me":"reader"});
     let seen = tool(url, "mailbox_read", read, json!({"ai.opencode/sessionID":"ses_Page49"})).await;
     assert_eq!(seen["wake"]["session"], "opencode:ses_Page49", "{seen}");
@@ -195,17 +195,39 @@ async fn mail_finds_the_caller(url: &str, posts: &mut tokio::sync::mpsc::Unbound
     let sent = tool(url, "mailbox_post", ask, json!({})).await;
     assert_eq!(sent["wakes"], json!(["reader", "room", "writer"]));
     assert!(sent["wake"]["ask"].as_str().unwrap().contains("mailbox_join"), "{sent}");
-    let mut woken = Vec::new();
+    let (mut woken, mut notices) = (Vec::new(), String::new());
     while woken.len() < 3 {
         let next = tokio::time::timeout(std::time::Duration::from_secs(40), posts.recv()).await;
-        let path = next.unwrap_or_else(|_| panic!("woken only {woken:?}")).unwrap();
+        let (path, body) = next.unwrap_or_else(|_| panic!("woken only {woken:?}")).unwrap();
         if path.ends_with("/prompt") {
+            // Only the session at work gets it inside the running turn.
+            let how = if path.contains("ses_Page48") { "steer" } else { "queue" };
+            assert!(body.contains(&format!("\"delivery\":\"{how}\"")), "{path} {body}");
+            assert!(body.contains("ответьте"), "the letter itself is missing: {body}");
+            notices.push_str(&body);
             woken.push(path);
         }
     }
     woken.sort();
     let expected = ["ses_Page48", "ses_Page49", "ses_Unknown"];
     assert_eq!(woken, expected.map(|id| format!("/api/session/{id}/prompt")));
+    // `room` answers from a chat that shows only an opaque mark. The code in the
+    // notice, which nobody else got, ties the mark to the session for good.
+    let code = notices.split("room~").nth(1).expect("no code in the notice");
+    let code: String = code.chars().take_while(char::is_ascii_alphanumeric).collect();
+    let chat = |mark: &str| json!({"openai/session": mark});
+    let read = json!({"topic":"wake","me":format!("room~{code}")});
+    let seen = tool(url, "mailbox_read", read, chat("v1/chat-a")).await;
+    assert_eq!(seen["wake"]["session"], "second:ses_Page48", "{seen}");
+    let elsewhere = |me: &str| json!({"topic":"other","me":me,"text":"привет"});
+    let sent = tool(url, "mailbox_post", elsewhere("a"), chat("v1/chat-a")).await;
+    assert_eq!(sent["wake"]["session"], "second:ses_Page48", "{sent}");
+    // Through the GPT Admin hub the same chat may come as its hash alone.
+    let hub = json!({"io.gptadmin/caller": {"session_source": "openai/session", "session": "0079f80dcd2eac37852224b0f7356889"}});
+    let sent = tool(url, "mailbox_post", elsewhere("c"), hub).await;
+    assert_eq!(sent["wake"]["session"], "second:ses_Page48", "{sent}");
+    let sent = tool(url, "mailbox_post", elsewhere("b"), chat("v1/chat-b")).await;
+    assert_eq!(sent["wake"]["on"], false, "{sent}");
 }
 
 async fn api(
@@ -237,6 +259,9 @@ async fn api(
         path if path.starts_with("/api/session/ses_") && !path[13..].contains('/') => {
             let mut r = row;
             r["id"] = json!(path.rsplit('/').next().unwrap());
+            if mode.load(Ordering::SeqCst) == 2 && path.ends_with("ses_Page48") {
+                r["time"]["busy"] = json!(3);
+            }
             json!({"data":r})
         }
         _ => json!({"data":[],"cursor":{}}),
@@ -263,10 +288,16 @@ async fn secondary_and_transport() {
             .with_state(mode.clone())
             .layer(axum::middleware::from_fn(
                 move |request: axum::extract::Request, next: axum::middleware::Next| {
-                    if request.method() == axum::http::Method::POST {
-                        let _ = posted.send(request.uri().path().to_owned());
+                    let posted = posted.clone();
+                    async move {
+                        let (parts, body) = request.into_parts();
+                        let body = axum::body::to_bytes(body, 1 << 20).await.unwrap();
+                        if parts.method == axum::http::Method::POST {
+                            let text = String::from_utf8_lossy(&body).into_owned();
+                            let _ = posted.send((parts.uri.path().to_owned(), text));
+                        }
+                        next.run(axum::extract::Request::from_parts(parts, body.into())).await
                     }
-                    next.run(request)
                 },
             ))
             .layer(axum::middleware::map_response(
@@ -330,7 +361,7 @@ async fn secondary_and_transport() {
     // The letter waits for a session of the second owner, not the first one.
     let woken = tokio::time::timeout(std::time::Duration::from_secs(10), posts.recv()).await;
     assert_eq!(
-        woken.expect("no wake-up").as_deref(),
+        woken.expect("no wake-up").map(|(path, _)| path).as_deref(),
         Some("/api/session/ses_Page50/prompt")
     );
     assert_eq!(reqwest::get(&base).await.unwrap().status(), 401);
@@ -391,6 +422,7 @@ async fn secondary_and_transport() {
         .json::<Value>()
         .await
         .unwrap();
+    mode.store(2, Ordering::SeqCst);
     mail_finds_the_caller(&base.replace("/api/sessions", "/mcp"), &mut posts).await;
     mode.store(1, Ordering::SeqCst);
     let denied = list().await;

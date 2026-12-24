@@ -60,7 +60,7 @@ impl Files {
         fs::create_dir_all(folder)?;
         let mut next = tempfile::NamedTempFile::new_in(folder)?;
         next.write_all(text.as_bytes())?;
-        if let Some(previous) = previous {
+        if previous.is_some() {
             next.as_file().set_permissions(fs::metadata(&path)?.permissions())?;
         }
         next.as_file().sync_all()?;

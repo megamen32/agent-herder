@@ -19,7 +19,8 @@ pub(crate) fn declarations(name: &str) -> Value {
                     "skill":{"scopes":["global","project"],"actions":["list","add","remove"]}}})
         }
         "claude" => json!({"cloudParentHost":"claude-web"}),
-        "chatgpt" => json!({"singleTurn":true,"sendDiagnostics":true,"foreignDraftWarnings":true,"genUiHandoff":true}),
+        "chatgpt" => json!({"singleTurn":true,"sendDiagnostics":true,"foreignDraftWarnings":true,"genUiHandoff":true,
+            "extensions":{"mcp":{"scopes":["global"],"transports":["http"],"actions":["list","add","remove"]}}}),
         "zai" => json!({"preclickDiagnostics":true}),
         _ => json!({}),
     }
@@ -120,7 +121,7 @@ fn local_port_contracts() {
         assert_eq!(c.preclick_diagnostics, name == "zai");
         assert_eq!(
             ExtensionCaps::declared(&local_extensions(name)) != ExtensionCaps::default(),
-            name == CREATE_MODEL_OWNER
+            matches!(name, CREATE_MODEL_OWNER | "chatgpt")
         );
         assert_eq!(
             c.cloud_parent_host.as_deref(),
