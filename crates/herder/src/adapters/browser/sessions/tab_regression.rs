@@ -219,6 +219,21 @@ async fn repeated_drafts_evict_reserved_tabs_before_opening_more() {
     assert_eq!(sessions.reserved.len(), 1);
 }
 
+/// Live 24.12: an account whose store held 100 chats could not create a chat any more, and the caller saw only an
+/// unknown outcome. The number of earlier chats never stops a create, and the earlier chats stay readable.
+#[tokio::test]
+async fn an_account_with_a_hundred_earlier_chats_still_creates_one() {
+    let home = tempfile::tempdir().unwrap();
+    let config = config(home.path(), Arc::new(Browser::default()));
+    let mut sessions = Sessions::open(&config).await.unwrap();
+    let first = sessions.drafts.create("first").unwrap();
+    for n in 1..100 { sessions.drafts.create(&n.to_string()).unwrap(); }
+    sessions.create(&config, "the next one").await.unwrap();
+    let listed = sessions.drafts.list().unwrap();
+    assert_eq!((listed.len(), listed[0].title.as_str()), (101, "the next one"));
+    assert_eq!(sessions.drafts.get(&first.id).unwrap(), first);
+}
+
 pub(super) fn config(home: &std::path::Path, browser: Arc<Browser>) -> Config {
     Config {
         provider: Provider::ChatGpt,

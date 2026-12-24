@@ -473,36 +473,35 @@ fn missing_reads_stay_read_only_and_files_are_private() {
 }
 
 #[test]
-fn concurrent_creates_share_the_last_slot_and_overfull_legacy_lists_stay_bounded() {
+fn concurrent_creates_past_many_records_all_land_and_the_list_shows_every_record() {
+    const OLD: usize = 1000;
     let home = Home::new();
-    let store = home.store("zai");
-    for n in 0..MAX_DRAFTS - 1 {
-        store.create(&n.to_string()).unwrap();
+    let old = |n: usize| format!("draft:d0010000-0000-4000-8000-{n:012}");
+    for n in 0..OLD {
+        // The oldest record is a first send that an earlier process left in flight.
+        let state = if n == 0 { "sending" } else { "pending" };
+        home.legacy("zai", &json!({"id":old(n),"title":"old","state":state,"createdAt":format!("2026-01-01T00:00:00.{n:09}Z")}));
     }
     let go = Arc::new(Barrier::new(2));
-    let won = thread::scope(|threads| {
-        let mut handles = Vec::new();
-        for _ in 0..2 {
-            let store = home.store("zai");
-            let go = Arc::clone(&go);
-            handles.push(threads.spawn(move || {
-                go.wait();
-                store.create("last slot").is_ok()
-            }));
-        }
-        handles
-            .into_iter()
-            .map(|h| h.join().unwrap())
-            .filter(|&won| won)
-            .count()
+    let created: Vec<_> = thread::scope(|threads| {
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                let (store, go) = (home.store("zai"), Arc::clone(&go));
+                threads.spawn(move || {
+                    go.wait();
+                    store.create("new").unwrap().id
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
     });
-    assert_eq!(won, 1);
-    assert_eq!(store.list().unwrap().len(), MAX_DRAFTS);
-    home.legacy("zai", &json!({"id":LEGACY,"title":"latest","state":"pending","createdAt":"9999-12-31T23:59:59.999Z"}));
+    let store = home.store("zai");
     let list = store.list().unwrap();
-    assert_eq!(list.len(), MAX_DRAFTS);
-    assert_eq!(list[0].id, LEGACY);
-    assert!(store.create("overflow").is_err());
+    assert_eq!(list.len(), OLD + 2);
+    assert!(list[..2].iter().all(|draft| created.contains(&draft.id)));
+    assert_eq!(list.last().unwrap().id, old(0));
+    store.recover_orphaned_sends();
+    assert_eq!(store.get(&old(0)).unwrap().state, DraftState::Uncertain);
 }
 
 #[test]

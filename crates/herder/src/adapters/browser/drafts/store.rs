@@ -135,6 +135,8 @@ impl DraftStore {
         fs::metadata(dir.join(format!("{id}.json"))).ok()?.modified().ok()?.elapsed().ok()
     }
 
+    /// Every record, the newest first. No window: recovery and the search by chat id read this list too, and a record
+    /// outside a window would look like no record. A caller that shows the list cuts it itself.
     pub(in super::super) fn list(&self) -> io::Result<Vec<Draft>> {
         let (provider, dir, guard) = match self.directory(false) {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
@@ -170,9 +172,6 @@ impl DraftStore {
                     self.legacy_target_binding.as_deref(),
                 ),
             );
-            if newest.len() > MAX_DRAFTS {
-                newest.pop_first();
-            }
         }
         Ok(newest.into_values().rev().collect())
     }
@@ -184,21 +183,6 @@ impl DraftStore {
     pub(in super::super) fn create_reserved(&self, title: &str, id: String) -> io::Result<Draft> {
         let (provider, dir, guard) = self.directory(true)?;
         guard.lock()?;
-        // Count under the same lock as the rename. A damaged record still occupies its slot.
-        let mut count = 0;
-        for entry in fs::read_dir(&dir)? {
-            let name = entry?.file_name();
-            if name
-                .to_str()
-                .and_then(|s| s.strip_suffix(".json"))
-                .is_some_and(uuid)
-            {
-                count += 1;
-                if count >= MAX_DRAFTS {
-                    return Err(io::Error::other("browser account has 100 drafts"));
-                }
-            }
-        }
         let record = Record::pending(provider, title, id, SystemTime::now());
         match fs::symlink_metadata(dir.join(filename(&record.id)?)) {
             Ok(_) => return Err(conflict()),

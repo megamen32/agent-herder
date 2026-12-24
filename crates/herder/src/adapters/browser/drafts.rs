@@ -24,7 +24,6 @@ use std::{
     time::SystemTime,
 };
 
-const MAX_DRAFTS: usize = 100;
 const MAX_BYTES: usize = 64 * 1024;
 pub(super) const DEFAULT_ROOT: &str = ".local/state/agent-herder/browser-chat-drafts";
 pub(super) use files::*;
