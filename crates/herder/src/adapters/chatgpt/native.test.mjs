@@ -1,25 +1,16 @@
 import {baselineCases} from './first-baseline.test.mjs';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
-import {readFile} from 'node:fs/promises';
-import {readFileSync} from 'node:fs';
+import {readFile} from 'node:fs/promises'; import {readFileSync} from 'node:fs';
 import {after, before, test} from 'node:test';
 
 const {chromium} = await import(process.env.PLAYWRIGHT_MODULE || 'playwright-core');
 const [native, composer, read, cancel, download, prepareInput] = await Promise.all(
   ['native.js', 'composer.js', 'read.js', 'cancel.js', 'download.js', 'input.js'].map(file => readFile(new URL(file, import.meta.url), 'utf8'))
 );
-
-// The selectors of the page are put into the scripts by Rust (`dom_selectors.rs`); the tests read them from the same place.
-const fillSelectors = source => {
-  const rust = readFileSync(new URL('./dom_selectors.rs', import.meta.url), 'utf8');
-  const get = name => JSON.parse('"' + rust.match(new RegExp('const ' + name + ': &str = "(.*)";'))[1] + '"');
-  return source.replace(/__(ASSISTANT_TURN|USER_TURN|ID_HOLDER)__/g, (_, key) => get(key));
-};
-const cancelFilled = fillSelectors(cancel);
+const fillSelectors = source => { const rust = readFileSync(new URL('./dom_selectors.rs', import.meta.url), 'utf8'); return source.replace(/__(ASSISTANT_TURN|USER_TURN|ID_HOLDER)__/g, (_, key) => JSON.parse('"' + rust.match(new RegExp('const ' + key + ': &str = "(.*)";'))[1] + '"')); }; // selectors come from dom_selectors.rs
 const composerOperation = '(() => {\n' + composer + '\nreturn useChatGptComposer;\n})()';
-const origin = 'https://chatgpt.com';
-const scope = createHash('sha256').update('fixture').digest('hex');
+const origin = 'https://chatgpt.com'; const scope = createHash('sha256').update('fixture').digest('hex');
 const text = 'same prompt';
 let browser;
 before(async () => {
@@ -59,7 +50,7 @@ async function fixture(t, id = null) {
     document.addEventListener('input', e => { if (e.target.matches('textarea')) inputs++; });
     document.querySelector('form').onsubmit = e => { e.preventDefault(); clicks++; };
   });
-  const operations = {activity: read, read, recovery: read, cancel: cancelFilled, download};
+  const operations = {activity: read, read, recovery: read, cancel: fillSelectors(cancel), download};
   const call = (op, args = {}) => page.evaluate(
     '(' + native + ')(' + (operations[op] || composerOperation) + ',' +
     JSON.stringify({op, id, text, scope, maxBytes: 2 * 1024 * 1024, ...args}) + ')'
