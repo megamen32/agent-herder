@@ -22,6 +22,7 @@ use crate::adapters::cdp::CdpError;
 
 const FRAME_LIMIT: usize = 4 * 1024 * 1024;
 const RPC_TIMEOUT: Duration = Duration::from_secs(45);
+const PORT_RETRY: Duration = Duration::from_secs(1);
 
 #[derive(Clone)]
 pub(crate) struct ExtensionLink(mpsc::Sender<Command>);
@@ -204,10 +205,20 @@ async fn wait_for_listener(
     provider: &'static str,
     mut inbox: mpsc::Receiver<Command>,
 ) {
-    while let Some(command) = inbox.recv().await {
+    loop {
+        // The browser connects by itself, so the port is claimed without waiting for a command.
+        let command = tokio::select! {
+            command = inbox.recv() => match command {
+                Some(command) => Some(command),
+                None => return,
+            },
+            () = tokio::time::sleep(PORT_RETRY) => None,
+        };
         let bound = TcpListener::bind(address).await;
-        // No authenticated browser received this operation. Do not retain or replay it.
-        let _ = command.reply.send(Err(CdpError::Connect));
+        if let Some(command) = command {
+            // No authenticated browser received this operation. Do not retain or replay it.
+            let _ = command.reply.send(Err(CdpError::Connect));
+        }
         match bound {
             Ok(listener) => {
                 listen(listener, expected, provider, inbox).await;
@@ -325,5 +336,20 @@ mod listener_tests {
             .await
             .expect_err("owner must reclaim its port");
         assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
+    }
+
+    /// The browser connects by itself, so nobody sends a command while the port is still closed.
+    #[tokio::test]
+    async fn a_released_port_is_taken_without_a_command() {
+        let occupied = crate::test_ports::loopback_listener_async();
+        let address = occupied.local_addr().unwrap();
+        let _link = ExtensionLink::open_listener(address, [0; 32], "chatgpt").await.unwrap();
+        drop(occupied);
+        let connected = timeout(Duration::from_secs(5), async {
+            while TcpStream::connect(address).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        connected.await.expect("the owner must open its port again by itself");
     }
 }
