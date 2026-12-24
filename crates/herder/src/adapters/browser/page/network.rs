@@ -45,6 +45,20 @@ fn keeps_script(state: ScriptState, for_send: bool) -> bool {
     }
 }
 
+/// Pure: a tab that is not reloaded still gets the scope of its script checked when a copy runs in the document.
+fn heard_anyway(state: ScriptState) -> bool {
+    state != ScriptState::Missing
+}
+
+#[test]
+fn a_busy_tab_with_an_old_copy_still_gets_its_scope_checked() {
+    for (state, expected) in [(ScriptState::Old, true), (ScriptState::Current, true), (ScriptState::Missing, false)] {
+        assert_eq!(heard_anyway(state), expected, "{state:?}");
+    }
+    // The reload that cannot happen (busy tab, or one just reloaded) is the case this guards.
+    assert!(!needs_reload(false, false, None) && !needs_reload(false, true, Some(1)));
+}
+
 #[test]
 fn table_the_script_of_a_document_is_missing_old_or_current() {
     use serde_json::json;
@@ -377,7 +391,8 @@ impl PageConnection {
         let key = (browser_id.clone(), *tab);
         let started = self.document_start_ms().await;
         let for_send = super::SENDING.try_with(|sending| *sending).unwrap_or(false);
-        if keeps_script(self.network_script_state(started).await, for_send) {
+        let state = self.network_script_state(started).await;
+        if keeps_script(state, for_send) {
             self.keep_network_script_heard(ours).await;
             return;
         }
@@ -385,6 +400,10 @@ impl PageConnection {
         let ago = RELOADED.get_or_init(Default::default).lock().ok().and_then(|map| map.get(&key).map(|at| at.elapsed().as_millis() as u64));
         if !needs_reload(false, calm, ago) {
             crate::adapters::chatgpt::diag_emit(&format!("chatgpt network script ready=false (not reloaded: calm={calm} reloaded_ms_ago={ago:?})"));
+            // The old copy is in the document: it cannot be replaced now, but its scope is checked and saved again all the same.
+            if heard_anyway(state) {
+                self.keep_network_script_heard(ours).await;
+            }
             return;
         }
         if let Ok(mut map) = RELOADED.get_or_init(Default::default).lock() {
