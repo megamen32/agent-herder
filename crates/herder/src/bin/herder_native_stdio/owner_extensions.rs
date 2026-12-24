@@ -73,7 +73,16 @@ fn ahap_params(kind: ExtensionKind, project: Option<&str>) -> Value {
     json!({"options":options})
 }
 
-fn answer(policy: &OwnerPolicy, plan: &ListPlan, project: Option<&str>, rows: Value) -> Value {
+/// Every row names its instance: a fleet-wide listing merges rows of all owners into one array.
+fn answer(
+    policy: &OwnerPolicy,
+    plan: &ListPlan,
+    project: Option<&str>,
+    mut rows: Value,
+) -> Value {
+    for row in rows.as_array_mut().into_iter().flatten() {
+        row["instance_ref"] = json!(policy.instance.instance_id);
+    }
     json!({
         "instance_ref":policy.instance.instance_id,
         "node_ref":policy.instance.node.0,
@@ -81,6 +90,7 @@ fn answer(policy: &OwnerPolicy, plan: &ListPlan, project: Option<&str>, rows: Va
         "project":project,
         "support":plan.support,
         "extensions":rows,
+        "complete":true,
     })
 }
 

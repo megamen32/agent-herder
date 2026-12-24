@@ -129,6 +129,60 @@ fn an_unlisted_server_is_reported_and_old_style_entries_count() {
     }
 }
 
+fn look(shapes: &Value, moment: &str) -> Snapshot {
+    Snapshot {
+        mcp: Some(shapes[format!("mcp_{moment}")].clone()),
+        skills: Some(shapes[format!("skill_{moment}")].clone()),
+    }
+}
+
+#[test]
+fn a_listing_settles_after_two_equal_looks_with_every_server_known() {
+    let shapes = recorded();
+    let config = &shapes["config_project"];
+    let mut pending = look(&shapes, "project");
+    pending.mcp.as_mut().unwrap()["data"][3]["status"] = json!({"status":"pending"});
+    let empty = Snapshot::default();
+    let (first, full) = (look(&shapes, "first"), look(&shapes, "project"));
+    for (name, previous, now, expected) in [
+        ("only one look", &empty, &full, false),
+        ("the list has grown", &first, &full, false),
+        ("equal, but enabled servers are missing", &first, &first, false),
+        ("equal, but one is connecting", &pending, &pending, false),
+        ("equal and complete", &full, &full, true),
+    ] {
+        assert_eq!(settled(previous, now, config, Some(PROJECT)), expected, "{name}");
+    }
+}
+
+#[test]
+fn skills_take_their_scope_from_their_path() {
+    use ExtensionScope::*;
+    let skills = json!({"data":[
+        {"id":"a","name":"A","path":"skill://a/SKILL.md","description":"d".repeat(900),"content":"BODY"},
+        {"id":"b","path":"/home/u/.agents/skills/b/SKILL.md"},
+        {"name":"c","path":"/home/u/work/proj/.opencode/skills/c/SKILL.md"},
+        {"id":"d"},
+        {"path":"/nameless/SKILL.md"}]});
+    let rows = skill_rows(&skills, &at(PROJECT));
+    let view: Vec<_> = rows.iter().map(|row| (row.name.as_str(), row.scope)).collect();
+    assert_eq!(view, [("a", Builtin), ("b", Global), ("c", Project), ("d", Runtime)]);
+    assert_eq!(rows[0].description.as_ref().unwrap().len(), TEXT_LIMIT);
+    assert_eq!(rows[0].status, "loaded");
+}
+
+#[test]
+fn without_a_project_its_rows_are_left_out() {
+    let shapes = recorded();
+    let config = &shapes["config_project"];
+    let now = look(&shapes, "project");
+    let names = |project| -> Vec<String> {
+        rows(&now, config, project).into_iter().map(|row| row.name).collect()
+    };
+    assert_eq!(names(None), ["glob", "rt", "opencode", "report", "browser", "ga"]);
+    assert_eq!(names(Some(PROJECT)).len(), 10);
+}
+
 /// Answers like the recorded instance: a location is empty on the first look.
 async fn stand(looks: Arc<Mutex<Vec<String>>>) -> OpenCodeConnection {
     let listener = crate::test_ports::loopback_listener_async();

@@ -74,3 +74,22 @@ fn an_adapter_is_asked_with_the_contract_shape() {
         assert!(jsonschema::is_valid(&schema, &params), "{params}");
     }
 }
+
+#[test]
+fn a_fleet_listing_keeps_equal_rows_of_different_instances_and_is_complete() {
+    let plan = plan_list(&ExtensionCaps::default(), None, false);
+    let replies: Vec<_> = ["one", "two"]
+        .into_iter()
+        .map(|id| {
+            let mut policy = policy();
+            policy.instance.instance_id = id.into();
+            (id, Ok(answer(&policy, &plan, None, json!([{"name":"same"}]))))
+        })
+        .collect();
+    let merged = herder::application::fleet::meshd::fanout::merge(replies);
+    assert_eq!(
+        merged["extensions"],
+        json!([{"name":"same","instance_ref":"one"},{"name":"same","instance_ref":"two"}])
+    );
+    assert_eq!(merged["complete"], true);
+}
