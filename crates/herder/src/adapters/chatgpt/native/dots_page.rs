@@ -71,7 +71,7 @@ async function chatGptDots(request, {get, fail, sameAccount, visible}) {
     const shown = () => summary()?.getAttribute('aria-expanded') === 'true';
     if (!await until(summary, 10000)) return {tasks: null, reason: 'no_summary'};
     const list = '/backend-api/tbo/' + request.tbo + '/activity/topics', tasks = new Map(), transcripts = new Map();
-    let pending = 0, listed = false, watching = true;
+    let pending = 0, listed = false, watching = true, refused = null;
     const take = (path, body) => {
       if (path === list) {
         listed = true;
@@ -90,24 +90,29 @@ async function chatGptDots(request, {get, fail, sameAccount, visible}) {
         const {pathname} = new URL(typeof input === 'string' ? input : input?.url ?? String(input), location.href);
         if (watching && (pathname === list || /^\/backend-api\/messaging\/rooms\/[^/]+\/activity\/topics\/[^/]+\/messages$/.test(pathname))) {
           pending++;
-          answer.then(response => response.ok ? response.clone().json() : null).then(body => take(pathname, body)).catch(() => {}).finally(() => pending--);
+          answer.then(async response => {
+            if (response.ok) return take(pathname, await response.clone().json());
+            if (refused?.status !== 429) refused = {status: response.status, retryAfter: response.headers.get('Retry-After')?.slice(0, 128)};
+          }).catch(() => {}).finally(() => pending--);
         }
       } catch {}
       return answer;
     };
     window.fetch = observed;
-    const wasShown = shown();
+    const wasShown = shown(), wasOpen = !!closer();
     let task = null;
     try {
       if (wasShown) { summary().click(); await until(() => !shown(), 2000); }
       summary().click();
-      await until(() => listed && !pending, 6000);
+      await until(() => (listed || refused) && !pending, 6000);
       if (request.topic) {
         const row = await until(() => Array.from(document.querySelectorAll('[data-activity-topic-id]'))
           .find(row => row.getAttribute('data-activity-topic-id') === request.topic), 2000);
-        row?.click();
+        // Another task may stand open, even one of the same title: only a dialog that opens after it is closed is this one.
+        const cleared = await closeTask();
+        if (cleared) row?.click();
         const title = row?.getAttribute('aria-label');
-        const mine = () => row && opened()?.getAttribute('aria-label') === title;
+        const mine = () => cleared && row && opened()?.getAttribute('aria-label') === title;
         if (await until(mine, 4000)) {
           // The page may still have the transcript from the last time and not load it again: then it is what it shows.
           await until(() => transcripts.has(request.topic) || opened()?.querySelector('article.message-row'), 5000);
@@ -120,7 +125,11 @@ async function chatGptDots(request, {get, fail, sameAccount, visible}) {
       watching = false;
       if (window.fetch === observed) window.fetch = native;
       if (shown()) { summary().click(); await until(() => !shown(), 2000); }
-      if (request.topic && !(request.keep && task)) await closeTask();
+      if ((request.topic || !wasOpen) && !(request.keep && task)) await closeTask();
+    }
+    // What the site refused the page is told like a refusal of our own request: the profile cools down after a 429.
+    if (refused && !task && (request.topic || !listed || refused.status === 429)) {
+      try { fail('provider'); } catch (error) { throw Object.assign(error, refused); }
     }
     return {tasks: listed ? Array.from(tasks.values()) : null, task};
   }

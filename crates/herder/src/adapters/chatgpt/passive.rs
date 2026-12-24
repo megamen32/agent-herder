@@ -378,13 +378,10 @@ impl ChatGptReader {
         display_only: bool,
         cache_only: bool,
     ) -> Result<(ConversationSnapshot, Option<(String,String)>, Option<String>), ChatGptReadError> {
-        if let Some((dot, topic)) = super::dot_tasks::placed(id) {
-            return if cache_only { Err(ChatGptReadError::InvalidResponse) } else { Ok((self.dot_task_snapshot(dot, topic).await?, None, None)) };
-        }
-        super::native::check_id(id)?;
-        if super::dots::is_session(id) {
+        if super::dots::is_session(id) || super::dot_tasks::placed(id).is_some() {
             return if cache_only { Err(ChatGptReadError::InvalidResponse) } else { Ok((self.dot_snapshot(id).await?, None, None)) };
         }
+        super::native::check_id(id)?;
         let mut value = self
             .native(
                 "read",

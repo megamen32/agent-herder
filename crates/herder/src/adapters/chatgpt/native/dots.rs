@@ -109,6 +109,9 @@ impl ChatGptReader {
     }
 
     pub(in crate::adapters::chatgpt) async fn dot_snapshot(&mut self, remote: &str) -> Result<ConversationSnapshot, ChatGptReadError> {
+        if let Some((dot, topic)) = dot_tasks::placed(remote) {
+            return self.dot_task_snapshot(dot, topic).await;
+        }
         let tbo = dots::tbo_id(remote).ok_or(ChatGptReadError::InvalidResponse)?;
         let file = match gate(self).await {
             Ok(file) => file,
@@ -131,11 +134,9 @@ impl ChatGptReader {
     /// What the Dot page open in this tab says about its tasks: it opens the panel (and the task `topic`), looks at what the
     /// page loads for itself, and closes them again. `keep`: the opened task stays open for a send into it.
     async fn dot_tasks(&mut self, tbo: &str, topic: Option<&str>, keep: bool) -> Result<Value, ChatGptReadError> {
-        // The page's own requests count against the account too: none while it is cooling down.
-        if self.cdp.is_bezbrowser() && throttle::cooldown_remaining(&self.cdp.identity().browser_context_id).is_some() {
-            return Err(ChatGptReadError::ProviderStatus(429));
-        }
-        self.dots_op("dotTasks", json!({"tbo": tbo, "topic": topic, "keep": keep}), None).await
+        // The page's own requests count against the account too: none while it is cooling down, and a 429 starts that.
+        let file = gate(self).await?;
+        self.dots_op("dotTasks", json!({"tbo": tbo, "topic": topic, "keep": keep}), file).await
     }
 
     /// The tasks of the Dot this tab shows; `None` when the page did not tell (no panel, no answer).
@@ -145,7 +146,7 @@ impl ChatGptReader {
         Ok(answer["tasks"].is_array().then_some(answer))
     }
 
-    pub(in crate::adapters::chatgpt) async fn dot_task_snapshot(&mut self, dot: &str, topic: &str) -> Result<ConversationSnapshot, ChatGptReadError> {
+    async fn dot_task_snapshot(&mut self, dot: &str, topic: &str) -> Result<ConversationSnapshot, ChatGptReadError> {
         let tbo = dots::tbo_id(dot).ok_or(ChatGptReadError::InvalidResponse)?;
         let answer = self.dot_tasks(&tbo, Some(topic), false).await?;
         let (messages, more) = dot_tasks::transcript(&answer).ok_or(ChatGptReadError::InvalidResponse)?;
