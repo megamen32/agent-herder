@@ -24,9 +24,9 @@ pub enum ExtensionReadError {
 }
 
 /// Where the listing is anchored: the directory OpenCode answered for and its user's home.
-struct Place<'a> {
-    directory: &'a str,
-    home: Option<&'a str>,
+pub(super) struct Place<'a> {
+    pub(super) directory: &'a str,
+    pub(super) home: Option<&'a str>,
 }
 
 fn within(path: &str, base: &str) -> bool {
@@ -53,7 +53,7 @@ fn base(path: &str) -> &str {
         .trim_end_matches('/')
 }
 
-fn scope(path: &str, place: &Place) -> ExtensionScope {
+pub(super) fn scope(path: &str, place: &Place) -> ExtensionScope {
     let base = base(path);
     let personal = place.home.is_some_and(|home| {
         within(home, base) || within(base, &format!("{}/.config", home.trim_end_matches('/')))
@@ -144,7 +144,7 @@ struct Declared<'a> {
 }
 
 /// Servers of one config document. OpenCode 1.x kept them directly under `mcp`.
-fn servers(document: &Value) -> impl Iterator<Item = (&String, &Value)> {
+pub(super) fn servers(document: &Value) -> impl Iterator<Item = (&String, &Value)> {
     let mcp = &document["info"]["mcp"];
     let direct = mcp
         .as_object()
@@ -266,7 +266,7 @@ fn skill_rows(skills: &Value, place: &Place) -> Vec<Extension> {
     .collect()
 }
 
-async fn get(
+pub(super) async fn get(
     peer: &OpenCodeConnection,
     path: &str,
     project: Option<&str>,
@@ -367,7 +367,7 @@ pub async fn list(
     }
 }
 
-fn place<'a>(answer: &'a Value, config: &'a Value, project: Option<&'a str>) -> Place<'a> {
+pub(super) fn place<'a>(answer: &'a Value, config: &'a Value, project: Option<&'a str>) -> Place<'a> {
     Place {
         directory: project
             .or_else(|| answer["location"]["directory"].as_str())

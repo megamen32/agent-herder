@@ -1,4 +1,4 @@
-//! `extension_list`: MCP servers and skills attached to this owner's harness.
+//! `extension_list` and `extension_set`: MCP servers and skills of this owner's harness.
 use super::OwnerPolicy;
 use herder::{
     adapters::{
@@ -6,10 +6,12 @@ use herder::{
         ahap_opencode::AhapOpenCode,
         opencode::{
             connection::OpenCodeConnection,
+            extension_set,
             extensions::{self, ExtensionReadError},
         },
     },
     auth::identity::{Caller, ConnectionIdentity},
+    domain::extension_change::{ExtensionChange, plan_change},
     domain::extensions::{ExtensionCaps, ExtensionKind, ListPlan, plan_list, valid_project},
     mcp::catalog::{Discover, Request},
 };
@@ -63,6 +65,49 @@ impl Source<'_> {
             Self::None => Err("source_unavailable"),
         }
     }
+
+    async fn apply(&self, change: &ExtensionChange) -> Result<Value, Refusal> {
+        match self {
+            Self::OpenCode(peer) => extension_set::apply(peer, change)
+                .await
+                .map(|receipt| json!(receipt))
+                .map_err(Refusal::nothing_changed),
+            Self::Ahap(adapter) => {
+                let adapter = Arc::clone(adapter);
+                let params = json!({"options":change});
+                let admission = herder::mcp::transport::retain_admission();
+                tokio::task::spawn_blocking(move || {
+                    let _admission = admission;
+                    adapter.owner_read("applyExtension", params).map_err(adapter_refusal)
+                })
+                .await
+                .unwrap_or_else(|_| Err(adapter_refusal(AhapError::OutcomeUnknown)))
+            }
+            Self::None => Err(Refusal::nothing_changed("source_unavailable")),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct Refusal {
+    code: String,
+    effect: &'static str,
+}
+
+impl Refusal {
+    fn nothing_changed(code: impl Into<String>) -> Self {
+        Self { code: code.into(), effect: "none" }
+    }
+}
+
+/// Only the adapter's own proof, or a call that never left, means that nothing changed.
+fn adapter_refusal(error: AhapError) -> Refusal {
+    match error {
+        AhapError::NotSubmitted(code) => Refusal::nothing_changed(code),
+        AhapError::Unsupported => Refusal::nothing_changed("method_not_advertised"),
+        AhapError::BeforeSend => Refusal::nothing_changed("source_unavailable"),
+        _ => Refusal { code: "outcome_unknown".to_owned(), effect: "unknown" },
+    }
 }
 
 fn ahap_params(kind: ExtensionKind, project: Option<&str>) -> Value {
@@ -94,6 +139,43 @@ fn answer(
     })
 }
 
+fn change(request: &Request) -> Option<ExtensionChange> {
+    let Request::Discover(Discover::SetExtension { change, kind, name, project, server, content, force, .. }) = request
+    else {
+        return None;
+    };
+    Some(ExtensionChange {
+        change: *change,
+        kind: *kind,
+        name: name.clone(),
+        project: project.clone(),
+        server: server.clone(),
+        content: content.clone(),
+        force: force.unwrap_or(false),
+    })
+}
+
+async fn set(policy: &OwnerPolicy, capabilities: &Value, source: Source<'_>, change: &ExtensionChange) -> CallToolResult {
+    let applied = match plan_change(&ExtensionCaps::declared(capabilities), change) {
+        Ok(()) => source.apply(change).await,
+        Err(code) => Err(Refusal::nothing_changed(code)),
+    };
+    let named = |mut value: Value| {
+        value["instance_ref"] = json!(policy.instance.instance_id);
+        value["harness"] = json!(policy.harness);
+        value["kind"] = json!(change.kind);
+        value["name"] = json!(change.name);
+        value["project"] = json!(change.project);
+        value
+    };
+    match applied {
+        Ok(receipt) => CallToolResult::structured(named(receipt)),
+        Err(refusal) => {
+            CallToolResult::structured_error(named(json!({"code":refusal.code,"effect":refusal.effect})))
+        }
+    }
+}
+
 pub async fn call(
     identity: &ConnectionIdentity,
     request: &Request,
@@ -101,13 +183,11 @@ pub async fn call(
     capabilities: &Value,
     source: Source<'_>,
 ) -> Option<CallToolResult> {
-    let Request::Discover(Discover::Extensions {
-        instance_ref,
-        kind,
-        project,
-    }) = request
-    else {
-        return None;
+    let instance_ref = match request {
+        Request::Discover(
+            Discover::Extensions { instance_ref, .. } | Discover::SetExtension { instance_ref, .. },
+        ) => instance_ref,
+        _ => return None,
     };
     let refuse = |code: &str| {
         Some(CallToolResult::structured_error(
@@ -120,6 +200,12 @@ pub async fn call(
     if instance_ref != &policy.instance.instance_id {
         return refuse("owner_profile_mismatch");
     }
+    if let Some(change) = change(request) {
+        return Some(set(policy, capabilities, source, &change).await);
+    }
+    let Request::Discover(Discover::Extensions { kind, project, .. }) = request else {
+        return None;
+    };
     let project = project.as_deref();
     if project.is_some_and(|project| !valid_project(project)) {
         return refuse("project_must_be_an_absolute_directory");
