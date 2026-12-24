@@ -222,7 +222,10 @@ fn apply(channel: &mut Channel, entry: Entry) -> bool {
                     ..Member::default()
                 });
             slot.about = member.about.or(slot.about.take());
-            slot.session = member.session.or(slot.session.take());
+            if member.session.is_some() {
+                slot.session = member.session;
+                slot.session_at = member.session_at.or(member.at.clone());
+            }
             slot.areas = member.areas.or(slot.areas.take());
             slot.at = slot.at.take().or(member.at);
             slot.via = slot.via.take().or(member.via);

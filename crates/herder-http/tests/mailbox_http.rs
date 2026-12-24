@@ -387,3 +387,29 @@ async fn a_broken_delivery_frees_only_its_own_session() {
     let file = std::fs::read_to_string(store.topic_path("t").unwrap()).unwrap();
     assert!(file.contains("\"unconfirmed\":true"), "{file}");
 }
+
+/// Seen on 25.12: a shared item and a letter named agents known only in the
+/// common topic, and neither of them was woken.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_known_from_another_topic_is_woken_by_an_item_and_by_a_letter() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ChannelStore::new(dir.path());
+    let context = Context::now("mcp:test".into()).unwrap();
+    let call = |name: &str, args: serde_json::Value| mailbox::call(&store, name, args, &context).unwrap();
+    for id in ["fixer", "reader"] {
+        call("mailbox_join", serde_json::json!({"topic":"agents","me":id,"session":format!("session:{id}")}));
+    }
+    let item = serde_json::json!({"topic":"roadmap","me":"author","id":"admin","state":"open","text":"admin is broken","assignee":"fixer"});
+    call("goal_set", item);
+    let letter = call("mailbox_post", serde_json::json!({"topic":"roadmap","me":"author","to":["reader","typo"],"text":"look"}));
+    assert_eq!(letter["wakes"], serde_json::json!(["reader"]), "{letter}");
+    assert_eq!(letter["asleep"][0]["id"], "typo", "{letter}");
+
+    let sent = std::sync::Mutex::new(Vec::new());
+    let deliver = |args: serde_json::Value| {
+        sent.lock().unwrap().push(args["session_ref"].as_str().unwrap().to_owned());
+        async { Ok(()) }
+    };
+    Waker::default().round(&store, true, deliver).await.unwrap();
+    assert_eq!(*sent.lock().unwrap(), ["session:fixer", "session:reader"]);
+}
