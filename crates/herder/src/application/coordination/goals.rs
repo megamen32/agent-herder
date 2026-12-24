@@ -127,12 +127,12 @@ pub fn all_tasks(store: &ChannelStore, closed_after: &str) -> std::io::Result<Va
 }
 
 /// Who declared which part of the work.
-fn areas_json(channel: &Channel) -> Vec<Value> {
+fn areas_json(topic: &str, channel: &Channel) -> Vec<Value> {
     let declared = |areas: &&Vec<String>| !areas.is_empty();
     channel
         .members
         .values()
-        .filter_map(|m| Some(json!({"member": m.from, "areas": m.areas.as_ref().filter(declared)?})))
+        .filter_map(|m| Some(json!({"topic": topic, "member": m.from, "areas": m.areas.as_ref().filter(declared)?})))
         .collect()
 }
 
@@ -311,7 +311,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
                 let items = shown_tasks(&channel, args.all);
                 closed += channel.goals.len() - shown.len() + channel.tasks.len() - items.len();
                 tasks.extend(items.into_iter().map(|task| task_json(topic, task)));
-                areas.extend(areas_json(&channel));
+                areas.extend(areas_json(topic, &channel));
                 goals.extend(shown.into_iter().map(|goal| goal_json(topic, goal)));
             }
             Ok(
@@ -383,7 +383,7 @@ mod tests {
         };
         assert_eq!(ids(false), ["pay", "old", "new", "work"]);
         assert_eq!(ids(true).last(), Some(&"shut"));
-        assert_eq!(areas_json(&channel), [json!({"member": "dot", "areas": ["*"]})]);
+        assert_eq!(areas_json("t", &channel), [json!({"topic": "t", "member": "dot", "areas": ["*"]})]);
         let item = task_json("t", &channel.tasks["pay"]);
         assert_eq!((&item["needsOwner"], &item["state"]), (&json!(true), &json!("open")));
         let page = goals_text("t", "L", &channel, false, &Listing::default());

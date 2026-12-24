@@ -110,6 +110,8 @@ fn filing_the_same_words_twice_keeps_the_work_and_reopens_a_closed_item() {
     let (file, _) = after(&file, line("a", &new.task.id, Some(GoalState::Done)));
     let (_, broken) = after(&file, filed("chat", "one", None));
     assert_eq!(broken.task.goal.state, GoalState::Open);
+    let (_, broken) = after(&format!("{TEAM}{file}"), filed("chat", "one", None));
+    assert_eq!(broken.asked.as_deref(), Some("dot"), "it broke again: a new letter");
 }
 
 #[test]

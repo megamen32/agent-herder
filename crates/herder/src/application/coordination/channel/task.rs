@@ -221,7 +221,9 @@ pub fn decide_task(
     }
     let from = line.goal.from.clone();
     let mut next = next_task(current, line.clone()).ok_or("task_not_found")?;
-    if current.is_none() && next.goal.state == GoalState::Open && line.assignee.is_none() {
+    // A closed item that is filed again is as new.
+    let known = current.filter(|task| task.goal.state.open());
+    if known.is_none() && next.goal.state == GoalState::Open && line.assignee.is_none() {
         // Offered, not taken: the state stays open and anyone may start it.
         line.assignee = member_for(channel, next.area.as_deref());
         next.assignee = line.assignee.clone();
@@ -240,7 +242,7 @@ pub fn decide_task(
         .assignee
         .clone()
         .filter(|to| *to != from && next.goal.state.open())
-        .filter(|to| current.and_then(|task| task.assignee.as_ref()) != Some(to));
+        .filter(|to| known.and_then(|task| task.assignee.as_ref()) != Some(to));
     let post = asked.as_deref().and_then(|to| {
         let input = PostInput {
             from: &from,
