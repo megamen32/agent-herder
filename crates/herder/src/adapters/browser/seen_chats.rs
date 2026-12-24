@@ -142,6 +142,14 @@ pub(super) async fn refresh(config: &Config) -> Chats {
     after
 }
 
+/// The same look behind an answer that cannot wait for it: an account whose runner is always at work is looked at all the same.
+pub(super) fn refresh_behind(config: &Config) {
+    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        let config = config.clone();
+        runtime.spawn(async move { refresh(&config).await });
+    }
+}
+
 /// Pure: what a listing adds to the row of a seen chat.
 pub(super) fn describe(mut row: Value, seen: &Seen) -> Value {
     if row.get("lastActivity").is_none()

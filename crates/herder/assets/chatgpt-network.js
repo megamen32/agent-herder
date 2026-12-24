@@ -10,7 +10,7 @@
 //                                                    patches, in chunks of at most CHUNK characters, once per stream end
 //                                                    (unconfirmed:true when the request failed: the site may not have it)
 //   error        {status} | {message}               when the request fails
-//   chats        {chats: [{id, title, at, origin} | {dot, title, primary}]}   what a list the page loaded for itself names
+//   chats        {chats: [{id, title, at, origin} | {dot, title, primary}]}   what a list the page loaded for itself (or got in its HTML) names
 //                                                    (the sidebar and the account's Dots): a part of the account, never all of it
 // Live ChatGPT (checked 19.12.2026) aborts its own SSE body before the answer is over and
 // announces the end of the turn as "conversation-turn-complete" on the user WebSocket it opened
@@ -212,6 +212,33 @@
       for (const [name, data] of chatEvents(await response.clone().json(), dots)) bezbrowser.emit(name, data);
     } catch {}
   };
+
+  // Pure: the chats of the first list, which the site streams inside the HTML (React Router): `enqueue("P21:[…]\n")` calls whose
+  // arrays together are one table; an object is `{_<place of the key>: <place of the value>}`, a negative place is null.
+  const ENQUEUE = 'window.__reactRouterContext.streamController.enqueue(';
+  const streamedChats = texts => {
+    const chunks = texts.filter(text => text.startsWith(ENQUEUE)).map(text => {
+      try { return JSON.parse(text.slice(ENQUEUE.length, text.lastIndexOf(')'))); } catch { return ''; }
+    });
+    const table = [];
+    for (const line of chunks.join('').split('\n')) {
+      const array = /^(?:[PE]\d+:)?(?=\[)/.exec(line);
+      if (!array) continue;
+      // Without this line every later place would name something else.
+      try { for (const value of JSON.parse(line.slice(array[0].length))) table.push(value); } catch { break; }
+    }
+    return table.filter(value => value && typeof value === 'object' && !Array.isArray(value))
+      .map(value => Object.fromEntries(Object.entries(value).map(([key, place]) => [table[Number(key.slice(1))], place >= 0 ? table[place] : null])))
+      .filter(row => 'id' in row && 'title' in row && 'update_time' in row && 'is_archived' in row);
+  };
+  const tellStreamed = () => {
+    try {
+      const items = streamedChats([...root.document.scripts].map(script => script.textContent ?? ''));
+      for (const [name, data] of chatEvents({ items }, false)) bezbrowser.emit(name, data);
+    } catch {}
+  };
+  if (root.document?.readyState === 'loading') root.document.addEventListener('DOMContentLoaded', tellStreamed, { once: true });
+  else tellStreamed();
 
   // Pure: one SSE line -> next state and the events to emit.
   const scan = (state, line) => {

@@ -176,8 +176,9 @@ impl Sessions {
         Self::unbound(config, &super::super::seen_chats::refresh(config).await)
     }
 
-    /// The same without a look at the browser: the answer while a write holds the runner.
+    /// The same without waiting for the browser: the answer while a write holds the runner. The next one knows more.
     pub(in crate::adapters::browser) fn known_inventory(config: &Config) -> Value {
+        super::super::seen_chats::refresh_behind(config);
         Self::unbound(config, &super::super::seen_chats::known(config))
     }
 
