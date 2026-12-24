@@ -90,6 +90,31 @@ fn folded_letters_take_no_place_on_a_page() {
 }
 
 #[test]
+fn a_page_is_bounded_by_size_but_never_empty() {
+    let half = PAGE_BYTES / 2;
+    let count = |sizes: &[usize], limit| fitting(sizes.iter().copied(), limit);
+    assert_eq!(count(&[half, half, 1], 9), 2);
+    assert_eq!(count(&[1, 1, 1], 2), 2);
+    assert_eq!(count(&[PAGE_BYTES * 2, 1], 9), 1);
+    assert_eq!(count(&[1, 1], 9), 2);
+}
+
+#[test]
+fn mine_keeps_the_important_and_what_calls_for_me() {
+    let line = |rest: &str| format!("{{\"from\":\"a\",\"text\":\"x\"{rest}}}\n");
+    let lines = ["", ",\"tag\":\"important\"", ",\"to\":[\"b\"]", ",\"tag\":\"question\""];
+    let channel = fold(&lines.map(line).concat());
+    let mine = Ask {
+        mine: true,
+        ..ask(Some("b"), None, 50)
+    };
+    let view = read_view(&channel, mine, 0);
+    assert_eq!(seqs(&view), [2, 3]);
+    assert_eq!(view["folded"]["open"], json!({"cursor":0,"all":true}));
+    assert_eq!(view["cursor"], 4);
+}
+
+#[test]
 fn opening_by_tag_shows_read_letters_and_marks_nothing() {
     let channel = tagged();
     let open = Ask {

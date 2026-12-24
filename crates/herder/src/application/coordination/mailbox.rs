@@ -9,7 +9,8 @@ use super::channel::{
     validate_member, validate_topic,
 };
 #[cfg(unix)]
-use super::mailbox_session::{rebind, wake_json};
+use super::mailbox_session::{canonical, rebind, wake_json};
+use super::mailbox_session::asleep;
 use super::mailbox_view::{Ask, read_line, read_view};
 #[cfg(unix)]
 use super::channel_store::ChannelStore;
@@ -120,6 +121,12 @@ pub fn guide(topic: &str, link: Option<&str>, file: &str) -> String {
     text.push_str(&format!(
         ".\n- Tag every letter: {TAGS}. Reports and logs are folded into one line for readers they do not name"
     ));
+    text.push_str(
+        ".\n- Short reading: `mine:true` shows only important letters and those for you, and counts the rest",
+    );
+    text.push_str(
+        ".\n- One topic for one project or server, named after it; `agents` is only for what concerns everyone",
+    );
     text.push_str(&format!(
         ".\n- Who is working on what: MCP `goal_list {{topic:\"{topic}\"}}`; put your own goal and to-do list there with `goal_set`.\n- If herder is down: append one JSON line {{\"from\":\"<your id>\",\"text\":\"…\"}} to {file}; herder reads it back.\n- {NOT_APPROVAL}"
     ));
@@ -139,6 +146,8 @@ struct ReadArgs {
     limit: Option<usize>,
     tags: Option<Vec<String>>,
     all: Option<bool>,
+    mine: Option<bool>,
+    help: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -217,14 +226,21 @@ pub fn post_outcome(
             line: None,
             result: Ok(json!({"post": post_json(&post), "duplicate": true})),
         },
-        Ok(PostDecision::Append { post, line }) => Outcome {
-            line: Some(line),
-            result: Ok(json!({
+        Ok(PostDecision::Append { post, line }) => {
+            let mut sent = json!({
                 "wakes": woken_by(channel, &post),
                 "post": post_json(&post),
                 "duplicate": false,
-            })),
-        },
+            });
+            let sleepers = asleep(channel, &post);
+            if !sleepers.is_empty() {
+                sent["asleep"] = json!(sleepers);
+            }
+            Outcome {
+                line: Some(line),
+                result: Ok(sent),
+            }
+        }
         Err(code) => Outcome {
             line: None,
             result: Err(code),
@@ -348,26 +364,35 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
                 limit,
                 tags: &tags,
                 all: args.all.unwrap_or(false),
+                mine: args.mine.unwrap_or(false),
             };
             if let Some(me) = me {
                 let _ = bind_caller(store, &path, me, ctx, false);
             }
-            let mut view = store
+            let (introduce, mut view) = store
                 .transact(&path, |channel| {
+                    // Instructions and members are long: once is enough.
+                    let known = me.is_some_and(|me| channel.read.contains_key(me));
+                    let introduce = !known || args.help == Some(true);
                     let mut view = read_view(channel, ask, ctx.now_ms);
                     let line = read_line(channel, ask, &view, &ctx.at);
                     if let Some(me) = me {
                         view["wake"] = wake_json(channel, &args.topic, me);
                     }
-                    Outcome { line, result: view }
+                    Outcome { line, result: (introduce, view) }
                 })
                 .map_err(io)?;
             if let Some(unknown) = unknown_tags(names.iter().map(String::as_str)) {
                 view["tags"] = unknown;
             }
             view["topic"] = json!(args.topic);
-            view["file"] = json!(path);
-            view["guide"] = json!(guide(&args.topic, None, &path.display().to_string()));
+            if introduce {
+                view["file"] = json!(path);
+                view["guide"] = json!(guide(&args.topic, None, &path.display().to_string()));
+            } else if let Some(fields) = view.as_object_mut() {
+                fields.remove("members");
+                fields.insert("help".into(), json!("help:true shows the instructions and the members again"));
+            }
             Ok(view)
         }
         "mailbox_post" => {
@@ -393,7 +418,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
             let member = Member {
                 from: args.me.trim().into(),
                 about: args.about,
-                session: args.session,
+                session: args.session.as_deref().map(canonical),
                 via: Some(ctx.via.clone()),
                 at: Some(ctx.at.clone()),
             };

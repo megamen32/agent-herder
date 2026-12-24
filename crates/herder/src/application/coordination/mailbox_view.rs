@@ -14,8 +14,27 @@ pub struct Ask<'a> {
     pub limit: usize,
     /// Only letters with these tags, read or not.
     pub tags: &'a [Tag],
-    /// Reports and logs in full as well.
+    /// Everything in full, whatever its tag.
     pub all: bool,
+    /// Only important letters and those that call for `me`; the rest is counted.
+    pub mine: bool,
+}
+
+/// Letter text in one answer. A client cuts or refuses a longer one, and a
+/// letter that was cut would still count as read.
+const PAGE_BYTES: usize = 24 * 1024;
+
+/// How many letters fit: at most `limit`, by size too, but always one.
+fn fitting(sizes: impl Iterator<Item = usize>, limit: usize) -> usize {
+    let mut total = 0;
+    let fit = sizes
+        .take(limit)
+        .take_while(|size| {
+            total += size;
+            total <= PAGE_BYTES
+        })
+        .count();
+    fit.max(1)
 }
 
 struct Page<'a> {
@@ -35,11 +54,17 @@ fn paginate<'a>(
     newest: bool,
 ) -> Page<'a> {
     let full: Vec<usize> = (0..posts.len()).filter(|i| !folds(posts[*i])).collect();
-    let truncated = full.len() > limit;
+    let size = |i: &usize| posts[*i].text.len();
+    let fit = if newest {
+        fitting(full.iter().rev().map(size), limit)
+    } else {
+        fitting(full.iter().map(size), limit)
+    };
+    let truncated = full.len() > fit;
     let range = match (truncated, newest) {
         (false, _) => 0..posts.len(),
-        (true, true) => full[full.len() - limit]..posts.len(),
-        (true, false) => 0..full[limit],
+        (true, true) => full[full.len() - fit]..posts.len(),
+        (true, false) => 0..full[fit],
     };
     let page = &posts[range];
     let (folded, shown) = page.iter().partition(|post| folds(post));
@@ -58,13 +83,27 @@ fn folded_json(folded: &[&Post]) -> Option<Value> {
     for tag in folded.iter().filter_map(|post| post.tag) {
         *tags.entry(tag).or_default() += 1;
     }
-    let names: Vec<&str> = tags.keys().map(|tag| tag.name()).collect();
+    let open = if folded.iter().all(|post| post.tag.is_some()) {
+        let names: Vec<&str> = tags.keys().map(|tag| tag.name()).collect();
+        json!({"cursor": cursor, "tags": names})
+    } else {
+        json!({"cursor": cursor, "all": true})
+    };
     let counts: BTreeMap<&str, usize> = tags.iter().map(|(tag, n)| (tag.name(), *n)).collect();
     Some(json!({
         "count": folded.len(),
         "tags": counts,
-        "open": {"cursor": cursor, "tags": names},
+        "open": open,
     }))
+}
+
+/// A letter without the marks only herder needs.
+fn letter_json(post: &Post) -> Value {
+    let mut letter = serde_json::to_value(post).expect("post serializes");
+    if let Some(fields) = letter.as_object_mut() {
+        fields.retain(|name, _| !matches!(name.as_str(), "id" | "nonce" | "via"));
+    }
+    letter
 }
 
 /// Letters after `cursor`, else the unread ones for `me`, else the newest
@@ -80,17 +119,21 @@ pub fn read_view(channel: &Channel, ask: Ask<'_>, now_ms: i64) -> Value {
     if by_tag {
         posts.retain(|post| post.tag.is_some_and(|tag| ask.tags.contains(&tag)));
     }
+    let quiet = |post: &Post| match post.tag {
+        Some(Tag::Important) => false,
+        tag => ask.mine || tag.is_some_and(Tag::folds),
+    };
     let folds = |post: &Post| {
         !ask.all
             && !by_tag
-            && post.tag.is_some_and(Tag::folds)
+            && quiet(post)
             && !ask.me.is_some_and(|me| calls_for(channel, post, me))
     };
     let newest = ask.cursor.is_none() && (ask.me.is_none() || by_tag);
     let page = paginate(&posts, folds, ask.limit, newest);
     let known = ask.me.map_or(0, |me| read_mark(channel, me));
     let mut view = json!({
-        "posts": page.shown,
+        "posts": page.shown.into_iter().map(letter_json).collect::<Vec<_>>(),
         "truncated": page.truncated,
         "cursor": page.last.unwrap_or(ask.cursor.unwrap_or(known)),
         "lastSeq": channel.last_seq,
