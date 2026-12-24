@@ -126,6 +126,20 @@ fn only_our_scripts_of_closed_tabs_of_this_browser_are_orphans() {
     assert!(orphaned(&scripts, &live, "nobody", later).is_empty());
 }
 
+/// Pure: the scope of a script save: exactly one key (`tabId`, or `leaseId` as the fallback): the browser is the top-level
+/// `browserId`, and any other key makes the tool refuse the save.
+fn scope_of(tab: u64, lease: &str, by_tab: bool) -> Value {
+    if by_tab { serde_json::json!({"tabId": tab}) } else { serde_json::json!({"leaseId": lease}) }
+}
+
+#[test]
+fn a_scope_has_exactly_one_key_and_the_tab_comes_first() {
+    for (by_tab, key) in [(true, "tabId"), (false, "leaseId")] {
+        let scope = scope_of(41, "l1", by_tab);
+        assert_eq!(scope.as_object().unwrap().keys().collect::<Vec<_>>(), [key]);
+    }
+}
+
 /// `browser_script_save` answers `armed: true` once the page took the script.
 fn armed(reply: &Value) -> bool {
     reply["armed"] == true || reply["script"]["armed"] == true
@@ -211,20 +225,28 @@ impl PageConnection {
     /// lease (a script bound to a lease stops, and its events are dropped, when the runner releases the tab: every turn
     /// after the first one went unseen). Any other tab (the owner's own, found by a read) keeps the script bound to the
     /// lease: it ends with it.
-    pub(in crate::adapters::browser) async fn install_network_script(&mut self, ours: bool) -> bool {
+    pub(in crate::adapters::browser) async fn install_network_script(&mut self, _ours: bool) -> bool {
         let Self::Bezbrowser { mcp, browser_id, tab, lease, .. } = self else { return false };
-        // `scope` takes exactly one of `leaseId` or `tabId` (the browser is the top-level `browserId`): any other key makes
-        // the tool refuse the save, and the tab is then entered without its script.
-        let scope = if ours { json!({"tabId": tab}) } else { json!({"leaseId": lease.id}) };
-        let args = json!({"name": script_name(*tab), "code": SCRIPT, "matches": ["https://chatgpt.com/*"],
-            "runAt": "document_start", "world": "MAIN", "scope": scope, "browserId": browser_id});
-        call_mcp(mcp.clone(), "browser_script_save", args).await.is_ok_and(|reply| accepted(&reply, ours))
+        // Always bound to the TAB first (a script bound to a lease is dropped at every change of the lease, which loses the
+        // events of a turn: live 24.12); the lease is the fallback only when the bridge refuses the tab scope.
+        for by_tab in [true, false] {
+            let args = json!({"name": script_name(*tab), "code": SCRIPT, "matches": ["https://chatgpt.com/*"],
+                "runAt": "document_start", "world": "MAIN", "scope": scope_of(*tab, &lease.id, by_tab), "browserId": browser_id});
+            if call_mcp(mcp.clone(), "browser_script_save", args).await.is_ok_and(|reply| accepted(&reply, by_tab)) {
+                return true;
+            }
+        }
+        false
     }
 
     /// The script runs in the loaded document, but the bridge hears it only while the lease it was saved for holds the
     /// tab. Saved again for this lease (or for the tab) it is heard again, without a page load (checked live, 0.8.4).
     async fn keep_network_script_heard(&mut self, ours: bool) {
-        let Self::Bezbrowser { mcp, tab, lease, .. } = &*self else { return };
+        let Self::Bezbrowser { mcp, browser_id, tab, lease, .. } = &*self else { return };
+        // A turn is running in this tab: its script is not saved again now (a save in the middle of a send drops the events).
+        if super::hold::is_held(browser_id, *tab) {
+            return;
+        }
         let saved = call_mcp(mcp.clone(), "browser_script_get", json!({"name": script_name(*tab)})).await.unwrap_or_default();
         if !heard(&saved["scope"], &lease.id) && !self.install_network_script(ours).await {
             crate::adapters::chatgpt::diag_emit("chatgpt network script armed=false (its events may be lost)");
