@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use options::send_options;
 use runner::Runner;
 const MAX_FRAME: usize = 4 * 1024 * 1024;
+mod busy_read;
 mod capabilities;
 mod error;
 mod methods;

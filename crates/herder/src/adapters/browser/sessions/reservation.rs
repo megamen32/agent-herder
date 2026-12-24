@@ -101,10 +101,27 @@ impl Sessions {
         if sending { return Err(RpcError::Unavailable); }
         match Self::open_read_only(config).await {
             // Every tab of the runner is gone (closed by hand, a lost window): a read opens the anchor itself instead of
-            // refusing every chat until a write comes (fail open; the tab ceiling still applies to the new tab).
+            // refusing every chat until a write comes (fail open; the tab ceiling still applies to the new tab). A slow
+            // anchor is not tried again at once and is not waited for longer than a few seconds: the runner is serial.
             Err(RpcError::Unavailable | RpcError::Missing) => {
+                let now = chrono::Utc::now().timestamp_millis().max(0) as u64;
+                if let Some(left) = super::anchor_pause::left(now) {
+                    crate::adapters::chatgpt::diag_emit(&format!("chatgpt read found no anchor tab: not opening one for {} s more", left / 1000));
+                    super::super::cause::note("anchor_open_paused");
+                    return Err(RpcError::Unavailable);
+                }
                 crate::adapters::chatgpt::diag_emit("chatgpt read found no anchor tab: opening one");
-                Self::open(config).await.inspect_err(|error| crate::adapters::chatgpt::diag_emit(&format!("chatgpt anchor open for a read failed: {error:?} cause={:?}", crate::adapters::browser::cause::current())))
+                // Not cut short: a page that needs 30 s to load still ends in an anchor (a try that is dropped leaves its tab behind).
+                let opened = Self::open(config).await;
+                let now = chrono::Utc::now().timestamp_millis().max(0) as u64;
+                match opened {
+                    Ok(sessions) => { super::anchor_pause::settle(true, now); Ok(sessions) }
+                    Err(error) => {
+                        super::anchor_pause::settle(false, now);
+                        crate::adapters::chatgpt::diag_emit(&format!("chatgpt anchor open for a read failed: {error:?} cause={:?}", crate::adapters::browser::cause::current()));
+                        Err(error)
+                    }
+                }
             }
             other => other,
         }

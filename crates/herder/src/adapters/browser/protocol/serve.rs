@@ -17,7 +17,7 @@ use tokio::time::{Instant, sleep_until};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite};
 
 /// How long a call may run before the reads behind it stop waiting for it.
-pub(super) const GRACE: Duration = Duration::from_secs(2);
+pub(super) const GRACE: Duration = Duration::from_secs(8);
 
 /// What the loop needs from a runner.
 pub(super) trait Dispatcher {
@@ -25,7 +25,7 @@ pub(super) trait Dispatcher {
     type Busy;
     fn busy(&self) -> Self::Busy;
     /// The answer to a read that arrives while another call is in flight; `None` for anything else.
-    fn answer_while_busy(busy: &Self::Busy, method: &str, params: &Value) -> Option<Result<Value, RpcError>>;
+    async fn answer_while_busy(busy: &Self::Busy, method: &str, params: &Value) -> Option<Result<Value, RpcError>>;
     async fn dispatch(&mut self, method: &str, params: &Value) -> Result<Value, RpcError>;
     async fn tab_ask(&self, id: &Value) -> Value;
     /// End of the connection: reconcile and release what the dispatcher owns.
@@ -37,7 +37,12 @@ impl Dispatcher for Runner {
     fn busy(&self) -> Config {
         self.config.clone()
     }
-    fn answer_while_busy(config: &Config, method: &str, params: &Value) -> Option<Result<Value, RpcError>> {
+    async fn answer_while_busy(config: &Config, method: &str, params: &Value) -> Option<Result<Value, RpcError>> {
+        // A chat that a tab of this profile already shows is read from that tab at once (no claim of the anchor, no write
+        // lock): only a chat nobody shows waits for the call in flight, and is refused after the grace.
+        if method == "getSessionMessages" && let Some(rows) = super::busy_read::passive(config, params).await {
+            return Some(Ok(rows));
+        }
         busy_read(config, method, params)
     }
     async fn dispatch(&mut self, method: &str, params: &Value) -> Result<Value, RpcError> {
@@ -85,12 +90,32 @@ pub(super) fn busy_read(config: &Config, method: &str, params: &Value) -> Option
     }
 }
 
-/// The answer to a read that arrived while `method` was in flight since `since`: a busy refusal names that call.
-async fn respond_while(output: &mut (impl AsyncWrite + Unpin), id: &Value, answer: Result<Value, RpcError>, method: &str, since: Instant) -> io::Result<()> {
+/// The answer to a read that arrived while `call` was in flight since `since`: a busy refusal names that call, and the log of
+/// the runner (one line a second at most, with how many were refused since) says which chat was refused.
+async fn respond_while(output: &mut (impl AsyncWrite + Unpin), id: &Value, answer: Result<Value, RpcError>, call: &Call, refused: &Call, since: Instant) -> io::Result<()> {
     match answer {
-        Err(RpcError::Busy) => write_response(output, id, super::error::busy_frame(id, method, since.elapsed().as_millis() as u64)).await,
+        Err(RpcError::Busy) => {
+            let age = since.elapsed().as_millis() as u64;
+            note_busy(&call.method, &refused.method, &refused.params, age);
+            write_response(output, id, super::error::busy_frame(id, &call.method, age)).await
+        }
         other => respond(output, id, other).await,
     }
+}
+
+fn note_busy(held: &str, refused: &str, params: &Value, age_ms: u64) {
+    use std::sync::{Mutex, OnceLock};
+    static LOG: OnceLock<Mutex<(std::time::Instant, u32)>> = OnceLock::new();
+    let log = LOG.get_or_init(|| Mutex::new((std::time::Instant::now() - Duration::from_secs(60), 0)));
+    let Ok(mut state) = log.lock() else { return };
+    state.1 += 1;
+    if state.0.elapsed() < Duration::from_secs(1) { return; }
+    let count = std::mem::take(&mut state.1);
+    state.0 = std::time::Instant::now();
+    let held: String = held.chars().filter(|c| c.is_ascii_alphanumeric()).take(40).collect();
+    let refused: String = refused.chars().filter(|c| c.is_ascii_alphanumeric()).take(40).collect();
+    let line = format!("chatgpt busy refused {count} read(s): last method={refused} held_by={held} held_ms={age_ms}");
+    crate::adapters::chatgpt::diag_emit(&super::outcome_line::tagged(line, params));
 }
 
 async fn respond(output: &mut (impl AsyncWrite + Unpin), id: &Value, answer: Result<Value, RpcError>) -> io::Result<()> {
@@ -167,7 +192,9 @@ async fn run_call<D: Dispatcher>(
 ) -> io::Result<bool> {
     let busy = dispatcher.busy();
     let started = Instant::now();
-    let answer_busy = |busy: &D::Busy, call: &Call| D::answer_while_busy(busy, &call.method, &call.params);
+    async fn answer_busy<D: Dispatcher>(busy: &D::Busy, call: &Call) -> Option<Result<Value, RpcError>> {
+        D::answer_while_busy(busy, &call.method, &call.params).await
+    }
     let result = {
         // The call is boxed first: its state is large, and moving it by value into another future overflows a debug stack.
         let work = Box::pin(dispatcher.dispatch(&call.method, &call.params));
@@ -187,8 +214,8 @@ async fn run_call<D: Dispatcher>(
                     // The reads that were already waiting behind this call.
                     let mut waiting = VecDeque::new();
                     for other in std::mem::take(queue) {
-                        match answer_busy(&busy, &other) {
-                            Some(answer) => respond_while(output, &other.id, answer, &call.method, started).await?,
+                        match answer_busy::<D>(&busy, &other).await {
+                            Some(answer) => respond_while(output, &other.id, answer, &call, &other, started).await?,
                             None => waiting.push_back(other),
                         }
                     }
@@ -197,8 +224,8 @@ async fn run_call<D: Dispatcher>(
                 frame = next_frame(input, line), if !*eof => match frame? {
                     Frame::Eof => *eof = true,
                     Frame::Reply(reply) => write_response(output, &Value::Null, reply).await?,
-                    Frame::Call(other) => match late.then(|| answer_busy(&busy, &other)).flatten() {
-                        Some(answer) => respond_while(output, &other.id, answer, &call.method, started).await?,
+                    Frame::Call(other) => match if late { answer_busy::<D>(&busy, &other).await } else { None } {
+                        Some(answer) => respond_while(output, &other.id, answer, &call, &other, started).await?,
                         None => queue.push_back(other),
                     },
                 },
