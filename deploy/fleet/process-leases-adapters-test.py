@@ -25,17 +25,10 @@ def load(name, filename):
     return module
 
 
+zcode_contracts = load("zcode_contracts", "process-leases-zcode-contracts.py")
+AdapterUpdateCliContract = zcode_contracts.AdapterUpdateCliContract
 fixtures = load("migration_fixtures", "process-leases-test.py")
 candidate = fixtures.candidate
-
-
-class AdapterUpdateCliContract(unittest.TestCase):
-    def test_zcode_update_is_rejected_by_cli(self):
-        result = subprocess.run(["python3", str(Path(__file__).with_name("process-leases-candidate.py")),
-                                 "build", "--adapter-update", "zcode"], capture_output=True, text=True)
-        self.assertEqual(result.returncode, 2)
-        self.assertIn("invalid choice: 'zcode'", result.stderr)
-        self.assertIn("'codex', 'opencode'", result.stderr)
 
 
 class MigrationFixture(unittest.TestCase):
@@ -216,7 +209,8 @@ class RemoteCodexReplacement(MigrationFixture):
         self.assert_unchanged()
 
 
-class AdapterMigrationContracts(MigrationFixture):
+class AdapterMigrationContracts(zcode_contracts.LegacyZcodeContract, MigrationFixture):
+    zcode_candidate = candidate
     migration_key = "adapter_migration"
 
     def setUp(self):
@@ -235,18 +229,6 @@ class AdapterMigrationContracts(MigrationFixture):
             self.selector, self.new, self.source, adapters,
             {"source_commit": self.source, "bundler_sha256": "f" * 64, "compile_argv": [["tsc", "package"], ["tsc", "app"]]})
         self.reseal()
-
-    def test_legacy_zcode_profile_is_retained(self):
-        path = self.root / "profile-zcode.json"
-        profile, raw = candidate.protected_profile(path)
-        self.assertEqual(profile["owner"]["kind"], "zcode")
-        self.assertEqual(raw, self.old_profiles[str(path)])
-        self.assertEqual(candidate.adapter_source(self.base, "zcode"), "c" * 40)
-        self.assertEqual(self.manifest["adapters"]["zcode"], self.base["adapters"]["zcode"])
-        self.assertIn(str(path), self.new_selection["profiles"])
-        self.assertNotIn("zcode", [row["kind"] for row in self.migration["profiles"]])
-        self.check()
-        self.assert_unchanged()
 
     def test_staging_checks_actual_payloads_without_creating_authority_files(self):
         self.assertEqual(self.check()["profile_validation"], "staged_payloads_not_installed")
@@ -610,7 +592,8 @@ class AdapterMigrationContracts(MigrationFixture):
         self.assertEqual(later["adapters"], self.manifest["adapters"])
 
 
-class NativeProfileMigrationContracts(MigrationFixture):
+class NativeProfileMigrationContracts(zcode_contracts.NativeRebindContract, MigrationFixture):
+    zcode_candidate = candidate
     migration_key = "native_profile_migration"
 
     def setUp(self):
@@ -1223,42 +1206,6 @@ class NativeProfileMigrationContracts(MigrationFixture):
         with self.assertRaisesRegex(ValueError, "exact retained remote wrapper"):
             self.check()
 
-    def test_later_ahap_build_can_only_rebind_an_already_native_browser(self):
-        profile = candidate.read_json(self.paths["zai"])
-        del profile["owner"]["ahap_script"]
-        profile["owner"].update(executable=self.base["core"], ahap_env=self.env["zai"])
-        self.save_profile(self.paths["zai"], profile)
-        previous = self.root / "profile-opencode.json"
-        opencode = candidate.read_json(previous)
-        opencode.update(database=str(self.alias / "database"), gate=str(self.alias / "gate"))
-        opencode["owner"]["ahap_env"] = {}
-        opencode["owner"].pop("ahap_base_url")
-        opencode["owner"]["ahap_script"] = self.base["adapters"]["opencode"]
-        del self.old_profiles[str(previous)]
-        path = self.alias / "opencode.json"
-        candidate.create(path, b"")
-        self.save_profile(path, opencode)
-        self.seal_baseline()
-        path = self.new / "fixture/herder_opencode_ahap"
-        candidate.create(path, b"new OpenCode runner", 0o500)
-        old = self.base["adapters"]["opencode"]
-        self.migration_key = "adapter_migration"
-        self.migration = candidate.stage_adapter_migration(self.base, self.manifest, self.selection,
-            self.selector, self.new, self.source, {"opencode": {
-                "previous_path": old, "previous_sha256": candidate.digest(old),
-                "previous_source_commit": candidate.adapter_source(self.base, "opencode"), "path": str(path),
-                "sha256": candidate.digest(path), "source_commit": self.source, "compiled_entrypoint_sha256": "e" * 64}},
-            {"source_commit": self.source, "bundler_sha256": "f" * 64, "compile_argv": [["tsc"], ["tsc"]]})
-        self.reseal()
-        self.check()
-        self.assertEqual([row["kind"] for row in self.migration["profiles"]], ["opencode", "zai"])
-        self.assertTrue(all(Path(row["path"]).parent == self.alias for row in self.migration["profiles"]))
-        self.assertIn(str(self.paths["chatgpt"]), self.new_selection["profiles"])
-        self.migration["profiles"].pop()
-        self.migration["schema"] = 1
-        self.reseal()
-        with self.assertRaisesRegex(ValueError, "required native browser core rebinds"):
-            self.check()
 
 
 class FreshBundlerContract(unittest.TestCase):
