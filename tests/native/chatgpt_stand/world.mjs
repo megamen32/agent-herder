@@ -200,12 +200,13 @@ async function call(name, a, client) {
     return ok({ events: hit, next: hit.length ? hit.at(-1).seq : Math.max(a.since ?? 0, 0) });
   }
   if (name === "browser_script_save") {
+    // 0.8.6: a scope may name the lease, the tab, or both (the lease then only confirms the right; the tab is kept).
     const t = a.scope?.tabId !== undefined ? tabs.get(a.scope.tabId) : [...tabs.values()].find(t => live(t)?.leaseId === a.scope?.leaseId);
-    if (!t || Object.keys(a.scope ?? {}).length !== 1) return bad("INVALID_SCOPE");
+    if (!t || Object.keys(a.scope ?? {}).length < 1 || (a.scope.leaseId !== undefined && live(t)?.leaseId !== a.scope.leaseId)) return bad("INVALID_SCOPE");
     const src = `(()=>{const bezbrowser={emit:(name,data)=>globalThis.__bzEmit?.(JSON.stringify({script:${JSON.stringify(a.name)},name,data}))};if(location.origin!=="https://chatgpt.com")return;${a.code}\n})()`;
     const old = t.inject.get(a.name); if (old) await t.cdp.send("Page.removeScriptToEvaluateOnNewDocument", { identifier: old });
     t.inject.set(a.name, (await t.cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: src })).identifier);
-    scripts.set(a.name, { name: a.name, code: a.code, scope: { browserId: "fixture-browser", tabId: t.id, ...(a.scope.leaseId ? { leaseId: a.scope.leaseId } : {}) }, updatedAt: Date.now() });
+    scripts.set(a.name, { name: a.name, code: a.code, scope: { browserId: "fixture-browser", tabId: t.id, ...(a.scope.leaseId && a.scope.tabId === undefined ? { leaseId: a.scope.leaseId } : {}) }, updatedAt: Date.now() });
     return ok({ revision: ++revision, armed: a.scope.leaseId !== undefined });
   }
   if (name === "browser_tabs") {
