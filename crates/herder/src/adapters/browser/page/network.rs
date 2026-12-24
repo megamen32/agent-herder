@@ -313,6 +313,25 @@ pub(in crate::adapters::browser) async fn ring_events(mcp: Arc<dyn BrowserMcp + 
     Some(super::settled::complete(items, chat))
 }
 
+/// The events called `name` of the browser's ring after `since`, whichever tab emitted them, and the cursor after them.
+/// `None` when the ring cannot be read. No request to the site.
+pub(in crate::adapters::browser) async fn named_events(mcp: Arc<dyn BrowserMcp + Send + Sync>, browser: &str, name: &str, since: u64, page: usize, pages: usize) -> Option<(Vec<Value>, u64)> {
+    let (mut items, mut since) = (Vec::new(), since);
+    for _ in 0..pages {
+        let reply = call_mcp(mcp.clone(), "browser_script_events", json!({"browserId": browser, "name": name, "since": since, "waitMs": 0, "limit": page})).await.ok()?;
+        let events = reply["events"].as_array()?;
+        let next = reply["next"].as_u64().unwrap_or(since);
+        // An older bridge may not know the filter.
+        items.extend(events.iter().filter(|event| event["name"] == name).cloned());
+        let more = events.len() >= page && next > since;
+        since = next;
+        if !more {
+            break;
+        }
+    }
+    Some((items, since))
+}
+
 /// Pure: the event is of `chat`, or says that the bridge dropped events (it names no chat: any of them may miss one).
 fn about(event: &Value, chat: &str) -> bool {
     event["data"]["conversationId"] == chat || event["name"].as_str().is_some_and(|name| name == "dropped" || name.ends_with(".dropped"))

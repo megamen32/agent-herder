@@ -336,3 +336,54 @@ async fn a_read_is_answered_while_a_write_is_in_flight_and_writes_keep_their_ord
         assert_eq!(order, ["createSession", "sendMessage", "archiveSession"]);
     }).await;
 }
+
+/// The page of the account listed a chat and a Dot by itself: herder names them, tells their row and opens no tab for them.
+#[tokio::test]
+async fn chats_the_page_listed_are_in_the_inventory_without_a_tab() {
+    use crate::application::{browser_chat_parent::BrowserMcp, completion::ParentSinkError};
+    use std::sync::{Arc, Mutex};
+    const CHAT: &str = "6b26a218-9318-83eb-be97-1b9b22e4ae43";
+    struct Browser(Mutex<Vec<String>>);
+    impl BrowserMcp for Browser {
+        fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
+            crate::adapters::browser::schema_check::assert_valid(tool, &args);
+            self.0.lock().unwrap().push(format!("{tool}:{}", args["action"].as_str().unwrap_or_default()));
+            Ok(match tool {
+                "browser_script_events" => {
+                    let dot = format!("{}~{}", "a".repeat(64), "b".repeat(32));
+                    let rows = json!([{"id": CHAT, "title": "Разбор счетов", "at": "2026-12-24T10:00:00Z", "origin": null}, {"dot": dot, "title": "Точка", "primary": true}]);
+                    json!({"events": [{"name": "ready", "data": {}}, {"name": "chats", "ts": 1, "data": {"chats": rows}}], "next": 2})
+                }
+                "browser_tabs" => json!({"tabs": [], "leases": []}),
+                _ => json!({}),
+            })
+        }
+    }
+    let home = tempfile::tempdir().unwrap();
+    let browser = Arc::new(Browser(Mutex::default()));
+    let mut cfg = config(Provider::ChatGpt);
+    cfg.browser_id = Some("fixture".into());
+    cfg.bezbrowser_namespace = Some("fixture".into());
+    cfg.bezbrowser = Some(browser.clone());
+    cfg.home = home.path().into();
+    let frames = [
+        ("initialize", json!({"harness":"chatgpt","ahapVersion":"0.1"})),
+        ("init", json!({})),
+        ("listSessions", json!({"options": {"inventory": true}})),
+        ("getSession", json!({"id": format!("chatgpt::{CHAT}")})),
+        ("shutdown", json!({})),
+    ];
+    let input: String = frames.iter().enumerate()
+        .map(|(id, (method, params))| format!("{}\n", json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))).collect();
+    let mut output = Vec::new();
+    serve(cfg, input.as_bytes(), &mut output).await.unwrap();
+    let answers: Vec<Value> = String::from_utf8(output).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let listed: Vec<_> = answers[2]["result"].as_array().unwrap_or_else(|| panic!("{answers:?}")).iter().map(|row| (row["id"].as_str().unwrap(), row["title"].as_str().unwrap())).collect();
+    let dot = format!("chatgpt::dot_{}_{}", "a".repeat(64), "b".repeat(32));
+    assert_eq!(listed, [(format!("chatgpt::{CHAT}").as_str(), "Разбор счетов"), (dot.as_str(), "Точка")]);
+    let row = &answers[3]["result"];
+    assert_eq!((row["title"].as_str(), row["status"].as_str(), row["lastActivity"].as_str()), (Some("Разбор счетов"), Some("unknown"), Some("2026-12-24T10:00:00.000Z")), "{answers:?}");
+    assert_eq!(row["meta"]["noOpenTab"], true);
+    let calls = browser.0.lock().unwrap();
+    assert!(calls.iter().all(|call| call == "browser_script_events:" || call == "browser_tabs:list"), "no tab, no request: {calls:?}");
+}

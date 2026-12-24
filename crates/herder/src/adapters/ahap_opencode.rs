@@ -75,7 +75,7 @@ impl crate::application::scoped_stop::registration::BoundedSessionProbe for Ahap
 /// For a harness whose listing names every session of the connected accounts.
 impl crate::application::scoped_stop::registration::discovery::NativeActiveInventory for AhapOpenCode {
     fn active_ids(&self) -> Result<std::collections::BTreeSet<String>, ReadError> {
-        let rows = self.list_sessions(json!({}))?;
+        let rows = self.list_sessions(json!({"inventory": true}))?;
         let rows = rows.as_array().ok_or_else(|| ReadError("AHAP listing incomplete".into()))?;
         Ok(rows.iter().filter_map(|row| row["id"].as_str().map(str::to_owned)).collect())
     }

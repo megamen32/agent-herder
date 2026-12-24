@@ -398,3 +398,28 @@ async fn a_new_tab_that_never_becomes_a_home_page_is_navigated_to_the_chat_direc
     assert_eq!(browser.navigated.lock().unwrap().len(), 1, "the chat was opened by navigating the tab");
     sessions.close().await;
 }
+
+/// A chat herder knows only from the account's own list: read or answered on request, it gets a tab of its own; the tab
+/// the runner holds (somebody's home page) stays where it is.
+#[tokio::test]
+async fn a_chat_known_only_from_the_list_is_read_and_answered_in_a_tab_of_its_own() {
+    for sending in [false, true] {
+        let home = tempfile::tempdir().unwrap();
+        let (config, browser) = no_tab_config(home.path(), if sending { "listed-send" } else { "listed-read" });
+        crate::adapters::browser::seen_chats::list_for_test(&config, REMOTE);
+        let id = format!("chatgpt::{REMOTE}");
+        let row = Sessions::untouched_row(&config, &id).await.expect("told from the list");
+        assert_eq!((row["id"].as_str(), row["meta"]["noOpenTab"].as_bool()), (Some(id.as_str()), Some(true)));
+        let mut sessions = Sessions::open_read_only(&config).await.unwrap();
+        assert_eq!(browser.created.load(Ordering::SeqCst), 0, "neither the list nor the row opens a tab");
+        if sending {
+            assert_eq!(sessions.send(&config, &id, "followup", "hello", &[], None, None).await.unwrap(), "receipt");
+            assert_eq!(browser.clicks.load(Ordering::SeqCst), 1);
+        } else {
+            let _ = sessions.messages(&config, &id, 10).await;
+        }
+        assert_eq!(browser.created.load(Ordering::SeqCst), 1, "sending={sending}");
+        assert!(!browser.navigated.lock().unwrap().contains(&1), "the anchor is not taken to the chat");
+        sessions.close().await;
+    }
+}

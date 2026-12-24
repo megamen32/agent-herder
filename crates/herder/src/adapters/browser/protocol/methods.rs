@@ -126,6 +126,9 @@ pub(in crate::adapters::browser) fn stored_error(error: std::io::Error) -> super
     }
 }
 
+/// The most rows of one listing, for a caller that names a limit.
+pub(super) const LISTED: usize = 2048;
+
 pub(super) fn limit(
     value: Option<&serde_json::Value>,
     default: usize,

@@ -69,12 +69,13 @@ impl Dispatcher for Runner {
 /// everything that needs a tab answers "unavailable" now instead of timing out later.
 pub(super) fn busy_read(config: &Config, method: &str, params: &Value) -> Option<Result<Value, RpcError>> {
     match method {
+        "listSessions" if params["options"]["inventory"] == true => Some(Ok(Sessions::known_inventory(config))),
         "listSessions" => Some(
-            limit(params.get("options").and_then(|o| o.get("limit")), 100, 100)
+            limit(params.get("options").and_then(|o| o.get("limit")), 100, super::methods::LISTED)
                 .and_then(|limit| Sessions::listing(config, limit, Vec::new())),
         ),
         // A draft is described by the store, so a create that is still confirming does not hide the others.
-        "getSession" => Some(super::session_id(params).and_then(|id| Sessions::local_row(config, id))),
+        "getSession" => Some(super::session_id(params).and_then(|id| Sessions::listed_row(config, id).map_or_else(|| Sessions::local_row(config, id), Ok))),
         "watchdogObserve" => Some(super::watchdog::while_busy(params)),
         "getSessionMessages" => Some(Err(RpcError::Busy)),
         _ => None,

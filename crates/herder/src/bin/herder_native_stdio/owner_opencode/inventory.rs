@@ -10,6 +10,20 @@ fn due(began: Option<Instant>, now: Instant) -> bool {
     began.is_none_or(|at| now.duration_since(at) >= PAUSE)
 }
 
+/// A session may be registered by its bare native id; an inventory row can name the same one as `harness::id`.
+fn names(harness: &str, id: String) -> [String; 2] {
+    let bare = id.strip_prefix(harness).and_then(|rest| rest.strip_prefix("::")).unwrap_or(&id).to_owned();
+    [format!("{harness}::{bare}"), bare]
+}
+
+#[test]
+fn a_session_is_known_by_its_bare_and_its_full_name() {
+    let both = ["chatgpt::a".to_owned(), "a".to_owned()];
+    for id in ["a", "chatgpt::a"] {
+        assert_eq!(names("chatgpt", id.into()), both);
+    }
+}
+
 impl App {
     /// The listing that asked is already answered: new sessions show up in the
     /// next one, and a slow account delays nobody.
@@ -32,7 +46,7 @@ impl App {
             else {
                 return;
             };
-            let known = corpus.sessions.into_iter().map(|(_, address)| address.native_session_id).collect();
+            let known = corpus.sessions.into_iter().flat_map(|(_, address)| names(&policy.harness, address.native_session_id)).collect();
             authority.register_inventory(&identity, &grants, adapter.as_ref(), known);
         });
     }

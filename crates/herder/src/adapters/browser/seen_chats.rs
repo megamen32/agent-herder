@@ -1,0 +1,219 @@
+//! The chats and Dots of the account as the page itself listed them. `assets/chatgpt-network.js` reports what the sidebar
+//! and the Dot list loaded (`chats` events in the browser's ring); they are kept in one file per account, so a listing
+//! names them without a tab and without a request to the site. The page loads only the top of its lists: a chat that is
+//! not named again is still there.
+use super::{Config, drafts, page, valid_route};
+use crate::adapters::chatgpt::dots;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::PathBuf,
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant},
+};
+
+/// The most chats kept for one account; the ones not updated for longest go first.
+const KEPT: usize = 2_000;
+const RING_PAGE: usize = 200;
+const RING_PAGES: usize = 20;
+/// A listing asks the bridge no more often than this, and reads its ring from the start this often: a bridge that
+/// restarted counts its events anew.
+const PAUSE: Duration = Duration::from_secs(10);
+const AFRESH: Duration = Duration::from_secs(600);
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Seen {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// When the site says the chat last changed (milliseconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_ms: Option<i64>,
+}
+
+/// By native id: `/c/<id>` of a chat, `dot_…` of a Dot.
+pub(super) type Chats = BTreeMap<String, Seen>;
+
+fn millis(value: &Value) -> Option<i64> {
+    match value {
+        Value::String(text) => chrono::DateTime::parse_from_rfc3339(text).ok().map(|at| at.timestamp_millis()),
+        Value::Number(seconds) => seconds.as_f64().map(|seconds| (seconds * 1000.0) as i64),
+        _ => None,
+    }
+}
+
+/// Pure: the chats of one `chats` event. Rows this reader does not know are left out.
+fn parse(event: &Value) -> Vec<(String, Seen)> {
+    let rows = event["data"]["chats"].as_array().map(Vec::as_slice).unwrap_or_default();
+    rows.iter()
+        .filter_map(|row| {
+            let id = match row["dot"].as_str() {
+                Some(dot) => dots::session_id(dot)?,
+                None => row["id"].as_str().filter(|id| valid_route(id) && !dots::is_session(id))?.to_owned(),
+            };
+            let title = row["title"].as_str().map(str::trim).filter(|title| !title.is_empty()).map(str::to_owned);
+            Some((id, Seen { title, at_ms: millis(&row["at"]) }))
+        })
+        .collect()
+}
+
+/// Pure: what is known after the events, the later event winning; a row without a title or a time keeps the known one.
+fn merge(mut known: Chats, events: &[Value], kept: usize) -> Chats {
+    for (id, seen) in events.iter().flat_map(parse) {
+        let old = known.entry(id).or_default();
+        *old = Seen { title: seen.title.or_else(|| old.title.take()), at_ms: seen.at_ms.or(old.at_ms) };
+    }
+    if known.len() > kept {
+        let mut order: Vec<_> = known.iter().map(|(id, seen)| (dots::is_session(id), seen.at_ms, id.clone())).collect();
+        order.sort();
+        for (_, _, id) in order.into_iter().take(known.len() - kept) {
+            known.remove(&id);
+        }
+    }
+    known
+}
+
+fn file(config: &Config) -> PathBuf {
+    let scope: String = config.scope.chars().filter(char::is_ascii_alphanumeric).take(64).collect();
+    drafts::root_in(&config.home).join(format!("seen-{}-{scope}.json", config.provider.name()))
+}
+
+/// What the account's lists named so far. Fail open: an unreadable file is an empty list.
+pub(super) fn known(config: &Config) -> Chats {
+    std::fs::read(file(config)).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+}
+
+fn save(config: &Config, chats: &Chats) -> std::io::Result<()> {
+    let path = file(config);
+    if let Some(root) = path.parent() {
+        std::fs::create_dir_all(root)?;
+    }
+    let part = path.with_extension(format!("{}.part", std::process::id()));
+    std::fs::write(&part, serde_json::to_vec(chats)?)?;
+    std::fs::rename(part, path)
+}
+
+#[cfg(test)]
+pub(super) fn list_for_test(config: &Config, id: &str) {
+    save(config, &Chats::from([(id.to_owned(), Seen::default())])).unwrap();
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Walk {
+    since: u64,
+    afresh: Instant,
+    asked: Instant,
+}
+
+/// Pure: the walk of a look at `now`; `None` while the last look is recent.
+fn next_walk(last: Option<Walk>, now: Instant) -> Option<Walk> {
+    match last {
+        None => Some(Walk { since: 0, afresh: now, asked: now }),
+        Some(walk) if now.duration_since(walk.asked) < PAUSE => None,
+        Some(walk) if now.duration_since(walk.afresh) >= AFRESH => Some(Walk { since: 0, afresh: now, asked: now }),
+        Some(walk) => Some(Walk { asked: now, ..walk }),
+    }
+}
+
+/// Take in what the pages of this browser listed since the last look, and name everything known. No request to the site,
+/// no tab; without the bridge it is what was known before.
+pub(super) async fn refresh(config: &Config) -> Chats {
+    static WALKS: OnceLock<Mutex<HashMap<PathBuf, Walk>>> = OnceLock::new();
+    let before = known(config);
+    let (Some(mcp), Some(browser)) = (config.bezbrowser.clone(), config.browser_id.as_deref()) else { return before };
+    let (key, now) = (file(config), Instant::now());
+    let walks = WALKS.get_or_init(Default::default);
+    let since = {
+        let mut walks = walks.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(walk) = next_walk(walks.get(&key).copied(), now) else { return before };
+        walks.insert(key.clone(), walk);
+        walk.since
+    };
+    let Some((events, next)) = page::named_events(mcp, browser, "chats", since, RING_PAGE, RING_PAGES).await else { return before };
+    let after = merge(before.clone(), &events, KEPT);
+    if after != before && let Err(error) = save(config, &after) {
+        // The events are read again next time.
+        crate::adapters::chatgpt::diag_emit(&format!("chatgpt seen chats not saved: {error}"));
+        return after;
+    }
+    if let Some(walk) = walks.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&key) {
+        walk.since = next;
+    }
+    after
+}
+
+/// Pure: what a listing adds to the row of a seen chat.
+pub(super) fn describe(mut row: Value, seen: &Seen) -> Value {
+    if row.get("lastActivity").is_none()
+        && let Some(at) = seen.at_ms.and_then(chrono::DateTime::from_timestamp_millis)
+    {
+        row["lastActivity"] = json!(at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+    }
+    row
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const A: &str = "6b26a218-9318-83eb-be97-1b9b22e4ae43";
+    const B: &str = "6b269f83-c9c8-83ed-9be5-7be28e3ad169";
+
+    fn event(rows: Value) -> Value {
+        json!({"name": "chats", "data": {"chats": rows}})
+    }
+
+    fn seen(title: Option<&str>, at_ms: Option<i64>) -> Seen {
+        Seen { title: title.map(str::to_owned), at_ms }
+    }
+
+    #[test]
+    fn table_rows_of_an_event_become_chats() {
+        let dot = format!("{}~{}", "a".repeat(64), "b".repeat(32));
+        for (row, expected) in [
+            (json!({"id": A, "title": " Чат ", "at": "2026-12-24T10:00:00Z"}), Some((A.to_owned(), seen(Some("Чат"), Some(1_798_106_400_000))))),
+            (json!({"id": A, "title": null, "at": 1.5}), Some((A.to_owned(), seen(None, Some(1_500))))),
+            (json!({"dot": dot, "title": "Точка"}), Some((format!("dot_{}_{}", "a".repeat(64), "b".repeat(32)), seen(Some("Точка"), None)))),
+            (json!({"dot": "bad"}), None),
+            (json!({"id": "../x"}), None),
+            (json!(7), None),
+        ] {
+            assert_eq!(parse(&event(json!([row.clone()]))), expected.into_iter().collect::<Vec<_>>(), "{row}");
+        }
+        assert!(parse(&json!({"data": null})).is_empty());
+    }
+
+    #[test]
+    fn table_when_the_ring_is_looked_at_and_from_where() {
+        let start = Instant::now();
+        let last = Walk { since: 7, afresh: start, asked: start };
+        let millisecond = Duration::from_millis(1);
+        for (name, last, now, expected) in [
+            ("first look", None, start, Some(Walk { since: 0, afresh: start, asked: start })),
+            ("too soon", Some(last), start + PAUSE - millisecond, None),
+            ("goes on from the cursor", Some(last), start + PAUSE, Some(Walk { asked: start + PAUSE, ..last })),
+            ("a restarted bridge is read from its start", Some(last), start + AFRESH, Some(Walk { since: 0, afresh: start + AFRESH, asked: start + AFRESH })),
+        ] {
+            assert_eq!(next_walk(last, now), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_later_event_wins_and_a_chat_that_is_not_named_again_stays() {
+        let events = [
+            event(json!([{"id": A, "title": "old", "at": 1}, {"id": B, "title": "b", "at": 2}])),
+            event(json!([{"id": A, "title": "new"}])),
+        ];
+        let chats = merge(Chats::new(), &events, 10);
+        assert_eq!(chats, Chats::from([(A.into(), seen(Some("new"), Some(1_000))), (B.into(), seen(Some("b"), Some(2_000)))]));
+    }
+
+    #[test]
+    fn a_full_store_lets_the_oldest_chat_go_and_keeps_the_dots() {
+        let dot = format!("{}~{}", "a".repeat(64), "b".repeat(32));
+        let events = [event(json!([{"dot": dot}, {"id": A, "at": 5}, {"id": B, "at": 9}]))];
+        let left: Vec<_> = merge(Chats::new(), &events, 2).into_keys().collect();
+        assert_eq!(left.len(), 2);
+        assert!(!left.contains(&A.to_owned()), "{left:?}");
+    }
+}

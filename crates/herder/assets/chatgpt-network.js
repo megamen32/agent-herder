@@ -10,6 +10,8 @@
 //                                                    patches, in chunks of at most CHUNK characters, once per stream end
 //                                                    (unconfirmed:true when the request failed: the site may not have it)
 //   error        {status} | {message}               when the request fails
+//   chats        {chats: [{id, title, at, origin} | {dot, title, primary}]}   what a list the page loaded for itself names
+//                                                    (the sidebar and the account's Dots): a part of the account, never all of it
 // Live ChatGPT (checked 19.12.2026) aborts its own SSE body before the answer is over and
 // announces the end of the turn as "conversation-turn-complete" on the user WebSocket it opened
 // at page load. So done comes from the first of: [DONE] / message_stream_complete / a normal end
@@ -178,6 +180,39 @@
     let url; try { url = new URL(href, base); } catch { return false; }
     return url.origin === new URL(base).origin && PATH.test(url.pathname) && String(method).toUpperCase() === 'POST';
   };
+  // The lists the page loads for itself: chats (`/conversations`, `/pins`) and the account's Dots (`/tbo`).
+  const LIST = /^\/backend-api\/(?:conversations|pins|tbo)\/?$/;
+  const LIST_PAGE = 50;
+  const listed = (href, method, base) => {
+    let url; try { url = new URL(href, base); } catch { return false; }
+    return url.origin === new URL(base).origin && LIST.test(url.pathname) && String(method).toUpperCase() === 'GET';
+  };
+  const heading = value => typeof value === 'string' && value.trim() ? value.trim().slice(0, 200) : null;
+  // Pure: the chats and Dots of a list's body (`dots`: it is the list of Dots), as the events to emit. Only the id, the title
+  // and the time leave the page; archived and temporary chats are not listed; an unknown shape names nothing.
+  const chatEvents = (body, dots) => {
+    const rows = Array.isArray(body) ? body : Array.isArray(body?.items) ? body.items : [];
+    const chats = rows.map(row => row?.item && typeof row.item === 'object' ? row.item : row)
+      .filter(row => row && typeof row === 'object' && typeof row.id === 'string')
+      .map(row => dots
+        ? /^[0-9a-f]{64}~[0-9a-f]{32}$/.test(row.id) && (row.status ?? 'active') === 'active'
+          ? { dot: row.id, title: heading(row.title) ?? heading(row.display_name) ?? heading(row.name), primary: row.is_primary === true } : null
+        : /^[0-9a-f-]{36}$/.test(row.id) && row.is_archived !== true && row.is_temporary_chat !== true
+          ? { id: row.id, title: heading(row.title), at: row.update_time ?? row.create_time ?? null, origin: heading(row.conversation_origin) } : null)
+      .filter(Boolean);
+    const out = [];
+    for (let at = 0; at < chats.length; at += LIST_PAGE) out.push(['chats', { chats: chats.slice(at, at + LIST_PAGE) }]);
+    return out;
+  };
+  Object.defineProperty(root, '__bezbrowserChatgptNetworkChats', { value: chatEvents });
+  // A list that cannot be read is no event and no error: the turn events of this script never depend on it.
+  const tell = async (response, dots) => {
+    try {
+      if (!response.ok) return;
+      for (const [name, data] of chatEvents(await response.clone().json(), dots)) bezbrowser.emit(name, data);
+    } catch {}
+  };
+
   // Pure: one SSE line -> next state and the events to emit.
   const scan = (state, line) => {
     const emits = [];
@@ -312,6 +347,9 @@
         const bodyChat = bodyChatId(init?.body), bodyMsg = bodyPrompt(init?.body);
         promise.then(response => { try { void follow(response.clone(), startedAt, bodyChat, bodyMsg); } catch {} },
           error => lost(error, startedAt, bodyChat, bodyMsg));
+      } else if (href && listed(href, method, location.href)) {
+        const dots = new URL(href, location.href).pathname.includes('/tbo');
+        promise.then(response => tell(response, dots), () => {});
       }
     } catch {}
     return promise;

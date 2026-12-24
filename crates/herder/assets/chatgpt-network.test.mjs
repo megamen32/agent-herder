@@ -382,3 +382,39 @@ test('a second copy of the script in the same document does nothing', () => {
   assert.equal(ready(), 1, 'no second ready');
   assert.equal(vm.runInContext('fetch', context), wrapped, 'fetch is not wrapped twice');
 });
+
+test('the lists the page loads for itself name the chats and the Dots, without a request of ours', async () => {
+  const chat = (id, extra = {}) => ({ id, title: 'Чат', create_time: '2026-12-01T00:00:00Z', update_time: '2026-12-24T10:00:00Z', is_archived: false, conversation_origin: null, snippet: 'секрет', ...extra });
+  const other = CHAT.replace('6b2b', '6b2c');
+  const dot = `${'a'.repeat(64)}~${'b'.repeat(32)}`;
+  const bodies = {
+    '/backend-api/conversations?offset=0&limit=20': { items: [chat(CHAT), chat(other, { is_archived: true }), chat('bad')], total: 3 },
+    '/backend-api/pins': [{ item_type: 'conversation', item: chat(other, { title: ' ' }) }],
+    '/backend-api/tbo?limit=10': { items: [{ id: dot, title: 'Точка', is_primary: true, status: 'active' }, { id: dot.replace('b', 'c'), status: 'deleted' }] },
+    '/backend-api/tbo/one': { items: [{ id: dot }] },
+  };
+  const asked = [];
+  const { events, context } = load(async href => { asked.push(href); return new Response(JSON.stringify(bodies[href])); });
+  context.paths = Object.keys(bodies);
+  const own = await vm.runInContext('Promise.all(paths.map(path => fetch(path).then(r => r.json())))', context);
+  assert.equal(own[0].total, 3, 'the page still reads its own body');
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.deepEqual(asked, Object.keys(bodies));
+  same(events.filter(([name]) => name === 'chats').map(([, data]) => data.chats).sort((a, b) => JSON.stringify(a) < JSON.stringify(b) ? -1 : 1), [
+    [{ dot, title: 'Точка', primary: true }],
+    [{ id: CHAT, title: 'Чат', at: '2026-12-24T10:00:00Z', origin: null }],
+    [{ id: other, title: null, at: '2026-12-24T10:00:00Z', origin: null }],
+  ]);
+});
+
+test('a list that is not what we know is silence, and a long one comes in pages', async () => {
+  const { events, context } = load(async () => new Response('<html>'));
+  await vm.runInContext("fetch('/backend-api/conversations')", context);
+  await vm.runInContext("fetch('/backend-api/conversations', {method: 'POST'})", context);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  same(events.filter(([name]) => name !== 'ready'), []);
+  const chatEvents = context.__bezbrowserChatgptNetworkChats;
+  for (const body of [null, 5, {}, { items: {} }, { items: [null, 7, {}] }]) same(chatEvents(body, false), []);
+  const many = Array.from({ length: 120 }, (_, n) => ({ id: CHAT.slice(0, -3) + String(n).padStart(3, '0') }));
+  same(chatEvents({ items: many }, false).map(([, data]) => data.chats.length), [50, 50, 20]);
+});

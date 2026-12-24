@@ -241,7 +241,8 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
             if query.trim().is_empty() || query.len() > 4096 {
                 return Err("invalid_query");
             }
-            let corpus = registered_corpus(identity, policy, instance)?;
+            let limit = listing_limit(super::super::owner_enroll::profiles::profile(&policy.harness).self_registering);
+            let corpus = registered_corpus_with_limit(identity, policy, instance, limit, None)?;
             let version: i64 = read_store(policy)?
                 .pragma_query_value(None, "user_version", |r| r.get(0))
                 .map_err(|_| "scope_unavailable")?;

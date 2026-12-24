@@ -98,7 +98,7 @@ pub(in super::super) fn observe<E>(
     if corpus.sessions.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let response = native("listSessions", json!({"options":{"limit":CORPUS_LIMIT}}))
+    let response = native("listSessions", json!({"options":{"limit":CORPUS_LIMIT.max(corpus.sessions.len())}}))
         .map_err(|_| "source_unavailable")?;
     let rows = response.as_array().ok_or("invalid_source_response")?;
     let mut observed = BTreeMap::new();

@@ -131,6 +131,7 @@ pub fn profile(name: &str) -> AdapterProfile {
             callback_inputs: name == ENROLL_OWNER,
             observe_messages: name == ENROLL_OWNER,
             cached_status: name == ENROLL_OWNER,
+            self_registering: name == ENROLL_OWNER,
             reference: true,
             ..P::default()
         },
@@ -263,7 +264,8 @@ fn offline_sources_and_reader_aliases() {
     assert!(profile("codex").rollout);
     assert!(profile("claude").web_inventory);
     assert!(profile("claude").self_registering);
-    assert!(!profile("chatgpt").self_registering);
+    assert!(profile("chatgpt").self_registering);
+    assert!(!profile("zai").self_registering);
     assert!(profile("claude").native_runner);
     assert!(!profile("chatgpt").native_runner);
     for (name, env) in [("opencode", "OPENCODE_DB_PATH"), ("zcode", "ZCODE_DB_PATH")] {

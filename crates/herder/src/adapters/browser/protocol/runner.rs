@@ -74,7 +74,10 @@ impl Runner {
                     return Ok(json!([]));
                 }
             }
-            let limit = limit(options.and_then(|v| v.get("limit")), 100, 100)?;
+            if options.is_some_and(|o| o["inventory"] == true) {
+                return Ok(Sessions::inventory(config).await);
+            }
+            let limit = limit(options.and_then(|v| v.get("limit")), 100, super::methods::LISTED)?;
             if self.sessions.is_none() {
                 match Sessions::open_read_only(config).await {
                     Ok(sessions) => self.sessions = Some(sessions),
@@ -90,6 +93,9 @@ impl Runner {
                 .ok_or(RpcError::Protocol)?
                 .list(config, limit)
                 .await;
+        }
+        if method == "getSession" && let Some(row) = Sessions::untouched_row(config, session_id(params)?).await {
+            return Ok(row);
         }
         if self.sessions.is_none() && method != "createSession" {
             self.sessions = Some(
