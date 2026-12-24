@@ -83,6 +83,14 @@ test('passive snapshots and sidebar work offline, reject stale or unrelated data
   // turn runs and its DOM lags (live 23.12). Only data of the page or its stream can say that a turn ended.
   const pong=live.messages.find(m=>m.text==='PONG'), ping=live.messages.find(m=>m.text==='ping');
   assert.deepEqual([pong.completionStatus,pong.endTurn,ping.completionStatus,ping.endTurn],[undefined,undefined,undefined,undefined]);
+  // The data of the page end at the prompt (a stream cut mid-turn leaves no text of the answer, live 24.12) while the page shows a
+  // finished answer after it: its text is read as drawn, with no claim about the end of the turn; never with a stop button.
+  context.document.querySelectorAll=()=>[promptNode('m','hello'),finalNode];
+  const afterCut=(await display()).value.messages;
+  assert.equal(afterCut.map(m=>m.id).join(),'m,new-answer');
+  assert.equal(JSON.stringify([afterCut[1].text,afterCut[1].endTurn??null,afterCut[1].completionStatus??null]),JSON.stringify(['PONG',null,null]));
+  context.document.querySelectorAll=()=>[promptNode('m','hello'),finalNode,stopButton];
+  assert.equal((await display()).value.messages.map(m=>m.id).join(),'m','a page that is writing');
   // The label of the button that folds a long prompt is no part of it.
   const more={innerText:'Показать ещё'}, folding={...promptNode('next','ping\nПоказать ещё'),querySelectorAll:()=>[more]};
   context.document.querySelectorAll=()=>[promptNode('m','hello'),folding,finalNode];
