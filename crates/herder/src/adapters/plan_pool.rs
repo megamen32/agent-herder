@@ -277,6 +277,29 @@ mod tests {
     }
 
     #[test]
+    fn exhausted_short_window_blocks_account_in_every_pool_window() {
+        for used in [100., 105.] {
+            let mut a = reported("a", used, false);
+            let mut b = reported("b", 40., false);
+            a["windows"].as_array_mut().unwrap().push(json!({"window":"weekly", "used_percent":5.}));
+            b["windows"].as_array_mut().unwrap().push(json!({"window":"weekly", "used_percent":50.}));
+            let pool = pool_summary(&[a, b]);
+            assert_eq!(pool["best_backend_id"], "b");
+            for w in pool["windows"].as_array().unwrap() {
+                assert_eq!(w["best_backend_id"], "b");
+                assert_eq!(w["accounts"], 2);
+                if w["window"] == "weekly" {
+                    assert_eq!(w["used_percent"], 27.5);
+                    assert_eq!(w["remaining_sum_percent"], 145.);
+                } else {
+                    assert_eq!(w["used_percent"], (used + 40.) / 2.);
+                    assert_eq!(w["remaining_sum_percent"], 60.);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_fully_exhausted_pool_reports_limited() {
         let rows = [reported("a", 100., true), reported("b", 100., true)];
         let pool = pool_summary(&rows);
