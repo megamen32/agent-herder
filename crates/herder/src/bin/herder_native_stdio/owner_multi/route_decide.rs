@@ -7,7 +7,7 @@
 use super::host_identity::canonical_host_id;
 use super::listing::{is_instance_scoped_listing, serves_listing};
 use super::routes::{AwaitRoute, await_route, register_route, routed_action_for};
-use herder::application::claude_web_parent::cloud_wait_session;
+use herder::application::claude_web_parent::{cloud_channel, cloud_wait_session};
 use herder::mcp::catalog::{COORDINATION_TOOLS, routed_tool};
 use serde_json::{Map, Value, json};
 
@@ -150,6 +150,10 @@ pub(super) fn branch(name: &str, args: &Map<String, Value>, views: &[BindingView
         // No owner registers a claude.ai address; every owner can send to it.
         if route_name == "deliver" && cloud_wait_session(session).is_some() {
             return Branch::Call(primary_index(views));
+        }
+        // A channel is registered; only its owner knows its current session.
+        if let Some(channel) = cloud_channel(session) {
+            return Branch::SessionRef(channel.to_owned());
         }
         return Branch::SessionRef(session.to_owned());
     }

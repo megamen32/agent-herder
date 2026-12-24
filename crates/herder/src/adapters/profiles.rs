@@ -50,6 +50,9 @@ pub struct AdapterProfile {
     pub native_queue: bool,
     pub task_index: bool,
     pub web_inventory: bool,
+    /// `listSessions` names every session of the connected accounts, so the
+    /// owner registers what it does not know yet without being asked.
+    pub self_registering: bool,
     /// The shipped Rust runner serves this harness without a separate script.
     pub native_runner: bool,
     /// The Rust runner writes under a lease that the owner claims at start.
@@ -108,6 +111,7 @@ pub fn profile(name: &str) -> AdapterProfile {
             session_keys: true,
             registration: true,
             web_inventory: true,
+            self_registering: true,
             native_runner: true,
             reference: true,
             ..P::default()
@@ -258,6 +262,8 @@ fn offline_sources_and_reader_aliases() {
     }
     assert!(profile("codex").rollout);
     assert!(profile("claude").web_inventory);
+    assert!(profile("claude").self_registering);
+    assert!(!profile("chatgpt").self_registering);
     assert!(profile("claude").native_runner);
     assert!(!profile("chatgpt").native_runner);
     for (name, env) in [("opencode", "OPENCODE_DB_PATH"), ("zcode", "ZCODE_DB_PATH")] {

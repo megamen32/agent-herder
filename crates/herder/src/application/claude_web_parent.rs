@@ -154,6 +154,18 @@ pub fn cloud_wait_session(reference: &str) -> Option<&str> {
         .filter(|session| valid_session(session))
 }
 
+/// A channel, or a message in one: an address that outlives the session that
+/// answers there. Its owner knows which session that is now.
+pub fn cloud_channel(reference: &str) -> Option<&str> {
+    let id = reference.strip_prefix("claude-web:")?;
+    ["chan_", "cmsg_"]
+        .iter()
+        .find_map(|kind| id.strip_prefix(kind))
+        .filter(|rest| !rest.is_empty() && rest.len() < 128)
+        .filter(|rest| rest.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .map(|_| id)
+}
+
 pub fn valid_session(session: &str) -> bool {
     session
         .strip_prefix("session_")
@@ -429,3 +441,20 @@ impl<S: CloudSessionSender> ClaudeWebParent<'_, S> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod channel_tests {
+    #[test]
+    fn a_channel_address_is_not_a_session_address() {
+        for (reference, channel) in [
+            ("claude-web:chan_01A", Some("chan_01A")),
+            ("claude-web:cmsg_01A", Some("cmsg_01A")),
+            ("claude-web:session_01A", None),
+            ("claude-web:chan_", None),
+            ("claude-web:chan_a/b", None),
+            ("chan_01A", None),
+        ] {
+            assert_eq!(super::cloud_channel(reference), channel, "{reference}");
+        }
+    }
+}

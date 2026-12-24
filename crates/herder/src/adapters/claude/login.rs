@@ -8,7 +8,7 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::LazyLock,
+    sync::{Arc, LazyLock},
     time::Duration,
 };
 use tokio::{process::Command, sync::Mutex, time::Instant};
@@ -21,7 +21,10 @@ const CLI_LIMIT: Duration = Duration::from_secs(60);
 /// A login that cannot be renewed must not slow down every later read.
 const PAUSE: Duration = Duration::from_secs(600);
 
-static ATTEMPTS: LazyLock<Mutex<HashMap<PathBuf, Instant>>> = LazyLock::new(Mutex::default);
+/// The last attempt of each account. Every account has its own lock, so one
+/// stalled renewal does not hold up another.
+type Attempt = Arc<Mutex<Option<Instant>>>;
+static ATTEMPTS: LazyLock<std::sync::Mutex<HashMap<PathBuf, Attempt>>> = LazyLock::new(Default::default);
 
 /// A login without a known expiry is left alone.
 fn expired(credentials: &Value, now_ms: i64) -> bool {
@@ -44,13 +47,17 @@ pub(super) async fn renew(cli: &Path, dir: &Path) {
     if !stale(dir).await {
         return;
     }
-    let mut attempts = ATTEMPTS.lock().await;
+    let account = {
+        let mut accounts = ATTEMPTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        accounts.entry(dir.to_owned()).or_default().clone()
+    };
+    let mut attempt = account.lock().await;
     let now = Instant::now();
     // A parallel read may have renewed it while this one waited for the lock.
-    if !stale(dir).await || !may_try(attempts.get(dir).copied(), now) {
+    if !stale(dir).await || !may_try(*attempt, now) {
         return;
     }
-    attempts.insert(dir.to_owned(), now);
+    *attempt = Some(now);
     // `mcp list` contacts claude.ai without a model turn, so it costs no quota.
     let child = Command::new(cli)
         .args(["mcp", "list"])
@@ -114,5 +121,22 @@ mod tests {
         let now: Value = serde_json::from_slice(&std::fs::read(&credentials).unwrap()).unwrap();
         assert_eq!(now["claudeAiOauth"]["accessToken"], "new");
         assert_eq!(std::fs::read_to_string(dir.join("calls")).unwrap(), "mcp list\n");
+    }
+
+    /// Two accounts expired at once and the CLI hangs: reads wait once, not twice.
+    #[tokio::test]
+    async fn accounts_do_not_wait_for_each_other() {
+        let root = tempfile::tempdir().unwrap();
+        let cli = root.path().join("claude");
+        std::fs::write(&cli, "#!/bin/sh\nexec sleep 1\n").unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let dirs = ["one", "two"].map(|name| root.path().join(name));
+        for dir in &dirs {
+            std::fs::create_dir(dir).unwrap();
+            std::fs::write(dir.join(".credentials.json"), r#"{"claudeAiOauth":{"expiresAt":1}}"#).unwrap();
+        }
+        let began = Instant::now();
+        tokio::join!(renew(&cli, &dirs[0]), renew(&cli, &dirs[1]));
+        assert!(began.elapsed() < WAIT + WAIT / 2, "{:?}", began.elapsed());
     }
 }

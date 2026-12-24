@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::{Path, PathBuf}, time::Duration};
 
 const API: &str = "https://api.anthropic.com/v1/sessions/";
-const ERROR: Fault = Fault { code: -32000, message: "Claude Web unavailable or result unknown", data: None };
+pub(super) const ERROR: Fault = Fault { code: -32000, message: "Claude Web unavailable or result unknown", data: None };
 
 pub(super) fn web_id(id: &str) -> bool {
     id.starts_with("session_") && valid_session(id)
@@ -37,13 +37,21 @@ pub(super) fn children(rows: &[Value], parent: &str, now: &str) -> BTreeMap<Stri
         .collect()
 }
 
-struct Web {
+#[derive(Clone)]
+pub(super) struct Web {
     client: Client,
     token: String,
-    api: String,
+    pub(super) api: String,
+    /// Where the rooms that no list shows are kept.
+    pub(super) rooms: Option<PathBuf>,
 }
 impl Web {
-    async fn fetch(&self, path: &str, query: &[(&str, &str)], interrupt: bool) -> Result<Value, Fault> {
+    #[cfg(test)]
+    pub(super) fn at(api: String) -> Self {
+        Self { client: Client::builder().no_proxy().build().unwrap(), token: "fixture".into(), api, rooms: None }
+    }
+
+    pub(super) async fn fetch(&self, path: &str, query: &[(&str, &str)], interrupt: bool) -> Result<Value, Fault> {
         let url = format!("{}{path}", self.api);
         let req = if interrupt {
             self.client.post(url).json(&json!({}))
@@ -105,15 +113,51 @@ impl Web {
         Err(ERROR)
     }
 
-    async fn execute(&self, call: &Call, now: &str) -> Result<Value, Fault> {
+    /// The newest events first, so a long session costs no more than its tail.
+    /// The flag tells whether the start of the session was reached.
+    async fn recent(&self, id: &str, enough: usize, pages: usize) -> Result<(Vec<Value>, bool), Fault> {
+        let path = format!("../code/sessions/{}/events", id.replacen("session_", "cse_", 1));
+        let (mut found, mut cursor) = (vec![], None::<String>);
+        for _ in 0..pages {
+            let mut query = vec![("limit", "100"), ("sort_order", "desc")];
+            if let Some(cursor) = cursor.as_deref() {
+                query.push(("cursor", cursor));
+            }
+            let mut page = self.fetch(&path, &query, false).await?;
+            for mut event in page["data"].as_array_mut().ok_or(ERROR)?.drain(..) {
+                let at = event["sequence_num"].as_str().and_then(|n| n.parse().ok()).unwrap_or(0);
+                found.extend(message(event["payload"].take(), id, at));
+            }
+            cursor = match &page["next_cursor"] {
+                Value::String(next) if !next.is_empty() => Some(next.clone()),
+                Value::Number(next) => Some(next.to_string()),
+                _ => None,
+            };
+            if found.len() >= enough || cursor.is_none() {
+                break;
+            }
+        }
+        found.truncate(enough);
+        found.reverse();
+        Ok((found, cursor.is_none()))
+    }
+
+    pub(super) async fn execute(&self, call: &Call, account: &Path, now: &str) -> Result<Value, Fault> {
         let id = call.params.id.as_deref().unwrap_or_default();
+        if let Some(at) = super::channels::address(id) {
+            return self.channel_call(at, call).await;
+        }
         if call.method() != "listSessions" && !web_id(id) {
             return Err(ERROR);
         }
         let events = format!("{id}/events");
         match call.method() {
             "listSessions" => {
-                Ok(Value::Array(self.pages("", None).await?.iter().filter_map(|r| session(r, now)).collect()))
+                let (own, mut rows) = tokio::join!(self.pages("", None), self.catalog(account));
+                if rows.is_empty() || own.is_ok() {
+                    rows.extend(own?.iter().filter_map(|r| session(r, now)));
+                }
+                Ok(Value::Array(rows))
             }
             "getSession" => session(&self.get(id).await?, now).ok_or(ERROR),
             "getParent" => {
@@ -132,32 +176,37 @@ impl Web {
                 Ok(Value::Array(found.into_values().collect()))
             }
             "cancelTurn" => self.fetch(&format!("{id}/interrupt"), &[], true).await,
-            "getSessionMessages" | "getTranscript" | "getRawTranscript" => {
-                let mut messages: Vec<_> = self
-                    .pages(&events, None)
-                    .await?
-                    .into_iter()
-                    .enumerate()
-                    .filter_map(|(i, r)| message(r, id, i))
-                    .collect();
-                if call.method() == "getTranscript" {
-                    return Ok(transcript(&messages));
-                }
-                if call.method() == "getRawTranscript" {
-                    return Ok(web_raw(id, &messages));
-                }
-                let n = call.params.limit.unwrap_or(u32::MAX) as usize;
-                Ok(Value::Array(messages.split_off(messages.len().saturating_sub(n))))
+            "getSessionMessages" => {
+                let enough = call.params.limit.unwrap_or(u32::MAX) as usize;
+                Ok(Value::Array(self.recent(id, enough, 50).await?.0))
             }
+            "getTranscript" => Ok(transcript(&self.recent(id, usize::MAX, 20).await?.0)),
+            "getRawTranscript" => Ok(web_raw(id, &self.recent(id, usize::MAX, 20).await?.0)),
             _ => Ok(Value::Null),
         }
     }
 }
 
-/// Search and export read a session as raw text: one message per line.
-fn web_raw(id: &str, messages: &[Value]) -> Value {
-    let lines = messages.iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
-    json!({"bytes_base64":STANDARD.encode(lines),"complete":true,"timestampCoverage":"none",
+/// Room for the text in one frame to the owner, base64 included.
+const RAW_LIMIT: usize = 2 * 1024 * 1024;
+
+/// Search and export read a session as raw text: one message per line, the
+/// newest that fit. Tool calls and reasoning stay on claude.ai, so it never
+/// claims to be complete.
+pub(super) fn web_raw(id: &str, messages: &[Value]) -> Value {
+    let mut size = 0;
+    let mut lines: Vec<_> = messages
+        .iter()
+        .rev()
+        .map(Value::to_string)
+        .take_while(|line| {
+            size += line.len() + 1;
+            size <= RAW_LIMIT
+        })
+        .collect();
+    lines.reverse();
+    json!({"bytes_base64":STANDARD.encode(lines.join("\n")),"complete":false,"timestampCoverage":"none",
+        "limitations":["Messages only: tool calls, tool results and reasoning are not included."],
         "source":{"kind":"native-api","location":id,"format":"jsonl"}})
 }
 
@@ -247,7 +296,7 @@ async fn web(api: &str, dir: &Path) -> Result<Web, Fault> {
     let token = auth["claudeAiOauth"]["accessToken"].as_str().filter(|s| !s.is_empty()).ok_or(ERROR)?.to_owned();
     let client =
         Client::builder().redirect(Policy::none()).retry(reqwest::retry::never()).build().map_err(|_| ERROR)?;
-    Ok(Web { client, token, api: api.into() })
+    Ok(Web { client, token, api: api.into(), rooms: super::channels::memory() })
 }
 
 async fn bounded<T>(task: impl std::future::Future<Output = Result<T, Fault>>) -> Result<T, Fault> {
@@ -255,7 +304,7 @@ async fn bounded<T>(task: impl std::future::Future<Output = Result<T, Fault>>) -
 }
 
 async fn one(api: &str, dir: &Path, call: &Call) -> Result<Value, Fault> {
-    bounded(async { web(api, dir).await?.execute(call, &chrono::Utc::now().to_rfc3339()).await }).await
+    bounded(async { web(api, dir).await?.execute(call, dir, &chrono::Utc::now().to_rfc3339()).await }).await
 }
 
 pub(in crate::adapters) async fn request(
@@ -340,6 +389,16 @@ mod account_tests {
         assert!(combine(vec![]).is_err());
     }
 
+    #[test]
+    fn raw_text_keeps_the_newest_messages_that_fit() {
+        let decode = |raw: &Value| String::from_utf8(STANDARD.decode(raw["bytes_base64"].as_str().unwrap()).unwrap()).unwrap();
+        let empty = web_raw("session_A", &[]);
+        assert_eq!((decode(&empty).as_str(), &empty["complete"]), ("", &json!(false)));
+        assert_eq!(decode(&web_raw("session_A", &[json!({"n":1}), json!({"n":2})])), "{\"n\":1}\n{\"n\":2}");
+        let long = json!("x".repeat(RAW_LIMIT - 10));
+        assert_eq!(decode(&web_raw("session_A", &[json!({"n":1}), long.clone()])), long.to_string());
+    }
+
     fn accounts(root: &Path) -> Vec<PathBuf> {
         ["first", "second"]
             .into_iter()
@@ -365,10 +424,10 @@ mod account_tests {
         let server = std::thread::spawn(move || {
             let (mut stream, _) = socket.accept().unwrap();
             let line = BufReader::new(&stream).lines().map(Result::unwrap).take_while(|s| !s.is_empty()).next();
-            let body = json!({"has_more":false,"data":[
-                {"type":"user","uuid":"u1","message":{"role":"user","content":"найди иголку"}},
-                {"type":"assistant","uuid":"u2","message":{"role":"assistant","content":[
-                    {"type":"tool_use","name":"mcp__hearthbot__post_message","input":{"text":"Готово"}}]}}]})
+            let body = json!({"next_cursor":"","data":[
+                {"sequence_num":"2","payload":{"type":"assistant","uuid":"u2","message":{"role":"assistant","content":[
+                    {"type":"tool_use","name":"mcp__hearthbot__post_message","input":{"text":"Готово"}}]}}},
+                {"sequence_num":"1","payload":{"type":"user","uuid":"u1","message":{"role":"user","content":"найди иголку"}}}]})
             .to_string();
             write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
             line.unwrap()
@@ -380,9 +439,9 @@ mod account_tests {
         let text = String::from_utf8(STANDARD.decode(raw["bytes_base64"].as_str().unwrap_or_default()).unwrap()).unwrap();
         let rows: Vec<Value> = text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
         assert_eq!(rows.iter().map(|r| r["text"].as_str().unwrap()).collect::<Vec<_>>(), ["найди иголку", "Готово"]);
-        assert_eq!(raw["complete"], true);
+        assert_eq!(raw["complete"], false);
         assert_eq!(raw["source"], json!({"kind":"native-api","location":"session_ABC","format":"jsonl"}));
-        assert!(server.join().unwrap().starts_with("GET /v1/sessions/session_ABC/events"));
+        assert!(server.join().unwrap().starts_with("GET /v1/code/sessions/cse_ABC/events"));
     }
 
     /// An interrupt goes once, to the account that owns the session; the
@@ -499,8 +558,7 @@ async fn web_interrupt_posts_once_to_the_selected_session() {
     let profile = Profile::new("claude", &["init", "cancelTurn"]).unwrap().with_local_manifest().with_launcher_caps(&["quotaFallback"]);
     let input = br#"{"jsonrpc":"2.0","id":1,"method":"cancelTurn","params":{"id":"session_ABC"}}"#;
     let (_, Ok(Action::Invoke(call))) = profile.dispatch(Phase::Ready, input) else { panic!() };
-    let client = Client::builder().no_proxy().build().unwrap();
-    let web = Web { client, token: "fixture".into(), api };
-    assert_eq!(web.execute(&call, "now").await.unwrap(), json!({"ok":true}));
+    let web = Web::at(api);
+    assert_eq!(web.execute(&call, Path::new("/account"), "now").await.unwrap(), json!({"ok":true}));
     server.join().unwrap();
 }

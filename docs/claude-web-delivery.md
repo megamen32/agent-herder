@@ -25,3 +25,12 @@ plural setting is unset. An exact session entry in `HERDER_BROWSER_CHAT_CONFIG`,
 or a project route with a previously discovered session binding, may provide a
 browser fallback when the CLI reports `cloud_session_not_found` or
 `cloud_sender_unreachable`. Legacy wildcard browser routes are ignored.
+
+## Каналы, треды и Duet
+
+Инстанс `claude-web` сам регистрирует всё, что есть в подключённых аккаунтах (`HERDER_CLAUDE_WEB_CONFIG_DIRS`); `session_register` нужен только как запасной путь.
+
+- Канал (проект или комната Duet) = сессия `chan_…`. Она переживает смену сессии координатора: чтение берёт ленту канала, `deliver_message` на `claude-web:chan_…` (или на её `session_ref`) уходит в сессию, которая отвечает там сейчас.
+- Тред = его сессия `session_…`; если своей сессии у него нет (так в Duet), то сообщение `cmsg_…`, а отвечает на него сессия канала. Канал записан родителем: `session_list parent=chan_…`.
+- Проекты claude.ai отдаёт списком. Комнаты Duet ни в одном списке не значатся, поэтому ищутся по упоминаниям в известных каналах и запоминаются в `$HOME/claude-channels.json` раннера. Комнату, на которую никто не ссылался, добавляет один `session_register` с её `chan_…`.
+- Список отдаётся из памяти раннера и обновляется в фоне не чаще раза в 90 секунд; новое появляется в следующем `session_list`. Сбой одного аккаунта остальные не задевает.
