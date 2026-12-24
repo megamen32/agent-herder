@@ -85,6 +85,7 @@ fn only_unaddressed_listings_go_to_all() {
         "discover_nodes",
         "discover_projects",
         "discover_models",
+        "extension_list",
         "session_list",
         "worker_list",
         "search_sessions",
@@ -122,6 +123,8 @@ fn resolve_only_one_certain_match() {
 fn models_require_an_owner_but_instance_discovery_does_not() {
     for (tool, args) in [
         ("discover_models", json!({})),
+        ("extension_list", json!({})),
+        ("discover", json!({"action":"extensions"})),
         ("discover", json!({"action":"models"})),
     ] {
         let args = owner_args(tool, args, "b", "n");

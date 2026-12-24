@@ -48,8 +48,8 @@ pub fn owner_args(tool: &str, mut args: Value, instance: &str, node: &str) -> Va
         tool == "session_inventory" || (tool == "sessions" && args["action"] == "inventory");
     if args.is_object()
         && (inventory
-            || tool == "discover_models"
-            || (tool == "discover" && args["action"] == "models"))
+            || matches!(tool, "discover_models" | "extension_list")
+            || (tool == "discover" && matches!(args["action"].as_str(), Some("models" | "extensions"))))
     {
         args["instance_ref"] = json!(instance);
         if inventory && args["node_ref"].is_null() {

@@ -1,4 +1,6 @@
 //! Local ports and AHAP initialize share one adapter manifest.
+#[cfg(test)]
+use crate::domain::extensions::ExtensionCaps;
 use crate::domain::harness_caps::HarnessCaps;
 use serde_json::{Value, json};
 use std::sync::LazyLock;
@@ -11,7 +13,10 @@ pub(crate) fn declarations(name: &str) -> Value {
         DEFAULT => json!({"turnReceipt":true,"scanWorkspaces":true,"exclusiveWriter":true,
             "nativeWorkflowTurns":true,"quotaProvider":"codex"}),
         CREATE_MODEL_OWNER => {
-            json!({"modelAtCreate":true,"noticeHold":true,"callbackAlias":"openchamber","idleContinuation":true})
+            json!({"modelAtCreate":true,"noticeHold":true,"callbackAlias":"openchamber","idleContinuation":true,
+                "extensions":{
+                    "mcp":{"scopes":["global","project"],"transports":["stdio","http"],"actions":["list"]},
+                    "skill":{"scopes":["global","project"],"actions":["list"]}}})
         }
         "claude" => json!({"cloudParentHost":"claude-web"}),
         "chatgpt" => json!({"singleTurn":true,"sendDiagnostics":true,"foreignDraftWarnings":true,"genUiHandoff":true}),
@@ -57,6 +62,14 @@ pub(crate) fn quota_provider(provider: &str) -> bool {
 pub(crate) fn quota_model(model: &str) -> Option<&str> {
     let (provider, id) = model.split_once('/')?;
     quota_provider(provider).then_some(id)
+}
+
+/// The part of a local manifest that callers of a native owner need: what it can attach.
+pub fn local_extensions(name: &str) -> Value {
+    match declarations(name).get("extensions") {
+        Some(block) => json!({"extensions":block}),
+        None => json!({}),
+    }
 }
 
 #[test]
@@ -105,6 +118,10 @@ fn local_port_contracts() {
         assert_eq!(c.foreign_draft_warnings, name == "chatgpt");
         assert_eq!(c.send_diagnostics, name == "chatgpt");
         assert_eq!(c.preclick_diagnostics, name == "zai");
+        assert_eq!(
+            ExtensionCaps::declared(&local_extensions(name)) != ExtensionCaps::default(),
+            name == CREATE_MODEL_OWNER
+        );
         assert_eq!(
             c.cloud_parent_host.as_deref(),
             (name == "claude").then_some("claude-web")

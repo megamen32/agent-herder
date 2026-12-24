@@ -1,4 +1,5 @@
 use super::{PermissionResponse, ServiceTier};
+use crate::domain::extensions::{ExtensionKind, ExtensionScope};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -355,3 +356,8 @@ choices!(ModelSource, "lowercase", Live, Config);
 dto!(ModelEntry {id:String;display_name:String,is_default:bool,hidden:bool});
 dto!(ModelObservation {source:ModelSource,models:Vec<ModelEntry>;});
 dto!(Project {id:String,name:String;chat_count:u64,archived:bool});
+dto!(ListExtensions {;options:ListExtensionsOptions});
+dto!(ListExtensionsOptions {;kind:ExtensionKind,cwd:String});
+// Never headers, environment, command arguments or a full URL: `target` is a program name or an origin.
+dto!(Extension {kind:ExtensionKind,name:String,scope:ExtensionScope,status:String;
+    error:String,transport:String,target:String,source:String,description:String});

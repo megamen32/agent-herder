@@ -127,6 +127,17 @@ impl ApplicationPort for App {
             if let Some(result) = self.models.call(identity, &request, &self.policy).await {
                 return Some(result);
             }
+            if let Some(result) = super::super::owner_policy::extensions::call(
+                identity,
+                &request,
+                &self.policy,
+                self.adapter.capabilities(),
+                super::super::owner_policy::extensions::Source::Ahap(&self.adapter),
+            )
+            .await
+            {
+                return Some(result);
+            }
             if let Some(op) = zcode_queue_request(&request) {
                 return Some(
                     super::super::owner_zcode::call(

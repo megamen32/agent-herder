@@ -103,6 +103,12 @@ fn validate_results_and_retry_fences() {
             json!({"ok":1}),
         ),
         ("listModels", json!({}), json!(["m"]), json!([1])),
+        (
+            "listExtensions",
+            json!({"options":{"kind":"mcp","cwd":"/tmp/project"}}),
+            json!([{"kind":"mcp","name":"m","scope":"project","status":"connected"}]),
+            json!([{"kind":"mcp","name":"m"}]),
+        ),
     ] {
         let call = Profile::new("x", &[method])
             .unwrap()
@@ -113,7 +119,7 @@ fn validate_results_and_retry_fences() {
         assert_eq!(call.finish(Err(UNKNOWN)).unwrap_err().code, -32603);
         assert_eq!(
             call.retry_allowed(1, true, true),
-            matches!(method, "getSession" | "listModels")
+            matches!(method, "getSession" | "listModels" | "listExtensions")
         );
         assert!(!call.retry_allowed(0, true, true));
         assert!(!call.retry_allowed(1, false, true));

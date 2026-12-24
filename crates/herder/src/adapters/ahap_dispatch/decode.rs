@@ -1,4 +1,8 @@
 use super::*;
+use crate::{
+    adapters::ahap_contract::{Extension, ListExtensionsOptions},
+    domain::extensions::valid_project,
+};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::de::DeserializeOwned;
 
@@ -28,7 +32,7 @@ pub(super) fn params(method: &str, mut v: Value, browser: bool) -> Result<Params
         | "subscribeEvents"
         | "pollEvents"
         | "listProjects" => ("", ""),
-        "listSessions" => ("", "options"),
+        "listSessions" | "listExtensions" => ("", "options"),
         "validateTurnModel" => ("model", ""),
         "findNamedSessions" => ("name cwd", ""),
         "getSession" => ("id", "options"),
@@ -68,6 +72,11 @@ pub(super) fn params(method: &str, mut v: Value, browser: bool) -> Result<Params
                 .is_none_or(|x| matches!(x.as_u64(), Some(1..=9007199254740991)))
                 && o.get("cwd")
                     .is_none_or(|x| x.as_str().is_some_and(|s| s.starts_with('/')))
+        }
+        "listExtensions" => {
+            typed::<Option<ListExtensionsOptions>>(o)
+                && o.get("cwd")
+                    .is_none_or(|x| x.as_str().is_some_and(valid_project))
         }
         "createSession" | "createSessionWithOptions" => {
             exact(&o["name"]) && o["cwd"].as_str().is_some_and(|s| s.starts_with('/'))
@@ -113,6 +122,7 @@ pub(super) fn result(call: &Call, mut v: Value) -> Result<Value, Fault> {
         "isReady" => v.is_boolean(),
         "getExecutionProfile" => v.is_object() && typed::<BTreeMap<String, String>>(&v),
         "listModels" => typed::<Vec<String>>(&v),
+        "listExtensions" => typed::<Vec<Extension>>(&v),
         "pollEvents" => v.is_object() && typed::<EventBatch>(&v),
         "getTranscript" | "getCoordinationActiveTurnId" => v.is_null() || v.is_string(),
         "listSessions" | "listActiveSessions" | "findNamedSessions" | "listProjects" => {
