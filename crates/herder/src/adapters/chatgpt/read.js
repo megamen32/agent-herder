@@ -72,10 +72,17 @@ async function readChatGpt(request, {list, activity, conversation, newestFirst, 
   // older entry would otherwise consume the budget before reaching them.
   const older = [];
   let count = 0, traversed = 0;
+  // A turn with tools has final messages with `end_turn: true` BEFORE its tool calls (live 24.12, the answer of the first
+  // step). A tool call or its result after such a message in the same turn means the turn goes on: its `end_turn` is not the end.
+  let toolsAfter = false;
   for (const m of data ? newestFirst(data) : []) {
     traversed++;
     const role = m?.author?.role;
-    if (!publicMessage(m)) continue;
+    if (role === 'user') toolsAfter = false;
+    if (!publicMessage(m)) {
+      if (role === 'tool' || (role === 'assistant' && typeof m?.recipient === 'string' && m.recipient !== 'all')) toolsAfter = true;
+      continue;
+    }
     const raw = messageText(m);
     const text = typeof raw === 'string' ? raw.trim() : '';
     const attachments = filesOf(m).map(({id, name, mime_type, image}) => ({id, name, mime_type, ...(image && {image})}));
@@ -84,7 +91,7 @@ async function readChatGpt(request, {list, activity, conversation, newestFirst, 
       model: typeof m.metadata?.model_slug === 'string' ? m.metadata.model_slug : null};
     if (typeof m.channel === 'string') message.phase = m.channel;
     if (typeof m.status === 'string') message.completionStatus = m.status;
-    if (typeof m.end_turn === 'boolean') message.endTurn = m.end_turn;
+    if (typeof m.end_turn === 'boolean') message.endTurn = m.end_turn && !(toolsAfter && role === 'assistant');
     const size = message.text.length > budget ? budget + 1 : bytes.encode(JSON.stringify(message)).length + 1;
     const item = {message, size, order: count++};
     if (!latestRoles.has(role)) {

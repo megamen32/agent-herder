@@ -32,7 +32,10 @@ pub(crate) fn complete(items: Vec<Value>, chat: &str) -> Vec<Value> {
 /// Pure: the end goes last, but only after the turn it was read for: a newer turn, or the script's own `done`, wins.
 fn with_end(mut items: Vec<Value>, chat: &str, end: &End) -> Vec<Value> {
     let last = items.iter().rev().find(|event| matches!(event["name"].as_str(), Some("conversation" | "done")) && event["data"]["conversationId"] == chat);
-    if last.is_some_and(|event| event["name"] == "conversation" && event["ts"].as_u64() == Some(end.turn_at)) {
+    // The turn went on after the read (new answers, a prompt, an end of the stream): the proof no longer stands.
+    let went_on = items.iter().any(|event| event["data"]["conversationId"] == chat && event["ts"].as_u64().is_some_and(|ts| ts > end.at)
+        && matches!(event["name"].as_str(), Some("answer" | "prompt" | "silent" | "stream_end" | "stream_error")));
+    if !went_on && last.is_some_and(|event| event["name"] == "conversation" && event["ts"].as_u64() == Some(end.turn_at)) {
         items.push(json!({"name": "done", "ts": end.at, "data": {"conversationId": chat, "reason": "page_read", "currentMessageId": end.answer}}));
     }
     items
@@ -53,6 +56,8 @@ mod tests {
             ("the lost end", vec![event("conversation", CHAT, 10), event("prompt", CHAT, 11)], true),
             ("a newer turn", vec![event("conversation", CHAT, 10), event("conversation", CHAT, 95)], false),
             ("the script said it after all", vec![event("conversation", CHAT, 10), event("done", CHAT, 20)], false),
+            ("the turn went on after the read", vec![event("conversation", CHAT, 10), event("answer", CHAT, 120)], false),
+            ("an answer of the turn from before the read", vec![event("conversation", CHAT, 10), event("answer", CHAT, 50)], true),
             ("another chat", vec![event("conversation", OTHER, 10)], false),
             ("no events left", vec![], false),
         ] {
