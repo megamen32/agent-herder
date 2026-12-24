@@ -72,6 +72,12 @@ pub fn answer_of(received: Option<&CallToolResult>) -> Value {
 /// The answers that settle a delivery as refused; every other error leaves its outcome open.
 const REFUSALS: [&str; 3] = ["adapter_refused", "delivery_refused", "delivery_blocked"];
 
+/// Pure: `code: reason` of an error answer that settles the delivery as refused with nothing sent, else None.
+pub fn refusal(content: &Value) -> Option<String> {
+    let code = content["code"].as_str().filter(|code| content["effect"] == "none" && REFUSALS.contains(code))?;
+    Some(content["reason"].as_str().map_or_else(|| code.to_owned(), |reason| format!("{code}: {reason}")))
+}
+
 /// Pure: the outcome of one deliver call as the step reports it. An error answer is never a receipt. A
 /// refusal of this delivery reached nothing and spends its key (`NOT_SENT`: sent again under a new one). After any other
 /// answer the step is handed out again with the same key: a busy or timed-out call has no effect of its own, but an
@@ -81,11 +87,11 @@ pub fn deliver_outcome(received: Option<&CallToolResult>) -> Result<Option<Strin
         None => Err("session deliver unavailable: no port".into()),
         Some(result) if result.is_error == Some(true) => {
             let content = result.structured_content.clone().unwrap_or_default();
+            if let Some(refusal) = refusal(&content) {
+                return Err(format!("{NOT_SENT}{refusal}; sent again on the next minute"));
+            }
             let code = content["code"].as_str().unwrap_or("refused");
             let reason = content["reason"].as_str().map(|reason| format!(": {reason}")).unwrap_or_default();
-            if content["effect"] == "none" && REFUSALS.contains(&code) {
-                return Err(format!("{NOT_SENT}{code}{reason}; sent again on the next minute"));
-            }
             Err(format!("session deliver not confirmed ({code}{reason}); repeated with the same key"))
         }
         Some(result) => Ok(result.structured_content.as_ref().and_then(session_source::receipt_of)),

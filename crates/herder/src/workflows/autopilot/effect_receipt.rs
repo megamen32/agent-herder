@@ -3,7 +3,7 @@
 //! confirmed stop or callback leaves its owed list. A reply without an id is no receipt, so its
 //! intent stays pending. Every function is pure.
 use super::{
-    ChatRecord, executor::{Step, send_key}, stop_receipt,
+    ChatRecord, executor::{Step, next_send_key, send_key}, stop_receipt,
     tick::{Effect, Intent},
 };
 
@@ -39,7 +39,7 @@ pub fn confirmed(steps: &[Step], outcomes: &[Result<Option<String>, String>]) ->
                     confirmed.deliveries.push((key.clone(), id));
                 }
             }
-            (Step::Deliver { key, .. } | Step::Notify { key, .. }, Err(error)) if error.starts_with(NOT_SENT) => {
+            (Step::Deliver { key, .. } | Step::Notify { key, .. } | Step::Callback { key, .. }, Err(error)) if error.starts_with(NOT_SENT) => {
                 confirmed.not_sent.push(key.clone());
             }
             _ => {}
@@ -65,11 +65,31 @@ pub fn record(chat: &ChatRecord, confirmed: &Confirmed) -> Option<ChatRecord> {
     let delivered = settle_deliveries(&mut next, confirmed);
     let before = next.runtime.callbacks.len();
     next.runtime.callbacks.retain(|intent| !confirmed.callbacks.contains(&intent.key));
-    if !(stopped || delivered || before != next.runtime.callbacks.len()) {
+    let moved = move_refused_callbacks(&mut next.runtime.callbacks, &confirmed.not_sent);
+    if !(stopped || delivered || moved || before != next.runtime.callbacks.len()) {
         return None;
     }
     next.version += 1;
     Some(next)
+}
+
+/// Refusals of one callback that give its handout back. They come once a minute, so a parent chat with no
+/// free tab is waited for about an hour before the handout limit counts.
+const FREE_REFUSALS: u32 = 60;
+
+/// Pure: a callback that provably reached nothing goes out next under a new key, because a refused key is
+/// answered with the same refusal. True when a callback moved.
+fn move_refused_callbacks(callbacks: &mut [Intent], not_sent: &[String]) -> bool {
+    let mut moved = false;
+    for intent in callbacks.iter_mut().filter(|intent| not_sent.contains(&intent.key)) {
+        let (key, refusals) = next_send_key(&intent.key);
+        intent.key = key;
+        if refusals <= FREE_REFUSALS {
+            intent.attempts = intent.attempts.saturating_sub(1);
+        }
+        moved = true;
+    }
+    moved
 }
 
 fn settle_deliveries(chat: &mut ChatRecord, confirmed: &Confirmed) -> bool {
@@ -174,6 +194,27 @@ mod tests {
         assert_eq!(record(&once, &refused), None);
         let sent = record(&once, &confirm(&[], &[], &[("d:attempt:2", "m1")])).expect("the second key was taken");
         assert_eq!(sent.runtime.pending[0].receipt.as_deref(), Some("m1"));
+    }
+
+    #[test]
+    fn autopilot_effect_receipt_refused_callback_moves_to_the_next_key() {
+        let step = Step::Callback { key: "c".into(), thread: "t".into(), text: "end".into() };
+        let refused = confirmed(std::slice::from_ref(&step), &[Err(format!("{NOT_SENT}no tab"))]);
+        assert_eq!(refused.not_sent, vec!["c".to_owned()]);
+        assert_eq!(confirmed(&[step], &[Err("outcome unknown".into())]), Confirmed::default());
+        // (key and handouts stored, key and handouts after the refusal of that key)
+        let cases = [
+            (("c", 1), ("c:attempt:2", 0)),
+            (("c:attempt:60", 1), ("c:attempt:61", 0)),
+            (("c:attempt:61", 1), ("c:attempt:62", 1)),
+        ];
+        for ((key, attempts), (next_key, left)) in cases {
+            let owed = chat(vec![], vec![Intent { attempts, ..callback(key) }], false);
+            let refused = Confirmed { not_sent: vec![key.into()], ..Confirmed::default() };
+            let next = record(&owed, &refused).expect("the refusal is recorded");
+            assert_eq!((next.runtime.callbacks[0].key.as_str(), next.runtime.callbacks[0].attempts), (next_key, left));
+            assert_eq!(record(&next, &refused), None, "a spent key changes nothing");
+        }
     }
 
     #[test]

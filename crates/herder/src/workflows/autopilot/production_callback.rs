@@ -2,7 +2,7 @@
 //! a herder session through a deliver call, with the same catalog request and `callback:<sha256>` key that
 //! `McpTaskServer::callback_deliver` builds. The key is the pause episode key, so a retry of
 //! the same episode is the same delivery.
-use super::session_source::native_callback;
+use super::{effect_receipt::NOT_SENT, session_edge::refusal, session_source::native_callback};
 use crate::mcp::{catalog, transport::ApplicationPort};
 use crate::workflows::remote_poll::delivery_may_have_landed;
 use rmcp::model::CallToolResult;
@@ -32,13 +32,17 @@ pub fn callback_request(thread: &str, key: &str, message: &str) -> catalog::Requ
     })
 }
 
-/// Pure: the outcome of one deliver call. A reply that may have landed is never reported as sent.
-pub fn outcome(received: Option<&CallToolResult>) -> Result<(), &'static str> {
+/// Pure: the outcome of one deliver call. A reply that may have landed is never reported as sent. A refusal of
+/// this delivery (`NOT_SENT`) spends its key: the report goes again under the next one.
+pub fn outcome(received: Option<&CallToolResult>) -> Result<(), String> {
     match received {
-        None => Err(UNREACHABLE),
+        None => Err(UNREACHABLE.to_owned()),
         Some(result) if result.is_error != Some(true) => Ok(()),
-        Some(result) if delivery_may_have_landed(result) => Err(UNKNOWN),
-        Some(_) => Err(REFUSED),
+        Some(result) if delivery_may_have_landed(result) => Err(UNKNOWN.to_owned()),
+        Some(result) => Err(result.structured_content.as_ref().and_then(refusal).map_or_else(
+            || REFUSED.to_owned(),
+            |refusal| format!("{NOT_SENT}callback refused by the parent thread ({refusal}); sent again on the next minute"),
+        )),
     }
 }
 
@@ -54,7 +58,7 @@ pub async fn deliver(
         return sender.send(thread, text, key).map(|_| ()).map_err(|error| format!("callback not confirmed: {error}"));
     }
     let received = port.call(&host.identity, callback_request(thread, key, text)).await;
-    outcome(received.as_ref()).map_err(str::to_owned)
+    outcome(received.as_ref())
 }
 
 #[cfg(test)]
@@ -122,7 +126,10 @@ mod tests {
             ("may have landed", Some(&maybe), Err(UNKNOWN)),
         ];
         for (name, received, expected) in cases {
-            assert_eq!(outcome(received), expected, "{name}");
+            assert_eq!(outcome(received), expected.map_err(str::to_owned), "{name}");
         }
+        let full = CallToolResult::structured_error(json!({"code": "adapter_refused", "effect": "none", "reason": "browser_tab_capacity"}));
+        let error = outcome(Some(&full)).unwrap_err();
+        assert!(error.starts_with(NOT_SENT) && error.contains("adapter_refused: browser_tab_capacity"), "{error}");
     }
 }

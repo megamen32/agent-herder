@@ -68,6 +68,15 @@ pub fn send_key(key: &str, refused: u32) -> String {
     ask_run::run_key(key, refused.saturating_add(1))
 }
 
+/// Pure: the key that follows a refused `key`, and how many refusals that makes. The key itself carries the count.
+pub fn next_send_key(key: &str) -> (String, u32) {
+    let (base, attempt) = key
+        .rsplit_once(":attempt:")
+        .and_then(|(base, attempt)| Some((base, attempt.parse::<u32>().ok()?)))
+        .unwrap_or((key, 1));
+    (send_key(base, attempt), attempt)
+}
+
 fn enqueue(intent: &Intent, session: &str, role: Role, prompt: &str) -> Step {
     Step::Enqueue(Ask {
         key: intent.key.clone(),
@@ -134,6 +143,14 @@ mod tests {
         ];
         for (effect, expected) in cases {
             assert_eq!(step(&intent("k", effect)), expected);
+        }
+    }
+
+    #[test]
+    fn autopilot_next_send_key_table() {
+        let cases = [("k", ("k:attempt:2", 1)), ("k:attempt:2", ("k:attempt:3", 2)), ("k:attempt:x", ("k:attempt:x:attempt:2", 1))];
+        for (key, (next, refusals)) in cases {
+            assert_eq!(next_send_key(key), (next.to_owned(), refusals), "{key}");
         }
     }
 

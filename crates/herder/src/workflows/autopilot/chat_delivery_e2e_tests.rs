@@ -217,3 +217,40 @@ fn the_report_of_a_finished_chat_reaches_its_thread_once() {
             .all(|(to, text)| to == thread && text == "ГОТОВО"));
     }
 }
+
+/// The report of a finished run to a herder session.
+fn owed_report() -> Intent {
+    let effect = Effect::CallbackFinish { run_key: "run-a".into(), thread: "session:parent".into(), text: "Автопилот закончил".into() };
+    Intent { key: "run-a:finish".into(), effect, receipt: None, attempts: 0 }
+}
+
+#[test]
+fn a_report_refused_before_the_send_is_sent_again_under_a_new_key_until_the_parent_takes_it() {
+    // A full browser refuses the parent chat for longer than the ten handouts of a callback.
+    let refused = 12;
+    let directory = tempfile::tempdir().unwrap();
+    let answers = (0..refused).map(|_| Answer::Refused).chain([Answer::Sent]).collect();
+    let owner = Arc::new(Owner { answers: Mutex::new(answers), ..Owner::default() });
+    let app = application_owing(directory.path(), &owner, Some(owed_report()), &Arc::default());
+    for step in 1..=refused + 3 {
+        minute(&app, step);
+    }
+    let calls = owner.calls.lock().unwrap().clone();
+    assert_eq!(calls.len() as u64, refused + 1, "one report lands, nothing follows it: {calls:?}");
+    let keys: std::collections::BTreeSet<&String> = calls.iter().map(|(_, key, _)| key).collect();
+    assert_eq!(keys.len(), calls.len(), "a refused key is never used again: {keys:?}");
+    assert!(record(&app).runtime.callbacks.is_empty());
+}
+
+#[test]
+fn a_report_with_an_unknown_outcome_keeps_its_key() {
+    let directory = tempfile::tempdir().unwrap();
+    let owner = Arc::new(Owner { answers: Mutex::new([Answer::Unknown, Answer::Busy, Answer::Sent].into()), ..Owner::default() });
+    let app = application_owing(directory.path(), &owner, Some(owed_report()), &Arc::default());
+    for step in 1..=4 {
+        minute(&app, step);
+    }
+    let calls = owner.calls.lock().unwrap().clone();
+    let keys: std::collections::BTreeSet<&String> = calls.iter().map(|(_, key, _)| key).collect();
+    assert_eq!((calls.len(), keys.len()), (3, 1), "{calls:?}");
+}
