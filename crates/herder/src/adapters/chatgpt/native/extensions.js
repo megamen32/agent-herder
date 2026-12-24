@@ -19,6 +19,11 @@ async function chatGptExtensions(request, {fail, visible}) {
       element.dispatchEvent(new Kind(type, {bubbles: true, cancelable: true, button: 0, pointerType: 'mouse'}));
     }
   };
+  const set = (element, value) => {
+    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(element), 'value').set.call(element, value);
+    element.dispatchEvent(new Event('input', {bubbles: true}));
+    element.dispatchEvent(new Event('change', {bubbles: true}));
+  };
   const dialog = () => shown(document, '[role="dialog"]').at(-1);
   const missing = name => ({missing: name});
 
@@ -42,7 +47,6 @@ async function chatGptExtensions(request, {fail, visible}) {
           const body = await response.clone().json().catch(() => null);
           const detail = body?.detail?.message ?? body?.detail ?? body?.error?.message;
           state.seen[name] = {ok: response.ok, status: response.status, id: body?.connector?.id ?? null,
-            oauth: !!body?.oauth_config?.authorization_url,
             error: response.ok || typeof detail !== 'string' ? null : detail.slice(0, 300)};
         }).catch(() => { state.seen[name] = {ok: false, status: 0}; });
       } catch { /* Observation must not disturb the page. */ }
@@ -116,6 +120,8 @@ async function chatGptExtensions(request, {fail, visible}) {
     return {pressed: true, answer: seen().deleted ?? null, left: location.pathname === '/plugins'};
   }
 
+  const authentication = form => shown(form, 'select')
+    .find(select => ['OAUTH', 'NONE'].every(value => Array.from(select.options).some(option => option.value === value)));
   if (request.op === 'extForm') {
     if (location.pathname !== '/plugins') fail('identity');
     observe();
@@ -129,37 +135,37 @@ async function chatGptExtensions(request, {fail, visible}) {
     if (!box) return missing('mcp_form');
     const form = box.querySelector('form'), url = form.querySelector('input[type="url"]');
     const name = shown(form, 'input[required]').find(input => input !== url && ['text', ''].includes(input.type));
-    const auth = shown(form, 'select').find(select => ['OAUTH', 'NONE'].every(value => Array.from(select.options).some(option => option.value === value)));
+    const auth = authentication(form);
     const submit = form.querySelector('button[type="submit"]'), risk = shown(form, 'button[role="checkbox"]');
     if (!name) return missing('name_field');
     if (!auth) return missing('authentication_field');
     if (!submit) return missing('submit_button');
     if (risk.length !== 1) return missing('risk_checkbox');
-    const set = (element, value) => {
-      Object.getOwnPropertyDescriptor(Object.getPrototypeOf(element), 'value').set.call(element, value);
-      element.dispatchEvent(new Event('input', {bubbles: true}));
-      element.dispatchEvent(new Event('change', {bubbles: true}));
-    };
     set(name, request.name);
     set(url, request.url);
     if (risk[0].getAttribute('aria-checked') !== 'true') risk[0].click();
-    // The server says whether it wants a login: the page looks for its OAuth settings itself.
-    let chosen = 'OAUTH';
-    set(auth, chosen);
-    await until(() => enabled(submit) || (seen().discovered && !seen().discovered.oauth), 15000);
-    if (!enabled(submit)) {
-      chosen = 'NONE';
-      set(auth, chosen);
-      await until(() => enabled(submit), 5000);
-    }
-    return {ready: !!enabled(submit), auth: chosen, name: name.value, url: url.value, discovered: seen().discovered ?? null};
+    set(auth, 'OAUTH');
+    await until(() => enabled(submit), 5000);
+    return {ready: !!enabled(submit), name: name.value, url: url.value};
   }
   if (request.op === 'extCreate') {
-    const submit = dialog()?.querySelector('form button[type="submit"]');
-    if (!enabled(submit)) return missing('submit_button');
-    submit.click();
-    const answer = await until(() => seen().created, request.waitMs);
-    if (!answer?.ok) return {pressed: true, answer};
+    const submit = () => dialog()?.querySelector('form button[type="submit"]');
+    const auth = authentication(dialog()?.querySelector('form'));
+    if (!enabled(submit()) || !auth) return missing('submit_button');
+    // On submit the page asks the server for its OAuth settings first. A server without OAuth (404) leaves the form
+    // as it was, with nothing created, and is submitted once more as one that needs no login.
+    submit().click();
+    const refused = () => seen().discovered && !seen().discovered.ok;
+    await until(() => seen().created || refused(), request.waitMs);
+    if (!seen().created && refused()) {
+      if (seen().discovered.status !== 404) return {pressed: true, answer: seen().discovered};
+      set(auth, 'NONE');
+      if (!await until(() => enabled(submit()), 5000)) return {pressed: true, answer: seen().discovered};
+      submit().click();
+      await until(() => seen().created, request.waitMs);
+    }
+    const answer = seen().created;
+    if (!answer?.ok) return {pressed: true, answer: answer ?? null};
     return {pressed: true, answer, connect: !!await until(() => dialog() && connecting(), 15000)};
   }
   if (request.op === 'extConnect') {

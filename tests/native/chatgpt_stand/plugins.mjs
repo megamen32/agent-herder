@@ -1,6 +1,6 @@
 // The Plugins pages of the fake chatgpt.com, as recorded on the live site on 24.12: the list and the app page keep
 // their data in the page's query cache, the menus open on pointerdown, and the "custom MCP server" form asks the site
-// for the OAuth settings of the address, creates the app, then connects it (at once, or through the server's login page).
+// for the OAuth settings of the address when it is submitted, creates the app, then connects it (at once, or through the server's login page).
 // Servers: https://open.fixture/… needs no login, https://login.fixture/… asks for the password "fixture-password",
 // https://bad.fixture/… is refused by the site.
 import { randomBytes } from "node:crypto";
@@ -39,16 +39,16 @@ function pageMain(account, plugins, app, oauth) {
   const plus = el("button", { type: "button", "aria-haspopup": "menu", "aria-label": "Add" }, "+");
   menu(plus, [["Create plugin"], ["Upload plugin archive"], ["Add custom MCP server", form]]); setTimeout(() => main.append(plus), 500);
   function form() {
-    let settings = null, oauthReady = false;
+    let settings = null;
     const name = el("input", { required: "", type: "text" }), url = el("input", { required: "", type: "url", "aria-label": "Server URL" });
     const auth = el("select", { "aria-label": "Authentication" }, ...["OAUTH", "NONE", "MIXED"].map(value => el("option", { value }, value)));
     const risk = el("button", { type: "button", role: "checkbox", "aria-checked": "false", onclick: () => { risk.setAttribute("aria-checked", String(risk.getAttribute("aria-checked") !== "true")); check(); } }, "✓");
     const submit = el("button", { type: "submit" }, "Create as a plugin");
-    const check = () => { submit.disabled = !(name.value && url.checkValidity() && risk.getAttribute("aria-checked") === "true" && (auth.value === "NONE" || oauthReady)); };
-    let last; const discover = () => { check(); const key = auth.value + url.value; if (auth.value !== "OAUTH" || !url.value || key === last) return; last = key; oauthReady = false; check();
-      setTimeout(async () => { settings = (await api("/aip/connectors/mcp/oauth_config", "POST", { mcp_url: url.value })).oauth_config ?? null; oauthReady = !!settings; check(); }, 200); };
-    name.oninput = check; url.oninput = discover; auth.onchange = discover;
+    const check = () => { submit.disabled = !(name.value && url.checkValidity() && risk.getAttribute("aria-checked") === "true"); };
+    name.oninput = check; url.oninput = check;
     const box = el("form", { onsubmit: async event => { event.preventDefault(); submit.disabled = true;
+      // The site asks the server about OAuth only now; without an answer nothing is created and the form stays.
+      settings = null; if (auth.value === "OAUTH") { settings = (await api("/aip/connectors/mcp/oauth_config", "POST", { mcp_url: url.value })).oauth_config ?? null; if (!settings) { box.append(el("p", {}, "Couldn't discover OAuth settings.")); check(); return; } }
       const answer = await api("/aip/connectors/mcp", "POST", { name: name.value, description: "", mcp_url: url.value, auth_request: { supported_auth: [settings ?? { type: "NONE" }] } });
       if (!answer.connector) { box.append(el("p", {}, answer.detail)); return; }
       dialog(el("h2", {}, "Connect app"), el("p", {}, "Loading connection details…")); await wait(600); ask(answer.connector.id, answer.connector.name, !!settings); } },
@@ -83,7 +83,10 @@ export async function servePlugins(q, s, { account, user, log }) {
     const id = at.searchParams.get("state"); apps.get(id).link = "ACTIVE"; log("linked", { name: apps.get(id).name });
     return s.writeHead(302, { location: "/plugins/plugin_" + id }).end(), true;
   }
-  if (p === "/backend-api/aip/connectors/mcp/oauth_config") return json({ oauth_config: (await body(q)).includes(LOGIN) ? { type: "OAUTH", authorization_url: LOGIN + "/oauth/authorize" } : null }), true;
+  if (p === "/backend-api/aip/connectors/mcp/oauth_config") {
+    if (!(await body(q)).includes(LOGIN)) return json({ detail: "The MCP server does not implement OAuth" }, 404), true;
+    return json({ oauth_config: { type: "OAUTH", authorization_url: LOGIN + "/oauth/authorize" } }), true;
+  }
   if (p === "/backend-api/aip/connectors/mcp") {
     const asked = JSON.parse(await body(q)); log("create", { name: asked.name, url: asked.mcp_url });
     if (asked.mcp_url.startsWith(BAD)) return json({ detail: "The server is not safe" }, 400), true;
