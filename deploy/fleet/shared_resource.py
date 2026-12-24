@@ -32,21 +32,19 @@ def request(action: str, unit: str, *, pid: int, host: str, now: int, purpose: s
             "info": {"purpose": purpose, "host": host, "pid": pid}}
 
 
-def warning(unit: str, answer: dict | None) -> str | None:
-    """Pure: one line when somebody else holds the resource or it could not be asked."""
+def warning(unit: str, answer: object) -> str | None:
+    """Pure: herder-http words the advice; here only "taken", "unknown" or silence. Accepts any JSON."""
     name = resource_for(unit)
     if not isinstance(answer, dict) or answer.get("error") or answer.get("lease"):
         return f"{name}: occupancy unknown, going on without it"
-    holder = answer.get("held_by") or answer.get("holder")
-    if not isinstance(holder, dict):
-        return None
-    purpose = (holder.get("holder_info") or {}).get("purpose") or "no reason given"
-    expires = holder.get("expires_at")
-    until = time.strftime("%H:%M UTC", time.gmtime(expires)) if isinstance(expires, (int, float)) else "?"
-    return f"{name} is taken by {holder.get('session_id')} until {until} ({purpose}); this does not stop the rollout"
+    if isinstance(answer.get("advice"), str):
+        return answer["advice"]
+    if answer.get("held_by") or answer.get("holder"):
+        return f"{name} is taken; this does not stop the rollout"
+    return None
 
 
-def ask(binary: Path, body: dict) -> dict | None:
+def ask(binary: Path, body: dict) -> object:
     try:
         done = subprocess.run([str(binary), "--named-lease"], input=json.dumps(body), text=True,
                               capture_output=True, timeout=TIMEOUT_S)

@@ -11,10 +11,13 @@ use std::time::Duration;
 /// A stuck mailbox must not hold the caller longer than this.
 const PATIENCE: Duration = Duration::from_secs(2);
 
-fn post(store: &ChannelStore, letter: Value) -> Value {
-    let sent = mailbox::Context::now("resource".into())
-        .map_err(|error| error.to_string())
-        .and_then(|ctx| mailbox::call(store, "mailbox_post", letter, &ctx).map_err(str::to_owned));
+fn post(store: &ChannelStore, letter: Value) -> Result<Value, String> {
+    let ctx = mailbox::Context::now("resource".into()).map_err(|error| error.to_string())?;
+    mailbox::call(store, "mailbox_post", letter, &ctx).map_err(str::to_owned)
+}
+
+/// Pure: what the caller is told about the letter.
+fn outcome(sent: Result<Value, String>) -> Value {
     match sent {
         Ok(sent) => json!({"topic": lease_queue::TOPIC, "seq": sent["post"]["seq"]}),
         // The same lease was announced before with another expiry.
@@ -31,7 +34,7 @@ pub fn announce(store: Option<ChannelStore>, resource: &str, mut answer: Value) 
     if let (Some(store), Some(letter)) = (store, lease_queue::letter(resource, &answer)) {
         let (done, result) = std::sync::mpsc::channel();
         std::thread::spawn(move || done.send(post(&store, letter)));
-        answer["letter"] = result.recv_timeout(PATIENCE).unwrap_or_else(|_| json!({"unsent": "mailbox_slow"}));
+        answer["letter"] = outcome(result.recv_timeout(PATIENCE).unwrap_or_else(|_| Err("mailbox_slow".into())));
     }
     answer
 }
@@ -39,8 +42,8 @@ pub fn announce(store: Option<ChannelStore>, resource: &str, mut answer: Value) 
 /// One lease request from a script on this host; works while herder is down.
 pub fn named_lease(request: lease_queue::CompatibilityRequest) -> Value {
     let (resource, tell) = (request.resource().to_owned(), request.announce);
-    let answer = lease_queue::compatibility(request);
-    if tell { announce(ChannelStore::from_env(), &resource, answer) } else { answer }
+    let store = if tell { ChannelStore::from_env() } else { None };
+    announce(store, &resource, lease_queue::compatibility(request))
 }
 
 #[cfg(test)]
@@ -74,6 +77,17 @@ mod tests {
         assert_eq!(listed["queue"][0]["session_id"], "b");
         assert!(lease_queue::peek(&leases, "chrome-maha", 5000).is_none(), "expired leases are not listed");
         assert!(lease_queue::peek(&leases, "phone", 302).is_none());
+    }
+
+    #[test]
+    fn the_fate_of_a_letter_is_named() {
+        for (sent, told) in [
+            (Ok(json!({"post": {"seq": 7}})), json!({"topic": "agents", "seq": 7})),
+            (Err("idempotency_conflict".into()), json!({"topic": "agents", "already": true})),
+            (Err("mailbox_slow".into()), json!({"unsent": "mailbox_slow"})),
+        ] {
+            assert_eq!(outcome(sent), told);
+        }
     }
 
     #[test]

@@ -15,6 +15,7 @@ s = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(s)
 UNIT = "agent-herder.service"
 HOLDER = {"session_id": "claude-autopilot", "expires_at": 1798117800, "holder_info": {"purpose": "live run"}}
+ADVICE = "herder-restart is taken by claude-autopilot until 16:10"
 
 
 class Decisions(unittest.TestCase):
@@ -30,10 +31,10 @@ class Decisions(unittest.TestCase):
     def test_warnings(self):
         self.assertIsNone(s.warning(UNIT, {"status": "granted", "session_id": "me"}))
         self.assertIsNone(s.warning(UNIT, {"holder": None, "queue": []}))
+        self.assertEqual(s.warning(UNIT, {"status": "queued", "held_by": HOLDER, "advice": ADVICE}), ADVICE)
+        # A binary from before the advice existed, in a rollback.
         for answer in ({"status": "queued", "held_by": HOLDER}, {"holder": HOLDER, "queue": []}):
-            line = s.warning(UNIT, answer)
-            self.assertIn("claude-autopilot until 13:10 UTC (live run)", line)
-            self.assertIn("does not stop", line)
+            self.assertIn("does not stop", s.warning(UNIT, answer))
         for broken in (None, [], {"error": "invalid_request"}, {"lease": "unavailable_proceeding"}):
             self.assertIn("going on", s.warning(UNIT, broken))
 
@@ -63,9 +64,11 @@ class Rollout(unittest.TestCase):
             return seen.getvalue()
 
     def test_the_rollout_runs_whatever_the_resource_says(self):
-        held = "echo '" + json.dumps({"status": "queued", "held_by": HOLDER, "holder": HOLDER}) + "'"
+        held = "echo '" + json.dumps({"status": "queued", "held_by": HOLDER, "advice": ADVICE}) + "'"
         for name, script, said in (("taken", held, "claude-autopilot"), ("no binary", None, "unknown"),
                                    ("old binary", "exit 1", "unknown"), ("garbage", "echo nonsense", "unknown"),
+                                   ("endless ttl", held.replace("1798117800", "18446744073709551615").replace("advice", "x"), "taken"),
+                                   ("odd holder", """echo '{"status":"queued","advice":["x"],"held_by":{"holder_info":"x","expires_at":"x"}}'""", "taken"),
                                    ("broken files", "echo '{\"lease\":\"unavailable_proceeding\"}'", "unknown")):
             with self.subTest(name):
                 ran = []

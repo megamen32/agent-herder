@@ -24,10 +24,10 @@ fn purpose(view: &Value) -> Option<&str> {
     view["holder_info"]["purpose"].as_str().map(str::trim).filter(|p| !p.is_empty())
 }
 
-/// For a caller whose request was queued: who holds the resource, until when,
+/// For a caller whose request was queued, or who asked for the status: who holds the resource, until when,
 /// and that going ahead is allowed.
 pub fn advice(resource: &str, answer: &Value) -> Option<String> {
-    let holder = answer["held_by"].as_object().map(|_| &answer["held_by"])?;
+    let holder = [&answer["held_by"], &answer["holder"]].into_iter().find(|h| h.is_object())?;
     let reason = purpose(holder).map(|p| format!(" ({p})")).unwrap_or_default();
     Some(format!(
         "{resource} is taken by {} until {}{reason}. This is a warning, not a lock: \
@@ -69,6 +69,9 @@ mod tests {
         assert!(text.contains("chrome-maha is taken by claude-autopilot until 16:10 МСК 24.12 (live run)"), "{text}");
         assert!(text.contains("not a lock") && text.contains("go ahead"));
         assert!(!advice("chrome-maha", &held(Value::Null)).unwrap().contains("()"));
+        let status = json!({"holder": held(Value::Null)["held_by"], "queue": []});
+        assert!(advice("chrome-maha", &status).unwrap().contains("claude-autopilot"));
+        assert_eq!(advice("chrome-maha", &json!({"holder": null, "queue": []})), None);
         for free in [json!({"status":"granted"}), json!({"status":"queued","held_by":null}), json!({"lease":"unavailable_proceeding"})] {
             assert_eq!(advice("chrome-maha", &free), None);
         }
