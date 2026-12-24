@@ -341,14 +341,14 @@ impl ChatGptReader {
         use crate::adapters::browser::Refusal;
         if (text.trim().is_empty() && attachments.is_empty())
             || !crate::domain::attachment::browser_message_fits(text)
-            || conversation_id.is_some_and(|id| !native_id(id))
+            || conversation_id.is_some_and(|id| !native_id(id) && super::dot_tasks::placed(id).is_none())
             || (conversation_id.is_none() && !(self.fresh_blank && self.cdp.owns_target()))
             || (recovery.is_some() && (conversation_id.is_none() || !attachments.is_empty()))
         {
             return Err(BeforeSend);
         }
         validate_attachments(attachments).map_err(|_| BeforeSend)?;
-        if let Some(remote) = conversation_id.filter(|id| super::dots::is_session(id)) {
+        if let Some(remote) = conversation_id.filter(|id| super::dots::is_session(id) || super::dot_tasks::placed(id).is_some()) {
             return if attachments.is_empty() && recovery.is_none() { self.submit_dot(remote, text).await } else { Err(BeforeSend) };
         }
         self.verify_chat_mode().await.map_err(|_| BeforeSend)?;

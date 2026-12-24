@@ -124,6 +124,8 @@ impl Sessions {
             Err(RpcError::Unavailable | RpcError::Missing) if config.provider == Provider::ChatGpt && config.bezbrowser.is_some() => Vec::new(),
             result => result?,
         };
+        // A Dot named here is remembered like one the page listed: its tasks are looked at too.
+        super::super::seen_chats::take_in_dots(config, &native);
         Self::listing(config, limit, native)
     }
 
@@ -168,12 +170,14 @@ impl Sessions {
         if row["status"] == "unknown" && config.bezbrowser.is_some() {
             row["meta"]["noOpenTab"] = json!(true);
         }
-        super::super::seen_chats::describe(row, seen)
+        super::super::seen_chats::describe(config, row, seen)
     }
 
     /// The chats and Dots the account's own lists named: what herder may register without being asked.
     pub(in crate::adapters::browser) async fn inventory(config: &Config) -> Value {
-        Self::unbound(config, &super::super::seen_chats::refresh(config).await)
+        let chats = super::super::seen_chats::refresh(config).await;
+        super::tasks::look_behind(config, &chats);
+        Self::unbound(config, &chats)
     }
 
     /// The same without waiting for the browser: the answer while a write holds the runner. The next one knows more.

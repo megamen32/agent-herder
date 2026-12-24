@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::time::{Instant, sleep};
 
-use super::super::{ChatGptReadError, ChatGptReader, NormalizedMessage, dots, passive::ConversationSnapshot, throttle};
+use super::super::{ChatGptReadError, ChatGptReader, NormalizedMessage, dot_tasks, dots, passive::ConversationSnapshot, throttle};
 use super::{NATIVE, ORIGIN, native_id, rendered};
 use std::collections::HashSet;
 use crate::adapters::browser::{BrowserActivity, BrowserSubmitError, Refusal};
@@ -32,6 +32,20 @@ async fn gate(reader: &ChatGptReader) -> Result<Option<std::fs::File>, ChatGptRe
         Some(Some(file)) => Ok(Some(file)),
         Some(None) => Err(ChatGptReadError::ProviderStatus(429)),
         None => Ok(None),
+    }
+}
+
+/// Where on the Dot page a send goes: the room, or the task opened beside it.
+struct Room {
+    tbo: String,
+    task: bool,
+}
+
+impl Room {
+    fn args(&self, mut args: Value) -> Value {
+        args["tbo"] = json!(self.tbo);
+        args["task"] = json!(self.task);
+        args
     }
 }
 
@@ -114,28 +128,74 @@ impl ChatGptReader {
         })
     }
 
+    /// What the Dot page open in this tab says about its tasks: it opens the panel (and the task `topic`), looks at what the
+    /// page loads for itself, and closes them again. `keep`: the opened task stays open for a send into it.
+    async fn dot_tasks(&mut self, tbo: &str, topic: Option<&str>, keep: bool) -> Result<Value, ChatGptReadError> {
+        // The page's own requests count against the account too: none while it is cooling down.
+        if self.cdp.is_bezbrowser() && throttle::cooldown_remaining(&self.cdp.identity().browser_context_id).is_some() {
+            return Err(ChatGptReadError::ProviderStatus(429));
+        }
+        self.dots_op("dotTasks", json!({"tbo": tbo, "topic": topic, "keep": keep}), None).await
+    }
+
+    /// The tasks of the Dot this tab shows; `None` when the page did not tell (no panel, no answer).
+    pub(crate) async fn dot_task_list(&mut self, remote: &str) -> Result<Option<Value>, ChatGptReadError> {
+        let tbo = dots::tbo_id(remote).ok_or(ChatGptReadError::InvalidResponse)?;
+        let answer = self.dot_tasks(&tbo, None, false).await?;
+        Ok(answer["tasks"].is_array().then_some(answer))
+    }
+
+    pub(in crate::adapters::chatgpt) async fn dot_task_snapshot(&mut self, dot: &str, topic: &str) -> Result<ConversationSnapshot, ChatGptReadError> {
+        let tbo = dots::tbo_id(dot).ok_or(ChatGptReadError::InvalidResponse)?;
+        let answer = self.dot_tasks(&tbo, Some(topic), false).await?;
+        let (messages, more) = dot_tasks::transcript(&answer).ok_or(ChatGptReadError::InvalidResponse)?;
+        Ok(ConversationSnapshot { omitted: Some(more), contiguous_tail_start: None, messages })
+    }
+
     /// A messaging room takes a message at any time.
     pub(in crate::adapters::chatgpt) fn dot_activity() -> BrowserActivity {
         BrowserActivity::Idle
     }
 
-    /// Type `text` into the Dot page open in this tab, press Send, and wait for the room to show it.
-    /// Before the click every failure is `BeforeSend`/`Refused`; after it, only a receipt proves the
+    /// Type `text` into the Dot page open in this tab (into its room, or into the task `remote` places), press Send, and wait
+    /// for the page to show it. Before the click every failure is `BeforeSend`/`Refused`; after it, only a receipt proves the
     /// send and its absence is `Unknown` (never retried here).
     pub(in crate::adapters::chatgpt) async fn submit_dot(&mut self, remote: &str, text: &str) -> Result<(String, String), BrowserSubmitError> {
-        use BrowserSubmitError::{BeforeSend, Refused};
-        let tbo = dots::tbo_id(remote).ok_or(BeforeSend)?;
-        let page = format!("{ORIGIN}{}", dots::path(remote));
+        use BrowserSubmitError::BeforeSend;
+        let (dot, topic) = dot_tasks::placed(remote).map_or((remote, None), |(dot, topic)| (dot, Some(topic)));
+        let tbo = dots::tbo_id(dot).ok_or(BeforeSend)?;
+        let page = format!("{ORIGIN}{}", dots::path(dot));
         if self.cdp.href().await.ok().as_ref().and_then(Value::as_str) != Some(page.as_str()) {
             return Err(BeforeSend);
         }
-        let before = self.mounted_composer(&tbo).await.map_err(|_| BeforeSend)?;
+        // An opened task takes what is typed: it is the one meant, or it is closed before a send into the room.
+        let ready = match topic {
+            Some(_) => self.dot_tasks(&tbo, topic, true).await.is_ok_and(|answer| dot_tasks::transcript(&answer).is_some()),
+            None => self.close_dot_task(&tbo).await,
+        };
+        if !ready {
+            return Err(BeforeSend);
+        }
+        let outcome = self.submit_opened_dot(&Room { tbo: tbo.clone(), task: topic.is_some() }, text).await;
+        if topic.is_some() && !self.close_dot_task(&tbo).await {
+            crate::qlog!("warning: chatgpt Dot task was left open after a send");
+        }
+        outcome.map(|id| (remote.to_owned(), id))
+    }
+
+    async fn close_dot_task(&mut self, tbo: &str) -> bool {
+        self.dots_op("dotTaskClose", json!({"tbo": tbo}), None).await.is_ok_and(|answer| answer["closed"] == true)
+    }
+
+    async fn submit_opened_dot(&mut self, room: &Room, text: &str) -> Result<String, BrowserSubmitError> {
+        use BrowserSubmitError::{BeforeSend, Refused};
+        let before = self.mounted_composer(room).await.map_err(|_| BeforeSend)?;
         let draft = match dots::composer_plan(&before) {
             dots::ComposerPlan::Ready => None,
             dots::ComposerPlan::Unavailable => return Err(Refused(Refusal::Editor)),
             dots::ComposerPlan::SaveDraft(draft) => {
                 // Somebody's draft: take it out (only that exact text), send ours, then put it back.
-                let cleared = self.dots_op("dotClear", json!({"tbo": tbo, "text": draft}), None).await;
+                let cleared = self.dots_op("dotClear", room.args(json!({"text": draft})), None).await;
                 if !cleared.is_ok_and(|v| v["cleared"] == true) {
                     return Err(Refused(Refusal::ForeignDraftSaveFailed));
                 }
@@ -143,20 +203,20 @@ impl ChatGptReader {
                 Some(draft)
             }
         };
-        let outcome = self.type_and_send_dot(&tbo, text, &before["rows"]).await;
+        let outcome = self.type_and_send_dot(room, text, &before["rows"]).await;
         if let Some(draft) = draft
-            && !self.restore_dot_draft(&tbo, &draft).await
+            && !self.restore_dot_draft(room, &draft).await
         {
             crate::qlog!("warning: chatgpt Dot draft was not put back: {} chars", draft.chars().count());
         }
-        outcome.map(|id| (remote.to_owned(), id))
+        outcome
     }
 
     /// The composer state once the page has mounted it, or the last state seen after the window.
-    async fn mounted_composer(&mut self, tbo: &str) -> Result<Value, ChatGptReadError> {
+    async fn mounted_composer(&mut self, room: &Room) -> Result<Value, ChatGptReadError> {
         let deadline = Instant::now() + COMPOSER_WINDOW;
         loop {
-            let state = self.dots_op("dotComposer", json!({"tbo": tbo}), None).await?;
+            let state = self.dots_op("dotComposer", room.args(json!({})), None).await?;
             if dots::composer_plan(&state) != dots::ComposerPlan::Unavailable || Instant::now() >= deadline {
                 return Ok(state);
             }
@@ -164,21 +224,21 @@ impl ChatGptReader {
         }
     }
 
-    async fn type_dot(&mut self, tbo: &str, text: &str, ticket: &str) -> Result<(), ChatGptReadError> {
+    async fn type_dot(&mut self, room: &Room, text: &str, ticket: &str) -> Result<(), ChatGptReadError> {
         if !self.cdp.is_bezbrowser() {
-            return self.dots_op("dotFill", json!({"tbo": tbo, "text": text}), None).await.map(|_| ());
+            return self.dots_op("dotFill", room.args(json!({"text": text})), None).await.map(|_| ());
         }
-        let args = json!({"op": "dotComposer", "tbo": tbo, "scope": self.account_scope, "cdpInput": true,
-            "text": text, "ticket": ticket, "cachePolicy": {"maxAge": 30_000, "reuse": 15_000}});
+        let args = room.args(json!({"op": "dotComposer", "scope": self.account_scope, "cdpInput": true,
+            "text": text, "ticket": ticket, "cachePolicy": {"maxAge": 30_000, "reuse": 15_000}}));
         let fill = format!("/* herder.chatgpt.dotFill */\n({NATIVE})({DOTS},\n{args})");
         self.cdp.site("fill", args, || fill).await.map(|_| ()).map_err(ChatGptReadError::Cdp)
     }
 
-    async fn type_and_send_dot(&mut self, tbo: &str, text: &str, before: &Value) -> Result<String, BrowserSubmitError> {
+    async fn type_and_send_dot(&mut self, room: &Room, text: &str, before: &Value) -> Result<String, BrowserSubmitError> {
         use BrowserSubmitError::{BeforeSend, Refused, Unknown};
         let ticket = format!("dot-{}", before.as_array().map_or(0, Vec::len));
-        self.type_dot(tbo, text, &ticket).await.map_err(|_| BeforeSend)?;
-        let click = self.dots_op("dotClick", json!({"tbo": tbo, "text": text}), None).await.map_err(|error| match error {
+        self.type_dot(room, text, &ticket).await.map_err(|_| BeforeSend)?;
+        let click = self.dots_op("dotClick", room.args(json!({"text": text})), None).await.map_err(|error| match error {
             ChatGptReadError::ComposerPreflight(reason) => Refused(reason),
             _ => Unknown,
         })?;
@@ -189,7 +249,7 @@ impl ChatGptReader {
         let deadline = Instant::now() + RECEIPT_WINDOW;
         while Instant::now() < deadline {
             sleep(RECEIPT_POLL).await;
-            if let Ok(rows) = self.dots_op("dotRows", json!({"tbo": tbo}), None).await
+            if let Ok(rows) = self.dots_op("dotRows", room.args(json!({})), None).await
                 && let Some(id) = dots::receipt(before, &rows["rows"], text)
             {
                 return Ok(id);
@@ -199,8 +259,8 @@ impl ChatGptReader {
     }
 
     /// Put a saved draft back into the Dot composer, only while it is empty (best effort).
-    async fn restore_dot_draft(&mut self, tbo: &str, draft: &str) -> bool {
-        let Ok(state) = self.dots_op("dotComposer", json!({"tbo": tbo}), None).await else { return false };
-        dots::composer_plan(&state) == dots::ComposerPlan::Ready && self.type_dot(tbo, draft, "dot-draft").await.is_ok()
+    async fn restore_dot_draft(&mut self, room: &Room, draft: &str) -> bool {
+        let Ok(state) = self.dots_op("dotComposer", room.args(json!({})), None).await else { return false };
+        dots::composer_plan(&state) == dots::ComposerPlan::Ready && self.type_dot(room, draft, "dot-draft").await.is_ok()
     }
 }

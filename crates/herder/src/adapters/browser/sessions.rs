@@ -4,7 +4,7 @@ mod first_send;
 pub(in crate::adapters::browser) mod lease_wait;
 mod text_binding;
 mod bounded_read;
-mod read_gap;
+mod read_gap; pub(in crate::adapters::browser) mod tasks;
 mod read_step;
 mod anchor_pause;
 pub(super) mod reread;
@@ -85,7 +85,7 @@ impl Provider {
             Err(RpcError::Invalid)
         }
     }
-    fn public_route(self, remote: &str) -> String {
+    pub(super) fn public_route(self, remote: &str) -> String {
         match self {
             Self::ChatGpt => format!("chatgpt::{remote}"),
             Self::DeepSeek => format!("deepseek::{remote}"),

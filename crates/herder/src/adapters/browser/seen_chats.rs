@@ -3,7 +3,7 @@
 //! names them without a tab and without a request to the site. The page loads only the top of its lists: a chat that is
 //! not named again is still there.
 use super::{Config, drafts, page, valid_route};
-use crate::adapters::chatgpt::dots;
+use crate::adapters::chatgpt::{dot_tasks::{self, Task}, dots};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -29,9 +29,12 @@ pub(super) struct Seen {
     /// When the site says the chat last changed (milliseconds).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at_ms: Option<i64>,
+    /// It is a task of a Dot, not a chat of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<Task>,
 }
 
-/// By native id: `/c/<id>` of a chat, `dot_…` of a Dot.
+/// By native id: `/c/<id>` of a chat, `dot_…` of a Dot, `dottask_…` of a Dot's task.
 pub(super) type Chats = BTreeMap<String, Seen>;
 
 fn millis(value: &Value) -> Option<i64> {
@@ -49,19 +52,19 @@ fn parse(event: &Value) -> Vec<(String, Seen)> {
         .filter_map(|row| {
             let id = match row["dot"].as_str() {
                 Some(dot) => dots::session_id(dot)?,
-                None => row["id"].as_str().filter(|id| valid_route(id) && !dots::is_session(id))?.to_owned(),
+                None => row["id"].as_str().filter(|id| valid_route(id) && !dots::is_session(id) && !dot_tasks::is_session(id))?.to_owned(),
             };
             let title = row["title"].as_str().map(str::trim).filter(|title| !title.is_empty()).map(str::to_owned);
-            Some((id, Seen { title, at_ms: millis(&row["at"]) }))
+            Some((id, Seen { title, at_ms: millis(&row["at"]), task: None }))
         })
         .collect()
 }
 
-/// Pure: what is known after the events, the later event winning; a row without a title or a time keeps the known one.
-fn merge(mut known: Chats, events: &[Value], kept: usize) -> Chats {
-    for (id, seen) in events.iter().flat_map(parse) {
+/// Pure: what is known after `rows`, the later row winning; a row without a title or a time keeps the known one.
+fn merge(mut known: Chats, rows: impl IntoIterator<Item = (String, Seen)>, kept: usize) -> Chats {
+    for (id, seen) in rows {
         let old = known.entry(id).or_default();
-        *old = Seen { title: seen.title.or_else(|| old.title.take()), at_ms: seen.at_ms.or(old.at_ms) };
+        *old = Seen { title: seen.title.or_else(|| old.title.take()), at_ms: seen.at_ms.or(old.at_ms), task: seen.task.or_else(|| old.task.take()) };
     }
     if known.len() > kept {
         let mut order: Vec<_> = known.iter().map(|(id, seen)| (dots::is_session(id), seen.at_ms, id.clone())).collect();
@@ -91,6 +94,33 @@ fn save(config: &Config, chats: &Chats) -> std::io::Result<()> {
     let part = path.with_extension(format!("{}.part", std::process::id()));
     std::fs::write(&part, serde_json::to_vec(chats)?)?;
     std::fs::rename(part, path)
+}
+
+/// Take `rows` in. One at a time: two looks of one account must not undo each other. Whether they are kept.
+fn take_in(config: &Config, rows: impl IntoIterator<Item = (String, Seen)>) -> (Chats, bool) {
+    static STORE: Mutex<()> = Mutex::new(());
+    let _one = STORE.lock().unwrap_or_else(|e| e.into_inner());
+    let before = known(config);
+    let after = merge(before.clone(), rows, KEPT);
+    let kept = after == before || save(config, &after).map_err(|error| crate::adapters::chatgpt::diag_emit(&format!("chatgpt seen chats not saved: {error}"))).is_ok();
+    (after, kept)
+}
+
+/// Keep the Dots among the ids that a listing of the account named.
+pub(super) fn take_in_dots(config: &Config, ids: &[String]) {
+    let dots: Vec<_> = ids.iter().filter(|id| dots::is_session(id)).map(|id| (id.clone(), Seen::default())).collect();
+    if !dots.is_empty() {
+        take_in(config, dots);
+    }
+}
+
+/// Keep the tasks that the panel of `dot` listed.
+pub(super) fn take_in_tasks(config: &Config, dot: &str, answer: &Value) -> usize {
+    let rows: Vec<_> = dot_tasks::listed(dot, answer).into_iter()
+        .map(|(id, title, at, task)| (id, Seen { title, at_ms: millis(&at), task: Some(task) })).collect();
+    let count = rows.len();
+    take_in(config, rows);
+    count
 }
 
 #[cfg(test)]
@@ -142,13 +172,10 @@ pub(super) async fn refresh(config: &Config) -> Chats {
         walk.since
     };
     let look = Look(key);
-    // Read once the look is ours, or it would undo what the last one saved.
-    let before = known(config);
-    let Some((events, next)) = page::named_events(mcp, browser, "chats", since, RING_PAGE, RING_PAGES).await else { return before };
-    let after = merge(before.clone(), &events, KEPT);
-    if after != before && let Err(error) = save(config, &after) {
+    let Some((events, next)) = page::named_events(mcp, browser, "chats", since, RING_PAGE, RING_PAGES).await else { return known(config) };
+    let (after, kept) = take_in(config, events.iter().flat_map(parse));
+    if !kept {
         // The events are read again next time.
-        crate::adapters::chatgpt::diag_emit(&format!("chatgpt seen chats not saved: {error}"));
         return after;
     }
     if let Some(walk) = WALKS.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&look.0) {
@@ -166,11 +193,17 @@ pub(super) fn refresh_behind(config: &Config) {
 }
 
 /// Pure: what a listing adds to the row of a seen chat.
-pub(super) fn describe(mut row: Value, seen: &Seen) -> Value {
+pub(super) fn describe(config: &Config, mut row: Value, seen: &Seen) -> Value {
     if row.get("lastActivity").is_none()
         && let Some(at) = seen.at_ms.and_then(chrono::DateTime::from_timestamp_millis)
     {
         row["lastActivity"] = json!(at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+    }
+    if let Some(task) = &seen.task {
+        // The thread of a Dot: under it in the list, on its page. What the site says about it is not a turn of herder's.
+        row["parentThreadId"] = json!(config.provider.public_route(&task.dot));
+        row["meta"]["sourceRoute"] = json!(format!("{}{}", config.provider.origin(), dot_tasks::path(task)));
+        row["meta"]["taskStatus"] = json!(task.status);
     }
     row
 }
@@ -187,7 +220,7 @@ mod tests {
     }
 
     fn seen(title: Option<&str>, at_ms: Option<i64>) -> Seen {
-        Seen { title: title.map(str::to_owned), at_ms }
+        Seen { title: title.map(str::to_owned), at_ms, task: None }
     }
 
     #[test]
@@ -200,6 +233,7 @@ mod tests {
             (json!({"dot": format!("{A}~{}", "b".repeat(32))}), Some((format!("dot_{A}_{}", "b".repeat(32)), seen(None, None)))),
             (json!({"dot": "bad"}), None),
             (json!({"id": "../x"}), None),
+            (json!({"id": format!("dottask_{}", "a".repeat(32))}), None),
             (json!(7), None),
         ] {
             assert_eq!(parse(&event(json!([row.clone()]))), expected.into_iter().collect::<Vec<_>>(), "{row}");
@@ -229,7 +263,7 @@ mod tests {
             event(json!([{"id": A, "title": "old", "at": 1}, {"id": B, "title": "b", "at": 2}])),
             event(json!([{"id": A, "title": "new"}])),
         ];
-        let chats = merge(Chats::new(), &events, 10);
+        let chats = merge(Chats::new(), events.iter().flat_map(parse), 10);
         assert_eq!(chats, Chats::from([(A.into(), seen(Some("new"), Some(1_000))), (B.into(), seen(Some("b"), Some(2_000)))]));
     }
 
@@ -237,7 +271,7 @@ mod tests {
     fn a_full_store_lets_the_oldest_chat_go_and_keeps_the_dots() {
         let dot = format!("{}~{}", "a".repeat(64), "b".repeat(32));
         let events = [event(json!([{"dot": dot}, {"id": A, "at": 5}, {"id": B, "at": 9}]))];
-        let left: Vec<_> = merge(Chats::new(), &events, 2).into_keys().collect();
+        let left: Vec<_> = merge(Chats::new(), events.iter().flat_map(parse), 2).into_keys().collect();
         assert_eq!(left.len(), 2);
         assert!(!left.contains(&A.to_owned()), "{left:?}");
     }
