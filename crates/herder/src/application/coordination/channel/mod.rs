@@ -15,6 +15,7 @@ mod goal;
 mod memory;
 mod model;
 mod parse;
+mod tag;
 mod wake;
 
 pub use decide::{
@@ -27,6 +28,7 @@ pub use memory::{Anchor, Bound, Memory, MemoryKind, MemoryLine, decide_memory};
 pub use model::{
     Answer, Channel, Edit, Entry, Kind, MAX_TEXT_BYTES, Member, Post, Question, Target,
 };
+pub use tag::{TAGS, Tag};
 pub use parse::{Parsed, fold, line_id, parse_line, render_entry};
 pub use wake::{
     OUTCOME_UNKNOWN, Pending, Step, Wake, after_delivery, calls_for, due_wakes, may_try,

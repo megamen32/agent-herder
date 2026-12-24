@@ -26,6 +26,7 @@ fn a_changed_fragment_asks_once_and_a_moved_one_does_not() {
         new_id: "m-1".into(),
         new_key: "k".into(),
         via: "test".into(),
+        session: None,
         public_base: String::new(),
         harnesses: Default::default,
     };

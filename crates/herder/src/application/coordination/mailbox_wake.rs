@@ -92,6 +92,18 @@ pub fn delivery(store: &ChannelStore, due: &TopicWake, ctx: &Context) -> Option<
     }))
 }
 
+/// A session named by its own harness, as `harness:native id`; `None` when the
+/// address is already a herder reference. `harnesses` are the ones served here.
+pub fn native_address<'a>(
+    session: &'a str,
+    mut harnesses: impl Iterator<Item = &'a str>,
+) -> Option<(&'a str, &'a str)> {
+    let (harness, native) = session.split_once(':')?;
+    let cloud = crate::application::claude_web_parent::cloud_wait_session(session).is_some();
+    (!cloud && !native.is_empty() && harnesses.any(|known| known == harness))
+        .then_some((harness, native))
+}
+
 /// Records the outcome: delivered, or given up with the reason.
 pub fn record(
     store: &ChannelStore,
@@ -116,6 +128,15 @@ pub fn record(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_served_harness_makes_a_native_address() {
+        let native = |session| native_address(session, ["codex", "claude-web"].into_iter());
+        assert_eq!(native("codex:01a2"), Some(("codex", "01a2")));
+        for other in ["session:abc", "opencode:ses_1", "claude-web:session_1", "codex:", "plain"] {
+            assert_eq!(native(other), None, "{other}");
+        }
+    }
 
     #[test]
     fn notice_and_key_depend_only_on_the_letters() {

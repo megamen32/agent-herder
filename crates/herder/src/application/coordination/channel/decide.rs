@@ -3,6 +3,7 @@
 //! append, or why not; the edge only appends the returned line.
 
 use super::model::{Answer, Channel, Edit, Entry, Kind, MAX_TEXT_BYTES, Member, Post, Target};
+use super::tag::Tag;
 use super::parse::render_entry;
 use sha2::{Digest, Sha256};
 
@@ -102,6 +103,7 @@ pub struct PostInput<'a> {
     pub from: &'a str,
     pub text: &'a str,
     pub kind: Kind,
+    pub tag: Option<Tag>,
     pub to: Vec<String>,
     pub reply_to: Option<u64>,
     pub paths: Vec<String>,
@@ -167,6 +169,7 @@ pub fn decide_post(
         at: Some(at.into()),
         from: from.into(),
         kind: input.kind,
+        tag: input.tag,
         to: input.to,
         reply_to: input.reply_to,
         text: input.text.into(),

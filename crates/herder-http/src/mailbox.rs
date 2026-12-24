@@ -24,7 +24,7 @@ use herder::{
     domain::address::{InstanceRef, NodeRef},
     mcp::catalog,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 pub fn router(store: ChannelStore) -> Router {
@@ -176,48 +176,103 @@ impl Waker {
     }
 }
 
+struct Owner {
+    instance: InstanceRef,
+    harness: String,
+    server: Arc<ScopedTaskServer>,
+}
+
+impl Owner {
+    async fn session_ref(&self, tool: &str, args: Value) -> Result<String, String> {
+        let request = catalog::dispatch(tool, args).map_err(|_| "invalid_arguments")?;
+        let answer = self.server.panel_call(request).await.ok_or("unsupported")?;
+        let value = answer.structured_content.unwrap_or(Value::Null);
+        let field = |name: &str| value[name].as_str().map(str::to_owned);
+        field("session_ref").ok_or_else(|| field("code").unwrap_or("session_not_found".into()))
+    }
+}
+
 /// The servers a wake-up can go through: a session answers only to its owner.
 pub struct Owners {
     primary: Arc<ScopedTaskServer>,
-    all: Vec<(InstanceRef, Arc<ScopedTaskServer>)>,
+    all: Vec<Owner>,
 }
 
 impl Owners {
-    /// `readers` are (node, instance, harness, server) of every owner.
+    /// `readers` are (node, instance, harness, server) of every owner; the only
+    /// owner of a single profile comes as `primary` alone.
     pub fn new(
-        primary: Arc<ScopedTaskServer>,
+        (node, id, harness, primary): (&str, &str, &str, Arc<ScopedTaskServer>),
         readers: &[(String, String, String, ScopedTaskServer)],
     ) -> Self {
-        let owner = |(node, id, _, server): &(String, String, String, ScopedTaskServer)| {
+        let owner = |(node, id, harness, server): &(String, String, String, ScopedTaskServer)| {
             let instance = InstanceRef {
                 node: NodeRef(node.clone()),
                 instance_id: id.clone(),
             };
-            (instance, Arc::new(server.clone()))
+            Owner {
+                instance,
+                harness: harness.clone(),
+                server: Arc::new(server.clone()),
+            }
         };
-        Self {
-            primary,
-            all: readers.iter().map(owner).collect(),
+        let mut all: Vec<Owner> = readers.iter().map(owner).collect();
+        if all.is_empty() {
+            let single = (node.into(), id.into(), harness.into(), (*primary).clone());
+            all.push(owner(&single));
         }
+        Self { primary, all }
     }
 
     /// The one owner that knows the session. Without a clear answer the primary
     /// is asked, and its refusal is retried and recorded like any other.
     fn of(&self, session: &str) -> Arc<ScopedTaskServer> {
-        let known = self.all.iter().map(|(id, s)| s.knows_session(id, session));
+        let known = self.all.iter().map(|o| o.server.knows_session(&o.instance, session));
         unique(known)
-            .map_or(&self.primary, |i| &self.all[i].1)
+            .map_or(&self.primary, |i| &self.all[i].server)
             .clone()
+    }
+
+    /// Herder's reference for an address in a topic. A session that herder has
+    /// not met yet is registered, which its harness confirms or refuses. Native
+    /// ids are unique, so any owner of that harness that knows one is right.
+    async fn resolve(&self, address: &str) -> Result<String, String> {
+        let harnesses = self.all.iter().map(|owner| owner.harness.as_str());
+        let Some((harness, native)) = mailbox_wake::native_address(address, harnesses) else {
+            return Ok(address.to_owned());
+        };
+        let owners = || self.all.iter().filter(|owner| owner.harness == harness);
+        for owner in owners() {
+            let args = json!({"harness": harness, "native_session_id": native});
+            if let Ok(session) = owner.session_ref("session_resolve", args).await {
+                return Ok(session);
+            }
+        }
+        let mut refused = "session_not_found".to_owned();
+        for owner in owners() {
+            let args = json!({
+                "instance_ref": owner.instance.instance_id,
+                "native_session_id": native,
+                "request_key": format!("mailbox-{address}"),
+            });
+            match owner.session_ref("session_register", args).await {
+                Ok(session) => return Ok(session),
+                Err(code) => refused = code,
+            }
+        }
+        Err(refused)
     }
 }
 
 /// Starts waking through `deliver_message` of each session's owner.
 pub fn spawn_waker(store: ChannelStore, owners: Owners) {
     let owners = Arc::new(owners);
-    let deliver = move |args: Value| {
+    let deliver = move |mut args: Value| {
         let owners = owners.clone();
         async move {
-            let session = args["session_ref"].as_str().unwrap_or_default().to_owned();
+            let address = args["session_ref"].as_str().unwrap_or_default();
+            let session = owners.resolve(address).await?;
+            args["session_ref"] = json!(session);
             let server = tokio::task::spawn_blocking(move || owners.of(&session))
                 .await
                 .map_err(|_| "owner_lookup_failed".to_owned())?;

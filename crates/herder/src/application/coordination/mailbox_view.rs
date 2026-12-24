@@ -1,0 +1,125 @@
+//! What a reader of a topic sees. Pure: the folded channel and the question
+//! in, the letters out. Reports and logs that do not call for the reader are
+//! counted in one line instead of being shown.
+
+use super::channel::{Channel, Post, Tag, calls_for, decide_read, events_after, unread_for};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+#[derive(Clone, Copy, Default)]
+pub struct Ask<'a> {
+    pub me: Option<&'a str>,
+    /// Letters after this one instead of the unread ones.
+    pub cursor: Option<u64>,
+    pub limit: usize,
+    /// Only letters with these tags, read or not.
+    pub tags: &'a [Tag],
+    /// Reports and logs in full as well.
+    pub all: bool,
+}
+
+struct Page<'a> {
+    shown: Vec<&'a Post>,
+    folded: Vec<&'a Post>,
+    /// Number of the last letter this page covers, folded ones included.
+    last: Option<u64>,
+    truncated: bool,
+}
+
+/// At most `limit` full letters: the first ones, or the last ones for
+/// `newest`. Folded letters in between cost no place.
+fn paginate<'a>(
+    posts: &[&'a Post],
+    folds: impl Fn(&Post) -> bool,
+    limit: usize,
+    newest: bool,
+) -> Page<'a> {
+    let full: Vec<usize> = (0..posts.len()).filter(|i| !folds(posts[*i])).collect();
+    let truncated = full.len() > limit;
+    let range = match (truncated, newest) {
+        (false, _) => 0..posts.len(),
+        (true, true) => full[full.len() - limit]..posts.len(),
+        (true, false) => 0..full[limit],
+    };
+    let page = &posts[range];
+    let (folded, shown) = page.iter().partition(|post| folds(post));
+    Page {
+        shown,
+        folded,
+        last: page.last().map(|post| post.seq),
+        truncated,
+    }
+}
+
+/// How many letters were folded, and what to pass to open them.
+fn folded_json(folded: &[&Post]) -> Option<Value> {
+    let cursor = folded.first()?.seq - 1;
+    let mut tags: BTreeMap<Tag, usize> = BTreeMap::new();
+    for tag in folded.iter().filter_map(|post| post.tag) {
+        *tags.entry(tag).or_default() += 1;
+    }
+    let names: Vec<&str> = tags.keys().map(|tag| tag.name()).collect();
+    let counts: BTreeMap<&str, usize> = tags.iter().map(|(tag, n)| (tag.name(), *n)).collect();
+    Some(json!({
+        "count": folded.len(),
+        "tags": counts,
+        "open": {"cursor": cursor, "tags": names},
+    }))
+}
+
+/// Letters after `cursor`, else the unread ones for `me`, else the newest
+/// ones. Paged reads go oldest first, so a long backlog is never marked read
+/// before it was shown.
+pub fn read_view(channel: &Channel, ask: Ask<'_>, now_ms: i64) -> Value {
+    let by_tag = !ask.tags.is_empty();
+    let mut posts: Vec<&Post> = match (ask.cursor, ask.me) {
+        (Some(cursor), _) => events_after(channel, cursor, now_ms),
+        (None, Some(me)) if !by_tag => unread_for(channel, me, now_ms),
+        _ => events_after(channel, 0, now_ms),
+    };
+    if by_tag {
+        posts.retain(|post| post.tag.is_some_and(|tag| ask.tags.contains(&tag)));
+    }
+    let folds = |post: &Post| {
+        !ask.all
+            && !by_tag
+            && post.tag.is_some_and(Tag::folds)
+            && !ask.me.is_some_and(|me| calls_for(channel, post, me))
+    };
+    let newest = ask.cursor.is_none() && (ask.me.is_none() || by_tag);
+    let page = paginate(&posts, folds, ask.limit, newest);
+    let known = ask.me.map_or(0, |me| read_mark(channel, me));
+    let mut view = json!({
+        "posts": page.shown,
+        "truncated": page.truncated,
+        "cursor": page.last.unwrap_or(ask.cursor.unwrap_or(known)),
+        "lastSeq": channel.last_seq,
+        "members": channel.members.values().collect::<Vec<_>>(),
+        "skippedLines": channel.skipped,
+    });
+    if let Some(folded) = folded_json(&page.folded) {
+        view["folded"] = folded;
+    }
+    view
+}
+
+fn read_mark(channel: &Channel, me: &str) -> u64 {
+    channel.read.get(me).copied().unwrap_or(0)
+}
+
+/// The read mark a view earns: none when `cursor` jumped over unread letters
+/// or only some tags were shown.
+pub fn read_line(channel: &Channel, ask: Ask<'_>, view: &Value, at: &str) -> Option<String> {
+    let me = ask.me?;
+    let jumped = ask
+        .cursor
+        .is_some_and(|cursor| cursor > read_mark(channel, me));
+    if jumped || !ask.tags.is_empty() {
+        return None;
+    }
+    decide_read(channel, me, view["cursor"].as_u64(), at)
+}
+
+#[cfg(test)]
+#[path = "mailbox_view_tests.rs"]
+mod tests;

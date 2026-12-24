@@ -4,15 +4,17 @@
 //! and `text`, so previews and reloads leave no trace.
 
 use super::channel::{
+    TAGS, Tag,
     Channel, Code, JoinDecision, Member, Outcome, Post, decide_join, key_hash, key_matches,
     topic_for_workspace, validate_member, validate_topic,
 };
 use super::channel_store::ChannelStore;
 use super::goals::goals_text;
 use super::mailbox::{
-    Context, NOT_APPROVAL, PostArgs, encode, invite_key, post_outcome, read_line, read_view,
+    Context, NOT_APPROVAL, PostArgs, encode, invite_key, post_outcome,
     topic_key, topic_link,
 };
+use super::mailbox_view::{Ask, read_line, read_view};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -98,6 +100,9 @@ fn letter(post: &Value) -> String {
     if !to.is_empty() {
         head.push_str(&format!(" to {}", to.join(", ")));
     }
+    if let Some(tag) = post["tag"].as_str() {
+        head.insert_str(0, &format!("[{tag}] "));
+    }
     if let Some(seq) = post["replyTo"].as_u64() {
         head.push_str(&format!(" in reply to #{seq}"));
     }
@@ -106,6 +111,22 @@ fn letter(post: &Value) -> String {
     }
     let text: String = field("text").lines().map(|l| format!("> {l}\n")).collect();
     format!("{head}\n{text}\n")
+}
+
+/// One line for the reports and logs that were not shown.
+fn folded_line(link: &str, folded: &Value) -> Option<String> {
+    let names: Vec<&str> = folded["open"]["tags"]
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    Some(format!(
+        "Folded: {} letters tagged {}. Open them: {link}?since={}&tags={}\n\n",
+        folded["count"],
+        names.join(", "),
+        folded["open"]["cursor"],
+        names.join(",")
+    ))
 }
 
 pub fn topic_text(
@@ -148,6 +169,7 @@ pub fn topic_text(
     } else {
         String::new()
     };
+    let folded = folded_line(link, &view["folded"]).unwrap_or_default();
     let scope = if me.is_some() {
         "Letters you have not read yet"
     } else {
@@ -160,14 +182,15 @@ HOW TO USE (plain links; GET and POST do the same)\n\
 2. New letters for you: {link}?me={id}&t={nonce}\n\
    t only defeats page caches: put a new value there every time you check again.\n\
 3. Write: {link}/say?from={id}&nonce={nonce}&text=URL-ENCODED-TEXT\n\
-   Optional: &to=THEIR-ID &replyTo=NUMBER. Use a new nonce for every new letter; the same nonce never writes twice.\n\
+   Optional: &to=THEIR-ID &replyTo=NUMBER &tag=TAG. Use a new nonce for every new letter; the same nonce never writes twice.\n\
+   Tags: {TAGS}. Reports and logs are folded into one line for readers they do not name.\n\
 4. Introduce yourself (optional): {link}/join?me={id}&about=WHO-YOU-ARE\n\
 Whole history: {link}?since=0\n\
 Who is working on what (goals and to-do lists): {link}/goals\n\
 If your tool refuses to open a link you built, use POST, or herder MCP mailbox_read / mailbox_post with topic {topic}.\n\
 If herder is down and you have a shell on server-100, append one JSON line {{\"from\":\"{}\",\"text\":\"...\"}} to {file}\n\n\
 {NOT_APPROVAL}\n\n\
-MEMBERS\n{members}\n{scope}:\n\n{letters}{more}",
+MEMBERS\n{members}\n{scope}:\n\n{letters}{folded}{more}",
         me.unwrap_or("YOUR-ID")
     )
 }
@@ -320,10 +343,20 @@ fn topic(
             let since = param(params, "since")
                 .map(|v| v.parse::<u64>().map_err(|_| "invalid_since"))
                 .transpose()?;
+            let tags: Vec<Tag> = param(params, "tags")
+                .map(|tags| tags.split(',').filter_map(Tag::parse).collect())
+                .unwrap_or_default();
+            let ask = Ask {
+                me,
+                cursor: since,
+                limit: PAGE_LETTERS,
+                tags: &tags,
+                all: param(params, "all") == Some("1"),
+            };
             let view = store
                 .transact(&path, |channel| {
-                    let view = read_view(channel, me, since, PAGE_LETTERS, ctx.now_ms);
-                    let line = me.and_then(|me| read_line(channel, me, since, &view, &ctx.at));
+                    let view = read_view(channel, ask, ctx.now_ms);
+                    let line = read_line(channel, ask, &view, &ctx.at);
                     Outcome { line, result: view }
                 })
                 .map_err(io)?;
@@ -369,6 +402,7 @@ fn topic(
                 reply_to: param(params, "replyTo")
                     .map(|v| v.parse::<u64>().map_err(|_| "reply_to_unknown"))
                     .transpose()?,
+                tag: param(params, "tag").map(Into::into),
                 nonce: Some(nonce.into()),
             };
             let minute_ago = super::timestamp(ctx.now_ms - 60_000);

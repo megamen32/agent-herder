@@ -43,9 +43,11 @@ impl OwnerCoordination {
         };
         // Mailbox ids are self-chosen addresses, so no session binding.
         let via = format!("mcp:{}", principal.id.0);
+        let session = identity.declared_session().map(str::to_owned);
         let name = name.to_owned();
         let answer = tokio::task::spawn_blocking(move || {
-            let context = mailbox::Context::now(via).map_err(|_| "coordination_unavailable")?;
+            let mut context = mailbox::Context::now(via).map_err(|_| "coordination_unavailable")?;
+            context.session = session;
             mailbox::call(&channels, &name, args, &context)
         });
         Some(match answer.await {
