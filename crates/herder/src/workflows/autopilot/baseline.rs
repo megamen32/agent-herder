@@ -46,7 +46,7 @@ pub fn boundary_before(messages: &[NormalizedMessage], at_ms: u64) -> String {
 
 /// Pure: whether a stored cursor is an established boundary. The empty cursor is the saved entry of a
 /// chat still waiting for its first complete read, so it is not established.
-fn established(cursor: Option<&str>) -> bool {
+pub(super) fn established(cursor: Option<&str>) -> bool {
     cursor.is_some_and(|cursor| !cursor.is_empty())
 }
 
