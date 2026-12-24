@@ -39,6 +39,18 @@ class Rules(unittest.TestCase):
         self.assertIsNone(m.check_release("v0.1.0", "a", "a", True, []))
         self.assertIn("already points to b", m.check_release("v0.1.0", "a", "b", True, []))
 
+    def test_previous_release(self):
+        published = ["dev", "v0.3.0-rc.1", "v0.3.0", "v0.4.0-rc.1"]
+        for tag, expected in {
+            "v0.3.0-rc.1": "", "v0.4.0": "v0.3.0", "v0.4.0-rc.2": "v0.4.0-rc.1", "v0.10.0": "v0.3.0",
+        }.items():
+            with self.subTest(tag):
+                self.assertEqual(m.previous_release(tag, published), expected)
+
+    def test_cap_notes(self):
+        self.assertEqual(m.cap_notes("a\nb\n", 4), "a\nb\n")
+        self.assertTrue(m.cap_notes("aaa\nbbb\n", 6).startswith("aaa\n\n(The list is cut"))
+
     def test_dev_decision(self):
         for new, published, descends, expected in [
             ("b", "", False, True), ("b", "a", True, True), ("a", "a", True, False), ("a", "b", False, False),

@@ -27,6 +27,7 @@ jobs:
     outputs:
       version: ${{ steps.check.outputs.version }}
       prerelease: ${{ steps.check.outputs.prerelease }}
+      previous: ${{ steps.check.outputs.previous }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -86,6 +87,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.check.outputs.version }}
           PRERELEASE: ${{ needs.check.outputs.prerelease }}
+          PREVIOUS: ${{ needs.check.outputs.previous }}
         run: |
+          set -o pipefail
+          # The first release has nothing to compare with: GitHub would list the whole history and refuse it.
+          if [ -n "$PREVIOUS" ]; then
+            gh api "repos/$GITHUB_REPOSITORY/releases/generate-notes" -f tag_name="$VERSION" \
+              -f target_commitish="$GITHUB_SHA" -f previous_tag_name="$PREVIOUS" --jq .body |
+              python3 scripts/release_channel.py notes > notes.md
+          else
+            echo "First published version." > notes.md
+          fi
           gh release create "$VERSION" out/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --title "$VERSION" --generate-notes --prerelease="$PRERELEASE" --latest="$([ "$PRERELEASE" = true ] && echo false || echo true)"
+            --title "$VERSION" --notes-file notes.md --prerelease="$PRERELEASE" --latest="$([ "$PRERELEASE" = true ] && echo false || echo true)"

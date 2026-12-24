@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Release channels: which version a tag means, which channel it goes to, when a dev build is published.
 
-Pure decisions (parse_version, check_release, dev_decision, bundle_name) and a thin CLI for CI.
+Pure decisions (parse_version, check_release, previous_release, cap_notes, dev_decision, bundle_name) and a thin CLI for CI.
 The rules are described in docs/release-channels.md.
 
     release_channel.py release vX.Y.Z[-rc.N]   -> checks the version, prints GITHUB_OUTPUT lines
+    release_channel.py notes                   -> stdin to stdout, cut to what GitHub accepts
     release_channel.py dev <new-sha> <published-sha or "">  -> publish=true|false
     release_channel.py pack <binaries-dir> <web-dir> <version> <sha> <out-dir>
 """
@@ -50,6 +51,22 @@ def check_release(tag, head, tagged, on_main, published):
     return None
 
 
+def previous_release(tag, published):
+    """The release the notes of `tag` start from, or "": a stable version skips its own trial builds."""
+    version = parse_version(tag)
+    final = version[3] == float("inf")
+    older = [other for other in published
+             if (known := parse_version(other)) and known < version and (known[3] == float("inf") or not final)]
+    return max(older, key=parse_version, default="")
+
+
+def cap_notes(text, limit=100_000):
+    """GitHub refuses release notes over 125000 characters; keep whole lines from the top."""
+    if len(text) <= limit:
+        return text
+    return text[:limit].rpartition("\n")[0] + "\n\n(The list is cut: it is too long for a release page.)\n"
+
+
 def dev_decision(new, published, new_descends_from_published):
     """Publish a green main build unless a newer one is already there (runs finish out of order)."""
     return not published or (new != published and new_descends_from_published)
@@ -74,7 +91,7 @@ def release(tag, published):
     if error:
         raise SystemExit(f"::error::{error}")
     prerelease = parse_version(tag)[3] != float("inf")
-    print(f"version={tag}\nprerelease={str(prerelease).lower()}")
+    print(f"version={tag}\nprerelease={str(prerelease).lower()}\nprevious={previous_release(tag, published)}")
 
 
 def sha256(path):
@@ -105,6 +122,8 @@ def main(argv):
     command, args = argv[0], argv[1:]
     if command == "release":
         release(args[0], sys.stdin.read().split())
+    elif command == "notes":
+        print(cap_notes(sys.stdin.read()), end="")
     elif command == "dev":
         new, published = args
         descends = bool(published) and git_ok("merge-base", "--is-ancestor", published, new)
