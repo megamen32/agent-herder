@@ -85,12 +85,59 @@ impl ScopedAuthority {
         }
         result
     }
+
+    /// Registers the whole inventory, round by round, while rounds bring new
+    /// sessions. What cannot be registered now is tried again the next time.
+    pub fn register_inventory(
+        &self,
+        identity: &ConnectionIdentity,
+        grants: &[Grant],
+        adapter: &dyn NativeActiveInventory,
+        mut known: BTreeSet<String>,
+    ) {
+        loop {
+            let round = self.sync_active_inventory(identity, grants, adapter, &known);
+            let before = known.len();
+            known.extend(round.active);
+            if round.complete || known.len() == before {
+                return;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::tests::{Fixture, Probe, identity, instance_grants};
     use super::*;
+
+    struct Many(Probe);
+    impl BoundedSessionProbe for Many {
+        fn instance(&self) -> &InstanceRef {
+            self.0.instance()
+        }
+        fn harness(&self) -> &str {
+            self.0.harness()
+        }
+        fn probe_session(&self, native_session_id: &str) -> Result<SessionSnapshot, ()> {
+            self.0.probe_session(native_session_id)
+        }
+    }
+    impl NativeActiveInventory for Many {
+        fn active_ids(&self) -> Result<BTreeSet<String>, ReadError> {
+            Ok((0..40).map(|n| format!("session-{n}")).collect())
+        }
+    }
+
+    #[test]
+    fn an_inventory_larger_than_one_round_is_registered_whole() {
+        let f = Fixture::new();
+        let adapter = Many(Probe::new("instance"));
+        let grants = instance_grants("owner", adapter.instance());
+        let known = BTreeSet::from(["session-7".to_owned()]);
+        f.authority().register_inventory(&identity("owner"), &grants, &adapter, known);
+        assert_eq!(f.count("session_bindings"), 39);
+    }
 
     impl NativeActiveInventory for Probe {
         fn active_ids(&self) -> Result<BTreeSet<String>, ReadError> {

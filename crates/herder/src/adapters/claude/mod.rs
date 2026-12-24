@@ -1,7 +1,9 @@
 //! Claude Code's native boundary is the existing scoped AHAP transport.
 //! Claude-specific operations remain capability-driven by the runner handshake.
 
+mod channels;
 pub mod inventory;
+mod login;
 pub(super) mod native;
 mod web;
 pub(crate) use web::web_dirs;

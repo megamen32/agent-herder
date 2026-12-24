@@ -5,6 +5,8 @@ mod app;
 mod bound;
 #[path = "owner_opencode/build.rs"]
 mod build;
+#[path = "owner_opencode/inventory.rs"]
+mod inventory;
 #[path = "owner_opencode/deliver.rs"]
 mod deliver;
 #[path = "owner_human_request.rs"]
@@ -60,6 +62,8 @@ struct App {
     waits: Arc<WaitAutomationApplication>,
     process: Option<Arc<ProcessAutomationApplication>>,
     resources: Option<Arc<dyn ApplicationPort>>,
+    /// When the last registration of the whole inventory began.
+    inventory: Arc<tokio::sync::Mutex<Option<std::time::Instant>>>,
 }
 pub(super) struct CallbackCodex {
     pub control: Arc<herder::adapters::codex::control::CodexControl>,

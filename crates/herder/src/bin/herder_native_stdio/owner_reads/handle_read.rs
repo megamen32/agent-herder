@@ -207,7 +207,7 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
             None,
             scope.as_deref(),
             parent.as_deref(),
-            CORPUS_LIMIT,
+            listing_limit(super::super::owner_enroll::profiles::profile(&policy.harness).self_registering),
             |corpus| observe(corpus, native),
         )
         .and_then(|mut value| {

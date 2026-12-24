@@ -192,6 +192,9 @@ fn a_claude_web_address_is_delivered_by_the_primary_owner() {
     let to = |session: &str| branch("deliver", &args(json!({"session_ref":session})), &two);
     assert_eq!(to("claude-web:session_01A"), Branch::Call(0));
     assert_eq!(to("session:a"), Branch::SessionRef("session:a".into()));
+    // A channel is sent to by its owner, who knows its current session.
+    assert_eq!(to("claude-web:chan_01A"), Branch::SessionRef("chan_01A".into()));
+    assert_eq!(to("claude-web:cmsg_01A"), Branch::SessionRef("cmsg_01A".into()));
 }
 
 #[test]

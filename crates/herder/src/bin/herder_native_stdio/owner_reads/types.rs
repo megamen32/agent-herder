@@ -24,10 +24,20 @@ pub(in super::super) struct Corpus {
 /// The native Codex list answers every registered row: a thread read costs a
 /// few milliseconds, so its bound is the registry, not a fixed page.
 pub(in super::super) const CODEX_CORPUS_LIMIT: usize = 2048;
+/// A harness that registers its whole accounts outgrows the ordinary page.
+pub(in super::super) fn listing_limit(self_registering: bool) -> usize {
+    if self_registering { CODEX_CORPUS_LIMIT } else { CORPUS_LIMIT }
+}
 
 pub(in super::super) struct SearchSnapshot {
     pub(in super::super) id: String,
     pub(in super::super) content: String,
     pub(in super::super) opaque_content: String,
     pub(in super::super) truncated: bool,
+}
+
+#[test]
+fn whole_accounts_get_the_long_listing() {
+    assert_eq!(listing_limit(true), CODEX_CORPUS_LIMIT);
+    assert_eq!(listing_limit(false), CORPUS_LIMIT);
 }

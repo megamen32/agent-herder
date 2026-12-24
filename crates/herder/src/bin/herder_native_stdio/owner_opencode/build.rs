@@ -325,7 +325,16 @@ pub fn build_with_registry(
             herder::application::delivery_keys::DeliveryKeyRegistry::new(config.resources.clone())?,
         ));
     }
-    let deliver = Arc::new(deliver);
+    let deliver: Arc<dyn ApplicationPort> = Arc::new(deliver);
+    let deliver = if profile(&harness).web_inventory {
+        Arc::new(super::super::owner_claude::CloudDelivery {
+            inner: deliver,
+            adapter: adapter.clone(),
+            policy: policy.clone(),
+        })
+    } else {
+        deliver
+    };
     // Only background deliveries use the adapter's typed automatic seam.
     let mut automatic_deliver = ScopedDeliverApplication::new(
         authority.clone(),
@@ -451,6 +460,7 @@ pub fn build_with_registry(
         waits: waits.clone(),
         process: process.clone(),
         resources,
+        inventory: Default::default(),
     });
     let app =
         super::super::owner_coordination::mount(app, &instance.node.0, authority.caller_session());

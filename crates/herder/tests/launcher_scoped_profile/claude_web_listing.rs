@@ -115,3 +115,83 @@ fn claude_sessions_are_listed_answered_and_a_broken_runner_hides_nobody() {
     drop(input);
     let _ = child.wait();
 }
+
+/// A runner that sees a channel of a connected account and a thread in it.
+const CHANNEL_ADAPTER: &str = r#"import json,os,sys
+kind=os.environ['AHAP_HARNESS']
+rows={'chan_01Room':{'title':'bezhands','meta':{'sessionId':'session_01Now'}},
+ 'session_01Thread':{'title':'thread in it','parentThreadId':'chan_01Room'},
+ 'cmsg_01RoomNote':{'title':'side talk','parentThreadId':'chan_01Room','meta':{'sessionId':'session_01Now'}}}
+rows={i:dict(r,id=i,harness=kind,status='idle') for i,r in rows.items()}
+for line in sys.stdin:
+ r=json.loads(line);m=r['method']
+ if m=='initialize':v={'harness':kind,'capabilities':{'methods':['init','listSessions','getSession','getSessionMessages','sendMessage'],'deliveryModes':['queue']}}
+ elif m=='init':v=None
+ elif m=='getSession':v=rows.get(r['params']['id'])
+ elif m=='listSessions':v=list(rows.values())
+ else:raise Exception(m)
+ print(json.dumps({'jsonrpc':'2.0','id':r['id'],'result':v}),flush=True)
+"#;
+
+/// Nobody registers anything by hand: what the connected accounts hold shows up
+/// by itself, threads under their channel, and all of it can be written to.
+#[test]
+fn channels_and_their_threads_register_themselves_and_take_messages() {
+    let (claude, other) = (owner("claude"), owner("chatgpt"));
+    fs::write(claude.root.join("adapter.py"), CHANNEL_ADAPTER).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_herder_native_stdio"))
+        .env_remove("CODEX_THREAD_ID")
+        .env("HERDER_CLAUDE_WEB_CLI", cloud_cli(&claude))
+        .env("HERDER_CLAUDE_WEB_CONFIG_DIR", &claude.root)
+        .arg("--trusted-owner-profile")
+        .arg(&claude.profile)
+        .arg("--trusted-owner-profile")
+        .arg(&other.profile)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let meta = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities":{},
+        "io.modelcontextprotocol/clientInfo":{"name":"fixture","version":"1"}});
+    let mut call = |name: &str, args: Value| -> Value {
+        writeln!(input, "{}", json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"_meta":meta,"name":name,"arguments":args}})).unwrap();
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_ne!(reply["result"]["isError"], true, "{name}: {reply}");
+        reply["result"]["structuredContent"].clone()
+    };
+    let mut rows = Vec::new();
+    for _ in 0..50 {
+        let page = call("session_list", json!({"node_ref":"node","instance_ref":"claude-web","scope":"all"}));
+        rows = page["sessions"].as_array().unwrap().clone();
+        if rows.len() == 3 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let row = |id: &str| rows.iter().find(|row| row["id"] == id).unwrap_or_else(|| panic!("{id}: {rows:?}"));
+    assert_eq!(row("chan_01Room")["title"], "bezhands");
+    assert_eq!(row("session_01Thread")["parent"], "chan_01Room");
+    let children = call("session_list", json!({"node_ref":"node","instance_ref":"claude-web","parent":"chan_01Room"}));
+    assert_eq!(children["sessions"].as_array().unwrap().len(), 2, "{children}");
+
+    // A channel outlives its sessions, so a message goes to the one it has now.
+    let targets = [("claude-web:chan_01Room", "session_01Now"), ("claude-web:cmsg_01RoomNote", "session_01Now"),
+        (row("chan_01Room")["session_ref"].as_str().unwrap(), "session_01Now"),
+        (row("session_01Thread")["session_ref"].as_str().unwrap(), "session_01Thread")];
+    for (n, (target, _)) in targets.iter().enumerate() {
+        call("deliver_message", json!({"session_ref":target,"message":format!("text {n}"),
+            "mode":"start","request_key":format!("key-{n}")}));
+    }
+    let sent = fs::read_to_string(claude.root.join("sent")).unwrap();
+    let to: Vec<_> = sent.lines().filter_map(|l| l.split_once('|')).map(|(to, _)| to).collect();
+    assert_eq!(to, targets.map(|(_, to)| to), "{sent}");
+
+    drop(input);
+    let _ = child.wait();
+}

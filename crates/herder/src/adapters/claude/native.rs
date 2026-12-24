@@ -13,7 +13,7 @@ pub(in crate::adapters) enum Route {
 }
 
 pub(in crate::adapters) fn route(method: &str, id: &str) -> Route {
-    let reserved = id.starts_with("session_") || id.starts_with("cse_");
+    let reserved = ["session_", "cse_", "chan_", "cmsg_"].iter().any(|kind| id.starts_with(kind));
     match method {
         "listSessions" => Route::Both,
         "cancelTurn" if super::web::web_id(id) => Route::Web,

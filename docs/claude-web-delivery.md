@@ -6,9 +6,8 @@ the remaining characters are alphanumeric. The caller still needs the owner
 instance's existing delivery authorization. Use `mode: "start"`;
 attachments, settings and `expected_turn` are rejected.
 
-To read such a session, register its ID once with `session_register`
-(`instance_ref` of the `claude` owner) and call `session_messages`. Replies go
-to `claude-web:<session_id>`, not to the registered `session:` reference.
+A registered session is read with `session_messages`. A reply may go to
+`claude-web:<session_id>` or to its registered `session:` reference.
 
 Herder invokes Claude Code noninteractively with `claude -p --cloud`. Set
 `HERDER_CLAUDE_WEB_CONFIG_DIRS` to a colon-separated list of authenticated
@@ -25,3 +24,22 @@ plural setting is unset. An exact session entry in `HERDER_BROWSER_CHAT_CONFIG`,
 or a project route with a previously discovered session binding, may provide a
 browser fallback when the CLI reports `cloud_session_not_found` or
 `cloud_sender_unreachable`. Legacy wildcard browser routes are ignored.
+
+## Channels, threads and Duet
+
+The `claude-web` instance registers everything the connected accounts hold by
+itself; `session_register` is only a fallback.
+
+- A channel (a project or a Duet room) is the session `chan_…`. It outlives the
+  sessions that answer in it: reads take the channel's timeline, and a message
+  to `claude-web:chan_…` or to its `session_ref` goes to the session that
+  answers there now.
+- A thread is its own `session_…`. Without one, as in Duet, it is the message
+  `cmsg_…` and the channel's session answers for it. The channel is its parent:
+  `session_list parent=chan_…`.
+- claude.ai lists projects but no Duet rooms. Rooms are found by their mentions
+  in known channels and kept in `$HOME/claude-channels.json` of the runner. A
+  room nobody mentions takes one `session_register` with its `chan_…`.
+- The list is served from memory and renewed behind the answer, at most every
+  90 seconds, so something new shows up in the next `session_list`. One failing
+  account does not affect the others.

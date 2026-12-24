@@ -210,6 +210,9 @@ impl ApplicationPort for App {
             )
             .await
             {
+                if matches!(&request, catalog::Request::Sessions(catalog::Sessions::List { .. })) {
+                    self.register_inventory(identity);
+                }
                 return Some(result);
             }
             if matches!(&request, catalog::Request::Create(_)) {
