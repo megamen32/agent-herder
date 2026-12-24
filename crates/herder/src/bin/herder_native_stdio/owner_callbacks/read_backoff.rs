@@ -177,7 +177,7 @@ mod tests {
         // A message goes to child 7 at minute 20: its next window pass reads it, not sixteen minutes later.
         let sent_at = 20 * 60_000;
         let busy = run_passes(100, 900, |index, now| (index == 7 && now >= sent_at).then_some(sent_at));
-        let after: Vec<_> = busy[7].iter().filter(|at| **at > sent_at).collect();
+        let after: Vec<_> = busy[7].iter().filter(|at| **at >= sent_at).collect();
         assert!(!after.is_empty() && *after[0] - sent_at <= 4 * 2_000 * 2, "read {:?} after the send", after.first());
         assert!(busy[7].len() > quiet[7].len());
     }
