@@ -353,10 +353,7 @@ impl ChatGptReader {
         super::check_chatgpt_scope(&result, &self.account_scope)
     }
 
-    pub async fn read_conversation_snapshot(
-        &mut self,
-        id: &str,
-    ) -> Result<ConversationSnapshot, ChatGptReadError> {
+    pub async fn read_conversation_snapshot(&mut self, id: &str) -> Result<ConversationSnapshot, ChatGptReadError> {
         self.snapshot(id, false).await
     }
     pub(super) async fn snapshot(
@@ -372,9 +369,18 @@ impl ChatGptReader {
         display_only: bool,
         cache_only: bool,
     ) -> Result<(ConversationSnapshot, Option<(String,String)>), ChatGptReadError> {
+        self.snapshot_page(id, display_only, cache_only).await.map(|(snapshot, live, _)| (snapshot, live))
+    }
+    /// `snapshot_mode`, and the prompt of a turn the page draws but its data lack (see `old_copy`).
+    pub(super) async fn snapshot_page(
+        &mut self,
+        id: &str,
+        display_only: bool,
+        cache_only: bool,
+    ) -> Result<(ConversationSnapshot, Option<(String,String)>, Option<String>), ChatGptReadError> {
         super::native::check_id(id)?;
         if super::dots::is_session(id) {
-            return if cache_only { Err(ChatGptReadError::InvalidResponse) } else { Ok((self.dot_snapshot(id).await?, None)) };
+            return if cache_only { Err(ChatGptReadError::InvalidResponse) } else { Ok((self.dot_snapshot(id).await?, None, None)) };
         }
         let mut value = self
             .native(
@@ -393,10 +399,13 @@ impl ChatGptReader {
             .map_err(|_| ChatGptReadError::InvalidResponse)?;
         // The cache of a tab that streamed the turn lacks the end of its answer; the stream the page's script copied has it.
         // Also for the display read: `read_conversation` (the messages of a session) asks for it, and had no overlay before.
+        let mut missing = None;
         if !cache_only {
             let page = serde_json::from_value::<Vec<super::answer_events::PageNode>>(value["page_nodes"].take()).unwrap_or_default();
-            let turns = super::answer_events::with_page_prompts(self.confirmed_turns(id).await, &super::answer_events::page_prompts(&page));
+            let page = super::answer_events::page_prompts(&page);
+            let turns = super::answer_events::with_page_prompts(self.confirmed_turns(id).await, &page);
             super::answer_events::overlay_turns(&mut messages, &turns);
+            missing = super::old_copy::missing_turn(&messages, &page);
         }
         let live = mounted::turn(&value["watchdog_nodes"]);
         if cache_only && live.is_none() {
@@ -406,7 +415,7 @@ impl ChatGptReader {
             messages,
             omitted,
             contiguous_tail_start,
-        }, live))
+        }, live, missing))
     }
 }
 pub fn snapshot_complete(
@@ -459,7 +468,7 @@ impl PassiveReader {
     }
     pub async fn read_conversation(&mut self) -> Result<ConversationSnapshot, PassiveError> {
         self.reader
-            .read_conversation_snapshot(&self.conversation)
+            .current_snapshot(&self.conversation)
             .await
             .map_err(|error| classify_read_error(&error))
     }
