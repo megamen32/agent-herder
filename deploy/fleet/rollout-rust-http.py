@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
 import sys
 sys.path.insert(0, str(ROOT / "deploy/fleet"))
 import fcntl
-import main_guard, ui_publish, post_rollout_check, invoker_identity, profile_swap
+import main_guard, ui_publish, post_rollout_check, invoker_identity, profile_swap, shared_resource
 import http_process_pair as pair
 import browser_runner_rollout as runners
 CHECK = runpy.run_path(str(Path(__file__).with_name("check-rust-http.py")))
@@ -707,7 +707,7 @@ def main() -> int:
         args.port = args.port or 18787
         args.web_root = args.web_root or ROOT / "dist/web-static"
     if not args.apply:
-        print(json.dumps({"state": "planned", "runtime": "rust-http", "sha": args.sha, "previous_sha": args.previous_sha}))
+        print(json.dumps({"state": "planned", "runtime": "rust-http", "sha": args.sha, "previous_sha": args.previous_sha, **shared_resource.planned(args)}))
         return 0
     catalog = invoker_identity.begin(args.fleet_dir.expanduser().resolve(strict=True), args)
     if not args.rollback:
@@ -717,7 +717,7 @@ def main() -> int:
         main_guard.check_deployable(["git", "-C", str(ROOT)], args.previous_sha, args.sha,
                                     extra_live_shas=extra)
     unit_lock, catalog_lock = rollout_lock_paths(catalog, args.unit)
-    with RolloutLock(unit_lock) as lock, RolloutLock(catalog_lock):
+    with RolloutLock(unit_lock) as lock, RolloutLock(catalog_lock), shared_resource.occupied(catalog, args):
         # Under the locks the running observation is re-made: another rollout
         # may have switched the unit between admission and here.
         running_sha = running_release_sha(args.unit)

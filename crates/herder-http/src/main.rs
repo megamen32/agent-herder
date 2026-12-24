@@ -111,10 +111,7 @@ async fn run(ownership: &mut production::Ownership) -> Result<(), Box<dyn std::e
     if raw_args.len() == 2 && raw_args[1] == "--named-lease" {
         let request: herder::application::lease_queue::CompatibilityRequest =
             serde_json::from_reader(std::io::stdin().lock())?;
-        println!(
-            "{}",
-            herder::application::lease_queue::compatibility(request)
-        );
+        println!("{}", herder::application::lease_announce::named_lease(request));
         return Ok(());
     }
     let arg_refs: Vec<&str> = raw_args.iter().map(String::as_str).collect();

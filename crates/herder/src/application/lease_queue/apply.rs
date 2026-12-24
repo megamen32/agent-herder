@@ -27,6 +27,23 @@ pub(in crate::application) fn apply_with(
     apply_importing(dir, resource, op, now, None, decide, true)
 }
 
+/// The current holder and queue without the lock and without writing: what a
+/// list shows. `None` while nobody holds or waits for the resource.
+pub fn peek(dir: &Path, resource: &str, now: u64) -> Option<Value> {
+    if unused(dir, resource) {
+        return None;
+    }
+    let name = basename(resource);
+    let load = |kind: &str| read(&dir.join(format!("{name}.{kind}")), &mut Vec::new());
+    let (Ok(mut holders), Ok(waiting)) = (load("lease"), load("queue")) else {
+        return Some(json!({"unavailable": true}));
+    };
+    let mut state = Queue { holder: holders.pop_front(), waiting };
+    state.reap(&entry_orphaned, now);
+    let view = state.run(Operation::Status, now);
+    (!view["holder"].is_null()).then_some(view)
+}
+
 pub(in crate::application) fn open_lock(dir: &Path, resource: &str) -> io::Result<fs::File> {
     fs::create_dir_all(dir)?;
     OpenOptions::new()
@@ -119,7 +136,11 @@ pub(super) fn apply_importing(
 pub fn compatibility(request: CompatibilityRequest) -> Value {
     let session = request.session.unwrap_or_default();
     let op = match request.action.as_str() {
-        "acquire" => Operation::Acquire(Entry::new(session, request.id, request.ttl, request.now)),
+        "acquire" => Operation::Acquire(
+            Entry::new(session, request.id, request.ttl, request.now)
+                .with_info(request.info.unwrap_or_default()),
+        ),
+        "cancel" => Operation::Cancel(request.id),
         "release" => Operation::Release(session),
         "renew" => Operation::Renew(session, request.ttl),
         "check" | "status" => Operation::Status,

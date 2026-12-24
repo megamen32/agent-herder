@@ -3,6 +3,7 @@
 
 mod apply;
 mod liveness;
+mod notice;
 mod queue;
 mod scan;
 mod storage;
@@ -12,6 +13,7 @@ mod types;
 
 pub use crate::domain::lease_holder::{HolderInfo, is_orphan};
 pub use apply::*;
+pub use notice::{TOPIC, advice, letter};
 pub use queue::*;
 pub use scan::LiveScan;
 pub use storage::*;
