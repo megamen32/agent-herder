@@ -120,7 +120,7 @@ impl Sessions {
         limit: usize,
     ) -> Result<Value, RpcError> {
         let read = self.read_messages_for_remote(config, remote, session, limit).await;
-        if !matches!(read, Err(RpcError::RateLimited(_) | RpcError::Unavailable)) || config.provider != Provider::ChatGpt {
+        if !matches!(read, Err(RpcError::RateLimited(_) | RpcError::Paused(..) | RpcError::Unavailable)) || config.provider != Provider::ChatGpt {
             return read;
         }
         super::super::stream_rows::or_stream(read, super::super::stream_rows::of(config, remote, session, limit).await)
@@ -357,7 +357,8 @@ async fn with_opened_tab<T: Send + 'static>(
     // Every such read is a request of ours: spread them over the profile and over the chats.
     let now = chrono::Utc::now().timestamp_millis().max(0) as u64;
     if let Err(wait) = super::read_gap::book(config.browser_id.as_deref().unwrap_or_default(), remote, now) {
-        return Err(RpcError::RateLimited(Some(wait)));
+        // Our own spacing of reads, not an answer of the provider: it names itself.
+        return Err(RpcError::Paused("local_read_pause", wait));
     }
     let remote = remote.to_owned();
     let chat = remote.clone();

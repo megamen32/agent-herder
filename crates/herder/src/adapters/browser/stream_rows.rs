@@ -9,7 +9,7 @@ use serde_json::Value;
 /// stream gave. Never replaces a read that worked, and never an error that says the chat is not ours.
 pub(super) fn or_stream(result: Result<Value, RpcError>, stream: Option<Value>) -> Result<Value, RpcError> {
     match (result, stream) {
-        (Err(RpcError::RateLimited(_) | RpcError::Unavailable), Some(rows)) => Ok(rows),
+        (Err(RpcError::RateLimited(_) | RpcError::Paused(..) | RpcError::Unavailable), Some(rows)) => Ok(rows),
         (result, _) => result,
     }
 }
@@ -35,6 +35,7 @@ mod tests {
         assert_eq!(or_stream(read(), stream()).unwrap()[0]["id"], "from the page", "a read that worked stays");
         assert_eq!(or_stream(Err(RpcError::RateLimited(Some(119_613))), stream()).unwrap()[0]["id"], "a");
         assert_eq!(or_stream(Err(RpcError::Unavailable), stream()).unwrap()[0]["id"], "a");
+        assert_eq!(or_stream(Err(RpcError::Paused("local_read_pause", 4_000)), stream()).unwrap()[0]["id"], "a", "our own pause gives way to the stream too");
         assert_eq!(or_stream(Err(RpcError::RateLimited(None)), None), Err(RpcError::RateLimited(None)), "no stream: the refusal stands");
         for error in [RpcError::Identity, RpcError::Missing] {
             assert_eq!(or_stream(Err(error), stream()), Err(error), "{error:?}: not ours to answer");
