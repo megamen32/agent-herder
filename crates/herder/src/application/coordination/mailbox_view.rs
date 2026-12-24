@@ -146,6 +146,11 @@ pub fn read_view(channel: &Channel, ask: Ask<'_>, now_ms: i64) -> Value {
     view
 }
 
+/// Instructions and members are long: a reader gets them once, or on request.
+pub fn needs_introduction(channel: &Channel, me: Option<&str>, help: bool) -> bool {
+    help || !me.is_some_and(|me| channel.read.contains_key(me))
+}
+
 fn read_mark(channel: &Channel, me: &str) -> u64 {
     channel.read.get(me).copied().unwrap_or(0)
 }

@@ -100,6 +100,21 @@ fn a_page_is_bounded_by_size_but_never_empty() {
 }
 
 #[test]
+fn a_reader_is_introduced_once_or_on_request() {
+    let channel = fold(
+        "{\"from\":\"a\",\"text\":\"x\"}\n{\"type\":\"read\",\"from\":\"b\",\"upTo\":1}\n",
+    );
+    for (me, help, expected) in [
+        (None, false, true),
+        (Some("new"), false, true),
+        (Some("b"), false, false),
+        (Some("b"), true, true),
+    ] {
+        assert_eq!(needs_introduction(&channel, me, help), expected, "{me:?} {help}");
+    }
+}
+
+#[test]
 fn mine_keeps_the_important_and_what_calls_for_me() {
     let line = |rest: &str| format!("{{\"from\":\"a\",\"text\":\"x\"{rest}}}\n");
     let lines = ["", ",\"tag\":\"important\"", ",\"to\":[\"b\"]", ",\"tag\":\"question\""];

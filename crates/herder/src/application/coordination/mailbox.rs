@@ -11,7 +11,7 @@ use super::channel::{
 #[cfg(unix)]
 use super::mailbox_session::{canonical, rebind, wake_json};
 use super::mailbox_session::asleep;
-use super::mailbox_view::{Ask, read_line, read_view};
+use super::mailbox_view::{Ask, needs_introduction, read_line, read_view};
 #[cfg(unix)]
 use super::channel_store::ChannelStore;
 use crate::domain::unfinished::Listing;
@@ -371,9 +371,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
             }
             let (introduce, mut view) = store
                 .transact(&path, |channel| {
-                    // Instructions and members are long: once is enough.
-                    let known = me.is_some_and(|me| channel.read.contains_key(me));
-                    let introduce = !known || args.help == Some(true);
+                    let introduce = needs_introduction(channel, me, args.help == Some(true));
                     let mut view = read_view(channel, ask, ctx.now_ms);
                     let line = read_line(channel, ask, &view, &ctx.at);
                     if let Some(me) = me {
