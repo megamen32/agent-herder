@@ -274,6 +274,15 @@ mod tests {
     use crate::{adapters::{browser::{sessions::Sessions, Provider}, cdp::CdpTargetIdentity}, application::{browser_chat_parent::BrowserMcp, completion::ParentSinkError}};
     use std::sync::{Arc, Mutex};
 
+    /// A browser id of its own for each test: the lease users and the holds of the runner are keyed by (browser, tab) in
+    /// process-wide maps, and tests that all said "profile" skipped each other's releases when they ran in parallel (the
+    /// flake of 24.12: "every probe released its lease").
+    fn profile() -> String {
+        thread_local! { static ID: String = format!("profile-{}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)); }
+        ID.with(String::clone)
+    }
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
     #[derive(Default)]
     struct Fake { calls: Mutex<Vec<(String, Value)>>, legacy: bool, invalidated: bool, fail_after_claim: Option<&'static str>, fail_label: bool, label_needs_claim: bool, busy: bool, lost: std::sync::atomic::AtomicBool }
     impl BrowserMcp for Fake {
@@ -290,11 +299,11 @@ mod tests {
                 "browser_tabs" if args["action"] == "list" => {
                     if self.fail_after_claim == Some("capacity") {
                         let tabs: Vec<_> = (1..=HARD_CEILING as u64).map(|id| json!({"tabId":id,"windowId":7,"url":"https://chatgpt.com/c/other"})).collect();
-                        return Ok(json!({"browserId":"profile","tabs":tabs,"leases":[]}));
+                        return Ok(json!({"browserId":profile(),"tabs":tabs,"leases":[]}));
                     }
                     let created = calls.iter().any(|(t, a)| t == "browser_tabs" && a["action"] == "create");
                     let key = calls.iter().find(|(t, _)| t == "browser_tab_label_set").map(|(_, a)| a["routeKey"].clone());
-                    let mut result = json!({"browserId":"profile","tabs":if created { vec![json!({"tabId":9,"windowId":if claimed && self.fail_after_claim == Some("window") { 8 } else { 7 },"url":if claimed && self.fail_after_claim == Some("path") { "https://chatgpt.com/c/other" } else { "https://chatgpt.com/" },"routeKey":if self.invalidated || (claimed && self.fail_after_claim == Some("label")) { None } else { key }})] } else { vec![] },"leases":if self.busy && created { vec![json!({"tabId":9})] } else { vec![] }});
+                    let mut result = json!({"browserId":profile(),"tabs":if created { vec![json!({"tabId":9,"windowId":if claimed && self.fail_after_claim == Some("window") { 8 } else { 7 },"url":if claimed && self.fail_after_claim == Some("path") { "https://chatgpt.com/c/other" } else { "https://chatgpt.com/" },"routeKey":if self.invalidated || (claimed && self.fail_after_claim == Some("label")) { None } else { key }})] } else { vec![] },"leases":if self.busy && created { vec![json!({"tabId":9})] } else { vec![] }});
                     if !self.legacy { result["routeLabelsVersion"] = json!(1); } result
                 }
                 "browser_tabs" if args["action"] == "create" => json!({"tab":{"tabId":9},"lease":{"leaseId":"lease"},"sessionId":"session"}),
@@ -326,10 +335,10 @@ mod tests {
             provider: Provider::ChatGpt,
             identity: CdpTargetIdentity {
                 node_id: "node".into(), instance_id: "instance".into(),
-                browser_context_id: "profile".into(), target_id: "bezbrowser-anchor".into(),
+                browser_context_id: profile(), target_id: "bezbrowser-anchor".into(),
             },
             endpoint: "https://chatgpt.com".into(), scope: "a".repeat(64), origin_port: None,
-            extension: None, browser_id: Some("profile".into()), bezbrowser_namespace: Some("binding".into()),
+            extension: None, browser_id: Some(profile()), bezbrowser_namespace: Some("binding".into()),
             bezbrowser_legacy_namespace: None, bezbrowser: Some(fake.clone()),
             home: home.path().into(), cwd: home.path().into(),
         };
@@ -349,10 +358,10 @@ mod tests {
             provider: Provider::ChatGpt,
             identity: CdpTargetIdentity {
                 node_id: "node".into(), instance_id: "instance".into(),
-                browser_context_id: "profile".into(), target_id: "bezbrowser-anchor".into(),
+                browser_context_id: profile(), target_id: "bezbrowser-anchor".into(),
             },
             endpoint: "https://chatgpt.com".into(), scope: "a".repeat(64), origin_port: None,
-            extension: None, browser_id: Some("profile".into()), bezbrowser_namespace: Some("binding".into()),
+            extension: None, browser_id: Some(profile()), bezbrowser_namespace: Some("binding".into()),
             bezbrowser_legacy_namespace: None, bezbrowser: Some(fake.clone()),
             home: home.path().into(), cwd: home.path().into(),
         };
@@ -372,10 +381,10 @@ mod tests {
             provider: Provider::ChatGpt,
             identity: CdpTargetIdentity {
                 node_id: "node".into(), instance_id: "instance".into(),
-                browser_context_id: "profile".into(), target_id: "bezbrowser-anchor".into(),
+                browser_context_id: profile(), target_id: "bezbrowser-anchor".into(),
             },
             endpoint: "https://chatgpt.com".into(), scope: "a".repeat(64), origin_port: None,
-            extension: None, browser_id: Some("profile".into()), bezbrowser_namespace: Some("binding".into()),
+            extension: None, browser_id: Some(profile()), bezbrowser_namespace: Some("binding".into()),
             bezbrowser_legacy_namespace: None, bezbrowser: Some(fake.clone()),
             home: home.path().into(), cwd: home.path().into(),
         };
@@ -391,7 +400,7 @@ mod tests {
     async fn restart_reuses_anchor_without_closing_it() {
         let home = tempfile::tempdir().unwrap();
         let fake = Arc::new(Fake::default());
-        let config = Config { provider: Provider::ChatGpt, identity: CdpTargetIdentity { node_id:"node".into(), instance_id:"instance".into(), browser_context_id:"profile".into(), target_id:"bezbrowser-anchor".into() }, endpoint:"https://chatgpt.com".into(), scope:"a".repeat(64), origin_port:None, extension:None, browser_id:Some("profile".into()), bezbrowser_namespace:Some("binding".into()), bezbrowser_legacy_namespace:None, bezbrowser:Some(fake.clone()), home:home.path().into(), cwd:home.path().into() };
+        let config = Config { provider: Provider::ChatGpt, identity: CdpTargetIdentity { node_id:"node".into(), instance_id:"instance".into(), browser_context_id:profile(), target_id:"bezbrowser-anchor".into() }, endpoint:"https://chatgpt.com".into(), scope:"a".repeat(64), origin_port:None, extension:None, browser_id:Some(profile()), bezbrowser_namespace:Some("binding".into()), bezbrowser_legacy_namespace:None, bezbrowser:Some(fake.clone()), home:home.path().into(), cwd:home.path().into() };
         Sessions::open(&config).await.unwrap().close().await;
         Sessions::open(&config).await.unwrap().close().await;
         let calls = fake.calls.lock().unwrap();
@@ -406,7 +415,7 @@ mod tests {
         for (legacy, invalidated) in [(true, false), (false, true)] {
             let home = tempfile::tempdir().unwrap();
             let fake = Arc::new(Fake { legacy, invalidated, ..Default::default() });
-            let config = Config { provider: Provider::ChatGpt, identity: CdpTargetIdentity { node_id:"node".into(), instance_id:"instance".into(), browser_context_id:"profile".into(), target_id:"bezbrowser-anchor".into() }, endpoint:"https://chatgpt.com".into(), scope:"a".repeat(64), origin_port:None, extension:None, browser_id:Some("profile".into()), bezbrowser_namespace:Some("binding".into()), bezbrowser_legacy_namespace:None, bezbrowser:Some(fake.clone()), home:home.path().into(), cwd:home.path().into() };
+            let config = Config { provider: Provider::ChatGpt, identity: CdpTargetIdentity { node_id:"node".into(), instance_id:"instance".into(), browser_context_id:profile(), target_id:"bezbrowser-anchor".into() }, endpoint:"https://chatgpt.com".into(), scope:"a".repeat(64), origin_port:None, extension:None, browser_id:Some(profile()), bezbrowser_namespace:Some("binding".into()), bezbrowser_legacy_namespace:None, bezbrowser:Some(fake.clone()), home:home.path().into(), cwd:home.path().into() };
             Sessions::open(&config).await.unwrap().close().await;
             Sessions::open(&config).await.unwrap().close().await;
             let calls = fake.calls.lock().unwrap();
@@ -421,7 +430,7 @@ mod tests {
         for failure in ["list", "window", "path", "label"] {
             let home = tempfile::tempdir().unwrap();
             let fake = Arc::new(Fake { fail_after_claim: Some(failure), ..Default::default() });
-            let config = Config { provider: Provider::ChatGpt, identity: CdpTargetIdentity { node_id:"node".into(), instance_id:"instance".into(), browser_context_id:"profile".into(), target_id:"bezbrowser-anchor".into() }, endpoint:"https://chatgpt.com".into(), scope:"a".repeat(64), origin_port:None, extension:None, browser_id:Some("profile".into()), bezbrowser_namespace:Some("binding".into()), bezbrowser_legacy_namespace:None, bezbrowser:Some(fake.clone()), home:home.path().into(), cwd:home.path().into() };
+            let config = Config { provider: Provider::ChatGpt, identity: CdpTargetIdentity { node_id:"node".into(), instance_id:"instance".into(), browser_context_id:profile(), target_id:"bezbrowser-anchor".into() }, endpoint:"https://chatgpt.com".into(), scope:"a".repeat(64), origin_port:None, extension:None, browser_id:Some(profile()), bezbrowser_namespace:Some("binding".into()), bezbrowser_legacy_namespace:None, bezbrowser:Some(fake.clone()), home:home.path().into(), cwd:home.path().into() };
             Sessions::open(&config).await.unwrap().close().await;
             assert!(Sessions::open(&config).await.is_err(), "{failure}");
             let calls = fake.calls.lock().unwrap();
@@ -435,7 +444,7 @@ mod tests {
     }
 
     fn config_with(fake: Arc<Fake>, home: &std::path::Path) -> Config {
-        Config { provider: Provider::ChatGpt, identity: CdpTargetIdentity { node_id:"node".into(), instance_id:"instance".into(), browser_context_id:"profile".into(), target_id:"bezbrowser-anchor".into() }, endpoint:"https://chatgpt.com".into(), scope:"a".repeat(64), origin_port:None, extension:None, browser_id:Some("profile".into()), bezbrowser_namespace:Some("binding".into()), bezbrowser_legacy_namespace:None, bezbrowser:Some(fake), home:home.into(), cwd:home.into() }
+        Config { provider: Provider::ChatGpt, identity: CdpTargetIdentity { node_id:"node".into(), instance_id:"instance".into(), browser_context_id:profile(), target_id:"bezbrowser-anchor".into() }, endpoint:"https://chatgpt.com".into(), scope:"a".repeat(64), origin_port:None, extension:None, browser_id:Some(profile()), bezbrowser_namespace:Some("binding".into()), bezbrowser_legacy_namespace:None, bezbrowser:Some(fake), home:home.into(), cwd:home.into() }
     }
 
     fn count(fake: &Fake, tool: &str, action: Option<&str>) -> usize {
@@ -470,7 +479,7 @@ mod tests {
     async fn busy_labelled_tab_is_never_claimed_or_duplicated() {
         let home = tempfile::tempdir().unwrap();
         let fake = Arc::new(Fake { busy:true, ..Default::default() });
-        let config = Config { provider: Provider::ChatGpt, identity: CdpTargetIdentity { node_id:"node".into(), instance_id:"instance".into(), browser_context_id:"profile".into(), target_id:"bezbrowser-anchor".into() }, endpoint:"https://chatgpt.com".into(), scope:"a".repeat(64), origin_port:None, extension:None, browser_id:Some("profile".into()), bezbrowser_namespace:Some("binding".into()), bezbrowser_legacy_namespace:None, bezbrowser:Some(fake.clone()), home:home.path().into(), cwd:home.path().into() };
+        let config = Config { provider: Provider::ChatGpt, identity: CdpTargetIdentity { node_id:"node".into(), instance_id:"instance".into(), browser_context_id:profile(), target_id:"bezbrowser-anchor".into() }, endpoint:"https://chatgpt.com".into(), scope:"a".repeat(64), origin_port:None, extension:None, browser_id:Some(profile()), bezbrowser_namespace:Some("binding".into()), bezbrowser_legacy_namespace:None, bezbrowser:Some(fake.clone()), home:home.path().into(), cwd:home.path().into() };
         Sessions::open(&config).await.unwrap().close().await;
         assert!(Sessions::open(&config).await.is_err());
         let calls = fake.calls.lock().unwrap();
