@@ -53,11 +53,11 @@ pub(super) const END_GRACE_MS: u64 = 8_000;
 /// Pure: the turn is over for the hold: its `done` is in, and the stream has ended too (an `answer` or `stream_end` of the chat
 /// at or after the send, whole), or the grace after the `done` has passed.
 pub(super) fn turn_over(items: &[Value], chat: &str, since_ms: u64, now_ms: u64) -> bool {
-    let mine = |name: &str| items.iter().filter(move |event| event["name"] == name && event["data"]["conversationId"] == chat && event["ts"].as_u64().is_some_and(|at| at.saturating_add(2_000) >= since_ms));
-    let Some(done_at) = mine("done").filter_map(|event| event["ts"].as_u64()).max() else { return false };
+    let of_send = |name: &'static str| items.iter().filter(move |event| event["name"] == name && event["data"]["conversationId"] == chat && event["ts"].as_u64().is_some_and(|at| at.saturating_add(2_000) >= since_ms));
+    let Some(done_at) = of_send("done").filter_map(|event| event["ts"].as_u64()).max() else { return false };
     // `stream_end` proves nothing: it may come before the answer or outlive its loss. A whole answer (or the `silent` list of a
     // turn without text) of this send does.
-    mine("answer").any(|event| event["data"]["complete"] == true) || mine("silent").next().is_some() || now_ms >= done_at.saturating_add(END_GRACE_MS)
+    of_send("answer").any(|event| event["data"]["complete"] == true) || of_send("silent").next().is_some() || now_ms >= done_at.saturating_add(END_GRACE_MS)
 }
 
 pub(super) fn is_held(browser: &str, tab: u64) -> bool {
