@@ -173,21 +173,17 @@
   // Pure: the prompt of a request body as the events to emit.
   const bodyPromptEvents = (conversationId, prompt, extra = {}) => pieces(prompt.text).map((text, index, all) =>
     ['prompt', { conversationId, messageId: prompt.id, part: index + 1, parts: all.length, text, ...extra }]);
-  // The end of a turn whose stream is gone: the page's socket may still name it; if not, it is said to be uncertain.
-  const endUncertain = (answer, data) => {
-    if (!answer.finished) setTimeout(() => finish(answer, { reason: 'aborted', ...data, uncertain: true }), ABORT_GRACE_MS);
-  };
   // The request failed before any response.
   const lost = (error, startedAt, conversationId, prompt) => {
     bezbrowser.emit('error', { message: String(error?.message ?? error) });
     if (!conversationId) return;
-    // The socket may name the end, but nobody here has read the answer: the end stays uncertain and herder looks at the page.
+    // Nobody here will read the answer, so the uncertain end is told at once: a chat that is said to run is not read, and
+    // the delivery itself could not be confirmed. The socket may still name the end: that one is told too.
     const answer = { conversationId, finished: false, unread: true };
     open.set(conversationId, answer);
     bezbrowser.emit('conversation', { conversationId, startedAt });
     for (const [name, data] of prompt ? bodyPromptEvents(conversationId, prompt, { unconfirmed: true }) : []) bezbrowser.emit(name, data);
-    bezbrowser.emit('stream_end', { conversationId, reason: 'aborted' });
-    endUncertain(answer);
+    bezbrowser.emit('done', { conversationId, reason: 'aborted', uncertain: true });
   };
 
   async function follow(response, startedAt, bodyChat, bodyMsg) {
@@ -249,7 +245,7 @@
     if (conversationId) { const quiet = silentMessages(answers); if (quiet.length) bezbrowser.emit('silent', { conversationId, ids: quiet }); }
     if (reason !== 'aborted') { finish(answer, { reason, status: response.status }); return; }
     bezbrowser.emit('stream_end', { conversationId, reason });
-    endUncertain(answer, { status: response.status });
+    if (!answer.finished) setTimeout(() => finish(answer, { reason, status: response.status, uncertain: true }), ABORT_GRACE_MS);
   }
 
   // The page's user WebSocket (opened at load, so this needs runAt document_start): only read.

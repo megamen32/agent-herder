@@ -76,7 +76,11 @@ function pageMain(initial, sidebar, account) {
       const bubble = document.createElement("div"); bubble.dataset.userMessageBubble = ""; bubble.style.whiteSpace = "pre-wrap"; bubble.append(text);
       if (text.length > 300) { const more = document.createElement("button"); more.type = "button"; more.style.display = "block"; more.textContent = "Показать ещё"; bubble.append(more); }
       el.append(bubble);
-    } else el.textContent = text;
+    } else {
+      // Like the site: the text sits in a response body that names its message.
+      const body = document.createElement("div"), named = document.createElement("div");
+      body.dataset.responseBody = ""; named.dataset.dilMessageId = id; named.textContent = text; body.append(named); el.append(body);
+    }
     if (role === "user") el.dataset.acceptedPromptId = id; else el.dataset.finalResponse = "";
     main.append(el); return el;
   };

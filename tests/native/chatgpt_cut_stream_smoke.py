@@ -11,20 +11,26 @@ failed after the site had taken the question has no stream at all: the script mu
 import sys
 
 from ahap_opencode_stand import rpc_tool
+from bezbrowser_smoke import mutate, tool
 from browser_adapter_smoke import exact
 from chatgpt_draft_smoke import main, open_chat, wait_for
 from chatgpt_lost_end_smoke import texts, turn
 
 
-def ask(world, rpc, session, question, seconds):
+def final(rpc, session):
+    page = tool(rpc, "session_messages", session_ref=session)["page"]
+    return page["messages"][-1]["id"] in page.get("ended_message_ids", [])
+
+
+def ask(world, rpc, session, question, seconds, send=rpc_tool):
     before = len(world.rows("send"))
-    rpc_tool(rpc, "deliver_message", {"session_ref": session, "mode": "start", "message": question,
-                                      "request_key": f"cut-stream-{before}"})
+    send(rpc, "deliver_message", {"session_ref": session, "mode": "start", "message": question,
+                                  "request_key": f"cut-stream-{before}"})
     exact(bool(wait_for(lambda: len(world.rows("send")) > before, 20)), True, "the question is sent")
     answered = [question, world.rows("send")[-1]["reply"]]
     loads = len(world.rows("document"))
-    # As a waiting caller does: the status and the messages, until the answer is there.
-    read = lambda: turn(rpc, session).startswith("ended") and texts(rpc, session)[-2:] == answered
+    # As a waiting caller does: the status and the messages, until the answer is there and says itself that it ended.
+    read = lambda: turn(rpc, session).startswith("ended") and texts(rpc, session)[-2:] == answered and final(rpc, session)
     exact(wait_for(read, seconds), True, f"the answer to «{question}» is read")
     return len(world.rows("document")) - loads
 
@@ -53,7 +59,8 @@ def run(stack, bins, root):
     world.flag("cut-half", on=False)
     world.flag("cut", on=False)
     world.flag("lost-reply")
-    exact(ask(world, rpc, session, "Вопрос с оборванным запросом", 60), 1, "pages loaded for an answer without a stream")
+    # `mutate`: the delivery is confirmed too, or the autopilot repeats it for ever.
+    exact(ask(world, rpc, session, "Вопрос с оборванным запросом", 60, send=mutate), 1, "pages loaded for an answer without a stream")
     return {"chat": world.rows("send")[0]["chat"]}
 
 

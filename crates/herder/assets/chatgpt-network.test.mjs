@@ -203,10 +203,11 @@ test('a request that failed without a response is a cut turn of its chat with an
   vm.runInContext("new WebSocket('wss://ws.chatgpt.com/x')", context);
   const post = body => vm.runInContext(`fetch('/backend-api/f/conversation', {method: 'POST', body: ${JSON.stringify(body)}}).catch(() => {})`, context);
   post(requestBody(CHAT));
-  await settle(events, 'stream_end');
-  same(events.map(([name]) => name), ['ready', 'error', 'conversation', 'prompt', 'stream_end']);
+  await settle(events, 'done');
+  same(events.map(([name]) => name), ['ready', 'error', 'conversation', 'prompt', 'done']);
   same(events[1][1], { message: 'Failed to fetch' });
   same([events[2][1].conversationId, events[3][1].text, events[3][1].unconfirmed], [CHAT, 'second prompt', true]);
+  same(events[4][1], { conversationId: CHAT, reason: 'aborted', uncertain: true }, 'at once: a running chat is not read');
   const frame = JSON.stringify([{ topic_id: 'conversations', payload: { type: 'conversation-turn-complete', payload: { conversation_id: CHAT, current_message_id: 'a1' } } }]);
   for (const listener of sockets[0].listeners) listener({ data: frame });
   same(events.at(-1), ['done', { conversationId: CHAT, reason: 'turn_complete', currentMessageId: 'a1', uncertain: true }], 'nobody read the answer: the page is asked');
