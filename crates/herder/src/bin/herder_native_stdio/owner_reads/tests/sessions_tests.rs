@@ -68,6 +68,29 @@ use super::*;
         assert_eq!(none["complete"], true);
     }
 
+    /// Live 25.12: a Dot registered by hand under its bare id stayed without a title, the account's list names it `chatgpt::dot_…`.
+    #[test]
+    fn a_session_registered_by_its_bare_id_shows_what_the_source_lists_under_the_full_one() {
+        let f = Fixture::new();
+        for (reference, native) in [("bare", "dot_a"), ("both", "b"), ("full", "chatgpt::c")] {
+            f.create("alice", reference, &f.policy.instance, native);
+        }
+        let request = catalog::Request::Sessions(catalog::Sessions::List {
+            project_ref: None, node_ref: None, instance_ref: None, cursor: None, scope: None,
+            archived: None, parent: None, limit: None, status: None, panel_snapshot: false,
+        });
+        let listed = payload(f.invoke(request, |_: &str, _: Value| Ok(json!([
+            {"id":"chatgpt::dot_a","title":"Dot"},
+            {"id":"chatgpt::b","title":"other name"},
+            {"id":"b","title":"own name"},
+            {"id":"chatgpt::c","title":"chat"},
+            {"id":"chatgpt::stranger","title":"not registered"}
+        ]))));
+        let titles: BTreeMap<_, _> = listed["sessions"].as_array().unwrap_or_else(|| panic!("{listed}")).iter()
+            .map(|row| (row["session_ref"].as_str().unwrap(), row["title"].as_str())).collect();
+        assert_eq!(titles, BTreeMap::from([("bare", Some("Dot")), ("both", Some("own name")), ("full", Some("chat"))]));
+    }
+
     #[test]
     fn bounded_corpus_keeps_the_newest_registrations() {
         // Production 20.12: 279 OpenCode bindings over a 256 bound, cut by

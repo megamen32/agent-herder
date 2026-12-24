@@ -101,23 +101,26 @@ pub(in super::super) fn observe<E>(
     let response = native("listSessions", json!({"options":{"limit":CORPUS_LIMIT.max(corpus.sessions.len())}}))
         .map_err(|_| "source_unavailable")?;
     let rows = response.as_array().ok_or("invalid_source_response")?;
-    let mut observed = BTreeMap::new();
+    let registered: std::collections::BTreeSet<_> = corpus.sessions.iter().map(|(_, address)| address.native_session_id.as_str()).collect();
+    let (mut observed, mut by_bare_id) = (BTreeMap::new(), BTreeMap::new());
     for row in rows {
         let Some(id) = row.get("id").and_then(Value::as_str) else {
             continue;
         };
-        if !corpus
-            .sessions
-            .iter()
-            .any(|(_, a)| a.native_session_id == id)
+        if registered.contains(id) {
+            if observed.insert(id.to_owned(), row.clone()).is_some() {
+                return Err("ambiguous_native_identity");
+            }
+        } else if let Some((_, bare)) = id.split_once("::")
+            && registered.contains(bare)
         {
-            continue;
-        }
-        if observed.insert(id.to_owned(), row.clone()).is_some() {
-            return Err("ambiguous_native_identity");
+            // Registered by its bare id, listed as `harness::id`.
+            by_bare_id.insert(bare.to_owned(), row.clone());
         }
     }
-    Ok(observed)
+    // The row that carries the registered id itself wins.
+    by_bare_id.extend(observed);
+    Ok(by_bare_id)
 }
 
 pub(in super::super) fn ingest(
