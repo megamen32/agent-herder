@@ -481,16 +481,14 @@ impl ChatGptReader {
         timeout(Duration::from_secs(receipt_step::WAIT_SECS), async {
             let mut observed = candidate.map(str::to_owned);
             let mut feed = network_step::Feed::new(chrono::Utc::now().timestamp_millis().max(0) as u64);
-            let mut refused = false; // the provider refused a read of ours: no more requests of ours for this receipt
             for attempt in 0..receipt_step::ATTEMPTS {
                 sleep(Duration::from_millis(receipt_step::pause_ms(attempt))).await;
                 let answer = self.native("receipt", json!({
                     "id": conversation_id, "observedId": observed, "before": before, "text": text, "ticket": ticket,
-                    // The receipt of a send is the page's own event; this read asks the page for what it already holds and
-                    // makes no request of ours (a request of ours got a 429 and a cooldown of the profile, live 24.12); only where the page's events reach us (bezbrowser).
-                    "offline": refused || (self.cdp.is_bezbrowser() && receipt_step::offline_read(attempt)), // other transports (the extension) have no events of the page to wait for
+                    // The receipt of a send is the page's own event: this read asks the page for what it already holds and makes
+                    // no request of ours, none at all (a request of ours got a 429 and a cooldown of the profile, live 24.12).
+                    "offline": self.cdp.is_bezbrowser(), // the extension transport has no events of the page to wait for
                 })).await;
-                if matches!(&answer, Err(ChatGptReadError::ProviderStatus(_) | ChatGptReadError::RateLimited(_))) { refused = true; }
                 let read = answer.ok();
                 let read = rendered::receipt_dom::upgrade(self, read, conversation_id, before, text).await;
                 if attempt % 5 == 0 { diag::emit(&diag::receipt(attempt, read.as_ref())); }
