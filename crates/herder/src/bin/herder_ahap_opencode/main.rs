@@ -6,6 +6,7 @@ use herder::{
         opencode::{
             connection::{OpenCodeAuth, OpenCodeConnection},
             create::OpenCodeCreateControl,
+            extension_set,
             extensions::{self, ExtensionReadError},
             read::{OpenCodeSession, OpenCodeSessionPage, OpenCodeSessionReader},
         },
@@ -43,6 +44,7 @@ const METHODS: &[&str] = &[
     "readModelCatalog",
     "listModels",
     "listExtensions",
+    "applyExtension",
     "createSession",
     "sendMessage",
     "stopSession",
@@ -353,6 +355,17 @@ async fn invoke(peer: &OpenCodeConnection, c: &Call) -> Reply {
                 Ok(rows) => serde_json::to_value(rows).map_err(|_| FAILED),
                 Err(ExtensionReadError::ProjectNotFound) => Err(Fault { message: "Project directory not found", ..BAD }),
                 Err(ExtensionReadError::Unavailable) => Err(FAILED),
+            };
+        }
+        "applyExtension" => {
+            let change = serde_json::from_value(opts).map_err(|_| BAD)?;
+            return match extension_set::apply(peer, &change).await {
+                Ok(receipt) => serde_json::to_value(receipt).map_err(|_| FAILED),
+                Err(code) => Err(Fault {
+                    message: code,
+                    data: Some(json!({"outcome":"not_submitted","notSubmitted":true,"admitted":false,"reason":code})),
+                    ..FAILED
+                }),
             };
         }
         "createSession" => {

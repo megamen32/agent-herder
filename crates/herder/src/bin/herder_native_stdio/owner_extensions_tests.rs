@@ -31,7 +31,11 @@ async fn ask(principal: &str, instance: &str, project: Option<&str>, caps: Value
         kind: Some(ExtensionKind::Mcp),
         project: project.map(str::to_owned),
     });
-    call(&identity, &request, &policy(), &caps, Source::None)
+    answered(&identity, &request, &caps).await
+}
+
+async fn answered(identity: &ConnectionIdentity, request: &Request, caps: &Value) -> Value {
+    call(identity, request, &policy(), caps, Source::None)
         .await
         .unwrap()
         .structured_content
@@ -92,4 +96,56 @@ fn a_fleet_listing_keeps_equal_rows_of_different_instances_and_is_complete() {
         json!([{"name":"same","instance_ref":"one"},{"name":"same","instance_ref":"two"}])
     );
     assert_eq!(merged["complete"], true);
+}
+
+fn set_request(instance: &str, project: Option<&str>) -> Request {
+    let arguments = json!({"action":"set_extension","instance_ref":instance,"change":"add","kind":"mcp",
+        "name":"docs","project":project,"server":{"url":"https://h/mcp"},"force":true});
+    Request::Discover(serde_json::from_value(arguments).unwrap())
+}
+
+#[tokio::test]
+async fn a_change_is_refused_with_the_reason_and_what_it_was_about() {
+    let caller = |principal: &str| {
+        let id = PrincipalId(principal.into());
+        ConnectionIdentity::new(Caller::Principal(VerifiedPrincipal { id }), None)
+    };
+    let caps = json!({"extensions":{"mcp":{"scopes":["global"],"actions":["add"]}}});
+    for (principal, instance, project, caps, code) in [
+        ("stranger", "one", None, &caps, "unauthorized"),
+        ("local-owner", "two", None, &caps, "owner_profile_mismatch"),
+        ("local-owner", "one", None, &json!({}), "not_declared"),
+        ("local-owner", "one", Some("/p"), &caps, "only_global_scope_supported"),
+        ("local-owner", "one", None, &caps, "source_unavailable"),
+    ] {
+        let value = answered(&caller(principal), &set_request(instance, project), caps).await;
+        assert_eq!((&value["code"], &value["effect"]), (&json!(code), &json!("none")));
+    }
+    let value = answered(&caller("local-owner"), &set_request("one", None), &caps).await;
+    assert_eq!((&value["name"], &value["instance_ref"]), (&json!("docs"), &json!("one")));
+}
+
+#[test]
+fn a_request_becomes_one_change_of_the_contract() {
+    use herder::adapters::ahap_contract::by_name;
+    let change = change(&set_request("one", Some("/p"))).unwrap();
+    assert!(change.force);
+    assert_eq!(change.project.as_deref(), Some("/p"));
+    let params = json!({"options":change});
+    assert!(jsonschema::is_valid(&by_name("applyExtension").unwrap().params_schema(), &params), "{params}");
+    let list = Request::Discover(Discover::Extensions { instance_ref: "one".into(), kind: None, project: None });
+    assert_eq!(super::change(&list), None);
+}
+
+#[test]
+fn only_proof_says_that_nothing_changed() {
+    for (error, code, effect) in [
+        (AhapError::NotSubmitted("name_taken".into()), "name_taken", "none"),
+        (AhapError::Unsupported, "method_not_advertised", "none"),
+        (AhapError::BeforeSend, "source_unavailable", "none"),
+        (AhapError::OutcomeUnknown, "outcome_unknown", "unknown"),
+        (AhapError::Unavailable, "outcome_unknown", "unknown"),
+    ] {
+        assert_eq!(adapter_refusal(error), Refusal { code: code.into(), effect });
+    }
 }

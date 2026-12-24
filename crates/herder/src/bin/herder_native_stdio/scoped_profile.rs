@@ -9,6 +9,8 @@ mod launch;
 mod trust;
 #[path = "scoped_profile/types.rs"]
 mod types;
+#[path = "scoped_profile/workspace.rs"]
+mod workspace;
 #[cfg(test)]
 #[path = "scoped_profile/enrollment_tests.rs"]
 mod enrollment_tests;

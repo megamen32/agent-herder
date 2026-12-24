@@ -109,6 +109,12 @@ fn validate_results_and_retry_fences() {
             json!([{"kind":"mcp","name":"m","scope":"project","status":"connected"}]),
             json!([{"kind":"mcp","name":"m"}]),
         ),
+        (
+            "applyExtension",
+            json!({"options":{"change":"remove","kind":"mcp","name":"m"}}),
+            json!({"outcome":"removed","changed":true,"scope":"global"}),
+            json!({"outcome":"gone","changed":true,"scope":"global"}),
+        ),
     ] {
         let call = Profile::new("x", &[method])
             .unwrap()

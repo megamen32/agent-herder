@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
-    adapters::ahap_contract::{Extension, ListExtensionsOptions},
-    domain::extensions::valid_project,
+    adapters::ahap_contract::{Extension, ExtensionReceipt, ListExtensionsOptions},
+    domain::{extension_change::ExtensionChange, extensions::valid_project},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::de::DeserializeOwned;
@@ -41,7 +41,7 @@ pub(super) fn params(method: &str, mut v: Value, browser: bool) -> Result<Params
         "getCodexHistoryPage" => ("id limit", "cursor"),
         "getSessionMessages" | "getSessionMessagesPage" => ("id", "limit"),
         "readModelCatalog" => ("", "forceRefresh"),
-        "createSession" | "createSessionWithOptions" => ("options", ""),
+        "createSession" | "createSessionWithOptions" | "applyExtension" => ("options", ""),
         "renameSession" | "sendMessage" | "sendActiveMessage" | "compactSession"
         | "setPermissions" => ("id options", ""),
         "stopSession" | "cancelTurn" => ("id", "inputId"),
@@ -78,6 +78,7 @@ pub(super) fn params(method: &str, mut v: Value, browser: bool) -> Result<Params
                 && o.get("cwd")
                     .is_none_or(|x| x.as_str().is_some_and(valid_project))
         }
+        "applyExtension" => typed::<ExtensionChange>(o),
         "createSession" | "createSessionWithOptions" => {
             exact(&o["name"]) && o["cwd"].as_str().is_some_and(|s| s.starts_with('/'))
         }
@@ -123,6 +124,7 @@ pub(super) fn result(call: &Call, mut v: Value) -> Result<Value, Fault> {
         "getExecutionProfile" => v.is_object() && typed::<BTreeMap<String, String>>(&v),
         "listModels" => typed::<Vec<String>>(&v),
         "listExtensions" => typed::<Vec<Extension>>(&v),
+        "applyExtension" => typed::<ExtensionReceipt>(&v),
         "pollEvents" => v.is_object() && typed::<EventBatch>(&v),
         "getTranscript" | "getCoordinationActiveTurnId" => v.is_null() || v.is_string(),
         "listSessions" | "listActiveSessions" | "findNamedSessions" | "listProjects" => {

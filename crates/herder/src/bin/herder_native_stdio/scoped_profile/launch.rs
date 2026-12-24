@@ -207,6 +207,7 @@ fn open_bound_owner(path: &Path, stdio: bool) -> Result<OpenedOwner, Box<dyn std
     }) {
         return Err(invalid().into());
     }
+    super::workspace::restore(&owner.instance, &owner.cwd);
     Ok(OpenedOwner::new(authority, owner, profile.database, profile.gate, profile.generation))
 }
 /// A protected profile grants only exact existing native identities in its

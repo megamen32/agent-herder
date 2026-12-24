@@ -1,7 +1,7 @@
 use super::*;
 
 catalog! {
-    "discover" => Discover(Discover) { read: ["nodes", "instances", "models", "projects", "model_quotas", "extensions"], mutate: [] },
+    "discover" => Discover(Discover) { read: ["nodes", "instances", "models", "projects", "model_quotas", "extensions"], mutate: ["set_extension"] },
     "sessions" => Sessions(Sessions) { read: ["list", "inventory"], mutate: [] },
     "session" => Session(Session) { read: ["recent", "context", "messages", "search", "last_assistant", "attachment", "resolve", "watch_snapshot", "status", "queue_get"], mutate: ["archive", "unarchive", "register", "workspace", "queue_resume"] },
     "create" => Create(Create) { read: [], mutate: ["create","named","cloud"] },
@@ -36,6 +36,21 @@ actions!(Discover {
         kind: Option<ExtensionKind>,
         /// Absolute project directory on the instance's host; omitted: what is attached globally.
         project: Option<String>,
+    },
+    SetExtension {
+        instance_ref: String,
+        change: ExtensionAction,
+        kind: ExtensionKind,
+        /// Name of the MCP server or skill inside the harness.
+        name: String,
+        /// Absolute project directory on the instance's host; omitted: attach globally.
+        project: Option<String>,
+        /// The MCP server to add: `url` for a remote one or `command` for a local one.
+        server: Option<McpServer>,
+        /// Full text of SKILL.md for a skill to add, with `name` and `description` in its header.
+        content: Option<String>,
+        /// Add: replace an entry of the same name. Remove: also a skill that other harnesses read.
+        force: Option<bool>,
     },
 });
 actions!(Sessions {

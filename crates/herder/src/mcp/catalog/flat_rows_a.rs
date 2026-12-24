@@ -44,6 +44,13 @@ pub(super) const FLAT_ROWS_A: &[Flat] = &[
         read_only: true,
     },
     Flat {
+        name: "extension_set",
+        tool: "discover",
+        action: Some("set_extension"),
+        description: "Attach, detach, enable or disable one MCP server or skill of a harness instance, globally or for one project. Runs at once, without asking the person. `outcome` is what the harness shows afterwards: working, needs_login, not_connected, disabled, removed or not_confirmed. Calling it again with the same arguments is safe.",
+        read_only: false,
+    },
+    Flat {
         name: "session_list",
         tool: "sessions",
         action: Some("list"),

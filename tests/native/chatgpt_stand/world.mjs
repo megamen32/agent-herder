@@ -239,6 +239,8 @@ async function call(name, a, client) {
   if (name === "browser_script_get") return scripts.has(a.name) ? ok(scripts.get(a.name)) : bad("SCRIPT_NOT_FOUND");
   if (name === "browser_script_delete") { scripts.delete(a.name); for (const t of tabs.values()) { const i = t.inject.get(a.name); if (i) { t.inject.delete(a.name); await t.cdp.send("Page.removeScriptToEvaluateOnNewDocument", { identifier: i }).catch(() => {}); } } return ok({ deleted: true }); }
   if (name === "browser_script_events") {
+    // `no-ring`: the ring of the bridge no longer holds the old events (it keeps a few hundred): a chat is read from its page.
+    if (flag("no-ring")) return ok({ events: [], next: Math.max(a.since ?? 0, 0) });
     const limit = a.limit ?? 100; const hit = events.filter(e => e.seq > (a.since ?? 0) && (!a.script || e.script === a.script) && (a.tabId === undefined || e.tabId === a.tabId)).slice(0, limit);
     return ok({ events: hit, next: hit.length ? hit.at(-1).seq : Math.max(a.since ?? 0, 0) });
   }
