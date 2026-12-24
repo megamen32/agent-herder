@@ -4,6 +4,7 @@
 use super::{
     ask_delivery::{self, Delivery},
     ask_queue::{self, Ask, Queue, Role},
+    chat_run,
     executor,
     production_edges::run_request_key,
     tick::Receipt,
@@ -138,12 +139,28 @@ pub fn ask_of_run(run: &RunView) -> Option<Ask> {
     })
 }
 
+/// Pure: the key of the chat run that asked: a tick keys its asks `{run key}:{record version}:{index}`.
+fn asking_run(ask_key: &str) -> Option<&str> {
+    let mut parts = ask_key.rsplitn(3, ':');
+    let numbered = |part: Option<&str>| part.is_some_and(|part| part.parse::<u64>().is_ok());
+    (numbered(parts.next()) && numbered(parts.next())).then(|| parts.next()).flatten()
+}
+
+/// Pure: whether the chat run that asked is over, so nobody waits for the answer. A run without a job is not
+/// over: the first ask of a run may be admitted before the run itself.
+fn abandoned(runs: &[RunView], ask: &Ask) -> bool {
+    asking_run(&ask.key).map(chat_run::request_key).is_some_and(|key| {
+        runs.iter().any(|run| run.kind == "workflow" && run.request_key == key && run.phase != Phase::Open)
+    })
+}
+
 /// The open asks in admission order, as the per-session queue. A conflicting duplicate key is
-/// skipped: the first admitted entry keeps its place.
+/// skipped: the first admitted entry keeps its place. An open ask of a run that is over holds nobody back.
 pub fn open_queue(runs: &[RunView]) -> Queue {
     runs.iter()
         .filter(|run| run.phase == Phase::Open)
         .filter_map(ask_of_run)
+        .filter(|ask| !abandoned(runs, ask))
         .fold(Queue::default(), |queue, ask| ask_queue::enqueue(&queue, ask).unwrap_or(queue))
 }
 
@@ -293,6 +310,32 @@ mod tests {
         assert_eq!(ask_queue::next(&queue, "shared"), Some(&b));
         assert_eq!(ask_queue::next(&queue, "other"), Some(&c));
         assert_eq!(queue.entries.len(), 2);
+    }
+
+    #[test]
+    fn autopilot_ask_run_queue_skips_the_asks_of_ended_runs() {
+        let of_a = ask("autopilot:a:12:0", "shared", Role::Summarizer);
+        let of_b = ask("autopilot:b:3:0", "shared", Role::Leader);
+        let chat = |phase| RunView { request_key: chat_run::request_key("autopilot:a"), args: Value::Null, ..run_of(&of_a, phase, Value::Null) };
+        let asks = [run_of(&of_a, Phase::Open, Value::Null), run_of(&of_b, Phase::Open, Value::Null)];
+        let cases = [
+            ("not admitted yet", None, &of_a),
+            ("live", Some(Phase::Open), &of_a),
+            ("stopped", Some(Phase::Ended), &of_b),
+            ("completed", Some(Phase::Completed), &of_b),
+        ];
+        for (name, phase, head) in cases {
+            let runs: Vec<RunView> = asks.iter().cloned().chain(phase.map(chat)).collect();
+            assert_eq!(ask_queue::next(&open_queue(&runs), "shared"), Some(head), "{name}");
+        }
+    }
+
+    #[test]
+    fn autopilot_ask_run_asking_run_table() {
+        let cases = [("autopilot:a:12:0", Some("autopilot:a")), ("autopilot:a:finish", None), ("autopilot:a:x:0", None), ("7:0", None), ("k", None)];
+        for (key, run) in cases {
+            assert_eq!(asking_run(key), run, "{key}");
+        }
     }
 
     #[test]

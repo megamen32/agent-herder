@@ -2,7 +2,10 @@
 //! workflow store and a fake owner port. The chat record is the one production held on 23.12.2026, when the
 //! leader's «continue» was handed out once, was not sent, and nobody repeated or named it. The list row has the shape
 //! of the live `session_list`, the refusal is the recorded one.
-use super::{ChatRecord, DiscoveryEdge, edge, settings, tick::{Effect, Intent}, tick_edge, tick_loop::Account};
+use super::{
+    ChatRecord, DiscoveryEdge, ask_queue::{Ask, Role}, ask_run, chat_run, edge, production_ask, production_edges, settings,
+    tick::{Effect, Intent}, tick_edge, tick_loop::Account,
+};
 use crate::adapters::chatgpt::passive::{ConversationSnapshot, PassiveError};
 use crate::auth::identity::{Caller, ConnectionIdentity, PrincipalId, VerifiedPrincipal};
 use crate::mcp::{catalog, transport::{ApplicationFuture, ApplicationPort}};
@@ -253,4 +256,55 @@ fn a_report_with_an_unknown_outcome_keeps_its_key() {
     let calls = owner.calls.lock().unwrap().clone();
     let keys: std::collections::BTreeSet<&String> = calls.iter().map(|(_, key, _)| key).collect();
     assert_eq!((calls.len(), keys.len()), (3, 1), "{calls:?}");
+}
+
+/// The question of a run to the summarizer; its key is the one the tick gives an ask intent.
+fn question(run_key: &str) -> Ask {
+    Ask { key: format!("{run_key}:1:0"), session: "session:summarizer".into(), role: Role::Summarizer, prompt: "Извлеки цель".into() }
+}
+
+/// Production 24.12.2026: a run stopped by its time limit left its question to the summarizer open, and the
+/// questions of every later chat waited behind it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_open_question_of_a_stopped_run_does_not_hold_the_role_chat() {
+    let directory = tempfile::tempdir().unwrap();
+    let app = application(directory.path(), &Arc::new(Owner { answers: Mutex::new([Answer::Sent, Answer::Sent].into()), ..Owner::default() }));
+    let start = |key: &str| {
+        let args = json!({"profile": "maha", "chat": key, "start": {}});
+        app.start_run_with_request_key(chat_run::CHAT_RUN.into(), "export default async () => { await sleep(3600000); }".into(), args, None, Some(key.into()))
+            .map(|_| ())
+    };
+    start("run-a").unwrap();
+    start("run-b").unwrap();
+    production_ask::admit_ask(&app, &question("run-a")).unwrap();
+    assert_eq!(production_ask::admit_ask(&app, &question("run-b")), Err(ask_run::BEHIND.into()), "a live run keeps its turn");
+
+    production_edges::stop_admitted_run(&app, chat_run::CHAT_RUN, "run-a", "progress timed out").unwrap();
+    let views = production_ask::run_views(&app).unwrap();
+    let left = ask_run::latest_attempt(&views, &question("run-a").key).unwrap();
+    assert_eq!(left.phase, ask_run::Phase::Open, "the question itself is still waiting for its answer");
+    assert_eq!(production_ask::admit_ask(&app, &question("run-b")), Ok(()));
+}
+
+/// The sweep names the reason every minute the question of a chat waits, not only on the minute it was asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_that_waits_for_the_role_chat_is_named_by_the_sweep() {
+    let directory = tempfile::tempdir().unwrap();
+    let app = application(directory.path(), &Arc::new(Owner { answers: Mutex::new([Answer::Sent].into()), ..Owner::default() }));
+    production_ask::admit_ask(&app, &question("run-a")).unwrap();
+    let store = edge::WorkflowEdge { application: &app, selected: tick_edge::selected(&app.workflows).unwrap(), profile: "maha", chat: CHAT };
+    let (mut waiting, token) = store.load("maha", CHAT).unwrap();
+    let asked = question("run-b");
+    waiting.version += 1;
+    waiting.runtime.pending = vec![Intent {
+        key: asked.key,
+        effect: Effect::AskSummarizer { session: asked.session, result_id: "r".into(), prompt: asked.prompt },
+        receipt: None,
+        attempts: 0,
+    }];
+    assert!(store.compare_and_set(&waiting, token).unwrap());
+    let unread: Result<Option<ConversationSnapshot>, PassiveError> = Ok(None);
+    let definition = tick_edge::selected(&app.workflows).unwrap();
+    let (_, warnings) = tick_edge::settle(&app, &definition, &account(), CHAT, &unread, &[], T0, None).await.unwrap();
+    assert!(warnings.iter().any(|line| line.contains(CHAT) && line.contains(ask_run::BEHIND)), "{warnings:?}");
 }

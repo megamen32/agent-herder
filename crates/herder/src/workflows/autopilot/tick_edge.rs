@@ -485,7 +485,8 @@ pub(super) async fn settle(
         _ => Vec::new(),
     });
     // A failed admission leaves the intent pending; the next tick tries it again.
-    let _ = live::execute(&production, &tick_loop::redrive(&record, runs, now_ms)).await;
+    let redriven = live::execute(&production, &tick_loop::redrive(&record, runs, now_ms)).await;
+    warnings.extend(redriven.into_iter().filter_map(Result::err).map(|reason| format!("chat {chat}: {reason}")));
     let others = other_reservations(&app.workflows, &edge::key(&account.profile, chat))
         .map_err(|error| error.to_string())?;
     let candidate = account.chat_reservation(chat);
