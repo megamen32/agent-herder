@@ -5,7 +5,7 @@ on:
   # runs on every pull request that can change the browser path, so a break at
   # the seams between herder, the page and the provider is caught before merge.
   # No `paths` filter: the workflow always starts, so "Browser fixture and ChatGPT recovery"
-  # always reports (skipped counts as passed) and can be a required check. The relevance
+  # always reports and can be a required check. The relevance
   # decision is scripts/browser-fixture-needed.py, a pure function of the changed files.
   pull_request:
     types: [opened, synchronize, reopened, labeled, unlabeled]
@@ -28,16 +28,20 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  decide:
-    name: Browser fixture decision
-    if: github.event_name == 'pull_request'
+  native-recovery-browser:
+    # The required check of main. One machine on purpose: when GitHub's queue is long, every extra job waits for a
+    # machine again. The three lanes run at once (tests/native/browser_fixture_lanes.sh).
+    name: Browser fixture and ChatGPT recovery
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 25
     permissions:
       contents: read
       pull-requests: read
-    outputs:
-      run: ${{ steps.needed.outputs.run }}
+    env:
+      # One profile for every crate, so the two builds below share compiled dependencies.
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target-browser
     steps:
       - uses: actions/checkout@v4
         with:
@@ -47,38 +51,22 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+          PR: ${{ github.event.pull_request.number }}
         run: |
           python3 tests/native/test_browser_fixture_needed.py
-          gh api "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" --paginate --jq '.[].filename' > "$RUNNER_TEMP/changed.txt"
-          run=$(python3 scripts/browser-fixture-needed.py "$LABELS" < "$RUNNER_TEMP/changed.txt")
+          run=true
+          if [ -n "$PR" ]; then
+            gh api "repos/${{ github.repository }}/pulls/$PR/files" --paginate --jq '.[].filename' > "$RUNNER_TEMP/changed.txt"
+            run=$(python3 scripts/browser-fixture-needed.py "$LABELS" < "$RUNNER_TEMP/changed.txt")
+          fi
           echo "run=$run" >> "$GITHUB_OUTPUT"
           echo "browser fixture needed: $run"
-
-  # Three independent parts side by side; `native-recovery-browser` below is the single required check.
-  browser-shard:
-    name: Browser fixture part (${{ matrix.shard }})
-    needs: decide
-    if: ${{ always() && (github.event_name != 'pull_request' || needs.decide.outputs.run == 'true') }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [recovery, sends, pages]
-    env:
-      # One profile for every crate, so the two builds below share compiled dependencies.
-      CARGO_INCREMENTAL: '0'
-      CARGO_PROFILE_DEV_DEBUG: '0'
-      CARGO_TARGET_DIR: ${{ github.workspace }}/target-browser
-      BIN_DIR: ${{ github.workspace }}/target-browser/debug
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
       - uses: actions/setup-node@v4
+        if: steps.needed.outputs.run == 'true'
         with:
           node-version: '22'
       - name: Fetch browser-chat-kit next to the checkout (build.mjs reads ../browser-chat-kit)
+        if: steps.needed.outputs.run == 'true'
         run: |
           # Pinned revision: bump it deliberately when the kit changes.
           kit="$GITHUB_WORKSPACE/../browser-chat-kit"
@@ -86,6 +74,7 @@ jobs:
           git -C "$kit" fetch --depth 1 https://github.com/megamen32/browser-chat-kit b4badbd2732245504333921ea745564d08af5c8a
           git -C "$kit" checkout -q FETCH_HEAD
       - name: Install the Linux fixture tools and pinned harness binaries
+        if: steps.needed.outputs.run == 'true'
         shell: bash
         run: |
           sudo apt-get update -qq
@@ -97,142 +86,41 @@ jobs:
             'codex-native@npm:@openai/codex@0.170.0-linux-x64' '@opencode/cli-linux-x64@2.3.0' 'playwright-core@1.61.1'
       # A PR only reads the cache of main: a cache saved by a PR is invisible to other PRs and evicts the shared one.
       - uses: Swatinem/rust-cache@v2
+        if: steps.needed.outputs.run == 'true'
         with:
           workspaces: |
             crates/herder -> ../../target-browser
             deploy/fleet/owner-bootstrap -> ../../../target-browser
           shared-key: browser-debug
-          save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 'sends' }}
-      - name: Build the Rust owner and its bootstrap
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build the Rust owner, its bootstrap and the registration test
+        if: steps.needed.outputs.run == 'true'
         run: |
           cargo build --locked --manifest-path crates/herder/Cargo.toml --bin herder_native_stdio --bin herder-browser
           cargo build --locked --manifest-path deploy/fleet/owner-bootstrap/Cargo.toml
+          cargo test --locked --manifest-path crates/herder/Cargo.toml --test browser_registration --no-run
       - name: Install the pinned Chromium
+        if: steps.needed.outputs.run == 'true'
         shell: bash
         run: |
           echo "PLAYWRIGHT_MODULE=$RUNNER_TEMP/herder-recovery-cli/node_modules/playwright-core/index.mjs" >> "$GITHUB_ENV"
           echo "PLAYWRIGHT_BROWSERS_PATH=$RUNNER_TEMP/herder-playwright-browsers" >> "$GITHUB_ENV"
           PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/herder-playwright-browsers" \
             node "$RUNNER_TEMP/herder-recovery-cli/node_modules/playwright-core/cli.js" install chromium --no-shell
-      - name: Verify browser delivery and ChatGPT recovery through the Herder extension
-        if: matrix.shard == 'recovery'
+      - name: Deliveries, recovery, sends and pages at once
+        if: steps.needed.outputs.run == 'true'
         shell: bash
         run: |
-          node --test crates/herder/src/adapters/chatgpt/native.test.mjs
-          for harness in chatgpt zai; do
-            /usr/bin/python3 -uB tests/native/browser_adapter_smoke.py \
-              --bin-dir "$BIN_DIR" --extension \
-              --harness "$harness" --surface mcp --content text --iterations 1 \
-              --output "$RUNNER_TEMP/browser-delivery-$harness"
-          done
-          # Each scenario has its own home, browser and ports and mostly waits out a recovery scan, so three run at once.
-          printf '%s\n' success failed-retry lost-receipt lost-ack stale zai-refusal | xargs -P 3 -I{} \
-            /usr/bin/python3 -uB tests/native/browser_adapter_smoke.py \
-              --bin-dir "$BIN_DIR" --extension --recovery {} \
-              --output "$RUNNER_TEMP/browser-recovery-{}"
-      - name: Unit-test the fake ChatGPT model picker (pure state, no I/O)
-        if: matrix.shard == 'sends'
-        run: node --test tests/native/fixture_model_picker.test.mjs
-      - name: Verify ChatGPT model selection through the fake picker
-        if: matrix.shard == 'sends'
-        shell: bash
-        run: |
-          /usr/bin/python3 -uB tests/native/model_picker_smoke.py \
-            --bin-dir "$BIN_DIR" \
-            --output "$RUNNER_TEMP/browser-model-picker"
-      - name: Unit-test the fake ChatGPT Dot (pure room state, no I/O)
-        if: matrix.shard == 'sends'
-        run: node --test tests/native/fixture_dots.test.mjs
-      - name: List, read and send into a ChatGPT Dot through the fake bezbrowser
-        if: matrix.shard == 'sends'
-        shell: bash
-        run: |
-          sudo install -d -m 700 -o "$(id -u)" "/run/user/$(id -u)"
-          /usr/bin/python3 -uB tests/native/dots_smoke.py \
-            --bin-dir "$BIN_DIR" \
-            --output "$RUNNER_TEMP/browser-dots"
-      - name: Unit-test the fake bezbrowser decisions (pure core, no I/O)
-        if: matrix.shard == 'sends'
-        run: node --test tests/native/fake_bezbrowser_core.test.mjs
-      - name: Two turns through the fake bezbrowser (the server transport)
-        if: matrix.shard == 'sends'
-        shell: bash
-        run: |
-          # herder's create guard keeps its lock in /run/user/<uid>, not XDG_RUNTIME_DIR.
-          sudo install -d -m 700 -o "$(id -u)" "/run/user/$(id -u)"
-          /usr/bin/python3 -uB tests/native/bezbrowser_smoke.py \
-            --bin-dir "$BIN_DIR" \
-            --output "$RUNNER_TEMP/browser-recovery-bezbrowser"
-          cargo test --locked --manifest-path crates/herder/Cargo.toml --test browser_registration \
-            auto_continue_repeat_notifies_parent_after_exactly_one_prompt -- --ignored
-      - name: Tab-limit scenarios that pass (full profile is asked, never hangs)
-        if: matrix.shard == 'sends'
-        shell: bash
-        run: |
-          # ask_wait holds the create for the 60 s wait; about a minute of fixture time.
-          /usr/bin/python3 -uB tests/native/bezbrowser_tabs_smoke.py \
-            --bin-dir "$BIN_DIR" \
-            --phase ask_manual --phase ask_wait \
-            --output "$RUNNER_TEMP/browser-tabs-ask"
-      - name: Stall watchdog observation without a tab snapshot (fake bezbrowser)
-        if: matrix.shard == 'sends'
-        shell: bash
-        run: |
-          /usr/bin/python3 -uB tests/native/bezbrowser_watchdog_smoke.py \
-            --bin-dir "$BIN_DIR" \
-            --output "$RUNNER_TEMP/browser-tabs-watchdog"
-      - name: Text in the message box does not stop a send into an open ChatGPT chat
-        if: matrix.shard == 'pages'
-        shell: bash
-        run: |
-          sudo install -d -m 700 -o "$(id -u)" "/run/user/$(id -u)"
-          (cd tests/native && /usr/bin/python3 -uB test_chatgpt_chain_stand.py)
-          /usr/bin/python3 -uB tests/native/chatgpt_draft_smoke.py \
-            --bin-dir "$BIN_DIR" \
-            --output "$RUNNER_TEMP/browser-tabs-draft"
-          /usr/bin/python3 -uB tests/native/chatgpt_hydrate_smoke.py \
-            --bin-dir "$BIN_DIR" \
-            --output "$RUNNER_TEMP/browser-tabs-hydrate"
-          /usr/bin/python3 -uB tests/native/chatgpt_gone_tabs_smoke.py \
-            --bin-dir "$BIN_DIR" \
-            --output "$RUNNER_TEMP/browser-tabs-gone-tabs"
-          /usr/bin/python3 -uB tests/native/chatgpt_lost_end_smoke.py \
-            --bin-dir "$BIN_DIR" \
-            --output "$RUNNER_TEMP/browser-tabs-lost-end"
-          /usr/bin/python3 -uB tests/native/chatgpt_old_tab_smoke.py \
-            --bin-dir "$BIN_DIR" \
-            --output "$RUNNER_TEMP/browser-tabs-old-tab"
-          /usr/bin/python3 -uB tests/native/chatgpt_cut_stream_smoke.py \
-            --bin-dir "$BIN_DIR" \
-            --output "$RUNNER_TEMP/browser-tabs-cut-stream"
+          mkdir -p "$RUNNER_TEMP/browser-fixture"
+          BIN_DIR="$CARGO_TARGET_DIR/debug" OUT="$RUNNER_TEMP/browser-fixture" tests/native/browser_fixture_lanes.sh
       - name: Keep fixture receipts for diagnosis
-        if: always()
+        if: always() && steps.needed.outputs.run == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: browser-fixture-receipts-${{ matrix.shard }}
-          path: |
-            ${{ runner.temp }}/browser-delivery-*
-            ${{ runner.temp }}/browser-recovery-*
-            ${{ runner.temp }}/browser-tabs-*
+          name: browser-fixture-receipts
+          path: ${{ runner.temp }}/browser-fixture
           if-no-files-found: ignore
           retention-days: 7
-
-  native-recovery-browser:
-    # The required check of main. It passes when every part passed or the change does not need the browser.
-    name: Browser fixture and ChatGPT recovery
-    needs: [decide, browser-shard]
-    # Not always(): a run cancelled by a newer push must not wait for a machine just to turn red.
-    if: ${{ !cancelled() }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: Every part passed or was not needed
-        env:
-          DECIDE: ${{ needs.decide.result }}
-          PARTS: ${{ needs.browser-shard.result }}
-        run: |
-          echo "decision: $DECIDE, parts: $PARTS"
-          [[ "$DECIDE" =~ ^(success|skipped)$ && "$PARTS" =~ ^(success|skipped)$ ]]
 
   installed-browser:
     name: Installed Vibe functional smoke
