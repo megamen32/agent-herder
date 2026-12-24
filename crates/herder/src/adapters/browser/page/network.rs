@@ -5,6 +5,79 @@
 use super::*;
 
 const SCRIPT: &str = include_str!("../../../../assets/chatgpt-network.js");
+
+/// The hash of the script file (12 hex characters): the page's `ready` event carries it.
+fn script_version() -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(SCRIPT.as_bytes()).iter().take(6).map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// The code that is saved: the file with its own hash in it.
+fn script_code() -> String {
+    SCRIPT.replace("@@VERSION@@", &script_version())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::adapters::browser) enum ScriptState {
+    /// No `ready` of the loaded document.
+    Missing,
+    /// The loaded document runs another version (or one that names none): it still works, and is heard.
+    Old,
+    Current,
+}
+
+/// Pure: what the `ready` events since `since_ms` say about the script of the loaded document.
+fn script_state(events: &[Value], since_ms: u64, version: &str) -> ScriptState {
+    let mut ready = events.iter().filter(|event| event["name"] == "ready" && event["ts"].as_u64().is_some_and(|ts| ts >= since_ms)).peekable();
+    if ready.peek().is_none() {
+        return ScriptState::Missing;
+    }
+    if ready.any(|event| event["data"]["version"] == version) { ScriptState::Current } else { ScriptState::Old }
+}
+
+/// Pure: whether the tab goes on with the script it has: the current one, or an old one when this claim is not for a send
+/// (a reload of a tab for a new version happens at the next send into it, never at a poll).
+fn keeps_script(state: ScriptState, for_send: bool) -> bool {
+    match state {
+        ScriptState::Current => true,
+        ScriptState::Old => !for_send,
+        ScriptState::Missing => false,
+    }
+}
+
+#[test]
+fn table_the_script_of_a_document_is_missing_old_or_current() {
+    use serde_json::json;
+    let ready = |ts: u64, version: Option<&str>| json!({"name": "ready", "ts": ts, "data": {"version": version}});
+    for (events, expected) in [
+        (vec![], ScriptState::Missing),
+        (vec![ready(50, Some("v1"))], ScriptState::Missing),
+        (vec![ready(150, Some("v1"))], ScriptState::Current),
+        (vec![ready(150, Some("v0"))], ScriptState::Old),
+        (vec![ready(150, None)], ScriptState::Old),
+        (vec![ready(150, Some("v0")), ready(160, Some("v1"))], ScriptState::Current),
+    ] {
+        assert_eq!(script_state(&events, 100, "v1"), expected, "{events:?}");
+    }
+}
+
+#[test]
+fn an_old_script_is_kept_at_a_poll_and_replaced_only_at_a_send_and_the_code_names_its_version() {
+    for (state, for_send, expected) in [
+        (ScriptState::Current, true, true),
+        (ScriptState::Current, false, true),
+        (ScriptState::Old, false, true),
+        (ScriptState::Old, true, false),
+        (ScriptState::Missing, false, false),
+        (ScriptState::Missing, true, false),
+    ] {
+        assert_eq!(keeps_script(state, for_send), expected, "{state:?} {for_send}");
+    }
+    assert!(SCRIPT.contains("@@VERSION@@"));
+    let code = script_code();
+    assert!(!code.contains("@@VERSION@@") && code.contains(&script_version()));
+    assert_eq!(script_version().len(), 12);
+}
 const EVENT_LIMIT: u64 = 100;
 
 const PREFIX: &str = "herder-chatgpt-network-";
@@ -242,7 +315,7 @@ impl PageConnection {
         let scopes = if ours { vec![scope_of(*tab, &lease.id, Scope::Tab)] } else { vec![scope_of(*tab, &lease.id, Scope::Both), scope_of(*tab, &lease.id, Scope::Lease)] };
         for scope in scopes {
             let by_tab = scope["tabId"].is_u64();
-            let args = json!({"name": script_name(*tab), "code": SCRIPT, "matches": ["https://chatgpt.com/*"],
+            let args = json!({"name": script_name(*tab), "code": script_code(), "matches": ["https://chatgpt.com/*"],
                 "runAt": "document_start", "world": "MAIN", "scope": scope, "browserId": browser_id});
             if call_mcp(mcp.clone(), "browser_script_save", args).await.is_ok_and(|reply| accepted(&reply, by_tab)) {
                 return true;
@@ -303,7 +376,8 @@ impl PageConnection {
         let Self::Bezbrowser { browser_id, tab, .. } = &*self else { return };
         let key = (browser_id.clone(), *tab);
         let started = self.document_start_ms().await;
-        if self.network_script_ready(started).await {
+        let for_send = super::SENDING.try_with(|sending| *sending).unwrap_or(false);
+        if keeps_script(self.network_script_state(started).await, for_send) {
             self.keep_network_script_heard(ours).await;
             return;
         }
@@ -337,6 +411,13 @@ impl PageConnection {
 
     /// Whether the script of this tab announced itself (`ready`) since `since_ms`. The record of the script is not
     /// proof: only the event says that the script ran in the document that is loaded now.
+    async fn network_script_state(&mut self, since_ms: u64) -> ScriptState {
+        match self.network_events(0).await {
+            Some((events, _)) => script_state(&events, since_ms, &script_version()),
+            None => ScriptState::Missing,
+        }
+    }
+
     pub(in crate::adapters::browser) async fn network_script_ready(&mut self, since_ms: u64) -> bool {
         match self.network_events(0).await {
             Some((events, _)) => ready_since(&events, since_ms),
