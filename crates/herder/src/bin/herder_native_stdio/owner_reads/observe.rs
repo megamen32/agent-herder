@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::BTreeSet;
 
 /// Keep optional indexing separate from terminal events. A stale revision can
 /// request another bounded native read without replaying a terminal delivery.
@@ -101,26 +102,49 @@ pub(in super::super) fn observe<E>(
     let response = native("listSessions", json!({"options":{"limit":CORPUS_LIMIT.max(corpus.sessions.len())}}))
         .map_err(|_| "source_unavailable")?;
     let rows = response.as_array().ok_or("invalid_source_response")?;
-    let registered: std::collections::BTreeSet<_> = corpus.sessions.iter().map(|(_, address)| address.native_session_id.as_str()).collect();
-    let (mut observed, mut by_bare_id) = (BTreeMap::new(), BTreeMap::new());
+    let registered = corpus.sessions.iter().map(|(_, address)| address.native_session_id.as_str()).collect();
+    rows_by_registered_id(&registered, rows)
+}
+
+/// Pure: the source's rows of the registered sessions. A session registered by its bare id is also found by a row that
+/// names it `harness::id`; a row with the registered id itself wins, and two of those are no answer.
+fn rows_by_registered_id(registered: &BTreeSet<&str>, rows: &[Value]) -> ReadResult<BTreeMap<String, Value>> {
+    let (mut exact, mut by_bare_id) = (BTreeMap::new(), BTreeMap::new());
     for row in rows {
         let Some(id) = row.get("id").and_then(Value::as_str) else {
             continue;
         };
         if registered.contains(id) {
-            if observed.insert(id.to_owned(), row.clone()).is_some() {
+            if exact.insert(id.to_owned(), row.clone()).is_some() {
                 return Err("ambiguous_native_identity");
             }
         } else if let Some((_, bare)) = id.split_once("::")
             && registered.contains(bare)
         {
-            // Registered by its bare id, listed as `harness::id`.
             by_bare_id.insert(bare.to_owned(), row.clone());
         }
     }
-    // The row that carries the registered id itself wins.
-    by_bare_id.extend(observed);
+    by_bare_id.extend(exact);
     Ok(by_bare_id)
+}
+
+#[test]
+fn table_which_row_tells_a_registered_session() {
+    let row = |id: &str, title: &str| json!({"id": id, "title": title});
+    let found = |pairs: &[(&str, &str)]| Ok(pairs.iter().map(|(id, title)| ((*id).to_owned(), (*title).to_owned())).collect::<BTreeMap<_, _>>());
+    for (name, registered, rows, expected) in [
+        ("the id itself", "h::a", vec![row("h::a", "x")], found(&[("h::a", "x")])),
+        ("a bare id by the full one", "a", vec![row("h::a", "x")], found(&[("a", "x")])),
+        ("the id itself wins, listed last", "a", vec![row("h::a", "x"), row("a", "y")], found(&[("a", "y")])),
+        ("the id itself wins, listed first", "a", vec![row("a", "y"), row("h::a", "x")], found(&[("a", "y")])),
+        ("a full id is not found by the bare one", "h::a", vec![row("a", "x")], found(&[])),
+        ("strangers and rows without an id", "a", vec![row("h::b", "x"), json!({"title": "x"}), json!(7)], found(&[])),
+        ("two rows with the id", "a", vec![row("a", "x"), row("a", "y")], Err("ambiguous_native_identity")),
+    ] {
+        let titles = rows_by_registered_id(&BTreeSet::from([registered]), &rows)
+            .map(|rows| rows.into_iter().map(|(id, row)| (id, row["title"].as_str().unwrap().to_owned())).collect());
+        assert_eq!(titles, expected, "{name}");
+    }
 }
 
 pub(in super::super) fn ingest(

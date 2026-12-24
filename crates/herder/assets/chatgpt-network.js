@@ -187,8 +187,6 @@
     let url; try { url = new URL(href, base); } catch { return false; }
     return url.origin === new URL(base).origin && LIST.test(url.pathname) && String(method).toUpperCase() === 'GET';
   };
-  // `<prefix>~<id>` of a Dot: the prefix is 64 hex digits on some accounts and a UUID on others (`adapters/chatgpt/dots.rs`).
-  const DOT = /^(?:[0-9a-f]{64}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})~[0-9a-f]{32}$/;
   const heading = value => typeof value === 'string' && value.trim() ? value.trim().slice(0, 200) : null;
   // Pure: the chats and Dots of a list's body (`dots`: it is the list of Dots), as the events to emit. Only the id, the title
   // and the time leave the page; archived and temporary chats are not listed; an unknown shape names nothing.
@@ -197,7 +195,8 @@
     const chats = rows.map(row => row?.item && typeof row.item === 'object' ? row.item : row)
       .filter(row => row && typeof row === 'object' && typeof row.id === 'string')
       .map(row => dots
-        ? DOT.test(row.id) && (row.status ?? 'active') === 'active'
+        // Which ids are Dots is decided by the reader (`dots::session_id`): the prefix differs between accounts.
+        ? row.id.length <= 128 && (row.status ?? 'active') === 'active'
           ? { dot: row.id, title: heading(row.title) ?? heading(row.display_name) ?? heading(row.name), primary: row.is_primary === true } : null
         : /^[0-9a-f-]{36}$/.test(row.id) && row.is_archived !== true && row.is_temporary_chat !== true
           ? { id: row.id, title: heading(row.title), at: row.update_time ?? row.create_time ?? null, origin: heading(row.conversation_origin) } : null)

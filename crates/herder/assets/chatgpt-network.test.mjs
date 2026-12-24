@@ -392,7 +392,7 @@ test('the lists the page loads for itself name the chats and the Dots, without a
   const bodies = {
     '/backend-api/conversations?offset=0&limit=20': { items: [chat(CHAT), chat(other, { is_archived: true }), chat('bad')], total: 3 },
     '/backend-api/pins': [{ item_type: 'conversation', item: chat(other, { title: ' ' }) }],
-    '/backend-api/tbo?limit=10': { items: [{ id: dot, title: 'Точка', is_primary: true, status: 'active' }, { id: dot.replace('b', 'c'), status: 'deleted' }, { id: 'bad~' + 'b'.repeat(32) }] },
+    '/backend-api/tbo?limit=10': { items: [{ id: dot, title: 'Точка', is_primary: true, status: 'active' }, { id: dot.replace('b', 'c'), status: 'deleted' }, { id: 'b'.repeat(129) }] },
     '/backend-api/tbo': { items: [{ id: uuidDot, title: null, is_primary: true, status: 'active' }] },
     '/backend-api/tbo/one': { items: [{ id: dot }] },
   };
