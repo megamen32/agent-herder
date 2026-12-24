@@ -133,16 +133,17 @@ impl Drop for Look {
 /// Take in what the pages of this browser listed since the last look, and name everything known. No request to the site,
 /// no tab; without the bridge it is what was known before.
 pub(super) async fn refresh(config: &Config) -> Chats {
-    let before = known(config);
-    let (Some(mcp), Some(browser)) = (config.bezbrowser.clone(), config.browser_id.as_deref()) else { return before };
+    let (Some(mcp), Some(browser)) = (config.bezbrowser.clone(), config.browser_id.as_deref()) else { return known(config) };
     let (key, now) = (file(config), Instant::now());
     let since = {
         let mut walks = WALKS.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(walk) = next_walk(walks.get(&key).copied(), now) else { return before };
+        let Some(walk) = next_walk(walks.get(&key).copied(), now) else { return known(config) };
         walks.insert(key.clone(), walk);
         walk.since
     };
     let look = Look(key);
+    // Read once the look is ours, or it would undo what the last one saved.
+    let before = known(config);
     let Some((events, next)) = page::named_events(mcp, browser, "chats", since, RING_PAGE, RING_PAGES).await else { return before };
     let after = merge(before.clone(), &events, KEPT);
     if after != before && let Err(error) = save(config, &after) {
