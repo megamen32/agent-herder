@@ -154,9 +154,12 @@ async function serve(q, s) {
   if (p === "/chat") return s.writeHead(302, { location: "/" }).end();
   if (p === "/favicon.ico") return s.writeHead(204).end();
   if (p === "/api/auth/session") { log("own-request", { p }); return json({ account: { id: account }, user: { id: user }, accessToken: "local" }); }
-  if (p === "/backend-api/conversations") { log("own-request", { p }); return json(inventory()); }
+  // A request of the runner's own (not the page's): with `limit-after-send` every one after the first send is refused with
+  // the provider's 429, as the live site did to the receipt reads of 24.12 (and a count of them is kept for the test).
+  const own = () => { log("own-request", { p, after_send: sends > 0 }); return flag("limit-after-send") && sends > 0; };
+  if (p === "/backend-api/conversations") { if (own()) return json({ detail: "rate limited" }, 429); return json(inventory()); }
   const read = p.match(/^\/backend-api\/conversations?\/([^/]+)$/);
-  if (read) { log("own-request", { p }); return chats.has(read[1]) ? json(conversation(read[1])) : json({}, 404); }
+  if (read) { if (own()) return json({ detail: "rate limited" }, 429); return chats.has(read[1]) ? json(conversation(read[1])) : json({}, 404); }
   if (q.method === "POST" && p === "/backend-api/f/conversation") {
     const chunks = []; for await (const c of q) chunks.push(c);
     const body = JSON.parse(Buffer.concat(chunks)); const m = body.messages[0]; const text = m.content.parts[0];
