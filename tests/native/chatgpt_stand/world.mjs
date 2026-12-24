@@ -58,8 +58,9 @@ function conversation(id) {
 const inventory = () => ({ offset: 0, total: chats.size, items: [...chats].map(([id, rows]) => ({ id, title: "Fixture " + id.slice(0, 4), create_time: rows[0].time, update_time: rows.at(-1).time, async_status: 0 })).reverse() });
 
 // ---- the page (runs in Chrome)
-function pageMain(initial, sidebar, account) {
-  const form = document.querySelector("form"), box = document.querySelector("#prompt-textarea"), main = document.querySelector("main");
+function pageMain(initial, sidebar, account, hydrate) {
+  const form = document.querySelector("form"), main = document.querySelector("main");
+  let box = document.querySelector("#prompt-textarea");
   const send = form.querySelector("[data-testid=send-button]"), stop = form.querySelector("[data-stop]");
   // Like the site: the button is in the page only while an answer runs.
   const running = on => { stop.hidden = !on; if (on) form.append(stop); else stop.remove(); }; running(false);
@@ -99,8 +100,23 @@ function pageMain(initial, sidebar, account) {
     box.replaceChildren(...lines.map(l => { const p = document.createElement("p"); const t = l.join(""); t ? p.append(t) : p.append(document.createElement("br")); return p; }));
     const sel = getSelection(); sel.selectAllChildren(box.lastChild); sel.collapseToEnd();
   };
-  box.addEventListener("input", normalize, { capture: true });
-  box.oninput = controls; controls();
+  const wire = el => { el.addEventListener("input", normalize, { capture: true }); el.oninput = controls; };
+  wire(box); controls();
+  // The model picker is part of the page. With the flag `hydrate` (ms) the page is still loading from the first thing the
+  // runner asks it (`window.__hydrate()`, called by the bridge): until then the page draws its message box again at the first
+  // thing typed into it, and the picker is there only when the loading is over (the box is drawn once more then).
+  const addPicker = () => { const picker = document.createElement("button"); picker.type = "button"; picker.setAttribute("data-selected-reasoning-effort", "low"); picker.textContent = "Instant"; form.before(picker); };
+  const redraw = () => {
+    const fresh = document.createElement("div"); fresh.id = box.id; fresh.setAttribute("contenteditable", "true"); fresh.setAttribute("role", "textbox");
+    fresh.setAttribute("data-composer-markdown", ""); fresh.style.cssText = box.style.cssText;
+    box.replaceWith(fresh); box = fresh; blank(); wire(box); controls();
+  };
+  if (!hydrate) addPicker();
+  else window.__hydrate = () => {
+    if (window.__hydrating) return; window.__hydrating = true; let loading = true;
+    box.addEventListener("input", () => { if (loading) { loading = false; redraw(); } }, { once: true });
+    setTimeout(() => { if (loading && !typed()) redraw(); loading = false; addPicker(); }, hydrate);
+  };
   form.onsubmit = async event => {
     event.preventDefault(); if (send.disabled) return;
     const text = typed(), id = crypto.randomUUID();
@@ -119,7 +135,7 @@ function pageMain(initial, sidebar, account) {
   };
 }
 function render(id) {
-  const args = JSON.stringify([id && chats.has(id) ? conversation(id) : null, inventory(), account]).replaceAll("<", "\\u003c");
+  const args = JSON.stringify([id && chats.has(id) ? conversation(id) : null, inventory(), account, flag("hydrate") ? Number(readFileSync(join(dir, "hydrate"), "utf8")) || 3000 : 0]).replaceAll("<", "\\u003c");
   return `<!doctype html><html data-theme-account-id="${account}" data-theme-user-id="${user}"><meta charset="utf-8"><title>Fixture</title><main></main>
   <form><div id="prompt-textarea" contenteditable="true" role="textbox" data-composer-markdown style="min-height:20px;white-space:pre-wrap"></div>
   <input id="upload-files" type="file" multiple hidden><button id="composer-submit-button" data-testid="send-button" aria-label="Send message" type="submit">Send</button>
@@ -241,7 +257,7 @@ async function call(name, a, client) {
   const l = live(t); if (a.leaseId && l?.leaseId !== a.leaseId) return bad("LEASE_INVALID", "stale lease");
   if (name === "browser_tab_label_set") return ok({ bound: true });
   try {
-    if (name === "browser_cdp") { const r = await t.cdp.send(a.method, a.params ?? {}); if (process.env.TRACE) { const x = String(a.params?.expression ?? JSON.stringify(a.params ?? {})), k = a.method + x.slice(0, 60) + "…" + x.slice(-260) + " => " + JSON.stringify(r).slice(0, 500); if (k !== t.last) { t.last = k; log("cdp", { tab: t.id, k }); }
+    if (name === "browser_cdp") { if (flag("hydrate") && !t.hydrated && /herder\.chatgpt\.(ready|model|baseline)/.test(String(a.params?.expression ?? ""))) { t.hydrated = true; await t.cdp.send("Runtime.evaluate", { expression: "window.__hydrate && window.__hydrate()" }); } const r = await t.cdp.send(a.method, a.params ?? {}); if (process.env.TRACE) { const x = String(a.params?.expression ?? JSON.stringify(a.params ?? {})), k = a.method + x.slice(0, 60) + "…" + x.slice(-260) + " => " + JSON.stringify(r).slice(0, 500); if (k !== t.last) { t.last = k; log("cdp", { tab: t.id, k }); }
       if (x.includes('"op":"fill"') && r.result?.value?.value === false || x.includes('"op":"fill"') && JSON.stringify(r).includes("false")) log("fill-refused", { tab: t.id, html: await t.page.evaluate(() => document.querySelector("#prompt-textarea").innerHTML), inner: await t.page.evaluate(() => document.querySelector("#prompt-textarea").innerText), req: x.slice(-1500) }); } return ok(r); }
     if (name === "browser_evaluate") return ok(await t.cdp.send("Runtime.evaluate", { expression: a.expression, returnByValue: true, awaitPromise: a.awaitPromise ?? true }));
     if (name === "browser_type") {

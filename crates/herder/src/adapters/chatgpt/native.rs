@@ -1,5 +1,5 @@
 pub(crate) fn diag_emit(line: &str) { diag::emit(line); }
-mod dots; mod dots_page; mod rendered; mod refresh; mod reopen; mod turn_signals; mod foreign_draft; mod network_step; mod model; mod model_step; mod receipt_step; mod diag;
+mod dots; mod dots_page; mod rendered; mod refresh; mod reopen; mod turn_signals; mod foreign_draft; mod network_step; mod model; mod model_step; mod receipt_step; mod send_ready; mod diag;
 use std::{hash::{BuildHasher, RandomState}, time::Duration};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -55,7 +55,7 @@ impl ChatGptReader {
             "list" | "read" | "activity" | "recovery" => READ,
             "cancel" => CANCEL,
             "foreignDraft" => foreign_draft::OPERATION,
-            "download" => DOWNLOAD, "handoff" | "clickHandoff" => HANDOFF, "model" => model::PICKER,
+            "download" => DOWNLOAD, "handoff" | "clickHandoff" => HANDOFF, "model" => model::PICKER, "ready" => send_ready::READY,
             _ => COMPOSER,
         };
         rendered::prepare(&mut args, op, &self.account_scope, self.cdp.is_bezbrowser());
@@ -381,12 +381,14 @@ impl ChatGptReader {
         let ticket = RandomState::new().hash_one(()).to_string();
         let args =
             json!({"id": conversation_id, "text": text, "ticket": ticket, "recovery": recovery});
+        let (wait, window) = Self::ready_window(); let window_end = Instant::now() + window;
+        self.wait_ready(conversation_id, wait).await;
         self.select_model(conversation_id).await; let mut baseline = args.clone();
         if conversation_id.is_none() && let Some((priors, until)) = prior_homes {
             baseline["priorHomes"] = json!(priors); baseline["clearBefore"] = until.into();
         }
         let value = match self.native("baseline", baseline.clone()).await {
-            Err(error) => self.baseline_retried(conversation_id, baseline, error).await,
+            Err(error) => self.baseline_retried(conversation_id, baseline.clone(), error).await,
             Ok(value) => Ok(value),
         }.map_err(baseline_error)?;
         let before: Vec<String> = serde_json::from_value(value).map_err(|_| Refused(Refusal::Baseline))?;
@@ -436,7 +438,7 @@ impl ChatGptReader {
         } else {
             fill["attachments"] = json!(attachments);
         }
-        match self.native("fill", fill).await {
+        match self.native("fill", fill.clone()).await {
             Ok(Value::Bool(true)) => {}
             Ok(Value::String(status)) if status == "unknown" => {
                 diag::emit(&diag::unknown_step("fill", &status));
@@ -449,7 +451,10 @@ impl ChatGptReader {
             }
             other => {
                 diag::emit(&diag::fill_refused(&other));
-                return Err(Refused(Refusal::Fill));
+                if let Some(error) = Option::<BrowserSubmitError>::from(self.refill(conversation_id, text, &baseline, &fill, window_end).await) {
+                    if error == Unknown { self.fresh_blank = false; }
+                    return Err(error);
+                }
             }
         }
         let fresh = self.fresh_blank;
