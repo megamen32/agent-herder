@@ -69,7 +69,7 @@ pub(super) async fn bound<S: Source>(
     }
     feed.last_proof = Some(now);
     let (message, said) = source.first_user(&chat).await?;
-    (network_events::normalize(&said) == network_events::normalize(text)).then_some((chat, message))
+    network_events::same_text(&said, text).then_some((chat, message))
 }
 
 #[cfg(test)]
