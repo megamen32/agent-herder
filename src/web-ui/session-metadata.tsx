@@ -2,6 +2,7 @@ import React from "react";
 import "./app-crash.css";
 import { relativeTimeRu } from "./session-list.js";
 import { harnessLabel } from "./session-list-quick-filters.js";
+import { SharedTasks } from "./shared-tasks.js";
 import { readPanelLayout, writePanelLayout } from "./ui-layout.js";
 import "./unfinished-work.css";
 
@@ -370,6 +371,7 @@ export function UnfinishedPage(): React.ReactElement {
   React.useEffect(load, [load]);
   return <main className="unfinished-page">
     <nav aria-label="Навигация"><a className="quiet-button" href="/">← Чаты</a></nav>
+    <SharedTasks />
     <header><h1>Начато, но не закончено</h1><p>Цели и дела, которые остались открытыми. Сессии, которые работают сейчас, сюда не входят.</p></header>
     {failed && <p role="alert" className="unfinished-error">Список не загрузился. <button type="button" onClick={load}>Повторить</button></p>}
     {!answer && !failed && <p role="status">Собираю список…</p>}

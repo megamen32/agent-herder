@@ -63,7 +63,7 @@ fn now_ms() -> i64 {
     chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now()).timestamp_millis()
 }
 
-fn timestamp(ms: i64) -> String {
+pub fn timestamp(ms: i64) -> String {
     chrono::DateTime::from_timestamp_millis(ms)
         .expect("bounded coordination timestamp")
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)

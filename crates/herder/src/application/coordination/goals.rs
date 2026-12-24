@@ -101,6 +101,31 @@ fn shown_tasks(channel: &Channel, all: bool) -> Vec<&Task> {
     tasks
 }
 
+/// The shared items of every topic for the owner's screen: the open ones, and
+/// those that changed since `closed_after`. A topic that cannot be read is
+/// named and hides nothing else.
+#[cfg(unix)]
+pub fn all_tasks(store: &ChannelStore, closed_after: &str) -> std::io::Result<Value> {
+    let mut tasks = Vec::new();
+    let mut failed = Vec::new();
+    for topic in store.topics()? {
+        let path = store.topic_path(&topic).expect("a listed topic is valid");
+        let Ok(channel) = store.read(&path) else {
+            failed.push(topic);
+            continue;
+        };
+        tasks.extend(
+            shown_tasks(&channel, true)
+                .into_iter()
+                .filter(|task| {
+                    task.goal.state.open() || task.goal.at.as_deref() >= Some(closed_after)
+                })
+                .map(|task| task_json(&topic, task)),
+        );
+    }
+    Ok(json!({"tasks": tasks, "failed": failed}))
+}
+
 /// Who declared which part of the work.
 fn areas_json(channel: &Channel) -> Vec<Value> {
     let declared = |areas: &&Vec<String>| !areas.is_empty();

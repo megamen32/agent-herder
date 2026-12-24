@@ -29,3 +29,8 @@
 .unfinished-items .unfinished-more::before { content: ""; }
 .unfinished-empty { padding: var(--space-5) 0; color: var(--muted); }
 .unfinished-page .unfinished-next { margin-top: var(--space-4); border: 1px solid var(--border-2); }
+.shared-tasks { margin-bottom: var(--space-6); }
+.shared-task-group { margin: var(--space-4) 0 0; color: var(--text-2); font-size: var(--text-md); font-weight: 600; }
+.shared-task-group small { color: var(--muted); font-weight: 400; }
+.shared-task-text { min-width: 0; font-size: var(--text-lg); font-weight: 500; line-height: 1.4; overflow-wrap: anywhere; }
+.shared-task-note { margin: 6px 0 0; color: var(--text-2); font-size: var(--text-md); line-height: 1.5; overflow-wrap: anywhere; white-space: pre-line; }
