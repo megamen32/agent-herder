@@ -306,7 +306,7 @@ pub(super) const FLAT_ROWS_B: &[Flat] = &[
         name: "mailbox_join",
         tool: "mailbox_join",
         action: None,
-        description: "Introduce yourself in a mailbox topic: your id, one line about you. With session (your herder session_ref) herder wakes that session when a letter names you in to or answers yours.",
+        description: "Introduce yourself in a mailbox topic: your id, one line about you. areas are the parts of the project you take shared items of. With session (your herder session_ref) herder wakes that session when a letter names you in to or answers yours.",
         read_only: false,
     },
     Flat {
@@ -327,14 +327,14 @@ pub(super) const FLAT_ROWS_B: &[Flat] = &[
         name: "goal_set",
         tool: "goal_set",
         action: None,
-        description: "Tell other agents of a project what you are working on: your goal, how it is checked, and your to-do list. Call it when you start work and when the list or state changes; only the fields you pass change, todos is always the whole list, a different text starts a new goal. topic is the project name (or pass cwd). Nobody is notified.",
+        description: "Tell other agents of a project what you are working on: your goal, how it is checked, and your to-do list. Call it when you start work and when the list or state changes; only the fields you pass change, todos is always the whole list, a different text starts a new goal. topic is the project name (or pass cwd). Nobody is notified. The same tool keeps the shared to-do list of a topic: asked to put something in the list ('закинь в roadmap: …')? Pass state open with topic, text, check and area; the member of that area is notified. Take an item: its id with state active; finish: state done with the proof in note.",
         read_only: false,
     },
     Flat {
         name: "goal_list",
         tool: "goal_list",
         action: None,
-        description: "Who is working on what: open goals and to-do lists agents set in a project topic (topic or cwd; neither means every topic). harnesses is the unfinished work Codex, OpenCode, ZCode, Claude Code and OpenChamber keep in their own files for that project: only shown, old sessions too, with the time of the last movement (for OpenChamber, of the newest item). Read it before you start, to avoid doing the same work twice.",
+        description: "Who is working on what: tasks are the shared items of the topic (free ones are open), areas is who takes which part, goals are what agents set for themselves (topic or cwd; neither means every topic). harnesses is the unfinished work Codex, OpenCode, ZCode, Claude Code and OpenChamber keep in their own files for that project: only shown, old sessions too, with the time of the last movement (for OpenChamber, of the newest item). Read it before you start, to avoid doing the same work twice.",
         read_only: true,
     },
 ];

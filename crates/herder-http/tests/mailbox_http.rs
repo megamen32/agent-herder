@@ -233,3 +233,40 @@ async fn a_goal_is_seen_by_project_name_without_a_letter() {
     let (_, letters) = get(&link, &[]).await;
     assert!(letters.contains("(no new letters)") && letters.contains("/goals"));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_filed_item_wakes_the_member_of_its_area_and_is_closed_with_proof() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ChannelStore::new(dir.path());
+    let context = Context::now("mcp:test".into()).unwrap();
+    let call = |name: &str, mut args: serde_json::Value| {
+        args["topic"] = "roadmap".into();
+        mailbox::call(&store, name, args, &context).unwrap()
+    };
+    call("mailbox_join", serde_json::json!({"me":"dot","session":"session:dot","areas":["*"]}));
+    call("mailbox_join", serde_json::json!({"me":"phone","session":"session:phone","areas":["UserIO"]}));
+
+    let filed = call("goal_set", serde_json::json!({
+        "me": "any-chat", "state": "open", "area": "userio", "text": "Не звонит", "check": "тестовый вызов дошёл",
+    }));
+    assert_eq!(filed["asked"], "phone", "{filed}");
+    let id = filed["task"]["id"].as_str().unwrap();
+    let sent = std::sync::Mutex::new(Vec::new());
+    let deliver = |args: serde_json::Value| {
+        sent.lock().unwrap().push(args["session_ref"].clone());
+        async { Ok(()) }
+    };
+    Waker::default().round(&store, false, deliver).await.unwrap();
+    assert_eq!(*sent.lock().unwrap(), ["session:phone"]);
+
+    call("goal_set", serde_json::json!({"me":"phone","id":id,"state":"active"}));
+    let held = call("goal_set", serde_json::json!({"me":"dot","id":id,"state":"active"}));
+    assert_eq!((&held["heldBy"], &held["changed"]), (&"phone".into(), &false.into()));
+    let listed = call("goal_list", serde_json::json!({}));
+    assert_eq!(listed["tasks"][0]["assignee"], "phone");
+    assert_eq!(listed["goals"], serde_json::json!([]), "an item is nobody's own goal");
+    call("goal_set", serde_json::json!({"me":"phone","id":id,"state":"done","note":"вызов дошёл"}));
+    assert_eq!(call("goal_list", serde_json::json!({}))["tasks"], serde_json::json!([]));
+    let all = call("goal_list", serde_json::json!({"all": true}));
+    assert_eq!(all["tasks"][0]["note"], "вызов дошёл");
+}

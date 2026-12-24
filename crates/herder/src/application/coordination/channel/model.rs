@@ -1,5 +1,6 @@
 use super::goal::{Goal, GoalLine};
 use super::tag::Tag;
+use super::task::{Task, TaskLine};
 use super::memory::{Memory, MemoryLine};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -33,6 +34,7 @@ pub enum Entry {
     Answer(Answer),
     Join(Member),
     Goal(GoalLine),
+    Task(TaskLine),
     Memory(MemoryLine),
     Read {
         from: String,
@@ -161,6 +163,10 @@ pub struct Member {
     /// a session herder knows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
+    /// The parts of the work this member takes shared items of; `*` means
+    /// whatever nobody else declared. A given list replaces the old one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub areas: Option<Vec<String>>,
     /// How the member arrived; `link:new` marks the one who created the topic
     /// through an invite link.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -194,6 +200,8 @@ pub struct Channel {
     pub questions: BTreeMap<String, Question>,
     /// The current goal of each member that set one.
     pub goals: BTreeMap<String, Goal>,
+    /// The shared to-do items by `task_key`.
+    pub tasks: BTreeMap<String, Task>,
     /// Project memory by record id.
     pub memory: BTreeMap<String, Memory>,
     #[serde(skip)]

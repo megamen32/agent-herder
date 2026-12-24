@@ -160,6 +160,7 @@ struct JoinArgs {
     me: String,
     about: Option<String>,
     session: Option<String>,
+    areas: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -394,6 +395,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
                 from: args.me.trim().into(),
                 about: args.about,
                 session: args.session,
+                areas: args.areas,
                 via: Some(ctx.via.clone()),
                 at: Some(ctx.at.clone()),
             };

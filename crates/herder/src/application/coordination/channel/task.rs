@@ -1,0 +1,279 @@
+//! Shared to-do items as lines of a topic file. Anyone files one without doing
+//! it, a member takes it, and it is closed with a proof. An item is a goal
+//! that belongs to the topic instead of a member, so a `task` line is a `goal`
+//! line with an id.
+
+use super::decide::{Code, PostDecision, PostInput, decide_post, validate_member};
+use super::goal::{Goal, GoalLine, GoalState, check_goal_line, next_goal};
+use super::model::{Channel, Entry, Kind};
+use super::parse::{line_id, render_entry};
+use super::tag::Tag;
+use serde::{Deserialize, Serialize};
+
+/// The member with this area gets whatever nobody else has declared.
+pub const ANY_AREA: &str = "*";
+pub const MAX_AREAS: usize = 32;
+const MAX_AREA_BYTES: usize = 64;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskLine {
+    pub id: String,
+    /// The part of the work it belongs to; picks who is asked to take it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub area: Option<String>,
+    /// Who takes it. Empty: nobody.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignee: Option<String>,
+    /// It waits for the owner; `note` says for what.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs_owner: Option<bool>,
+    #[serde(flatten)]
+    pub goal: GoalLine,
+}
+
+/// `goal.from` is who filed it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Task {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub area: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assignee: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub needs_owner: bool,
+    #[serde(flatten)]
+    pub goal: Goal,
+}
+
+/// Ids are words people type, so their case does not matter.
+pub fn task_key(id: &str) -> String {
+    id.trim().to_lowercase()
+}
+
+/// The id of an item filed without one: the same text is the same item.
+pub fn task_id(text: &str) -> String {
+    format!("t-{}", &line_id(text.trim())[2..8])
+}
+
+pub fn check_areas(areas: &[String]) -> Result<(), Code> {
+    let fine = |area: &String| {
+        !area.trim().is_empty()
+            && area.len() <= MAX_AREA_BYTES
+            && !area.chars().any(char::is_control)
+    };
+    if areas.len() <= MAX_AREAS && areas.iter().all(fine) {
+        Ok(())
+    } else {
+        Err("invalid_areas")
+    }
+}
+
+pub fn check_task_line(line: &TaskLine) -> Result<(), Code> {
+    check_goal_line(&line.goal)?;
+    validate_member(&line.id).map_err(|_| "invalid_task_id")?;
+    if let Some(assignee) = given(&line.assignee) {
+        validate_member(assignee)?;
+    }
+    given(&line.area).map_or(Ok(()), |area| check_areas(&[area.into()]))
+}
+
+fn given(value: &Option<String>) -> Option<&str> {
+    value.as_deref().map(str::trim).filter(|v| !v.is_empty())
+}
+
+/// The item after a line, or `None` when there is nothing to change.
+pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
+    let from = line.goal.from.clone();
+    let asked = line.goal.state;
+    let goal = match current {
+        None => next_goal(
+            None,
+            GoalLine {
+                state: Some(asked.unwrap_or(GoalState::Open)),
+                ..line.goal
+            },
+        )?,
+        // New words describe the same item better; they do not start another.
+        Some(task) => {
+            let text = line.goal.text;
+            let mut goal = next_goal(
+                Some(&task.goal),
+                GoalLine {
+                    text: None,
+                    ..line.goal
+                },
+            )?;
+            goal.text = text.unwrap_or(goal.text);
+            goal
+        }
+    };
+    let holder = current.and_then(|task| task.assignee.clone());
+    let assignee = match (&line.assignee, asked) {
+        (Some(_), _) => given(&line.assignee).map(Into::into),
+        (None, Some(GoalState::Active)) => Some(from),
+        (None, Some(GoalState::Open)) => None,
+        (None, Some(_)) => holder.or(Some(from)),
+        (None, None) => holder,
+    };
+    let kept = |new: &Option<String>, old: Option<String>| match new {
+        Some(_) => given(new).map(Into::into),
+        None => old,
+    };
+    let waits = current.is_some_and(|task| task.needs_owner);
+    Some(Task {
+        id: current.map_or(line.id, |task| task.id.clone()),
+        area: kept(&line.area, current.and_then(|task| task.area.clone())),
+        assignee,
+        needs_owner: goal.state.open()
+            && line
+                .needs_owner
+                .unwrap_or(waits && asked != Some(GoalState::Active)),
+        goal,
+    })
+}
+
+/// Who is asked to take an item of this area.
+pub fn member_for(channel: &Channel, area: Option<&str>) -> Option<String> {
+    let has = |wanted: &str| {
+        channel
+            .members
+            .values()
+            .find(|member| {
+                let areas = member.areas.iter().flatten();
+                areas.into_iter().any(|a| task_key(a) == task_key(wanted))
+            })
+            .map(|member| member.from.clone())
+    };
+    area.and_then(has).or_else(|| has(ANY_AREA))
+}
+
+/// Who works on it now; taking it away needs an explicit `assignee`.
+fn held_by<'a>(current: Option<&'a Task>, line: &TaskLine) -> Option<&'a str> {
+    let task = current?;
+    let working = matches!(task.goal.state, GoalState::Active | GoalState::Blocked);
+    let taking = line.goal.state == Some(GoalState::Active) && line.assignee.is_none();
+    task.assignee
+        .as_deref()
+        .filter(|holder| working && taking && *holder != line.goal.from)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskDecision {
+    pub task: Task,
+    /// Somebody else is on it, so nothing changed.
+    pub held_by: Option<String>,
+    /// Who gets a letter about it.
+    pub asked: Option<String>,
+    /// The lines to append.
+    pub line: Option<String>,
+}
+
+pub struct Clock<'a> {
+    pub now_ms: i64,
+    pub at: &'a str,
+    pub new_id: &'a str,
+}
+
+fn letter(topic: &str, task: &Task, to: &str) -> String {
+    let check = task
+        .goal
+        .check
+        .as_ref()
+        .map_or(String::new(), |check| format!("\nDone when: {check}"));
+    format!(
+        "Shared list \"{topic}\", item {id} is for you:\n{text}{check}\n\nTake it: goal_set {{\"topic\":\"{topic}\",\"me\":\"{to}\",\"id\":\"{id}\",\"state\":\"active\"}}. Then keep todos up to date there, and close it with state done and the proof in note. Cannot take it: state open, and the reason in note.",
+        id = task.id,
+        text = task.goal.text,
+    )
+}
+
+/// Decides a change of a shared item. An item nobody holds is offered to the
+/// member of its area by a letter, which is what wakes that member.
+pub fn decide_task(
+    channel: &Channel,
+    topic: &str,
+    mut line: TaskLine,
+    clock: &Clock<'_>,
+) -> Result<TaskDecision, Code> {
+    let filed = line.id.trim().is_empty();
+    if filed {
+        line.id = task_id(line.goal.text.as_deref().ok_or("empty_text")?);
+    }
+    line.id = line.id.trim().into();
+    check_task_line(&line)?;
+    let current = channel.tasks.get(&task_key(&line.id));
+    let unchanged = |held_by: Option<&str>| {
+        current.map(|task| TaskDecision {
+            task: task.clone(),
+            held_by: held_by.map(Into::into),
+            asked: None,
+            line: None,
+        })
+    };
+    let refiled = filed && current.is_some_and(|task| task.goal.state.open());
+    let holder = held_by(current, &line);
+    if (refiled || holder.is_some())
+        && let Some(answer) = unchanged(holder)
+    {
+        return Ok(answer);
+    }
+    let from = line.goal.from.clone();
+    let mut next = next_task(current, line.clone()).ok_or("task_not_found")?;
+    if current.is_none() && next.goal.state == GoalState::Open && line.assignee.is_none() {
+        // Offered, not taken: the state stays open and anyone may start it.
+        line.assignee = member_for(channel, next.area.as_deref());
+        next.assignee = line.assignee.clone();
+    }
+    let same = current.is_some_and(|task| {
+        let goal = Goal {
+            at: task.goal.at.clone(),
+            ..next.goal.clone()
+        };
+        *task == Task { goal, ..next.clone() }
+    });
+    if same && let Some(answer) = unchanged(None) {
+        return Ok(answer);
+    }
+    let asked = next
+        .assignee
+        .clone()
+        .filter(|to| *to != from && next.goal.state.open())
+        .filter(|to| current.and_then(|task| task.assignee.as_ref()) != Some(to));
+    let post = asked.as_deref().and_then(|to| {
+        let input = PostInput {
+            from: &from,
+            text: &letter(topic, &next, to),
+            kind: Kind::Message,
+            tag: Some(Tag::Important),
+            to: vec![to.into()],
+            reply_to: None,
+            paths: vec![],
+            ttl_ms: None,
+            nonce: None,
+            via: line.goal.via.as_deref(),
+            verified: false,
+        };
+        match decide_post(channel, input, clock.now_ms, clock.at, clock.new_id) {
+            Ok(PostDecision::Append { line, .. }) => Some(line),
+            // The item matters more than the notice about it.
+            _ => None,
+        }
+    });
+    let asked = asked.filter(|_| post.is_some());
+    let written = render_entry(&Entry::Task(line));
+    Ok(TaskDecision {
+        task: next,
+        held_by: None,
+        asked,
+        line: Some(match post {
+            Some(post) => format!("{written}\n{post}"),
+            None => written,
+        }),
+    })
+}
+
+#[cfg(test)]
+#[path = "task_tests.rs"]
+mod tests;
