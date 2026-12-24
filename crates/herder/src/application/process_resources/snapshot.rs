@@ -1,5 +1,6 @@
 use super::declarations::*;
 use super::*;
+use crate::application::lease_queue;
 
 impl ProcessResourceApplication {
     pub(super) fn snapshot(
@@ -52,6 +53,14 @@ impl ProcessResourceApplication {
         })();
         let mut snapshot = json!({"resource":descriptor,"claim":owner,"claim_live":live,
             "execution_binding":occupancy,"migration_occupancy":migration,"declarations":[]});
+        let seconds = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        if let Some(lease) = lease_queue::peek(
+            &lease_queue::directory(),
+            &resource_ref.0,
+            seconds.map_or(0, |now| now.as_secs()),
+        ) {
+            snapshot["lease"] = lease;
+        }
         // Optional coordination metadata must not hide canonical ownership or
         // make one unavailable declaration store fail the entire resource list.
         match declarations {

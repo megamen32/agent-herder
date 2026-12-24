@@ -18,6 +18,28 @@ holder, FIFO, ages and expiry times. The owner delivers a grant to the queued
 session. A confirmed send is recorded in the holder file. An unconfirmed send
 gets up to three total attempts. The lease remains valid during delivery.
 
+## Shared resources are advisory
+
+`resource_acquire` says who uses a shared resource (`herder-restart`,
+`bezbrowser-restart`, `chrome-maha`, `chrome-pro100`, a phone), until when
+(`ttl`) and why (`info.purpose`). A new grant writes one letter to the mailbox
+topic `agents`; asking again for the same lease writes nothing. A caller who
+finds the resource taken is queued and gets `advice` with the holder, the time
+and the reason. `resource_list` shows the current holder in `lease`. A letter
+that could not be written is reported in `letter.unsent` and never costs the lease.
+
+Nothing may refuse work because of this state. `rollout-rust-http.py` holds
+`herder-restart` for the time of the rollout, its checks and an automatic
+rollback (at most 15 minutes, freed earlier if the script dies). A taken,
+unknown or broken resource prints a `WARNING` and the rollout continues; a plan
+without `--apply` shows the holder in `occupied`.
+
+The same request works from a shell while Herder is down:
+
+```bash
+echo '{"resource":"herder-restart","action":"acquire","session":"my-id","ttl":900,"now":'$(date +%s)',"id":"'$(uuidgen)'","announce":true,"info":{"purpose":"why"}}' | herder-http --named-lease
+```
+
 ## Join directly while Herder is down
 
 For the resource named `deploy`, `deploy.lease` contains zero or one JSON line,

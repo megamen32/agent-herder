@@ -124,7 +124,7 @@ pub(super) const FLAT_ROWS_B: &[Flat] = &[
         name: "resource_claim",
         tool: "resource",
         action: Some("claim"),
-        description: "Claim a resource for a purpose.",
+        description: "Exclusive claim of a resource for release tooling. To tell others that you are using something, call resource_acquire.",
         read_only: false,
     },
     Flat {
@@ -159,7 +159,7 @@ pub(super) const FLAT_ROWS_B: &[Flat] = &[
         name: "resource_acquire",
         tool: "resource",
         action: Some("acquire"),
-        description: "Acquire a FIFO resource lease.",
+        description: "Say that you are using a shared resource (herder-restart, bezbrowser-restart, chrome-maha, a phone) until ttl seconds from now; put the reason in info.purpose. The mailbox topic agents is told for you. If someone else holds it you are queued and the answer names them, until when and why: a warning, never a ban.",
         read_only: false,
     },
     Flat {
@@ -173,7 +173,7 @@ pub(super) const FLAT_ROWS_B: &[Flat] = &[
         name: "resource_lease_release",
         tool: "resource",
         action: Some("lease_release"),
-        description: "Release a FIFO resource lease.",
+        description: "Say that you are done with a resource taken by resource_acquire.",
         read_only: false,
     },
     Flat {

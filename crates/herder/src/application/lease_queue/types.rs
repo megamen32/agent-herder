@@ -50,4 +50,15 @@ pub struct CompatibilityRequest {
     pub(super) now: u64,
     pub(super) id: String,
     pub(super) legacy: Option<Entry>,
+    #[serde(default)]
+    pub(super) info: Option<HolderInfo>,
+    /// Tell the mailbox when the resource is granted.
+    #[serde(default)]
+    pub announce: bool,
+}
+
+impl CompatibilityRequest {
+    pub fn resource(&self) -> &str {
+        &self.resource
+    }
 }

@@ -11,7 +11,7 @@ mod snapshot;
 mod tests;
 
 use crate::{
-    application::{process_bindings::ProcessRuntimeConfig, workspace::WorkspaceApplication},
+    application::{coordination::channel_store::ChannelStore, lease_announce, process_bindings::ProcessRuntimeConfig, workspace::WorkspaceApplication},
     auth::identity::{Action, Caller, ConnectionIdentity, Grant, PrincipalId, PrivateResource},
     domain::{
         address::Authorization,
@@ -37,13 +37,16 @@ use std::{
 
 pub struct ProcessResourceApplication {
     config: ProcessRuntimeConfig,
+    /// Where a taken resource is announced; unit tests never write to the real mailbox.
+    channels: Option<ChannelStore>,
 }
 
 impl ProcessResourceApplication {
     /// Loading policy does not initialize or rewrite storage markers or owners.
     pub fn new(config: ProcessRuntimeConfig) -> io::Result<Self> {
         config.validate()?;
-        Ok(Self { config })
+        let channels = if cfg!(test) { None } else { ChannelStore::from_env() };
+        Ok(Self { config, channels })
     }
 
     fn administrator(&self, identity: &ConnectionIdentity) -> io::Result<PrincipalId> {
@@ -114,12 +117,12 @@ impl ApplicationPort for ProcessResourceApplication {
                         json!({"code":"unauthorized","files":lease_queue::files(&dir,&resource.0)}),
                     )
                 } else {
-                    CallToolResult::structured(lease_queue::apply(
-                        &dir,
-                        &resource.0,
-                        op,
-                        now.as_secs(),
-                    ))
+                    let acquiring = matches!(op, Operation::Acquire(_));
+                    let mut answer = lease_queue::apply(&dir, &resource.0, op, now.as_secs());
+                    if acquiring {
+                        answer = lease_announce::announce(self.channels.clone(), &resource.0, answer);
+                    }
+                    CallToolResult::structured(answer)
                 });
             }
             let principal = match self.administrator(identity) {
