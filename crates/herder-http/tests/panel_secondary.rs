@@ -222,6 +222,10 @@ async fn mail_finds_the_caller(url: &str, posts: &mut tokio::sync::mpsc::Unbound
     let elsewhere = |me: &str| json!({"topic":"other","me":me,"text":"привет"});
     let sent = tool(url, "mailbox_post", elsewhere("a"), chat("v1/chat-a")).await;
     assert_eq!(sent["wake"]["session"], "second:ses_Page48", "{sent}");
+    // Through the GPT Admin hub the same chat may come as its hash alone.
+    let hub = json!({"io.gptadmin/caller": {"session_source": "openai/session", "session": "0079f80dcd2eac37852224b0f7356889"}});
+    let sent = tool(url, "mailbox_post", elsewhere("c"), hub).await;
+    assert_eq!(sent["wake"]["session"], "second:ses_Page48", "{sent}");
     let sent = tool(url, "mailbox_post", elsewhere("b"), chat("v1/chat-b")).await;
     assert_eq!(sent["wake"]["on"], false, "{sent}");
 }
