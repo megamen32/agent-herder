@@ -4,6 +4,7 @@
 mod drafts;
 pub(crate) mod draft_route;
 mod extension;
+mod extensions;
 mod refusal;
 pub use refusal::Refusal;
 #[cfg(unix)]

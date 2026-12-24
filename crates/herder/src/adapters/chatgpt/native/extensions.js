@@ -1,0 +1,175 @@
+// The Plugins pages of ChatGPT: what the account has attached, and the steps of the "custom MCP server" form.
+// Runs inside chatGptNative. Every operation does one step and says what it saw; decisions are made in extensions.rs.
+// A control that is not found is named in `missing`, and nothing is pressed instead of it.
+async function chatGptExtensions(request, {fail, visible}) {
+  const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const until = async (read, ms) => {
+    for (const end = performance.now() + ms; ; await pause(150)) {
+      const value = read();
+      if (value || performance.now() > end) return value || null;
+    }
+  };
+  const words = element => (element?.innerText ?? '').replace(/\s+/g, ' ').trim();
+  const shown = (root, selector) => Array.from(root?.querySelectorAll(selector) ?? []).filter(visible);
+  const enabled = button => button && !button.disabled && button.getAttribute('aria-disabled') !== 'true';
+  // The menus of the page open on pointerdown, not on a bare click.
+  const press = element => {
+    for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
+      const Kind = type.startsWith('pointer') ? PointerEvent : MouseEvent;
+      element.dispatchEvent(new Kind(type, {bubbles: true, cancelable: true, button: 0, pointerType: 'mouse'}));
+    }
+  };
+  const dialog = () => shown(document, '[role="dialog"]').at(-1);
+  const missing = name => ({missing: name});
+
+  // What the page's own requests of this form were answered with. The page is never asked to repeat one.
+  const slot = Symbol.for('agent-herder.chatgpt.extensions');
+  const seen = () => window[slot]?.seen ?? {};
+  const observe = () => {
+    if (window[slot]) return void (window[slot].seen = {});
+    const original = window.fetch, state = window[slot] = {seen: {}};
+    const step = (path, method) =>
+      path === '/backend-api/aip/connectors/mcp' && method === 'POST' ? 'created'
+        : path === '/backend-api/aip/connectors/mcp/oauth_config' ? 'discovered'
+          : path === '/backend-api/aip/connectors/links/noauth' ? 'linked'
+            : path.startsWith('/backend-api/ps/plugins/') && method === 'DELETE' ? 'deleted' : null;
+    window.fetch = function (input, init) {
+      const result = original.apply(this, arguments);
+      try {
+        const url = new URL(typeof input === 'string' || input instanceof URL ? input : input.url, location.href);
+        const name = step(url.pathname, (init?.method ?? input.method ?? 'GET').toUpperCase());
+        if (name) void result.then(async response => {
+          const body = await response.clone().json().catch(() => null);
+          const detail = body?.detail?.message ?? body?.detail ?? body?.error?.message;
+          state.seen[name] = {ok: response.ok, status: response.status, id: body?.connector?.id ?? null,
+            oauth: !!body?.oauth_config?.authorization_url,
+            error: response.ok || typeof detail !== 'string' ? null : detail.slice(0, 300)};
+        }).catch(() => { state.seen[name] = {ok: false, status: 0}; });
+      } catch { /* Observation must not disturb the page. */ }
+      return result;
+    };
+  };
+
+  // The page's own query cache, found through any mounted element.
+  const queries = () => {
+    for (const element of document.querySelectorAll('main, main *')) {
+      const key = Object.keys(element).find(key => key.startsWith('__reactFiber'));
+      for (let fiber = element[key], i = 0; fiber && i < 400; i++, fiber = fiber.return) {
+        for (const client of [fiber.memoizedProps?.client, fiber.memoizedProps?.value]) {
+          if (typeof client?.getQueryCache === 'function') return client.getQueryCache().getAll();
+        }
+      }
+      if (key) break;
+    }
+    return [];
+  };
+  const loaded = (...names) => queries().filter(query => query.state?.status === 'success' &&
+    query.state.fetchStatus !== 'fetching' && names.every(name => query.queryKey?.includes?.(name)));
+
+  if (request.op === 'extList') {
+    if (location.pathname !== '/plugins') fail('identity');
+    const read = () => {
+      const created = loaded('plugins', 'directory', 'created', 'user').at(-1)?.state.data?.pages;
+      const installed = loaded('plugins', 'installed').sort((a, b) => a.state.dataUpdatedAt - b.state.dataUpdatedAt).at(-1)?.state.data;
+      return Array.isArray(created) && Array.isArray(installed) && {created, installed};
+    };
+    const found = await until(read, request.waitMs);
+    if (!found) return missing('plugin_list');
+    const installed = new Set(found.installed.map(row => row?.servicePlugin?.id));
+    return {complete: !found.created.at(-1)?.cursor?.userPageToken,
+      plugins: found.created.flatMap(page => page?.plugins ?? []).map(plugin => ({
+        id: plugin?.id, name: plugin?.release?.display_name ?? plugin?.name, app: plugin?.canonical_app_id ?? null,
+        enabled: plugin?.status === 'ENABLED', installed: installed.has(plugin?.id)}))};
+  }
+
+  const actions = () => shown(document, 'main button[aria-haspopup="menu"]').at(-1);
+  // "Connect <name>" in the form's dialog, "Continue connecting app" on the page of an app without a login.
+  const connecting = () => shown(dialog() ?? document.querySelector('main'), 'button')
+    .find(button => /^(continue )?connect|^(продолжить )?подключ/i.test(words(button)) && enabled(button));
+  if (request.op === 'extPlugin') {
+    if (location.pathname !== '/plugins/' + request.plugin) fail('identity');
+    if (!await until(() => actions() && words(document.querySelector('main')).includes(request.name), request.waitMs)) return missing('plugin_page');
+    const links = () => loaded('apps', 'accessible-links').at(-1)?.state.data;
+    await until(() => Array.isArray(links()), 6000);
+    const link = Array.isArray(links()) ? links().filter(link => link?.connector_id === request.app) : null;
+    const server = loaded('mcp-settings', 'app-connect', request.app).at(-1)?.state.data;
+    return {url: typeof server?.base_url === 'string' ? server.base_url : null,
+      // null: the page did not say; [] means that the account has no login for this app.
+      links: link && link.map(link => String(link.auth_status).slice(0, 40)), connect: !!connecting()};
+  }
+  if (request.op === 'extDelete') {
+    if (location.pathname !== '/plugins/' + request.plugin) fail('identity');
+    observe();
+    const menu = actions();
+    if (!menu) return missing('plugin_menu');
+    press(menu);
+    const item = await until(() => shown(document, '[role="menuitem"]').find(item => /^(delete|удалить)/i.test(words(item))), 3000);
+    if (!item) return missing('delete_item');
+    press(item);
+    const box = await until(dialog, 5000);
+    // The question must name this very plugin.
+    if (!box || !words(box).includes(request.name)) return missing('delete_question');
+    const yes = shown(box, 'button').find(button => /^(delete|удалить)/i.test(words(button)) && enabled(button));
+    if (!yes) return missing('delete_button');
+    yes.click();
+    await until(() => seen().deleted || location.pathname === '/plugins', request.waitMs);
+    return {pressed: true, answer: seen().deleted ?? null, left: location.pathname === '/plugins'};
+  }
+
+  if (request.op === 'extForm') {
+    if (location.pathname !== '/plugins') fail('identity');
+    observe();
+    const add = await until(() => shown(document, 'main button').find(button => /^(add|добавить)$/i.test(button.getAttribute('aria-label') ?? words(button))), request.waitMs);
+    if (!add) return missing('add_button');
+    press(add);
+    const item = await until(() => shown(document, '[role="menuitem"]').find(item => /\bMCP\b/.test(words(item))), 5000);
+    if (!item) return missing('custom_mcp_item');
+    press(item);
+    const box = await until(() => dialog()?.querySelector('form input[type="url"]') && dialog(), 8000);
+    if (!box) return missing('mcp_form');
+    const form = box.querySelector('form'), url = form.querySelector('input[type="url"]');
+    const name = shown(form, 'input[required]').find(input => input !== url && ['text', ''].includes(input.type));
+    const auth = shown(form, 'select').find(select => ['OAUTH', 'NONE'].every(value => Array.from(select.options).some(option => option.value === value)));
+    const submit = form.querySelector('button[type="submit"]'), risk = shown(form, 'button[role="checkbox"]');
+    if (!name) return missing('name_field');
+    if (!auth) return missing('authentication_field');
+    if (!submit) return missing('submit_button');
+    if (risk.length !== 1) return missing('risk_checkbox');
+    const set = (element, value) => {
+      Object.getOwnPropertyDescriptor(Object.getPrototypeOf(element), 'value').set.call(element, value);
+      element.dispatchEvent(new Event('input', {bubbles: true}));
+      element.dispatchEvent(new Event('change', {bubbles: true}));
+    };
+    set(name, request.name);
+    set(url, request.url);
+    if (risk[0].getAttribute('aria-checked') !== 'true') risk[0].click();
+    // The server says whether it wants a login: the page looks for its OAuth settings itself.
+    let chosen = 'OAUTH';
+    set(auth, chosen);
+    await until(() => enabled(submit) || (seen().discovered && !seen().discovered.oauth), 15000);
+    if (!enabled(submit)) {
+      chosen = 'NONE';
+      set(auth, chosen);
+      await until(() => enabled(submit), 5000);
+    }
+    return {ready: !!enabled(submit), auth: chosen, name: name.value, url: url.value, discovered: seen().discovered ?? null};
+  }
+  if (request.op === 'extCreate') {
+    const submit = dialog()?.querySelector('form button[type="submit"]');
+    if (!enabled(submit)) return missing('submit_button');
+    submit.click();
+    const answer = await until(() => seen().created, request.waitMs);
+    if (!answer?.ok) return {pressed: true, answer};
+    return {pressed: true, answer, connect: !!await until(() => dialog() && connecting(), 15000)};
+  }
+  if (request.op === 'extConnect') {
+    observe();
+    const connect = await until(connecting, request.waitMs);
+    if (!connect) return missing('connect_button');
+    // The page may leave for the server's login: the answer goes first.
+    setTimeout(() => connect.click(), 50);
+    return {pressed: true};
+  }
+  if (request.op === 'extLinked') return {answer: seen().linked ?? null, open: !!dialog(), connect: !!(dialog() && connecting())};
+  fail('invalid');
+}

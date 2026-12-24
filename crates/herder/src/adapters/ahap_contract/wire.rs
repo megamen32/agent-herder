@@ -364,4 +364,6 @@ dto!(Extension {kind:ExtensionKind,name:String,scope:ExtensionScope,status:Strin
 dto!(ApplyExtension {options:ExtensionChange;});
 choices!(ExtensionOutcome, "snake_case", Working, NeedsLogin, NotConnected, Disabled, Removed, NotConfirmed);
 // What the harness itself shows after the change; `changed:false` means it was already so.
-dto!(ExtensionReceipt {outcome:ExtensionOutcome,changed:bool,scope:ExtensionScope;status:String,error:String,source:String});
+dto!(ExtensionReceipt {outcome:ExtensionOutcome,changed:bool,scope:ExtensionScope;status:String,error:String,source:String,login:ExtensionLogin});
+// The tab that waits for a person's or an agent's login: the page without its query, never a password.
+dto!(ExtensionLogin {url:String,browser_id:String,tab_id:u64;});

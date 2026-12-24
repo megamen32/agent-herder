@@ -120,6 +120,7 @@ fn receipt(
         status: row.map(|row| row.status.clone()),
         error: row.and_then(|row| row.error.clone()),
         source: written.or_else(|| row.and_then(|row| row.source.clone())),
+        login: None,
     }
 }
 

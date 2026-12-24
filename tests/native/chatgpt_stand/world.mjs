@@ -20,6 +20,7 @@ import { createServer as https } from "node:https";
 import { createServer as net } from "node:net";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
+import { servePlugins } from "./plugins.mjs";
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright-core");
 const dir = process.argv[2];            // state directory
 const MODE = process.env.BRIDGE ?? "0.8.4"; // or 0.8.3: a claim always makes a new lease; no lease = events lost
@@ -145,6 +146,7 @@ const requests = {};
 // A reply Chrome refuses (it repeats a dropped connection by itself).
 const BROKEN = "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n";
 async function serve(q, s) {
+  if (await servePlugins(q, s, { account, user, log })) return;
   const { pathname: p } = new URL(q.url, "https://chatgpt.com"); requests[p.replace(/[0-9a-f-]{36}/, ":id")] = (requests[p.replace(/[0-9a-f-]{36}/, ":id")] ?? 0) + 1;
   const json = (b, c = 200) => s.writeHead(c, { "content-type": "application/json", "cache-control": "no-store" }).end(JSON.stringify(b));
   if (q.method === "GET" && (p === "/" || p.startsWith("/c/"))) { if (flag("net-error")) { rmSync(join(dir, "net-error"), { force: true }); log("net-error", { p }); return q.socket.end(BROKEN); } log("document", { p }); return s.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" }).end(render(p === "/" ? null : p.slice(3))); }
@@ -187,11 +189,11 @@ async function serve(q, s) {
 
 // ---- https + Chrome
 const tlsDir = mkdtempSync(join(dir, "tls-")); const key = join(tlsDir, "key.pem");
-const cert = execFileSync("openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", key, "-days", "1", "-subj", "/CN=chatgpt.com", "-addext", "subjectAltName=DNS:chatgpt.com"], { stdio: ["ignore", "pipe", "ignore"] });
+const cert = execFileSync("openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", key, "-days", "1", "-subj", "/CN=chatgpt.com", "-addext", "subjectAltName=DNS:chatgpt.com,DNS:login.fixture"], { stdio: ["ignore", "pipe", "ignore"] });
 const web = https({ cert, key: readFileSync(key) }, (q, s) => serve(q, s).catch(e => { log("serve-error", { e: String(e.stack) }); try { s.writeHead(500).end(); } catch {} }));
 await new Promise(r => web.listen(0, "127.0.0.1", r));
 const spki = createHash("sha256").update(new X509Certificate(cert).publicKey.export({ type: "spki", format: "der" })).digest("base64");
-const browser = await chromium.launch({ executablePath: process.env.HERDER_FIXTURE_CHROMIUM || undefined, channel: process.env.HERDER_FIXTURE_CHROMIUM ? undefined : "chromium", headless: true, args: ["--no-sandbox", "--disable-auto-reload", "--no-proxy-server", "--host-resolver-rules=MAP chatgpt.com:443 127.0.0.1:" + web.address().port + ", MAP * ~NOTFOUND", "--ignore-certificate-errors-spki-list=" + spki] });
+const browser = await chromium.launch({ executablePath: process.env.HERDER_FIXTURE_CHROMIUM || undefined, channel: process.env.HERDER_FIXTURE_CHROMIUM ? undefined : "chromium", headless: true, args: ["--no-sandbox", "--disable-auto-reload", "--no-proxy-server", "--host-resolver-rules=MAP chatgpt.com:443 127.0.0.1:" + web.address().port + ", MAP login.fixture:443 127.0.0.1:" + web.address().port + ", MAP * ~NOTFOUND", "--ignore-certificate-errors-spki-list=" + spki] });
 const context = await browser.newContext();
 // ---- the bridge
 const tabs = new Map(); // tabId -> {page, cdp, lease, fence}
