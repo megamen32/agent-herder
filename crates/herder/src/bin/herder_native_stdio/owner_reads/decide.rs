@@ -14,6 +14,19 @@ pub(in super::super) fn search_failure_policy(is_rag: bool, error: &rusqlite::Er
     }
 }
 
+/// Whether a search may read one more transcript before it answers. The first
+/// is always read, or a slow account would never get into the index.
+pub(in super::super) fn may_refresh(tried: usize, spent: std::time::Duration) -> bool {
+    tried == 0 || (tried < REFRESH_LIMIT && spent < REFRESH_TIME)
+}
+
+#[test]
+fn a_search_reads_transcripts_only_while_there_is_time() {
+    let soon = std::time::Duration::ZERO;
+    assert!(may_refresh(0, REFRESH_TIME) && may_refresh(REFRESH_LIMIT - 1, soon));
+    assert!(!may_refresh(1, REFRESH_TIME) && !may_refresh(REFRESH_LIMIT, soon));
+}
+
 pub(in super::super) fn index_enrichment_outcome(result: Result<usize, &str>) -> IndexEnrichment {
     match result {
         Ok(_) => IndexEnrichment::Applied,

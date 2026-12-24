@@ -72,6 +72,26 @@ use super::*;
         );
     }
     #[test]
+    fn slow_transcripts_do_not_hold_the_answer() {
+        let f = Fixture::new();
+        for n in 0..4 {
+            f.create("alice", &format!("session-{n}"), &f.policy.instance, &format!("native-{n}"));
+        }
+        f.index(&[]);
+        let read = std::cell::Cell::new(0);
+        let result = payload(f.invoke(search("needle"), |method, _| {
+            if method == "listSessions" {
+                return Ok(json!([{"id":"native-3","title":"needle in a title"}]));
+            }
+            read.set(read.get() + 1);
+            std::thread::sleep(REFRESH_TIME);
+            Ok(raw_text("unrelated", true))
+        }));
+        assert_eq!(read.get(), 1, "one slow account must not cost four slow reads");
+        assert_eq!(result["hits"][0]["session_ref"], "session-3", "{result}");
+        assert_eq!(result["complete"], false, "{result}");
+    }
+    #[test]
     fn listing_cursor_rejects_changed_snapshot() {
         let f = Fixture::new();
         for n in 0..51 {

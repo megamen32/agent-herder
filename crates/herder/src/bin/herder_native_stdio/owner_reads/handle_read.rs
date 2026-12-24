@@ -279,7 +279,9 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
             let mut refreshed = 0usize;
             let mut partial_snapshot = false;
             let mut failures = Vec::new();
-            for (session, address) in allowed_rows.iter().take(REFRESH_LIMIT) {
+            let refresh_start = std::time::Instant::now();
+            let in_time = |(tried, _): &(usize, _)| may_refresh(*tried, refresh_start.elapsed());
+            for (_, (session, address)) in allowed_rows.iter().enumerate().take_while(in_time) {
                 // Recheck before each exact read, even though enumeration already
                 // authorized this immutable binding. No discovery ID is granted.
                 let outcome = (|| {
@@ -510,7 +512,7 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
                     "has_more":next.is_some(),"next_cursor":next,"source":"existing_session_search_index",
                     "authorized_sessions":allowed.len(),"registry_truncated":corpus.truncated,
                     "refresh":{"indexed":refreshed,"limit":REFRESH_LIMIT,"failures":failures},
-                    "limitations":["At most four authorized raw snapshots are refreshed; failed, truncated or remaining snapshots make coverage partial."]}),
+                    "limitations":["At most four authorized raw snapshots are refreshed, fewer when they are slow; failed, truncated or remaining snapshots make coverage partial."]}),
                 );
             }
             let mut result = json!({"hits":hits,"total_hits":page.total_hits,"coverage":page.coverage,
@@ -518,7 +520,7 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
                 "has_more":page.next_offset.is_some(),"next_cursor":null,"source":"existing_session_search_index",
                 "authorized_sessions":allowed.len(),"registry_truncated":corpus.truncated,
                 "refresh":{"indexed":refreshed,"limit":REFRESH_LIMIT,"failures":failures},
-                "limitations":["At most four authorized raw snapshots are refreshed; failed, truncated or remaining snapshots make coverage partial.",
+                "limitations":["At most four authorized raw snapshots are refreshed, fewer when they are slow; failed, truncated or remaining snapshots make coverage partial.",
                     "Only the first 50 matches are returned; snapshot-bound pagination is not available."]});
             if dated.is_some() {
                 result["coverage"] = json!("partial");
