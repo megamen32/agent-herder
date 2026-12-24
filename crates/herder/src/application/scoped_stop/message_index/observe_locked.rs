@@ -27,7 +27,7 @@ impl ScopedAuthority {
         expected: Option<&messages::ObservationRevision>,
     ) -> Result<usize, &'static str> {
         authorize(identity, grants, session)?;
-        let (_gate, mut writer) = self.lock().map_err(|_| "index_unavailable")?;
+        let (_gate, mut writer) = self.lock_bounded(Self::INDEX_WAIT).map_err(|_| "index_unavailable")?;
         let address = binding(&writer, session, instance, &self.generation)?;
         v5(writer.connection())?;
         let key = canonical_session_ref(&address).map_err(|_| "index_unavailable")?;
