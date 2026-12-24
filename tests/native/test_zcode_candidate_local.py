@@ -19,6 +19,11 @@ import candidate_release_gate as gate
 import zcode_candidate_remote as remote
 
 
+# macOS keeps its temp directory behind a symlink (/var -> /private/var), and the pin accepts
+# canonical paths only, so the fixtures are created under the resolved directory.
+TEMP_ROOT = os.path.realpath(tempfile.gettempdir())
+
+
 def runtime(root):
     root.mkdir(mode=0o700)
     for name in local.REQUIRED_RUNTIME:
@@ -83,7 +88,7 @@ class RuntimePinTest(unittest.TestCase):
         self.assertEqual(remote.candidate_archive_filter(file_entry).mode, 0o500)
 
     def test_complete_inventory_pins_dependency_bytes_and_link_text(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(dir=TEMP_ROOT) as tmp:
             root = Path(tmp) / 'runtime'
             first = runtime(root)
             (root / 'alias').symlink_to('node_modules/native.node')
@@ -93,7 +98,7 @@ class RuntimePinTest(unittest.TestCase):
             self.assertNotEqual(second['sha256'], local.runtime_identity(root)['sha256'])
 
     def test_missing_runtime_files_and_escape_fail_closed(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(dir=TEMP_ROOT) as tmp:
             root = Path(tmp) / 'runtime'
             runtime(root)
             outside = Path(tmp) / 'outside'; outside.write_bytes(b'not mounted')
@@ -106,14 +111,14 @@ class RuntimePinTest(unittest.TestCase):
                 local.runtime_identity(root)
 
     def test_runtime_writable_by_others_is_refused(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(dir=TEMP_ROOT) as tmp:
             root = Path(tmp) / 'runtime'; runtime(root)
             (root / 'zcode.cjs').chmod(0o666)
             with self.assertRaisesRegex(ValueError, 'writable'):
                 local.runtime_identity(root)
 
     def test_path_and_digest_are_paired_and_rechecked(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(dir=TEMP_ROOT) as tmp:
             root = Path(tmp) / 'runtime'; identity = runtime(root)
             for path, expected in [(str(root), None), (None, 'a' * 64), (str(root), 'g' * 64)]:
                 with self.subTest(path=path, expected=expected), self.assertRaises(ValueError):
@@ -125,7 +130,7 @@ class RuntimePinTest(unittest.TestCase):
                 local.check_runtime(configuration)
 
     def test_no_ssh_fallback_when_local_capability_is_missing(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(dir=TEMP_ROOT) as tmp:
             base = Path(tmp); root = base / 'runtime'; identity = runtime(root)
             release = base / ('a' * 40); release.mkdir()
             configuration = local.local_configuration(str(root), identity['sha256'])
@@ -282,7 +287,7 @@ class LocalContractTest(unittest.TestCase):
         self.assertEqual(result['observed'], observed)
         self.assertEqual(result['fixture_stats']['requests'], 0)
         self.assertEqual(len(result['log']), 12000)
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(dir=TEMP_ROOT) as tmp:
             path = Path(tmp) / 'failure.json'
             local.write_private(path, result)
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
@@ -314,7 +319,7 @@ class LocalContractTest(unittest.TestCase):
         self.assertFalse(result['http_error']['truncated'])
 
     def test_persisted_search_stops_only_owned_private_runtime_and_checks_death(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(dir=TEMP_ROOT) as tmp:
             home = Path(tmp)
             root = home / '.zcode/server'
             (root / 'run').mkdir(parents=True)
@@ -340,7 +345,7 @@ class LocalContractTest(unittest.TestCase):
             server.wait.assert_called_once()
 
     def test_wrong_runtime_parent_refuses_before_stop(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(dir=TEMP_ROOT) as tmp:
             home = Path(tmp);root = home / '.zcode/server'
             (root / 'run').mkdir(parents=True)
             (root / 'run/status.json').write_text(json.dumps({'state': 'ready', 'version': local.VERSION, 'pid': 124}))
@@ -354,7 +359,7 @@ class LocalContractTest(unittest.TestCase):
             run.assert_not_called()
 
     def test_sqlite_snapshot_preserves_wal_bytes_and_refuses_links(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(dir=TEMP_ROOT) as tmp:
             path = Path(tmp) / 'db.sqlite';path.write_bytes(b'native file')
             first = local.sqlite_snapshot(path)
             wal = Path(str(path) + '-wal');wal.write_bytes(b'wal')
@@ -366,7 +371,7 @@ class LocalContractTest(unittest.TestCase):
                 local.sqlite_snapshot(path)
 
     def test_index_diagnostics_preserve_actual_generation_and_source_without_owner_token(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(dir=TEMP_ROOT) as tmp:
             home = Path(tmp);path = home / '.local/state/agent-herder/session-search/index.sqlite'
             path.parent.mkdir(parents=True)
             with sqlite3.connect(path) as db:
@@ -381,7 +386,7 @@ class LocalContractTest(unittest.TestCase):
             self.assertNotIn('not-observed-token', json.dumps(observation))
 
     def test_namespace_inventory_keeps_only_exact_native_fd_targets_and_access_modes(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(dir=TEMP_ROOT) as tmp:
             home = Path(tmp);database = home / 'db.sqlite';database.write_bytes(b'native')
             unrelated = home / 'unrelated';unrelated.write_bytes(b'not-collected')
             proc = home / 'proc';proc.mkdir()
@@ -421,7 +426,7 @@ class LocalContractTest(unittest.TestCase):
 
 class PinnedModeTest(unittest.TestCase):
     def test_candidate_requires_explicit_matching_local_flags(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(dir=TEMP_ROOT) as tmp:
             root = Path(tmp); rt = root / 'runtime'; identity = runtime(rt)
             configuration = local.local_configuration(str(rt), identity['sha256'])
             release = root / 'release'; release.mkdir()
@@ -433,7 +438,7 @@ class PinnedModeTest(unittest.TestCase):
                 gate.select_zcode_mode(release, str(rt), 'b' * 64)
 
     def test_legacy_default_remains_remote_but_explicit_local_is_never_inferred(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(dir=TEMP_ROOT) as tmp:
             release = Path(tmp)
             (release / 'build-manifest.json').write_text('{}')
             self.assertIsNone(gate.select_zcode_mode(release))
@@ -443,7 +448,7 @@ class PinnedModeTest(unittest.TestCase):
 
     def test_install_plan_requires_same_policy_before_any_subprocess(self):
         module = deployment_module('rollout-candidate')
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(dir=TEMP_ROOT) as tmp:
             release = Path(tmp)
             configuration = {'mode': 'local', 'runtime': '/official/runtime', 'runtime_sha256': 'a' * 64,
                              'version': '3.17.2'}
@@ -457,7 +462,7 @@ class PinnedModeTest(unittest.TestCase):
 
     def test_install_policy_rejects_unknown_fields_and_version(self):
         module = deployment_module('rollout-candidate')
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(dir=TEMP_ROOT) as tmp:
             release = Path(tmp)
             configuration = {'mode': 'local', 'runtime': '/official/runtime', 'runtime_sha256': 'a' * 64,
                              'version': '3.17.2'}
