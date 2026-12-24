@@ -173,6 +173,19 @@ mod tests {
         }
     }
 
+    // Live 24.12: the window of the profile was closed, every tab was gone. The bridge answers a command to a gone tab with
+    // Chrome's words, and the runner took that for an unknown refusal: its anchor was never replaced and no read opened a tab.
+    #[test]
+    fn a_command_to_a_gone_tab_is_a_lost_tab_like_a_claim_of_one() {
+        use super::{CdpError, map_mcp_error};
+        use crate::application::browser_chat_parent::tool_error;
+        use serde_json::json;
+        let gone = |code: &str, message: &str| map_mcp_error(tool_error(&json!({"error": {"code": code, "message": message}})));
+        assert_eq!(gone("CHROME_ERROR", "No tab with id: 895859061."), CdpError::TabNotFound);
+        assert_eq!(gone("TAB_NOT_FOUND", "The requested tab is not in this connected browser."), CdpError::TabNotFound);
+        assert_eq!(gone("CHROME_ERROR", "Cannot access a chrome:// URL"), CdpError::Protocol);
+    }
+
     #[test]
     fn tab_loss_is_only_a_structured_tool_error() {
         use super::{CdpError, ParentSinkError, map_mcp_error};

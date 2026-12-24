@@ -375,7 +375,11 @@ async fn with_opened_tab<T: Send + 'static>(
     let result = super::bounded_read::within(
         super::bounded_read::BUDGET,
         async {
-            let kept = config.browser_id.as_deref().and_then(read_tab::take);
+            let mut kept = config.browser_id.as_deref().and_then(read_tab::take);
+            // The tab kept from the last read may be gone (a closed window): it is let go, and the read opens its own.
+            if let Some(page) = kept.as_mut() && matches!(page.connection().location().await, Err(crate::adapters::cdp::CdpError::TabNotFound)) {
+                if let Some(page) = kept.take() { page.close_created().await; }
+            }
             reused_flag.store(kept.is_some(), Ordering::SeqCst);
             let page = match kept {
                 Some(page) => Ok(page),
