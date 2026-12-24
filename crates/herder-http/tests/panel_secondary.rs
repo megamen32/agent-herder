@@ -160,6 +160,50 @@ fn seed_letter(root: &Path, native: &str) {
     .unwrap();
 }
 
+/// One MCP tool call, as a client of the 2025 revisions sends it.
+async fn tool(url: &str, name: &str, arguments: Value, meta: Value) -> Value {
+    let answer = reqwest::Client::new()
+        .post(url)
+        .header("accept", "application/json, text/event-stream")
+        .header("mcp-protocol-version", "2025-06-18")
+        .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":name,"arguments":arguments,"_meta":meta}}))
+        .send()
+        .await
+        .unwrap();
+    let status = answer.status();
+    let body = answer.text().await.unwrap();
+    assert_eq!(status, 200, "{body}");
+    let body: Value = serde_json::from_str(&body).unwrap();
+    body["result"]["structuredContent"].clone()
+}
+
+/// An agent that only reads and writes mail is woken, because its harness names
+/// the session in every call. The second one was never registered in herder.
+/// An agent behind a connection that names no session is asked for it once.
+async fn mail_finds_the_caller(url: &str, posts: &mut tokio::sync::mpsc::UnboundedReceiver<String>) {
+    let read = json!({"topic":"wake","me":"reader"});
+    let seen = tool(url, "mailbox_read", read, json!({"ai.opencode/sessionID":"ses_Page49"})).await;
+    assert_eq!(seen["wake"]["session"], "opencode:ses_Page49", "{seen}");
+    let letter = json!({"topic":"wake","me":"writer","text":"готово","tag":"отчёт"});
+    let sent = tool(url, "mailbox_post", letter, json!({"ai.opencode/sessionID":"ses_Unknown"})).await;
+    assert_eq!(sent["post"]["tag"], "report", "{sent}");
+    let ask = json!({"topic":"wake","me":"shared","text":"ответьте","to":["reader","writer"]});
+    let sent = tool(url, "mailbox_post", ask, json!({})).await;
+    assert_eq!(sent["wakes"], json!(["reader", "writer"]));
+    assert!(sent["wake"]["ask"].as_str().unwrap().contains("mailbox_join"), "{sent}");
+    let mut woken = Vec::new();
+    while woken.len() < 2 {
+        let next = tokio::time::timeout(std::time::Duration::from_secs(40), posts.recv()).await;
+        let path = next.unwrap_or_else(|_| panic!("woken only {woken:?}")).unwrap();
+        if path.ends_with("/prompt") {
+            woken.push(path);
+        }
+    }
+    woken.sort();
+    assert_eq!(woken, ["/api/session/ses_Page49/prompt", "/api/session/ses_Unknown/prompt"]);
+}
+
 async fn api(
     State(mode): State<Arc<AtomicU8>>,
     uri: axum::http::Uri,
@@ -343,11 +387,13 @@ async fn secondary_and_transport() {
         .json::<Value>()
         .await
         .unwrap();
+    mail_finds_the_caller(&base.replace("/api/sessions", "/mcp"), &mut posts).await;
     mode.store(1, Ordering::SeqCst);
     let denied = list().await;
     mode.store(0, Ordering::SeqCst);
     let refreshed = list().await;
-    assert_eq!(refreshed["total"], 51);
+    // One more than before: the mailbox registered `ses_Unknown`.
+    assert_eq!(refreshed["total"], 52);
     assert_ne!(warm["sessions"], refreshed["sessions"]);
     native.abort();
     let _ = native.await;

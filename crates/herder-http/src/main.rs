@@ -446,7 +446,7 @@ async fn serve_http<H: ServerHandler + 'static>(
         peers,
     });
     #[cfg(unix)]
-    let wake_owners = herder_http::mailbox::Owners::new(server.clone(), &readers);
+    let wake_owners = herder_http::mailbox::Owners::new((&node, &fleet.profile, &harness, server.clone()), &readers);
     let sources = if readers.is_empty() {
         vec![panel::Source::new(&fleet.profile, &node, &harness, server.clone())]
     } else {

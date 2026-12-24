@@ -1,13 +1,16 @@
 //! Mailbox entry point into the coordination channel: `mailbox_*` MCP tools
 //! and the link pages share these handlers. Responses are built by pure
-//! functions (`read_view`, `guide`); `call` is the thin shell that reads and
+//! functions (`post_outcome`, `guide`); `call` is the thin shell that reads and
 //! appends through `ChannelStore`.
 
 use super::channel::{
     Channel, Code, Entry, JoinDecision, Kind, Member, Outcome, Post, PostDecision, PostInput,
-    calls_for, decide_join, decide_post, decide_read, events_after, key_hash, render_entry,
-    unread_for, validate_member, validate_topic,
+    TAGS, Tag, calls_for, decide_join, decide_post, key_hash, render_entry, unread_for,
+    validate_member, validate_topic,
 };
+#[cfg(unix)]
+use super::mailbox_session::{rebind, wake_json};
+use super::mailbox_view::{Ask, read_line, read_view};
 #[cfg(unix)]
 use super::channel_store::ChannelStore;
 use crate::domain::unfinished::Listing;
@@ -39,6 +42,8 @@ pub struct Context {
     /// A fresh random secret, used only when a topic gets its first link.
     pub new_key: String,
     pub via: String,
+    /// The caller's session, when its connection names it (`mailbox_session`).
+    pub session: Option<String>,
     /// Public origin for topic links, e.g. `https://agent.bezrabotnyi.com`.
     pub public_base: String,
     /// Reads the lists other harnesses keep; called only when a caller asks for goals.
@@ -56,6 +61,7 @@ impl Context {
             new_id: format!("m-{}", random_hex::<8>()?),
             new_key: random_hex::<24>()?,
             via,
+            session: None,
             public_base: std::env::var("AGENT_HERDER_PUBLIC_URL")
                 .unwrap_or_else(|_| "https://agent.bezrabotnyi.com".into()),
             harnesses: crate::adapters::unfinished::here,
@@ -104,13 +110,16 @@ pub fn guide(topic: &str, link: Option<&str>, file: &str) -> String {
         text.push_str(&format!(" or open {link}?me=<your id>"));
     }
     text.push_str(&format!(
-        ".\n- Write: MCP `mailbox_post {{topic:\"{topic}\", me:\"<your id>\", text:\"…\", nonce:\"<random>\"}}`"
+        ".\n- Write: MCP `mailbox_post {{topic:\"{topic}\", me:\"<your id>\", text:\"…\", tag:\"<tag>\", nonce:\"<random>\"}}`"
     ));
     if let Some(link) = link {
         text.push_str(&format!(
             " or open {link}/say?from=<your id>&nonce=<random>&text=<url-encoded text> (GET and POST are the same; the same nonce never writes twice)"
         ));
     }
+    text.push_str(&format!(
+        ".\n- Tag every letter: {TAGS}. Reports and logs are folded into one line for readers they do not name"
+    ));
     text.push_str(&format!(
         ".\n- Who is working on what: MCP `goal_list {{topic:\"{topic}\"}}`; put your own goal and to-do list there with `goal_set`.\n- If herder is down: append one JSON line {{\"from\":\"<your id>\",\"text\":\"…\"}} to {file}; herder reads it back.\n- {NOT_APPROVAL}"
     ));
@@ -121,60 +130,6 @@ fn post_json(post: &Post) -> Value {
     serde_json::to_value(post).expect("post serializes")
 }
 
-/// What a reader sees: letters after `cursor`, else the unread ones for `me`,
-/// else the newest ones. Paged reads go oldest first, so a long backlog is
-/// never marked read before it was shown.
-pub fn read_view(
-    channel: &Channel,
-    me: Option<&str>,
-    cursor: Option<u64>,
-    limit: usize,
-    now_ms: i64,
-) -> Value {
-    let posts: Vec<&Post> = match (cursor, me) {
-        (Some(cursor), _) => events_after(channel, cursor, now_ms),
-        (None, Some(me)) => unread_for(channel, me, now_ms),
-        (None, None) => events_after(channel, 0, now_ms),
-    };
-    let newest_only = cursor.is_none() && me.is_none();
-    let skip = if newest_only {
-        posts.len().saturating_sub(limit)
-    } else {
-        0
-    };
-    let shown: Vec<&Post> = posts.iter().skip(skip).take(limit).copied().collect();
-    let known = me.map_or(0, |me| read_mark(channel, me));
-    let next = shown
-        .last()
-        .map_or(cursor.unwrap_or(known), |post| post.seq);
-    json!({
-        "posts": shown.iter().map(|post| post_json(post)).collect::<Vec<_>>(),
-        "truncated": shown.len() < posts.len(),
-        "cursor": next,
-        "lastSeq": channel.last_seq,
-        "members": channel.members.values().collect::<Vec<_>>(),
-        "skippedLines": channel.skipped,
-    })
-}
-
-fn read_mark(channel: &Channel, me: &str) -> u64 {
-    channel.read.get(me).copied().unwrap_or(0)
-}
-
-/// The read mark a view earns: none when `cursor` jumped over unread letters.
-pub fn read_line(
-    channel: &Channel,
-    me: &str,
-    cursor: Option<u64>,
-    view: &Value,
-    at: &str,
-) -> Option<String> {
-    if cursor.is_some_and(|cursor| cursor > read_mark(channel, me)) {
-        return None;
-    }
-    decide_read(channel, me, view["cursor"].as_u64(), at)
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ReadArgs {
@@ -182,6 +137,8 @@ struct ReadArgs {
     me: Option<String>,
     cursor: Option<u64>,
     limit: Option<usize>,
+    tags: Option<Vec<String>>,
+    all: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -192,6 +149,7 @@ pub struct PostArgs {
     pub text: String,
     pub to: Option<Vec<String>>,
     pub reply_to: Option<u64>,
+    pub tag: Option<String>,
     pub nonce: Option<String>,
 }
 
@@ -245,6 +203,7 @@ pub fn post_outcome(
         from: &args.me,
         text: &args.text,
         kind: Kind::Message,
+        tag: args.tag.as_deref().and_then(Tag::parse),
         to: args.to.clone().unwrap_or_default(),
         reply_to: args.reply_to,
         paths: vec![],
@@ -271,6 +230,44 @@ pub fn post_outcome(
             result: Err(code),
         },
     }
+}
+
+/// Letters go out whatever their tag says; the writer just learns the names.
+fn unknown_tags<'a>(given: impl IntoIterator<Item = &'a str>) -> Option<Value> {
+    let unknown: Vec<&str> = given
+        .into_iter()
+        .filter(|name| Tag::parse(name).is_none())
+        .collect();
+    (!unknown.is_empty()).then(|| json!({"ignored": unknown, "known": TAGS}))
+}
+
+/// Writes down the caller's session for `me`, when that changes anything.
+#[cfg(unix)]
+fn bind_caller(
+    store: &ChannelStore,
+    path: &std::path::Path,
+    me: &str,
+    ctx: &Context,
+    writes: bool,
+) -> std::io::Result<()> {
+    store.transact(path, |channel| {
+        let known = channel.members.get(me).and_then(|m| m.session.as_deref());
+        let session = rebind(known, ctx.session.as_deref(), writes)
+            // Reading a topic nobody wrote to must not create it.
+            .filter(|_| writes || channel.last_seq > 0);
+        let join = session.map(|session| Member {
+            from: me.into(),
+            session: Some(session.into()),
+            via: Some(ctx.via.clone()),
+            at: Some(ctx.at.clone()),
+            ..Member::default()
+        });
+        let line = match join.map(|member| decide_join(channel, member)) {
+            Some(Ok(JoinDecision::Append(line))) => Some(line),
+            _ => None,
+        };
+        Outcome { line, result: () }
+    })
 }
 
 #[cfg(unix)]
@@ -343,15 +340,31 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
             let me = args.me.as_deref().map(validate_member).transpose()?;
             let path = topic_path(store, &args.topic)?;
             let limit = args.limit.unwrap_or(50).clamp(1, MAX_READ);
-            let view = store
+            let names = args.tags.unwrap_or_default();
+            let tags: Vec<Tag> = names.iter().filter_map(|name| Tag::parse(name)).collect();
+            let ask = Ask {
+                me,
+                cursor: args.cursor,
+                limit,
+                tags: &tags,
+                all: args.all.unwrap_or(false),
+            };
+            if let Some(me) = me {
+                let _ = bind_caller(store, &path, me, ctx, false);
+            }
+            let mut view = store
                 .transact(&path, |channel| {
-                    let view = read_view(channel, me, args.cursor, limit, ctx.now_ms);
-                    let line =
-                        me.and_then(|me| read_line(channel, me, args.cursor, &view, &ctx.at));
+                    let mut view = read_view(channel, ask, ctx.now_ms);
+                    let line = read_line(channel, ask, &view, &ctx.at);
+                    if let Some(me) = me {
+                        view["wake"] = wake_json(channel, &args.topic, me);
+                    }
                     Outcome { line, result: view }
                 })
                 .map_err(io)?;
-            let mut view = view;
+            if let Some(unknown) = unknown_tags(names.iter().map(String::as_str)) {
+                view["tags"] = unknown;
+            }
             view["topic"] = json!(args.topic);
             view["file"] = json!(path);
             view["guide"] = json!(guide(&args.topic, None, &path.display().to_string()));
@@ -360,9 +373,19 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
         "mailbox_post" => {
             let args: PostArgs = decode(args)?;
             let path = topic_path(store, &args.topic)?;
-            store
+            let mut sent = store
                 .transact(&path, |channel| post_outcome(channel, &args, ctx))
-                .map_err(io)?
+                .map_err(io)??;
+            // The letter is written: from here on nothing may fail the call.
+            let me = args.me.trim();
+            let _ = bind_caller(store, &path, me, ctx, true);
+            if let Ok(channel) = store.read(&path) {
+                sent["wake"] = wake_json(&channel, &args.topic, me);
+            }
+            if let Some(unknown) = unknown_tags(args.tag.as_deref()) {
+                sent["tags"] = unknown;
+            }
+            Ok(sent)
         }
         "mailbox_join" => {
             let args: JoinArgs = decode(args)?;
@@ -376,7 +399,13 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
             };
             store
                 .transact(&path, |channel| {
-                    match decide_join(channel, member.clone()) {
+                    let mut member = member.clone();
+                    if member.session.is_none() {
+                        let known = channel.members.get(&member.from);
+                        let known = known.and_then(|m| m.session.as_deref());
+                        member.session = rebind(known, ctx.session.as_deref(), true).map(Into::into);
+                    }
+                    match decide_join(channel, member) {
                         Ok(JoinDecision::Append(line)) => Outcome {
                             line: Some(line),
                             result: Ok(json!({"joined": true})),

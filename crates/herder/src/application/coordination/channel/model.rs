@@ -1,4 +1,5 @@
 use super::goal::{Goal, GoalLine};
+use super::tag::Tag;
 use super::memory::{Memory, MemoryLine};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -75,6 +76,12 @@ pub struct Post {
     pub from: String,
     #[serde(default, skip_serializing_if = "is_message")]
     pub kind: Kind,
+    #[serde(
+        default,
+        deserialize_with = "super::tag::lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub tag: Option<Tag>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub to: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

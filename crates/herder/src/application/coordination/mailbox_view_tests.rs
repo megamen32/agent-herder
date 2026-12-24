@@ -1,0 +1,102 @@
+use super::*;
+use crate::application::coordination::channel::fold;
+
+fn seqs(view: &Value) -> Vec<u64> {
+    let posts = view["posts"].as_array().unwrap();
+    posts.iter().map(|p| p["seq"].as_u64().unwrap()).collect()
+}
+
+fn ask(me: Option<&str>, cursor: Option<u64>, limit: usize) -> Ask<'_> {
+    Ask {
+        me,
+        cursor,
+        limit,
+        ..Ask::default()
+    }
+}
+
+#[test]
+fn cursor_unread_and_limit() {
+    let channel = fold(
+        "{\"from\":\"a\",\"text\":\"m0\"}\n{\"from\":\"b\",\"text\":\"m1\"}\n{\"from\":\"a\",\"text\":\"m2\"}\n",
+    );
+    let view = |ask| read_view(&channel, ask, 0);
+    assert_eq!(seqs(&view(ask(None, None, 50))), [1, 2, 3]);
+    assert_eq!(view(ask(None, None, 50))["cursor"], 3);
+    assert_eq!(seqs(&view(ask(None, Some(1), 50))), [2, 3]);
+    // b answered without reading m0: it must still be shown.
+    assert_eq!(seqs(&view(ask(Some("b"), None, 50))), [1, 3]);
+    let paged = view(ask(Some("c"), None, 2));
+    assert_eq!(seqs(&paged), [1, 2], "a backlog is paged oldest first");
+    assert_eq!(paged["cursor"], 2);
+    assert_eq!(paged["truncated"], true);
+    let jump = ask(Some("c"), Some(2), 50);
+    let skipped = read_line(&channel, jump, &view(jump), "t");
+    assert_eq!(skipped, None, "skipped letters stay unread");
+    let last = view(ask(None, None, 2));
+    assert_eq!(seqs(&last), [2, 3], "the newest letters are kept");
+    assert_eq!(last["truncated"], true);
+}
+
+/// 1 log, 2 plain, 3 report to b, 4 log, 5 plan, 6 log.
+fn tagged() -> Channel {
+    let line = |tag: &str, to: &str| format!("{{\"from\":\"a\",\"text\":\"x\"{tag}{to}}}\n");
+    let tag = |name: &str| format!(",\"tag\":\"{name}\"");
+    fold(
+        &[
+            line(&tag("log"), ""),
+            line("", ""),
+            line(&tag("отчёт"), ",\"to\":[\"b\"]"),
+            line(&tag("log"), ""),
+            line(&tag("план"), ""),
+            line(&tag("log"), ""),
+        ]
+        .concat(),
+    )
+}
+
+#[test]
+fn reports_and_logs_fold_unless_they_call_for_me() {
+    let channel = tagged();
+    let mine = read_view(&channel, ask(Some("b"), None, 50), 0);
+    assert_eq!(seqs(&mine), [2, 3, 5]);
+    assert_eq!(
+        mine["folded"],
+        json!({"count":3,"tags":{"log":3},"open":{"cursor":0,"tags":["log"]}})
+    );
+    assert_eq!(mine["cursor"], 6, "folded letters count as read");
+    let other = read_view(&channel, ask(Some("c"), None, 50), 0);
+    assert_eq!(seqs(&other), [2, 5]);
+    assert_eq!(other["folded"]["tags"], json!({"report":1,"log":3}));
+    let everything = Ask {
+        all: true,
+        ..ask(Some("c"), None, 50)
+    };
+    let everything = read_view(&channel, everything, 0);
+    assert_eq!(seqs(&everything), [1, 2, 3, 4, 5, 6]);
+    assert!(everything["folded"].is_null());
+}
+
+#[test]
+fn folded_letters_take_no_place_on_a_page() {
+    let channel = tagged();
+    let first = read_view(&channel, ask(Some("c"), None, 1), 0);
+    assert_eq!(seqs(&first), [2]);
+    assert_eq!(first["cursor"], 4, "stops before the next full letter");
+    assert_eq!(first["truncated"], true);
+    let newest = read_view(&channel, ask(None, None, 1), 0);
+    assert_eq!(seqs(&newest), [5]);
+    assert_eq!(newest["folded"]["count"], 1);
+}
+
+#[test]
+fn opening_by_tag_shows_read_letters_and_marks_nothing() {
+    let channel = tagged();
+    let open = Ask {
+        tags: &[Tag::Log],
+        ..ask(Some("c"), None, 2)
+    };
+    let view = read_view(&channel, open, 0);
+    assert_eq!(seqs(&view), [4, 6]);
+    assert_eq!(read_line(&channel, open, &view, "t"), None);
+}

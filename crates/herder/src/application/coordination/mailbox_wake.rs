@@ -73,23 +73,64 @@ Read and answer: MCP mailbox_read {{\"topic\":\"{topic}\",\"me\":\"{me}\"}} and 
 }
 
 /// The same letters give the same key, so a repeated delivery is one delivery.
-pub fn request_key(due: &TopicWake) -> String {
+/// After a refusal nothing was sent and the used key would only repeat that
+/// refusal, so every further attempt has its own.
+pub fn request_key(due: &TopicWake, refusals: usize) -> String {
     let hash = key_hash(&format!(
         "{}|{}|{}",
         due.topic, due.wake.member, due.wake.up_to
     ));
-    format!("mailbox-{}", &hash[..32])
+    let retry = if refusals == 0 { String::new() } else { format!("-{refusals}") };
+    format!("mailbox-{}{retry}", &hash[..32])
 }
 
-pub fn delivery(store: &ChannelStore, due: &TopicWake, ctx: &Context) -> Option<Value> {
+pub fn delivery(
+    store: &ChannelStore,
+    due: &TopicWake,
+    refusals: usize,
+    ctx: &Context,
+) -> Option<Value> {
     let key = topic_key(store, &due.topic, ctx).ok()?;
     let link = topic_link(&ctx.public_base, &due.topic, &key);
     Some(json!({
         "session_ref": due.wake.session,
         "message": notice(due, &link),
         "mode": "queue",
-        "request_key": request_key(due),
+        "request_key": request_key(due, refusals),
     }))
+}
+
+/// A session named by its own harness, as `harness:native id`; `None` when the
+/// address is already a herder reference. `harnesses` are the ones served here.
+pub fn native_address<'a>(
+    session: &'a str,
+    mut harnesses: impl Iterator<Item = &'a str>,
+) -> Option<(&'a str, &'a str)> {
+    let (harness, native) = session.split_once(':')?;
+    let cloud = crate::application::claude_web_parent::cloud_wait_session(session).is_some();
+    (!cloud && !native.is_empty() && harnesses.any(|known| known == harness))
+        .then_some((harness, native))
+}
+
+/// The next question about a native session, to the owner with that number.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Lookup {
+    Resolve(usize),
+    Register(usize),
+    Done(Result<String, String>),
+}
+
+/// Every owner of the harness is first asked whether it knows the session,
+/// then to register it. Native ids are unique, so the first owner that names
+/// a session is right; the last refusal explains a failure.
+pub fn next_lookup(owners: usize, answers: &[Result<String, String>]) -> Lookup {
+    match (answers.last(), answers.len()) {
+        (Some(Ok(session)), _) => Lookup::Done(Ok(session.clone())),
+        (_, asked) if asked < owners => Lookup::Resolve(asked),
+        (_, asked) if asked < 2 * owners => Lookup::Register(asked - owners),
+        (Some(Err(code)), _) => Lookup::Done(Err(code.clone())),
+        (None, _) => Lookup::Done(Err("session_not_found".into())),
+    }
 }
 
 /// Records the outcome: delivered, or given up with the reason.
@@ -118,6 +159,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_a_served_harness_makes_a_native_address() {
+        let native = |session| native_address(session, ["codex", "claude-web"].into_iter());
+        assert_eq!(native("codex:01a2"), Some(("codex", "01a2")));
+        for other in ["session:abc", "opencode:ses_1", "claude-web:session_1", "codex:", "plain"] {
+            assert_eq!(native(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn all_owners_are_asked_before_any_registers() {
+        let no = |code: &str| Err(code.to_owned());
+        let yes = || Ok("session:1".to_owned());
+        assert_eq!(next_lookup(2, &[]), Lookup::Resolve(0));
+        assert_eq!(next_lookup(2, &[no("x")]), Lookup::Resolve(1));
+        assert_eq!(next_lookup(2, &[no("x"), yes()]), Lookup::Done(yes()));
+        assert_eq!(next_lookup(2, &[no("x"), no("x")]), Lookup::Register(0));
+        let refused = [no("x"), no("x"), no("y"), no("z")];
+        assert_eq!(next_lookup(2, &refused[..3]), Lookup::Register(1));
+        assert_eq!(next_lookup(2, &refused), Lookup::Done(no("z")));
+        assert_eq!(next_lookup(0, &[]), Lookup::Done(no("session_not_found")));
+    }
+
+    #[test]
     fn notice_and_key_depend_only_on_the_letters() {
         let due = TopicWake {
             topic: "k3s".into(),
@@ -133,8 +197,10 @@ mod tests {
         assert!(text.contains("https://h/t?me=b%2B1&t=4"));
         assert!(text.contains("never the owner's approval"));
         let mut other = due.clone();
-        assert_eq!(request_key(&due), request_key(&other));
+        assert_eq!(request_key(&due, 0), request_key(&other, 0));
+        assert_eq!(request_key(&due, 2), request_key(&other, 2));
+        assert_ne!(request_key(&due, 0), request_key(&due, 1), "a refused key is spent");
         other.wake.up_to = 5;
-        assert_ne!(request_key(&due), request_key(&other));
+        assert_ne!(request_key(&due, 0), request_key(&other, 0));
     }
 }
