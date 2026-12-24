@@ -382,10 +382,11 @@ export function UnfinishedPage(): React.ReactElement {
 export type SharedTask = {
   topic: string; id: string; text: string; state: string; at?: string; area?: string; assignee?: string;
   note?: string; check?: string; needsOwner?: boolean; left: number;
+  due?: string; standing?: string;
 };
 export type SharedTasksAnswer = { tasks: SharedTask[]; failed: string[] };
 
-export const GROUPS = ["Нужен ты", "Застряло", "Никто не взял", "Чинят", "Готово за неделю"] as const;
+export const GROUPS = ["Нужен ты", "Застряло", "Никто не взял", "Чинят", "Отложено", "Готово за неделю"] as const;
 export type Group = typeof GROUPS[number];
 
 /** Куда попадает дело; отменённые владельцу не показываем. */
@@ -394,6 +395,7 @@ export function groupOf(task: SharedTask): Group | null {
   if (task.state === "done") return "Готово за неделю";
   if (task.needsOwner) return "Нужен ты";
   if (task.state === "blocked") return "Застряло";
+  if (task.standing === "later") return "Отложено";
   return task.state === "open" ? "Никто не взял" : "Чинят";
 }
 
@@ -404,6 +406,7 @@ export function groupTasks(tasks: readonly SharedTask[]): Array<{ group: Group; 
 /** Предложенное дело ещё не взято: имя без оговорки обмануло бы. */
 export function whoText(task: SharedTask): string {
   if (!task.assignee) return "Исполнителя нет";
+  if (task.standing === "later") return `Отложил ${task.assignee}`;
   return task.state === "open" ? `Предложено ${task.assignee}` : task.assignee;
 }
 
@@ -423,6 +426,7 @@ function TaskRow({ task }: { task: SharedTask }) {
       <span>{whoText(task)}</span>
       {task.area && <span>{task.area}</span>}
       <span>{task.topic}</span>
+      {task.due && task.state === "open" && <span>Не раньше <time dateTime={task.due}>{new Date(task.due).toLocaleString("ru-RU")}</time></span>}
       {task.left > 0 && <span>Осталось пунктов: {task.left}</span>}
     </p>
     {task.note && <p className="shared-task-note">{task.note}</p>}

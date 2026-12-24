@@ -1,6 +1,6 @@
 //! Pure text the chat tick sends to the models: the first correction of a run, and the goal prompt
 //! of the summarizer. The leader prompt is built in `adapters::chatgpt::autopilot_review`.
-use crate::adapters::chatgpt::{NormalizedMessage, autopilot_review::EXECUTOR_NOTE};
+use crate::adapters::chatgpt::{NormalizedMessage, Role, autopilot_review::EXECUTOR_NOTE, prompt_fit::{QUESTION_UNITS, cost, elide, newest, units}};
 use serde_json::json;
 
 /// The first correction of a run tells the executor who gave the task. Later corrections keep the text only.
@@ -24,14 +24,35 @@ pub fn goal_prompt(
     owner_messages: Option<&str>,
     executor_result: &str,
 ) -> String {
-    let data = json!({
-        "history": history,
-        "hint": hint,
-        "owner_messages": owner_messages,
-        "executor_model_result": executor_result,
-    });
-    format!("Извлеки из данных цель всей задачи целиком, со всеми шагами и условиями, а не только следующий шаг. Если она неясна, ответь одним словом {UNCLEAR}. {EXECUTOR_NOTE}\n{data}")
+    let question = |history: &[NormalizedMessage]| {
+        let data = json!({
+            "history": history,
+            "hint": hint.map(|hint| elide(hint, FIELD_UNITS)),
+            "owner_messages": owner_messages.map(|text| elide(text, FIELD_UNITS)),
+            "executor_model_result": elide(executor_result, FIELD_UNITS),
+        });
+        format!("Извлеки из данных цель всей задачи целиком, со всеми шагами и условиями, а не только следующий шаг. Если она неясна, ответь одним словом {UNCLEAR}. {EXECUTOR_NOTE}\n{data}")
+    };
+    let shown: Vec<_> = history.iter().map(|message| NormalizedMessage { text: elide(&message.text, FIELD_UNITS), ..message.clone() }).collect();
+    let left = QUESTION_UNITS.saturating_sub(units(&question(&[])));
+    question(&fitting(&shown, left))
 }
+
+/// Pure: the history that fits `max` units, in order: the person's newest messages first, since the task is
+/// among them, up to half of the place, then the newest of the rest.
+fn fitting(history: &[NormalizedMessage], max: usize) -> Vec<NormalizedMessage> {
+    let (person, rest): (Vec<_>, Vec<_>) = history.iter().enumerate().partition(|(_, message)| message.role == Role::User);
+    let kept = |items: &[(usize, &NormalizedMessage)], max: usize| -> Vec<(usize, NormalizedMessage)> {
+        newest(items, items.len(), max).iter().map(|(at, message)| (*at, (*message).clone())).collect()
+    };
+    let mut shown = kept(&person, max / 2);
+    shown.extend(kept(&rest, max.saturating_sub(cost(&shown))));
+    shown.sort_by_key(|(at, _)| *at);
+    shown.into_iter().map(|(_, message)| message).collect()
+}
+
+/// What one text in the summarizer's question takes at most, in units.
+const FIELD_UNITS: usize = 3_500;
 
 /// The summarizer's word for "no goal". Not an empty text: an ask waits for a reply with text, so an empty one
 /// looks like no reply at all.
@@ -47,7 +68,6 @@ pub fn goal_of(answer: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::adapters::chatgpt::Role;
 
     fn message(id: &str, role: Role, text: &str) -> NormalizedMessage {
         NormalizedMessage {
@@ -97,6 +117,18 @@ mod tests {
         assert!(prompt.contains("\"owner_messages\":\"да, продолжай\""));
         assert!(!prompt.contains("\"result\""));
         assert!(!prompt.contains("\"human\""));
+    }
+
+    /// Long answers after the task must not push it out: the goal is derived from it.
+    #[test]
+    fn autopilot_prompts_goal_prompt_of_a_long_history_keeps_the_task() {
+        let mut history = vec![message("task", Role::User, "Собрать отчёт о продажах")];
+        history.extend((0..12).map(|n| message(&format!("a{n}"), Role::Assistant, &format!("Ответ {n}. {}", "Подробности. ".repeat(400)))));
+        let prompt = goal_prompt(&history, None, None, "ответ");
+        assert!(units(&prompt) <= QUESTION_UNITS, "{}", units(&prompt));
+        assert!(prompt.contains("Собрать отчёт о продажах"));
+        assert!(prompt.contains("Ответ 11.") && !prompt.contains("Ответ 0."), "the newest answers stay");
+        assert!(prompt.find("Собрать отчёт") < prompt.find("Ответ 11."), "in the order of the chat");
     }
 
     #[test]

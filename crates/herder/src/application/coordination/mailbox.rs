@@ -14,6 +14,8 @@ use super::mailbox_session::asleep;
 use super::mailbox_view::{Ask, needs_introduction, read_line, read_view};
 #[cfg(unix)]
 use super::channel_store::ChannelStore;
+#[cfg(unix)]
+use super::offers::{ON_JOIN, ON_POST, free_work};
 use crate::domain::unfinished::Listing;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -378,6 +380,12 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
                     if let Some(me) = me {
                         view["wake"] = wake_json(channel, &args.topic, me);
                     }
+                    if let Some(work) = me
+                        .filter(|_| introduce)
+                        .and_then(|me| free_work(channel, &args.topic, me, ctx.now_ms, ON_JOIN))
+                    {
+                        view["freeWork"] = work;
+                    }
                     Outcome { line, result: (introduce, view) }
                 })
                 .map_err(io)?;
@@ -405,6 +413,9 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
             let _ = bind_caller(store, &path, me, ctx, true);
             if let Ok(channel) = store.read(&path) {
                 sent["wake"] = wake_json(&channel, &args.topic, me);
+                if let Some(work) = free_work(&channel, &args.topic, me, ctx.now_ms, ON_POST) {
+                    sent["freeWork"] = work;
+                }
             }
             if let Some(unknown) = unknown_tags(args.tag.as_deref()) {
                 sent["tags"] = unknown;
@@ -446,6 +457,16 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
                     }
                 })
                 .map_err(io)?
+                .map(|mut joined| {
+                    let channel = store.read(&path).ok();
+                    let work = channel.and_then(|channel| {
+                        free_work(&channel, &args.topic, args.me.trim(), ctx.now_ms, ON_JOIN)
+                    });
+                    if let Some(work) = work {
+                        joined["freeWork"] = work;
+                    }
+                    joined
+                })
         }
         "mailbox_share" => {
             let args: ShareArgs = decode(args)?;
