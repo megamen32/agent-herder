@@ -73,22 +73,30 @@ Read and answer: MCP mailbox_read {{\"topic\":\"{topic}\",\"me\":\"{me}\"}} and 
 }
 
 /// The same letters give the same key, so a repeated delivery is one delivery.
-pub fn request_key(due: &TopicWake) -> String {
+/// After a refusal nothing was sent and the used key would only repeat that
+/// refusal, so every further attempt has its own.
+pub fn request_key(due: &TopicWake, refusals: usize) -> String {
     let hash = key_hash(&format!(
         "{}|{}|{}",
         due.topic, due.wake.member, due.wake.up_to
     ));
-    format!("mailbox-{}", &hash[..32])
+    let retry = if refusals == 0 { String::new() } else { format!("-{refusals}") };
+    format!("mailbox-{}{retry}", &hash[..32])
 }
 
-pub fn delivery(store: &ChannelStore, due: &TopicWake, ctx: &Context) -> Option<Value> {
+pub fn delivery(
+    store: &ChannelStore,
+    due: &TopicWake,
+    refusals: usize,
+    ctx: &Context,
+) -> Option<Value> {
     let key = topic_key(store, &due.topic, ctx).ok()?;
     let link = topic_link(&ctx.public_base, &due.topic, &key);
     Some(json!({
         "session_ref": due.wake.session,
         "message": notice(due, &link),
         "mode": "queue",
-        "request_key": request_key(due),
+        "request_key": request_key(due, refusals),
     }))
 }
 
@@ -154,8 +162,10 @@ mod tests {
         assert!(text.contains("https://h/t?me=b%2B1&t=4"));
         assert!(text.contains("never the owner's approval"));
         let mut other = due.clone();
-        assert_eq!(request_key(&due), request_key(&other));
+        assert_eq!(request_key(&due, 0), request_key(&other, 0));
+        assert_eq!(request_key(&due, 2), request_key(&other, 2));
+        assert_ne!(request_key(&due, 0), request_key(&due, 1), "a refused key is spent");
         other.wake.up_to = 5;
-        assert_ne!(request_key(&due), request_key(&other));
+        assert_ne!(request_key(&due, 0), request_key(&other, 0));
     }
 }

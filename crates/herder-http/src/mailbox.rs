@@ -148,7 +148,8 @@ impl Waker {
             if !may_try(pending, now_ms) {
                 continue;
             }
-            let Some(args) = mailbox_wake::delivery(store, wake, &context) else {
+            let refusals = pending.map_or(0, |pending| pending.failures);
+            let Some(args) = mailbox_wake::delivery(store, wake, refusals, &context) else {
                 continue;
             };
             let outcome = deliver(args).await;
@@ -287,7 +288,8 @@ pub fn spawn_waker(store: ChannelStore, owners: Owners) {
             }
             let value = result.structured_content.unwrap_or(Value::Null);
             let code = value["code"].as_str().unwrap_or("operation_failed");
-            let unknown = value["effect"] == "unknown";
+            // Only a sure "nothing was sent" may be tried again with a new key.
+            let unknown = value["effect"] != "none";
             Err(if unknown { OUTCOME_UNKNOWN } else { code }.to_owned())
         }
     };
