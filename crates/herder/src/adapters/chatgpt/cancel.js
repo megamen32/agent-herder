@@ -7,7 +7,7 @@ async function cancelChatGptTurn(request, {conversation, newestFirst, activity, 
     if (!exact(id)) fail('identity');
   };
   const renderedUser = () => {
-    const bubble = [...document.querySelectorAll('[data-message-author-role="user"],[data-user-message-bubble]')]
+    const bubble = [...document.querySelectorAll('__USER_TURN__')]
       .filter(visible).at(-1);
     if (!bubble) return null;
     const ids = new Set();

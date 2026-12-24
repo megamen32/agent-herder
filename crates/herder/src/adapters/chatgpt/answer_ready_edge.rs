@@ -73,7 +73,7 @@ impl Context {
 
     fn evaluate(&self, operation: &str, options: Value) -> Option<Value> {
         let expression = format!(
-            "/*herder.answer_ready.{operation}*/\n({SCRIPT_SOURCE}).{operation}({options})"
+            "/*herder.answer_ready.{operation}*/\n({}).{operation}({options})", &*SCRIPT_SOURCE
         );
         let mut args = json!({
             "browserId": self.lease.browser_id, "tabId": self.lease.tab_id,

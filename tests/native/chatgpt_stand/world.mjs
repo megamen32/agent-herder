@@ -58,7 +58,7 @@ function conversation(id) {
 const inventory = () => ({ offset: 0, total: chats.size, items: [...chats].map(([id, rows]) => ({ id, title: "Fixture " + id.slice(0, 4), create_time: rows[0].time, update_time: rows.at(-1).time, async_status: 0 })).reverse() });
 
 // ---- the page (runs in Chrome)
-function pageMain(initial, sidebar, account, hydrate) {
+function pageMain(initial, sidebar, account, hydrate, newMarkup) {
   const form = document.querySelector("form"), main = document.querySelector("main");
   let box = document.querySelector("#prompt-textarea");
   const send = form.querySelector("[data-testid=send-button]"), stop = form.querySelector("[data-stop]");
@@ -71,7 +71,10 @@ function pageMain(initial, sidebar, account, hydrate) {
   main["__reactFiber$fixture"] = { memoizedProps: { client }, return: null };
   window.__reactRouterDataRouter = { state: { loaderData: { root: { sidebarHistory: { accountId: account, chats: Promise.resolve(sidebar) } } } } };
   const append = (role, id, text) => {
-    const el = document.createElement("article"); el.dataset.messageAuthorRole = role; el.dataset.messageId = id;
+    // The site changed its markup (24.12): no `data-message-author-role`; a user turn is a bubble, an assistant turn a response.
+    const el = document.createElement(newMarkup ? "div" : "article");
+    if (!newMarkup) { el.dataset.messageAuthorRole = role; el.dataset.messageId = id; }
+    else if (role === "user") el.dataset.messageId = id; else el.dataset.chatgptAssistantResponse = "";
     if (role === "user") {
       // Like the site: a long prompt is folded under a button, whose label is part of the bubble's text.
       const bubble = document.createElement("div"); bubble.dataset.userMessageBubble = ""; bubble.style.whiteSpace = "pre-wrap"; bubble.append(text);
@@ -135,7 +138,7 @@ function pageMain(initial, sidebar, account, hydrate) {
   };
 }
 function render(id) {
-  const args = JSON.stringify([id && chats.has(id) ? conversation(id) : null, inventory(), account, flag("hydrate") ? Number(readFileSync(join(dir, "hydrate"), "utf8")) || 3000 : 0]).replaceAll("<", "\\u003c");
+  const args = JSON.stringify([id && chats.has(id) ? conversation(id) : null, inventory(), account, flag("hydrate") ? Number(readFileSync(join(dir, "hydrate"), "utf8")) || 3000 : 0, flag("new-markup")]).replaceAll("<", "\\u003c");
   return `<!doctype html><html data-theme-account-id="${account}" data-theme-user-id="${user}"><meta charset="utf-8"><title>Fixture</title><main></main>
   <form><div id="prompt-textarea" contenteditable="true" role="textbox" data-composer-markdown style="min-height:20px;white-space:pre-wrap"></div>
   <input id="upload-files" type="file" multiple hidden><button id="composer-submit-button" data-testid="send-button" aria-label="Send message" type="submit">Send</button>
