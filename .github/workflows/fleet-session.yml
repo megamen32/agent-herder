@@ -52,10 +52,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON((github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')) && '["ubuntu-latest","macos-latest"]' || '["ubuntu-latest"]') }}
+        # Intel macOS: GitHub is short of arm64 machines and gave up on the job after 15-20 minutes in the queue
+        # ("not acquired by Runner"), which turned main red. These checks do not depend on the CPU.
+        os: ${{ fromJSON((github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')) && '["ubuntu-latest","macos-15-intel"]' || '["ubuntu-latest"]') }}
     runs-on: ${{ matrix.os }}
-    # Waiting for a hosted macOS runner counts too (over 15 minutes on a busy day); the job itself takes two.
-    timeout-minutes: ${{ matrix.os == 'macos-latest' && 90 || 15 }}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
