@@ -10,7 +10,8 @@
 ## Когда какой CI
 
 - **Pull request:** короткий. Только затронутые крейты, архитектурные ограничения, а браузерный стенд, если правка его касается. Метка `full-ci` включает полный.
-- **Push в `main`:** полный. Linux и macOS, релизная сборка, все тесты Rust, восстановление Codex и OpenCode, браузерный стенд.
+- **Push в `main`:** полный. Релизная сборка, проверки TypeScript и Python, все тесты Rust, восстановление Codex и OpenCode, браузерный стенд.
+- **macOS:** отдельный прогон `macOS checks` на `main` и ночью. Выпуск и `dev` его не ждут: у GitHub часто нет свободных машин macOS, а готовые сборки только для Linux. Красный прогон с упавшими шагами означает настоящую поломку.
 - **Выпуск версии:** тот же полный CI заново, на выпускаемом коммите. Красный CI — версии нет.
 
 ## Выпустить версию
@@ -52,6 +53,7 @@ curl -fsSL https://github.com/megamen32/agent-herder/releases/latest/download/in
 ## Где это в коде
 
 - `.github/workflows/fleet-session.yml` — короткий и полный CI.
+- `.github/workflows/routing.yml`, `macos.yml` — проверки TypeScript и Python; одни и те же шаги на Linux и на macOS.
 - `.github/workflows/dev-channel.yml` — публикация `dev` после зелёного `main`. Тег `dev` стоит на месте, меняются только файлы релиза; коммит сборки указан в тексте релиза и в `SOURCE_SHA`.
 - `.github/workflows/release.yml` — выпуск версии.
 - `scripts/release_channel.py` — правила (чистые функции) и упаковка; `scripts/install.sh` — установка. Тест обоих: `tests/native/test_release_channel.py`.
