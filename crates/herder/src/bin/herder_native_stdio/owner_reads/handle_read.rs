@@ -280,11 +280,8 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
             let mut refreshed = 0usize;
             let mut partial_snapshot = false;
             let mut failures = Vec::new();
-            let turn = RefreshTurn::new(
-                &policy.db,
-                &instance.instance_id,
-                if harness.search_refresh { allowed_rows.len() } else { 0 },
-            );
+            let readable = if harness.search_refresh { allowed_rows.len() } else { 0 };
+            let turn = RefreshTurn::new(&policy.db, &instance.instance_id, readable);
             for (session, address) in turn.map(|n| allowed_rows[n]) {
                 // Recheck before each exact read, even though enumeration already
                 // authorized this immutable binding. No discovery ID is granted.
