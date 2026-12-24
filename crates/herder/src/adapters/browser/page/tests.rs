@@ -78,6 +78,11 @@ impl BrowserMcp for FakeMcp {
             "browser_script_save" => Ok(json!({"armed": true, "script": {"name": args["name"]}})),
             "browser_script_events" => Ok(json!({"events": [{"name": "conversation", "data": {}}], "next": 7})),
             "browser_script_delete" => Ok(json!({"deleted": true})),
+            // The bridge's list answer as the runner receives it: the structured content wraps the array.
+            "browser_script_list" => {
+                let row = |tab: u64| json!({"name": format!("herder-chatgpt-network-{tab}"), "updatedAt": 1, "scope": {"browserId": "sweep-browser", "tabId": tab}});
+                Ok(json!({"value": [row(41), row(99)]}))
+            }
             "browser_tab_release" | "browser_tabs" => Ok(Value::Null),
             _ => Err(ParentSinkError::unknown("browser_chat_tool_error")),
         }
@@ -594,3 +599,12 @@ async fn a_tab_that_is_not_ours_gets_the_script_for_the_lease_and_the_tab_at_onc
     assert_eq!(last.1["scope"], serde_json::json!({"leaseId": "lease-1", "tabId": 41}));
 }
 
+
+#[tokio::test]
+async fn the_sweep_deletes_the_script_of_a_closed_tab_from_the_bridges_wrapped_list() {
+    let fake = Arc::new(FakeMcp::default());
+    let mut page = PageConnection::claim_bezbrowser(fake.clone(), "sweep-browser".into(), identity(), None, "https://chatgpt.com", None, None).await.unwrap();
+    page.sweep_network_scripts().await;
+    let deleted: Vec<Value> = fake.calls.lock().unwrap().iter().filter(|(tool, _)| tool == "browser_script_delete").map(|(_, args)| args["name"].clone()).collect();
+    assert_eq!(deleted, vec![json!("herder-chatgpt-network-99")]);
+}
