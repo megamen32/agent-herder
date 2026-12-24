@@ -3,6 +3,7 @@
 //! Code 2.1 does not. This is an address the client declares, not a proof.
 
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 
 struct Source {
     harness: &'static str,
@@ -46,18 +47,27 @@ fn claude_web(value: &Value) -> Option<String> {
     address("claude-web", &format!("session_{bare}")).filter(|_| plain)
 }
 
-/// What an unrecognised value looks like, for the journal: never the value.
-pub fn unread_shape(meta: &Map<String, Value>) -> Option<String> {
-    Some(match meta.get(CLAUDE_WEB)? {
-        Value::Object(fields) => format!("object{:?}", fields.keys().take(8).collect::<Vec<_>>()),
-        Value::String(text) => {
-            let prefix = text.split_once('_').map(|(prefix, _)| prefix);
-            let word = |p: &&str| p.len() <= 10 && p.bytes().all(|b| b.is_ascii_lowercase());
-            format!("string prefix={:?} len={}", prefix.filter(word), text.len())
-        }
-        Value::Null => "null".into(),
-        _ => "other".into(),
-    })
+/// Values that may tell callers of one connection apart, for the journal. An
+/// id is shown as it is; anything else only as length and fingerprint, which
+/// is enough to see whether it stays the same within a session.
+pub fn caller_marks(meta: &Map<String, Value>) -> String {
+    let marks = ["sessionId", "windowId", "openai/session", CLAUDE_WEB];
+    let seen = marks.iter().filter_map(|key| {
+        let text = meta.get(*key)?.as_str()?;
+        Some(format!(" {key}={}", if is_uuid(text) { text.to_owned() } else { fingerprint(text) }))
+    });
+    seen.collect()
+}
+
+fn is_uuid(text: &str) -> bool {
+    let groups: Vec<&str> = text.split('-').collect();
+    let hex = |group: &&str| group.bytes().all(|b| b.is_ascii_hexdigit());
+    groups.iter().map(|group| group.len()).eq([8, 4, 4, 4, 12]) && groups.iter().all(hex)
+}
+
+fn fingerprint(text: &str) -> String {
+    let hash = Sha256::digest(text.as_bytes());
+    format!("len{}#{:02x}{:02x}{:02x}{:02x}", text.len(), hash[0], hash[1], hash[2], hash[3])
 }
 
 /// The address form shared with other ways of learning the session.
@@ -99,12 +109,16 @@ mod tests {
     }
 
     #[test]
-    fn the_journal_never_gets_the_value() {
-        let shape = |value: Value| unread_shape(json!({"com.anthropic/session":value}).as_object().unwrap());
-        assert_eq!(shape(json!("chat_SECRET")).unwrap(), "string prefix=Some(\"chat\") len=11");
-        assert_eq!(shape(json!("SECRET_x")).unwrap(), "string prefix=None len=8");
-        assert_eq!(shape(json!({"kind":"SECRET"})).unwrap(), "object[\"kind\"]");
-        assert_eq!(unread_shape(&Map::new()), None);
+    fn the_journal_shows_ids_but_no_other_value() {
+        let id = "01a2a82d-d34d-7933-8024-a520be815a72";
+        let marks = |meta: Value| caller_marks(meta.as_object().unwrap());
+        assert_eq!(marks(json!({"sessionId":id,"other":"SECRET"})), format!(" sessionId={id}"));
+        let opaque = marks(json!({"openai/session":"v1/SECRET","com.anthropic/session":"SECRET2"}));
+        assert!(!opaque.contains("SECRET"), "{opaque}");
+        assert!(opaque.contains(" openai/session=len9#"), "{opaque}");
+        assert_eq!(fingerprint("a"), fingerprint("a"));
+        assert_ne!(fingerprint("a"), fingerprint("b"));
+        assert_eq!(marks(json!({"sessionId":7})), "");
     }
 
     #[test]

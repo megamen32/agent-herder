@@ -185,6 +185,11 @@ struct Owner {
 }
 
 impl Owner {
+    /// What an address may call it by.
+    fn names(&self) -> [&str; 2] {
+        [&self.harness, &self.instance.instance_id]
+    }
+
     async fn session_ref(&self, tool: &str, args: Value) -> Result<String, String> {
         let request = catalog::dispatch(tool, args).map_err(|_| "invalid_arguments")?;
         let answer = self.server.panel_call(request).await.ok_or("unsupported")?;
@@ -239,17 +244,18 @@ impl Owners {
     /// order `next_lookup` decides. A session that herder has not met yet is
     /// registered, which its harness confirms or refuses.
     async fn resolve(&self, address: &str) -> Result<String, String> {
-        let harnesses = self.all.iter().map(|owner| owner.harness.as_str());
-        let Some((harness, native)) = mailbox_wake::native_address(address, harnesses) else {
+        let names = self.all.iter().flat_map(Owner::names);
+        let Some((name, native)) = mailbox_wake::native_address(address, names) else {
             return Ok(address.to_owned());
         };
-        let owners: Vec<&Owner> = self.all.iter().filter(|o| o.harness == harness).collect();
+        let owners: Vec<&Owner> =
+            self.all.iter().filter(|owner| owner.names().contains(&name)).collect();
         let mut answers = Vec::new();
         loop {
             let answer = match next_lookup(owners.len(), &answers) {
                 Lookup::Done(result) => return result,
                 Lookup::Resolve(i) => {
-                    let args = json!({"harness": harness, "native_session_id": native});
+                    let args = json!({"harness": owners[i].harness, "native_session_id": native});
                     owners[i].session_ref("session_resolve", args).await
                 }
                 Lookup::Register(i) => {
