@@ -1,5 +1,5 @@
 use super::{PermissionResponse, ServiceTier};
-use crate::domain::extensions::{ExtensionKind, ExtensionScope};
+use crate::domain::{extension_change::ExtensionChange, extensions::{ExtensionKind, ExtensionScope}};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -361,3 +361,7 @@ dto!(ListExtensionsOptions {;kind:ExtensionKind,cwd:String});
 // Never headers, environment, command arguments or a full URL: `target` is a program name or an origin.
 dto!(Extension {kind:ExtensionKind,name:String,scope:ExtensionScope,status:String;
     error:String,transport:String,target:String,source:String,description:String});
+dto!(ApplyExtension {options:ExtensionChange;});
+choices!(ExtensionOutcome, "snake_case", Working, NeedsLogin, NotConnected, Disabled, Removed, NotConfirmed);
+// What the harness itself shows after the change; `changed:false` means it was already so.
+dto!(ExtensionReceipt {outcome:ExtensionOutcome,changed:bool,scope:ExtensionScope;status:String,error:String,source:String});

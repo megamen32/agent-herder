@@ -80,7 +80,8 @@ Other capability fields are optional:
 - `genUiHandoff: true` declares that a finished turn can end in a GenUI handoff button which the owner may click through `sessionHandoff` / `clickHandoff`. Omission means false.
 - `registryArchive: true` declares that `session_archive` / `session_unarchive` are served by the owner as a reversible hide of the registry row with a stored reason. The adapter is not called and the remote chat stays as it is. Omission means false.
 
-- `extensions: {"mcp":{"scopes":["global","project"],"transports":["stdio","http"],"actions":["list"]},"skill":{…}}` declares which MCP servers and skills the adapter can attach to its harness. `scopes` and `actions` list only what works: `list` means `listExtensions` is served, `project` means `options.cwd` is accepted. An omitted kind is unsupported, and `extension_list` answers `supported:false` for it. A row never carries headers, environment, command arguments or a full URL.
+- `extensions: {"mcp":{"scopes":["global","project"],"transports":["stdio","http"],"actions":["list","add"]},"skill":{…}}` declares which MCP servers and skills the adapter can attach to its harness. `scopes` and `actions` list only what works: `list` means `listExtensions` is served; `add`, `remove`, `enable` and `disable` mean `applyExtension` accepts that change; `project` means a project directory is accepted. An omitted kind is unsupported, and `extension_list` answers `supported:false` for it. A row never carries headers, environment, command arguments or a full URL.
+- `applyExtension` puts one change into effect and answers with what the harness itself shows afterwards: `working`, `needs_login`, `not_connected`, `disabled`, `removed` or `not_confirmed`. It is repeatable: the same change twice answers `changed:false`. A refusal that proves nothing was changed carries `error.data` `{"outcome":"not_submitted","notSubmitted":true,"admitted":false,"reason":"<code>"}`; herder shows the code to the caller. Never put header or environment values into an answer or an error.
 
 - `deliveryModes`: subset of `queue`, `sync`, `steer`, `start`.
 - `controlCapabilities`: partial boolean map of `stableInputIdRequired`,
@@ -182,6 +183,7 @@ reread target state. A JSON-RPC ID is not a deduplication key.
 | `readModelCatalog` | forceRefresh?:boolean | ModelObservation | O | read |
 | `listModels` | — | string[] | O | read |
 | `listExtensions` | options?:{kind?, cwd?} (kind is mcp or skill, cwd an absolute directory) | Extension[] | O | read |
+| `applyExtension` | options:{change, kind, name, project?, server?, content?, force?} (change is add, remove, enable or disable; server is a remote `{url, headers?}` or a local `{command, environment?, cwd?}`; content is SKILL.md) | ExtensionReceipt {outcome, changed, scope, status?, error?, source?} | O | mutation |
 | `invalidateHistory` | id | null | O | once |
 | `createSession` | options:CreateSessionOptions | AgentSession | O | once |
 | `renameSession` | id, options:{title} | SessionRenameOutcome | O | once |

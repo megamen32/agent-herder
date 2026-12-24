@@ -66,6 +66,9 @@ pub mod adapters {
         pub mod control;
         pub mod interrupt;
         pub mod create;
+        pub mod extension_edit;
+        pub mod extension_files;
+        pub mod extension_set;
         pub mod extensions;
         pub mod read;
         mod recovery_quota;
@@ -201,6 +204,7 @@ pub mod domain {
     pub mod attachment;
     pub mod auto_continue;
     pub mod completion;
+    pub mod extension_change;
     pub mod extensions;
     pub mod harness_caps;
     pub mod lease_holder;
