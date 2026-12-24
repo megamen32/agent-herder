@@ -6,6 +6,16 @@ impl BoundedFreshRootCreate for AhapOpenCode {
     fn initial_delivery_mode(&self) -> SendMode {
         self.policy.initial_delivery_mode
     }
+    /// Asked only of an adapter whose create takes a model and whose runner lists its models.
+    fn model_in_catalog(&self, model: &str) -> Result<bool, String> {
+        if !crate::adapters::profiles::profile(&self.policy.harness).model_at_create
+            || !self.client.supports("listModels")
+        {
+            return Ok(true);
+        }
+        let listed = self.client.call("listModels", json!({})).map_err(|error| format!("{error:?}"))?;
+        Ok(listed.as_array().is_some_and(|models| models.iter().any(|known| known == model)))
+    }
     fn create_root_bounded(&self, key: &str, prompt: &str) -> Result<SessionAddress, SubmitError> {
         self.create_root_with_options(key, prompt, &Default::default())
     }

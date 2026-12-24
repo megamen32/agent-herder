@@ -3,7 +3,7 @@ use crate::{application::scoped_stop::ScopedAuthority, auth::identity::Grant};
 use std::sync::Arc;
 
 #[path = "model_fallback.rs"]
-mod model_fallback;
+pub(super) mod model_fallback;
 mod construct;
 mod helpers;
 mod port;

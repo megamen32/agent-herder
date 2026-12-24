@@ -1,5 +1,6 @@
 //! Opt-in ZCode observer. No workspace initialization, cold load or queue mutation.
 use super::archive;
+use super::create_model;
 use super::cold_continuation::{self, Continuation, Probe, Step};
 use super::cold_read::{self, ColdQueue};
 use super::connection::{ZcodeConnection, ZcodeInstance, workspace::observe_instance};
@@ -252,6 +253,17 @@ impl Observer {
                     .await;
                 let _ = conn.close().await;
                 return projects(&result.map_err(|_| BAD)?.payload);
+            }
+            // The live registry a create checks its model against, not the saved config.
+            "listModels" => {
+                let mut conn = ZcodeConnection::open(self.instance.clone())
+                    .await
+                    .map_err(|_| BAD)?;
+                let view = conn
+                    .request("model-selection", "getView", json!([]), Duration::from_secs(5))
+                    .await;
+                let _ = conn.close().await;
+                return Ok(json!(create_model::pins(&view.map_err(|_| BAD)?.payload)));
             }
             "archiveSession" => {
                 return archive::archive(

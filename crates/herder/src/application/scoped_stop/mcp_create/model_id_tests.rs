@@ -7,6 +7,8 @@
             "opencodex/omniroute/opencode/glm-5.3-flash-free"
         ));
         assert!(valid_owner_model("openai:gpt-5.6-sol"));
+        assert!(valid_owner_model("bigmodel-api/GLM-5.3-Flash$low"));
+        assert!(!valid_owner_model("$low"));
         assert!(!valid_owner_model("/gpt-5.6-sol"));
         assert!(!valid_owner_model("openai/gpt 5.6"));
     }

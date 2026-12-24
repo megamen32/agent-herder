@@ -1,6 +1,7 @@
 //! Model choice for a create request. Pure decisions: an unknown or unusable
 //! model never refuses the create. The session starts on the default model and
 //! the response carries a warning. Routine, so no owner question is asked.
+use rmcp::model::CallToolResult;
 use serde_json::{Value, json};
 
 /// What the instance catalog said about a named model.
@@ -50,6 +51,19 @@ pub fn with_warnings(mut body: Value, warnings: &[Value]) -> Value {
     body
 }
 
+/// The finished result of a create replaces its handle; the warnings the handle carried go with it.
+pub fn carry_warnings(mut result: CallToolResult, handle: &Value) -> CallToolResult {
+    let warnings = handle["warnings"].as_array().map(Vec::as_slice).unwrap_or_default();
+    if let Some(body) = result.structured_content.take_if(|_| !warnings.is_empty()) {
+        // Clients that read only the text see the warning too.
+        let body = with_warnings(body, warnings);
+        let shown = CallToolResult::structured(body.clone());
+        result.content = shown.content;
+        result.structured_content = Some(body);
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -85,6 +99,21 @@ mod tests {
             assert_eq!(body.get("warnings").is_some(), present);
             assert_eq!(body["_herder_create_task"], "t");
         }
+    }
+
+    #[test]
+    fn a_finished_result_keeps_the_warnings_of_its_handle() {
+        let warnings = json!([warning("unsupported_model", "gpt-x")]);
+        let carried = |handle: Value| {
+            let done = CallToolResult::structured_error(json!({"create": 1}));
+            let done = serde_json::to_value(carry_warnings(done, &handle)).unwrap();
+            assert_eq!(done["isError"], true);
+            let text: Value = serde_json::from_str(done["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(text, done["structuredContent"]);
+            text
+        };
+        assert_eq!(carried(json!({"warnings": warnings})), json!({"create": 1, "warnings": warnings}));
+        assert_eq!(carried(json!({"_herder_create_task": "t"})), json!({"create": 1}));
     }
 
     #[test]
