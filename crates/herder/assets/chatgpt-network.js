@@ -35,6 +35,10 @@
   // One state object per watched request (an answer); `open` maps a chat to its latest open
   // answer, so a follow-up message in the same chat gets its own done.
   const open = new Map();
+  // How many answer streams this document is reading right now (a long tool call is silence on an open stream, not a lost end):
+  // herder asks before it loads the page again.
+  let streams = 0;
+  Object.defineProperty(root, '__bezbrowserChatgptNetworkStreams', { get: () => streams });
   const finish = (answer, data) => {
     if (answer.finished) return;
     answer.finished = true;
@@ -198,6 +202,7 @@
     if (!response.ok) { bezbrowser.emit('error', { status: response.status }); return; }
     const reader = response.body?.getReader();
     if (!reader) return;
+    streams += 1;
     const decoder = new TextDecoder();
     // A follow-up turn names its chat in the request; its stream may be cut before any line does.
     let state = { conversationId: bodyChat ?? null, reason: 'stream_end', startedAt }; let buffer = '';
@@ -240,6 +245,7 @@
       failure = error;
     }
     clearTimeout(stalled);
+    streams = Math.max(0, streams - 1);
     const { conversationId, reason } = state;
     // The text of the answer, before `done` can announce its end: whatever the stream carried, complete or not.
     sendPrompt();
