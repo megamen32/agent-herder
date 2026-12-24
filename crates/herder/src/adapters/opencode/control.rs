@@ -134,20 +134,8 @@ impl NativeSessionControl for OpenCodeSessionControl {
             ));
         }
 
-        let delivery = match plan.mode {
-            // Without an atomic check the seen turn may have just ended; then
-            // OpenCode starts the next one with the message, and nothing is lost.
-            SendMode::Current if plan.expected_turn.is_some() => "steer",
-            SendMode::Current => {
-                return Err(definitely_not_sent("OpenCode steering needs an observed turn"));
-            }
-            SendMode::Queue => "queue",
-            SendMode::Start => {
-                return Err(definitely_not_sent(
-                    "OpenCode start delivery is unsupported: native prompt has no idle compare-and-swap",
-                ));
-            }
-        };
+        let delivery = native_delivery(plan.mode, plan.expected_turn.is_some())
+            .map_err(definitely_not_sent)?;
 
         let path = format!("/api/session/{}/prompt", plan.target.native_session_id);
         let request = match self.connection.request(key.0.clone(), Method::POST, &path) {
@@ -210,6 +198,20 @@ impl NativeSessionControl for OpenCodeSessionControl {
         }
 
         Ok(Admission::from(receipt))
+    }
+}
+
+/// OpenCode's name for a delivery mode, or why it has none. Steering is not
+/// checked atomically: a turn seen running may have just ended. Then OpenCode
+/// starts the next one with the message, and nothing is lost.
+fn native_delivery(mode: SendMode, sees_turn: bool) -> Result<&'static str, &'static str> {
+    match (mode, sees_turn) {
+        (SendMode::Current, true) => Ok("steer"),
+        (SendMode::Current, false) => Err("OpenCode steering needs an observed turn"),
+        (SendMode::Queue, _) => Ok("queue"),
+        (SendMode::Start, _) => Err(
+            "OpenCode start delivery is unsupported: native prompt has no idle compare-and-swap",
+        ),
     }
 }
 
@@ -426,6 +428,16 @@ mod tests {
             posts[0].1["metadata"]["agentHerderInputId"],
             "native-submit-success"
         );
+    }
+
+    #[test]
+    fn only_a_seen_turn_is_steered_and_a_start_is_refused() {
+        for sees_turn in [true, false] {
+            assert_eq!(native_delivery(SendMode::Queue, sees_turn), Ok("queue"));
+            assert!(native_delivery(SendMode::Start, sees_turn).is_err());
+        }
+        assert_eq!(native_delivery(SendMode::Current, true), Ok("steer"));
+        assert!(native_delivery(SendMode::Current, false).is_err());
     }
 
     #[tokio::test]
