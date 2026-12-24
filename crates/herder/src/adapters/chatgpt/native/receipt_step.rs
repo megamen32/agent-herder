@@ -19,16 +19,17 @@ pub(super) fn pause_ms(attempt: u64) -> u64 {
 
 /// Pure: whether read number `attempt` makes no request of ours. The page's own events and what it holds carry the receipt (live
 /// 24.12: a request of ours got a 429 and a cooldown, and the page's send had succeeded); only when neither has shown it for
-/// a quarter of a minute is a request of ours let through, one in four attempts, instead of an answer of «unknown».
+/// a couple of seconds is a request of ours let through, one in four attempts (never again after a refusal of the provider),
+/// instead of an answer of «unknown».
 pub(super) fn offline_read(attempt: u64) -> bool {
-    attempt < 12 || attempt % 4 != 0
+    attempt < 4 || attempt % 4 != 0
 }
 
 #[test]
-fn a_receipt_read_is_offline_first_and_a_request_of_ours_is_the_exception_after_the_first_quarter_minute() {
-    assert!((0..12).all(offline_read), "the first twelve reads (about 15 s) make no request");
-    assert!(!offline_read(12) && offline_read(13) && offline_read(14) && offline_read(15) && !offline_read(16));
-    assert!((0..ATTEMPTS).filter(|attempt| !offline_read(*attempt)).count() <= 13);
+fn a_receipt_read_is_offline_first_and_a_request_of_ours_is_the_exception_after_the_first_seconds() {
+    assert!((0..4).all(offline_read), "the first four reads (about 2 s) make no request");
+    assert!(!offline_read(4) && offline_read(5) && offline_read(6) && offline_read(7) && !offline_read(8));
+    assert!((0..ATTEMPTS).filter(|attempt| !offline_read(*attempt)).count() <= 15);
 }
 
 #[test]

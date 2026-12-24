@@ -38,7 +38,9 @@ def run(stack, bins, root):
     exact(took < 30, True, f"the create is confirmed in seconds, not after the receipt attempts ({took:.0f} s)")
     wait_for(lambda: [row for row in world.rows("event") if row["name"] == "done"], 60)
     own = [row for row in world.rows("own-request") if row.get("after_send")]
-    exact(len(own) <= 0, True, f"no request of ours after the click: {own}")
+    # One read of ours may be let through after the first seconds (a page without events cannot confirm otherwise); the
+    # provider refuses it here (429) and the receipt must then stay offline: never a second one.
+    exact(len(own) <= 1, True, f"at most one request of ours after the click, none after a refusal: {own}")
     diag = [line for found in home.rglob("native-diag.log") for line in found.read_text().splitlines()]
     exact([line for line in diag if "cooldown armed" in line], [], "no cooldown of the profile from our own reads")
     return {"seconds": round(took, 1)}
