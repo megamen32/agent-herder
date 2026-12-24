@@ -70,11 +70,14 @@ struct Recognised {
 }
 
 /// A client that names its session is believed; otherwise its mark counts, and
-/// a code may teach herder whose mark it is. A member whose own id looks like
-/// one with a code keeps it.
+/// a code may teach herder whose mark it is. Only a member's id gets codes, so
+/// any other id that looks like one with a code is left whole.
 fn recognised(seen: &Seen<'_>) -> Recognised {
-    let whole = seen.channel.members.contains_key(seen.me.trim());
-    let (me, given) = if whole { (seen.me, None) } else { split(seen.me) };
+    let member = |id: &str| seen.channel.members.contains_key(id.trim());
+    let (me, given) = match split(seen.me) {
+        (id, given) if member(id) && !member(seen.me) => (id, given),
+        _ => (seen.me, None),
+    };
     let mark = seen.mark.filter(|_| seen.declared.is_none());
     let member = seen.channel.members.get(me).and_then(|member| member.session.as_deref());
     let learned = mark.zip(given).zip(member).and_then(|((mark, given), session)| {
@@ -139,6 +142,7 @@ mod tests {
         assert_eq!((stale.me.as_str(), stale.session, stale.learned), ("dot", None, None));
         assert_eq!(ask("any", None, Some("known")).session.as_deref(), Some("session:9"));
         assert_eq!(ask(odd, None, None).me, odd, "an id that only looks like one with a code");
+        assert_eq!(ask(&odd.replace("dot", "new"), None, None).me, odd.replace("dot", "new"));
         assert_eq!(ask("any", None, None).session, None);
     }
 
