@@ -17,6 +17,12 @@ pub fn held(working: &[String], read: &[String]) -> Vec<String> {
     working.iter().chain(new).cloned().collect()
 }
 
+/// Pure: the record a tick works on. One that was never saved is first seen now; a saved one keeps its time, and one
+/// saved before the time was stored keeps none, so an old chat is never taken for a new one.
+pub fn first_seen(record: ChatRecord, saved: bool, now_ms: u64) -> ChatRecord {
+    if saved { record } else { ChatRecord { seen_ms: Some(now_ms), ..record } }
+}
+
 /// Pure: the chats still waiting for their first read, which may hold a new `/autopilot`: the listed ones without a
 /// record, and the ones first seen within the last hour whose record has no established cursor. The chats of the
 /// baseline were there before the autopilot and are not held.
@@ -77,6 +83,14 @@ mod tests {
             (&["old"], &[], &["old"]),
         ] {
             assert_eq!(held(&chats(working), &chats(read)), chats(expected), "{working:?} {read:?}");
+        }
+    }
+
+    #[test]
+    fn autopilot_work_tabs_stamp_only_a_record_that_was_never_saved() {
+        for (saved, seen_ms, expected) in [(false, None, Some(9)), (true, Some(5), Some(5)), (true, None, None)] {
+            let record = ChatRecord { seen_ms, ..ChatRecord::new("p", "a") };
+            assert_eq!(first_seen(record, saved, 9).seen_ms, expected, "{saved} {seen_ms:?}");
         }
     }
 

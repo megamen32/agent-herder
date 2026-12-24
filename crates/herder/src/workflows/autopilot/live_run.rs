@@ -5,6 +5,7 @@ use super::{
     executor::Step,
     live::{self, Edges},
     tick::Observation,
+    work_tabs,
 };
 
 pub const ATTEMPTS: usize = 3;
@@ -79,10 +80,8 @@ where
         return Ok(Settled::Disabled);
     }
     for attempt in 0..ATTEMPTS {
-        let (mut record, token): (ChatRecord, CasToken) = store.load(profile, chat)?;
-        if !token.existed {
-            record.seen_ms = Some(now_ms);
-        }
+        let (record, token): (ChatRecord, CasToken) = store.load(profile, chat)?;
+        let record = work_tabs::first_seen(record, token.existed, now_ms);
         let observation = observe(&record);
         let (next, steps) = live::plan_with(record, observation, now_ms, redeliver, mention);
         let saved = store.compare_and_set(&next, token)?;
