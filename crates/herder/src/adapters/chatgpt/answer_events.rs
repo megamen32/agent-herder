@@ -238,6 +238,16 @@ pub fn accepted_prompt(items: &[Value], chat: &str, text: &str, clicked_ms: u64)
         .map(|(id, _)| id)
 }
 
+/// Pure: where the rows of the turn of `prompt` end: at the next prompt, or at the end of the rows when they do not show it.
+/// The site may keep an answer under another id than its stream named (live 24.12), so a turn whose answer the rows lack
+/// is not always the last one.
+fn end_of_turn(rows: &[NormalizedMessage], prompt: Option<&Answer>) -> usize {
+    prompt
+        .and_then(|prompt| rows.iter().position(|row| row.id == prompt.message_id))
+        .and_then(|at| rows[at + 1..].iter().position(|row| row.role == Role::User).map(|next| at + 1 + next))
+        .unwrap_or(rows.len())
+}
+
 /// Pure: lay the turn over the rows: the row of the answer gets the whole text and the end of the turn; a cache that does
 /// not know the answer (or the prompt) yet gets rows for them, the prompt before the answer, never twice by id.
 pub fn overlay(rows: &mut Vec<NormalizedMessage>, confirmed: &Confirmed) {
@@ -249,7 +259,7 @@ pub fn overlay(rows: &mut Vec<NormalizedMessage>, confirmed: &Confirmed) {
             row.completion_status = Some("finished_successfully".into());
             row.phase.get_or_insert_with(|| "final".into());
         }
-        None => rows.push(NormalizedMessage {
+        None => rows.insert(end_of_turn(rows, prompt.as_ref()), NormalizedMessage {
             id: answer.message_id.clone(),
             role: Role::Assistant,
             text: answer.text.clone(),
@@ -538,6 +548,21 @@ mod tests {
             overlay_turns(&mut rows, &confirmed_turns(&items, CHAT));
             assert_eq!(rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>().join(" "), expected, "{name}");
         }
+    }
+
+    /// Live 24.12, chat 6b2d33d1: the site keeps the answer of a turn under another id than its stream named. The stream's
+    /// row went to the end of the chat, after the finished answer of the next turn, and the autopilot waited for good.
+    #[test]
+    fn an_answer_the_site_renamed_stays_in_its_own_turn_and_the_next_answer_ends_the_chat() {
+        use super::super::autopilot_turn::{Status, Turn, classify_turn};
+        use std::time::Duration;
+        let ended = |id: &str| NormalizedMessage { phase: Some("final".into()), completion_status: Some("finished_successfully".into()), end_turn: Some(true), ..row(id, id) };
+        let items = [conversation(CHAT), prompt_event(CHAT, "u1", "p"), answer(CHAT, "stream-a1", 1, 1, "one", true), done(CHAT, "aborted", None, true)];
+        let mut rows = vec![user_row("u1", "p"), ended("site-a1"), user_row("u2", "p"), ended("a2")];
+        overlay_turns(&mut rows, &confirmed_turns(&items, CHAT));
+        assert_eq!(rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(), ["u1", "site-a1", "stream-a1", "u2", "a2"]);
+        let (now, limit) = (Duration::from_secs(1), Duration::from_secs(1800));
+        assert!(matches!(classify_turn(&rows, Status::Ended, Some("u2"), now, now, limit), Turn::Completed { assistant_id, .. } if assistant_id == "a2"));
     }
 
     #[test]
