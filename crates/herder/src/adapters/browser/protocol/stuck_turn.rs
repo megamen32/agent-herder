@@ -83,6 +83,16 @@ fn answered_before(items: &[Value], chat: &str, at: u64, answer: &str) -> bool {
         && event["ts"].as_u64().is_some_and(|ts| ts < at))
 }
 
+/// How long the stream of the page's script must have been quiet before the tab is loaded again: a turn with tools says
+/// nothing for a while between its steps, and a reload ends the stream the script reads.
+const QUIET_BEFORE_RELOAD_MS: u64 = 120_000;
+
+/// Pure: nothing came from the page's script for [`QUIET_BEFORE_RELOAD_MS`] (the stall note is a timer, not news).
+pub(super) fn calm_for_reload(items: &[Value], now_ms: u64) -> bool {
+    items.iter().filter(|event| event["name"] != "stream_stalled").filter_map(|event| event["ts"].as_u64()).max()
+        .is_none_or(|last| now_ms.saturating_sub(last) >= QUIET_BEFORE_RELOAD_MS)
+}
+
 /// Looks per turn: the first at once when the turn is stuck, then one every [`LOOK_EVERY_MS`], at most [`LOOKS`].
 const LOOK_EVERY_MS: u64 = 120_000;
 const LOOKS: u8 = 5;
@@ -136,6 +146,8 @@ pub(super) async fn settle(config: &Config, params: &Value, chat: Option<&str>, 
     let read = super::super::page::settling(sessions.messages(config, session, 6)).await;
     let rows = match after_read(read.ok(), &prompt, cut, lost || earlier > 0) {
         AfterRead::Judge(rows) => rows,
+        // Dropped or cut events are looked at early on purpose; there the open-stream check of the page decides (reread).
+        AfterRead::Reload if !lost && !calm_for_reload(&items, now) => return result,
         AfterRead::Reload => match super::super::page::settling(super::super::sessions::reread::reread(config, chat, session, 6, |rows| has_prompt(rows, &prompt))).await {
             Some(rows) => rows,
             None => return result,
@@ -213,6 +225,23 @@ mod tests {
             ("not rows", json!({"x": 1}), false),
         ] {
             assert_eq!(ended_by_rows(&rows, "p1"), expected, "{name}");
+        }
+    }
+
+    // The events of turn 9 (live 24.12, times in seconds since 12:58:00): prompt 19, stall note 49, and the page was loaded
+    // again at 12:59:21 by this look. With the rule the look stays away until the stream has been quiet for two minutes.
+    #[test]
+    fn table_a_tab_is_loaded_again_only_after_two_quiet_minutes() {
+        let event = |name: &str, ts: u64| json!({"name": name, "ts": ts});
+        let turn9 = [event("conversation", 19_000), event("prompt", 19_000), event("stream_stalled", 49_000)];
+        for (items, now, expected) in [
+            (&turn9[..], 81_000, false), // 12:59:21: the prompt is a minute old
+            (&turn9[..], 138_999, false),
+            (&turn9[..], 139_000, true),
+            (&[][..], 1_000, true),
+            (&[event("ready", 100_000), event("stream_stalled", 130_000)][..], 200_000, false),
+        ] {
+            assert_eq!(calm_for_reload(items, now), expected, "{now}");
         }
     }
 

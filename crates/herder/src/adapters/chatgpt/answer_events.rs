@@ -298,6 +298,12 @@ impl super::ChatGptReader {
         accepted_prompt(&items, chat, text, clicked_ms)
     }
 
+    /// How many answer streams the page's script is reading now; `None` for a page without the script (an older version of it
+    /// does not say) or a failed look. A long call of a tool is silence on an open stream, not a lost end.
+    pub(crate) async fn network_streams_open(&mut self) -> Option<u64> {
+        self.cdp.evaluate("typeof globalThis.__bezbrowserChatgptNetworkStreams === 'number' ? globalThis.__bezbrowserChatgptNetworkStreams : null").await.ok().and_then(|value| value.as_u64())
+    }
+
     /// The turns of the chat that ended, from the stream of the page's own script; empty when the stream said nothing whole
     /// (no script, a stream cut before the end of the answer, a turn with no end).
     pub(crate) async fn confirmed_turns(&mut self, chat: &str) -> Vec<Confirmed> {

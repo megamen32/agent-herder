@@ -168,6 +168,19 @@ test('the page script emits the answer before done when the stream ends normally
   assert.equal(events.find(([name]) => name === 'answer')[1].complete, true);
 });
 
+test('the document says how many answer streams it is reading: one while a stream is open, none after its end', async () => {
+  let release;
+  const body = new ReadableStream({ start(controller) { release = () => { controller.enqueue(new TextEncoder().encode(SSE)); controller.close(); }; } });
+  const { events, context } = load(async () => ({ ok: true, status: 200, clone() { return this; }, body }));
+  assert.equal(context.__bezbrowserChatgptNetworkStreams, 0);
+  vm.runInContext("fetch('/backend-api/f/conversation', {method: 'POST'})", context);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(context.__bezbrowserChatgptNetworkStreams, 1, 'a stream that says nothing for a long time is open');
+  release();
+  await settle(events, 'done');
+  assert.equal(context.__bezbrowserChatgptNetworkStreams, 0);
+});
+
 test('after an aborted stream the turn-complete frame ends the turn and names the message', async () => {
   const cut = lines(SSE).filter(line => !line.includes('[DONE]') && !line.includes('message_stream_complete')).join('\n');
   let pulls = 0;
