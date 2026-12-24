@@ -2,7 +2,7 @@
 //! is left. Goals live in the topic file next to the letters but are read
 //! separately.
 
-use super::channel::{Channel, Goal, GoalState, Task, TodoState};
+use super::channel::{Channel, Goal, GoalState, Task, TodoState, standing};
 #[cfg(unix)]
 use super::harness_lists::lists_json;
 use super::harness_lists::lists_text;
@@ -16,6 +16,8 @@ use super::channel::{
 use super::channel_store::ChannelStore;
 #[cfg(unix)]
 use super::mailbox::Context;
+#[cfg(unix)]
+use super::offers::missing_context;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -39,6 +41,7 @@ struct SetArgs {
     area: Option<String>,
     assignee: Option<String>,
     needs_owner: Option<bool>,
+    due: Option<String>,
 }
 
 #[cfg(unix)]
@@ -75,10 +78,11 @@ fn goal_json(topic: &str, goal: &Goal) -> Value {
     value
 }
 
-fn task_json(topic: &str, task: &Task) -> Value {
+fn task_json(topic: &str, task: &Task, now_ms: i64) -> Value {
     let mut value = serde_json::to_value(task).expect("task serializes");
     value["topic"] = json!(topic);
     value["left"] = json!(left(&task.goal));
+    value["standing"] = json!(standing(task, now_ms));
     value
 }
 
@@ -112,7 +116,7 @@ fn changed_since(at: Option<&str>, since_ms: i64) -> bool {
 /// those that changed since `closed_after_ms`. A topic that cannot be read is
 /// named and hides nothing else.
 #[cfg(unix)]
-pub fn all_tasks(store: &ChannelStore, closed_after_ms: i64) -> std::io::Result<Value> {
+pub fn all_tasks(store: &ChannelStore, now_ms: i64, closed_after_ms: i64) -> std::io::Result<Value> {
     let mut tasks = Vec::new();
     let mut failed = Vec::new();
     for topic in store.topics()? {
@@ -127,7 +131,7 @@ pub fn all_tasks(store: &ChannelStore, closed_after_ms: i64) -> std::io::Result<
                 .filter(|task| {
                     task.goal.state.open() || changed_since(task.goal.at.as_deref(), closed_after_ms)
                 })
-                .map(|task| task_json(&topic, task)),
+                .map(|task| task_json(&topic, task, now_ms)),
         );
     }
     Ok(json!({"tasks": tasks, "failed": failed}))
@@ -193,7 +197,8 @@ pub fn goals_text(topic: &str, link: &str, channel: &Channel, all: bool, harness
         .map(|task| {
             let who = task.assignee.as_deref().unwrap_or("nobody");
             let waits = if task.needs_owner { ", waits for the owner" } else { "" };
-            entry(&format!("{} ({who}{waits})", task.id), &task.goal)
+            let due = task.due.as_ref().map_or(String::new(), |due| format!(", not before {}", due.replace('\n', " ")));
+            entry(&format!("{} ({who}{waits}{due})", task.id), &task.goal)
         })
         .collect();
     let tasks = if tasks.is_empty() {
@@ -253,6 +258,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
                     area: args.area,
                     assignee: args.assignee,
                     needs_owner: args.needs_owner,
+                    due: args.due,
                     goal: line,
                 };
                 let clock = Clock {
@@ -275,14 +281,15 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
                     })
                     .map_err(io)??;
                 return Ok(json!({
-                    "task": task_json(&topic, &decided.task),
+                    "task": task_json(&topic, &decided.task, ctx.now_ms),
+                    "hint": missing_context(&decided.task),
                     "changed": decided.line.is_some(),
                     "heldBy": decided.held_by,
                     "asked": decided.asked,
                     "file": path,
                 }));
             }
-            if args.area.is_some() || args.assignee.is_some() || args.needs_owner.is_some() {
+            if args.area.is_some() || args.assignee.is_some() || args.needs_owner.is_some() || args.due.is_some() {
                 return Err("id_required");
             }
             let (goal, changed) = store
@@ -317,7 +324,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
                 let shown = shown(&channel, args.all);
                 let items = shown_tasks(&channel, args.all);
                 closed += channel.goals.len() - shown.len() + channel.tasks.len() - items.len();
-                tasks.extend(items.into_iter().map(|task| task_json(topic, task)));
+                tasks.extend(items.into_iter().map(|task| task_json(topic, task, ctx.now_ms)));
                 areas.extend(areas_json(topic, &channel));
                 goals.extend(shown.into_iter().map(|goal| goal_json(topic, goal)));
             }
@@ -391,7 +398,7 @@ mod tests {
         assert_eq!(ids(false), ["pay", "old", "new", "work"]);
         assert_eq!(ids(true).last(), Some(&"shut"));
         assert_eq!(areas_json("t", &channel), [json!({"topic": "t", "member": "dot", "areas": ["*"]})]);
-        let item = task_json("t", &channel.tasks["pay"]);
+        let item = task_json("t", &channel.tasks["pay"], 0);
         assert_eq!((&item["needsOwner"], &item["state"]), (&json!(true), &json!("open")));
         let page = goals_text("t", "L", &channel, false, &Listing::default());
         for part in ["pay (nobody, waits for the owner) [open]", "work (a) [active]", "Closed: 1."] {

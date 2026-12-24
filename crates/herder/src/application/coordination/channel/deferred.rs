@@ -1,0 +1,172 @@
+//! Work that was put off: when an item is due, who is asked first, when it is
+//! free for anyone, and which free items a newcomer gets. Nothing here is
+//! stored: an item's standing follows from its lines and the clock, so a dead
+//! author or a dead holder cannot keep it.
+
+use super::decide::{PostDecision, PostInput, decide_post};
+use super::goal::GoalState;
+use super::model::{Channel, Kind};
+use super::tag::Tag;
+use super::task::{Clock, Task, member_for, start_of, task_key};
+use chrono::{DateTime, NaiveDate};
+use serde::Serialize;
+
+/// How long the asked member has to answer before the item is free.
+pub const ANSWER_MS: i64 = 60 * 60 * 1000;
+/// A taken item that nobody touched for so long is free again.
+pub const HOLD_MS: i64 = 24 * 60 * 60 * 1000;
+/// Who writes the letters about due items.
+const HERDER: &str = "herder";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Standing {
+    /// Put off to a later time.
+    Later,
+    /// Offered to `assignee`, who still has time to answer.
+    Asked,
+    /// Anyone may take it.
+    Free,
+    Held,
+    /// Blocked, or for the owner to decide.
+    Waits,
+    Closed,
+}
+
+/// A moment, or the start of a day in UTC.
+pub fn parse_due(due: &str) -> Option<i64> {
+    let due = due.trim();
+    let moment = DateTime::parse_from_rfc3339(due).map(|at| at.timestamp_millis());
+    moment.ok().or_else(|| {
+        let day = NaiveDate::parse_from_str(due, "%Y-%m-%d").ok()?;
+        Some(day.and_hms_opt(0, 0, 0)?.and_utc().timestamp_millis())
+    })
+}
+
+fn due_ms(task: &Task) -> Option<i64> {
+    task.due.as_deref().and_then(parse_due)
+}
+
+pub fn standing(task: &Task, now_ms: i64) -> Standing {
+    let changed = task.goal.at.as_deref().and_then(parse_due);
+    match task.goal.state {
+        GoalState::Done | GoalState::Cancelled => Standing::Closed,
+        _ if task.needs_owner => Standing::Waits,
+        GoalState::Blocked => Standing::Waits,
+        // A time that cannot be read takes the item from nobody.
+        GoalState::Active if changed.is_some_and(|at| now_ms - at >= HOLD_MS) => Standing::Free,
+        GoalState::Active => Standing::Held,
+        GoalState::Open => match due_ms(task) {
+            Some(due) if due > now_ms => Standing::Later,
+            due => {
+                let asked_at = due.max(changed);
+                let waiting = asked_at.is_some_and(|at| now_ms - at < ANSWER_MS);
+                if task.assignee.is_some() && waiting {
+                    Standing::Asked
+                } else {
+                    Standing::Free
+                }
+            }
+        },
+    }
+}
+
+/// The items `me` could start now: first those offered to `me`, then the
+/// longest overdue, then the oldest.
+pub fn offers<'a>(channel: &'a Channel, me: &str, now_ms: i64) -> Vec<&'a Task> {
+    let mine = |task: &Task| task.assignee.as_deref() == Some(me);
+    let mut offers: Vec<&Task> = channel
+        .tasks
+        .values()
+        .filter(|task| match standing(task, now_ms) {
+            Standing::Free => true,
+            Standing::Asked => mine(task),
+            _ => false,
+        })
+        .collect();
+    offers.sort_by_key(|task| {
+        let due = due_ms(task).unwrap_or(i64::MAX);
+        (!mine(task), due, task.goal.since.clone())
+    });
+    offers
+}
+
+/// Whether `me` already has something in hand and needs no more offers.
+pub fn busy(channel: &Channel, me: &str, now_ms: i64) -> bool {
+    let holds = |task: &Task| {
+        task.assignee.as_deref() == Some(me) && standing(task, now_ms) == Standing::Held
+    };
+    channel.tasks.values().any(holds)
+}
+
+fn due_letter(topic: &str, task: &Task, to: &str, free: bool) -> String {
+    let (id, due) = (&task.id, task.due.as_deref().unwrap_or_default());
+    let set = |rest: &str| {
+        format!("goal_set {{\"topic\":\"{topic}\",\"me\":\"{to}\",\"id\":\"{id}\",{rest}}}")
+    };
+    let end = if free {
+        "Nobody has it now.".to_owned()
+    } else {
+        format!(
+            "Not now: {}. Without an answer within an hour anyone may take it.",
+            set("\"state\":\"open\",\"due\":\"<new time>\"")
+        )
+    };
+    format!(
+        "Shared list \"{topic}\", item {id} was put off until {due} and is due:\n{}\n\nTake it: {}. {end}",
+        start_of(&task.goal.text),
+        set("\"state\":\"active\""),
+    )
+}
+
+/// The letters to write about due items: one to the member who put the item
+/// off, and one to the member of its area when that one did not answer. The
+/// nonce names the item and its time, so each is written once.
+pub fn due_lines(channel: &Channel, topic: &str, clock: &Clock<'_>) -> Vec<String> {
+    let mut lines = Vec::new();
+    for (key, task) in &channel.tasks {
+        let Some(due) = task.due.as_deref() else { continue };
+        let free = match standing(task, clock.now_ms) {
+            _ if task.goal.state != GoalState::Open => continue,
+            Standing::Asked => false,
+            Standing::Free => true,
+            _ => continue,
+        };
+        let to = if free {
+            member_for(channel, task.area.as_deref()).filter(|to| Some(to) != task.assignee.as_ref())
+        } else {
+            task.assignee.clone()
+        };
+        let Some(to) = to else { continue };
+        let input = PostInput {
+            from: HERDER,
+            text: &due_letter(topic, task, &to, free),
+            kind: Kind::Message,
+            tag: Some(Tag::Important),
+            to: vec![to.clone()],
+            reply_to: None,
+            paths: vec![],
+            ttl_ms: None,
+            nonce: Some(&nonce(key, due, free)),
+            via: Some("due"),
+            verified: false,
+        };
+        let id = format!("{}-{}", clock.new_id, lines.len());
+        // A repeated nonce means that the letter is already there.
+        if let Ok(PostDecision::Append { line, .. }) =
+            decide_post(channel, input, clock.now_ms, clock.at, &id)
+        {
+            lines.push(line);
+        }
+    }
+    lines
+}
+
+fn nonce(key: &str, due: &str, free: bool) -> String {
+    let stage = if free { "free" } else { "due" };
+    format!("{stage}-{}", super::parse::line_id(&format!("{}|{due}", task_key(key))))
+}
+
+#[cfg(test)]
+#[path = "deferred_tests.rs"]
+mod tests;

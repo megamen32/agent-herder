@@ -9,8 +9,8 @@ const CLOSED_FOR_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
 async fn list(State(store): State<Option<ChannelStore>>) -> Result<Json<Value>, StatusCode> {
     let store = store.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    let since = now_ms() - CLOSED_FOR_MS;
-    tokio::task::spawn_blocking(move || all_tasks(&store, since))
+    let now = now_ms();
+    tokio::task::spawn_blocking(move || all_tasks(&store, now, now - CLOSED_FOR_MS))
         .await
         .ok()
         .and_then(Result::ok)
