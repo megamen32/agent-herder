@@ -17,6 +17,11 @@ pub(crate) fn note(cause: &'static str) {
     let _ = CAUSE.try_with(|slot| if slot.get().is_none() { slot.set(Some(cause)); });
 }
 
+/// The cause named so far in the current call (for the log line of a call that is about to return).
+pub(crate) fn current() -> Option<&'static str> {
+    CAUSE.try_with(Cell::get).ok().flatten()
+}
+
 /// Runs `work` as one call: its result with the cause it named (if any).
 pub(super) async fn scoped<T>(work: impl Future<Output = T>) -> (T, Option<&'static str>) {
     CAUSE.scope(Cell::new(None), async {

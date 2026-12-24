@@ -29,7 +29,12 @@ def run(stack, bins, root):
     world.ask({"only": []})  # no tab at all
     # A send: the chat is opened again in a tab of its own, the text goes once.
     rpc_tool(rpc, "deliver_message", {"session_ref": session, "mode": "start", "message": QUESTION, "request_key": "after-window"})
-    exact(bool(wait_for(lambda: len(world.rows("send")) > before, 60)), True, "the question is sent after every tab was lost")
+    def diag():
+        return [line for found in (root / "home").rglob("native-diag.log") for line in found.read_text().splitlines()][-14:]
+    try:
+        exact(bool(wait_for(lambda: len(world.rows("send")) > before, 60)), True, "the question is sent after every tab was lost")
+    except AssertionError as error:
+        raise AssertionError(f"{error}; native-diag: {diag()}") from error
     exact([row["text"] for row in world.rows("send")][before:], [QUESTION], "it is sent once")
     # A read: the chat is readable again, with the new question in it.
     exact(bool(wait_for(lambda: QUESTION in texts(rpc, session), 60)), True, "the chat is readable after the loss")

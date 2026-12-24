@@ -144,22 +144,22 @@ impl Sessions {
                 .1
                 .messages(remote, session, limit)
                 .await?
-        } else if let Some(target) = self.saved_target(config, remote)?
+        } else if let Some(target) = self.saved_target(config, remote).map_err(|e| { crate::adapters::chatgpt::diag_emit(&format!("chatgpt read step=saved_target error={e:?}")); e })?
             && target != self.anchor.target()
             // Chrome can restore the same conversation under a new tab id.
-            && !self.anchor.on_route(config.provider, remote).await?
+            && !self.anchor.on_route(config.provider, remote).await.map_err(|e| { crate::adapters::chatgpt::diag_emit(&format!("chatgpt read step=anchor_on_route error={e:?}")); e })?
         {
             // The page cache belongs to the mounted conversation, not the owner's anchor.
-            match mounted_page(config, remote).await? {
+            match mounted_page(config, remote).await.map_err(|e| { crate::adapters::chatgpt::diag_emit(&format!("chatgpt read step=mounted_page error={e:?}")); e })? {
                 Some(mut page) => {
                     let result = page.messages(remote, session, limit).await;
                     page.release().await;
                     result?
                 }
-                None => read_in_opened_tab(config, remote, session, limit).await?,
+                None => read_in_opened_tab(config, remote, session, limit).await.map_err(|e| { crate::adapters::chatgpt::diag_emit(&format!("chatgpt read step=opened_tab error={e:?}")); e })?,
             }
         } else {
-            self.anchor.messages(remote, session, limit).await?
+            self.anchor.messages(remote, session, limit).await.map_err(|e| { crate::adapters::chatgpt::diag_emit(&format!("chatgpt read step=anchor_messages error={e:?}")); e })?
         };
         if config.provider == Provider::ChatGpt
             && config.bezbrowser.is_some()
@@ -198,6 +198,7 @@ async fn mounted_page(config: &Config, remote: &str) -> Result<Option<Page>, Rpc
     if let (Some(browser), Some(mcp)) = (config.browser_id.as_deref(), config.bezbrowser.clone())
         && super::super::page::turn_protected(mcp, browser, remote).await
     {
+        crate::adapters::chatgpt::diag_emit("chatgpt read refused: the tab of a running turn is not claimed by a read");
         return Err(RpcError::Unavailable);
     }
     observe_cached(
@@ -208,7 +209,10 @@ async fn mounted_page(config: &Config, remote: &str) -> Result<Option<Page>, Rpc
         &config.scope,
     ).await.map(|page| page.map(|reader| Page::ChatGpt(reader.into_reader())))
         .map_err(|error| match error {
-            PassiveError::Transport | PassiveError::RateLimited(_) => RpcError::Unavailable,
+            PassiveError::Transport | PassiveError::RateLimited(_) => {
+                crate::adapters::chatgpt::diag_emit(&format!("chatgpt read refused: the passive read of the mounted tab failed ({})", if matches!(error, PassiveError::Transport) { "transport" } else { "rate limited" }));
+                RpcError::Unavailable
+            }
             PassiveError::AccountChanged | PassiveError::Duplicate => RpcError::Identity,
         })
 }

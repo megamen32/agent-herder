@@ -13,6 +13,7 @@ pub(in crate::adapters::browser) async fn call_mcp(
             if super::super::refusal::is_leased(&error) {
                 crate::adapters::chatgpt::diag_emit(&format!("chatgpt bridge refused: tab leased by another holder (no force) tool={tool}"));
             }
+            crate::adapters::chatgpt::diag_emit(&super::super::refusal::refusal_line(tool, &error));
             map_mcp_error(error)
         })
 }
