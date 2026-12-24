@@ -100,16 +100,17 @@ pub fn delivery(
     }))
 }
 
-/// A session named by its own harness, as `harness:native id`; `None` when the
-/// address is already a herder reference. `harnesses` are the ones served here.
+/// A session named by its own harness or by the instance that serves it, as
+/// `name:native id`; `None` when the address is already a herder reference.
+/// `names` are the harnesses and instances served here.
 pub fn native_address<'a>(
     session: &'a str,
-    mut harnesses: impl Iterator<Item = &'a str>,
+    mut names: impl Iterator<Item = &'a str>,
 ) -> Option<(&'a str, &'a str)> {
-    let (harness, native) = session.split_once(':')?;
+    let (name, native) = session.split_once(':')?;
     let cloud = crate::application::claude_web_parent::cloud_wait_session(session).is_some();
-    (!cloud && !native.is_empty() && harnesses.any(|known| known == harness))
-        .then_some((harness, native))
+    (!cloud && !native.is_empty() && names.any(|known| known == name))
+        .then_some((name, native))
 }
 
 /// The next question about a native session, to the owner with that number.
@@ -161,9 +162,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_a_served_harness_makes_a_native_address() {
+    fn only_a_served_name_makes_a_native_address() {
         let native = |session| native_address(session, ["codex", "claude-web"].into_iter());
         assert_eq!(native("codex:01a2"), Some(("codex", "01a2")));
+        assert_eq!(native("claude-web:chan_1"), Some(("claude-web", "chan_1")));
         for other in ["session:abc", "opencode:ses_1", "claude-web:session_1", "codex:", "plain"] {
             assert_eq!(native(other), None, "{other}");
         }

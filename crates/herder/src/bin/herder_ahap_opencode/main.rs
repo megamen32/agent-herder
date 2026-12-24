@@ -6,6 +6,7 @@ use herder::{
         opencode::{
             connection::{OpenCodeAuth, OpenCodeConnection},
             create::OpenCodeCreateControl,
+            extensions::{self, ExtensionReadError},
             read::{OpenCodeSession, OpenCodeSessionPage, OpenCodeSessionReader},
         },
     },
@@ -14,7 +15,7 @@ use herder::{
         target::{NativeCreateControl, NativeCreateOutcome},
     },
     config,
-    domain::address::{InstanceRef, NodeRef, SessionAddress},
+    domain::{address::{InstanceRef, NodeRef, SessionAddress}, extensions::ExtensionKind},
 };
 use serde_json::{Value, json};
 use std::{env, io};
@@ -41,6 +42,7 @@ const METHODS: &[&str] = &[
     "getRawTranscript",
     "readModelCatalog",
     "listModels",
+    "listExtensions",
     "createSession",
     "sendMessage",
     "stopSession",
@@ -343,6 +345,15 @@ async fn invoke(peer: &OpenCodeConnection, c: &Call) -> Reply {
         }
         "listModels" | "readModelCatalog" => {
             return model_action(method, &catalog(peer).await.ok_or(FAILED)?, None);
+        }
+        "listExtensions" => {
+            let o: wire::ListExtensionsOptions = serde_json::from_value(opts).map_err(|_| BAD)?;
+            let kinds = o.kind.map_or(ExtensionKind::ALL.to_vec(), |kind| vec![kind]);
+            return match extensions::list(peer, &kinds, o.cwd.as_deref()).await {
+                Ok(rows) => serde_json::to_value(rows).map_err(|_| FAILED),
+                Err(ExtensionReadError::ProjectNotFound) => Err(Fault { message: "Project directory not found", ..BAD }),
+                Err(ExtensionReadError::Unavailable) => Err(FAILED),
+            };
         }
         "createSession" => {
             let o: wire::CreateSessionOptions = serde_json::from_value(opts).map_err(|_| BAD)?;

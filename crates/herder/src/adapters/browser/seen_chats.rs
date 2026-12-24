@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap},
     path::PathBuf,
-    sync::{Mutex, OnceLock},
+    sync::{LazyLock, Mutex},
     time::{Duration, Instant},
 };
 
@@ -103,32 +103,47 @@ struct Walk {
     since: u64,
     afresh: Instant,
     asked: Instant,
+    /// This look has not ended yet.
+    looking: bool,
 }
 
-/// Pure: the walk of a look at `now`; `None` while the last look is recent.
+/// Pure: the walk of a look at `now`; `None` while the last look is recent or still goes on (a slow bridge must not collect them).
 fn next_walk(last: Option<Walk>, now: Instant) -> Option<Walk> {
     match last {
-        None => Some(Walk { since: 0, afresh: now, asked: now }),
-        Some(walk) if now.duration_since(walk.asked) < PAUSE => None,
-        Some(walk) if now.duration_since(walk.afresh) >= AFRESH => Some(Walk { since: 0, afresh: now, asked: now }),
-        Some(walk) => Some(Walk { asked: now, ..walk }),
+        None => Some(Walk { since: 0, afresh: now, asked: now, looking: true }),
+        Some(walk) if walk.looking || now.duration_since(walk.asked) < PAUSE => None,
+        Some(walk) if now.duration_since(walk.afresh) >= AFRESH => Some(Walk { since: 0, afresh: now, asked: now, looking: true }),
+        Some(walk) => Some(Walk { asked: now, looking: true, ..walk }),
+    }
+}
+
+static WALKS: LazyLock<Mutex<HashMap<PathBuf, Walk>>> = LazyLock::new(Mutex::default);
+
+/// The look of one account, ended however it ends: with an answer, without one or cancelled.
+struct Look(PathBuf);
+
+impl Drop for Look {
+    fn drop(&mut self) {
+        if let Some(walk) = WALKS.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&self.0) {
+            walk.looking = false;
+        }
     }
 }
 
 /// Take in what the pages of this browser listed since the last look, and name everything known. No request to the site,
 /// no tab; without the bridge it is what was known before.
 pub(super) async fn refresh(config: &Config) -> Chats {
-    static WALKS: OnceLock<Mutex<HashMap<PathBuf, Walk>>> = OnceLock::new();
-    let before = known(config);
-    let (Some(mcp), Some(browser)) = (config.bezbrowser.clone(), config.browser_id.as_deref()) else { return before };
+    let (Some(mcp), Some(browser)) = (config.bezbrowser.clone(), config.browser_id.as_deref()) else { return known(config) };
     let (key, now) = (file(config), Instant::now());
-    let walks = WALKS.get_or_init(Default::default);
     let since = {
-        let mut walks = walks.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(walk) = next_walk(walks.get(&key).copied(), now) else { return before };
+        let mut walks = WALKS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(walk) = next_walk(walks.get(&key).copied(), now) else { return known(config) };
         walks.insert(key.clone(), walk);
         walk.since
     };
+    let look = Look(key);
+    // Read once the look is ours, or it would undo what the last one saved.
+    let before = known(config);
     let Some((events, next)) = page::named_events(mcp, browser, "chats", since, RING_PAGE, RING_PAGES).await else { return before };
     let after = merge(before.clone(), &events, KEPT);
     if after != before && let Err(error) = save(config, &after) {
@@ -136,10 +151,18 @@ pub(super) async fn refresh(config: &Config) -> Chats {
         crate::adapters::chatgpt::diag_emit(&format!("chatgpt seen chats not saved: {error}"));
         return after;
     }
-    if let Some(walk) = walks.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&key) {
+    if let Some(walk) = WALKS.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&look.0) {
         walk.since = next;
     }
     after
+}
+
+/// The same look behind an answer that cannot wait for it: an account whose runner is always at work is looked at all the same.
+pub(super) fn refresh_behind(config: &Config) {
+    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        let config = config.clone();
+        runtime.spawn(async move { refresh(&config).await });
+    }
 }
 
 /// Pure: what a listing adds to the row of a seen chat.
@@ -186,13 +209,14 @@ mod tests {
     #[test]
     fn table_when_the_ring_is_looked_at_and_from_where() {
         let start = Instant::now();
-        let last = Walk { since: 7, afresh: start, asked: start };
+        let last = Walk { since: 7, afresh: start, asked: start, looking: false };
         let millisecond = Duration::from_millis(1);
         for (name, last, now, expected) in [
-            ("first look", None, start, Some(Walk { since: 0, afresh: start, asked: start })),
+            ("first look", None, start, Some(Walk { since: 0, afresh: start, asked: start, looking: true })),
             ("too soon", Some(last), start + PAUSE - millisecond, None),
-            ("goes on from the cursor", Some(last), start + PAUSE, Some(Walk { asked: start + PAUSE, ..last })),
-            ("a restarted bridge is read from its start", Some(last), start + AFRESH, Some(Walk { since: 0, afresh: start + AFRESH, asked: start + AFRESH })),
+            ("goes on from the cursor", Some(last), start + PAUSE, Some(Walk { asked: start + PAUSE, looking: true, ..last })),
+            ("the last look still goes on", Some(Walk { looking: true, ..last }), start + AFRESH, None),
+            ("a restarted bridge is read from its start", Some(last), start + AFRESH, Some(Walk { since: 0, afresh: start + AFRESH, asked: start + AFRESH, looking: true })),
         ] {
             assert_eq!(next_walk(last, now), expected, "{name}");
         }

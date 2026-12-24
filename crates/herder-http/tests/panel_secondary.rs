@@ -180,7 +180,8 @@ async fn tool(url: &str, name: &str, arguments: Value, meta: Value) -> Value {
 
 /// An agent that only reads and writes mail is woken, because its harness names
 /// the session in every call. The second one was never registered in herder.
-/// An agent behind a connection that names no session is asked for it once.
+/// An agent behind a connection that names no session is asked for it once. A
+/// room is written down by the instance that serves it, not by its harness.
 async fn mail_finds_the_caller(url: &str, posts: &mut tokio::sync::mpsc::UnboundedReceiver<String>) {
     let read = json!({"topic":"wake","me":"reader"});
     let seen = tool(url, "mailbox_read", read, json!({"ai.opencode/sessionID":"ses_Page49"})).await;
@@ -188,12 +189,14 @@ async fn mail_finds_the_caller(url: &str, posts: &mut tokio::sync::mpsc::Unbound
     let letter = json!({"topic":"wake","me":"writer","text":"готово","tag":"отчёт"});
     let sent = tool(url, "mailbox_post", letter, json!({"ai.opencode/sessionID":"ses_Unknown"})).await;
     assert_eq!(sent["post"]["tag"], "report", "{sent}");
-    let ask = json!({"topic":"wake","me":"shared","text":"ответьте","to":["reader","writer"]});
+    let room = json!({"topic":"wake","me":"room","session":"second:ses_Page48"});
+    tool(url, "mailbox_join", room, json!({})).await;
+    let ask = json!({"topic":"wake","me":"shared","text":"ответьте","to":["reader","writer","room"]});
     let sent = tool(url, "mailbox_post", ask, json!({})).await;
-    assert_eq!(sent["wakes"], json!(["reader", "writer"]));
+    assert_eq!(sent["wakes"], json!(["reader", "room", "writer"]));
     assert!(sent["wake"]["ask"].as_str().unwrap().contains("mailbox_join"), "{sent}");
     let mut woken = Vec::new();
-    while woken.len() < 2 {
+    while woken.len() < 3 {
         let next = tokio::time::timeout(std::time::Duration::from_secs(40), posts.recv()).await;
         let path = next.unwrap_or_else(|_| panic!("woken only {woken:?}")).unwrap();
         if path.ends_with("/prompt") {
@@ -201,7 +204,8 @@ async fn mail_finds_the_caller(url: &str, posts: &mut tokio::sync::mpsc::Unbound
         }
     }
     woken.sort();
-    assert_eq!(woken, ["/api/session/ses_Page49/prompt", "/api/session/ses_Unknown/prompt"]);
+    let expected = ["ses_Page48", "ses_Page49", "ses_Unknown"];
+    assert_eq!(woken, expected.map(|id| format!("/api/session/{id}/prompt")));
 }
 
 async fn api(

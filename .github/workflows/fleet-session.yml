@@ -24,11 +24,6 @@ on:
   schedule:
     - cron: '47 2 * * *'
   workflow_dispatch:
-    inputs:
-      installed_source_sha:
-        description: 'Optional installed runtime commit; only a main ancestor with no runtime/UI/CI source changes is accepted'
-        required: false
-        type: string
   # A release runs the same full tier on its own commit (release.yml).
   workflow_call:
     inputs:
@@ -44,8 +39,10 @@ permissions:
 # nightly, manual, a release, or a PR labelled `full-ci`): Rust core, native recovery, and the browser
 # fixture on main and releases. A green push to main becomes the dev build (dev-channel.yml), see docs/release-channels.md.
 concurrency:
-  # Each push to main keeps its own run: the rollout takes that commit's binaries.
-  group: ${{ github.workflow }}-fleet-session-${{ github.event_name == 'push' && github.sha || github.ref }}
+  # A running check of main is never cancelled; of the pushes waiting behind it GitHub keeps only the newest, so merges
+  # in a row do not queue a full run each. The rollout takes the last green main. A build of a skipped commit is
+  # started by hand on a temporary branch (docs/dev-release.md).
+  group: ${{ github.workflow }}-fleet-session-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -86,16 +83,61 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
+  rust-core-build:
+    # The three release builds have separate lock files and share nothing, so each gets its own machine.
+    if: (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci'))
+    name: Rust release build (${{ matrix.part }})
+    # The server runs glibc 2.35: a binary linked on a newer image does not start there.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        include:
+          - part: herder-http
+            manifest: crates/herder-http/Cargo.toml
+            files: herder-http
+          - part: owner-bootstrap
+            manifest: deploy/fleet/owner-bootstrap/Cargo.toml
+            files: ahap-owner-bootstrap
+          - part: herder
+            manifest: crates/herder/Cargo.toml
+            files: herder_native_stdio herder_process_worker herder_state_migrate herder_zcode_ahap
+    env:
+      HERDER_RELEASE_VERSION: ${{ inputs.version || (contains(fromJSON('["push","workflow_dispatch"]'), github.event_name) && format('dev-{0}', github.sha)) || '' }}
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target-rust-core
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            crates/herder-http -> ../../target-rust-core
+            deploy/fleet/owner-bootstrap -> ../../../target-rust-core
+            crates/herder -> ../../target-rust-core
+          shared-key: rust-release-22.04-${{ matrix.part }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Release build of the deployed binaries
+        shell: bash
+        run: |
+          bins=(); for f in ${{ matrix.files }}; do bins+=(--bin "$f"); done
+          cargo build --locked --release --manifest-path "${{ matrix.manifest }}" "${bins[@]}"
+          mkdir part && cd target-rust-core/release && cp ${{ matrix.files }} ../../part/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-part-${{ matrix.part }}
+          path: part
+          retention-days: 1
+          if-no-files-found: error
+
   rust-core:
     if: (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci'))
     # The deployed binary is herder-http; nothing else in this workflow built it,
     # so a broken release build reached the server. This job must stay green.
     name: Rust core release build and external door (herder-http)
-    # The server runs glibc 2.35: a binary linked on a newer image does not start there.
+    needs: rust-core-build
     runs-on: ubuntu-22.04
-    timeout-minutes: 30
-    env:
-      HERDER_RELEASE_VERSION: ${{ inputs.version || (github.event_name == 'push' && format('dev-{0}', github.sha)) || '' }}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -103,29 +145,20 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v4
         with:
-          workspaces: |
-            crates/herder-http -> ../../target-rust-core
-            deploy/fleet/owner-bootstrap -> ../../../target-rust-core
-          shared-key: rust-core-release-22.04
-      - name: Release build of the deployed binary
-        run: cargo build --locked --release --manifest-path crates/herder-http/Cargo.toml --target-dir target-rust-core
-      - name: Build the isolated owner bootstrap
-        run: cargo build --locked --release --manifest-path deploy/fleet/owner-bootstrap/Cargo.toml --target-dir target-rust-core
+          pattern: release-part-*
+          merge-multiple: true
+          path: target-rust-core/release
       - name: Verify the external MCP door on the built binary
         shell: bash
         run: |
+          chmod 755 target-rust-core/release/*
           /usr/bin/python3 -uB tests/native/mcp_external_blackbox.py \
             --binary target-rust-core/release/herder-http \
             --bootstrap target-rust-core/release/ahap-owner-bootstrap \
             --report "$RUNNER_TEMP/mcp-external-blackbox.json"
       # The rollout packs these files instead of compiling on the server (docs/dev-release.md).
-      - name: Release build of the other deployed binaries
-        run: >-
-          cargo build --locked --release --manifest-path crates/herder/Cargo.toml --target-dir target-rust-core
-          --bin herder_native_stdio --bin herder_process_worker --bin herder_state_migrate
-          --bin herder_zcode_ahap
       - name: Pack the deployed binaries with their hashes
         shell: bash
         run: |
@@ -155,6 +188,8 @@ jobs:
     env:
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_DEV_DEBUG: '0'
+      # Part of the cache key: the fast tier of PRs reads this cache and must set the same variables.
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target-rust-core
     steps:
       - uses: actions/checkout@v4
         with:
@@ -170,6 +205,7 @@ jobs:
             crates/cd-updater-core -> ../../target-rust-core
             crates/load-watch -> ../../target-rust-core
           shared-key: rust-core-tests
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: TypeScript for the workflow compiler tests
         run: npm install --prefix "$RUNNER_TEMP/ts" --no-save --no-audit --no-fund typescript@5.9.3
       - name: herder-http unit tests
@@ -276,6 +312,10 @@ jobs:
     name: Native Codex and OpenCode recovery with a fake model
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target-browser
     steps:
       - uses: actions/checkout@v4
         with:
@@ -295,22 +335,35 @@ jobs:
           fi
           npm install --prefix "$RUNNER_TEMP/herder-recovery-cli" --ignore-scripts --no-save --no-audit --no-fund \
             'codex-native@npm:@openai/codex@0.170.0-linux-x64' '@opencode/cli-linux-x64@2.3.0' 'playwright-core@1.61.1'
+      # The cache of the browser fixture on main: same crate, same profile.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            crates/herder -> ../../target-browser
+            deploy/fleet/owner-bootstrap -> ../../../target-browser
+          shared-key: browser-debug
+          save-if: false
       - name: Build the Rust owner
-        run: |
-          cargo build --locked --manifest-path crates/herder/Cargo.toml \
-            --target-dir "$RUNNER_TEMP/herder-recovery-core" --bin herder_native_stdio --bin herder-browser
+        run: cargo build --locked --manifest-path crates/herder/Cargo.toml --bin herder_native_stdio --bin herder-browser
       - name: Verify Codex recovery after 429, fallback and restart
         shell: bash
         run: |
           codex_bin="$RUNNER_TEMP/herder-recovery-cli/node_modules/codex-native/vendor/x86_64-unknown-linux-musl/bin/codex"
-          owner_bin="$RUNNER_TEMP/herder-recovery-core/debug/herder_native_stdio"
-          /usr/bin/python3 -uB tests/native/codex_recovery_stand.py --codex "$codex_bin" --owner "$owner_bin" --same-route-429
-          /usr/bin/python3 -uB tests/native/codex_recovery_stand.py --codex "$codex_bin" --owner "$owner_bin"
+          owner_bin="$CARGO_TARGET_DIR/debug/herder_native_stdio"
+          # Each stand has its own namespace with a private /tmp and mostly waits for timers, so the two run at once.
+          stand=(/usr/bin/python3 -uB tests/native/codex_recovery_stand.py --codex "$codex_bin" --owner "$owner_bin")
+          "${stand[@]}" --same-route-429 > "$RUNNER_TEMP/codex-429.log" 2>&1 & same_route=$!
+          "${stand[@]}" > "$RUNNER_TEMP/codex-fallback.log" 2>&1 & fallback=$!
+          failed=0
+          wait "$same_route" || failed=1
+          wait "$fallback" || failed=1
+          cat "$RUNNER_TEMP/codex-429.log" "$RUNNER_TEMP/codex-fallback.log"
+          exit "$failed"
       - name: Verify OpenCode crash recovery and quota-bound fallback
         shell: bash
         run: |
           opencode_bin="$RUNNER_TEMP/herder-recovery-cli/node_modules/@opencode/cli-linux-x64/bin/opencode"
-          owner_bin="$RUNNER_TEMP/herder-recovery-core/debug/herder_native_stdio"
+          owner_bin="$CARGO_TARGET_DIR/debug/herder_native_stdio"
           schema_dir="$PWD/crates/herder/src/store"
           /usr/bin/python3 -uB tests/native/launch.py --ro-bind "$owner_bin" --ro-bind "$schema_dir" -- \
             /usr/bin/python3 -uB "$PWD/tests/native/opencode_recovery_stand.py" \

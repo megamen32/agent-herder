@@ -1,4 +1,5 @@
 use super::*;
+use herder::adapters::ahap_dispatch::local_extensions;
 
 impl ApplicationPort for OwnerApp {
     fn call<'a>(
@@ -132,6 +133,18 @@ impl ApplicationPort for OwnerApp {
             if let Some(result) = self.models.call(identity, &request, &self.policy).await {
                 return Some(result);
             }
+            let capabilities = local_extensions(&self.policy.harness);
+            if let Some(result) = super::super::owner_policy::extensions::call(
+                identity,
+                &request,
+                &self.policy,
+                &capabilities,
+                super::super::owner_policy::extensions::Source::OpenCode(self.interrupt.control.connection()),
+            )
+            .await
+            {
+                return Some(result);
+            }
             if let catalog::Request::Export(catalog::Export::Export {
                 session_ref,
                 format,
@@ -149,7 +162,7 @@ impl ApplicationPort for OwnerApp {
                     ),
                 });
             }
-            if let Some(result) = self.policy.discover_instance(identity, &request, None) {
+            if let Some(result) = self.policy.discover_instance(identity, &request, Some(&capabilities)) {
                 return Some(result);
             }
             if matches!(

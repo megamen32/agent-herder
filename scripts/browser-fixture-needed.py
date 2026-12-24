@@ -4,7 +4,7 @@
 Pure core (`needed`) plus a thin edge (`main`). Usage:
   browser-fixture-needed.py <label,label,...> < changed-files   -> prints true | false
 The job itself always exists on a pull request, so it can be a required check: when the
-change cannot touch the browser path the job is skipped and a skipped job counts as passed.
+change cannot touch the browser path the job ends green right after this decision.
 """
 import sys
 

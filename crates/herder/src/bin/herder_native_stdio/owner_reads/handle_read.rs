@@ -241,7 +241,8 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
             if query.trim().is_empty() || query.len() > 4096 {
                 return Err("invalid_query");
             }
-            let limit = listing_limit(super::super::owner_enroll::profiles::profile(&policy.harness).self_registering);
+            let harness = super::super::owner_enroll::profiles::profile(&policy.harness);
+            let limit = listing_limit(harness.self_registering);
             let corpus = registered_corpus_with_limit(identity, policy, instance, limit, None)?;
             let version: i64 = read_store(policy)?
                 .pragma_query_value(None, "user_version", |r| r.get(0))
@@ -279,7 +280,8 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
             let mut refreshed = 0usize;
             let mut partial_snapshot = false;
             let mut failures = Vec::new();
-            let turn = RefreshTurn::new(&policy.db, &instance.instance_id, allowed_rows.len());
+            let readable = if harness.search_refresh { allowed_rows.len() } else { 0 };
+            let turn = RefreshTurn::new(&policy.db, &instance.instance_id, readable);
             for (session, address) in turn.map(|n| allowed_rows[n]) {
                 // Recheck before each exact read, even though enumeration already
                 // authorized this immutable binding. No discovery ID is granted.

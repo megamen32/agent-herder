@@ -100,10 +100,18 @@ cargo run --locked --manifest-path crates/herder/Cargo.toml \
 
 The command verifies the authority generation, pinned database/gate identity,
 and exact source schema. It consumes the old writer and verifies the new schema
-before reporting success. Repeating it on a validated v5 authority reports
+before reporting success. The store's directory may be reached through a symlink.
+A failure prints `error` (the step) and `detail` (its cause), and leaves the store
+on its old schema. Repeating it on a validated v5 authority reports
 `changed: false`. Opening or querying a store never implicitly migrates it.
 Existing v3/v4 stores remain readable by their established paths until an explicit
 upgrade; v5 message indexing requires the new schema.
+
+Global search covers Codex, OpenCode, ZCode, ChatGPT and Claude sessions. It
+refreshes a few transcripts of the local harnesses before answering; ChatGPT and
+Claude chats are found only by the messages herder has already read, because a
+search never opens their pages. `semantic: "not_indexed"` means that a harness
+has no vectors, and its exact matches are the whole answer.
 
 Global search retains session-oriented results and authorization before counting
 or pagination. Ordinary multiword queries and explicit `AND`, `OR`, `NOT`, and

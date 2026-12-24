@@ -43,7 +43,11 @@ pub async fn run_account(
     // The chats this account still works through, queued starts included: they are read first, and their
     // tabs are not closed to make room for another tab.
     let working = protected_chats(&app.workflows, &account.profile).map_err(|error| error.to_string())?;
-    crate::adapters::browser::tab_pins::publish(browser_id, &working, crate::workflows::util::unix_ms());
+    let records = session_tick::chat_records(&app.workflows, &account.profile).map_err(|error| error.to_string())?;
+    let stored = baselines.load(&account.profile).map_err(|error| error.to_string())?;
+    // A new chat has no run on its record until its first read, so its tab is held, and opened again, on its own account.
+    let new = work_tabs::awaiting_first_read(&records, &[], stored.as_ref(), now_ms);
+    crate::adapters::browser::tab_pins::publish(browser_id, &work_tabs::held(&working, &new), crate::workflows::util::unix_ms());
     let outcome = cron::tick(true, &store, crate::workflows::util::unix_ms, &cron::SWEEP_TURN, mcp, identity, &account.profile, &account.account, &working)
         .await
         .map_err(|error| error.to_string())?;
@@ -62,7 +66,6 @@ pub async fn run_account(
     // first-observation exemption; a chat first seen later is new and its history is read.
     // The baseline holds every listed chat, the ones waiting for their turn included.
     let listed = baseline::listed_chats(&listed_chats(&sweep));
-    let stored = baselines.load(&account.profile).map_err(|error| error.to_string())?;
     let fresh = baseline::first_sweep(stored.as_ref(), now_ms, listed.as_deref());
     // A paused account saves no baseline; the unsaved one still judges the settles of this sweep.
     if let Some(created) = cron::baseline_to_save(paused, fresh.clone())
@@ -99,10 +102,12 @@ pub async fn run_account(
     let discovered = listed_chats(&sweep);
     let (to_settle, guard_warnings) = role_chats::settle_chats(&discovered, &role_ids);
     warnings.extend(guard_warnings);
+    let new = work_tabs::awaiting_first_read(&records, &to_settle, known.as_ref(), now_ms);
+    let needed = work_tabs::held(&working, &new);
     // The chats settled now are held before the settle: the question it hands out must not take their tabs.
     let read: Vec<String> = sweep.found.iter().filter_map(|found| found.chat.clone()).filter(|chat| to_settle.contains(chat)).collect();
-    crate::adapters::browser::tab_pins::publish(browser_id, &work_tabs::held(&working, &read), crate::workflows::util::unix_ms());
-    if let Some(chat) = work_tabs::lost(&working, &discovered, now_ms).filter(|_| !paused) {
+    crate::adapters::browser::tab_pins::publish(browser_id, &work_tabs::held(&needed, &read), crate::workflows::util::unix_ms());
+    if let Some(chat) = work_tabs::lost(&needed, &discovered, now_ms).filter(|_| !paused) {
         let instance = bezbrowser::instance_name(&account.profile);
         warnings.push(work_tabs::open_again(session_tick::port_of(host).as_ref(), &host.identity, &instance, &chat).await);
     }

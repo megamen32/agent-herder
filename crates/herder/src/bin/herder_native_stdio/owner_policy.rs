@@ -3,6 +3,8 @@
 //! using this read-only resolver. A receipt is evidence, never itself a grant.
 #[path = "owner_models.rs"]
 pub(super) mod models;
+#[path = "owner_extensions.rs"]
+pub(super) mod extensions;
 
 use herder::domain::address::{InstanceRef, SessionRef};
 use rusqlite::{params, Connection};

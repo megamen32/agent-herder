@@ -150,6 +150,7 @@ impl PageConnection {
                 let items = ring_events(mcp.clone(), &browser, &chat).await.unwrap_or_default();
                 if next(turn_over(&items, &chat, since, chrono::Utc::now().timestamp_millis().max(0) as u64), Instant::now(), deadline) == Next::Release {
                     forget(&browser, tab);
+                    crate::adapters::browser::idle_tabs::touch(&browser, tab);
                     // An operation of the runner still uses the lease: its own close releases it.
                     if super::lease_users::active(&browser, tab) {
                         return;

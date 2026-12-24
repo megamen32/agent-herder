@@ -36,6 +36,8 @@ struct Owner {
     failed_lists: Mutex<u32>,
     /// (session, request key, text) of every deliver call.
     calls: Mutex<Vec<(String, String, String)>>,
+    /// The sessions whose messages were read: the owner opens a tab for a chat that has none.
+    opened: Mutex<Vec<String>>,
 }
 
 fn recorded_refusal() -> Value {
@@ -75,6 +77,10 @@ impl ApplicationPort for Owner {
                             "native_receipt_id": format!("ahap-receipt:v1:{}", json!({"kind": "message", "native_id": SENT_ID}))}))),
                     }
                 }
+                catalog::Request::Session(catalog::Session::Messages { session_ref, .. }) => {
+                    self.opened.lock().unwrap().push(session_ref);
+                    None
+                }
                 _ => None,
             }
         })
@@ -107,6 +113,17 @@ fn application(directory: &std::path::Path, owner: &Arc<Owner>) -> WorkflowAppli
 
 /// The same application; `owed` replaces what the recorded chat still has to send.
 fn application_owing(directory: &std::path::Path, owner: &Arc<Owner>, owed: Option<Intent>, claude: &Arc<Claude>) -> WorkflowApplication {
+    let mut record: ChatRecord =
+        serde_json::from_str(include_str!("../../../tests/fixtures/chatgpt-runner/pending_correction.chat_record.json")).unwrap();
+    if let Some(owed) = owed {
+        record.runtime.pending.clear();
+        record.runtime.callbacks = vec![owed];
+    }
+    application_with(directory, owner, record, claude)
+}
+
+/// The application with one stored chat record.
+fn application_with(directory: &std::path::Path, owner: &Arc<Owner>, mut record: ChatRecord, claude: &Arc<Claude>) -> WorkflowApplication {
     let host = WorkflowHost {
         identity: ConnectionIdentity::new(Caller::Principal(VerifiedPrincipal { id: PrincipalId("owner".into()) }), None),
         create: owner.clone(),
@@ -121,15 +138,9 @@ fn application_owing(directory: &std::path::Path, owner: &Arc<Owner>, owed: Opti
     };
     let app = WorkflowApplication::open(&directory.join("owner.db")).unwrap().with_host(host);
     tick_edge::register(&app.workflows, true).unwrap();
-    let mut record: ChatRecord =
-        serde_json::from_str(include_str!("../../../tests/fixtures/chatgpt-runner/pending_correction.chat_record.json")).unwrap();
     record.version = 1;
-    if let Some(owed) = owed {
-        record.runtime.pending.clear();
-        record.runtime.callbacks = vec![owed];
-    }
-    let store = edge::WorkflowEdge { application: &app, selected: tick_edge::selected(&app.workflows).unwrap(), profile: "maha", chat: CHAT };
-    let (_, token) = store.load("maha", CHAT).unwrap();
+    let store = edge::WorkflowEdge { application: &app, selected: tick_edge::selected(&app.workflows).unwrap(), profile: "maha", chat: &record.chat };
+    let (_, token) = store.load("maha", &record.chat).unwrap();
     assert!(store.compare_and_set(&record, token).unwrap());
     app
 }
@@ -436,4 +447,64 @@ fn a_run_whose_tab_stays_closed_stops_after_its_time_limit() {
     let after = record(&app);
     assert!(after.active.is_none(), "{warnings:?}");
     assert_eq!(after.last_stop.map(|stop| stop.reason).as_deref(), Some("progress timed out"));
+}
+
+/// Live 24.12.2026 20:16: herder closed the tab of a chat 20 seconds after its first message to make room. Its record
+/// held no run yet, so the sweep, which sees only open tabs, never read it and `/autopilot` was never found.
+#[test]
+fn a_new_chat_that_lost_its_tab_before_its_first_read_is_opened_again() {
+    for (minutes_later, expected) in [(1, vec![SESSION.to_owned()]), (61, vec![])] {
+        let directory = tempfile::tempdir().unwrap();
+        let owner = Arc::new(Owner::default());
+        let app = application_with(directory.path(), &owner, ChatRecord::new("maha", "another-chat"), &Arc::default());
+        // The sweep of its first minute lists the chat and leaves the read for a later one.
+        minute(&app, 0);
+        assert!(record(&app).cursor.is_none() && record(&app).active.is_none());
+
+        let warnings = minute_without_tab(&app, T0 + minutes_later * 60_000);
+
+        assert_eq!(*owner.opened.lock().unwrap(), expected, "{minutes_later}: {warnings:?}");
+    }
+}
+
+/// Live 24.12.2026 20:50: the leader's answer was not seen for 12 minutes, and both work chats stood still all that
+/// time. The question stays open; its late answer is about a result the chat has already left.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_goes_on_when_its_leader_is_silent() {
+    let directory = tempfile::tempdir().unwrap();
+    let owner = Arc::new(Owner { answers: Mutex::new([Answer::Sent, Answer::Sent].into()), ..Owner::default() });
+    let app = application(directory.path(), &owner);
+    let store = edge::WorkflowEdge { application: &app, selected: tick_edge::selected(&app.workflows).unwrap(), profile: "maha", chat: CHAT };
+    let (mut asked, token) = store.load("maha", CHAT).unwrap();
+    let start = asked.active.as_ref().unwrap().start.clone();
+    let answer = start.previous_answer.clone().unwrap();
+    let run = asked.runtime.run.as_mut().unwrap();
+    run.state.corrections.clear();
+    run.state.phase = Phase::Reviewing { result_id: answer.id.clone() };
+    run.state.last_progress_at = T0 / 1000;
+    let ask = Ask { key: format!("{}:7:0", start.manual_key), session: run.reservation.leader.clone(), role: Role::Leader, prompt: "p".into() };
+    asked.version += 1;
+    asked.runtime.pending = vec![Intent {
+        key: ask.key.clone(),
+        effect: Effect::AskLeader { session: ask.session.clone(), result_id: answer.id.clone(), prompt: ask.prompt.clone() },
+        receipt: None,
+        attempts: 0,
+    }];
+    assert!(store.compare_and_set(&asked, token).unwrap());
+    production_ask::admit_ask(&app, &ask).unwrap();
+
+    let messages = start.preceding.iter().cloned().chain([answer]).collect();
+    let page = Ok(Some(ConversationSnapshot { messages, omitted: Some(false), contiguous_tail_start: None }));
+    let definition = tick_edge::selected(&app.workflows).unwrap();
+    let mut sent = Vec::new();
+    for minute in 1..=5 {
+        let runs = production_ask::run_views(&app).unwrap();
+        tick_edge::settle(&app, &definition, &account(), CHAT, &page, &runs, T0 + minute * 60_000, None).await.unwrap();
+        sent.push(owner.calls.lock().unwrap().iter().filter(|(session, ..)| session == SESSION).count());
+    }
+
+    assert_eq!(sent, [0, 0, 0, 1, 1], "the leader has four minutes, then the chat goes on once");
+    let text = owner.calls.lock().unwrap().iter().find(|(session, ..)| session == SESSION).unwrap().2.clone();
+    assert_eq!(text, prompts::correction_text(true, super::leader_silent::GO_ON));
+    assert!(record(&app).active.is_some());
 }

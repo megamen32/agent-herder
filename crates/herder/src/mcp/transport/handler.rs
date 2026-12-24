@@ -37,7 +37,8 @@ fn check_metadata(ctx: &RequestContext<RoleServer>) -> Result<(), ErrorData> {
     Ok(())
 }
 
-/// Names of metadata keys and the client's program, never their values.
+/// The client's program, the names of its metadata keys and the marks that may
+/// tell its sessions apart.
 fn unnamed_caller(tool: &str, ctx: &RequestContext<RoleServer>) -> String {
     let agent = ctx
         .extensions
@@ -46,10 +47,9 @@ fn unnamed_caller(tool: &str, ctx: &RequestContext<RoleServer>) -> String {
         .and_then(|value| value.to_str().ok())
         .unwrap_or("-");
     let keys: Vec<&str> = ctx.meta.keys().map(String::as_str).take(16).collect();
-    let mut line = format!("mailbox caller names no session tool={tool} agent={agent:?} meta={keys:?}");
-    if let Some(shape) = caller_meta::unread_shape(&ctx.meta) {
-        line.push_str(&format!(" claude={shape}"));
-    }
+    let marks = caller_meta::caller_marks(&ctx.meta);
+    let mut line =
+        format!("mailbox caller names no session tool={tool} agent={agent:?}{marks} meta={keys:?}");
     line.truncate(line.floor_char_boundary(600));
     line
 }

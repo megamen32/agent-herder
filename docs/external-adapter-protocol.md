@@ -80,6 +80,8 @@ Other capability fields are optional:
 - `genUiHandoff: true` declares that a finished turn can end in a GenUI handoff button which the owner may click through `sessionHandoff` / `clickHandoff`. Omission means false.
 - `registryArchive: true` declares that `session_archive` / `session_unarchive` are served by the owner as a reversible hide of the registry row with a stored reason. The adapter is not called and the remote chat stays as it is. Omission means false.
 
+- `extensions: {"mcp":{"scopes":["global","project"],"transports":["stdio","http"],"actions":["list"]},"skill":{…}}` declares which MCP servers and skills the adapter can attach to its harness. `scopes` and `actions` list only what works: `list` means `listExtensions` is served, `project` means `options.cwd` is accepted. An omitted kind is unsupported, and `extension_list` answers `supported:false` for it. A row never carries headers, environment, command arguments or a full URL.
+
 - `deliveryModes`: subset of `queue`, `sync`, `steer`, `start`.
 - `controlCapabilities`: partial boolean map of `stableInputIdRequired`,
   `imageInput`, `fileInput`, `steer`, `cancelTurn`, `detach`, `resume`,
@@ -179,6 +181,7 @@ reread target state. A JSON-RPC ID is not a deduplication key.
 | `getNativeMessageLinkage` | id | {latestUserId?,finalAssistantId?,finalAssistantNativeParentMessageId?}? | O | read |
 | `readModelCatalog` | forceRefresh?:boolean | ModelObservation | O | read |
 | `listModels` | — | string[] | O | read |
+| `listExtensions` | options?:{kind?, cwd?} (kind is mcp or skill, cwd an absolute directory) | Extension[] | O | read |
 | `invalidateHistory` | id | null | O | once |
 | `createSession` | options:CreateSessionOptions | AgentSession | O | once |
 | `renameSession` | id, options:{title} | SessionRenameOutcome | O | once |

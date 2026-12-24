@@ -203,7 +203,7 @@ def verify_search_upgrade(binary, home):
     before = snapshot(home)
     refused = migrate()
     assert refused.returncode != 0 and not refused.stdout.strip(), refused.stdout
-    assert json.loads(refused.stderr) == {"error": "authority_unavailable"}
+    assert json.loads(refused.stderr)["error"] == "authority_unavailable", refused.stderr
     assert snapshot(home) == before, "wrong-generation refusal changed authority"
 
 

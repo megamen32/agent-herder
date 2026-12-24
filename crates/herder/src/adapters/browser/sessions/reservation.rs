@@ -37,7 +37,9 @@ fn read_binding(draft: Draft) -> (Option<String>, Option<String>) {
 fn saved(drafts: &DraftStore, remote: &str) -> Result<Option<String>, RpcError> {
     let mut ids = drafts.list().map_err(stored_error)?.into_iter()
         .filter(|d| d.remote_id.as_deref() == Some(remote) && d.state == DraftState::Admitted)
-        .filter_map(|d| d.target_id);
+        .filter_map(|d| d.target_id)
+        // A tab the bridge called gone is not a binding any more (see `dead_targets`).
+        .filter(|target| !super::super::dead_targets::is_dead(target));
     let first = ids.next();
     if ids.next().is_some() { return Err(RpcError::Identity); }
     Ok(first)

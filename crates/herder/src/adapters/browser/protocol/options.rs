@@ -43,7 +43,7 @@ pub(super) fn send_options(
         .get("message")
         .and_then(Value::as_str)
         .filter(|s| {
-            s.len() <= 16_000
+            crate::domain::attachment::browser_message_fits(s)
                 && match provider {
                     Provider::Zai => crate::domain::attachment::has_browser_caption(s),
                     Provider::ChatGpt | Provider::DeepSeek => {

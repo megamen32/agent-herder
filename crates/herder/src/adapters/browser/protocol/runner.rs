@@ -204,7 +204,12 @@ impl Runner {
             }
             "sendMessage" => {
                 let id = session_id(params)?;
-                let (text, key, files) = send_options(config.provider, &params["options"])?;
+                let (text, key, files) = match send_options(config.provider, &params["options"]) {
+                    Ok(parsed) => parsed,
+                    // Nothing was sent: said so, instead of an error that the owner holds as an unknown outcome.
+                    Err(RpcError::Invalid) => return Ok(methods::refused_options(config.provider, id, &params["options"])),
+                    Err(error) => return Err(error),
+                };
                 let recovery = params
                     .get("expectedRecovery")
                     .map(|value| RecoveryInput::deserialize(value).map_err(|_| RpcError::Invalid))

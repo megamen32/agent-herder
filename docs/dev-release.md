@@ -53,11 +53,13 @@ python3 deploy/fleet/dev-release.py \
   build --sha "$actual_source_sha"
 ```
 
-Готовые файлы собирает GitHub на каждый push в `main` (job «Rust core release
-build and external door»), на server-100 Cargo для выката не нужен:
+Готовые файлы собирает GitHub на push в `main` (job «Rust core release
+build and external door»), на server-100 Cargo для выката не нужен. Если коммиты
+идут подряд, полный прогон получает не каждый: идущий доходит до конца, а из
+ожидающих остаётся самый свежий. Выкатывайте последний зелёный `main`:
 
 ```bash
-run=$(gh run list -R megamen32/agent-herder -w fleet-session.yml -b main -c "$actual_source_sha" --json databaseId -q '.[0].databaseId')
+run=$(gh run list -R megamen32/agent-herder -w fleet-session.yml -s success -c "$actual_source_sha" --json databaseId -q '.[0].databaseId')
 gh run download "$run" -R megamen32/agent-herder -n release-binaries -D "$scratch"
 tar --zstd -C "$scratch" -xf "$scratch/release-binaries.tar.zst"
 (cd "$scratch" && sha256sum -c SHA256SUMS && test "$(cat SOURCE_SHA)" = "$actual_source_sha")
@@ -65,7 +67,17 @@ tar --zstd -C "$scratch" -xf "$scratch/release-binaries.tar.zst"
 
 Внутри `herder-http`, `herder_native_stdio`, `herder_process_worker`,
 `herder_state_migrate`, `herder_zcode_ahap` и `ahap-owner-bootstrap`. Они хранятся 14 дней. Следующий push в `main`
-эту сборку не отменяет.
+идущую сборку не отменяет.
+
+Нужны файлы пропущенного коммита (срочный выкат, поиск виновного): запустите тот
+же прогон на временной ветке, затем скачайте файлы командами выше.
+
+```bash
+gh api repos/megamen32/agent-herder/git/refs -f ref="refs/heads/build-$actual_source_sha" -f sha="$actual_source_sha"
+gh workflow run fleet-session.yml -R megamen32/agent-herder --ref "build-$actual_source_sha"
+# после прогона
+gh api -X DELETE "repos/megamen32/agent-herder/git/refs/heads/build-$actual_source_sha"
+```
 
 Это упаковка уже собранных файлов, а не запуск Cargo. Оба бинарника должны
 происходить из одной зафиксированной ревизии; сохраняйте отдельный результат

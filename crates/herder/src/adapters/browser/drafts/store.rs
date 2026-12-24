@@ -276,7 +276,7 @@ impl DraftStore {
     ) -> io::Result<()> {
         let owner = self.reset_owner.get().ok_or_else(conflict)?;
         if !valid_message(input)
-            || text.len() > 16_000
+            || !crate::domain::attachment::browser_message_fits(text)
             || text.contains('\0')
             || !valid_route(ticket)
             || !valid_route(target)

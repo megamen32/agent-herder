@@ -252,6 +252,13 @@ methods![
         Empty, Vec<String>
     ),
     (
+        "listExtensions",
+        "ahap_list_extensions",
+        Optional,
+        Read,
+        ListExtensions, Vec<Extension>
+    ),
+    (
         "invalidateHistory",
         "ahap_invalidate_history",
         Optional,

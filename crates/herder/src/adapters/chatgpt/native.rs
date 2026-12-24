@@ -340,7 +340,7 @@ impl ChatGptReader {
         use BrowserSubmitError::{BeforeSend, Refused, Unknown};
         use crate::adapters::browser::Refusal;
         if (text.trim().is_empty() && attachments.is_empty())
-            || text.len() > 16_000
+            || !crate::domain::attachment::browser_message_fits(text)
             || conversation_id.is_some_and(|id| !native_id(id))
             || (conversation_id.is_none() && !(self.fresh_blank && self.cdp.owns_target()))
             || (recovery.is_some() && (conversation_id.is_none() || !attachments.is_empty()))
