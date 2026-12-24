@@ -139,6 +139,18 @@ fn autopilot_mixed_sweep_successful_second_read_is_stamped_and_keeps_the_account
     assert_eq!(pace.backoff.until_ms, 0, "no pause is stored: {:?}", pace.backoff);
 }
 
+/// Live 24.12: a new chat was listed while its first turn still ran, its read failed, and the chat with a fresh
+/// `/autopilot` went behind 18 old chats: "retried on the next sweep" came true after a quarter of an hour.
+#[test]
+fn autopilot_mixed_sweep_new_chat_whose_first_read_failed_is_read_again_on_the_next_minute() {
+    let store = Store::default();
+    let bridge = Mixed::new(true);
+    let Outcome::Swept(_) = sweep_at(&store, &bridge, 0) else { panic!("the sweep runs") };
+    assert_eq!(bridge.claims(), vec!["a", "b"]);
+    let Outcome::Swept(_) = sweep_at(&store, &bridge, 60_000) else { panic!("the sweep runs") };
+    assert_eq!(bridge.claims(), vec!["a", "b", "a"], "a was never read: the next minute tries it again");
+}
+
 #[test]
 fn autopilot_mixed_sweep_settles_and_stamps_only_the_processed_reads_table() {
     let snapshot = || ConversationSnapshot { messages: Vec::new(), omitted: None, contiguous_tail_start: None };

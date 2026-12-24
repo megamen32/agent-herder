@@ -139,9 +139,21 @@ pub fn attempt_stamps(state: &Pace) -> BTreeMap<String, u64> {
 }
 
 /// Pure: whether a chat may be read now: at least its interval after its last attempt, a failed one
-/// included, so a dead chat waits its interval too.
+/// included, so a dead chat waits its interval too. A chat no read has reached yet has the shorter interval:
+/// it may carry a new command, and its first read fails while its first turn still runs.
 pub fn may_read(state: &Pace, chat: &str, now_ms: u64, active: bool) -> bool {
-    attempt_stamps(state).get(chat).is_none_or(|last| now_ms >= last.saturating_add(chat_interval_ms(active)))
+    let short = active || never_read(state, chat);
+    attempt_stamps(state).get(chat).is_none_or(|last| now_ms >= last.saturating_add(chat_interval_ms(short)))
+}
+
+/// Pure: whether no read of the chat has succeeded yet.
+fn never_read(state: &Pace, chat: &str) -> bool {
+    !state.last_read_ms.contains_key(chat)
+}
+
+/// Pure: whether every read of the chat so far has failed.
+fn only_failed(state: &Pace, chat: &str) -> bool {
+    never_read(state, chat) && state.last_failed_ms.contains_key(chat)
 }
 
 /// Fewest milliseconds between two chat reads of one account, whichever chat is read: one read per minute
@@ -170,6 +182,8 @@ pub fn stalest_first(listed: &[String], last_read_ms: &BTreeMap<String, u64>) ->
 /// listed chat is allowed by its own minimum interval. `active` lists the chats the autopilot works through:
 /// they have the shorter interval and go first, except before a chat never seen (it may carry a new command)
 /// and before the known chats' share (`IDLE_SHARE_MS`). Within each group the stalest allowed chat goes.
+/// A chat whose reads all failed is still never seen, so it goes before the known chats; a failed read lets the
+/// next chat go in the same tick, and one such chat is tried per tick, so dead chats cannot fill it.
 pub fn pick_read(listed: &[String], state: &Pace, now_ms: u64, active: &[String]) -> Option<String> {
     pick_read_skipping(listed, state, now_ms, active, &[])
 }
@@ -183,11 +197,16 @@ pub fn pick_read_skipping(listed: &[String], state: &Pace, now_ms: u64, active: 
         return None;
     }
     let stamps = attempt_stamps(state);
-    let (working, others): (Vec<String>, Vec<String>) = stalest_first(listed, &stamps)
+    let retried = skipped.iter().any(|chat| only_failed(state, chat));
+    let mut allowed: Vec<String> = stalest_first(listed, &stamps)
         .into_iter()
         .filter(|chat| !skipped.contains(chat) && may_read(state, chat, now_ms, active.contains(chat)))
-        .partition(|chat| active.contains(chat));
-    let others_first = others.first().is_some_and(|chat| !stamps.contains_key(chat)) || share_due(state, now_ms, active);
+        .filter(|chat| !(retried && only_failed(state, chat)))
+        .collect();
+    // A stable sort: the chats no read has reached go first, the never attempted ones before the failed ones.
+    allowed.sort_by_key(|chat| !never_read(state, chat));
+    let (working, others): (Vec<String>, Vec<String>) = allowed.into_iter().partition(|chat| active.contains(chat));
+    let others_first = others.first().is_some_and(|chat| never_read(state, chat)) || share_due(state, now_ms, active);
     let (first, second) = if others_first { (others, working) } else { (working, others) };
     first.into_iter().chain(second).next()
 }

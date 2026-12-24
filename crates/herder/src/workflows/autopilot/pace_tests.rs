@@ -342,13 +342,39 @@ fn autopilot_pace_failed_chat_waits_its_interval_and_is_not_the_account_gap() {
         // A successful read of b holds the gap, whatever the failed read of a.
         (Pace { last_read_ms: with_reads(&[("b", 0)]).last_read_ms, ..failed_at(&[("a", 0)]) }, 44_999, None),
         (Pace { last_read_ms: with_reads(&[("b", 0)]).last_read_ms, ..failed_at(&[("a", 0)]) }, 45_000, Some("c")),
-        // c is read too: a waits its own interval (five minutes after its failed read), then goes.
-        (Pace { last_read_ms: with_reads(&[("b", 0), ("c", 0)]).last_read_ms, ..failed_at(&[("a", 0)]) }, 45_000, None),
-        (Pace { last_read_ms: with_reads(&[("b", 0), ("c", 0)]).last_read_ms, ..failed_at(&[("a", 0)]) }, 300_000, Some("a")),
+        // c is read too: a was never read, so it is tried again on the next minute.
+        (Pace { last_read_ms: with_reads(&[("b", 0), ("c", 0)]).last_read_ms, ..failed_at(&[("a", 0)]) }, 45_000, Some("a")),
+        // A chat that was read before and fails now waits its own interval (five minutes after the failed read).
+        (Pace { last_read_ms: with_reads(&[("a", 0), ("b", 200_000), ("c", 200_000)]).last_read_ms, ..failed_at(&[("a", 100_000)]) }, 399_999, None),
+        (Pace { last_read_ms: with_reads(&[("a", 0), ("b", 200_000), ("c", 200_000)]).last_read_ms, ..failed_at(&[("a", 100_000)]) }, 400_000, Some("a")),
     ];
     for (state, now, expected) in cases {
         assert_eq!(pick_read(&listed, &state, now, none).as_deref(), expected, "state={state:?} now={now}");
     }
+}
+
+#[test]
+fn autopilot_pace_new_chat_whose_read_failed_goes_before_the_old_ones() {
+    let listed = ids(&["dead", "new", "old", "run"]);
+    let run = ids(&["run"]);
+    // Every known chat is due; "dead" failed last at 0, "new" at 10 s.
+    let state = Pace { last_read_ms: with_reads(&[("old", 0), ("run", 0)]).last_read_ms, ..failed_at(&[("dead", 0), ("new", 10_000)]) };
+    // (now, probed without a read in this tick, expected)
+    let cases = [
+        (400_000, vec![], Some("dead")),
+        // One chat of this kind per tick: after it failed again the known chats go on.
+        (400_000, vec!["dead"], Some("old")),
+        (400_000, vec!["dead", "old"], Some("run")),
+        // Inside the interval of "new", past that of "dead"; the run is not held back by it.
+        (54_999, vec!["dead"], Some("run")),
+        (55_000, vec![], Some("dead")),
+    ];
+    for (now, skipped, expected) in cases {
+        assert_eq!(pick_read_skipping(&listed, &state, now, &run, &ids(&skipped)).as_deref(), expected, "now={now} skipped={skipped:?}");
+    }
+    // "dead" failed again later, so the next tick tries "new".
+    let state = Pace { last_failed_ms: BTreeMap::from([("dead".to_owned(), 60_000), ("new".to_owned(), 10_000)]), ..state };
+    assert_eq!(pick_read(&listed, &state, 120_000, &run).as_deref(), Some("new"));
 }
 
 #[test]
