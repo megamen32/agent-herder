@@ -4,8 +4,9 @@
 use super::decide::unread_for;
 use super::model::{Channel, Post};
 
-/// A member that was woken but has not opened the mailbox is woken again only
-/// for a newer letter and not sooner than this.
+/// A member that was told of a letter but has not read it is woken again only
+/// for a newer letter and not sooner than this. A letter sent in full holds
+/// nothing back.
 pub const REWAKE_MS: i64 = 60 * 60 * 1000;
 
 /// Delays after a failed delivery; then the wake is given up and recorded.
@@ -20,7 +21,8 @@ pub struct Wake {
     pub session: String,
     /// The newest letter this wake covers.
     pub up_to: u64,
-    pub senders: Vec<String>,
+    /// The letters themselves, oldest first.
+    pub letters: Vec<Post>,
 }
 
 /// A letter calls for `me` when it names `me`, or answers `me` without naming
@@ -45,27 +47,22 @@ pub fn due_wakes(channel: &Channel, now_ms: i64) -> Vec<Wake> {
         .filter_map(|member| {
             let session = member.session.as_deref().filter(|s| !s.is_empty())?;
             let me = member.from.as_str();
-            let read = channel.read.get(me).copied().unwrap_or(0);
             let (woken, woken_at) = channel.woken.get(me).copied().unwrap_or((0, 0));
-            if woken > read && now_ms < woken_at.saturating_add(REWAKE_MS) {
+            let given = channel.given.get(me);
+            let (told, letters): (Vec<&Post>, Vec<&Post>) = unread_for(channel, me, now_ms)
+                .into_iter()
+                .filter(|post| calls_for(channel, post, me))
+                .partition(|post| post.seq <= woken);
+            let waits = told.iter().any(|post| !given.is_some_and(|given| given.contains_key(&post.seq)));
+            if waits && now_ms < woken_at.saturating_add(REWAKE_MS) {
                 return None;
             }
-            let letters: Vec<&Post> = unread_for(channel, me, now_ms)
-                .into_iter()
-                .filter(|post| post.seq > woken && calls_for(channel, post, me))
-                .collect();
             let up_to = letters.last()?.seq;
-            let mut senders: Vec<String> = Vec::new();
-            for post in letters {
-                if !senders.contains(&post.from) {
-                    senders.push(post.from.clone());
-                }
-            }
             Some(Wake {
                 member: me.into(),
                 session: session.into(),
                 up_to,
-                senders,
+                letters: letters.into_iter().cloned().collect(),
             })
         })
         .collect()

@@ -83,10 +83,11 @@ pub fn visible(post: &Post, now_ms: i64) -> bool {
 /// Letters for `me` that came after the last one `me` read or wrote.
 pub fn unread_for<'a>(channel: &'a Channel, me: &str, now_ms: i64) -> Vec<&'a Post> {
     let seen = channel.read.get(me).copied().unwrap_or(0);
+    let given = |seq| channel.given.get(me).and_then(|given| given.get(&seq)) == Some(&true);
     channel
         .posts
         .iter()
-        .filter(|post| post.seq > seen && post.from != me && visible(post, now_ms))
+        .filter(|post| post.seq > seen && !given(post.seq) && post.from != me && visible(post, now_ms))
         .collect()
 }
 

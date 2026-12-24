@@ -364,7 +364,7 @@ def compose_manifest(base, output, source_sha, base_path, base_hash, hashes, bui
     return m
 
 
-ADAPTER_UPDATES = {"opencode", "zcode", "codex"}
+ADAPTER_UPDATES = {"opencode", "codex"}
 BROWSER_KINDS = {"chatgpt", "deepseek", "zai"}
 NATIVE_PROFILE_UPDATES = {"opencode"} | BROWSER_KINDS
 
@@ -638,7 +638,7 @@ def uses_reviewed_local_adapter(profile, manifest, updates):
 def stage_adapter_migration(base, manifest, selection, selector, output, source, adapters, build):
     """Stage bytes only; protected authority directories are never written here."""
     if not adapters or not set(adapters) <= ADAPTER_UPDATES:
-        raise ValueError("only explicit opencode/zcode/codex adapter updates are supported")
+        raise ValueError("only explicit codex/opencode adapter updates are supported")
     payload_dir = output / "profile-payloads"
     payload_dir.mkdir(mode=0o700)
     profiles = []

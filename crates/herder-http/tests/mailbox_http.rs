@@ -172,7 +172,7 @@ async fn a_letter_wakes_its_addressee_once_even_when_written_by_hand() {
     assert_eq!(sent[0]["session_ref"], "session:1");
     let text = sent[0]["message"].as_str().unwrap();
     assert!(
-        text.contains("from claude") && !text.contains("тебе"),
+        text.contains("#2 from claude\n> тебе") && !text.contains("всем"),
         "{text}"
     );
 }

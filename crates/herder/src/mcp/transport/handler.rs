@@ -176,7 +176,10 @@ impl ServerHandler for NativeServer {
             // Shows which clients cannot be woken without naming their session.
             crate::application::log_queue::line(unnamed_caller(&request.name, &ctx));
         }
-        server.identity = server.identity.with_declared_session(declared);
+        server.identity = server
+            .identity
+            .with_declared_session(declared)
+            .with_caller_mark(caller_meta::caller_mark(&ctx.meta));
         let mut request = request;
         crate::application::human_request::accept_input(&mut request)?;
         let interactive = crate::application::human_request::is_interactive(&request)

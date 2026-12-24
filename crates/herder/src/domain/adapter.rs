@@ -260,24 +260,9 @@ pub fn decide_send(
     })
 }
 
-/// Pure: when the status read could not tell the activity, a delivery that waits for the target (Start, Queue) goes through
-/// the adapter's queue instead of being refused: the queue sends once the target is idle and never on top of a running turn.
-/// Returns the mode and the snapshot to decide on (the activity then counts as a target the queue can prepare). Without the
-/// adapter's queue, or for `Current`, nothing changes and the decision refuses as before.
-pub fn relax_unknown(snapshot: &SessionSnapshot, mode: SendMode) -> (SendMode, SessionSnapshot) {
-    let queue_ready = snapshot.capabilities.iter().any(|c| {
-        c.name == SendMode::Queue.capability_name()
-            && c.supported == Support::Supported
-            && c.available == Availability::Available
-            && c.authorized == Authorization::Authorized
-    });
-    match (&snapshot.activity, mode) {
-        (SessionActivity::Unknown, SendMode::Start | SendMode::Queue) if queue_ready => {
-            (SendMode::Queue, SessionSnapshot { activity: SessionActivity::ColdPreparable, ..snapshot.clone() })
-        }
-        _ => (mode, snapshot.clone()),
-    }
-}
+#[path = "adapter_relax.rs"]
+mod relax;
+pub use relax::relax_unknown;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestKey(pub String);
@@ -423,7 +408,7 @@ mod tests {
             native_session_id: "session".into(),
         }
     }
-    fn snapshot(activity: SessionActivity) -> SessionSnapshot {
+    pub(super) fn snapshot(activity: SessionActivity) -> SessionSnapshot {
         SessionSnapshot {
             address: address(),
             human_stop: false,
@@ -443,22 +428,6 @@ mod tests {
                 .collect(),
         }
     }
-    #[test]
-    fn table_an_unknown_activity_waits_in_the_queue_for_a_start_and_a_queue_only() {
-        for (mode, expected) in [(SendMode::Start, SendMode::Queue), (SendMode::Queue, SendMode::Queue), (SendMode::Current, SendMode::Current)] {
-            let (relaxed, snap) = relax_unknown(&snapshot(SessionActivity::Unknown), mode);
-            assert_eq!(relaxed, expected, "{mode:?}");
-            assert_eq!(decide_send(&snap, &SendCommand { mode: relaxed }).is_ok(), mode != SendMode::Current, "{mode:?}");
-        }
-        for activity in [SessionActivity::Idle, SessionActivity::ColdPreparable] {
-            let (mode, snap) = relax_unknown(&snapshot(activity.clone()), SendMode::Start);
-            assert_eq!((mode, snap.activity), (SendMode::Start, activity));
-        }
-        let mut no_queue = snapshot(SessionActivity::Unknown);
-        no_queue.capabilities.retain(|c| c.name != SendMode::Queue.capability_name());
-        assert_eq!(relax_unknown(&no_queue, SendMode::Start).0, SendMode::Start, "no queue offered: refused as before");
-    }
-
     #[test]
     fn decisions_preserve_mode_target_and_turn_and_refuse_unsafe_states() {
         let cases = [

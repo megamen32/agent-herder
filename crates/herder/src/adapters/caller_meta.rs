@@ -47,6 +47,20 @@ fn claude_web(value: &Value) -> Option<String> {
     address("claude-web", &format!("session_{bare}")).filter(|_| plain)
 }
 
+/// Tells one chat of a shared connection from another. ChatGPT keeps the value
+/// within a chat and never repeats it in another one (seen on 24.12.2026).
+/// Only a hash leaves this function.
+pub fn caller_mark(meta: &Map<String, Value>) -> Option<String> {
+    ["openai/session", CLAUDE_WEB].iter().find_map(|key| {
+        let text = meta.get(*key)?.as_str().filter(|text| !text.is_empty())?;
+        Some(format!("{key}#{}", hex(&Sha256::digest(text.as_bytes())[..16])))
+    })
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 /// Values that may tell callers of one connection apart, for the journal. An
 /// id is shown as it is; anything else only as length and fingerprint, which
 /// is enough to see whether it stays the same within a session.
@@ -66,8 +80,7 @@ fn is_uuid(text: &str) -> bool {
 }
 
 fn fingerprint(text: &str) -> String {
-    let hash = Sha256::digest(text.as_bytes());
-    format!("len{}#{:02x}{:02x}{:02x}{:02x}", text.len(), hash[0], hash[1], hash[2], hash[3])
+    format!("len{}#{}", text.len(), hex(&Sha256::digest(text.as_bytes())[..4]))
 }
 
 /// The address form shared with other ways of learning the session.
@@ -119,6 +132,19 @@ mod tests {
         assert_eq!(fingerprint("a"), fingerprint("a"));
         assert_ne!(fingerprint("a"), fingerprint("b"));
         assert_eq!(marks(json!({"sessionId":7})), "");
+    }
+
+    #[test]
+    fn a_mark_tells_chats_apart_without_showing_the_value() {
+        let mark = |meta: Value| caller_mark(meta.as_object().unwrap());
+        let a = mark(json!({"openai/session":"v1/SECRET","openai/subject":"x"})).unwrap();
+        assert!(a.starts_with("openai/session#") && !a.contains("SECRET"), "{a}");
+        assert_eq!(mark(json!({"openai/session":"v1/SECRET"})), Some(a.clone()));
+        assert_ne!(mark(json!({"openai/session":"v1/OTHER"})), Some(a));
+        assert!(mark(json!({"com.anthropic/session":"x"})).is_some());
+        for none in [json!({}), json!({"openai/session":""}), json!({"openai/session":7}), json!({"openai/subject":"x"})] {
+            assert_eq!(mark(none), None);
+        }
     }
 
     #[test]

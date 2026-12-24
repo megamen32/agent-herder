@@ -33,7 +33,7 @@ def run(stack, bins, root):
     reads = []
     for round_ in ("first", "second", "third"):
         world.ask({"only": []})  # the person closes every tab; no restart of the runner
-        for session in (first,):
+        for session in (first, second):
             rows = wait_for(lambda: answers(rpc, session) or None, 60)
             diag = [line for found in (root / "home").rglob("native-diag.log") for line in found.read_text().splitlines() if "local_read_pause" not in line][-16:]
             exact(bool(rows) and any("ГОТОВ" in text for text in rows), True, f"a chat is read after its tab was closed ({round_}); native-diag: {diag}")

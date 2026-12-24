@@ -149,7 +149,7 @@ impl Waker {
                 continue;
             }
             let refusals = pending.map_or(0, |pending| pending.failures);
-            let Some(args) = mailbox_wake::delivery(store, wake, refusals, &context) else {
+            let Some((args, given)) = mailbox_wake::delivery(store, wake, refusals, &context) else {
                 continue;
             };
             let outcome = deliver(args).await;
@@ -170,7 +170,7 @@ impl Waker {
                 }
                 Step::Record(failed) => {
                     self.pending.remove(&id);
-                    mailbox_wake::record(store, wake, failed.as_deref(), now_ms)?;
+                    mailbox_wake::record(store, wake, &given, failed.as_deref(), now_ms)?;
                 }
             }
         }
@@ -295,9 +295,10 @@ pub fn spawn_waker(store: ChannelStore, owners: Owners) {
             }
             let value = result.structured_content.unwrap_or(Value::Null);
             let code = value["code"].as_str().unwrap_or("operation_failed");
+            let why = value["reason"].as_str().map(|why| format!(": {why}")).unwrap_or_default();
             // Only a sure "nothing was sent" may be tried again with a new key.
             let unknown = value["effect"] != "none";
-            Err(if unknown { OUTCOME_UNKNOWN } else { code }.to_owned())
+            Err(if unknown { OUTCOME_UNKNOWN.to_owned() } else { format!("{code}{why}") })
         }
     };
     tokio::spawn(async move {

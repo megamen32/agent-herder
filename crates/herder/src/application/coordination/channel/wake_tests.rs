@@ -6,7 +6,7 @@ fn wakes(lines: &[&str], now_ms: i64) -> Vec<(String, u64, Vec<String>)> {
     assert!(channel.skipped.is_empty(), "{:?}", channel.skipped);
     due_wakes(&channel, now_ms)
         .into_iter()
-        .map(|w| (w.member, w.up_to, w.senders))
+        .map(|w| (w.member, w.up_to, w.letters.into_iter().map(|post| post.from).collect()))
         .collect()
 }
 
@@ -52,6 +52,23 @@ fn one_wake_until_read_or_an_hour() {
         "same letter"
     );
     assert_eq!(wakes(&[JOIN, TO_B, READ], 0), vec![], "already read");
+}
+
+/// A letter that came inside the notice is read: the next one does not wait.
+#[test]
+fn a_letter_given_in_full_holds_nothing_back() {
+    let given = r#"{"type":"wake","from":"b","upTo":1,"atMs":1000,"given":[1]}"#;
+    assert_eq!(wakes(&[JOIN, TO_B, given], 2000), vec![]);
+    assert_eq!(wakes(&[JOIN, TO_B, given, TO_B], 2000)[0].1, 2);
+    let unsure = r#"{"type":"wake","from":"b","upTo":1,"atMs":1000,"unconfirmed":true,"given":[1]}"#;
+    assert_eq!(wakes(&[JOIN, TO_B, unsure, TO_B], 2000)[0].1, 2);
+    let channel = fold(&[JOIN, TO_B, unsure].join("\n"));
+    assert_eq!(unread_for(&channel, "b", 0).len(), 1, "it may not have arrived");
+    let partly = r#"{"type":"wake","from":"b","upTo":2,"atMs":1000,"given":[1]}"#;
+    assert_eq!(wakes(&[JOIN, TO_B, TO_B, partly, TO_B], 2000), vec![]);
+    let channel = fold(&[JOIN, TO_B, TO_B, partly].join("\n"));
+    let unread: Vec<u64> = unread_for(&channel, "b", 0).iter().map(|post| post.seq).collect();
+    assert_eq!(unread, [2]);
 }
 
 #[test]
