@@ -65,6 +65,24 @@ pub(super) fn ended_by_rows(rows: &Value, prompt: &str) -> bool {
     last["role"] == "assistant" && meta["completionStatus"] == "finished_successfully" && meta["endTurn"] == true && (meta["phase"].is_null() || meta["phase"] == "final")
 }
 
+/// A final answer this young is not taken for the end of the turn: the tool calls of the next step of a turn with tools
+/// follow its first final message within seconds (live 24.12: 6 s, a step may wait longer).
+const QUIET_MS: u64 = 30_000;
+
+/// Pure: the last row is older than [`QUIET_MS`] at `now_ms` (a row without a time is taken as old: nothing to wait for).
+fn quiet(rows: &Value, now_ms: u64) -> bool {
+    let at = rows.as_array().and_then(|rows| rows.last()).and_then(|row| row["timestamp"].as_str())
+        .and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok()).map(|time| time.timestamp_millis().max(0) as u64);
+    at.is_none_or(|at| now_ms.saturating_sub(at) >= QUIET_MS)
+}
+
+/// Pure: `answer` is a message the script named for a turn BEFORE the one that started at `at` (live 24.12: a page copy
+/// mixed from cache and drawn rows ended with the final answer of the turn before, after the prompt of the new one).
+fn answered_before(items: &[Value], chat: &str, at: u64, answer: &str) -> bool {
+    items.iter().any(|event| event["name"] == "answer" && event["data"]["conversationId"] == chat && event["data"]["messageId"] == answer
+        && event["ts"].as_u64().is_some_and(|ts| ts < at))
+}
+
 /// Looks per turn: the first at once when the turn is stuck, then one every [`LOOK_EVERY_MS`], at most [`LOOKS`].
 const LOOK_EVERY_MS: u64 = 120_000;
 const LOOKS: u8 = 5;
@@ -123,7 +141,9 @@ pub(super) async fn settle(config: &Config, params: &Value, chat: Option<&str>, 
             None => return result,
         },
     };
-    if ended_by_rows(&rows, &prompt) {
+    let last = rows.as_array().and_then(|rows| rows.last()).and_then(|row| row["id"].as_str()).unwrap_or_default();
+    // Events the bridge dropped (`lost`) are looked at early on purpose: the half-minute of quiet is for a turn that only went silent.
+    if ended_by_rows(&rows, &prompt) && (lost || quiet(&rows, now)) && !answered_before(&items, chat, at, last) {
         crate::adapters::chatgpt::diag_emit("chatgpt stuck turn settled by one page read: the answer was there, the end was lost");
         let answer = rows.as_array().and_then(|rows| rows.last()).and_then(|row| row["id"].as_str()).unwrap_or_default();
         super::super::page::settled::record(chat, at, now, answer);
@@ -194,6 +214,35 @@ mod tests {
         ] {
             assert_eq!(ended_by_rows(&rows, "p1"), expected, "{name}");
         }
+    }
+
+    #[test]
+    fn the_answer_of_an_earlier_turn_after_the_prompt_of_this_one_is_not_its_end() {
+        let answer = |id: &str, ts: u64| json!({"name": "answer", "ts": ts, "data": {"conversationId": CHAT, "messageId": id}});
+        let items = [answer("old", 100), answer("older", 50)];
+        assert!(answered_before(&items, CHAT, 200, "old"));
+        assert!(!answered_before(&items, CHAT, 200, "new"), "an answer the events do not know");
+        assert!(!answered_before(&items, CHAT, 100, "old"), "an answer of this very turn");
+        assert!(!answered_before(&items, "other", 200, "old"), "another chat");
+    }
+
+    #[test]
+    fn table_a_final_answer_younger_than_half_a_minute_does_not_end_the_turn_yet() {
+        let at = |ms: u64| chrono::DateTime::from_timestamp_millis(ms as i64).unwrap().to_rfc3339();
+        let rows = |stamp: Option<String>| { let mut last = json!({"id": "a1", "role": "assistant"}); if let Some(stamp) = stamp { last["timestamp"] = json!(stamp); } json!([{"id": "p1", "role": "user"}, last]) };
+        for (stamp, now, expected) in [(Some(at(100_000)), 100_000, false), (Some(at(100_000)), 129_999, false), (Some(at(100_000)), 130_000, true), (None, 100_000, true)] {
+            assert_eq!(quiet(&rows(stamp.clone()), now), expected, "{stamp:?} {now}");
+        }
+    }
+
+    // Live 24.12 (pro100, turn 9): the page was read while a first-step final answer (end_turn true) was the last visible
+    // message; read.js now gives such a message `endTurn: false` when tool calls follow it, so the rows do not end the turn.
+    #[test]
+    fn a_first_step_answer_with_tool_calls_after_it_does_not_end_the_turn_but_the_last_final_answer_does() {
+        let user = json!({"id": "p9", "role": "user"});
+        let answer = |id: &str, end: bool| json!({"id": id, "role": "assistant", "_herder_index": {"completionStatus": "finished_successfully", "endTurn": end, "phase": "final"}});
+        assert!(!ended_by_rows(&json!([user.clone(), answer("f3e6c792", false)]), "p9"), "the middle of the turn");
+        assert!(ended_by_rows(&json!([user.clone(), answer("f3e6c792", false), answer("9a99b586", true)]), "p9"), "the real end");
     }
 
     #[test]

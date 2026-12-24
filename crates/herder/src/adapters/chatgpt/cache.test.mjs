@@ -297,3 +297,37 @@ test('a page that does not name its account still asks the site, as before', asy
   assert.deepEqual(own, ['/api/auth/session', '/api/auth/session'], 'once for the account, once for the check, as before');
 });
 
+// Live 24.12 (pro100, turn 9): the first step of a turn with tools ends in a final message with `end_turn: true`, and the
+// tool calls follow it. A page read in the middle of the turn must not take that message for the end of the turn.
+test('a final message with end_turn before the tool calls of its turn is not the end of the turn', async () => {
+  const dataset={themeAccountId:'fixture',themeUserId:'user'};
+  const location={origin:'https://chatgpt.com',pathname:'/c/abc',href:'https://chatgpt.com/c/abc'};
+  const node=(id,parent,author,extra={})=>({id,parent,message:{id,author:{role:author},content:{content_type:'text',parts:[extra.text??'']},status:'finished_successfully',end_turn:extra.end??null,channel:extra.channel??null,recipient:extra.recipient??'all',create_time:extra.t??1}});
+  const mapping={
+    u0:node('u0',null,'user',{text:'first prompt'}),f0:node('f0','u0','assistant',{text:'old answer',end:true,channel:'final',t:2}),
+    u1:node('u1','f0','user',{text:'second prompt',t:3}),
+    f1:node('f1','u1','assistant',{text:'step one',end:true,channel:'final',t:4}),
+    c1:node('c1','f1','assistant',{recipient:'api_tool.call_tool',t:5}),
+    t1:node('t1','c1','tool',{t:6}),
+    f2:node('f2','t1','assistant',{text:'the real end',end:true,channel:'final',t:7}),
+  };
+  const read=async tip=>{
+    let calls=0;
+    const data={conversation_id:'abc',current_node:tip,mapping};
+    const context=vm.createContext({performance,crypto:webcrypto,TextEncoder,TextDecoder,URL,location,setTimeout:(fn,ms)=>setTimeout(fn,ms).unref(),
+      document:{documentElement:{dataset},readyState:'loading',querySelector:()=>null},fetch:async()=>Response.json(data)});
+    vm.runInContext('globalThis.window=globalThis',context);
+    const load=async file=>vm.runInContext(`(${await readFile(new URL(file,import.meta.url),'utf8')})`,context);
+    const native=await load('native.js'),readJs=await load('read.js');
+    const base={id:'abc',gateDenied:true,cachePolicy:{localOnly:false,reuse:15000,maxAge:30000,observeBytes:1048576},scope:createHash('sha256').update('fixture').digest('hex')};
+    await native(readJs,{...base,op:'activity',cachePolicy:{...base.cachePolicy,localOnly:true}});
+    await context.fetch('/backend-api/conversation/abc');
+    const result=await native(readJs,{op:'read',id:'abc',gateDenied:true,cachePolicy:{localOnly:false,reuse:15000,maxAge:30000,observeBytes:1048576},scope:createHash('sha256').update('fixture').digest('hex')});
+    if(!result.value) throw new Error(JSON.stringify(result));
+    return Object.fromEntries(result.value.messages.filter(m=>m.role==='assistant').map(m=>[m.id,m.endTurn]));
+  };
+  // In the middle of the turn: the tool result is the tip of the branch.
+  assert.deepEqual(await read('t1'),{f0:true,f1:false});
+  // Ended: only the last final message ends the turn; the earlier answers of the turn do not, the older turn keeps its own end.
+  assert.deepEqual(await read('f2'),{f0:true,f1:false,f2:true});
+});
