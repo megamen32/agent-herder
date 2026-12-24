@@ -29,8 +29,10 @@ function pageMain(account, plugins, app, oauth) {
     const more = el("button", { type: "button", "aria-haspopup": "menu", "aria-label": "More actions" }, "…"); main.append(more);
     menu(more, [["Edit"], ["Disconnect"], ["Download ZIP"], ["Delete plugin", () => dialog(el("p", {}, `Permanently delete ${app.name} and its connections? This can't be undone.`), el("button", { type: "button" }, "Cancel"),
       el("button", { type: "button", onclick: async () => { await api(`/ps/plugins/plugin_${app.id}`, "DELETE"); location.assign("/plugins"); } }, "Delete plugin"))]]);
-    main.append(app.link ? el("button", { type: "button" }, "Try in chat") : el("button", { type: "button", onclick: () => ask(app.id, app.name, app.oauth) }, "Continue connecting app"));
-    cache(["mcp-settings", "app-connect", app.id, false], { id: app.id, base_url: app.url }, 300);
+    main.append(app.link ? el("button", { type: "button" }, "Try in chat") : el("button", { type: "button", onclick: () => { ask(app.id, app.name, app.oauth); server(); } }, "Continue connecting app"));
+    // As on the site: an app without a login shows its address only once the question to connect is open.
+    const server = () => cache(["mcp-settings", "app-connect", app.id, false], { id: app.id, base_url: app.url }, 300); if (app.link) server();
+    cache(["mcp-settings", "app-connect", "tos", app.id, "CONNECTOR_SETTING"], { generic_name: "app" }, 100);
     cache(["apps", "accessible-links", "user", account, "NONE"], app.link ? [{ id: "link_1", connector_id: app.id, auth_status: app.link }] : [], 500);
     return;
   }

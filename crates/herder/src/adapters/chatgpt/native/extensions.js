@@ -94,10 +94,15 @@ async function chatGptExtensions(request, {fail, visible}) {
     if (location.pathname !== '/plugins/' + request.plugin) fail('identity');
     if (!await until(() => actions() && words(document.querySelector('main')).includes(request.name), request.waitMs)) return missing('plugin_page');
     const links = () => loaded('apps', 'accessible-links').at(-1)?.state.data;
+    const server = () => loaded('mcp-settings', 'app-connect').find(query => query.queryKey[2] === request.app)?.state.data;
     await until(() => Array.isArray(links()), 6000);
     const link = Array.isArray(links()) ? links().filter(link => link?.connector_id === request.app) : null;
-    const server = loaded('mcp-settings', 'app-connect', request.app).at(-1)?.state.data;
-    return {url: typeof server?.base_url === 'string' ? server.base_url : null,
+    // The address of an app without a login comes only with the question that this button opens (it connects nothing yet).
+    if (request.readServer && !await until(server, 3000) && !dialog() && connecting()) {
+      connecting().click();
+      await until(() => server() && dialog(), 8000);
+    }
+    return {url: typeof server()?.base_url === 'string' ? server().base_url : null,
       // null: the page did not say; [] means that the account has no login for this app.
       links: link && link.map(link => String(link.auth_status).slice(0, 40)), connect: !!connecting()};
   }

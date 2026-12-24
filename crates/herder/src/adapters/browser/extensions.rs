@@ -139,9 +139,9 @@ async fn go(page: &mut ChatGptReader, path: &str) -> Result<(), Stop> {
     Err(Stop::Lost)
 }
 
-async fn app_page(page: &mut ChatGptReader, plugin: &Plugin) -> Result<AppPage, Stop> {
+async fn app_page(page: &mut ChatGptReader, plugin: &Plugin, read_server: bool) -> Result<AppPage, Stop> {
     go(page, &decide::plugin_path(&plugin.id)).await?;
-    let shown = step(page, "extPlugin", json!({"plugin": plugin.id, "name": plugin.name, "app": plugin.app})).await?;
+    let shown = step(page, "extPlugin", json!({"plugin": plugin.id, "name": plugin.name, "app": plugin.app, "readServer": read_server})).await?;
     serde_json::from_value(shown).map_err(|_| Stop::Said("chatgpt_plugin_page_not_loaded"))
 }
 
@@ -180,7 +180,7 @@ async fn apply(
     let url = match change.change {
         ExtensionAction::Remove => {
             let Some(plugin) = found else { return Ok(decide::receipt(ExtensionOutcome::Removed, false)) };
-            app_page(page, plugin).await?;
+            app_page(page, plugin, false).await?;
             delete(page, plugin, touched).await?;
             return Ok(decide::receipt(ExtensionOutcome::Removed, true));
         }
@@ -188,7 +188,7 @@ async fn apply(
         _ => return Err(Stop::Said("action_unsupported")),
     };
     if let Some(plugin) = found {
-        let shown = app_page(page, plugin).await?;
+        let shown = app_page(page, plugin, true).await?;
         match decide::existing(&shown, url, change.force).map_err(Stop::Said)? {
             Existing::Same if decide::connected(&shown) != Some(false) => {
                 let outcome = if decide::connected(&shown) == Some(true) { ExtensionOutcome::Working } else { ExtensionOutcome::NotConfirmed };
@@ -248,7 +248,7 @@ async fn connect(page: &mut ChatGptReader, config: &Config, target: &str, change
     let Some(plugin) = decide::named(&listing, &change.name).map_err(Stop::Said)? else {
         return Ok(decide::receipt(ExtensionOutcome::NotConfirmed, changed));
     };
-    let shown = app_page(page, plugin).await?;
+    let shown = app_page(page, plugin, false).await?;
     Ok(decide::receipt(
         match decide::connected(&shown) {
             Some(true) => ExtensionOutcome::Working,
