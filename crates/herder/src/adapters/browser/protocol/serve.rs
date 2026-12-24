@@ -85,6 +85,14 @@ pub(super) fn busy_read(config: &Config, method: &str, params: &Value) -> Option
     }
 }
 
+/// The answer to a read that arrived while `method` was in flight since `since`: a busy refusal names that call.
+async fn respond_while(output: &mut (impl AsyncWrite + Unpin), id: &Value, answer: Result<Value, RpcError>, method: &str, since: Instant) -> io::Result<()> {
+    match answer {
+        Err(RpcError::Busy) => write_response(output, id, super::error::busy_frame(id, method, since.elapsed().as_millis() as u64)).await,
+        other => respond(output, id, other).await,
+    }
+}
+
 async fn respond(output: &mut (impl AsyncWrite + Unpin), id: &Value, answer: Result<Value, RpcError>) -> io::Result<()> {
     let response = match answer {
         Ok(value) => json!({"jsonrpc":"2.0","id":id,"result":value}),
@@ -158,6 +166,7 @@ async fn run_call<D: Dispatcher>(
     grace: Duration,
 ) -> io::Result<bool> {
     let busy = dispatcher.busy();
+    let started = Instant::now();
     let answer_busy = |busy: &D::Busy, call: &Call| D::answer_while_busy(busy, &call.method, &call.params);
     let result = {
         // The call is boxed first: its state is large, and moving it by value into another future overflows a debug stack.
@@ -179,7 +188,7 @@ async fn run_call<D: Dispatcher>(
                     let mut waiting = VecDeque::new();
                     for other in std::mem::take(queue) {
                         match answer_busy(&busy, &other) {
-                            Some(answer) => respond(output, &other.id, answer).await?,
+                            Some(answer) => respond_while(output, &other.id, answer, &call.method, started).await?,
                             None => waiting.push_back(other),
                         }
                     }
@@ -189,7 +198,7 @@ async fn run_call<D: Dispatcher>(
                     Frame::Eof => *eof = true,
                     Frame::Reply(reply) => write_response(output, &Value::Null, reply).await?,
                     Frame::Call(other) => match late.then(|| answer_busy(&busy, &other)).flatten() {
-                        Some(answer) => respond(output, &other.id, answer).await?,
+                        Some(answer) => respond_while(output, &other.id, answer, &call.method, started).await?,
                         None => queue.push_back(other),
                     },
                 },

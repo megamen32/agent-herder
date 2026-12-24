@@ -6,9 +6,9 @@ use std::{cell::Cell, future::Future};
 tokio::task_local! { static CAUSE: Cell<Option<&'static str>>; }
 
 /// The causes a call may name (a code that is not here is not shown by the reader of the owner).
-pub(crate) const KNOWN: [&str; 9] = [
+pub(crate) const KNOWN: [&str; 10] = [
     "runner_busy_with_a_write", "browser_tabs_unreadable", "no_bezbrowser_binding", "tab_claim_failed", "tab_identity_failed",
-    "draft_store_failed", "draft_limit", "reserve_marker_failed", "tab_create_queue_timeout",
+    "draft_store_failed", "draft_limit", "reserve_marker_failed", "tab_create_queue_timeout", "chat_not_on_the_anchor",
 ];
 
 /// Names the cause of the failure the current call is about to return.

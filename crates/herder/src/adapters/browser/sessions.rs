@@ -5,6 +5,7 @@ pub(in crate::adapters::browser) mod lease_wait;
 mod text_binding;
 mod bounded_read;
 mod read_gap;
+mod read_step;
 pub(super) mod reread;
 mod observed;
 mod foreign_draft;

@@ -49,6 +49,14 @@ impl RpcError {
     }
 }
 
+/// The frame of a read refused because a call is in flight: which method it is and for how long, so that the log of the
+/// owner can tell a long write from a loop of failing calls (24.12: a flood of 2 s calls looked like a write in flight).
+pub(super) fn busy_frame(id: &Value, method: &str, age_ms: u64) -> Value {
+    let method: String = method.chars().filter(|c| c.is_ascii_alphanumeric()).take(40).collect();
+    json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"scoped browser operation unavailable",
+        "data":{"error":"runner_busy_with_a_write","busyMethod":method,"busyForMs":age_ms}}})
+}
+
 impl super::Runner {
     /// Everything the owner needs to decide at the tab cap.
     pub(super) async fn tab_ask(&self, id: &Value) -> Value {
@@ -68,6 +76,8 @@ mod cause_tests {
         let bare = RpcError::Unavailable.frame_with_cause(&id, None);
         assert!(bare["error"]["data"].is_null(), "no cause named: the frame is what it was");
         assert_eq!(RpcError::Busy.frame(&id)["error"]["data"]["error"], "runner_busy_with_a_write");
+        let busy = busy_frame(&id, "getSessionMessages\n; drop", 8_246);
+        assert_eq!((busy["error"]["data"]["error"].as_str(), busy["error"]["data"]["busyMethod"].as_str(), busy["error"]["data"]["busyForMs"].as_u64()), (Some("runner_busy_with_a_write"), Some("getSessionMessagesdrop"), Some(8_246)));
         // A cause belongs to `Unavailable` only: another error keeps its own frame.
         assert_eq!(RpcError::Missing.frame_with_cause(&id, Some("draft_limit")), RpcError::Missing.frame(&id));
     }
