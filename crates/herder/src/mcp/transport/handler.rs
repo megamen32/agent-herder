@@ -47,8 +47,23 @@ fn unnamed_caller(tool: &str, ctx: &RequestContext<RoleServer>) -> String {
         .unwrap_or("-");
     let keys: Vec<&str> = ctx.meta.keys().map(String::as_str).take(16).collect();
     let mut line = format!("mailbox caller names no session tool={tool} agent={agent:?} meta={keys:?}");
+    if let Some(shape) = caller_meta::unread_shape(&ctx.meta) {
+        line.push_str(&format!(" claude={shape}"));
+    }
     line.truncate(line.floor_char_boundary(600));
     line
+}
+
+/// A client assumes the worst of a write that says nothing more: Codex without
+/// someone to approve calls refused to answer a letter. A letter only adds a
+/// line to a topic inside herder, so it says that.
+fn annotations(name: &str, read_only: bool) -> ToolAnnotations {
+    let hints = ToolAnnotations::new().read_only(read_only);
+    if name == "mailbox_post" {
+        hints.destructive(false).open_world(false)
+    } else {
+        hints
+    }
 }
 
 fn tools() -> Vec<Tool> {
@@ -64,7 +79,7 @@ fn tools() -> Vec<Tool> {
                     .expect("catalog schemas are objects")
                     .clone(),
             );
-            tool.annotations = Some(ToolAnnotations::new().read_only(definition.read_only_hint));
+            tool.annotations = Some(annotations(definition.name, definition.read_only_hint));
             tool
         })
         .collect()

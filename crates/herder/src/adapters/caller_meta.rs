@@ -22,12 +22,42 @@ const SOURCES: [Source; 3] = [
 /// `harness:native id` of the calling session. Two harnesses at once, or an id
 /// that is not one, name nobody.
 pub fn session_address(meta: &Map<String, Value>) -> Option<String> {
+    if let Some(value) = meta.get(CLAUDE_WEB) {
+        let alone = !SOURCES.iter().any(|source| meta.contains_key(source.key));
+        return claude_web(value).filter(|_| alone);
+    }
     let mut present = SOURCES.iter().filter(|source| meta.contains_key(source.key));
     let (source, None) = (present.next()?, present.next()) else {
         return None;
     };
     let id = meta[source.key].pointer(source.field)?.as_str()?;
     address(source.harness, id).filter(|_| id.starts_with(source.prefix))
+}
+
+/// Sent by claude.ai with the calls of its connectors since at least 24.12.2026.
+const CLAUDE_WEB: &str = "com.anthropic/session";
+
+/// The id is taken wherever it is, but only in the form of a cloud session.
+fn claude_web(value: &Value) -> Option<String> {
+    let places = ["", "/id", "/session_id", "/sessionId"];
+    let id = places.iter().find_map(|place| value.pointer(place)?.as_str())?;
+    let bare = id.strip_prefix("session_").or_else(|| id.strip_prefix("cse_"))?;
+    let plain = !bare.is_empty() && bare.bytes().all(|b| b.is_ascii_alphanumeric());
+    address("claude-web", &format!("session_{bare}")).filter(|_| plain)
+}
+
+/// What an unrecognised value looks like, for the journal: never the value.
+pub fn unread_shape(meta: &Map<String, Value>) -> Option<String> {
+    Some(match meta.get(CLAUDE_WEB)? {
+        Value::Object(fields) => format!("object{:?}", fields.keys().take(8).collect::<Vec<_>>()),
+        Value::String(text) => {
+            let prefix = text.split_once('_').map(|(prefix, _)| prefix);
+            let word = |p: &&str| p.len() <= 10 && p.bytes().all(|b| b.is_ascii_lowercase());
+            format!("string prefix={:?} len={}", prefix.filter(word), text.len())
+        }
+        Value::Null => "null".into(),
+        _ => "other".into(),
+    })
 }
 
 /// The address form shared with other ways of learning the session.
@@ -54,6 +84,27 @@ mod tests {
         assert_eq!(seen(opencode).as_deref(), Some("opencode:ses_d57d"));
         let zcode = json!({"com.zcode/request-context":{"session_id":"sess_1"}});
         assert_eq!(seen(zcode).as_deref(), Some("zcode:sess_1"));
+    }
+
+    #[test]
+    fn a_cloud_session_is_named_in_any_of_its_forms() {
+        for value in [json!("session_01Mk"), json!("cse_01Mk"), json!({"id":"session_01Mk","x":1})] {
+            let meta = json!({"claudecode/toolUseId":"t", "com.anthropic/session": value});
+            assert_eq!(seen(meta).as_deref(), Some("claude-web:session_01Mk"));
+        }
+        for value in [json!("v1/abc"), json!("session_"), json!("session_a b"), json!(7), json!({"x":"session_1"})] {
+            assert_eq!(seen(json!({"com.anthropic/session": value})), None);
+        }
+        assert_eq!(seen(json!({"com.anthropic/session":"session_1","threadId":"t"})), None);
+    }
+
+    #[test]
+    fn the_journal_never_gets_the_value() {
+        let shape = |value: Value| unread_shape(json!({"com.anthropic/session":value}).as_object().unwrap());
+        assert_eq!(shape(json!("chat_SECRET")).unwrap(), "string prefix=Some(\"chat\") len=11");
+        assert_eq!(shape(json!("SECRET_x")).unwrap(), "string prefix=None len=8");
+        assert_eq!(shape(json!({"kind":"SECRET"})).unwrap(), "object[\"kind\"]");
+        assert_eq!(unread_shape(&Map::new()), None);
     }
 
     #[test]

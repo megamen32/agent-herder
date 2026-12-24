@@ -3,7 +3,7 @@
 //! Letters written by hand into the file wake their addressee as well.
 
 use super::{
-    channel::{Entry, Outcome, Wake, due_wakes, key_hash, render_entry},
+    channel::{Entry, OUTCOME_UNKNOWN, Outcome, Wake, due_wakes, key_hash, render_entry},
     channel_store::ChannelStore,
     mailbox::{Context, NOT_APPROVAL, topic_key, topic_link},
 };
@@ -93,7 +93,7 @@ pub fn delivery(
     let key = topic_key(store, &due.topic, ctx).ok()?;
     let link = topic_link(&ctx.public_base, &due.topic, &key);
     Some(json!({
-        "session_ref": due.wake.session,
+        "session_ref": super::mailbox_session::canonical(&due.wake.session),
         "message": notice(due, &link),
         "mode": "queue",
         "request_key": request_key(due, refusals),
@@ -133,7 +133,8 @@ pub fn next_lookup(owners: usize, answers: &[Result<String, String>]) -> Lookup 
     }
 }
 
-/// Records the outcome: delivered, or given up with the reason.
+/// Records the outcome: delivered, given up with the reason, or handed over
+/// without a receipt yet.
 pub fn record(
     store: &ChannelStore,
     due: &TopicWake,
@@ -148,7 +149,8 @@ pub fn record(
             from: due.wake.member.clone(),
             up_to: due.wake.up_to,
             at_ms: now_ms,
-            failed: failed.map(Into::into),
+            failed: failed.filter(|why| *why != OUTCOME_UNKNOWN).map(Into::into),
+            unconfirmed: failed == Some(OUTCOME_UNKNOWN),
         })),
         result: (),
     })

@@ -251,8 +251,13 @@ pub(super) struct MailboxRead {
     /// Only letters with these tags, read or not: important, question, plan,
     /// report, log. Opens the reports and logs that an answer counts in `folded`.
     tags: Option<Vec<String>>,
-    /// Show reports and logs in full as well.
+    /// Show every letter in full, reports and logs as well.
     all: Option<bool>,
+    /// Short reading: only important letters and those for you; the rest is
+    /// counted in `folded`.
+    mine: Option<bool>,
+    /// Show the instructions and the member list again; a first read has them.
+    help: Option<bool>,
 }
 #[derive(JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
