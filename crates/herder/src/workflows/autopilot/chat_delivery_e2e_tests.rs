@@ -3,7 +3,7 @@
 //! leader's «continue» was handed out once, was not sent, and nobody repeated or named it. The list row has the shape
 //! of the live `session_list`, the refusal is the recorded one.
 use super::{
-    ChatRecord, DiscoveryEdge, ask_queue::{Ask, Role}, ask_run, chat_run, edge, production_ask, production_edges, prompts, settings,
+    ChatRecord, DiscoveryEdge, ask_queue::{Ask, Role}, ask_run, browser_tick, chat_run, edge, production_ask, production_edges, prompts, settings,
     tick::{Effect, Intent}, tick_edge, tick_loop::Account,
 };
 use crate::adapters::chatgpt::autopilot_loop::Phase;
@@ -384,4 +384,56 @@ fn a_correction_names_the_app_of_the_account_settings() {
         // The leader's list of sent corrections keeps its own words.
         assert_eq!(record(&app).runtime.run.unwrap().state.corrections[0].text, "Выполни шаг 2");
     }
+}
+
+/// The browser of 24.12.2026 15:49: its window was closed with every chat in it, and it lists what is open now.
+struct NoChatTabs;
+
+impl crate::application::browser_chat_parent::BrowserMcp for NoChatTabs {
+    fn call(&self, tool: &str, _: Value) -> Result<Value, crate::application::completion::ParentSinkError> {
+        assert_eq!(tool, "browser_tabs", "nothing but the listing is asked of a browser without chat tabs");
+        Ok(json!({"tabs": [{"tabId": 1, "url": "https://chatgpt.com/"}]}))
+    }
+}
+
+/// One whole minute of the account while the tab of its work chat is closed.
+fn minute_without_tab(app: &WorkflowApplication, now_ms: u64) -> Vec<String> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(browser_tick::run_account(app, &account(), "browser-1", Arc::new(NoChatTabs), &[], now_ms))
+        .unwrap()
+        .2
+}
+
+#[test]
+fn a_chat_without_its_tab_still_gets_the_correction_that_is_ready() {
+    let directory = tempfile::tempdir().unwrap();
+    let owner = Arc::new(Owner { answers: Mutex::new(VecDeque::from([Answer::Sent])), ..Owner::default() });
+    let app = application(directory.path(), &owner);
+
+    let first = minute_without_tab(&app, T0);
+    let second = minute_without_tab(&app, T0 + 60_000);
+
+    let calls = owner.calls.lock().unwrap();
+    assert_eq!(calls.len(), 1, "{first:?} {second:?}");
+    assert_eq!(calls[0].0, SESSION);
+    assert_eq!(record(&app).runtime.pending[0].receipt.as_deref(), Some(SENT_ID), "the chat took it");
+}
+
+#[test]
+fn a_run_whose_tab_stays_closed_stops_after_its_time_limit() {
+    let directory = tempfile::tempdir().unwrap();
+    let owner = Arc::new(Owner { answers: Mutex::new(VecDeque::from([Answer::Sent])), ..Owner::default() });
+    let app = application(directory.path(), &owner);
+    minute(&app, 0);
+    assert!(record(&app).active.is_some());
+
+    let warnings = minute_without_tab(&app, T0 + 32 * 60_000);
+    minute_without_tab(&app, T0 + 33 * 60_000);
+
+    let after = record(&app);
+    assert!(after.active.is_none(), "{warnings:?}");
+    assert_eq!(after.last_stop.map(|stop| stop.reason).as_deref(), Some("progress timed out"));
 }
