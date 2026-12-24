@@ -9,7 +9,7 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
-import { buffer as readBytes, json as readJson } from "node:stream/consumers";
+import { buffer as readBytes, json as readJson } from "node:stream/consumers"; import { eventStream } from "./browser_fixture_event_stream.mjs";
 import { build as buildExtension } from "../../integrations/chrome/agent-herder/build.mjs"; import { initialPickerState, modelPickerHtml } from "./fixture_model_picker.mjs"; import { createDots } from "./fixture_dots.mjs";
 
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright-core");
@@ -226,19 +226,8 @@ function installPage(harness, initialRows, activeInput, supersede) {
   form.onsubmit = async event => {
     event.preventDefault();
     if (submit.disabled || activeInput) return;
-    const typed = composer.value ?? composer.innerText;
-    const result = await post("/__fixture/send", {
-      id: chatId(), text: typed, files: uploaded.slice(), model: document.querySelector("[data-model-slug]")?.dataset.modelSlug ?? null,
-    });
-    // Like the site: the request of the send is answered by an event stream that names the chat and the message. The page
-    // script of the bridge reads it, and what it emits (`conversation`, `prompt`) is the receipt of the send.
-    if (harness === "chatgpt") {
-      const stream = await fetch("/backend-api/f/conversation", { method: "POST", headers: { "content-type": "application/json" },
-        body: JSON.stringify({ action: "next", ...(chatId() ? { conversation_id: chatId() } : { conversation_id: null }),
-          messages: [{ id: result.rows[0].id, author: { role: "user" }, content: { content_type: "text", parts: [typed] } }],
-          fixture_chat: result.id }) });
-      await stream.text();
-    }
+    const result = await post("/__fixture/send", { id: chatId(), text: composer.value ?? composer.innerText, files: uploaded.slice(), model: document.querySelector("[data-model-slug]")?.dataset.modelSlug ?? null });
+    if (harness === "chatgpt") await (await fetch("/backend-api/f/conversation", { method: "POST", body: JSON.stringify({ fixture_chat: result.id }) })).text();
     history.replaceState({}, "", "/c/" + result.id);
     if ("value" in composer) composer.value = ""; else composer.textContent = "";
     uploaded.length = 0;
@@ -331,22 +320,7 @@ async function serve(request, response) {
       active.delete(id);
       return json({ stopped: true });
     }
-    if (harness === "chatgpt" && method === "POST" && path === "/backend-api/f/conversation") {
-      const body = await readJson(request);
-      const send = sends.findLast(s => s.id === body.fixture_chat);
-      if (!send) return json({}, 404);
-      const [user, assistant] = send.rows;
-      response.writeHead(200, { "content-type": "text/event-stream" });
-      const line = d => response.write("data: " + (typeof d === "string" ? d : JSON.stringify(d)) + "\n\n");
-      line({ type: "resume_conversation_token", conversation_id: send.id });
-      // A chat whose receipt is withheld (the scenarios of a lost receipt) never names its prompt either.
-      if (!receiptUnavailable(send.id)) line({ type: "input_message", input_message: { id: user.id }, conversation_id: send.id });
-      line({ p: "", o: "add", v: { message: { id: assistant.id, author: { role: "assistant" }, channel: "final", status: "finished_successfully",
-        end_turn: true, content: { content_type: "text", parts: [assistant.text] } }, conversation_id: send.id } });
-      line({ type: "message_stream_complete", conversation_id: send.id });
-      line("[DONE]");
-      return response.end();
-    }
+    if (harness === "chatgpt" && method === "POST" && path === "/backend-api/f/conversation") { const want = (await readJson(request)).fixture_chat; return eventStream(response, sends.findLast(x => x.id === want), receiptUnavailable); }
     if (method === "POST" && path === "/__fixture/send") {
       count("submit");
       const { id: addressed, text, files: selected, model } = await readJson(request);
