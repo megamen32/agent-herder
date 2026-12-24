@@ -140,3 +140,23 @@ fn own_and_overdue_items_come_first() {
     let ids: Vec<&str> = offers(&channel, "me", at(0)).iter().map(|t| t.id.as_str()).collect();
     assert_eq!(ids, ["mine", "more", "less", "old"]);
 }
+
+#[test]
+fn an_item_put_off_for_somebody_else_is_quiet_until_it_is_due() {
+    let mut other = put_off("author");
+    other.assignee = Some("dot".into());
+    let file = step(DOT, at(-HOUR), other);
+    assert!(fold(&file).posts.is_empty());
+    let (file, _) = remind(&file, at(0));
+    assert_eq!(fold(&file).posts[0].to, ["dot"]);
+}
+
+#[test]
+fn a_holder_that_says_it_again_keeps_the_item() {
+    let active = || line("a", "keys", Some(GoalState::Active));
+    let file = step("", at(-HOUR), put_off("author"));
+    let file = step(&file, at(0), active());
+    assert_eq!(step(&file, at(1), active()), format!("{file}\n"), "a retry writes nothing");
+    let again = step(&file, at(HOLD_MS), active());
+    assert_eq!(now_standing(&again, at(HOLD_MS)), Standing::Held);
+}

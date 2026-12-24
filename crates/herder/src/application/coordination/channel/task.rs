@@ -3,7 +3,7 @@
 //! that belongs to the topic instead of a member, so a `task` line is a `goal`
 //! line with an id.
 
-use super::deferred::{Standing, parse_due, standing};
+use super::deferred::{ANSWER_MS, Standing, parse_due, quiet_for, standing};
 use super::decide::{Code, PostDecision, PostInput, decide_post, validate_member};
 use super::goal::{Goal, GoalLine, GoalState, check_goal_line, next_goal};
 use super::model::{Channel, Entry, Kind};
@@ -268,13 +268,18 @@ pub fn decide_task(
         };
         *task == Task { goal, ..next.clone() }
     });
-    if same && let Some(answer) = unchanged(None) {
+    // Saying again that it is in work keeps the item from becoming free.
+    let renews = line.goal.state == Some(GoalState::Active)
+        && current.is_some_and(|task| quiet_for(task, clock.now_ms) >= ANSWER_MS);
+    if same && !renews && let Some(answer) = unchanged(None) {
         return Ok(answer);
     }
     let asked = next
         .assignee
         .clone()
         .filter(|to| *to != from && next.goal.state.open())
+        // Its letter comes when it is due.
+        .filter(|_| standing(&next, clock.now_ms) != Standing::Later)
         .filter(|to| known.and_then(|task| task.assignee.as_ref()) != Some(to));
     let post = asked.as_deref().and_then(|to| {
         let input = PostInput {

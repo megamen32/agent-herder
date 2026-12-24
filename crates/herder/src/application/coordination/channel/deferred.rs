@@ -47,19 +47,27 @@ fn due_ms(task: &Task) -> Option<i64> {
     task.due.as_deref().and_then(parse_due)
 }
 
+fn changed_ms(task: &Task) -> Option<i64> {
+    task.goal.at.as_deref().and_then(parse_due)
+}
+
+/// How long nobody changed it; a time that cannot be read takes the item from
+/// nobody.
+pub fn quiet_for(task: &Task, now_ms: i64) -> i64 {
+    changed_ms(task).map_or(0, |at| now_ms - at)
+}
+
 pub fn standing(task: &Task, now_ms: i64) -> Standing {
-    let changed = task.goal.at.as_deref().and_then(parse_due);
     match task.goal.state {
         GoalState::Done | GoalState::Cancelled => Standing::Closed,
         _ if task.needs_owner => Standing::Waits,
         GoalState::Blocked => Standing::Waits,
-        // A time that cannot be read takes the item from nobody.
-        GoalState::Active if changed.is_some_and(|at| now_ms - at >= HOLD_MS) => Standing::Free,
+        GoalState::Active if quiet_for(task, now_ms) >= HOLD_MS => Standing::Free,
         GoalState::Active => Standing::Held,
         GoalState::Open => match due_ms(task) {
             Some(due) if due > now_ms => Standing::Later,
             due => {
-                let asked_at = due.max(changed);
+                let asked_at = due.max(changed_ms(task));
                 let waiting = asked_at.is_some_and(|at| now_ms - at < ANSWER_MS);
                 if task.assignee.is_some() && waiting {
                     Standing::Asked
