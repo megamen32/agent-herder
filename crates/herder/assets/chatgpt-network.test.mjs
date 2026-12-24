@@ -267,3 +267,16 @@ test('an abort after a whole answer is the normal end of a turn and says nothing
   assert.ok(events.some(([name, data]) => name === 'answer' && data.complete), 'the answer is whole');
   assert.ok(!events.some(([name]) => name === 'stream_error'), 'no error for the normal end');
 });
+
+// Bridge 0.8.6: a save for the lease and the tab injects the script into the loaded page, and a save again (a new lease, a
+// re-save) can inject it a second time into the same document: the second copy must stay silent (no second `ready`, no wrapped
+// fetch twice, so no duplicate conversation/answer/done).
+test('a second copy of the script in the same document does nothing', () => {
+  const { events, context } = load();
+  const ready = () => events.filter(([name]) => name === 'ready').length;
+  assert.equal(ready(), 1);
+  const wrapped = vm.runInContext('fetch', context);
+  vm.runInContext(SCRIPT, context);
+  assert.equal(ready(), 1, 'no second ready');
+  assert.equal(vm.runInContext('fetch', context), wrapped, 'fetch is not wrapped twice');
+});

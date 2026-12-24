@@ -254,11 +254,7 @@ impl PageConnection {
     /// The script runs in the loaded document, but the bridge hears it only while the lease it was saved for holds the
     /// tab. Saved again for this lease (or for the tab) it is heard again, without a page load (checked live, 0.8.4).
     async fn keep_network_script_heard(&mut self, ours: bool) {
-        let Self::Bezbrowser { mcp, browser_id, tab, lease, .. } = &*self else { return };
-        // A turn is running in this tab: its script is not saved again now (a save in the middle of a send drops the events).
-        if super::hold::is_held(browser_id, *tab) {
-            return;
-        }
+        let Self::Bezbrowser { mcp, tab, lease, .. } = &*self else { return };
         let saved = call_mcp(mcp.clone(), "browser_script_get", json!({"name": script_name(*tab)})).await.unwrap_or_default();
         if !heard(&saved["scope"], &lease.id) && !self.install_network_script(ours).await {
             crate::adapters::chatgpt::diag_emit("chatgpt network script armed=false (its events may be lost)");
