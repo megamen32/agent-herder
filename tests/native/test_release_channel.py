@@ -32,8 +32,12 @@ class Rules(unittest.TestCase):
             ("v0.10.0-rc.1", True, "older than the released v0.10.0"),
         ]:
             with self.subTest(tag=tag, on_main=on_main):
-                error = m.check_release(tag, on_main, published)
+                error = m.check_release(tag, "a", "", on_main, published)
                 self.assertIsNone(error) if fragment is None else self.assertIn(fragment, error)
+
+    def test_existing_tag_must_be_the_released_commit(self):
+        self.assertIsNone(m.check_release("v0.1.0", "a", "a", True, []))
+        self.assertIn("already points to b", m.check_release("v0.1.0", "a", "b", True, []))
 
     def test_dev_decision(self):
         for new, published, descends, expected in [

@@ -29,13 +29,18 @@ def parse_version(tag):
     return int(major), int(minor), int(patch), int(rc) if rc else float("inf")
 
 
-def check_release(tag, on_main, published):
-    """Error text, or None when `tag` may be released. `published`: tags of existing releases."""
+def check_release(tag, head, tagged, on_main, published):
+    """Error text, or None when commit `head` may be released as `tag`.
+
+    `tagged`: the commit an existing tag points to, or "". `published`: tags of existing releases.
+    """
     version = parse_version(tag)
     if version is None:
         return f"{tag}: expected vX.Y.Z (stable) or vX.Y.Z-rc.N (trial build)"
     if not on_main:
         return f"{tag}: the commit is not in main; merge it first, releases are cut from main"
+    if tagged and tagged != head:
+        return f"{tag} already points to {tagged}, not to {head}; run the workflow on the tag or take the next number"
     if tag in published:
         return f"{tag} is already released; released versions never change, take the next patch number"
     newer = [other for other in published if (parse_version(other) or ()) > version]
@@ -54,13 +59,18 @@ def bundle_name():
     return f"agent-herder-{TARGET}.tar.gz"
 
 
+def commit(name):
+    done = subprocess.run(["git", "rev-parse", "-q", "--verify", name + "^{commit}"], capture_output=True, text=True)
+    return done.stdout.strip()
+
+
 def git_ok(*args):
     return subprocess.run(["git", *args], capture_output=True).returncode == 0
 
 
 def release(tag, published):
     on_main = git_ok("merge-base", "--is-ancestor", "HEAD", "origin/main")
-    error = check_release(tag, on_main, published)
+    error = check_release(tag, commit("HEAD"), commit(f"refs/tags/{tag}"), on_main, published)
     if error:
         raise SystemExit(f"::error::{error}")
     prerelease = parse_version(tag)[3] != float("inf")
