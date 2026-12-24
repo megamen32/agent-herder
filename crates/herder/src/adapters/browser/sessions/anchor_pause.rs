@@ -1,10 +1,8 @@
 //! A read that finds no anchor tab opens one; when that does not work (the page of the new tab does not load) it is not tried
 //! again at once: 30 s, then 60 s, then 120 s. Live 24.12: four tries in a row of 32 s each kept the serial runner busy for two
 //! minutes and left a tab behind each.
-use std::{sync::Mutex, time::Duration};
+use std::sync::Mutex;
 
-/// The longest a read waits for the anchor to open.
-pub(super) const WAIT: Duration = Duration::from_secs(5);
 const BASE_MS: u64 = 30_000;
 
 static LAST: Mutex<(u32, u64)> = Mutex::new((0, 0));
@@ -43,6 +41,5 @@ mod tests {
         assert_eq!(left_at(1, 1_000, 31_000), None);
         assert_eq!(left_at(2, 1_000, 30_000), Some(31_000));
         assert_eq!(left_at(0, 1_000, 1_000), None);
-        assert!(WAIT <= Duration::from_secs(5));
     }
 }
