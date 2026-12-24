@@ -2,7 +2,6 @@
 // delta), the Chrome that shows it, and a bezbrowser bridge with leases and page-script events. Every herder
 // process reaches the same bridge through proxy.mjs, so they share tabs, leases and events as in production.
 // Usage: node world.mjs <state dir>. Flag files in the state dir: drop-events (the end of a turn is lost),
-// drop-start (the start of a turn is lost: the chat and the prompt),
 // drop-notice (and the bridge says that it dropped events),
 // stale (the page's query cache no longer gets new turns), cut / cut-half (the site cuts the stream of an answer after
 // its last line or in the middle, and nothing names the end of the turn), busy (tab ids another program holds). stdin: {"tab":103,"js":"..."} evaluates in a tab,
@@ -171,7 +170,7 @@ async function addTab(page) {
     if (name !== "__bzEmit") return; const e = JSON.parse(payload);
     // A script saved for a lease is heard only while that lease holds the tab (checked live on 0.8.4).
     const bound = scripts.get(e.script)?.scope.leaseId;
-    const lost = (MODE === "0.8.3" && !live(t)) || (bound && live(t)?.leaseId !== bound) || (flag("drop-events") && ["answer", "done"].includes(e.name)) || (flag("drop-start") && ["conversation", "prompt"].includes(e.name));
+    const lost = (MODE === "0.8.3" && !live(t)) || (bound && live(t)?.leaseId !== bound) || (flag("drop-events") && ["answer", "done"].includes(e.name));
     log("event", { tab: id, name: e.name, chat: e.data?.conversationId, lost });
     if (lost && flag("drop-notice") && e.name === "done") events.push({ seq: ++seq, name: "bezbrowser.dropped", data: { count: 2 }, tabId: id, browserId: "fixture-browser", ts: Date.now() });
     if (!lost) events.push({ seq: ++seq, script: e.script, name: e.name, data: e.data, tabId: id, browserId: "fixture-browser", ts: Date.now() });
@@ -201,12 +200,13 @@ async function call(name, a, client) {
     return ok({ events: hit, next: hit.length ? hit.at(-1).seq : Math.max(a.since ?? 0, 0) });
   }
   if (name === "browser_script_save") {
+    // 0.8.6: a scope may name the lease, the tab, or both (the lease then only confirms the right; the tab is kept).
     const t = a.scope?.tabId !== undefined ? tabs.get(a.scope.tabId) : [...tabs.values()].find(t => live(t)?.leaseId === a.scope?.leaseId);
-    if (!t || Object.keys(a.scope ?? {}).length !== 1) return bad("INVALID_SCOPE");
+    if (!t || Object.keys(a.scope ?? {}).length < 1 || (a.scope.leaseId !== undefined && live(t)?.leaseId !== a.scope.leaseId)) return bad("INVALID_SCOPE");
     const src = `(()=>{const bezbrowser={emit:(name,data)=>globalThis.__bzEmit?.(JSON.stringify({script:${JSON.stringify(a.name)},name,data}))};if(location.origin!=="https://chatgpt.com")return;${a.code}\n})()`;
     const old = t.inject.get(a.name); if (old) await t.cdp.send("Page.removeScriptToEvaluateOnNewDocument", { identifier: old });
     t.inject.set(a.name, (await t.cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: src })).identifier);
-    scripts.set(a.name, { name: a.name, code: a.code, scope: { browserId: "fixture-browser", tabId: t.id, ...(a.scope.leaseId ? { leaseId: a.scope.leaseId } : {}) }, updatedAt: Date.now() });
+    scripts.set(a.name, { name: a.name, code: a.code, scope: { browserId: "fixture-browser", tabId: t.id, ...(a.scope.leaseId && a.scope.tabId === undefined ? { leaseId: a.scope.leaseId } : {}) }, updatedAt: Date.now() });
     return ok({ revision: ++revision, armed: a.scope.leaseId !== undefined });
   }
   if (name === "browser_tabs") {
