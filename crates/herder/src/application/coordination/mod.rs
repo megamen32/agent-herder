@@ -24,6 +24,8 @@ pub mod mailbox_session;
 pub mod mailbox_view;
 #[cfg(unix)]
 pub mod mailbox_wake;
+#[cfg(unix)]
+mod newcomers;
 pub mod offers;
 pub mod memory_check;
 pub mod notes;

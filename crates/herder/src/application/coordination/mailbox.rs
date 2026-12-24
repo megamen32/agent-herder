@@ -410,6 +410,7 @@ pub fn call(store: &ChannelStore, name: &str, mut args: Value, ctx: &Context) ->
         "mailbox_post" => {
             let args: PostArgs = decode(args)?;
             let path = topic_path(store, &args.topic)?;
+            let _ = super::newcomers::introduce(store, &path, args.to.as_deref().unwrap_or_default(), ctx);
             let mut sent = store
                 .transact(&path, |channel| post_outcome(channel, &args, ctx))
                 .map_err(io)??;
