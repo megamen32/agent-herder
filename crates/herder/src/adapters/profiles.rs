@@ -59,7 +59,7 @@ pub struct AdapterProfile {
     pub lease_writer: Option<LeaseWriter>,
     pub thread_binding: bool,
     pub http_binding: bool,
-    /// `createSession` takes the model the caller asks for and refuses an unknown one by name.
+    /// `createSession` takes the model the caller asks for, one of `listModels`.
     pub model_at_create: bool,
     pub reference: bool,
     pub reader: Reader,

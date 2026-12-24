@@ -16,6 +16,9 @@ pub(in crate::application::scoped_stop) struct Record {
     pub(in crate::application::scoped_stop) queue_process: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(in crate::application::scoped_stop) queued_payload_bound: bool,
+    /// What the caller must know about the create, whatever its outcome.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(in crate::application::scoped_stop) warnings: Vec<Value>,
 }
 pub(in crate::application::scoped_stop) fn result(
     value: Value,

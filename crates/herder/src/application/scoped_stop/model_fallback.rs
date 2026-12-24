@@ -53,10 +53,13 @@ pub fn with_warnings(mut body: Value, warnings: &[Value]) -> Value {
 
 /// The finished result of a create replaces its handle; the warnings the handle carried go with it.
 pub fn carry_warnings(mut result: CallToolResult, handle: &Value) -> CallToolResult {
-    if let (Some(warnings), Some(Value::Object(body))) =
-        (handle.get("warnings"), result.structured_content.as_mut())
-    {
-        body.insert("warnings".into(), warnings.clone());
+    let warnings = handle["warnings"].as_array().map(Vec::as_slice).unwrap_or_default();
+    if let Some(body) = result.structured_content.take_if(|_| !warnings.is_empty()) {
+        // Clients that read only the text see the warning too.
+        let body = with_warnings(body, warnings);
+        let shown = CallToolResult::structured(body.clone());
+        result.content = shown.content;
+        result.structured_content = Some(body);
     }
     result
 }
@@ -102,8 +105,12 @@ mod tests {
     fn a_finished_result_keeps_the_warnings_of_its_handle() {
         let warnings = json!([warning("unsupported_model", "gpt-x")]);
         let carried = |handle: Value| {
-            let done = CallToolResult::structured(json!({"create": 1}));
-            carry_warnings(done, &handle).structured_content.unwrap()
+            let done = CallToolResult::structured_error(json!({"create": 1}));
+            let done = serde_json::to_value(carry_warnings(done, &handle)).unwrap();
+            assert_eq!(done["isError"], true);
+            let text: Value = serde_json::from_str(done["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(text, done["structuredContent"]);
+            text
         };
         assert_eq!(carried(json!({"warnings": warnings})), json!({"create": 1, "warnings": warnings}));
         assert_eq!(carried(json!({"_herder_create_task": "t"})), json!({"create": 1}));

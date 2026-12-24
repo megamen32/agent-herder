@@ -1,4 +1,5 @@
 use super::*;
+use super::super::mcp_create::model_fallback::carry_warnings;
 
 impl ScopedAuthority {
     /// Record the result before returning its handle to the caller. An error
@@ -14,6 +15,7 @@ impl ScopedAuthority {
         specification: SendPayload<'_>,
         options: &super::super::CodexCreateOptions,
         outcome: CreatePromptOutcome,
+        warnings: &[Value],
     ) -> Result<String, GateError> {
         let Caller::Principal(principal) = identity.caller() else {
             return Err(GateError::Invalid);
@@ -198,6 +200,7 @@ impl ScopedAuthority {
             queued_payload_bound: queue_process.is_some() || bound.as_ref() == Some(&payload_hash),
             payload_hash: Some(payload_hash),
             queue_process,
+            warnings: warnings.to_vec(),
         };
         let raw = serde_json::to_string(&record).map_err(|_| GateError::Store)?;
         let now = super::super::mcp_deliver::utc_now().map_err(|_| GateError::Unavailable)?;
@@ -439,6 +442,11 @@ impl ScopedAuthority {
                 }
             }
             visible = confirmation::present(visible, &record.instance.instance_id)?;
+            if !record.warnings.is_empty() {
+                let done = serde_json::from_value(visible).map_err(|_| GateError::Store)?;
+                let done = carry_warnings(done, &json!({"warnings": record.warnings}));
+                visible = serde_json::to_value(done).map_err(|_| GateError::Store)?;
+            }
             if let Some(callback) = callback {
                 visible["structuredContent"]["callback"] = callback;
             }

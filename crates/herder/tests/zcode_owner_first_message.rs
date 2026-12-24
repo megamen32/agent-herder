@@ -54,8 +54,23 @@ impl Owner {
     }
 
     fn tool(&mut self, tasks: bool, name: &str, arguments: Value) -> Value {
-        let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
-            "params":{"_meta":meta(tasks),"name":name,"arguments":arguments}});
+        self.call("tools/call", json!({"_meta":meta(tasks),"name":name,"arguments":arguments}))
+    }
+
+    /// The result of a task, once it has one.
+    fn finished(&mut self, id: &Value) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let task = self.call("tasks/get", json!({"_meta":meta(true),"taskId":id}));
+            if task["status"] == "completed" || Instant::now() > deadline {
+                return task;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn call(&mut self, method: &str, params: Value) -> Value {
+        let call = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
         let input = self.input.as_mut().unwrap();
         writeln!(input, "{call}").unwrap();
         input.flush().unwrap();
@@ -146,6 +161,33 @@ fn the_first_prompt_and_a_queued_message_reach_the_native_server_once() {
     assert_eq!(texts(), ["first", "second"]);
 }
 
+/// A model ZCode does not have never refuses the create: the session starts on the default one,
+/// and every form of the answer says so.
+#[test]
+fn an_unknown_model_starts_on_the_default_with_a_warning_in_every_answer() {
+    let fixture = private_fixture();
+    let cwd = fixture.cwd.clone();
+    let fake = Fake::spawn(
+        &fixture.server_root(),
+        Scenario { store_inputs_after: Some(Duration::from_millis(100)), ..Scenario::default() },
+    );
+    register_projects(&fixture.server_root(), &[("p-work", cwd.to_str().unwrap())]);
+    index_task(&fixture.home, NEW_SESSION, &cwd);
+    let mut owner = Owner::start(&profile(&fixture, &cwd), &fixture.stops);
+    let ask = json!({"instance_ref":"zcode-fixture","prompt":"first","request_key":"unknown","model":"prov/other$high"});
+    let task = owner.tool(true, "session_create", ask.clone());
+    let task = owner.finished(&task["taskId"]);
+    let plain = owner.tool(false, "session_create", ask);
+    drop(owner);
+    assert_eq!(fake.creates(), 1, "{plain}");
+    assert_eq!(fake.created()[0].get("model"), None, "{plain}");
+    for result in [&task["result"], &plain] {
+        assert_eq!(result["structuredContent"]["warnings"][0]["code"], "unsupported_model", "{result}");
+        assert_eq!(result["structuredContent"]["warnings"][0]["model"], "prov/other$high", "{result}");
+        assert!(result["content"][0]["text"].as_str().unwrap().contains("unsupported_model"), "{result}");
+    }
+}
+
 /// ZCode names a model `provider/model$level`. The owner must hand it to the runner as it is.
 #[test]
 fn a_create_through_the_owner_reaches_the_native_server_with_the_model_it_asks_for() {
@@ -162,14 +204,9 @@ fn a_create_through_the_owner_reaches_the_native_server_with_the_model_it_asks_f
         let ask = json!({"instance_ref":"zcode-fixture","prompt":"first","request_key":key,"model":model});
         owner.tool(false, "session_create", ask)["structuredContent"].clone()
     };
-    let refused = create("unknown", "prov/other$high");
     let reply = create("known", "prov/glm$high");
-    // A name that is no model id at all starts on the default model, and the reply says so.
-    let warned = create("malformed", "no such model");
     drop(owner);
-    assert!(refused.to_string().contains("prov/glm$low|high"), "{refused}");
-    assert_eq!(warned["warnings"][0]["code"], "model_not_supported", "{warned}");
-    assert_eq!(fake.creates(), 2, "the refused model created nothing: {reply}");
+    assert_eq!(fake.creates(), 1, "{reply}");
     assert_eq!(
         fake.created()[0]["model"],
         json!({"providerId":"prov","modelId":"glm","options":{"reasoningLevel":"high"}}),

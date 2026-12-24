@@ -17,6 +17,7 @@ pub(super) const METHODS: &[&str] = &[
     "getSession",
     "listActiveSessions",
     "listProjects",
+    "listModels",
     "archiveSession",
     "getSessionMessages",
     "getRawTranscript",
