@@ -166,10 +166,7 @@ impl Sessions {
                 None => read_in_opened_tab(config, remote, session, limit).await.map_err(|e| { crate::adapters::chatgpt::diag_emit(&format!("chatgpt read step=opened_tab error={e:?}")); e })?,
             }
         } else {
-            self.anchor.messages(remote, session, limit).await.map_err(|e| {
-                // No tab is bound to this chat and the anchor shows another page: the read cannot be answered from here.
-                if e == RpcError::Unavailable { super::super::cause::note("chat_not_on_the_anchor"); }
-                crate::adapters::chatgpt::diag_emit(&format!("chatgpt read step=anchor_messages error={e:?}")); e })?
+            self.anchor.messages(remote, session, limit).await.map_err(|e| super::read_step::anchor_failed(e))?
         };
         if config.provider == Provider::ChatGpt
             && config.bezbrowser.is_some()
