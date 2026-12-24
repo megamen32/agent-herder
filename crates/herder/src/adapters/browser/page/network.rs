@@ -126,6 +126,29 @@ fn only_our_scripts_of_closed_tabs_of_this_browser_are_orphans() {
     assert!(orphaned(&scripts, &live, "nobody", later).is_empty());
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Scope {
+    Tab,
+    Both,
+    Lease,
+}
+
+/// Pure: the `scope` of a script save.
+fn scope_of(tab: u64, lease: &str, scope: Scope) -> Value {
+    match scope {
+        Scope::Tab => serde_json::json!({"tabId": tab}),
+        Scope::Both => serde_json::json!({"leaseId": lease, "tabId": tab}),
+        Scope::Lease => serde_json::json!({"leaseId": lease}),
+    }
+}
+
+#[test]
+fn a_found_tab_is_saved_for_the_lease_and_the_tab_a_new_one_for_the_tab() {
+    assert_eq!(scope_of(41, "l1", Scope::Tab), serde_json::json!({"tabId": 41}));
+    assert_eq!(scope_of(41, "l1", Scope::Both), serde_json::json!({"leaseId": "l1", "tabId": 41}));
+    assert_eq!(scope_of(41, "l1", Scope::Lease), serde_json::json!({"leaseId": "l1"}));
+}
+
 /// `browser_script_save` answers `armed: true` once the page took the script.
 fn armed(reply: &Value) -> bool {
     reply["armed"] == true || reply["script"]["armed"] == true
@@ -213,12 +236,19 @@ impl PageConnection {
     /// lease: it ends with it.
     pub(in crate::adapters::browser) async fn install_network_script(&mut self, ours: bool) -> bool {
         let Self::Bezbrowser { mcp, browser_id, tab, lease, .. } = self else { return false };
-        // `scope` takes exactly one of `leaseId` or `tabId` (the browser is the top-level `browserId`): any other key makes
-        // the tool refuse the save, and the tab is then entered without its script.
-        let scope = if ours { json!({"tabId": tab}) } else { json!({"leaseId": lease.id}) };
-        let args = json!({"name": script_name(*tab), "code": SCRIPT, "matches": ["https://chatgpt.com/*"],
-            "runAt": "document_start", "world": "MAIN", "scope": scope, "browserId": browser_id});
-        call_mcp(mcp.clone(), "browser_script_save", args).await.is_ok_and(|reply| accepted(&reply, ours))
+        // Bridge 0.8.6: a save with BOTH `leaseId` and `tabId` injects the script into the loaded page at once and keeps the
+        // scope of the TAB (the lease only confirms the right to save): it survives a release and a change of lease. A tab we
+        // opened is loaded after the save, so the tab alone is enough. The lease alone is the fallback of an older bridge.
+        let scopes = if ours { vec![scope_of(*tab, &lease.id, Scope::Tab)] } else { vec![scope_of(*tab, &lease.id, Scope::Both), scope_of(*tab, &lease.id, Scope::Lease)] };
+        for scope in scopes {
+            let by_tab = scope["tabId"].is_u64();
+            let args = json!({"name": script_name(*tab), "code": SCRIPT, "matches": ["https://chatgpt.com/*"],
+                "runAt": "document_start", "world": "MAIN", "scope": scope, "browserId": browser_id});
+            if call_mcp(mcp.clone(), "browser_script_save", args).await.is_ok_and(|reply| accepted(&reply, by_tab)) {
+                return true;
+            }
+        }
+        false
     }
 
     /// The script runs in the loaded document, but the bridge hears it only while the lease it was saved for holds the
