@@ -42,12 +42,12 @@ macro_rules! catalog {
         }
         pub fn dispatch(mut name: &str, input: serde_json::Value) -> Result<Dispatched, DispatchError> {
             let mut input = input;
-            name = narrowed(name, &input);
             if name == "search_transcripts"
                 && let Some(fields) = input.as_object_mut()
             {
                 fields.retain(|key, value| !(value.is_null() && matches!(key.as_str(), "session_ref" | "around")));
             }
+            name = narrowed(name, &input);
             let flat_request = flat(name).is_some();
             if let Some(row) = flat(name) {
                 let fields = input.as_object_mut().ok_or(DispatchError::UnclassifiedAction)?;

@@ -26,6 +26,11 @@ def test_findings_report_only_marks_that_need_attention():
     assert check.findings([old, fresh, "c.py:3:nothing"], TODAY) == [("expired", old)]
 
 
+def test_a_mark_without_a_closing_parenthesis_is_reported():
+    line = "a.rs:1:// REMOVE_AFTER(2027-01-01: use New"
+    assert check.findings([line], TODAY) == [("invalid", line)]
+
+
 def test_a_date_kept_as_data_follows_the_same_rules():
     old = 'a.rs:1:        remove_after: "2027-01-01",'
     const = 'a.rs:2:pub const NAMES_REMOVE_AFTER: &str = "2027-02-28";'
@@ -56,6 +61,9 @@ def test_command_blocks_an_expired_mark_in_a_real_repository(tmp_path):
     blocked = run()
     assert blocked.returncode == 1 and "expired: old.go:1:" in blocked.stdout
     assert run(REMOVE_AFTER_OK="1").returncode == 0
+    (tmp_path / "old.go").write_text('const OLD_NAMES_REMOVE_AFTER = "2020-01-01"\n')
+    blocked = run()
+    assert blocked.returncode == 1 and "expired: old.go:1:" in blocked.stdout
 
 
 def test_a_named_commit_is_checked_instead_of_the_working_tree(tmp_path):

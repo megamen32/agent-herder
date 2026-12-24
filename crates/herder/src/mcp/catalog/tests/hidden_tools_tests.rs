@@ -60,6 +60,10 @@ use super::*;
             dispatch("search_transcripts", args.clone()).unwrap().request,
             dispatch("session_search", args).unwrap().request
         );
+        assert_eq!(
+            dispatch("search_transcripts", json!({"query":"x","session_ref":"s","around":null})).unwrap(),
+            dispatch("session_search", json!({"query":"x","session_ref":"s"})).unwrap()
+        );
         for session in [json!({"query":"x"}), json!({"query":"x","session_ref":null})] {
             assert!(matches!(
                 dispatch("search_transcripts", session).unwrap().request,

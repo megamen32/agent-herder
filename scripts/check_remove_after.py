@@ -11,7 +11,7 @@ import re
 import subprocess
 import sys
 
-MARK = re.compile(r"REMOVE_AFTER\(([^)]*)\)")
+MARK = re.compile(r"REMOVE_AFTER\(([^)]*)")
 # The same date kept as data, where the program tells it to its callers:
 # `remove_after: "YYYY-MM-DD"` or `const X_REMOVE_AFTER: &str = "YYYY-MM-DD"`.
 FIELD = re.compile(r"""remove_after\s*[:=][^"=]*=?\s*"([^"]*)\"""", re.IGNORECASE)
