@@ -197,6 +197,7 @@ mod tests {
             (json!({"id": A, "title": " Чат ", "at": "2026-12-24T10:00:00Z"}), Some((A.to_owned(), seen(Some("Чат"), Some(1_798_106_400_000))))),
             (json!({"id": A, "title": null, "at": 1.5}), Some((A.to_owned(), seen(None, Some(1_500))))),
             (json!({"dot": dot, "title": "Точка"}), Some((format!("dot_{}_{}", "a".repeat(64), "b".repeat(32)), seen(Some("Точка"), None)))),
+            (json!({"dot": format!("{A}~{}", "b".repeat(32))}), Some((format!("dot_{A}_{}", "b".repeat(32)), seen(None, None)))),
             (json!({"dot": "bad"}), None),
             (json!({"id": "../x"}), None),
             (json!(7), None),
