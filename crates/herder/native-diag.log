@@ -918,16 +918,3 @@ chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=Non
 1798026571 chatgpt read-open stage=messages ms=11257 failed Unavailable
 1798026571 chatgpt read-open stage=done ms=11259 failed Unavailable
 1798026575 chatgpt native op=baseline error=cache_miss
-1798151495 chatgpt sendMessage refused before any send: message_too_long
-1798151495 chatgpt rpc method=sendMessage error=Protocol
-1798151495 chatgpt rpc method=getSession error=Protocol chat=unknown
-1798151495 chatgpt rpc method=interrupt error=Unsupported
-1798151495 chatgpt rpc method=sendMessage error=Protocol
-1798151495 chatgpt rpc method=getSession error=Protocol chat=unknown
-1798151495 chatgpt rpc method=interrupt error=Unsupported
-1798151495 chatgpt network script armed=false (the tab is entered without it)
-1798151495 chatgpt network script ready=false
-1798151495 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
-1798151495 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
-1798151495 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
-1798151495 chatgpt busy refused 1 read(s): last method=getSessionMessages held_by=sendMessage held_ms=101 chat=nobody-s
