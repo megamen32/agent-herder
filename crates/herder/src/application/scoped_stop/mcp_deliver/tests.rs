@@ -31,23 +31,21 @@ fn activity_unknown_refusal_reason_is_stable() {
 }
 
 #[test]
-fn cloud_request_accepts_start_and_queue_only() {
-    use super::{catalog::DeliveryMode::*, cloud_request_accepted};
+fn a_cloud_request_needs_a_text_and_a_clean_key_and_no_extras() {
+    use super::cloud_request_accepted;
     let long = "k".repeat(4097);
-    for (message, key, mode, extras, accepted) in [
-        ("m", "k", Start, false, true),
-        ("m", "k", Queue, false, true),
-        ("m", "k", Current, false, false),
-        ("m", "k", Queue, true, false),
-        ("", "k", Start, false, false),
-        ("m", "", Start, false, false),
-        ("m", "a\nb", Start, false, false),
-        ("m", long.as_str(), Start, false, false),
+    for (message, key, extras, accepted) in [
+        ("m", "k", false, true),
+        ("m", "k", true, false),
+        ("", "k", false, false),
+        ("m", "", false, false),
+        ("m", "a\nb", false, false),
+        ("m", long.as_str(), false, false),
     ] {
         assert_eq!(
-            cloud_request_accepted(message, key, &mode, extras),
+            cloud_request_accepted(message, key, extras),
             accepted,
-            "{mode:?} {extras}"
+            "{message:?} {extras}"
         );
     }
 }

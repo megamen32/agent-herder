@@ -18,6 +18,8 @@ pub mod mailbox;
 pub mod mailbox_page;
 #[cfg(unix)]
 mod mailbox_marks;
+#[cfg(unix)]
+mod mailbox_notice;
 pub mod mailbox_session;
 pub mod mailbox_view;
 #[cfg(unix)]

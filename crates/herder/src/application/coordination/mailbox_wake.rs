@@ -5,7 +5,8 @@
 use super::{
     channel::{Entry, OUTCOME_UNKNOWN, Outcome, Wake, due_wakes, key_hash, render_entry},
     channel_store::ChannelStore,
-    mailbox::{Context, NOT_APPROVAL, topic_key, topic_link},
+    mailbox::{Context, topic_key, topic_link},
+    mailbox_notice::{Notice, notice},
 };
 use serde_json::{Value, json};
 use std::{collections::HashMap, io, time::SystemTime};
@@ -57,22 +58,6 @@ impl Scan {
     }
 }
 
-/// The notice names the topic and senders only; the letter itself stays data
-/// that the session reads from the mailbox. The code after `~` tells herder
-/// which chat is reading (`mailbox_marks`).
-pub fn notice(due: &TopicWake, link: &str, code: &str) -> String {
-    let TopicWake { topic, wake } = due;
-    let me = &wake.member;
-    format!(
-        "New letters for you in the shared herder mailbox (пастух): topic {topic}, from {}.\n\
-Read and answer: MCP mailbox_read {{\"topic\":\"{topic}\",\"me\":\"{me}~{code}\"}} and mailbox_post, or open {link}?me={}&t={}\n\
-{NOT_APPROVAL}",
-        wake.senders.join(", "),
-        super::mailbox::encode(me),
-        wake.up_to
-    )
-}
-
 /// The same letters give the same key, so a repeated delivery is one delivery.
 /// After a refusal nothing was sent and the used key would only repeat that
 /// refusal, so every further attempt has its own.
@@ -85,21 +70,25 @@ pub fn request_key(due: &TopicWake, refusals: usize) -> String {
     format!("mailbox-{}{retry}", &hash[..32])
 }
 
+/// The arguments of `deliver_message` and the letters they carry in full. The
+/// letter goes into the running turn, or through the queue when there is none.
 pub fn delivery(
     store: &ChannelStore,
     due: &TopicWake,
     refusals: usize,
     ctx: &Context,
-) -> Option<Value> {
+) -> Option<(Value, Vec<u64>)> {
     let key = topic_key(store, &due.topic, ctx).ok()?;
     let link = topic_link(&ctx.public_base, &due.topic, &key);
     let code = super::mailbox_marks::code(&store.link_secret(&ctx.new_key).ok()?, &due.wake.session);
-    Some(json!({
+    let Notice { text, given } = notice(&due.topic, &due.wake, &link, &code);
+    let args = json!({
         "session_ref": super::mailbox_session::canonical(&due.wake.session),
-        "message": notice(due, &link, &code),
-        "mode": "queue",
+        "message": text,
+        "mode": "current",
         "request_key": request_key(due, refusals),
-    }))
+    });
+    Some((args, given))
 }
 
 /// A session named by its own harness or by the instance that serves it, as
@@ -141,12 +130,14 @@ pub fn next_lookup(owners: usize, answers: &[Result<String, String>]) -> Lookup 
 pub fn record(
     store: &ChannelStore,
     due: &TopicWake,
+    given: &[u64],
     failed: Option<&str>,
     now_ms: i64,
 ) -> io::Result<()> {
     let path = store
         .topic_path(&due.topic)
         .ok_or_else(|| io::Error::other("invalid topic"))?;
+    let refused = failed.is_some_and(|why| why != OUTCOME_UNKNOWN);
     store.transact(&path, |_| Outcome {
         line: Some(render_entry(&Entry::Wake {
             from: due.wake.member.clone(),
@@ -154,6 +145,7 @@ pub fn record(
             at_ms: now_ms,
             failed: failed.filter(|why| *why != OUTCOME_UNKNOWN).map(Into::into),
             unconfirmed: failed == Some(OUTCOME_UNKNOWN),
+            given: if refused { Vec::new() } else { given.to_vec() },
         })),
         result: (),
     })
@@ -188,21 +180,11 @@ mod tests {
     }
 
     #[test]
-    fn notice_and_key_depend_only_on_the_letters() {
+    fn the_key_depends_only_on_the_letters() {
         let due = TopicWake {
             topic: "k3s".into(),
-            wake: Wake {
-                member: "b+1".into(),
-                session: "s".into(),
-                up_to: 4,
-                senders: vec!["a".into(), "c".into()],
-            },
+            wake: Wake { member: "b".into(), session: "s".into(), up_to: 4, letters: vec![] },
         };
-        let text = notice(&due, "https://h/t", "c0de");
-        assert!(text.contains("\"me\":\"b+1~c0de\""), "{text}");
-        assert!(text.contains("topic k3s, from a, c."), "{text}");
-        assert!(text.contains("https://h/t?me=b%2B1&t=4"));
-        assert!(text.contains("never the owner's approval"));
         let mut other = due.clone();
         assert_eq!(request_key(&due, 0), request_key(&other, 0));
         assert_eq!(request_key(&due, 2), request_key(&other, 2));

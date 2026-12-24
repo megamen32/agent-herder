@@ -87,7 +87,7 @@ impl NativeSessionReader for NativeReader {
             human_stop: false,
             activity,
             capabilities: vec![
-                Self::capability("deliver.current", Support::Unsupported),
+                Self::capability("deliver.current", Support::Supported),
                 Self::capability("deliver.queue", Support::Supported),
                 Self::capability("deliver.start", Support::Unsupported),
             ],

@@ -200,6 +200,10 @@ async fn mail_finds_the_caller(url: &str, posts: &mut tokio::sync::mpsc::Unbound
         let next = tokio::time::timeout(std::time::Duration::from_secs(40), posts.recv()).await;
         let (path, body) = next.unwrap_or_else(|_| panic!("woken only {woken:?}")).unwrap();
         if path.ends_with("/prompt") {
+            // Only the session at work gets it inside the running turn.
+            let how = if path.contains("ses_Page48") { "steer" } else { "queue" };
+            assert!(body.contains(&format!("\"delivery\":\"{how}\"")), "{path} {body}");
+            assert!(body.contains("ответьте"), "the letter itself is missing: {body}");
             notices.push_str(&body);
             woken.push(path);
         }
@@ -251,6 +255,9 @@ async fn api(
         path if path.starts_with("/api/session/ses_") && !path[13..].contains('/') => {
             let mut r = row;
             r["id"] = json!(path.rsplit('/').next().unwrap());
+            if mode.load(Ordering::SeqCst) == 2 && path.ends_with("ses_Page48") {
+                r["time"]["busy"] = json!(3);
+            }
             json!({"data":r})
         }
         _ => json!({"data":[],"cursor":{}}),
@@ -411,6 +418,7 @@ async fn secondary_and_transport() {
         .json::<Value>()
         .await
         .unwrap();
+    mode.store(2, Ordering::SeqCst);
     mail_finds_the_caller(&base.replace("/api/sessions", "/mcp"), &mut posts).await;
     mode.store(1, Ordering::SeqCst);
     let denied = list().await;

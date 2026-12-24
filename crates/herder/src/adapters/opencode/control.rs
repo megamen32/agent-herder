@@ -135,10 +135,11 @@ impl NativeSessionControl for OpenCodeSessionControl {
         }
 
         let delivery = match plan.mode {
+            // Without an atomic check the seen turn may have just ended; then
+            // OpenCode starts the next one with the message, and nothing is lost.
+            SendMode::Current if plan.expected_turn.is_some() => "steer",
             SendMode::Current => {
-                return Err(definitely_not_sent(
-                    "OpenCode current delivery is unsupported: steer has no atomic expected-turn check",
-                ));
+                return Err(definitely_not_sent("OpenCode steering needs an observed turn"));
             }
             SendMode::Queue => "queue",
             SendMode::Start => {
@@ -428,7 +429,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn current_with_observed_turn_is_rejected_before_native_submission() {
+    async fn current_with_an_observed_turn_steers_it() {
         let fixture = Fixture::start(Duration::ZERO).await;
         let control = control(&fixture, Duration::from_secs(2)).await;
         let result = control
@@ -438,13 +439,13 @@ mod tests {
                     SendMode::Current,
                     Some("observed-turn-before-race"),
                 ),
-                "must not steer an unverified current turn",
+                "into the running turn",
                 &RequestKey("native-submit-current-precondition".into()),
             )
             .await;
         let posts = fixture.stop().await;
-        assert!(matches!(result, Err(SubmitError::DefinitelyNotSent { .. })));
-        assert!(posts.is_empty(), "Current must be refused before POST");
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(posts[0].1["delivery"], "steer");
     }
 
     #[tokio::test]
