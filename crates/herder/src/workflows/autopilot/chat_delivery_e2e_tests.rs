@@ -141,13 +141,17 @@ fn account() -> Account {
 
 /// One minute of the chat: no tab was read this minute, so only the record says what is owed.
 fn minute(app: &WorkflowApplication, minute: u64) -> Vec<String> {
+    minute_reading(app, minute, &Ok(None))
+}
+
+/// One minute of the chat with what its page answered.
+fn minute_reading(app: &WorkflowApplication, minute: u64, reading: &Result<Option<ConversationSnapshot>, PassiveError>) -> Vec<String> {
     let definition = tick_edge::selected(&app.workflows).unwrap();
-    let unread: Result<Option<ConversationSnapshot>, PassiveError> = Ok(None);
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap()
-        .block_on(tick_edge::settle(app, &definition, &account(), CHAT, &unread, &[], T0 + minute * 60_000, None))
+        .block_on(tick_edge::settle(app, &definition, &account(), CHAT, reading, &[], T0 + minute * 60_000, None))
         .unwrap()
         .1
 }
@@ -194,6 +198,27 @@ fn a_correction_with_an_unknown_outcome_is_only_asked_about_under_its_own_key() 
     let calls = owner.calls.lock().unwrap().clone();
     assert_eq!(calls.len(), 3);
     assert!(calls.iter().all(|(_, key, _)| *key == calls[0].1), "{calls:?}");
+}
+
+/// Live 24.12: the page of a working chat could not be read for one minute, the sweep said "retried on the next
+/// sweep", and the run was already stopped with "turn failed".
+#[test]
+fn a_page_that_cannot_be_read_does_not_stop_the_run() {
+    for error in [PassiveError::Transport, PassiveError::Duplicate, PassiveError::AccountChanged] {
+        let directory = tempfile::tempdir().unwrap();
+        let owner = Arc::new(Owner { answers: Mutex::new([Answer::Sent].into()), ..Owner::default() });
+        let app = application(directory.path(), &owner);
+        let unreadable = Err(error);
+        minute_reading(&app, 1, &unreadable);
+        minute_reading(&app, 2, &unreadable);
+        let after = record(&app);
+        assert!(after.active.is_some() && after.runtime.run.is_some(), "{unreadable:?}: {:?}", after.last_stop);
+        assert_eq!(owner.calls.lock().unwrap().len(), 1, "{unreadable:?}: what the run owes still goes out");
+        // Without progress the run ends by its own clock.
+        minute_reading(&app, 60, &unreadable);
+        let ended = record(&app);
+        assert_eq!(ended.last_stop.map(|stop| stop.reason).as_deref(), Some("progress timed out"), "{unreadable:?}");
+    }
 }
 
 /// The report of a finished run is the last step of the chain: a Claude session takes it through the callback
