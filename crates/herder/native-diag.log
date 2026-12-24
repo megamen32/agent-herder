@@ -918,3 +918,224 @@ chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=Non
 1798026571 chatgpt read-open stage=messages ms=11257 failed Unavailable
 1798026571 chatgpt read-open stage=done ms=11259 failed Unavailable
 1798026575 chatgpt native op=baseline error=cache_miss
+1798117697 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117697 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117697 chatgpt command rejected for a lost lease: claimed again, repeated once
+1798117697 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117697 chatgpt network script ready=false
+1798117697 chatgpt network script ready=false
+1798117697 chatgpt network script ready=false
+1798117697 chatgpt scripts of closed tabs deleted: 1
+1798117697 chatgpt network script ready=false
+1798117697 chatgpt rpc method=sendMessage error=Protocol
+1798117697 chatgpt rpc method=getSession error=Protocol chat=unknown
+1798117697 chatgpt rpc method=interrupt error=Unsupported
+1798117697 chatgpt rpc method=sendMessage error=Protocol
+1798117697 chatgpt rpc method=getSession error=Protocol chat=unknown
+1798117697 chatgpt rpc method=interrupt error=Unsupported
+1798117697 chatgpt network script armed=false (the tab is entered without it)
+1798117697 chatgpt network script ready=false
+1798117697 chatgpt network script armed=false (the tab is entered without it)
+1798117697 chatgpt network script ready=false
+1798117697 chatgpt network script armed=false (the tab is entered without it)
+1798117697 chatgpt network script ready=false
+1798117697 chatgpt network script armed=false (the tab is entered without it)
+1798117697 chatgpt network script ready=false
+1798117697 chatgpt model not selected outcome=NoPicker; sending with the current model
+1798117697 chatgpt native op=fill cdp_error=Protocol
+1798117697 chatgpt native op=fill refused result=Err(Cdp(Protocol))
+1798117697 chatgpt network script armed=false (the tab is entered without it)
+1798117697 chatgpt network script ready=false
+1798117697 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117697 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117697 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117697 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117697 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117697 chatgpt network script armed=false (the tab is entered without it)
+1798117697 chatgpt network script ready=false
+1798117697 chatgpt network script armed=false (the tab is entered without it)
+1798117697 chatgpt network script ready=false
+1798117697 chatgpt model not selected outcome=NoPicker; sending with the current model
+1798117697 chatgpt native op=receipt attempt=0 id=id messageId=id
+1798117697 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117697 chatgpt network script armed=false (the tab is entered without it)
+1798117697 chatgpt network script ready=false
+1798117697 chatgpt read-open stage=open ms=5 ok
+1798117698 chatgpt model not selected outcome=NoPicker; sending with the current model
+1798117698 chatgpt native op=receipt attempt=0 id=id messageId=id
+1798117698 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117698 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117698 chatgpt model not selected outcome=NoPicker; sending with the current model
+1798117698 chatgpt native op=baseline error=cache_miss
+1798117698 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117698 chatgpt network script armed=false (the tab is entered without it)
+1798117698 chatgpt network script ready=false
+1798117698 chatgpt read-open stage=open ms=8 ok
+1798117699 chatgpt native op=baseline error=cache_miss
+1798117699 chatgpt read-open stage=navigate ms=770 ok
+1798117699 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117699 chatgpt network script armed=false (the tab is entered without it)
+1798117699 chatgpt network script ready=false
+1798117699 chatgpt model not selected outcome=NoPicker; sending with the current model
+1798117699 chatgpt native op=receipt attempt=0 id=id messageId=id
+1798117699 chatgpt network script armed=false (the tab is entered without it)
+1798117699 chatgpt network script ready=false
+1798117699 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117699 chatgpt network script armed=false (the tab is entered without it)
+1798117699 chatgpt network script ready=false
+1798117699 chatgpt model not selected outcome=NoPicker; sending with the current model
+1798117699 chatgpt native op=receipt attempt=0 id=id messageId=id
+1798117699 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117699 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117699 chatgpt model not selected outcome=NoPicker; sending with the current model
+1798117699 chatgpt native op=baseline error=cache_miss
+1798117700 chatgpt open-wait gave_up last="{\"editor\":false,\"path\":\"/chat\"}"
+1798117700 chatgpt read-open stage=navigate ms=3037 ok
+1798117700 chatgpt native op=receipt attempt=0 id=id messageId=id
+1798117700 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117700 chatgpt model not selected outcome=NoPicker; sending with the current model
+1798117700 chatgpt native op=receipt attempt=0 id=id messageId=id
+1798117700 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117700 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117700 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117700 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117700 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117700 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117700 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117700 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117700 chatgpt network script armed=false (the tab is entered without it)
+1798117700 chatgpt network script ready=false
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script armed=false (the tab is entered without it)
+1798117701 chatgpt network script ready=false
+1798117701 chatgpt native op=baseline error=cache_miss
+1798117701 chatgpt network script armed=false (the tab is entered without it)
+1798117701 chatgpt network script ready=false
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script armed=false (the tab is entered without it)
+1798117701 chatgpt network script ready=false
+1798117701 chatgpt network script armed=false (the tab is entered without it)
+1798117701 chatgpt network script ready=false
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script armed=false (the tab is entered without it)
+1798117701 chatgpt network script ready=false
+1798117701 chatgpt network script armed=false (the tab is entered without it)
+1798117701 chatgpt network script ready=false
+1798117701 chatgpt network script armed=false (its events may be lost)
+1798117701 chatgpt network script armed=false (its events may be lost)
+1798117701 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117701 chatgpt network script armed=false (not reloaded)
+1798117701 chatgpt chat loaded again for the sweep: its data lacked the turn it showed
+1798117701 chatgpt cooldown armed attempt=1 until=1798117845 retry_after=- via=t
+1798117705 chatgpt native op=baseline error=cache_miss
+1798117707 chatgpt read-open cause=Some("Normalize(ConversationMismatch)")
+1798117707 chatgpt read-open stage=messages ms=8854 failed Unavailable
+1798117707 chatgpt read-open stage=done ms=8855 failed Unavailable
+1798117708 chatgpt read-open cause=Some("Normalize(ConversationMismatch)")
+1798117708 chatgpt read-open stage=messages ms=11109 failed Unavailable
+1798117708 chatgpt read-open stage=done ms=11110 failed Unavailable
+1798117713 chatgpt native op=baseline error=cache_miss
+1798117717 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117717 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117717 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117717 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798117717 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)

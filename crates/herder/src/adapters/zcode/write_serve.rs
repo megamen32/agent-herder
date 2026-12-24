@@ -20,7 +20,7 @@ use super::send_attachments;
 use super::send_sync::{self, Gate, Outcome};
 use super::write_route::{self, Live, Plan, Reject, Residency, Settle};
 use crate::adapters::ahap_dispatch::{Call, Fault};
-use crate::application::adapter_lease::{Journal, Step, Store};
+use crate::application::adapter_lease::{Journal, Step, Store, abandoned_create};
 use serde_json::{Value, json};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -116,6 +116,19 @@ fn verdict_fault(verdict: Verdict) -> Fault {
     }
 }
 
+/// A runner that starts replaces a dead one: the owner reaps the old process first. A create the
+/// old one was killed in would otherwise refuse every later write. Best effort: a journal that
+/// does not settle keeps refusing with its reason.
+fn close_abandoned_create(store: &Store, generation: u64) {
+    if let Ok(journal) = store.load()
+        && journal.generation == generation
+        && let Some(closed) = abandoned_create(&journal)
+        && store.reconcile(&journal, || Ok(closed)).is_ok()
+    {
+        eprintln!("herder_zcode_ahap: closed a create left unknown by the previous runner");
+    }
+}
+
 pub struct Writes {
     instance: ZcodeInstance,
     /// The process cwd: the fallback of a session that no draft or native row names.
@@ -149,6 +162,7 @@ impl Writes {
         let default_cwd = config.cwd.to_str().ok_or(NO_WRITER_CONTRACT)?.to_owned();
         let store = Store::new(dir, &config.host, &instance.reference.instance_id)
             .map_err(|_| STORE_UNREADABLE)?;
+        close_abandoned_create(&store, generation);
         Ok(Self {
             instance,
             default_cwd,

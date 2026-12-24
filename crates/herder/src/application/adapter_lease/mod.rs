@@ -112,6 +112,16 @@ pub enum Step {
     },
 }
 
+/// Receipt of a create whose outcome stayed unknown.
+pub const CREATE_UNKNOWN: &str = "create-unknown";
+
+/// Closes the pending create of a writer that is gone: its outcome stays unknown and it is never
+/// repeated. A pending send is left alone, because native history can still prove its admission.
+pub fn abandoned_create(j: &Journal) -> Option<Step> {
+    let input = j.pending.as_ref().filter(|input| input.starts_with("create:"))?;
+    Some(Step::Closed { input: input.clone(), receipt: CREATE_UNKNOWN.into() })
+}
+
 enum Action {
     Lifecycle,
     History,

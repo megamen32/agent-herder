@@ -79,6 +79,24 @@ pub fn listed_models(catalog: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Why a pin was refused, with every model that can be asked for: `provider/model$level|level`.
+pub fn unavailable(pin: &str, view: &Value) -> String {
+    let catalog = native_catalog(view);
+    let entries = catalog.pointer("/settings/model/available").and_then(Value::as_array);
+    let known: Vec<String> = entries
+        .into_iter()
+        .flatten()
+        .zip(listed_models(&catalog))
+        .map(|(entry, name)| {
+            let levels = entry.pointer("/reasoning/levels").and_then(Value::as_array);
+            let levels: Vec<&str> =
+                levels.into_iter().flatten().filter_map(|level| level["value"].as_str()).collect();
+            format!("{name}${}", levels.join("|"))
+        })
+        .collect();
+    format!("Модель {pin} недоступна в ZCode. Есть: {}.", known.join(", "))
+}
+
 /// The exact model reference a create request carries for an already parsed pin.
 pub fn model_ref(pin: &str) -> Option<Value> {
     let (provider, model, reasoning) = parse_pin(pin)?;
@@ -214,6 +232,14 @@ mod tests {
             json!({"a": 1})
         );
         assert!(registry.reads.is_empty());
+    }
+
+    #[test]
+    fn a_refused_pin_names_the_models_that_can_be_asked_for() {
+        assert_eq!(
+            unavailable("prov/m$low", &view()),
+            "Модель prov/m$low недоступна в ZCode. Есть: prov/m$off|high."
+        );
     }
 
     #[test]

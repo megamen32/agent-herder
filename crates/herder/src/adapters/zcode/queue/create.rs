@@ -14,7 +14,7 @@ use crate::adapters::{
         create_project::not_open_as_project,
     },
 };
-use crate::application::adapter_lease::{Journal, Step};
+use crate::application::adapter_lease::{CREATE_UNKNOWN, Journal, Step};
 use serde_json::{Value, json};
 use std::{
     io,
@@ -37,6 +37,8 @@ static CALLS: AtomicU64 = AtomicU64::new(0);
 pub struct Options {
     pub cwd: String,
     pub name: String,
+    /// `provider/model$reasoning` the caller asks for; the owner's pin is the default.
+    pub model: Option<String>,
 }
 
 /// `createSession` options the TS runner accepted (`isCreateOptions`): a name of 1..256 units,
@@ -52,6 +54,7 @@ pub fn options(o: &Value) -> Option<Options> {
     .then(|| Options {
         cwd: cwd.to_owned(),
         name: name.to_owned(),
+        model: o["model"].as_str().filter(|m| !m.trim().is_empty()).map(str::to_owned),
     })
 }
 
@@ -217,7 +220,7 @@ impl Writer<'_> {
             request_key: &trace,
             title: &opts.name,
             specification: "",
-            pin: self.pin,
+            pin: opts.model.as_deref().or(self.pin),
         };
         let prepared = rt
             .block_on(create_flow::prepare(&request, &mut conn))
@@ -258,7 +261,7 @@ impl Writer<'_> {
             _ => {
                 let closed = self.settle(&key, |input| Step::Closed {
                     input,
-                    receipt: "create-unknown".into(),
+                    receipt: CREATE_UNKNOWN.into(),
                 });
                 Err(unknown(&if closed {
                     format!(

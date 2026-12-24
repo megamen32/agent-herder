@@ -46,9 +46,13 @@ fn options_follow_the_ts_create_options_and_tolerate_other_keys() {
         options(&json!({"name": "t", "cwd": "/work"})),
         Some(Options {
             cwd: "/work".into(),
-            name: "t".into()
+            name: "t".into(),
+            model: None,
         })
     );
+    let asked = |model: Value| options(&json!({"name": "t", "cwd": "/work", "model": model})).unwrap().model;
+    assert_eq!(asked(json!("p/m$low")).as_deref(), Some("p/m$low"));
+    assert_eq!(asked(json!(" ")), None, "a blank model means the default");
 }
 
 #[test]
