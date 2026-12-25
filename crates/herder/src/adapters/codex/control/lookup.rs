@@ -106,16 +106,7 @@ impl CodexControl {
                 );
                 match result {
                     Ok(response) => break response,
-                    Err(
-                        error @ RpcError::Remote {
-                            code: Some(-32601), ..
-                        },
-                    ) if matches!(
-                        &error,
-                        RpcError::Remote { message, .. }
-                            if message == "thread/items/list is not supported yet"
-                    ) =>
-                    {
+                    Err(error) if is_transient_lookup_error(&error) => {
                         if transient_retries >= LOOKUP_RETRY_LIMIT {
                             return Err(RequestLookupError::Rpc(error));
                         }
@@ -125,55 +116,26 @@ impl CodexControl {
                     Err(error) => return Err(RequestLookupError::Rpc(error)),
                 }
             };
-            let rows = response
-                .get("data")
-                .and_then(Value::as_array)
-                .ok_or_else(|| RequestLookupError::InvalidResponse("missing data array".into()))?;
-            for row in rows {
-                let item = row.get("item").ok_or_else(|| {
-                    RequestLookupError::InvalidResponse("item row omitted item".into())
-                })?;
-                if item.get("type").and_then(Value::as_str) != Some("userMessage")
-                    || item.get("clientId").and_then(Value::as_str) != Some(key.0.as_str())
-                {
-                    continue;
+            match decide_page(&response, &key.0, matched_turn.as_deref(), &seen_cursors) {
+                PageDecision::Found(native_id) => {
+                    return Ok(RequestReceiptLookup::Found(NativeReceipt {
+                        target: target.clone(),
+                        native_id,
+                    }));
                 }
-                let turn_id = row
-                    .get("turnId")
-                    .and_then(Value::as_str)
-                    .filter(|id| !id.is_empty())
-                    .ok_or_else(|| {
-                        RequestLookupError::InvalidResponse(
-                            "matching user message omitted turnId".into(),
-                        )
-                    })?
-                    .to_owned();
-                if matched_turn.as_ref().is_some_and(|prior| prior != &turn_id) {
-                    return Ok(RequestReceiptLookup::Ambiguous);
+                PageDecision::NotFound => return Ok(RequestReceiptLookup::NotFound),
+                PageDecision::Ambiguous => return Ok(RequestReceiptLookup::Ambiguous),
+                PageDecision::Invalid(reason) => {
+                    return Err(RequestLookupError::InvalidResponse(reason));
                 }
-                matched_turn = Some(turn_id);
-            }
-            let next = response
-                .get("nextCursor")
-                .and_then(Value::as_str)
-                .filter(|value| !value.is_empty())
-                .map(str::to_owned);
-            match next {
-                None => {
-                    return Ok(match matched_turn {
-                        Some(native_id) => RequestReceiptLookup::Found(NativeReceipt {
-                            target: target.clone(),
-                            native_id,
-                        }),
-                        None => RequestReceiptLookup::NotFound,
-                    });
+                PageDecision::Continue {
+                    cursor: next,
+                    matched_turn: matched,
+                } => {
+                    seen_cursors.insert(next.clone());
+                    matched_turn = matched;
+                    cursor = Some(next);
                 }
-                Some(next) if !seen_cursors.insert(next.clone()) => {
-                    return Err(RequestLookupError::InvalidResponse(
-                        "repeated pagination cursor".into(),
-                    ));
-                }
-                Some(next) => cursor = Some(next),
             }
         }
         Err(RequestLookupError::PaginationLimit)
@@ -201,3 +163,88 @@ impl CodexControl {
         )
     }
 }
+
+/// Decision taken from one page of `thread/items/list` rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum PageDecision {
+    /// The correlation value belongs to exactly one native turn and no page is left.
+    Found(String),
+    /// No page exposed the correlation value and no page is left.
+    NotFound,
+    /// More than one native turn used the same correlation value.
+    Ambiguous,
+    /// The page or its pagination cursor is malformed.
+    Invalid(String),
+    /// More pages exist; continue with this cursor and the turn matched so far.
+    Continue {
+        cursor: String,
+        matched_turn: Option<String>,
+    },
+}
+
+/// Decide what one page of `thread/items/list` means for the lookup.
+///
+/// Pure: the decision reads only the page JSON, the request key, the turn
+/// matched so far and the cursors already seen.
+pub(super) fn decide_page(
+    page: &Value,
+    key: &str,
+    matched_turn: Option<&str>,
+    seen_cursors: &HashSet<String>,
+) -> PageDecision {
+    let Some(rows) = page.get("data").and_then(Value::as_array) else {
+        return PageDecision::Invalid("missing data array".into());
+    };
+    let mut matched = matched_turn.map(str::to_owned);
+    for row in rows {
+        let Some(item) = row.get("item") else {
+            return PageDecision::Invalid("item row omitted item".into());
+        };
+        if item.get("type").and_then(Value::as_str) != Some("userMessage")
+            || item.get("clientId").and_then(Value::as_str) != Some(key)
+        {
+            continue;
+        }
+        let Some(turn_id) = row
+            .get("turnId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        else {
+            return PageDecision::Invalid("matching user message omitted turnId".into());
+        };
+        if matched.as_ref().is_some_and(|prior| prior.as_str() != turn_id) {
+            return PageDecision::Ambiguous;
+        }
+        matched = Some(turn_id.to_owned());
+    }
+    match page
+        .get("nextCursor")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+    {
+        None => match matched {
+            Some(native_id) => PageDecision::Found(native_id),
+            None => PageDecision::NotFound,
+        },
+        Some(next) if seen_cursors.contains(next) => {
+            PageDecision::Invalid("repeated pagination cursor".into())
+        }
+        Some(next) => PageDecision::Continue {
+            cursor: next.to_owned(),
+            matched_turn: matched,
+        },
+    }
+}
+
+/// The transient native answer that the lookup retries before giving up.
+pub(super) fn is_transient_lookup_error(error: &RpcError) -> bool {
+    match error {
+        RpcError::Remote { code: Some(-32601), message } => {
+            message == "thread/items/list is not supported yet"
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests;
