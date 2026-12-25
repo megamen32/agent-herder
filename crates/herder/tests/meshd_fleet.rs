@@ -29,6 +29,8 @@ const STRANGER: &str = "d6b8e2f65cf7dda61861ba1a2f18bbc7622727bd2208e5f6db0c968b
 struct FakeMeshd {
     caller: &'static str,
     peers: BTreeMap<String, PathBuf>,
+    /// How long the next replies travel back; later ones arrive at once.
+    trips: Mutex<Vec<Duration>>,
 }
 
 async fn http(stream: &mut UnixStream, status: &str, value: Value) {
@@ -90,7 +92,13 @@ impl FakeMeshd {
                     let peer = request["peer"].as_str().ok_or("peer")?;
                     let path = this.peers.get(peer).ok_or("unknown peer")?;
                     if request["service"] != "herder" { return Err("unknown service".into()); }
-                    let reply = tokio::time::timeout(Duration::from_secs(3), forward(path, this.caller, &request)).await.map_err(|_| "deadline")??;
+                    let trip = this.trips.lock().unwrap().pop().unwrap_or_default();
+                    let exchange = async {
+                        let reply = forward(path, this.caller, &request).await;
+                        tokio::time::sleep(trip).await;
+                        reply
+                    };
+                    let reply = tokio::time::timeout(Duration::from_secs(3), exchange).await.map_err(|_| "deadline")??;
                     Ok::<_, Box<dyn std::error::Error + Send + Sync>>(serde_json::from_slice::<Value>(&reply)?)
                 }.await;
                 match result {
@@ -106,6 +114,10 @@ type Calls = Arc<Mutex<Vec<(String, Value)>>>;
 
 /// Starts the remote herder service and the caller's meshd in a fresh tempdir.
 async fn fleet(allowed: &[&str], delay: Duration) -> (tempfile::TempDir, MeshdClient, Calls) {
+    fleet_over(allowed, delay, vec![]).await
+}
+
+async fn fleet_over(allowed: &[&str], delay: Duration, trips: Vec<Duration>) -> (tempfile::TempDir, MeshdClient, Calls) {
     let dir = tempfile::tempdir().unwrap();
     let service_path = dir.path().join("herder.sock");
     let core_path = dir.path().join("core.sock");
@@ -127,7 +139,7 @@ async fn fleet(allowed: &[&str], delay: Duration) -> (tempfile::TempDir, MeshdCl
     tokio::spawn(service::serve(service::bind(&service_path).unwrap(), allowed, dispatch));
     // SILENT is a roster member whose meshd has no `herder` service.
     let silent = dir.path().join("absent-herder.sock");
-    let meshd = FakeMeshd { caller: CALLER, peers: BTreeMap::from([(REMOTE.to_string(), service_path), (SILENT.to_string(), silent)]) };
+    let meshd = FakeMeshd { caller: CALLER, peers: BTreeMap::from([(REMOTE.to_string(), service_path), (SILENT.to_string(), silent)]), trips: Mutex::new(trips) };
     tokio::spawn(meshd.serve(UnixListener::bind(&core_path).unwrap()));
     (dir, MeshdClient::new(core_path), calls)
 }
@@ -176,8 +188,20 @@ async fn a_missing_daemon_is_reported_before_dispatch() {
 async fn a_slow_owner_answers_with_a_deadline_inside_meshd_three_seconds() {
     let (_dir, client, _) = fleet(&[], Duration::from_secs(4)).await;
     let started = std::time::Instant::now();
-    assert_eq!(client.call(REMOTE, "session_list", &json!({})).await, Err(MeshdFailure::Refused("fleet_read_deadline")));
+    assert_eq!(client.call(REMOTE, "discover_instances", &json!({})).await, Err(MeshdFailure::Refused("fleet_read_deadline")));
     assert!(started.elapsed() < Duration::from_secs(3));
+}
+
+/// Live between server-88 and server-100: with a second of delay on the link the
+/// word that a read is still running came after meshd had given up, and all chats
+/// of that instance vanished from the other machine.
+#[tokio::test]
+async fn a_slow_read_survives_a_link_that_loses_the_word_that_it_runs() {
+    let late = Duration::from_secs(1);
+    let (_dir, client, calls) = fleet_over(&[], Duration::from_secs(4), vec![late, late]).await;
+    let reply = client.call(REMOTE, "session_list", &json!({})).await;
+    assert_eq!(reply.map(|reply| reply["sessions"][0]["id"].clone()), Ok(json!("s1")));
+    assert_eq!(calls.lock().unwrap().len(), 1, "the same read is asked about, not started again");
 }
 
 #[tokio::test]
