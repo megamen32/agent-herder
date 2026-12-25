@@ -52,7 +52,7 @@ completion hook for that exact session.
 
 `/goal <text>` starts a supervised run toward that text; the text may take several lines. The leader reviews every
 finished answer and either accepts the result, sends the executor what is missing, or pauses the run. `/goal off`
-stops it, and another `/goal <text>` replaces it. A session a human stopped ends its run within a minute, without a callback. `/autopilot` still works: there the goal is derived from the chat.
+stops it, and another `/goal <text>` replaces it. A session a human stopped ends its run within a minute, without a callback. `/autopilot` still works: there the goal is derived from the chat. Text after either command may begin on its line and take several lines.
 Sessions that existed before are never picked up, only a command sent after the feature was switched on starts a run.
 If the provider refuses the first turn (no login, quota, an outage), the callback thread hears it once, within a minute, with the reason.
 The goal is kept: its run begins with the first answer in that session. A turn a human broke off is not reported. Only OpenCode names such a failure so far.

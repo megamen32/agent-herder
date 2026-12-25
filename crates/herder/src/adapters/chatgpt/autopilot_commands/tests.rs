@@ -92,8 +92,25 @@ fn command_word_alone_on_its_first_line_starts_with_the_task_below() {
             "{text:?}"
         );
     }
-    // A hint on the command line stays one line only, and a command that is not on the first line stays ignored.
-    assert!(detect(&[user("a", "/autopilot fix\nmore")], Some(""), &HashSet::new()).1.is_empty());
+    assert!(detect(&[user("a", "/autopilotoff\nx")], Some(""), &HashSet::new()).1.is_empty());
+}
+#[test]
+fn text_that_begins_on_the_command_line_may_take_several_lines() {
+    // Only a bare `off` turns the autopilot off: a task that begins with that word is a task.
+    for (text, hint) in [
+        ("/autopilot fix\nmore", "fix\nmore"),
+        ("/autopilot fix\r\n\r\nmore\n", "fix\r\n\r\nmore"),
+        ("/autopilot off\nthe alarm", "off\nthe alarm"),
+    ] {
+        assert_eq!(
+            detect(&[user("a", text)], Some(""), &HashSet::new()).1,
+            vec![command("a", Command::Start(Some(hint.into())))],
+            "{text:?}"
+        );
+    }
+}
+#[test]
+fn a_longer_word_is_not_the_command() {
     assert!(detect(&[user("a", "/autopilotoff\nx")], Some(""), &HashSet::new()).1.is_empty());
 }
 #[test]
