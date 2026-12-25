@@ -43,3 +43,26 @@ PY
 Состояние по каждому instance пишется в `<PATH>.status.json`. Подробности:
 [docs/external-adapter-protocol.md](../../docs/external-adapter-protocol.md),
 раздел «Updating an adapter without restarting herder».
+
+### Команды
+
+Обновить, добавить или вернуть адаптер на работающем сервисе. Без `--apply`
+печатается только план:
+
+```sh
+python3 deploy/fleet/adapter_refresh.py update --runner /abs/<sha>/herder_native_stdio SHA256 [--instance NAME] --apply
+python3 deploy/fleet/adapter_refresh.py add --profile /abs/profile.json --apply
+python3 deploy/fleet/adapter_refresh.py rollback --to /abs/owners.json.<UTC>.bak --apply
+```
+
+`update` без `--instance` берёт все раннеры того же имени, которые сервис может
+заменить на ходу. Команда ждёт, пока сервис сообщит `current` и новый процесс
+окажется с нужным SHA-256, и проверяет, что PID сервиса не изменился. При ошибке
+или по сроку она сама возвращает прежний список. Ход, который уже идёт,
+заканчивается на старом раннере, поэтому ожидание может занять минуты.
+
+Флаг вводится один раз обычным выкатом с перезапуском:
+`rollout-rust-http.py ... --owner-profile-list /abs/owners.json`. Файла может ещё
+не быть, тогда создаётся пустой список. Следующие выкаты флаг сохраняют. Выкат с
+`--chatgpt-runner` убирает обновлённые им instance из списка, иначе список вернул бы
+старый раннер, и оставляет копию прежнего списка рядом.

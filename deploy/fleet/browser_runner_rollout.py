@@ -6,6 +6,8 @@ from pathlib import Path
 import stat
 import sys
 
+import owner_list
+
 KINDS = {'chatgpt-maha': 'chatgpt', 'chatgpt-pro100': 'chatgpt', 'chatgpt-maha-srv': 'chatgpt',
          'chatgpt-pro100-srv': 'chatgpt', 'deepseek-maha-srv': 'deepseek'}
 NAMES = set(KINDS)
@@ -158,12 +160,37 @@ def stage(paths, runner, previous_hash, new_hash, backup, pid, digest, write, ex
     return [selected[p] or p for p in paths], {json.loads(data)['owner']['instance']: (str(runner), new_hash) for data in changes.values()}
 
 
-def prepare(args, launch, backup, pid, digest, write):
+def live_tokens(pid):
+    return [os.fsdecode(item) for item in Path(f'/proc/{pid}/cmdline').read_bytes().split(b'\0') if item]
+
+
+def prepare(args, launch, backup, pid, digest, write, tokens=None):
+    """Plan a ChatGPT runner promotion over the EFFECTIVE profiles (arguments merged with the owner list).
+
+    Returns (command-line profiles, expected runners, list change). The list change is (path, old bytes or
+    None when absent, new bytes); it drops the promoted instances, so the list cannot bring the old runner back.
+    """
     runner, old, new = args.chatgpt_runner
-    cmd = Path(f'/proc/{pid}/cmdline').read_bytes().split(b'\0')
-    live = [os.fsdecode(cmd[i + 1]) for i, v in enumerate(cmd) if v == b'--trusted-owner-profile']
+    tokens = live_tokens(pid) if tokens is None else tokens
+    live = [tokens[i + 1] for i, v in enumerate(tokens[:-1]) if v == '--trusted-owner-profile']
+    requested, _ = owner_list.list_path_for(owner_list.flag_value(tokens), getattr(args, 'owner_profile_list', None))
     if (launch['profiles'] != live or launch['process_config'] or args.port != launch['port']
             or args.public_origin not in (None, launch['public_origin'])
-            or (str(args.auth_config) if args.auth_config else None) != launch['auth_config']):
+            or (str(args.auth_config) if args.auth_config else None) != launch['auth_config']
+            or owner_list.flag_value(tokens) != launch['owner_list']):
         raise ValueError('live profile selection or HTTP settings differ from requested launch')
-    return stage(list(map(Path, live)), Path(runner), old, new, backup, pid, digest, write, args.expect_missing)
+    current = owner_list.read_optional(Path(requested)) if requested else None
+    listed = owner_list.parse_list(current) if current is not None else []
+    instance_of = {}
+    for path in dict.fromkeys(live + listed):
+        trusted(Path(path), private=True)
+        instance_of[path] = json.loads(Path(path).read_bytes())['owner']['instance']
+    effective = owner_list.merge(live, listed, instance_of)
+    selected, expected = stage(list(map(Path, effective)), Path(runner), old, new, backup, pid, digest,
+                               write, args.expect_missing)
+    targets = {instance_of[p]: str(n) for p, n in zip(effective, selected) if str(n) != p}
+    remaining = owner_list.without_instances(listed, instance_of, set(targets))
+    change = None
+    if requested and (current is None or remaining != listed):
+        change = (Path(requested), current, owner_list.render_list(remaining))
+    return owner_list.compose_args(live, instance_of, targets), expected, change
