@@ -4,9 +4,9 @@
 
 Порядок по пользовательскому эффекту и безопасности; подробные пункты ниже остаются источником требований. Активные исполнители продолжают свою работу; эта очередь не назначает дублирующих задач.
 
-1. **Безопасность ввода и восстановления:** неизвестный receipt принятого ask — сверять свой промпт в новом окне сообщений, не повторять неизвестный эффект; не перезагружать вкладку с вложением без текста; не считать оборванный поток завершённым только по событию сокета.
+1. **Безопасность ввода и восстановления:** неизвестный receipt принятого ask — сверять свой промпт в новом окне сообщений, не повторять неизвестный эффект; не считать оборванный поток завершённым только по событию сокета.
 2. **Доступность интерфейса и доставки:** разбивать реальные `unavailable` операции веб-UI на отдельные проверяемые вертикальные срезы; проверять, что доказанный отказ до отправки не становится `outcome_unknown`; исправить несовместимый paired-выкат ChatGPT runner.
-3. **Задержки и ресурсы:** остаток watchdog/read census, callback scan и парковки старых чатов; чтение холодных вкладок и очистка сирот; наблюдаемость ожидания общего ресурса.
+3. **Задержки и ресурсы:** остаток watchdog/read census и парковки старых чатов; чтение холодных вкладок и очистка сирот; наблюдаемость ожидания общего ресурса.
 4. **Паритет и целостность:** старые unknown-черновики без текста — безопасное закрытие; оставшиеся ZCode/Hermes/Qoder AHAP-границы, разрешённые живые приёмки, внешние источники unfinished work; документированный остаток legacy TS.
 5. **Операционная приёмка и отложенные решения:** установленные проверки, quota/reset-провайдеры, миграция storage при подтверждённом триггере, архитектурные рефакторинги и будущие даты. Не считать fixture/merged PR доказательством живой приёмки.
 
@@ -52,7 +52,6 @@
 
 - Proposed (ChatGPT browser runner, rest after the 24.12 live work): (2) The stall watchdog does not read the page script's ring: a person writing into an old chat (no send of ours) or a tab appearing wakes the session only at its next `due` (at most 30 min for chats last sent to a day ago, #1026); wake it from the ring. (3) `held` (human stop) is still checked after the chat read (it needs the write gate, whose wait counts as a fail-open miss): count the gate miss separately and move the check before the read. (4) The read census (#1016) logs only reads that pass `owner_reads`; the reads of the stall watchdog and the callback scan go through the core's own AHAP adapter and are not counted there. (5) A stale uncertain draft (no chat, record unchanged for a day) answers `draft_stale` with a five minute retry (#1012/#1017); a terminal `failed` draft state would end the polling for good. (6) Read tabs (`readtab:N` in `tabs-*.json`: 9 on maha, 8 on pro100) are kept as the reading cache; a cleanup at runner start needs a rule for how long an unused one stays. (7) Our own implicit leases: the bridge hands a call without `leaseId` a lease of the caller's client id (6 h before 0.8.5, 5 min after); no runner path does that, but another client under the same id does: find who.
 
-- Proposed: the parent-callback scan walks all registered children (630 on server-100, 24.12) and one pass took 28.5 s (`parent callback scan: children=630 thread_reads=25 elapsed_ms=28546`; usual passes 65–805 ms with 0–25 thread reads). It did not hold the delivery queue in the live check, but a pass that long can delay callbacks behind it: bound the scan (children with a pending callback only, thread reads per pass capped, long reads off the pass).
 - Proposed: the stall watchdog's remaining reads of old chats: sessions with `continuation` on are looked at every `auto_continue::POLL` ramp, and the fail-open step resets `failures`, so a chat with no mounted tab is read again about once a minute. Park it after N misses like `park::park_until` does for sessions the watchdog can do nothing for.
 
 - [x] Auto-continue: после явного финала («ГОТОВО», «Готово.», pull request link, см. `DONE` в `domain/auto_continue.rs`) сторож иногда шлёт ещё одно «продолжай» (живая проверка на maha-srv). Вероятная причина: слепой путь `domain/unobserved.rs::decide` (`snapshot_unobserved_continue`) не знает, что последний прочитанный ответ уже финальный, потому что решает только по `skips/status/actionable/blind_secs/continued`. Исправление: запомнить в состоянии сессии факт «последний наблюдавшийся ответ финальный» (флаг рядом с `blind_since`, файл `domain/auto_continue.rs` сейчас ровно на пределе, поэтому сначала вынести часть History в отдельный модуль), передавать его в `decide` и возвращать `Wait`; fail open: без наблюдавшегося финала поведение прежнее. TDD: интеграционный сценарий в `tests/canonical_waits/auto_continue.rs` («финальный ответ, затем слепое окно → не продолжать») и строки таблицы в `unobserved.rs`. (PR #732)
@@ -62,7 +61,6 @@
 
 - [ ] При переносе TS launcher передать в Rust launcher реальные capabilities из initialize адаптеров.
 
-- [ ] Review the existing npm dependency audit findings reported by `npm ci` (5 moderate, 11 high, 2 critical) and update affected dependencies after assessing impact.
 
 - [ ] Перенести AHAP-раннеры на Rust: припаркованные изменения TypeScript не проходят архитектурный запрет на новые и увеличенные файлы в `src/`; сохранить обработку событий и отсутствие повторов мутаций.
 - [ ] Перенести чтение реестра Notice Place v1 на Rust: листинг в `src/automation/v1-noticeplace-runtime.ts` увеличен (+16 строк, `f7b29c3d`) для постраничного чтения и не проходит архитектурный запрет на рост `.ts` в `src/`; сохранить отказ при неполном списке, единственную точную привязку сессии и только читающие вызовы.
@@ -88,10 +86,8 @@
 
 - [ ] Если общий лимит остановки истёк во время очистки lease, отличать аварийный выход от штатного и показывать, какие журналы остались в `PanelActive`. Проверить на нескольких привязках с зависшей очисткой одной из них.
 - [ ] Обеспечить откат на бинарник до исправления: он сам не восстанавливает `PanelActive`. Перед его запуском сверить осиротевшие записи совместимой версией под эксклюзивной блокировкой и проверить переход в `Stopped`. В тесте подтвердить запуск старой версии после аварийного выхода и сохранность lease живого владельца.
-- [ ] Review the existing dependency vulnerabilities reported by `npm ci` (5 moderate, 11 high, 2 critical); assess applicability before updating dependencies.
 
 - [x] Remove existing unused-code warnings in browser tab selection and workflow startup reported by `cargo check --bins`.
-- [ ] Review npm audit findings reported by `npm ci`: 18 vulnerabilities, including 11 high and 2 critical; assess applicability and update affected dependencies separately.
 - [ ] **2026-12-12 Нарезка файлов больше 600 строк** (текущий лимит в `AGENTS.md`). Начинать только после завершения разбора всех открытых PR и веток, чтобы не плодить конфликты. Один файл или связка за PR, без смены поведения, поведение сначала фиксируется тестом; рутину делает исполнитель Luna/Terra. Первый кандидат: `crates/herder/src/workflows.rs`. Список кандидатов в описании PR #306.
 - [ ] 2026-11-24 Двухэтапные ответы между сессиями: по умолчанию ранний реальный текст и итоговый ответ; `expect_reply=false` отключает оба и напоминания. При отсутствии итога существующий хук напоминает получателю ответить и подсказывает точный способ. Только текст assistant, с корреляцией и дедупликацией через существующие delivery/reply_to; без циклов ответа и второго планировщика. Поручение владельца 10.11.2026, план `20261107-herder-v1-core`, `SESSIONREPLIES13`.
 - [ ] **2027-01-16 Связь последнего редактирования файла с сессией.** Добавить read-only просмотр того, кто последним изменил файл в рамках Agent Herder: путь, время, session/harness/host identity, change provenance и источник уверенности должны связываться с фактическим file event или commit, а не угадываться по имени агента. Предусмотреть запрос «кто последний редактировал файл?» и переход к связанной сессии/её receipt. Это будущая roadmap-задача; в текущем цикле реализация, схема хранения и runtime hooks не меняются.
@@ -105,9 +101,8 @@
 
 - [ ] Stop должен различать «ход завершён» и «прерывание не отправлено» (`native_interrupt not_sent`) — оставшееся изменение протокола. Обработка ответа в workflow уже принимает `hold:active` + `not_attempted_no_known_handoff` и оставляет `required_or_reconcile` в `Cancelling`; это покрывают `cancellation_finishes_when_hold_preceded_every_handoff` и `cancellation_waits_when_active_turn_stop_is_unconfirmed`.
 - [ ] Гонка create (`recover_only`) против cancel: in-flight create после Missing; доставлять admission или Cancel детерминированно.
-- [ ] Resume отменённого DeepSeek-рана: сохранять и сверять Started-dispatch, включая keys, по которым нет результата в журнале.
-- [ ] Незавершённый dispatch не должен переноситься на изменённый позиционный вызов; Latest должен сравнивать скомпилированный источник со `snapshot["source"]`, а не всегда ставить `source_changed=true`.
-- [ ] Имя шага должно быть ОДНИМ закодированным сегментом ключа (та же кодировка в rerun-фильтре); именованный колбэк, переданный в `step()`, проверять через TS checker.
+- [ ] Незавершённый dispatch не должен переноситься на изменённый позиционный вызов.
+- [ ] Имя шага должно быть ОДНИМ закодированным сегментом ключа (та же кодировка в rerun-фильтре).
 - [ ] Явный rerun DeepSeek: новая генерация в именах сессий и delivery-ключах; уже принятые операции сохраняют старые ключи `{id}:{key}` и имя сессии без `g0`.
 - [ ] `resume_intent` очищать только при сохранении следующего снапшота, а не на Running; reopen возвращает acceptance ЭТОГО плана (`workflow_run_changed` — проигравшему).
 - [ ] `step()`: различать `undefined` и `null`; большой артефакт писать в новый файл, затем переключать дескриптор; список артефактов брать только из метаданных движка.
@@ -193,7 +188,6 @@
 - [x] Smoke без нативного сервера: отказ записи при владельце журнала не Rust; удержанная сессия отказана до native, свободная доходит до авторизованного WebSocket фейкового сервера (`tests/zcode_ahap_writer_stdio.rs`). Фейк не шлёт host hello, поэтому отправка до ответа не доходит. Живой путь `sendMessage` на dev-инстансе не проверен.
 - [ ] Живая приёмка не пройдена: follow-up PR (review-fixes для #855, #862, #864) проверен юнит-тестами и `cargo check --bins`, но не на dev-инстансе ZCode. Приёмка выполняется отдельно через тред выкатки. Не объявлять ZCode writer готовым до неё.
 - [x] Follow-up ревью #855/#862/#864: буферизация кадров слушателей во время RPC (`connection/frames.rs`), регистрация новых сессий до native-отправки (`Registrar`, дедуп по id), повторная проверка gate после resume в `send_sync`, пустой `images: []` нормализуется, `AHAP_ZCODE_CREATE_MODEL` и не-каталог `state_dir` отключают запись. Решения вынесены в чистые функции `write_route::plan` и `write_route::settle`.
-- [ ] `TurnFailed` после принятия теряется в клиенте (`admitted: true, nonRetryable: true` в `error.data`, сейчас без квитанции). Writer отвечает в `write_serve.rs::sync_reply`. Клиент `adapters/ahap.rs` (~278–300) сводит ответ к `AhapError::Remote`, `ahap_opencode/receipts.rs::transport_failure` (~113–133) отдаёт `OutcomeUnknown { receipt: None }` с общим текстом: причина отказа хода и принятие не доходят до вызывающего. Нужно: вариант `AhapError` с причиной (классификация чистой функцией, тест), ветка в `adapters/ahap/read_failure.rs`, `nativeInputMessageId` в ответе Writer, цель в `handoff.rs` для `NativeReceipt`. Не сделано в PR #987: правка общего клиента AHAP и обработки ответа, которую используют все адаптеры с `admitted`/`nonRetryable`; поведение других адаптеров менять без отдельного решения нельзя.
 
 # ZCode AHAP: остатки PR-G (холодный handoff `sendHerderQueuedMessage`)
 
@@ -242,14 +236,10 @@ TS-адаптер `ZcodeAdapter` и раннер `src/ahap-zcode-runner.ts` уд
 - [ ] Rust уже отдаёт сверх TS: `cancelTurn`, `getMessageAdmission`, `listActiveSessions`, `getPermissionState`, `respondPermission`, `setPermissions`, `subscribeEvents`, `pollEvents`. Из перечня выше они не нужны.
 - [x] Паритет по объявленному TS-раннеру (`crates/herder/tests/zcode_ts_parity.rs`): режимы доставки `queue, sync, steer`, `quotaWait`, ответы `-32602` на неверную форму отправки и создания. Закрыто в #1000. `quotaWait` вживую не проверен.
 - [ ] `deliver_message` теряет причину доказанного отказа (`safe_refusal_reason` пропускает только список известных строк); для создания причина уже видна (#997).
-- [ ] Общий AHAP-клиент превращает принятый, но упавший ход (`TurnFailed`) в неизвестный исход: признак приёма и причина теряются.
 - [ ] `AHAP_ZCODE_TRANSPORT=custom-stdio` в Rust не портирован (`ahap_config.rs` отвергает); TS поддерживал его через `AHAP_ZCODE_SERVER_NODE/ENTRY`. Проверить, что прод на `official-server`.
 - [ ] `tests/native/zcode_candidate_local.py` (через `candidate_release_gate`) поднимает старый TS-сервер `dist/index.js`, исходника которого (`src/index.ts`) на main уже нет: перевести гейт на Rust-кандидат или удалить вместе с `build-release-candidate.py`. `process_lease_canary.py` ждёт от профиля zcode `ahap_script`, а Rust-профиль запускает адаптер напрямую. Проба проекта (`saveProject`) уже на Python: `zcode_host_client.py`.
-- [ ] Мёртвый TS (только компиляция, без рантайм-пути от точек входа веб-UI, скриптов, пакетов, deploy): ~90 файлов `src/`, список получен статическим обходом импортов. Включая `src/herder-jobs.ts` (только тесты и типы; ZCode-часть удалена в этом PR), `src/human-stop-store.ts` (формат читает Rust), `src/session-delivery-response.ts`, `src/mesh/*`, `src/autopilot/*`, `src/resume/*`. Удалять отдельными PR после проверки.
 
 # ChatGPT: конец хода без текста ответа (2026-12-24)
-- «Страница спокойна» (`page/network.rs::calm`) смотрит на текст в поле ввода, но не на выбранный файл без текста:
-  перезагрузка вкладки его сбросит. Проверки вложений уже есть в `chatgpt/foreign-draft.js` (CodeRabbit к #1037).
 - Если сокет страницы назвал конец хода (`turn_complete`), а поток оборван посередине, herder считает ход законченным и не перечитывает страницу (`stuck_turn::settle` смотрит только `running` и `ended_guess`). Для запроса, упавшего целиком, это уже закрыто пометкой `uncertain`.
 
 # Каналы обновления (2026-12-24)

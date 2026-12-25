@@ -225,10 +225,7 @@ impl BoundedNativeHandoff for AhapOpenCode {
                 .map_err(|_| SubmitError::DefinitelyNotSent {
                     reason: "AHAP pre-admission snapshot unavailable".into(),
                 })?;
-        let checked = crate::domain::adapter::decide_send(
-            &snapshot,
-            &crate::domain::adapter::SendCommand { mode: plan.mode },
-        )
+        let checked = crate::domain::adapter::recheck_send(&snapshot, plan.mode)
         .map_err(|_| SubmitError::DefinitelyNotSent {
             reason: "AHAP mode, activity or stop guard rejected delivery".into(),
         })?;

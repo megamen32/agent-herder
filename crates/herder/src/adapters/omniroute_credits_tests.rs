@@ -265,3 +265,142 @@ fn insufficient_balance_is_not_cleared_by_key_only_result_but_live_balance_can_r
         assert_eq!(result["windows"][0]["best_backend_id"], expected_pick);
     }
 }
+
+#[test]
+fn recovered_balance_restores_windows_missing_from_the_router_pool() {
+    use crate::application::plan_accounts::{Account, Snapshot, summarize};
+    use crate::application::router_quota::backend_id;
+
+    let now = chrono::DateTime::parse_from_rfc3339("2026-12-25T00:00:00Z")
+        .unwrap()
+        .timestamp_millis();
+    let recovered_id = backend_id("omni", "recovered");
+    let other_id = backend_id("omni", "other");
+    let recovered_snapshot = Snapshot {
+        connection_id: "recovered".to_owned(),
+        window_key: "daily".to_owned(),
+        remaining_percent: Some(90.0),
+        exhausted: false,
+        next_reset_at: Some("2026-12-25T12:00:00Z".to_owned()),
+        created_at: "2026-12-25T00:00:00Z".to_owned(),
+    };
+
+    for another_account in [false, true] {
+        let mut accounts = vec![Account {
+            id: "recovered".to_owned(),
+            status: Some("insufficient_balance".to_owned()),
+        }];
+        let mut snapshots = vec![recovered_snapshot.clone()];
+        if another_account {
+            accounts.push(Account {
+                id: "other".to_owned(),
+                status: None,
+            });
+            snapshots.push(Snapshot {
+                connection_id: "other".to_owned(),
+                window_key: "weekly".to_owned(),
+                remaining_percent: Some(40.0),
+                next_reset_at: None,
+                ..recovered_snapshot.clone()
+            });
+        }
+        let pool = summarize("openrouter", &accounts, &snapshots, now).unwrap();
+        assert!(
+            pool["windows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|w| w["window"] != "daily")
+        );
+        assert_eq!(pool["accounts"][0]["windows"][0]["window"], "daily");
+
+        // Same data flow as quota_providers::all: the direct reading retains
+        // only the router's summarized windows and per-account facts.
+        let mut direct = json!({"state":"reported"});
+        direct["accounts"] = pool["accounts"].clone();
+        direct["windows"] = pool["windows"].clone();
+
+        // Exercise the actual provider parser and per-account merge; cent
+        // rounding, key-only reads and missing cap evidence cannot prove a
+        // key is exhausted. A confirmed cap with zero raw remaining can.
+        for (balance, key, authoritative) in [
+            (
+                None,
+                Some(json!({"data":{"limit":10,"limit_remaining":5}})),
+                false,
+            ),
+            (Some(0.0), None, false),
+            (Some(12.0), None, true),
+            (
+                Some(12.0),
+                Some(json!({"data":{"limit":10,"limit_remaining":0}})),
+                false,
+            ),
+            (
+                Some(12.0),
+                Some(json!({"data":{"limit":10,"limit_remaining":0.004}})),
+                true,
+            ),
+            (
+                Some(12.0),
+                Some(json!({"data":{"limit":10,"limit_remaining":null}})),
+                true,
+            ),
+            (
+                Some(12.0),
+                Some(json!({"data":{"limit":null,"limit_remaining":0}})),
+                true,
+            ),
+        ] {
+            let credits =
+                balance.map(|left| json!({"data":{"total_credits":12.0,"total_usage":12.0-left}}));
+            let provider =
+                crate::adapters::openrouter_credits::parse(credits.as_ref(), key.as_ref());
+            let mut live = vec![merge_direct(
+                parse_usage("recovered", &Value::Null),
+                &provider,
+            )];
+            if another_account {
+                live.push(json!({"backend_id":other_id,"state":"reported"}));
+            }
+            let result = merge(
+                direct.clone(),
+                Some(AccountRead {
+                    accounts: live,
+                    partial: false,
+                }),
+            );
+            let daily = result["windows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|w| w["window"] == "daily");
+            if authoritative {
+                let daily = daily
+                    .expect("positive authoritative balance restores the missing daily window");
+                assert_eq!(daily["accounts"], 1);
+                assert_eq!(daily["partial"], another_account);
+                assert_eq!(daily["remaining_sum_percent"], 90.0);
+                assert_eq!(daily["used_percent"], 10.0);
+                assert_eq!(daily["reset_at"], now / 1000 + 12 * 3600);
+                assert_eq!(daily["exhausted_accounts"], 0);
+                assert_eq!(daily["best_backend_id"], recovered_id);
+            } else {
+                assert!(
+                    daily.is_none(),
+                    "key-only, exhausted balance, or confirmed exhausted key cap cannot recover the window"
+                );
+            }
+            if another_account {
+                let weekly = result["windows"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|w| w["window"] == "weekly")
+                    .unwrap();
+                assert_eq!(weekly["remaining_sum_percent"], 40.0);
+                assert_eq!(weekly["best_backend_id"], other_id);
+            }
+        }
+    }
+}
