@@ -48,7 +48,7 @@ impl Entry {
     pub(super) fn view(&self, position: usize, now: u64) -> Value {
         json!({"session_id": self.session_id, "queue_id": self.queue_id, "position": position,
             "ahead": position, "ttl": self.ttl, "expires_at": self.expiry(), "heartbeat_at": self.heartbeat_at,
-            "notification_pending": self.retry_at.is_some() && self.attempts < 3, "notification_attempts":self.attempts, "age_seconds": now.saturating_sub(self.granted_at.unwrap_or(self.enqueued_at)),
+            "notification_pending": self.retry_at.is_some(), "notification_attempts":self.attempts, "age_seconds": now.saturating_sub(self.granted_at.unwrap_or(self.enqueued_at)),
             "holder_info": self.info})
     }
 }
@@ -171,9 +171,8 @@ impl Queue {
                 if let Some(e) = &mut self.holder
                     && e.queue_id == id
                     && e.retry_at.is_some_and(|t| t <= now)
-                    && e.attempts < 3
                 {
-                    e.attempts += 1;
+                    e.attempts = e.attempts.saturating_add(1);
                     e.retry_at = Some(now.saturating_add(30));
                     return json!({"grant":e});
                 }

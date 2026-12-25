@@ -60,6 +60,11 @@ pub fn notice(topic: &str, wake: &Wake, link: &str, code: &str) -> Notice {
     let (full, named): (Vec<&Post>, Vec<&Post>) =
         wake.letters.iter().partition(|post| given.contains(&post.seq));
     let mut parts = vec![format!("Mail in herder (пастух), topic {topic}, for {}:", wake.member)];
+    parts.extend(wake.roles.iter().map(|role| format!("You get this as the {role} of {topic}.")));
+    parts.extend(wake.lapsed.iter().map(|role| format!(
+        "Your term as {role} of {topic} is over and nobody has taken the place. If you still do this work, \
+just answer here and the place is yours again; if not, leave the letter, it waits for the next one."
+    )));
     parts.extend(full.iter().map(|post| format!("{}\n{}", heading(post), quoted(&post.text))));
     let page = format!("{link}?me={}&t={}", encode(&wake.member), wake.up_to);
     if !named.is_empty() {
@@ -88,8 +93,20 @@ mod tests {
 
     fn shown(letters: Vec<Post>) -> Notice {
         let up_to = letters.last().unwrap().seq;
-        let wake = Wake { member: "b+1".into(), session: "s".into(), up_to, letters };
+        let wake = Wake { member: "b+1".into(), session: "s".into(), up_to, letters, lapsed: vec![], roles: vec![] };
         notice("k3s", &wake, "https://h/t", "c0de")
+    }
+
+    #[test]
+    fn a_role_says_whose_place_the_letter_is_and_a_lapsed_one_says_so() {
+        let mut wake = Wake { member: "b".into(), session: "s".into(), up_to: 1, letters: vec![letter(1, None, "hi".into())], lapsed: vec![], roles: vec![] };
+        let plain = notice("bezhands", &wake, "https://h/t", "c0de").text;
+        assert!(!plain.contains("You get this as"));
+        wake.roles = vec!["coordinator".into()];
+        wake.lapsed = vec!["coordinator".into()];
+        let text = notice("bezhands", &wake, "https://h/t", "c0de").text;
+        assert!(text.contains("You get this as the coordinator of bezhands."), "{text}");
+        assert!(text.contains("Your term as coordinator of bezhands is over and nobody has taken the place."), "{text}");
     }
 
     #[test]

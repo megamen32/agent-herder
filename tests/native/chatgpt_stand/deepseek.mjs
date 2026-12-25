@@ -21,19 +21,24 @@ const envelope = data => ({ code: 0, msg: "", data: { biz_code: 0, biz_msg: "", 
 // ---- the page (runs in Chrome)
 function pageMain(account) {
   localStorage.setItem("__appKit_userInfo", account);
-  const $ = selector => document.querySelector(selector), list = $("main"), box = $("textarea"), send = $("#send");
+  const $ = selector => document.querySelector(selector), list = $("main .ds-virtual-list-visible-items"), box = $("textarea"), send = $("#send");
   const chatId = () => location.pathname.split("/a/chat/s/")[1] ?? null;
   let rows = [], running = null;
   const draw = () => {
     list.replaceChildren(...rows.slice(-3).map(row => {
-      const element = document.createElement("div"); element.className = "ds-message _63c77b1";
+      // As the live page: a row of a virtual list, a question under the negative number of its answer, and under a
+      // finished answer the buttons, "Читать вслух" among them.
+      const user = row.role === "USER", item = document.createElement("div"); item.dataset.virtualListItemKey = user ? -(row.message_id + 1) : row.message_id;
+      const element = document.createElement("div"); element.className = user ? "d29f3d7d ds-message _63c77b1" : "ds-message _63c77b1";
       const text = row.fragments.filter(part => part.type !== "THINK").map(part => part.content).join("");
-      const inner = document.createElement("div"); inner.className = row.role === "USER" ? "fbb737a4" : "ds-markdown ds-assistant-message-main-content";
+      const inner = document.createElement("div"); inner.className = user ? "fbb737a4" : "ds-markdown ds-assistant-message-main-content";
       const code = /^```(\w+)\n([\s\S]*?)\n?(```)?$/.exec(text);
-      if (code) inner.innerHTML = `<div class="md-code-block"><div class="md-code-block-banner"><span>${code[1]}</span><div role="button">Копировать</div><div role="button">Скачать</div></div><pre></pre></div>`;
-      if (code) inner.querySelector("pre").textContent = code[2]; else inner.textContent = text;
+      if (code) inner.innerHTML = `<div class="md-code-block md-code-block-dark"><div class="md-code-block-banner-wrap"><div class="md-code-block-banner md-code-block-banner-lite"><div><div><span class="d813de27">${code[1]}</span></div><div><div role="button" class="ds-button" tabindex="0">Копировать</div><div role="button" class="ds-button" tabindex="0">Скачать</div></div></div></div></div><pre><span></span></pre></div>`;
+      if (code) inner.querySelector("pre span").textContent = code[2]; else inner.textContent = text;
       element.append(inner); element["__reactFiber$fixture"] = { return: { memoizedProps: { messageId: row.message_id } } };
-      return element;
+      item.append(element);
+      if (!user && !(running && row === rows.at(-1))) item.insertAdjacentHTML("beforeend", '<div class="ds-flex"><div role="button" class="ds-button ds-button--icon" tabindex="0"></div><div role="button" class="ds-button ds-button--icon" tabindex="0" aria-label="Читать вслух"></div></div>');
+      return item;
     }));
     // The same button sends and stops; nothing but its picture tells which.
     send.classList.toggle("ds-button--disabled", !running && !box.value.trim());
@@ -90,10 +95,10 @@ function bridgeMain() {
   }), 200);
 }
 const render = () => `<!doctype html><meta charset="utf-8"><title>DeepSeek - В неизвестность</title>
-  <nav>${[...chats.keys()].map(id => `<a href="/a/chat/s/${id}">Чат</a>`).join("")}</nav><main></main>
-  <div class="_77cefa5"><div><textarea placeholder="Сообщение для DeepSeek" rows="2" name="search"></textarea></div>
-  <div><div tabindex="0" aria-pressed="false" class="ds-toggle-button">Глубокое мышление</div>
-  <div role="button" class="ds-button ds-button--icon">+</div><input type="file" multiple style="display:none"><div role="button" id="send" class="ds-button ds-button--primary ds-button--circle">^</div></div></div>
+  <nav>${[...chats.keys()].map(id => `<a href="/a/chat/s/${id}">Чат</a>`).join("")}</nav><main><div class="ds-virtual-list-visible-items"></div><div class="ds-virtual-list-visible-items"></div></main>
+  <div class="_77cefa5"><div class="_24fad49"><div class="ds-scroll-area__gutters"></div><textarea class="ds-scroll-area" placeholder="Сообщение для DeepSeek" rows="2" autocomplete="off" name="search"></textarea><div class="b13855df"></div></div>
+  <div class="ec4f5d61"><div><div tabindex="0" aria-pressed="false" class="ds-toggle-button ds-toggle-button--m"><span>Глубокое мышление</span></div><div tabindex="0" aria-pressed="true" class="ds-toggle-button ds-toggle-button--m ds-toggle-button--selected"><span>Поиск</span></div></div>
+  <div class="bf38813a"><div role="button" tabindex="0" class="ds-button ds-button--iconLabelPrimary ds-button--icon"><div class="ds-button__icon">+</div></div><input type="file" multiple style="display:none"><div><div role="button" id="send" class="ds-button ds-button--primary ds-button--filled ds-button--circle"><div class="ds-button__icon">^</div></div></div></div></div></div>
   <div id="mcp-toolbar"><input type="text" value="https://mcp.bezrabotnyi.com" hidden><button class="mcp-btn">MCP All</button><button class="mcp-btn">MCP Tools</button></div>
   <script>(${pageMain})(${JSON.stringify(ACCOUNT)});(${bridgeMain})()</script>`;
 

@@ -1,3 +1,4 @@
+use super::address::{fold_address, fold_post, fold_read, fold_wake, valid_line};
 use super::goal::{check_goal_line, next_goal};
 use super::memory::{check_memory_line, next_memory};
 use super::task::{check_areas, check_task_line, next_task, task_key};
@@ -61,6 +62,7 @@ pub fn parse_line(line: &str) -> Parsed {
             }
             check_memory_line(memory).is_ok()
         }
+        Entry::Address(line) => valid_line(line),
         Entry::Share { .. } => true,
     };
     if valid {
@@ -109,6 +111,7 @@ fn apply(channel: &mut Channel, entry: Entry) -> bool {
         Entry::Post(mut post) => {
             channel.last_seq += 1;
             post.seq = channel.last_seq;
+            fold_post(channel, &post);
             channel
                 .members
                 .entry(post.from.clone())
@@ -233,13 +236,17 @@ fn apply(channel: &mut Channel, entry: Entry) -> bool {
             slot.at = slot.at.take().or(member.at);
             slot.via = slot.via.take().or(member.via);
         }
+        Entry::Address(line) => fold_address(channel, line),
         Entry::Read { from, up_to, .. } => {
+            fold_read(channel, &from, up_to.min(channel.last_seq));
             let seen = channel.read.entry(from).or_default();
             *seen = (*seen).max(up_to.min(channel.last_seq));
         }
         Entry::Wake {
             from, up_to, at_ms, given, unconfirmed, failed,
         } => {
+            let up_to = up_to.min(channel.last_seq);
+            fold_wake(channel, &from, up_to, at_ms, &given, failed.is_none() && !unconfirmed);
             match failed {
                 Some(why) => channel.refused.insert(from.clone(), why),
                 None => channel.refused.remove(&from),
@@ -247,7 +254,7 @@ fn apply(channel: &mut Channel, entry: Entry) -> bool {
             let sure = given.into_iter().map(|seq| (seq, !unconfirmed));
             channel.given.entry(from.clone()).or_default().extend(sure);
             let woken = channel.woken.entry(from).or_default();
-            *woken = (*woken).max((up_to.min(channel.last_seq), at_ms));
+            *woken = (*woken).max((up_to, at_ms));
         }
         Entry::Share {
             key_hash, revoked, ..

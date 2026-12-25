@@ -1,3 +1,4 @@
+use super::address::{Address, AddressLine};
 use super::goal::{Goal, GoalLine};
 use super::tag::Tag;
 use super::task::{Task, TaskLine};
@@ -36,6 +37,8 @@ pub enum Entry {
     Goal(GoalLine),
     Task(TaskLine),
     Memory(MemoryLine),
+    /// Who holds a role or carries an alias, folded by `address`.
+    Address(AddressLine),
     Read {
         from: String,
         #[serde(rename = "upTo")]
@@ -219,6 +222,8 @@ pub struct Channel {
     pub tasks: BTreeMap<String, Task>,
     /// Project memory by record id.
     pub memory: BTreeMap<String, Memory>,
+    /// Roles and aliases by normal name.
+    pub addresses: BTreeMap<String, Address>,
     #[serde(skip)]
     pub key_hash: Option<String>,
     /// How many times the topic link was revoked; the next key differs.

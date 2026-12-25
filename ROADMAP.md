@@ -170,8 +170,6 @@
 # Остатки ревью PR #493 (квоты по аккаунтам; 2026-12-18)
 
 - [ ] Аккаунт с `credits_exhausted`/`insufficient_balance` не должен попадать в `best_backend_id` и в сводку, но его свежие процентные окна сохранять; `insufficient_balance` не затирать значением `auth` при недоступном live-чтении.
-- [ ] Таймаут второго endpoint (`/credits`) не должен отбрасывать уже полученный ответ `/key`.
-- [ ] `router_quota.rs`: брать `now` после live-запроса (свежесть кэша и сброс окна).
 - [ ] `docs/rust-quota.md`: уточнить гарантию частичной инвентаризации OpenCodex (`inventory_too_large` без `inventory_partial`).
 - [ ] OpenCodex остаётся `stale` из-за `hub_relay_credential_unavailable` (herder не получает relay-доступ); неактуально, пока лимиты opencodex недоступны.
 - [ ] Автопилот: роли аккаунта (`session:…` у summarizer и leader) не переводятся в id чатов в `tick_edge.rs` (у `WorkflowApplication` нет доступа к `SessionRegistry`), поэтому защита «чат — служебная роль» неактивна; сейчас это видно предупреждением `role session(s) not resolved` в каждом ответе тика. Нужно передать путь к хранилищу сессий в `WorkflowApplication` и подставить `resolve` вместо `[None, None]`.
@@ -244,10 +242,8 @@ TS-адаптер `ZcodeAdapter` и раннер `src/ahap-zcode-runner.ts` уд
 - [ ] Общий AHAP-клиент превращает принятый, но упавший ход (`TurnFailed`) в неизвестный исход: признак приёма и причина теряются.
 - [ ] `AHAP_ZCODE_TRANSPORT=custom-stdio` в Rust не портирован (`ahap_config.rs` отвергает); TS поддерживал его через `AHAP_ZCODE_SERVER_NODE/ENTRY`. Проверить, что прод на `official-server`.
 - [ ] `tests/native/zcode_candidate_local.py` (через `candidate_release_gate`) поднимает старый TS-сервер `dist/index.js`, исходника которого (`src/index.ts`) на main уже нет: перевести гейт на Rust-кандидат или удалить вместе с `build-release-candidate.py`. `process_lease_canary.py` ждёт от профиля zcode `ahap_script`, а Rust-профиль запускает адаптер напрямую. Проба проекта (`saveProject`) уже на Python: `zcode_host_client.py`.
-- [ ] ZCode: `discover_models` читает список из старого `config.json`, а создание сверяет модель с живым реестром ZCode (`model-selection.getView`). Брать список из реестра, вместе с уровнями рассуждения.
 - [ ] ZCode: ожидание занятого раннера и сам `createSession` делят один срок AHAP (10 с), поэтому под нагрузкой раннер убивают посреди создания (24.12, исход неизвестен). Журнал теперь отпускается сам, но причину стоит убрать.
 - [ ] AHAP: после гибели раннера его поднимает только чтение, а запись до этого получает `AHAP request not sent` без причины.
-- [ ] `deploy/fleet/build-v1-core.py`: `RUNNERS` ссылается на `ahap-{opencode,browser,codex}-runner.ts`, которых в `src/` нет (уже на main). Сборка без них не проходит. Вне этого PR.
 - [ ] Мёртвый TS (только компиляция, без рантайм-пути от точек входа веб-UI, скриптов, пакетов, deploy): ~90 файлов `src/`, список получен статическим обходом импортов. Включая `src/herder-jobs.ts` (только тесты и типы; ZCode-часть удалена в этом PR), `src/human-stop-store.ts` (формат читает Rust), `src/session-delivery-response.ts`, `src/mesh/*`, `src/autopilot/*`, `src/resume/*`. Удалять отдельными PR после проверки.
 
 # ChatGPT: конец хода без текста ответа (2026-12-24)
@@ -276,7 +272,9 @@ TS-адаптер `ZcodeAdapter` и раннер `src/ahap-zcode-runner.ts` уд
 
 # Free limit resets (2026-12-25, docs/limit-resets.md)
 
-- [ ] Spend a reset earlier when its limit is already exhausted and the natural reset comes after the card expires.
+- [ ] Usage lookup for MiniMax and for OmniRoute's ChatGPT accounts, so that a used-up limit spends their resets too.
+- [ ] Claude: the grants come only from `/api/oauth/usage`, which answered 429 for over an hour on an account with many running CLI sessions. Find another source for them, or read them while the account is quiet.
+- [ ] Claude: spending has not been seen on a real account yet (the December reset was spent by hand).
 - [ ] Banked Codex resets of the ChatGPT accounts that are signed in only in the browser (maha, pro100).
 - [ ] OpenCodex access tokens are read as stored; an expired one is reported as a dead sign-in although OpenCodex could renew it.
 - [ ] MiniMax: renew the MiniMax Code token without a person, and check the answers on a live card.

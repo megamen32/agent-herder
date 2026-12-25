@@ -28,12 +28,17 @@ pub fn code(secret: &str, session: &str) -> String {
 }
 
 /// `id~code` as the notice writes it. Anything else is a plain id.
-fn split(me: &str) -> (&str, Option<&str>) {
+pub(super) fn split(me: &str) -> (&str, Option<&str>) {
     let is_code = |code: &&str| code.len() == CODE_LEN && code.bytes().all(|b| b.is_ascii_hexdigit());
     match me.trim().rsplit_once('~') {
         Some((id, code)) if !id.is_empty() && is_code(&code) => (id, Some(code)),
         _ => (me, None),
     }
+}
+
+/// The plain id in what a notice told its reader to call itself.
+pub fn without_code(me: &str) -> &str {
+    split(me).0
 }
 
 fn session_of(callers: &str, mark: &str) -> Option<String> {
