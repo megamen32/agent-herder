@@ -28,8 +28,20 @@ pub const POLL: Duration = Duration::from_secs(3);
 /// How long a swap waits for a call in flight (a ChatGPT send may take minutes).
 pub const SWAP_PATIENCE: Duration = Duration::from_secs(600);
 
+/// Whether the owner is served through an AHAP runner. A profile may still name a script that
+/// herder does not start, because it serves that harness itself.
+pub fn runs_ahap(owner: &OwnerProfile) -> bool {
+    owner.has_ahap_runner()
+        && !owner.is_extra_harness()
+        && !owner.has_native_codex_binding()
+        && !crate::local_owner::owner_launch::has_native_opencode_binding(owner)
+}
+
 /// The launch of an owner's runner, from its profile. None when it has no runner.
 pub fn launch_of(owner: &OwnerProfile) -> Option<Launch> {
+    if !runs_ahap(owner) {
+        return None;
+    }
     let spec = RunnerSpec {
         harness: owner.kind.clone(),
         node: owner.node.clone(),
@@ -414,3 +426,7 @@ async fn carry_out(
         _ => Outcome::Current,
     }
 }
+
+#[cfg(test)]
+#[path = "run_tests.rs"]
+mod tests;

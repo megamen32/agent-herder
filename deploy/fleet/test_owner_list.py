@@ -324,6 +324,34 @@ class HerderStatusFlow(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "instance_served_by_other_path"):
             refresh.add(self.env(), "unit", duplicate, True, 30, False)
 
+    def linked_profile(self):
+        """An argument profile named through a symlinked directory, as on server-100."""
+        real = self.root / "real"
+        real.mkdir(mode=0o700)
+        self.arg = real / "arg.json"
+        self.arg.write_bytes(profile("b", str(self.old)))
+        self.arg.chmod(0o600)
+        link = self.root / "link"
+        link.symlink_to(real)
+        return link / "arg.json"
+
+    def test_an_argument_profile_behind_a_symlink_does_not_stop_the_update(self):
+        self.arg = self.linked_profile()
+        checked = []
+
+        def trusted(path, private=False):
+            if path.resolve(strict=True) != path:
+                raise ValueError(f"noncanonical path: {path}")
+            checked.append(path)
+
+        with patch.object(refresh.runners, "trusted", trusted):
+            result = refresh.update(self.env(), "unit", self.new, self.new_sha, None, True, 30, False)
+        self.assertEqual(result["state"], "completed")
+        # The file behind the link is still checked, and the new profiles are named without the link.
+        self.assertIn(self.root / "real" / "arg.json", checked)
+        for path in lists.parse_list(self.list_path.read_bytes()):
+            self.assertEqual(Path(path), Path(path).resolve())
+
 
 if __name__ == "__main__":
     unittest.main()

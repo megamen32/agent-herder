@@ -178,6 +178,11 @@ def read_profile(path: Path) -> bytes:
     return path.read_bytes()
 
 
+def read_served(path: Path) -> bytes:
+    """A profile herder already serves. Its name may go through a link; the file behind it is checked."""
+    return read_profile(path.resolve(strict=True))
+
+
 @dataclass(frozen=True)
 class Loaded:
     pid: int
@@ -201,7 +206,7 @@ def load(env: Env, unit: str) -> Loaded:
     listed_bytes = list_path.read_bytes()
     listed = lists.parse_list(listed_bytes)
     args = [tokens[i + 1] for i, token in enumerate(tokens[:-1]) if token == "--trusted-owner-profile"]
-    docs = {path: read_profile(Path(path)) for path in dict.fromkeys(args + listed)}
+    docs = {path: read_served(Path(path)) for path in dict.fromkeys(args + listed)}
     instance_of = {path: owner_fields(data)["instance"] for path, data in docs.items()}
     return Loaded(pid, list_path, listed_bytes, listed, args, docs, instance_of,
                   lists.merge(args, listed, instance_of))
@@ -278,7 +283,7 @@ def update(env: Env, unit: str, runner: Path, new_sha: str, requested: list[str]
         if old_exec[name] == str(runner):
             continue
         data = retarget(loaded.docs[path], str(runner))
-        targets[name] = str(Path(path).with_name(snapshot_name(name, data)))
+        targets[name] = str(Path(path).resolve(strict=True).with_name(snapshot_name(name, data)))
         changes[name] = data
     if not targets:
         return {"state": "unchanged", "mainpid": loaded.pid, "instances": names}
@@ -336,7 +341,7 @@ def rollback(env: Env, unit: str, backup: Path, apply: bool, timeout: float) -> 
     loaded = load(env, unit)
     if loaded.list_path != list_path:
         raise ValueError("backup_is_not_the_running_list")
-    desired_docs = {p: read_profile(Path(p)) for p in dict.fromkeys(loaded.args + desired_listed)}
+    desired_docs = {p: read_served(Path(p)) for p in dict.fromkeys(loaded.args + desired_listed)}
     desired_of = {p: owner_fields(d)["instance"] for p, d in desired_docs.items()}
     desired_effective = lists.merge(loaded.args, desired_listed, desired_of)
     current = {loaded.instance_of[p]: owner_fields(loaded.docs[p])["executable"] for p in loaded.effective}
