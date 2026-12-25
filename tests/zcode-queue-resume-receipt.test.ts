@@ -100,6 +100,37 @@ describe("synchronous ZCode queue receipt", () => {
     }
   });
 
+  it("never unlocks the stored input on malformed or contradictory no-write evidence", async () => {
+    const refused = { target, inputId:"resume-once", state:"not_attempted", outcome:"not-submitted", nonRetryable:false };
+    const queued = { target, inputId:"resume-once", state:"queued", nonRetryable:false, job:{ id:"fixture-job", state:"queued", resultRef:"herder://jobs/fixture-job" } };
+    const old = { ok:false, status:"not-submitted", inputId:"resume-once", state:native(7,false), nonRetryable:false };
+    const cases: { post: Reply; job?: Reply }[] = [
+      { post:{ status:200, body:{ ...refused, nonRetryable:"true" } } },
+      { post:{ status:200, body:{ ...refused, nonRetryable:undefined } } },
+      { post:{ status:200, body:{ ...refused, status:"accepted" } } },
+      { post:{ status:200, body:{ ...refused, ok:true } } },
+      ...[{ ...old, nonRetryable:"true" }, { ...old, outcome:{} }, { ...old, ok:true }].map(result => ({ post:{ status:202, body:queued }, job:{ status:200, body:{ job:{ id:"fixture-job", state:"completed", result } } } })),
+    ];
+    for (const { post, job } of cases) {
+      await fixture(post, async (fetcher, calls) => {
+        const saved=storage();
+        const first=await attempt(fetcher,saved),second=await attempt(fetcher,saved,"never-new-id");
+        expect([first.kind,second.kind]).toEqual(["unknown","unknown"]);
+        expect(calls.filter(call=>call.method==="POST").map(call=>call.body)).toEqual([{hostId:target.hostId,inputId:"resume-once",expectedRevision:7}]);
+        expect(saved.getItem(queueProcessingIntentStorageKey(target))).toContain('"inputId":"resume-once"');
+      },job);
+    }
+    // A coherent old no-write result is still usable; absent nonRetryable was documented by that route.
+    for(const result of [{...old,nonRetryable:undefined},old]){
+      await fixture({status:202,body:queued},async(fetcher,calls)=>{
+        const saved=storage();
+        expect((await attempt(fetcher,saved)).kind).toBe("unsupported");
+        expect(saved.getItem(queueProcessingIntentStorageKey(target))).toBeNull();
+        expect(calls.filter(call=>call.method==="POST")).toHaveLength(1);
+      },{status:200,body:{job:{id:"fixture-job",state:"completed",result}}});
+    }
+  });
+
   it("still reads a genuine legacy async job and rejects malformed accepted readback without replay", async () => {
     const queued = { target, inputId: "resume-once", state: "queued", nonRetryable: false, job: { id: "fixture-job", state: "queued", resultRef: "herder://jobs/fixture-job" } };
     for (const [state, kind] of [[native(8, true), "accepted"], [{ ...native(8, true), baseRevision: "8" }, "unknown"]] as const) {

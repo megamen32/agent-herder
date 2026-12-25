@@ -45,6 +45,9 @@ impl ApplicationPort for QueueOwner {
                         "wrong-input" => receipt["inputId"] = json!("other-command"),
                         "regressed" => receipt["nativeState"] = native(6,true),
                         "unconfirmed" => receipt["nativeState"] = native(8,false),
+                        "bad-nonretryable" => receipt = json!({"target":target(),"inputId":input_id,"state":"not_attempted","outcome":"not-submitted","nonRetryable":"true"}),
+                        "bad-outcome" => receipt = json!({"target":target(),"inputId":input_id,"status":"not-submitted","outcome":{},"state":native(7,false),"ok":false,"nonRetryable":false}),
+                        "contradictory" => receipt = json!({"target":target(),"inputId":input_id,"status":"not-submitted","state":native(7,false),"ok":true,"nonRetryable":false}),
                         _ => panic!("unexpected input"),
                     }
                     receipt
@@ -84,17 +87,17 @@ async fn synchronous_owner_receipt_is_shaped_truthfully_on_the_actual_http_route
     assert_eq!(stale["state"],"not_attempted");
     assert_eq!(stale["outcome"],"stale-no-write");
     assert_eq!(post("refused").await["state"],"not_attempted");
-    for id in ["unknown","wrong-target","wrong-input","regressed","unconfirmed"] {
+    for id in ["unknown","wrong-target","wrong-input","regressed","unconfirmed","bad-nonretryable","bad-outcome","contradictory"] {
         let receipt = post(id).await;
         assert_eq!(receipt["state"],"unknown","{id}: {receipt}");
         assert_eq!(receipt["inputId"],id);
         assert_eq!(receipt["target"],target());
         assert!(receipt.get("nativeState").is_none(),"unverified readback must not be exposed: {id}");
     }
-    assert_eq!(fixture.writes.load(Ordering::SeqCst),8);
+    assert_eq!(fixture.writes.load(Ordering::SeqCst),11);
     // A mismatched route owner is refused before any extra native command.
     let wrong = client.post(format!("{base}/api/sessions/zcode/foreign/queue-processing")).json(&json!({"hostId":"fixture-host","inputId":"never","expectedRevision":7})).send().await.unwrap();
     assert!(!wrong.status().is_success());
-    assert_eq!(fixture.writes.load(Ordering::SeqCst),8);
+    assert_eq!(fixture.writes.load(Ordering::SeqCst),11);
     server.abort();
 }
