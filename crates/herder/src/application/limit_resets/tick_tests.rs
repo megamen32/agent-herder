@@ -16,11 +16,15 @@ struct Fake {
     lose_answers: u32,
     busy: bool,
     weekly_used: u32,
+    looks: u32,
+    /// The owner used the reset by hand.
+    card_gone: bool,
 }
 
 /// `None` closes the connection without an answer.
 fn respond(fake: &mut Fake, head: &str, body: &str) -> Option<(u16, String)> {
     if head.starts_with("GET /api/monitor") {
+        fake.looks += 1;
         let used = if fake.spent { 0 } else { fake.weekly_used };
         let row = format!(r#"{{"type":"CREDIT_LIMIT","unit":6,"percentage":{used}}}"#);
         return Some((200, format!(r#"{{"code":200,"success":true,"data":{{"limits":[{row}]}}}}"#)));
@@ -31,7 +35,7 @@ fn respond(fake: &mut Fake, head: &str, body: &str) -> Option<(u16, String)> {
             return Some((429, "{}".into()));
         }
         let card = r#"{"recordId":5,"grantType":"GLOBAL","expireTime":"2026-12-27 23:59:59","available":true}"#;
-        let cards = if fake.spent { "" } else { card };
+        let cards = if fake.spent || fake.card_gone { "" } else { card };
         let data = format!(r#"{{"customerId":7,"weekResets":[{cards}],"fiveHourResets":[]}}"#);
         return Some((200, format!(r#"{{"code":200,"success":true,"data":{data}}}"#)));
     }
@@ -177,4 +181,23 @@ async fn a_used_up_limit_spends_the_reset_at_once_only_when_asked_to() {
     }
     assert_eq!(stand.uses().len(), 1);
     assert!(stand.letters().contains("сброс применён"), "{}", stand.letters());
+}
+
+#[tokio::test]
+async fn an_early_spend_checks_the_list_first() {
+    let mut stand = Stand::new(Fake::default()).await;
+    stand.when_exhausted = vec!["zai".into()];
+    stand.pass(END - 50 * HOUR).await;
+    *stand.fake.lock().unwrap() = Fake { weekly_used: 100, card_gone: true, ..Fake::default() };
+    stand.pass(END - 50 * HOUR + 10 * MINUTE).await;
+    assert!(stand.uses().is_empty());
+}
+
+/// A look can take a minute and a half, which the last minutes may not have.
+#[tokio::test]
+async fn a_reset_whose_hour_came_does_not_wait_for_a_look() {
+    let mut stand = Stand::new(Fake::default()).await;
+    stand.when_exhausted = vec!["zai".into()];
+    stand.pass(END - MINUTE).await;
+    assert_eq!((stand.uses().len(), stand.fake.lock().unwrap().looks), (1, 0));
 }

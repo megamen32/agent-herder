@@ -13,24 +13,30 @@ const DAY: i64 = 24 * plan::HOUR;
 
 /// The reset of this account that is spent now. Right after an attempt the
 /// provider may still show the old usage, so a used-up limit counts again only
-/// an hour later.
+/// an hour later. An attempt without an answer is repeated sooner: it is the
+/// same request.
 pub fn due(journal: &Journal, id: &str, settings: &Settings, now: i64) -> Option<Unit> {
     let account = journal.accounts.get(id)?;
     let prefix = format!("{id}/");
     let just_spent = journal.claims.iter().any(|(key, claim)| {
         key.starts_with(&prefix) && claim.state != State::Refused && now - claim.last_at_ms < plan::HOUR
     });
-    let early = settings.spends_exhausted(&account.provider) && !just_spent;
+    let early = settings.spends_exhausted(&account.provider);
     plan::units(id, &account.resets, settings.lead_ms).into_iter().find(|unit| {
-        let wanted = early && usage::exhausted(&unit.reset.window, unit.expires_ms, &account.look, now);
-        plan::spend_now(unit, journal.claims.get(&unit.key), wanted, now)
+        let claim = journal.claims.get(&unit.key);
+        let unanswered = claim.is_some_and(|claim| claim.state == State::Unknown);
+        let wanted = early
+            && (unanswered || !just_spent)
+            && usage::exhausted(&unit.reset.window, unit.expires_ms, &account.look, now);
+        plan::spend_now(unit, claim, wanted, now)
     })
 }
 
-/// Whether the limits of this account are looked up in this pass.
+/// Whether the limits of this account are looked up in this pass. A reset that
+/// is spent anyway does not wait for it.
 pub fn look_now(journal: &Journal, id: &str, settings: &Settings, costs_a_turn: bool, now: i64) -> bool {
     let Some(account) = journal.accounts.get(id) else { return false };
-    if !settings.spends_exhausted(&account.provider) {
+    if !settings.spends_exhausted(&account.provider) || due(journal, id, settings, now).is_some() {
         return false;
     }
     let next = plan::units(id, &account.resets, settings.lead_ms)
@@ -186,6 +192,22 @@ mod tests {
         let later = early + 2 * plan::HOUR;
         looked(&mut journal, "a", full(), later);
         assert_eq!(due(&journal, "a", &settings, later).unwrap().key, "a/r#1");
+    }
+
+    #[test]
+    fn a_lost_early_attempt_is_repeated_without_the_hour_of_waiting() {
+        let settings = Settings { when_exhausted: vec!["zai".into()], ..Settings::default() };
+        let mut journal = Journal::default();
+        let early = END - 72 * plan::HOUR;
+        let full = || Ok(Usage { weekly: Some(Meter { used: 100., resets_at_ms: Some(END) }), session: None });
+        read(&mut journal, "a", 2, early);
+        looked(&mut journal, "a", full(), early);
+        let unit = due(&journal, "a", &settings, early).unwrap();
+        start(&mut journal, &unit, early);
+        finish(&mut journal, "a", &unit, Outcome::Unknown("no_answer".into()));
+        let next = early + 5 * plan::MINUTE;
+        looked(&mut journal, "a", full(), next);
+        assert_eq!(due(&journal, "a", &settings, next).unwrap().key, unit.key, "the same one, not the second");
     }
 
     /// The provider stopped answering before the first reset expired, so the
