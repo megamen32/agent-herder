@@ -60,42 +60,78 @@ fn mode_name(mode: SendMode) -> &'static str {
     }
 }
 
-/// Legacy records may contain unredacted adapter text. Only new, sanitized records
-/// may expose a dynamic reason.
+/// The reason of a stored refusal. A projection (`structuredContent`) only ever held a cleaned reason or a known
+/// code. A raw record written before cleaning existed may hold the message, so it shows known codes only.
 pub(crate) fn recovered_delivery_reason(value: &serde_json::Value) -> Option<String> {
-    let diagnostic = value.get("structuredContent").unwrap_or(value);
-    let reason = diagnostic.get("reason")?.as_str()?;
-    if diagnostic["reason_sanitized"] == true {
-        delivery_refusal_reason(reason, "")
-    } else {
-        safe_refusal_reason(reason).map(str::to_owned)
-    }
+    let (record, cleaned) = match value.get("structuredContent") {
+        Some(projection) => (projection, true),
+        None => (value, value["reason_sanitized"] == true),
+    };
+    let reason = record.get("reason")?.as_str()?;
+    if cleaned { delivery_refusal_reason(reason, "") } else { safe_refusal_reason(reason).map(str::to_owned) }
 }
 
 #[cfg(test)]
 #[test]
 fn recovered_delivery_reason_rejects_legacy_prompt_echoes() {
     use serde_json::json;
-    for value in [json!({"reason":"private\nmessage"}), json!({"structuredContent":{"reason":"private message"}})] {
-        assert_eq!(recovered_delivery_reason(&value), None);
-    }
-    for value in [json!({"reason":"fixture hidden","reason_sanitized":true}), json!({"structuredContent":{"reason":"fixture hidden","reason_sanitized":true}})] {
+    assert_eq!(recovered_delivery_reason(&json!({"reason":"private\nmessage"})), None);
+    for value in [json!({"reason":"fixture hidden","reason_sanitized":true}), json!({"structuredContent":{"reason":"fixture hidden"}})] {
         assert_eq!(recovered_delivery_reason(&value).as_deref(), Some("fixture hidden"));
     }
     assert_eq!(recovered_delivery_reason(&json!({"reason":"browser_before_send"})).as_deref(), Some("browser_before_send"));
 }
+
+/// Longest caller-facing refusal text, and how much of an adapter's text is looked at to make it.
+const REASON_MAX: usize = 200;
+const REASON_READ_MAX: usize = 2_000;
+/// Fewest characters at the end of a reason that count as the start of a message the adapter cut off.
+const CUT_ECHO_MIN: usize = 12;
 
 /// Bound caller-facing refusal text after removing any echoed prompt.
 pub(crate) fn delivery_refusal_reason(reason: &str, message: &str) -> Option<String> {
     if let Some(code) = safe_refusal_reason(reason) {
         return Some(code.to_owned());
     }
-    let clean = |text: &str| text.chars().map(|c| if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') { ' ' } else { c }).collect::<String>();
-    let reason = clean(reason);
-    let message = clean(message);
-    let reason = if message.is_empty() { reason } else { reason.replace(&message, "[redacted]") };
-    let bounded: String = reason.trim().chars().take(200).collect();
+    let shown: String = without_echo(reason, message)
+        .chars()
+        .map(|c| if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') { ' ' } else { c })
+        .collect();
+    let bounded: String = shown.trim().chars().take(REASON_MAX).collect();
     (!bounded.is_empty()).then_some(bounded)
+}
+
+/// `reason` with every echo of `message` replaced. Spaces and control characters are not compared, because an
+/// adapter may have dropped them; an echo cut off by the end of the reason counts too.
+fn without_echo(reason: &str, message: &str) -> String {
+    let compared = |c: &char| !c.is_control() && !c.is_whitespace();
+    let reason: Vec<char> = reason.chars().take(REASON_READ_MAX).collect();
+    let message: Vec<char> = message.chars().filter(compared).take(REASON_READ_MAX).collect();
+    let echo_end = |start: usize| {
+        let rest = reason[start..].iter().enumerate().filter(|(_, c)| compared(c));
+        let (mut same, mut end) = (0, start);
+        for ((at, c), expected) in rest.zip(&message) {
+            if c != expected {
+                return None;
+            }
+            (same, end) = (same + 1, start + at + 1);
+        }
+        (same > 0 && (same == message.len() || same >= CUT_ECHO_MIN)).then_some(end)
+    };
+    let (mut out, mut at) = (String::new(), 0);
+    while at < reason.len() {
+        match compared(&reason[at]).then(|| echo_end(at)).flatten() {
+            Some(end) => {
+                out.push_str("[redacted]");
+                at = end;
+            }
+            None => {
+                out.push(reason[at]);
+                at += 1;
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -105,6 +141,19 @@ fn delivery_refusal_reason_is_bounded_and_redacted() {
     assert_eq!(delivery_refusal_reason("bad\nprivate prompt", "private prompt").as_deref(), Some("bad [redacted]"));
     assert_eq!(delivery_refusal_reason(&"я".repeat(201), "prompt").unwrap().chars().count(), 200);
     assert_eq!(delivery_refusal_reason(" ", "prompt"), None);
+    // The AHAP client drops control characters from a reason and cuts it before it gets here.
+    let long = "line one\nline two\tand more words ".repeat(40);
+    let echoed: String = format!("model refused: {long}").chars().filter(|c| !c.is_control()).take(512).collect();
+    let cases = [
+        ("bad privatemessage end", "private\nmessage", "bad [redacted] end"),
+        ("bad private message", "private\r\nmessage", "bad [redacted]"),
+        (echoed.as_str(), long.as_str(), "model refused: [redacted]"),
+        ("a queue is full", "a queue is a list of waiting jobs", "a queue is full"),
+        ("no text", " \n", "no text"),
+    ];
+    for (reason, message, expected) in cases {
+        assert_eq!(delivery_refusal_reason(reason, message).as_deref(), Some(expected), "{message:?}");
+    }
 }
 
 pub(crate) fn safe_refusal_reason(reason: &str) -> Option<&'static str> {
