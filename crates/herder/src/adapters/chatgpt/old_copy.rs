@@ -48,7 +48,15 @@ impl ChatGptReader {
     /// The conversation for the sweep. A page that draws a finished turn its data do not have is loaded once more; never
     /// while it writes, or while somebody's text is in its box. The first reading stands when that does not help.
     pub(super) async fn current_snapshot(&mut self, chat: &str) -> Result<ConversationSnapshot, ChatGptReadError> {
-        let (first, _, missing) = self.snapshot_page(chat, false, false).await?;
+        let (first, _, missing) = match self.snapshot_page(chat, false, false).await {
+            Ok(read) => read,
+            Err(error) => {
+                // The next sweep reads what the page loads now.
+                if super::open_again::may_be_unopened(&error) { self.sweep_open_again(chat).await; }
+                return Err(error);
+            }
+        };
+        Self::opened(chat);
         let Some(prompt) = missing else { return Ok(first) };
         let items = self.cdp.ring_events(chat).await.unwrap_or_default();
         let now = chrono::Utc::now().timestamp_millis().max(0) as u64;
