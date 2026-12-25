@@ -229,7 +229,7 @@ async fn queue_resume(
         .await
     {
         Ok(core) => {
-            let (status, answer) = queue_resume_answer(&core, &request.input_id);
+            let (status, answer) = queue_resume_answer(&core, &request, &id);
             Ok((status, Json(answer)))
         }
         Err(e) => Ok(failed(e)),

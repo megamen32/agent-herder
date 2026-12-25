@@ -1,7 +1,7 @@
 import { createServer, type IncomingMessage } from "node:http";
 import { describe, expect, it } from "vitest";
 import { attemptQueueProcessingResume, queueProcessingIntentStorageKey, type QueueProcessingState } from "../src/web-ui/composer-controls.js";
-import { readSessionQueueProcessing, submitSessionQueueProcessing } from "../src/web-ui/fleet/RemoteSessionView.js";
+import { decodeQueueResumeJob, decodeQueueResumeSubmission, readSessionQueueProcessing, submitSessionQueueProcessing } from "../src/web-ui/fleet/RemoteSessionView.js";
 
 const target = { hostId: "fixture-host", harness: "zcode", sessionId: "fixture-session" };
 const native = (revision: number, autoDrain: boolean) => ({ autoDrain, baseRevision: revision, pendingCount: 2, oldestQueueItemId: "oldest", nativeState: "completedSuccess", loaded: true, capability: "setAutoDrain" });
@@ -39,6 +39,18 @@ function attempt(fetcher: typeof fetch, saved = storage(), inputId = "resume-onc
   return attemptQueueProcessingResume({ target, displayedState: initial, storage: saved, makeInputId: () => inputId,
     readState: t => readSessionQueueProcessing(t, fetcher), resume: (t, request) => submitSessionQueueProcessing(t, request, { fetcher, pause: async () => {}, maxWaitMs: 1000 }) });
 }
+
+describe("pure queue receipt decisions", () => {
+  const request = { inputId: "resume-once", expectedRevision: 7 };
+  it("does not infer an accepted command or a job from mismatched or ambiguous evidence", () => {
+    for (const [status, value] of [[200, { ...accepted, outcome: "not-submitted" }], [200, { ...accepted, job: { id: "unexpected" } }], [202, accepted], [200, { ...accepted, nativeState: { ...native(8, true), pendingCount: -1 } }], [200, { target, inputId: request.inputId, state: "not_attempted", outcome: "accepted" }]] as const) {
+      expect(decodeQueueResumeSubmission(status, value, target, request)).toMatchObject({ status: "unknown" });
+    }
+    expect(decodeQueueResumeSubmission(200, { target, inputId: request.inputId, state: "unknown", error: {} }, target, request)).toMatchObject({ status: "unknown", reason: expect.any(String) });
+    expect(decodeQueueResumeJob({ ok:true, status:"accepted", inputId:request.inputId, target:{ ...target, hostId:"other" }, state:native(8,true) }, target, request)).toMatchObject({ status:"unknown" });
+    expect(decodeQueueResumeJob({ ok:false, status:"accepted", inputId:request.inputId, state:native(8,true) }, target, request)).toMatchObject({ status:"unknown" });
+  });
+});
 
 describe("synchronous ZCode queue receipt", () => {
   it("accepts the exact synchronous readback with one POST, no fake job and no claimed message start", async () => {
