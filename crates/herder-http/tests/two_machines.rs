@@ -345,7 +345,7 @@ async fn a_neighbour_that_never_answered_makes_the_listing_incomplete() {
     let (key_a, key_b) = ("a".repeat(64), "b".repeat(64));
     let mut a = Machine::new("machine-a");
     mesh::daemon(&a.path("core.sock"), key_a, vec![(key_b.clone(), a.path("nobody.sock"))]);
-    a.start(&sso().await, &key_b);
+    a.start(&sso().await, &key_b, &[]);
     for (tool, rows) in [("discover_nodes", "nodes"), ("session_list", "sessions")] {
         let page = a.tool(tool, json!({})).await;
         assert_eq!(page["complete"], false, "{page}");

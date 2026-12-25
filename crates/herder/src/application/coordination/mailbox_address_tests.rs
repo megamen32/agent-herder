@@ -67,6 +67,25 @@ fn a_copy_counts_as_given_only_with_a_receipt() {
     }
 }
 
+/// Members of one session get a letter once, under the name of the first of them.
+#[test]
+fn a_letter_given_to_the_session_of_the_holder_is_given_to_the_holder() {
+    let topics = vec![("bezhands".to_owned(), channel(&[&holder_line("b", NOW + TERM)]))];
+    let base = [
+        r#"{"type":"join","from":"a","session":"same"}"#,
+        r#"{"type":"join","from":"b","session":"same"}"#,
+        r#"{"from":"x","text":"fix","to":["coordinator@bezhands","a","b"]}"#,
+    ];
+    let given = |last: &str| {
+        let lines = [&base[..], &[last]].concat();
+        forwards("agents", &channel(&lines), &topics, NOW).first().map(|found| found.given_to.clone())
+    };
+    assert_eq!(given(""), None, "the delivery to the session comes first");
+    assert_eq!(given(GIVEN), Some(Some("b".to_owned())));
+    let failed = r#"{"type":"wake","from":"a","upTo":1,"atMs":5,"failed":"adapter_refused"}"#;
+    assert_eq!(given(failed), Some(None), "the copy is the only way left");
+}
+
 #[test]
 fn a_named_live_holder_has_the_letter_and_an_unknown_project_gets_none() {
     let bez = channel(&[&holder_line("a", NOW + TERM)]);
