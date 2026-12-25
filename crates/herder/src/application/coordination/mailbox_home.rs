@@ -4,6 +4,7 @@
 //! `owner_coordination` sends the calls over meshd and never writes local files
 //! for them, because that would split the mail between two homes.
 
+use super::mailbox;
 use crate::application::fleet::meshd::wire::{self, MeshdFailure};
 use serde_json::{Value, json};
 
@@ -48,8 +49,25 @@ pub fn failure(tool: &str, cause: MeshdFailure) -> Value {
     }
 }
 
-#[cfg(test)]
-use super::mailbox;
+/// The only field of a reply that carries the mail home's own error.
+pub const SEALED: &str = "mailHomeError";
+
+/// Meshd passes on answers and bare codes, so the error of a mailbox tool
+/// travels inside an answer. `None`: not such an error.
+pub fn seal(tool: &str, error: Option<&Value>) -> Option<Value> {
+    error.filter(|_| mailbox::TOOLS.contains(&tool)).map(|error| json!({ (SEALED): error }))
+}
+
+/// The answer of the mail home, or the error it sealed.
+pub fn open(value: Value) -> Result<Value, Value> {
+    match value {
+        Value::Object(mut map) if map.len() == 1 && map.contains_key(SEALED) => {
+            Err(map.remove(SEALED).unwrap_or_default())
+        }
+        answer => Ok(answer),
+    }
+}
+
 #[cfg(test)]
 #[path = "mailbox_home_tests.rs"]
 mod tests;

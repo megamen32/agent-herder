@@ -43,7 +43,10 @@ impl MailHome {
             None => Err(MeshdFailure::Unavailable),
         };
         match answer {
-            Ok(value) => CallToolResult::structured(value),
+            Ok(value) => match mailbox_home::open(value) {
+                Ok(answer) => CallToolResult::structured(answer),
+                Err(error) => CallToolResult::structured_error(error),
+            },
             Err(cause) => CallToolResult::structured_error(mailbox_home::failure(name, cause)),
         }
     }

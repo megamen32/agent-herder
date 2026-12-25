@@ -386,6 +386,12 @@ async fn a_machine_with_a_mail_home_keeps_its_mail_there() {
     assert_eq!(second["structuredContent"]["role"]["status"], "held", "{second}");
     assert_eq!(second["structuredContent"]["role"]["holder"], "coordinator-88", "{second}");
 
+    let wrong = json!({"topic":"no such topic!","me":"coordinator-88","text":"x"});
+    let (_, here) = a.call_tool("mailbox_post", wrong.clone()).await;
+    let (_, there) = b.call_tool("mailbox_post", wrong).await;
+    assert_eq!(there["isError"], true, "{there}");
+    assert_eq!(there["structuredContent"], here["structuredContent"], "the mail home's own reason comes through");
+
     a.stop();
     let (_, sent) = b
         .call_tool("mailbox_post", json!({"topic":"ops","me":"coordinator-88","text":"ready","nonce":"p1"}))

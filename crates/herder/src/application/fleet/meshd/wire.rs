@@ -4,6 +4,7 @@
 //! roster. A caller posts `/v1/send` on the private Unix socket; the receiving
 //! meshd writes `{"peer","task_id","body"}` to the socket mapped to the service
 //! name and returns the one JSON document read back through EOF.
+use crate::application::coordination::channel::key_hash;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
@@ -108,7 +109,7 @@ pub fn task_id(tool: &str, arguments: &Value, nonce: &str) -> String {
 
 /// A letter's key on the mail home: the same author, topic and nonce name one
 /// letter, so a retry is coalesced. Lengths prefix author and topic, so no two
-/// different pairs share a key.
+/// different letters share a key, and the hash keeps it whole within the limit.
 fn letter_key(tool: &str, arguments: &Value) -> Option<String> {
     if tool != "mailbox_post" {
         return None;
@@ -116,7 +117,7 @@ fn letter_key(tool: &str, arguments: &Value) -> Option<String> {
     let text = |field: &str| arguments.get(field).and_then(Value::as_str).unwrap_or("");
     let (me, topic, nonce) = (text("me"), text("topic"), text("nonce"));
     (!nonce.trim().is_empty())
-        .then(|| format!("{}:{me}:{}:{topic}:{nonce}", me.len(), topic.len()))
+        .then(|| key_hash(&format!("{}:{me}:{}:{topic}:{nonce}", me.len(), topic.len())))
 }
 
 /// Body of `POST /v1/send` on the local meshd socket.

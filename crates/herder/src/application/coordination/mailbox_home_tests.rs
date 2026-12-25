@@ -85,3 +85,15 @@ fn every_mailbox_tool_is_classified_read_or_write_the_same_way() {
         assert_eq!(crate::mcp::catalog::coordination_is_read(name, &json!({})), read, "catalog {name}");
     }
 }
+
+#[test]
+fn an_error_of_the_mail_home_travels_whole() {
+    let error = json!({"code":"coordination_unavailable","effect":"unknown"});
+    let sealed = seal("mailbox_post", Some(&error)).expect("a mailbox error travels");
+    assert_eq!(open(sealed), Err(error.clone()));
+    assert_eq!(seal("session_stop", Some(&error)), None, "other tools keep their own codes");
+    assert_eq!(seal("mailbox_post", None), None, "nothing to carry");
+    for answer in [json!({"posts":[]}), json!({"code":"x"}), json!({(SEALED): {}, "posts": []})] {
+        assert_eq!(open(answer.clone()), Ok(answer), "an answer is passed on as it is");
+    }
+}

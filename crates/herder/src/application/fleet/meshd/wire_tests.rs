@@ -147,7 +147,9 @@ fn a_letter_keeps_its_key_per_author_and_topic_so_a_retry_never_writes_twice() {
     let post = |me: &str, topic: &str, nonce: &str| json!({"me":me,"topic":topic,"nonce":nonce,"text":"x"});
     let same = task_id("mailbox_post", &post("coordinator-88", "ops", "n1"), "r1");
     assert_eq!(same, task_id("mailbox_post", &post("coordinator-88", "ops", "n1"), "r2"));
-    assert_eq!(same, "herder:mailbox_post:14:coordinator-88:3:ops:n1");
+    let (me, topic, nonce) = ("a".repeat(128), "t".repeat(64), "n".repeat(60));
+    let long = |last: &str| task_id("mailbox_post", &post(&me, &topic, &format!("{nonce}{last}")), "r");
+    assert_ne!(long("1"), long("2"), "a cut key would answer the second letter with the first one's reply");
     assert_ne!(same, task_id("mailbox_post", &post("coordinator-99", "ops", "n1"), "r1"), "two authors");
     assert_ne!(same, task_id("mailbox_post", &post("coordinator-88", "dev", "n1"), "r1"), "two topics");
     assert_ne!(task_id("mailbox_post", &post("a:b", "c", "n"), "r"), task_id("mailbox_post", &post("a", "b:c", "n"), "r"));
