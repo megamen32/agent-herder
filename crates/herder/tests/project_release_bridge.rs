@@ -22,6 +22,8 @@ use std::{
     thread,
     time::{SystemTime, UNIX_EPOCH},
 };
+#[path = "support/fixture_root.rs"]
+mod fixture_root;
 fn binary() -> &'static Path {
     Path::new(env!("CARGO_BIN_EXE_herder_resource_bridge"))
 }
@@ -51,14 +53,7 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
-        let root = std::env::temp_dir().join(format!(
-            "herder-release-bridge-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let root = fixture_root::fresh();
         fs::create_dir(&root).unwrap();
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
         let executable = root.join("herder_resource_bridge");

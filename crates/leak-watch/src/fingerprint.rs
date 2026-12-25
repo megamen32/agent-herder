@@ -16,6 +16,9 @@ pub struct Item {
     pub len: usize,
     pub roll: u32,
     pub mac: String,
+    /// Tells two values of the same name apart: a replaced key that leaks again is a new leak.
+    #[serde(default)]
+    pub version: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -125,12 +128,13 @@ pub fn make(secrets: &BTreeMap<String, String>, key: &str) -> Fingerprints {
     let base = base(key);
     let mut out = Fingerprints { key: key.into(), ..Default::default() };
     for (name, value) in secrets {
+        let version = mac(key, value.as_bytes())[..12].to_string();
         let strong: Vec<_> = parts(value).into_iter().filter(|p| strong(p)).collect();
         if strong.is_empty() {
             out.too_simple.push(name.clone());
         }
         for text in strong.iter().flat_map(|p| spellings(p)).filter(|s| s.len() >= SHORTEST) {
-            out.items.push(Item { name: name.clone(), len: text.len(), roll: top(text.iter().fold(0, |h, b| step(h, base, *b))), mac: mac(key, &text) });
+            out.items.push(Item { name: name.clone(), len: text.len(), roll: top(text.iter().fold(0, |h, b| step(h, base, *b))), mac: mac(key, &text), version: version.clone() });
         }
     }
     out
@@ -154,8 +158,8 @@ impl<'a> Matcher<'a> {
         Self { prints, base, by_len }
     }
 
-    /// Names of the secrets present in the text.
-    pub fn find(&self, text: &[u8]) -> BTreeSet<String> {
+    /// Name and version of each secret present in the text.
+    pub fn find(&self, text: &[u8]) -> BTreeSet<(String, String)> {
         let mut found = BTreeSet::new();
         for (&len, (power, wanted)) in &self.by_len {
             let mut hash = 0u64;
@@ -167,7 +171,7 @@ impl<'a> Matcher<'a> {
                 if i + 1 >= len {
                     if let Some(items) = wanted.get(&top(hash)) {
                         let window = mac(&self.prints.key, &text[i + 1 - len..=i]);
-                        found.extend(items.iter().map(|&n| &self.prints.items[n]).filter(|x| x.mac == window).map(|x| x.name.clone()));
+                        found.extend(items.iter().map(|&n| &self.prints.items[n]).filter(|x| x.mac == window).map(|x| (x.name.clone(), x.version.clone())));
                     }
                 }
             }
@@ -186,14 +190,25 @@ mod tests {
         make(&pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), "test key")
     }
 
+    fn names(m: &Matcher, text: &str) -> Vec<String> {
+        m.find(text.as_bytes()).into_iter().map(|(name, _)| name).collect()
+    }
+
     #[test]
     fn finds_a_secret_anywhere_in_a_text() {
         let p = prints(&[("tok", S), ("other", "Never_present_991x")]);
         let m = Matcher::new(&p);
         for text in [S.to_string(), format!("k={S}\n"), format!("{}{S}", "я".repeat(500)), format!("{S}{S}")] {
-            assert_eq!(m.find(text.as_bytes()), BTreeSet::from(["tok".to_string()]));
+            assert_eq!(names(&m, &text), ["tok"]);
         }
         assert!(m.find(&S.as_bytes()[1..]).is_empty() && m.find(b"").is_empty());
+    }
+
+    #[test]
+    fn a_replaced_value_has_another_version() {
+        let version = |value: &str| Matcher::new(&prints(&[("tok", value)])).find(value.as_bytes()).pop_first().unwrap().1;
+        assert_eq!(version(S), version(S));
+        assert_ne!(version(S), version("Qq7-second-Secret_55"));
     }
 
     #[test]

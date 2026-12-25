@@ -14,6 +14,10 @@ pub fn list(http: &Client, base: &str, token: &str, account: &str) -> RequestBui
     signed(http.get(format!("{base}{PATH}")), token, account)
 }
 
+pub fn usage(http: &Client, base: &str, token: &str, account: &str) -> RequestBuilder {
+    signed(http.get(format!("{base}/backend-api/wham/usage")), token, account)
+}
+
 pub fn claim(http: &Client, base: &str, token: &str, account: &str, reset: &Reset, id: &str) -> RequestBuilder {
     signed(http.post(format!("{base}{PATH}/consume")), token, account)
         .json(&json!({"credit_id": reset.claim["credit_id"], "redeem_request_id": id}))
