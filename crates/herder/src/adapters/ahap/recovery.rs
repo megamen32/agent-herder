@@ -9,7 +9,7 @@ fn is_write(method: &str) -> bool {
 fn may_replace(state_closed: bool, timeout_reaped: bool, write_restart_safe: bool, owner_managed: bool, attempted: bool, method: &str) -> bool {
     !owner_managed && !attempted &&
         (decide::should_restart(state_closed, timeout_reaped, method) ||
-        (state_closed && write_restart_safe && is_write(method)))
+        ((state_closed || timeout_reaped) && write_restart_safe && is_write(method)))
 }
 fn retry_after(error: &AhapError, closed: bool, write_restart_safe: bool, attempted: bool, owner_managed: bool, method: &str) -> bool {
     matches!(error, AhapError::BeforeSend) && closed && write_restart_safe &&
@@ -140,7 +140,13 @@ mod tests {
         for (closed, reaped, safe, owned, attempted, method, expected) in [
             (true, false, true, false, false, "createSession", true),
             (true, false, false, false, false, "createSession", false),
-            (false, true, true, false, false, "createSession", false),
+            // A read ran out of time: nothing was submitted, so a waiting write may use a new runner.
+            (false, true, true, false, false, "createSession", true),
+            (false, true, true, false, false, "sendMessage", true),
+            (false, true, true, true, false, "sendMessage", false),
+            (false, true, true, false, true, "sendMessage", false),
+            // A write ran out of time: its outcome is unknown.
+            (false, true, false, false, false, "sendMessage", false),
             (true, false, true, true, false, "createSession", false),
             (true, false, false, true, false, "listSessions", false),
             (true, false, true, false, true, "createSession", false),

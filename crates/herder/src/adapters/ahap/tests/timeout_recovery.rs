@@ -57,3 +57,25 @@ fn timeout_never_replays_a_possibly_sent_mutation() {
     let trace = fs::read_to_string(f.0.join("trace")).unwrap();
     assert_eq!(trace.lines().filter(|m| *m == "sendMessage").count(), 1);
 }
+
+/// Live 25.12 17:26: a background read of an old chat hung until its deadline, herder ended the runner, and
+/// the sends that waited behind the read were refused with "runner unavailable" although nothing was sent.
+#[test]
+fn a_send_waiting_behind_a_read_that_times_out_goes_to_a_new_runner_once() {
+    let script = SCRIPT
+        .replace("else:v=[]", "else:sys.stdin.readline();v=[]")
+        .replace("elif m=='sendMessage':time.sleep(1);", "elif m=='sendMessage':");
+    let (f, mut client) = fixture(&script, Duration::from_secs(5));
+    client.timeout = Duration::from_millis(300);
+    let read = client.call("getSessionMessages", json!({"id":"old"}));
+    assert!(matches!(read, Err(AhapError::Read(ReadFailure::RpcTimeout))));
+    client.timeout = Duration::from_secs(5);
+    let sent = client.call("sendMessage", json!({"id":"ses","options":{"message":"x"}}));
+    assert_eq!(sent.unwrap()["nativeInputMessageId"], "msg");
+    drop(client);
+    let trace = fs::read_to_string(f.0.join("trace")).unwrap();
+    assert_eq!(
+        trace.lines().collect::<Vec<_>>(),
+        ["initialize", "init", "getSessionMessages", "initialize", "init", "sendMessage"]
+    );
+}

@@ -30,6 +30,9 @@ impl State {
         self.poison();
         let exited = matches!(self.child.try_wait(), Ok(Some(_)));
         self.timeout_reaped = exited && !matches!(method, "initialize" | "init");
+        // A read submits nothing, so a write that waited behind it may go to a new runner. After a write that ran out of
+        // time the outcome is unknown and only a read may start one.
+        self.write_restart_safe = exited && safe_read(method);
         crate::application::log_queue::line(format!(
             "ahap: rpc_timeout method={method} pid={} exited={exited} outcome=unknown",
             self.child.id()
