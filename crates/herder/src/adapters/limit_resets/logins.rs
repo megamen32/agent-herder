@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 /// What a request is signed with.
 #[derive(Clone)]
 pub enum Access {
-    Claude { token: String, org: String },
+    Claude { token: String, org: String, dir: PathBuf },
     Codex { token: String, account: String },
     Zai { token: String },
     MiniMax { token: String },
@@ -49,13 +49,16 @@ impl Login {
         match &self.source {
             Source::Ready(access) => Ok(access.clone()),
             Source::ClaudeDir(dir) => {
-                let cli = std::env::var_os("HERDER_CLAUDE_WEB_CLI").unwrap_or_else(|| "claude".into());
-                crate::adapters::claude::login::renew(Path::new(&cli), dir).await;
-                claude_access(&json_file(&dir.join(".credentials.json")).unwrap_or_default(), now)
+                crate::adapters::claude::login::renew(&claude_cli(), dir).await;
+                claude_access(&json_file(&dir.join(".credentials.json")).unwrap_or_default(), dir, now)
             }
             Source::MiniMaxFile(path) => minimax_access(json_file(path).as_ref(), now),
         }
     }
+}
+
+pub(super) fn claude_cli() -> PathBuf {
+    std::env::var_os("HERDER_CLAUDE_WEB_CLI").unwrap_or_else(|| "claude".into()).into()
 }
 
 fn json_file(path: &Path) -> Option<Value> {
@@ -70,7 +73,7 @@ fn claude_org(credentials: &Value) -> Option<&str> {
         .filter(|org| !org.is_empty() && org.chars().all(|c| c.is_ascii_hexdigit() || c == '-'))
 }
 
-fn claude_access(credentials: &Value, now: i64) -> Result<Access, Failure> {
+fn claude_access(credentials: &Value, dir: &Path, now: i64) -> Result<Access, Failure> {
     let login = &credentials["claudeAiOauth"];
     let token = login["accessToken"].as_str().filter(|token| !token.is_empty());
     let (Some(token), Some(org)) = (token, claude_org(credentials)) else {
@@ -79,7 +82,7 @@ fn claude_access(credentials: &Value, now: i64) -> Result<Access, Failure> {
     if login["expiresAt"].as_i64().is_some_and(|at| at <= now) {
         return Err(Failure::new("login_expired"));
     }
-    Ok(Access::Claude { token: token.into(), org: org.into() })
+    Ok(Access::Claude { token: token.into(), org: org.into(), dir: dir.into() })
 }
 
 fn minimax_access(auth: Option<&Value>, now: i64) -> Result<Access, Failure> {
@@ -280,10 +283,11 @@ mod tests {
     #[test]
     fn a_dead_sign_in_is_named_before_any_request() {
         let reason = |access: Result<Access, Failure>| access.err().map(|failure| failure.reason);
+        let dir = Path::new("/h/.claude");
         let claude = |at: i64| json!({"organizationUuid": "9c", "claudeAiOauth": {"accessToken": "t", "expiresAt": at}});
-        assert_eq!(reason(claude_access(&claude(5), 5)).as_deref(), Some("login_expired"));
-        assert_eq!(reason(claude_access(&claude(6), 5)), None);
-        assert_eq!(reason(claude_access(&Value::Null, 5)).as_deref(), Some("login_required"));
+        assert_eq!(reason(claude_access(&claude(5), dir, 5)).as_deref(), Some("login_expired"));
+        assert_eq!(reason(claude_access(&claude(6), dir, 5)), None);
+        assert_eq!(reason(claude_access(&Value::Null, dir, 5)).as_deref(), Some("login_required"));
         let minimax = |at: i64| json!({"records": {"a": {"accessToken": "t", "expiresAtMs": at}}});
         assert_eq!(reason(minimax_access(None, 5)).as_deref(), Some("login_required"));
         assert_eq!(reason(minimax_access(Some(&minimax(5)), 5)).as_deref(), Some("login_expired"));

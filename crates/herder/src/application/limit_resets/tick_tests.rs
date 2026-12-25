@@ -15,10 +15,16 @@ struct Fake {
     spent: bool,
     lose_answers: u32,
     busy: bool,
+    weekly_used: u32,
 }
 
 /// `None` closes the connection without an answer.
 fn respond(fake: &mut Fake, head: &str, body: &str) -> Option<(u16, String)> {
+    if head.starts_with("GET /api/monitor") {
+        let used = if fake.spent { 0 } else { fake.weekly_used };
+        let row = format!(r#"{{"type":"CREDIT_LIMIT","unit":6,"percentage":{used}}}"#);
+        return Some((200, format!(r#"{{"code":200,"success":true,"data":{{"limits":[{row}]}}}}"#)));
+    }
     if head.starts_with("GET") {
         fake.lists += 1;
         if fake.busy {
@@ -46,6 +52,7 @@ struct Stand {
     provider: Provider,
     dir: tempfile::TempDir,
     letters: Mutex<Vec<String>>,
+    when_exhausted: Vec<String>,
 }
 
 impl Stand {
@@ -79,7 +86,7 @@ impl Stand {
             }
         });
         let provider = Provider::new(Endpoints { zai: base, ..Endpoints::default() }).unwrap();
-        Self { fake, provider, dir: tempfile::tempdir().unwrap(), letters: Mutex::default() }
+        Self { fake, provider, dir: tempfile::tempdir().unwrap(), letters: Mutex::default(), when_exhausted: vec![] }
     }
 
     /// Nothing is kept between two passes but the file, as after a restart.
@@ -91,7 +98,8 @@ impl Stand {
             label: format!("Z.AI ({key})"),
             source: Source::Ready(Access::Zai { token: key.into() }),
         });
-        let settings = Settings { enabled: true, ..Settings::default() };
+        let when_exhausted = self.when_exhausted.clone();
+        let settings = Settings { enabled: true, when_exhausted, ..Settings::default() };
         let tell = |text: String, _| {
             self.letters.lock().unwrap().push(text);
             true
@@ -152,4 +160,21 @@ async fn an_unreadable_journal_spends_nothing() {
     let settings = Settings { enabled: true, ..Settings::default() };
     assert!(pass(&stand.provider, &[], &settings, &path, END - MINUTE, |_, _| true).await.is_err());
     assert_eq!(stand.fake.lock().unwrap().lists, 0);
+}
+
+#[tokio::test]
+async fn a_used_up_limit_spends_the_reset_at_once_only_when_asked_to() {
+    let quiet = Stand::new(Fake { weekly_used: 100, ..Fake::default() }).await;
+    quiet.pass(END - 50 * HOUR).await;
+    assert!(quiet.uses().is_empty());
+    let mut stand = Stand::new(Fake { weekly_used: 98, ..Fake::default() }).await;
+    stand.when_exhausted = vec!["zai".into()];
+    stand.pass(END - 50 * HOUR).await;
+    assert!(stand.uses().is_empty());
+    stand.fake.lock().unwrap().weekly_used = 99;
+    for minute in [10, 15, 20] {
+        stand.pass(END - 50 * HOUR + minute * MINUTE).await;
+    }
+    assert_eq!(stand.uses().len(), 1);
+    assert!(stand.letters().contains("сброс применён"), "{}", stand.letters());
 }

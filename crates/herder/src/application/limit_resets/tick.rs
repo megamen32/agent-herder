@@ -83,9 +83,10 @@ async fn one(
     owners: &mut HashSet<String>,
 ) -> io::Result<()> {
     let id = &login.id;
-    let spending = reconcile::due(journal, id, settings.lead_ms, now).is_some();
+    let spending = reconcile::due(journal, id, settings, now).is_some();
+    let looking = reconcile::look_now(journal, id, settings, now);
     let reading = plan::read_now(journal.accounts.get(id), spending, now);
-    if !reading && !spending {
+    if !reading && !spending && !looking {
         reconcile::first_of_owner(journal, id, owners);
         return Ok(());
     }
@@ -100,7 +101,14 @@ async fn one(
     if !reconcile::first_of_owner(journal, id, owners) {
         return Ok(());
     }
-    let (Some(unit), Ok(access)) = (reconcile::due(journal, id, settings.lead_ms, now), access) else {
+    if reconcile::look_now(journal, id, settings, now) {
+        let answer = match &access {
+            Ok(access) => provider.usage(access, now).await,
+            Err(failure) => Err(failure.clone()),
+        };
+        reconcile::looked(journal, id, answer, now);
+    }
+    let (Some(unit), Ok(access)) = (reconcile::due(journal, id, settings, now), access) else {
         return Ok(());
     };
     let request = reconcile::start(journal, &unit, now);
@@ -113,7 +121,7 @@ async fn one(
 
 /// Everything new goes into one letter; what was not kept is tried again.
 fn report(journal: &mut Journal, settings: &Settings, now: i64, tell: impl Fn(String, bool) -> bool) {
-    let letters = letters::pending(journal, settings.lead_ms, now);
+    let letters = letters::pending(journal, settings, now);
     if letters.is_empty() {
         return;
     }

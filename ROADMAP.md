@@ -271,7 +271,9 @@ TS-адаптер `ZcodeAdapter` и раннер `src/ahap-zcode-runner.ts` уд
 
 # Free limit resets (2026-12-25, docs/limit-resets.md)
 
-- [ ] Spend a reset earlier when its limit is already exhausted and the natural reset comes after the card expires.
+- [ ] Usage lookup for MiniMax and for OmniRoute's ChatGPT accounts, so that a used-up limit spends their resets too.
+- [ ] Claude: the grants come only from `/api/oauth/usage`, which answered 429 for over an hour on an account with many running CLI sessions. Find another source for them, or read them while the account is quiet.
+- [ ] Claude: spending has not been seen on a real account yet (the December reset was spent by hand).
 - [ ] Banked Codex resets of the ChatGPT accounts that are signed in only in the browser (maha, pro100).
 - [ ] OpenCodex access tokens are read as stored; an expired one is reported as a dead sign-in although OpenCodex could renew it.
 - [ ] MiniMax: renew the MiniMax Code token without a person, and check the answers on a live card.
