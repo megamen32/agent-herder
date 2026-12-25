@@ -28,7 +28,7 @@ pub fn code(secret: &str, session: &str) -> String {
 }
 
 /// `id~code` as the notice writes it. Anything else is a plain id.
-fn split(me: &str) -> (&str, Option<&str>) {
+pub(super) fn split(me: &str) -> (&str, Option<&str>) {
     let is_code = |code: &&str| code.len() == CODE_LEN && code.bytes().all(|b| b.is_ascii_hexdigit());
     match me.trim().rsplit_once('~') {
         Some((id, code)) if !id.is_empty() && is_code(&code) => (id, Some(code)),

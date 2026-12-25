@@ -15,6 +15,8 @@ pub mod goals;
 pub mod harness_lists;
 pub mod mailbox;
 #[cfg(unix)]
+pub mod mailbox_address;
+#[cfg(unix)]
 pub mod mailbox_page;
 #[cfg(unix)]
 pub(crate) mod mailbox_marks;

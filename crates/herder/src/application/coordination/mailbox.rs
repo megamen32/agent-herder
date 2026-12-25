@@ -9,8 +9,11 @@ use super::channel::{
     validate_member, validate_topic,
 };
 #[cfg(unix)]
+use super::mailbox_address::{self, JoinExtras};
+#[cfg(unix)]
 use super::mailbox_session::{canonical, rebind, wake_json};
 use super::mailbox_session::asleep;
+use super::channel::address::local_to;
 use super::mailbox_view::{Ask, needs_introduction, read_line, read_view};
 #[cfg(unix)]
 use super::channel_store::ChannelStore;
@@ -133,6 +136,9 @@ pub fn guide(topic: &str, link: Option<&str>, file: &str) -> String {
     text.push_str(
         ".\n- One topic for one project or server, named after it; `agents` is only for what concerns everyone",
     );
+    text.push_str(
+        ".\n- Roles and names: `to` may be `coordinator@<project>` (the holder now gets it) or your alias; `mailbox_join {role:\"coordinator\"}` takes a free role for 24 h, the owner's words replace a holder. A role is a convention, not protection.",
+    );
     text.push_str(&format!(
         ".\n- Who is working on what: MCP `goal_list {{topic:\"{topic}\"}}`; put your own goal and to-do list there with `goal_set`.\n- If herder is down: append one JSON line {{\"from\":\"<your id>\",\"text\":\"…\"}} to {file}; herder reads it back.\n- {NOT_APPROVAL}"
     ));
@@ -176,6 +182,11 @@ struct JoinArgs {
     about: Option<String>,
     session: Option<String>,
     areas: Option<Vec<String>>,
+    role: Option<String>,
+    owner_said: Option<String>,
+    release: Option<bool>,
+    project_names: Option<Vec<String>>,
+    aliases: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -220,7 +231,7 @@ pub fn post_outcome(
         text: &args.text,
         kind: Kind::Message,
         tag: args.tag.as_deref().and_then(Tag::parse),
-        to: args.to.clone().unwrap_or_default(),
+        to: args.to.iter().flatten().map(|to| local_to(channel, &args.topic, to)).collect(),
         reply_to: args.reply_to,
         paths: vec![],
         ttl_ms: None,
@@ -339,8 +350,24 @@ pub fn invite_key(store: &ChannelStore, ctx: &Context) -> Result<String, Code> {
     Ok(derive_key(&secret, "invite", 0))
 }
 
+/// Runs one mailbox tool. A successful read, post or goal renews the caller's
+/// roles, best effort; a topic named by the call is the role's own topic.
 #[cfg(unix)]
 pub fn call(store: &ChannelStore, name: &str, mut args: Value, ctx: &Context) -> Result<Value, Code> {
+    let _ = mailbox_address::settle_topic(store, name, &mut args);
+    let caller = args["me"].as_str().map(|me| super::mailbox_marks::split(me).0.trim().to_owned());
+    let topic = args["topic"].as_str().map(str::to_owned);
+    let result = dispatch(store, name, args, ctx);
+    if let (Ok(_), Some(me)) = (&result, caller) {
+        if matches!(name, "mailbox_read" | "mailbox_post" | "goal_set") {
+            let _ = mailbox_address::renew_held(store, &me, topic.as_deref(), ctx.now_ms, &ctx.at);
+        }
+    }
+    result
+}
+
+#[cfg(unix)]
+fn dispatch(store: &ChannelStore, name: &str, mut args: Value, ctx: &Context) -> Result<Value, Code> {
     let ctx = &super::mailbox_marks::recognise(store, &mut args, ctx);
     match name {
         "mailbox_list" => {
@@ -348,13 +375,18 @@ pub fn call(store: &ChannelStore, name: &str, mut args: Value, ctx: &Context) ->
             let mut topics = Vec::new();
             for topic in store.topics().map_err(io)? {
                 let channel = store.read(&topic_path(store, &topic)?).map_err(io)?;
-                topics.push(json!({
+                let mut row = json!({
                     "topic": topic,
                     "lastSeq": channel.last_seq,
                     "lastAt": channel.posts.last().and_then(|post| post.at.clone()),
                     "members": channel.members.keys().collect::<Vec<_>>(),
                     "unread": args.me.as_deref().map(|me| unread_for(&channel, me, ctx.now_ms).len()),
-                }));
+                });
+                let roles = mailbox_address::roles_json(&channel, ctx.now_ms);
+                if roles.as_object().is_some_and(|roles| !roles.is_empty()) {
+                    row["roles"] = roles;
+                }
+                topics.push(row);
             }
             Ok(json!({"topics": topics, "root": store.root(), "note": NOT_APPROVAL}))
         }
@@ -377,11 +409,12 @@ pub fn call(store: &ChannelStore, name: &str, mut args: Value, ctx: &Context) ->
             if let Some(me) = me {
                 let _ = bind_caller(store, &path, me, ctx, false);
             }
-            let (introduce, mut view) = store
+            let (introduce, mut view, roles) = store
                 .transact(&path, |channel| {
                     let introduce = needs_introduction(channel, me, args.help == Some(true));
                     let mut view = read_view(channel, ask, ctx.now_ms);
                     let line = read_line(channel, ask, &view, &ctx.at);
+                    let roles = mailbox_address::roles_json(channel, ctx.now_ms);
                     if let Some(me) = me {
                         view["wake"] = wake_json(channel, &args.topic, me);
                     }
@@ -391,7 +424,7 @@ pub fn call(store: &ChannelStore, name: &str, mut args: Value, ctx: &Context) ->
                     {
                         view["freeWork"] = work;
                     }
-                    Outcome { line, result: (introduce, view) }
+                    Outcome { line, result: (introduce, view, roles) }
                 })
                 .map_err(io)?;
             if let Some(unknown) = unknown_tags(names.iter().map(String::as_str)) {
@@ -401,6 +434,7 @@ pub fn call(store: &ChannelStore, name: &str, mut args: Value, ctx: &Context) ->
             if introduce {
                 view["file"] = json!(path);
                 view["guide"] = json!(guide(&args.topic, None, &path.display().to_string()));
+                view["roles"] = roles;
             } else if let Some(fields) = view.as_object_mut() {
                 fields.remove("members");
                 fields.insert("help".into(), json!("help:true shows the instructions and the members again"));
@@ -410,11 +444,12 @@ pub fn call(store: &ChannelStore, name: &str, mut args: Value, ctx: &Context) ->
         "mailbox_post" => {
             let args: PostArgs = decode(args)?;
             let path = topic_path(store, &args.topic)?;
-            let _ = super::newcomers::introduce(store, &path, args.to.as_deref().unwrap_or_default(), ctx);
+            let _ = super::newcomers::introduce(store, &path, args.to.as_deref().unwrap_or_default(), &ctx.at);
             let mut sent = store
                 .transact(&path, |channel| post_outcome(channel, &args, ctx))
                 .map_err(io)??;
             // The letter is written: from here on nothing may fail the call.
+            sent["topic"] = json!(args.topic);
             let me = args.me.trim();
             let _ = bind_caller(store, &path, me, ctx, true);
             if let Ok(channel) = store.read(&path) {
@@ -426,13 +461,27 @@ pub fn call(store: &ChannelStore, name: &str, mut args: Value, ctx: &Context) ->
             if let Some(unknown) = unknown_tags(args.tag.as_deref()) {
                 sent["tags"] = unknown;
             }
+            let to = args.to.clone().unwrap_or_default();
+            if let Ok(addresses) = mailbox_address::post_addresses(store, &args.topic, &to, ctx.now_ms) {
+                if !addresses.is_empty() {
+                    sent["addresses"] = json!(addresses);
+                }
+            }
             Ok(sent)
         }
         "mailbox_join" => {
             let args: JoinArgs = decode(args)?;
             let path = topic_path(store, &args.topic)?;
+            let extras = JoinExtras {
+                role: args.role.clone(),
+                owner_said: args.owner_said.clone(),
+                release: args.release.unwrap_or(false),
+                project_names: args.project_names.clone().unwrap_or_default(),
+                aliases: args.aliases.clone(),
+            };
+            let me = args.me.trim().to_owned();
             let member = Member {
-                from: args.me.trim().into(),
+                from: me.clone(),
                 about: args.about,
                 session: args.session.as_deref().map(canonical),
                 areas: args.areas,
@@ -448,27 +497,15 @@ pub fn call(store: &ChannelStore, name: &str, mut args: Value, ctx: &Context) ->
                         let known = known.and_then(|m| m.session.as_deref());
                         member.session = rebind(known, ctx.session.as_deref(), true).map(Into::into);
                     }
-                    match decide_join(channel, member) {
-                        Ok(JoinDecision::Append(line)) => Outcome {
-                            line: Some(line),
-                            result: Ok(json!({"joined": true})),
-                        },
-                        Ok(JoinDecision::Unchanged) => Outcome {
-                            line: None,
-                            result: Ok(json!({"joined": false})),
-                        },
-                        Err(code) => Outcome {
-                            line: None,
-                            result: Err(code),
-                        },
-                    }
+                    mailbox_address::join_outcome(channel, &args.topic, member, &extras, ctx)
                 })
                 .map_err(io)?
                 .map(|mut joined| {
                     let channel = store.read(&path).ok();
-                    let work = channel.and_then(|channel| {
-                        free_work(&channel, &args.topic, args.me.trim(), ctx.now_ms, ON_JOIN)
-                    });
+                    if let Some(channel) = channel.as_ref().filter(|_| joined["role"]["status"] == "taken") {
+                        joined["wake"] = wake_json(channel, &args.topic, &me);
+                    }
+                    let work = channel.and_then(|channel| free_work(&channel, &args.topic, &me, ctx.now_ms, ON_JOIN));
                     if let Some(work) = work {
                         joined["freeWork"] = work;
                     }

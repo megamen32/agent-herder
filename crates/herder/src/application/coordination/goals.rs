@@ -256,7 +256,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
                 // The author gets the letter when the item becomes due.
                 let named = [Some(args.me.clone()), args.assignee.clone()];
                 let named: Vec<String> = named.into_iter().flatten().collect();
-                let _ = super::newcomers::introduce(store, &path, &named, ctx);
+                let _ = super::newcomers::introduce(store, &path, &named, &ctx.at);
                 let line = TaskLine {
                     id: args.id.unwrap_or_default(),
                     area: args.area,
