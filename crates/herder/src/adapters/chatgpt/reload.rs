@@ -1,14 +1,25 @@
 //! The one place that loads a ChatGPT tab again. A reload ends the answer stream the page's script reads (live 24.12: the end
-//! and the answer of a turn with tools were lost): no tab is loaded again while its script says that a stream is open.
+//! and the answer of a turn with tools were lost). A reload can also destroy a draft with no text, just an attachment.
+//! A reload is scheduled only while the exact composer is known empty and the page is not reading an answer stream.
 //! Every caller goes through `reload_page` (readers) or `PageConnection::reload_guarded` (the script version check).
 
 /// What the page's script says: how many answer streams it reads now; `null` for a page without the script.
 pub(crate) const STREAMS_JS: &str = "typeof globalThis.__bezbrowserChatgptNetworkStreams === 'number' ? globalThis.__bezbrowserChatgptNetworkStreams : null";
 
-/// The load itself (it destroys the evaluation context, so it is started from a timer and the call returns first).
-pub(crate) const RELOAD_JS: &str = "(()=>{setTimeout(()=>location.reload(),0);return true})()";
+/// The same page observation is used by the early calm check and the final reload effect.
+pub(crate) const PAGE_CLEAR_JS: &str = concat!(
+    "(()=>{", include_str!("reload-guard.js"),
+    "\nreturn reloadPageClear(document,globalThis.__bezbrowserChatgptNetworkStreams);})()"
+);
 
-/// Pure: a page may be loaded again unless its script says that an answer stream is open.
+/// The load itself: return the scheduling receipt before the evaluation context is destroyed.
+/// Recheck immediately before the actual timer effect; the page may have changed after a calm probe.
+pub(crate) const RELOAD_JS: &str = concat!(
+    "(()=>{", include_str!("reload-guard.js"),
+    "\nreturn scheduleGuardedReload(() => reloadPageClear(document,globalThis.__bezbrowserChatgptNetworkStreams),setTimeout,() => location.reload());})()"
+);
+
+/// Pure preliminary stream gate. The final page observation is still required before scheduling a reload.
 pub(crate) fn allowed(streams_open: Option<u64>) -> bool {
     streams_open.is_none_or(|open| open == 0)
 }

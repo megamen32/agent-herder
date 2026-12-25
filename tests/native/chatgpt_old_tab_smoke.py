@@ -55,6 +55,8 @@ def read_without_losing_attachment(world, rpc, session, tab):
     exact(any(row["name"] == "browser_cdp" and row.get("tab") == tab for row in world.rows("tool")[calls:]),
           True, "Herder actually evaluated the attachment-bearing tab")
     exact(world.page(tab, ATTACHMENT), DRAFT_FILE, "attachment-only draft survives the read and script check")
+    exact(world.page(tab, "document.querySelector('#fixture-draft-file').files[0].text()"),
+          "synthetic attachment", "the selected file bytes survive")
     exact(len(world.rows("document")), documents, "no document reload with an attachment-only draft")
     exact(len(world.rows("send")), sends, "no owner attachment is sent by the read")
     world.page(tab, CLEAR_ATTACHMENT)  # The fixture owner removes its own synthetic file.

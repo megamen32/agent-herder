@@ -1,0 +1,132 @@
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {test} from 'node:test';
+import {runInNewContext} from 'node:vm';
+
+const source = readFileSync(new URL('./reload-guard.js', import.meta.url), 'utf8');
+const {emptyReloadDraft, observeEmptyReloadDraft, reloadPageClear, scheduleGuardedReload} =
+  runInNewContext(`(() => { ${source}
+    return {emptyReloadDraft, observeEmptyReloadDraft, reloadPageClear, scheduleGuardedReload};
+  })()`);
+
+test('pure reload decision accepts only positively observed empty draft', () => {
+  const clear = {oneEditor:true, hasForm:true, filesClear:true, previewsClear:true, embeddedClear:true, text:''};
+  for (const [change, expected] of [
+    [{}, true],
+    [{text:'owner draft'}, false],
+    [{text:' '}, false],
+    [{text:null}, false],
+    [{oneEditor:false}, false],
+    [{hasForm:false}, false],
+    [{filesClear:false}, false],
+    [{previewsClear:false}, false],
+    [{embeddedClear:false}, false],
+    [{filesClear:undefined}, false],
+  ]) assert.equal(emptyReloadDraft({...clear, ...change}), expected, JSON.stringify(change));
+});
+
+// Synthetic DOM observation, no I/O. Each selector matches only the provider surface
+// or the owner file input. A transcript's older attachment is deliberately unrelated.
+function fixture(state = {}) {
+  const form = {querySelector: selector => {
+    assert.match(selector, /data-file-id/);
+    return state.preview ? {} : null;
+  }};
+  const editor = {
+    closest: selector => {
+      assert.equal(selector, 'form');
+      return state.noForm ? null : form;
+    },
+    getAttribute: name => name === 'aria-disabled' && state.disabled ? 'true' : null,
+    querySelector: selector => {
+      assert.match(selector, /img,video,audio/);
+      return state.embedded ? {} : null;
+    },
+    get value() { return state.textarea ? state.text ?? '' : undefined; },
+    cloneNode: () => {
+      let removedWidget = !state.widget;
+      return {
+        get textContent() { return removedWidget ? state.text ?? '' : 'provider suggestion'; },
+        querySelectorAll: selector => {
+          assert.match(selector, /ProseMirror-widget/);
+          return state.widget ? [{remove: () => {removedWidget = true;}}] : [];
+        },
+        querySelector: selector => {
+          assert.equal(selector, '[contenteditable="false"]');
+          return state.nonEditable ? {} : null;
+        },
+      };
+    },
+  };
+  return {querySelectorAll: selector => {
+    if (state.unreadable) throw Error('unknown document');
+    if (selector === 'input[type="file"]') return state.files ?? [{files:[]}];
+    if (selector === 'button') return state.stop ? [{getAttribute: name => name === 'data-testid' ? 'stop-button' : null}] : [];
+    assert.match(selector, /#prompt-textarea/);
+    return Array(state.editors ?? 1).fill(editor);
+  }};
+}
+
+test('exact composer observes selected files, upload previews, text and ambiguous DOM', () => {
+  for (const [state, expected] of [
+    [{}, true],
+    [{widget:true}, true],
+    [{textarea:true}, true],
+    [{text:'ordinary draft'}, false],
+    [{textarea:true,text:'ordinary textarea draft'}, false],
+    [{text:' '}, false],
+    [{files:[{files:[{}]}]}, false],
+    [{files:[{files:[]},{files:[{}]}]}, false],
+    [{preview:true}, false],
+    [{embedded:true}, false],
+    [{nonEditable:true}, false],
+    [{editors:0}, false],
+    [{editors:2}, false],
+    [{noForm:true}, false],
+    [{disabled:true}, false],
+    [{files:[{files:null}]}, false],
+    [{files:[{}]}, false],
+    [{unreadable:true}, false],
+  ]) assert.equal(observeEmptyReloadDraft(fixture(state)), expected, JSON.stringify(state));
+});
+
+test('the whole page is not clear with an active or malformed stream or stop control', () => {
+  for (const [state, streams, expected] of [
+    [{}, undefined, true],
+    [{}, null, true],
+    [{}, 0, true],
+    [{}, 1, false],
+    [{}, '0', false],
+    [{}, NaN, false],
+    [{stop:true}, 0, false],
+    [{preview:true}, 0, false],
+  ]) assert.equal(reloadPageClear(fixture(state), streams), expected, JSON.stringify([state,streams]));
+});
+
+test('late owner input or a newly active stream stops the actual scheduled reload', () => {
+  for (const [late, lateStreams, expectedLoads] of [
+    [{}, 0, 1],
+    [{text:'owner typed after probe'}, 0, 0],
+    [{files:[{files:[{}]}]}, 0, 0],
+    [{preview:true}, 0, 0],
+    [{editors:0}, 0, 0],
+    [{}, 1, 0],
+    [{stop:true}, 0, 0],
+  ]) {
+    const state = {};
+    const doc = fixture(state);
+    let streams = 0, loads = 0;
+    const timers = [];
+    const defer = (callback, delay) => {assert.equal(delay, 0); timers.push(callback);};
+    assert.equal(scheduleGuardedReload(() => reloadPageClear(doc, streams), defer, () => loads++), true);
+    assert.equal(loads, 0);
+    assert.equal(timers.length, 1);
+    Object.assign(state, late);
+    streams = lateStreams;
+    timers[0]();
+    assert.equal(loads, expectedLoads, JSON.stringify([late,lateStreams]));
+  }
+  // A draft that exists at the first check is not even scheduled.
+  assert.equal(scheduleGuardedReload(() => reloadPageClear(fixture({preview:true}), 0),
+    () => assert.fail('draft cannot schedule a reload'), () => assert.fail('draft cannot reload')), false);
+});

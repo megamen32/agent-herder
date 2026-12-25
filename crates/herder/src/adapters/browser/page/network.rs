@@ -130,13 +130,10 @@ pub(in crate::adapters::browser) fn orphaned(scripts: &Value, live_tabs: &std::c
 /// How long a tab that was reloaded for its script is left alone, whatever its script does.
 const RELOAD_AGAIN_MS: u64 = 600_000;
 
-/// A page where nothing is going on: no stop button, an empty composer (the page's own suggestion widget is not text),
-/// every prompt of the list answered by a final response. A page that cannot tell is not calm.
+/// In addition to a known empty composer and no answer stream (see `chatgpt::reload`), every prompt
+/// of the list must have a final response before replacing the document for a new script version.
 const CALM_JS: &str = r#"(() => { try { const q = s => document.querySelectorAll(s);
-  const stop = [...q('button')].some(b => b.getAttribute('data-testid') === 'stop-button' || /^(Stop generating|Stop response|Остановить)/i.test(b.getAttribute('aria-label') || ''));
-  const editor = q('[contenteditable="true"]')[0]; if (!editor) return false;
-  const copy = editor.cloneNode(true); copy.querySelectorAll('.ProseMirror-widget,[data-cumberbatch],[inert]').forEach(node => node.remove());
-  return !stop && !copy.textContent.trim() && q('main [data-accepted-prompt-id]').length === q('main [data-final-response]').length;
+  return q('main [data-accepted-prompt-id]').length === q('main [data-final-response]').length;
 } catch { return false; } })()"#;
 
 /// Pure: whether a tab whose script is not ready is loaded once more.
@@ -427,7 +424,8 @@ impl PageConnection {
 
     /// Whether nothing is going on in the page (see `CALM_JS`): it may be loaded again.
     pub(crate) async fn calm(&mut self) -> bool {
-        self.evaluate(CALM_JS).await.ok().and_then(|value| value.as_bool()).unwrap_or(false)
+        let expression = format!("({}) && ({CALM_JS})", crate::adapters::chatgpt::reload::PAGE_CLEAR_JS);
+        self.evaluate(&expression).await.ok().and_then(|value| value.as_bool()).unwrap_or(false)
     }
 
     /// When the loaded document began (epoch ms); 0 when the page cannot say.
@@ -472,7 +470,7 @@ impl PageConnection {
         }
         let _ = self.evaluate("window.__herderBoot = true").await;
         if !self.reload_guarded("script version").await {
-            crate::adapters::chatgpt::diag_emit("chatgpt network script not loaded in: the page is reading an answer stream");
+            crate::adapters::chatgpt::diag_emit("chatgpt network script not loaded in: the page is busy, has a draft, or its state is uncertain");
             return;
         }
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
@@ -504,14 +502,30 @@ impl PageConnection {
         }
     }
 
-    /// The page loads again unless its script reads an answer stream (see `chatgpt::reload`); `false`: nothing was done.
-    pub(in crate::adapters::browser) async fn reload_guarded(&mut self, why: &'static str) -> bool {
+    /// Schedule a reload only if the document itself confirms no draft or active answer stream.
+    /// A definite refusal does nothing; an uncertain scheduling receipt is reconciled by the caller,
+    /// as before (the reload can destroy the evaluation context), never by repeating the reload here.
+    pub(crate) async fn reload_guarded(&mut self, why: &'static str) -> bool {
         use crate::adapters::chatgpt::reload;
         let open = self.evaluate(reload::STREAMS_JS).await.ok().and_then(|value| value.as_u64());
-        if !reload::allowed(open) { return false; }
-        crate::adapters::chatgpt::diag_emit(&format!("chatgpt page loaded again ({why}) streams={open:?}"));
-        let _ = self.evaluate(reload::RELOAD_JS).await;
-        true
+        if !reload::allowed(open) {
+            crate::adapters::chatgpt::diag_emit(&format!("chatgpt page not loaded again ({why}): active answer stream"));
+            return false;
+        }
+        match self.evaluate(reload::RELOAD_JS).await.ok().and_then(|value| value.as_bool()) {
+            Some(false) => {
+                crate::adapters::chatgpt::diag_emit(&format!("chatgpt page not loaded again ({why}): draft, stream or uncertain page"));
+                false
+            }
+            Some(true) => {
+                crate::adapters::chatgpt::diag_emit(&format!("chatgpt page reload scheduled ({why}) streams={open:?}"));
+                true
+            }
+            None => {
+                crate::adapters::chatgpt::diag_emit(&format!("chatgpt page reload outcome unknown ({why}): wait for the document"));
+                true
+            }
+        }
     }
 
     /// Delete our network scripts of tabs that are gone (best effort, at most one sweep a quarter of an hour per

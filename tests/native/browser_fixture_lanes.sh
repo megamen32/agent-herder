@@ -15,7 +15,7 @@ smoke() { # <script> <receipt name> [args...]
 }
 
 lane_recovery() {
-  node --test crates/herder/src/adapters/chatgpt/native.test.mjs
+  node --test crates/herder/src/adapters/chatgpt/native.test.mjs crates/herder/src/adapters/chatgpt/reload-guard.test.mjs
   local harness
   for harness in chatgpt zai; do
     smoke browser_adapter_smoke.py "browser-delivery-$harness" --extension \
