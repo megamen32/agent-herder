@@ -46,12 +46,19 @@ impl Dispatcher for Runner {
         busy_read(config, method, params)
     }
     async fn dispatch(&mut self, method: &str, params: &Value) -> Result<Value, RpcError> {
+        let started = Instant::now();
+        // A chat refused a moment ago is refused again at once (see `read_refusals`): the poll that repeats it every ~2 s costs nothing.
+        if method == "getSessionMessages" && super::read_refusals::recently_refused(params) {
+            return Err(RpcError::Unavailable);
+        }
         let result = Runner::dispatch(self, method, params).await;
+        if method == "getSessionMessages" { super::read_refusals::note(params, matches!(result, Err(RpcError::Unavailable))); }
         if matches!(method, "getSessionMessages" | "watchdogObserve" | "listSessions") {
             super::super::tab_room::sweep_idle_if_due(&self.config).await;
         }
         if let Some(line) = super::outcome_line::of(method, &result) {
             let line = match super::super::cause::current() { Some(cause) => format!("{line} cause={cause}"), None => line };
+            let line = format!("{line} ms={}", started.elapsed().as_millis()); // how long the call held the runner
             crate::adapters::chatgpt::diag_emit(&super::outcome_line::tagged(line, params));
         }
         result
@@ -96,14 +103,14 @@ async fn respond_while(output: &mut (impl AsyncWrite + Unpin), id: &Value, answe
     match answer {
         Err(RpcError::Busy) => {
             let age = since.elapsed().as_millis() as u64;
-            note_busy(&call.method, &refused.method, &refused.params, age);
+            note_busy(&call.method, &call.params, &refused.method, &refused.params, age);
             write_response(output, id, super::error::busy_frame(id, &call.method, age)).await
         }
         other => respond(output, id, other).await,
     }
 }
 
-fn note_busy(held: &str, refused: &str, params: &Value, age_ms: u64) {
+fn note_busy(held: &str, held_params: &Value, refused: &str, params: &Value, age_ms: u64) {
     use std::sync::{Mutex, OnceLock};
     static LOG: OnceLock<Mutex<(std::time::Instant, u32)>> = OnceLock::new();
     let log = LOG.get_or_init(|| Mutex::new((std::time::Instant::now() - Duration::from_secs(60), 0)));
@@ -114,7 +121,7 @@ fn note_busy(held: &str, refused: &str, params: &Value, age_ms: u64) {
     state.0 = std::time::Instant::now();
     let held: String = held.chars().filter(|c| c.is_ascii_alphanumeric()).take(40).collect();
     let refused: String = refused.chars().filter(|c| c.is_ascii_alphanumeric()).take(40).collect();
-    let line = format!("chatgpt busy refused {count} read(s): last method={refused} held_by={held} held_ms={age_ms}");
+    let line = format!("chatgpt busy refused {count} read(s): last method={refused} held_by={held}{} held_ms={age_ms}", super::outcome_line::held_chat(held_params));
     crate::adapters::chatgpt::diag_emit(&super::outcome_line::tagged(line, params));
 }
 
@@ -130,6 +137,19 @@ struct Call {
     id: Value,
     method: String,
     params: Value,
+    /// When the runner read the request: a write that waited behind another call says so (`queued_ms`).
+    arrived: Instant,
+}
+
+/// Pure: the diag line of a call that stood in the queue for a second or more before it ran; `None` when it did not.
+fn queued_line(method: &str, queued_ms: u64, params: &Value) -> Option<String> {
+    (queued_ms >= 1_000).then(|| super::outcome_line::tagged(format!("chatgpt queued method={} queued_ms={queued_ms}", method.chars().filter(|c| c.is_ascii_alphanumeric()).take(40).collect::<String>()), params))
+}
+
+#[test]
+fn a_call_that_waited_a_second_says_how_long() {
+    assert_eq!(queued_line("sendMessage", 20_500, &json!({"id": "chatgpt::6b2dceaf-52c8"})).as_deref(), Some("chatgpt queued method=sendMessage queued_ms=20500 chat=6b2dceaf"));
+    assert_eq!(queued_line("sendMessage", 999, &json!({})), None);
 }
 
 enum Frame {
@@ -173,7 +193,7 @@ async fn next_frame(input: &mut (impl AsyncBufRead + Unpin), line: &mut Vec<u8>)
         Err(_) => return Ok(Frame::Reply(RpcError::Parse.frame(&Value::Null))),
     };
     Ok(match request(&parsed) {
-        Ok((id, method, params)) => Frame::Call(Call { id: id.clone(), method: method.to_owned(), params: params.clone() }),
+        Ok((id, method, params)) => Frame::Call(Call { id: id.clone(), method: method.to_owned(), params: params.clone(), arrived: Instant::now() }),
         Err(error) => Frame::Reply(error.frame(&Value::Null)),
     })
 }
@@ -192,6 +212,7 @@ async fn run_call<D: Dispatcher>(
 ) -> io::Result<bool> {
     let busy = dispatcher.busy();
     let started = Instant::now();
+    if let Some(line) = queued_line(&call.method, call.arrived.elapsed().as_millis() as u64, &call.params) { crate::adapters::chatgpt::diag_emit(&line); }
     async fn answer_busy<D: Dispatcher>(busy: &D::Busy, call: &Call) -> Option<Result<Value, RpcError>> {
         D::answer_while_busy(busy, &call.method, &call.params).await
     }

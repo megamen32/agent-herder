@@ -12,6 +12,7 @@ mod methods;
 mod model;
 mod options;
 mod outcome_line;
+mod read_refusals;
 mod request;
 mod retry;
 mod runner;
