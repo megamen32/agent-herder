@@ -11,7 +11,7 @@ use std::time::Instant;
 /// One replay step: runs `main(args)` against the journal; a missing entry suspends the step.
 pub fn run_replay(input: ReplayInput<'_>, controls: ReplayControls) -> StepResult {
     let ReplayInput { source, journal, args, stable_ask_keys, tool_owners } = input;
-    let ReplayControls { cancelled, cpu, native_loader, synchronous_test_gate } = controls;
+    let ReplayControls { cancelled, cpu, native_loader, synchronous_test_gate, step_key_codec } = controls;
     let runtime = match Runtime::new() {
         Ok(runtime) => runtime,
         Err(error) => return StepResult::Failed(error.to_string()),
@@ -74,6 +74,9 @@ pub fn run_replay(input: ReplayInput<'_>, controls: ReplayControls) -> StepResul
             .map_err(|error| error.to_string())?;
         ctx.globals()
             .set("__stableAskKeys", stable_ask_keys)
+            .map_err(|error| error.to_string())?;
+        ctx.globals()
+            .set("__percentEncodedStepKeys", step_key_codec == crate::step_key::StepKeyCodec::PercentEncodedV1)
             .map_err(|error| error.to_string())?;
         ctx.globals()
             .set("__hash", Func::from(|value: String| digest(value.as_bytes())[..16].to_owned()))

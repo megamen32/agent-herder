@@ -1,11 +1,20 @@
 //! Resume frontier: which journal entries survive a resume or rerun.
 
 use crate::journal::{Journal, JournalValue, journal_has_unconfirmed_effect};
+use crate::step_key::StepKeyCodec;
 
 pub fn resume_journal(journal: &Journal, source_changed: bool, rerun: &[String]) -> Journal {
+    resume_journal_with_codec(journal, source_changed, rerun, StepKeyCodec::Legacy)
+}
+
+/// The codec is the immutable one recorded at the run's admission.
+pub fn resume_journal_with_codec(
+    journal: &Journal, source_changed: bool, rerun: &[String], codec: StepKeyCodec,
+) -> Journal {
+    let names: Vec<_> = rerun.iter().map(|name| codec.name_segment(name)).collect();
     let rerun_step = |key: &str| {
         key.split('/').any(|part| {
-            rerun.iter().any(|name| {
+            names.iter().any(|name| {
                 part.strip_prefix("step:")
                     .is_some_and(|path| path.starts_with(&format!("{name}#")))
             })
@@ -79,6 +88,13 @@ pub fn native_resume_journal(
     source_changed: bool,
     rerun: &[String],
 ) -> Result<Journal, &'static str> {
+    native_resume_journal_with_codec(journal, has_native_work, source_changed, rerun, StepKeyCodec::Legacy)
+}
+
+/// Versioned resume preserves the existing native/reconciliation barriers.
+pub fn native_resume_journal_with_codec(
+    journal: &Journal, has_native_work: bool, source_changed: bool, rerun: &[String], codec: StepKeyCodec,
+) -> Result<Journal, &'static str> {
     if journal_has_unconfirmed_effect(journal) {
         return Err("workflow_resume_requires_reconciliation");
     }
@@ -100,7 +116,7 @@ pub fn native_resume_journal(
         // errors; arbitrary guest control flow has no smaller proven frontier.
         return Ok(journal.clone());
     }
-    Ok(resume_journal(journal, source_changed, rerun))
+    Ok(resume_journal_with_codec(journal, source_changed, rerun, codec))
 }
 
 
@@ -147,6 +163,32 @@ mod tests {
             ("loose".into(), ok(3, 0)),
         ]);
         assert_eq!(keys(&resume_journal(&journal, true, &[])), ["step:a#1", "step:a#1/ask"]);
+    }
+
+    #[test]
+    fn encoded_rerun_name_matches_only_its_segment() {
+        let journal = Journal::from([
+            ("step:outer%231%40-%2Fstep%3Ainner#1@-".into(), ok(0, 0)),
+            ("step:outer%231%40-%2Fstep%3Ainner#1@-/0:now".into(), ok(0, 0)),
+            ("step:outer#1@-/step:inner#1@-".into(), ok(0, 0)),
+            ("step:other#1@-".into(), ok(0, 0)),
+        ]);
+        let flat = resume_journal_with_codec(&journal, false, &["outer#1@-/step:inner".into()], StepKeyCodec::PercentEncodedV1);
+        assert_eq!(keys(&flat), ["step:other#1@-", "step:outer#1@-/step:inner#1@-"]);
+        let nested = resume_journal_with_codec(&journal, false, &["inner".into()], StepKeyCodec::PercentEncodedV1);
+        assert_eq!(keys(&nested), ["step:other#1@-", "step:outer%231%40-%2Fstep%3Ainner#1@-",
+            "step:outer%231%40-%2Fstep%3Ainner#1@-/0:now"]);
+    }
+
+    #[test]
+    fn encoded_resume_keeps_the_native_effect_barrier() {
+        let codec = StepKeyCodec::PercentEncodedV1;
+        let unresolved = Journal::from([("step:a%2Fb#1@-/0:now".into(),
+            JournalValue::Err { ok:false, error:crate::journal::UNCONFIRMED_EXTERNAL_EFFECT.into(), rev:1, issued_rev:0 })]);
+        assert_eq!(native_resume_journal_with_codec(&unresolved, false, false, &[], codec),
+            Err("workflow_resume_requires_reconciliation"));
+        assert_eq!(native_resume_journal_with_codec(&Journal::new(), true, false, &["a/b".into()], codec),
+            Err("exec_idempotency_conflict"));
     }
 
     #[test]

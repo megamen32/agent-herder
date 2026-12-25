@@ -16,6 +16,7 @@ pub mod timers;
 pub mod exec_receipt;
 pub mod journal;
 pub mod resume;
+pub mod step_key;
 pub mod store_model;
 pub mod graph;
 pub mod schedule;

@@ -30,6 +30,8 @@ const __canonical = value => {
   return JSON.stringify(value);
 };
 const __stepOccurrences = new Map();
+const __encodedStepKeys = __percentEncodedStepKeys;
+const __encodeStepNameV1 = encodeURIComponent;
 globalThis.REVIEW_SCHEMA = {
   type: "object",
   additionalProperties: false,
@@ -158,11 +160,13 @@ const makeFacade = call => {
 };
 const __step = async (parentCall, name, options, fn) => {
   if (typeof options === "function") { fn = options; options = {}; }
-  const occurrenceScope = `${parentCall.__stepKey ?? ""}/${name}`;
+  if (__encodedStepKeys && typeof name !== "string") throw new TypeError("step name must be a string");
+  const stepName = __encodedStepKeys ? __encodeStepNameV1(name) : name;
+  const occurrenceScope = `${parentCall.__stepKey ?? ""}/${stepName}`;
   const occurrence = (__stepOccurrences.get(occurrenceScope) ?? 0) + 1;
   __stepOccurrences.set(occurrenceScope, occurrence);
   const hash = options && Object.prototype.hasOwnProperty.call(options, "deps") ? __hash(__canonical(options.deps)) : "-";
-  const stepKey = `${parentCall.__stepKey ? parentCall.__stepKey + "/" : ""}step:${name}#${occurrence}@${hash}`;
+  const stepKey = `${parentCall.__stepKey ? parentCall.__stepKey + "/" : ""}step:${stepName}#${occurrence}@${hash}`;
   let sequence = 0;
   const scopedCall = (kind, args, key = `${stepKey}/${sequence++}:${kind}`) => parentCall(kind, args, key);
   scopedCall.__key = kind => `${stepKey}/${sequence++}:${kind}`;
