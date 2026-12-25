@@ -39,7 +39,10 @@ const isFacadeSymbol = identifier => {
   const symbol = checker.getSymbolAtLocation(identifier);
   return symbol?.declarations?.some(declaration => declaration.getSourceFile().fileName === facadePath) ?? false;
 };
+const inspectedStepBodies = new Set();
 const inspectStepBody = body => {
+  if (inspectedStepBodies.has(body)) return;
+  inspectedStepBodies.add(body);
   const visit = node => {
     if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && facadeCalls.has(node.expression.text) && isFacadeSymbol(node.expression)) {
       const pos = parsed.getLineAndCharacterOfPosition(node.expression.getStart(parsed));
@@ -49,10 +52,49 @@ const inspectStepBody = body => {
   };
   visit(body);
 };
+const unwrapCallback = expression => {
+  while (expression && (ts.isParenthesizedExpression(expression) || ts.isAsExpression(expression)
+      || ts.isTypeAssertionExpression(expression) || ts.isSatisfiesExpression(expression)
+      || ts.isNonNullExpression(expression))) expression = expression.expression;
+  return expression;
+};
+const namedStepBody = identifier => {
+  const visited = new Set();
+  let expression = identifier;
+  // An immutable local alias chain is enough to establish exactly one body.
+  // Do not inspect a similarly named symbol from another scope or source file.
+  for (let hops = 0; hops < 64; hops++) {
+    expression = unwrapCallback(expression);
+    if (ts.isArrowFunction(expression) || ts.isFunctionExpression(expression)) return expression.body;
+    if (!ts.isIdentifier(expression)) return undefined;
+    const symbol = checker.getSymbolAtLocation(expression);
+    if (!symbol || visited.has(symbol)) return undefined;
+    visited.add(symbol);
+    const declarations = symbol.declarations ?? [];
+    if (!declarations.length || declarations.some(declaration => declaration.getSourceFile() !== parsed)) return undefined;
+    const functions = declarations.filter(declaration => ts.isFunctionDeclaration(declaration) && declaration.body);
+    if (functions.length === 1) return functions[0].body;
+    if (declarations.length !== 1) return undefined;
+    const declaration = declarations[0];
+    if (!ts.isVariableDeclaration(declaration) || !declaration.initializer
+        || !ts.isVariableDeclarationList(declaration.parent)
+        || !(declaration.parent.flags & ts.NodeFlags.Const)) return undefined;
+    expression = declaration.initializer;
+  }
+  return undefined;
+};
 const findSteps = node => {
   if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'step' && isFacadeSymbol(node.expression)) {
-    const body = node.arguments[node.arguments.length - 1];
-    if ((ts.isArrowFunction(body) || ts.isFunctionExpression(body)) && body.body) inspectStepBody(body.body);
+    const callback = unwrapCallback(node.arguments[node.arguments.length - 1]);
+    if (callback && (ts.isArrowFunction(callback) || ts.isFunctionExpression(callback))) inspectStepBody(callback.body);
+    else if (callback && ts.isIdentifier(callback)) {
+      const body = namedStepBody(callback);
+      if (body) inspectStepBody(body);
+      else {
+        const pos = parsed.getLineAndCharacterOfPosition(callback.getStart(parsed));
+        bareStepCalls.push(`${sourcePath}:${pos.line + 1}:${pos.character + 1} cannot verify named step callback; use a local function declaration, const callback, or inline function`);
+      }
+    }
   }
   ts.forEachChild(node, findSteps);
 };
