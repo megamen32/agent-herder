@@ -69,4 +69,5 @@ curl -fsSL https://github.com/megamen32/agent-herder/releases/latest/download/in
 - `.github/workflows/dev-channel.yml` — публикация `dev` после зелёного `main`. Тег `dev` стоит на месте, меняются только файлы релиза; коммит сборки указан в тексте релиза и в `SOURCE_SHA`.
 - `.github/workflows/release.yml` — выпуск версии.
 - `scripts/release_channel.py` — правила (чистые функции) и упаковка; `scripts/install.sh` — установка. Тест обоих: `tests/native/test_release_channel.py`.
+- `.github/workflows/main-compiles.yml` — сразу после мержа, вне общей очереди: собирается ли `main`. Если нет, `scripts/main_compiles_mail.py` (на server-100 по таймеру `deploy/systemd/main-compiles-mail.timer` раз в 3 минуты) пишет в тему почты `agents` и будит сессию автора последнего мержа. Поставить: скрипт в `~/.local/lib/main-compiles-mail/`, оба юнита в `~/.config/systemd/user/`, `systemctl --user enable --now main-compiles-mail.timer`. Тест: `tests/native/test_main_compiles_mail.py`.
 - `scripts/release_reliability.py` — раздел о надёжности; тест `tests/native/test_release_reliability.py`.
