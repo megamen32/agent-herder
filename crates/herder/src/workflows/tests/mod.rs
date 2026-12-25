@@ -5,7 +5,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 mod support;
 mod support_fakes;
 mod resume_journal;
-mod generation_metadata;
 mod latest_resume_source;
 mod artifacts_and_definitions;
 mod admission_and_cron;
