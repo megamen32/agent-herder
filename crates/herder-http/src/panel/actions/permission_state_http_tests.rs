@@ -1,0 +1,78 @@
+//! Actual panel GET, selected owner, and read-only permission projection.
+use super::*;
+use herder::{
+    application::scoped_stop::{ScopedAuthority, mcp_task_server::ScopedTaskServer},
+    auth::identity::{Caller, ConnectionIdentity, PrincipalId, VerifiedPrincipal},
+    mcp::transport::{ApplicationFuture, ApplicationPort},
+};
+use rmcp::model::CallToolResult;
+use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+
+struct PermissionOwner { calls: AtomicUsize, reply: std::sync::Mutex<Value> }
+impl ApplicationPort for PermissionOwner {
+    fn call<'a>(&'a self, identity: &'a ConnectionIdentity, request: catalog::Request) -> ApplicationFuture<'a> {
+        Box::pin(async move {
+            assert!(matches!(identity.caller(), Caller::Principal(p) if p.id.0 == "fixture-owner"));
+            if let catalog::Request::Session(catalog::Session::Resolve { harness, native_session_id, node_ref }) = request {
+                if harness != "zcode" || native_session_id != "fixture-session" || node_ref.as_deref() != Some("fixture-host") {
+                    return Some(CallToolResult::structured_error(json!({"code":"native_session_not_registered","effect":"none"})));
+                }
+                return Some(CallToolResult::structured(json!({"session_ref":"session:fixture","owner":{"instance_ref":"fixture-instance","node_ref":"fixture-host","harness":"zcode","native_session_id":"fixture-session"}})));
+            }
+            // The baseline dispatches no owner permission-state read. Narrow this
+            // fixture to the exact hidden typed read when the implementation exists.
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Some(CallToolResult::structured(self.reply.lock().unwrap().clone()))
+        })
+    }
+}
+
+fn native() -> Value {
+    json!({"target":{"hostId":"fixture-host","harness":"zcode","sessionId":"fixture-session"},
+        "scope":"session","currentMode":"yolo","canSetMode":true,"supportedModes":["yolo"],
+        "pendingRequests":[{"id":"private-id","canRespond":true,"command":"private-command","reason":"private-reason"}],
+        "observedAt":"2026-12-25T00:00:00Z"})
+}
+
+#[tokio::test]
+async fn exact_permission_state_get_is_read_only_and_never_exposes_pending_details() {
+    let dir = tempfile::tempdir().unwrap();
+    let authority = Arc::new(ScopedAuthority::new(dir.path().join("db"),dir.path().join("gate"),"fixture".into()).unwrap());
+    let fixture = Arc::new(PermissionOwner { calls: AtomicUsize::new(0), reply: std::sync::Mutex::new(native()) });
+    let owner = Arc::new(ScopedTaskServer::new(ConnectionIdentity::new(Caller::Principal(VerifiedPrincipal { id: PrincipalId("fixture-owner".into()) }),None),vec![],authority,fixture.clone()));
+    let panel = Panel { sources: crate::panel::fixed_sources(vec![crate::panel::Source::new("fixture-instance","fixture-host","zcode",owner.clone())]),server:owner.into(),harness:"zcode".into(),host:"fixture-host".into() };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}",listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener,crate::panel::routes(panel,None,false,false)).await.unwrap() });
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let url = format!("{base}/api/sessions/zcode/fixture-session/permissions?hostId=fixture-host");
+    let read = || { let client=client.clone(); let url=url.clone(); async move {
+        client.get(url).send().await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap()
+    }};
+    let state = read().await;
+    assert_eq!(state["available"],true,"owner state must no longer be a stub: {state}");
+    assert_eq!(fixture.calls.load(Ordering::SeqCst),1);
+    let display=&state["permissionState"];
+    assert_eq!(display["currentMode"],"yolo");
+    assert_eq!(display["canSetMode"],false);
+    assert_eq!(display["pendingCount"],1);
+    assert!(!state.to_string().contains("private-"));
+    assert!(display.get("pendingRequests").is_none());
+    for bad in [json!(null), {
+        let mut x=native();x["target"]["sessionId"]=json!("foreign");x
+    }, {
+        let mut x=native();x["pendingRequests"]=json!("malformed");x
+    }] {
+        *fixture.reply.lock().unwrap()=bad;
+        assert_eq!(read().await["available"],false);
+    }
+    assert_eq!(fixture.calls.load(Ordering::SeqCst),4);
+    for (h,id,host) in [("zcode","foreign","fixture-host"),("zcode","fixture-session","wrong-host"),("opencode","fixture-session","fixture-host")] {
+        let response=client.get(format!("{base}/api/sessions/{h}/{id}/permissions?hostId={host}")).send().await.unwrap();
+        assert!(!response.status().is_success());
+    }
+    let mode=client.post(&url).json(&json!({"hostId":"fixture-host","inputId":"never","expectedCurrentMode":"yolo","mode":"yolo"})).send().await.unwrap();
+    assert_eq!(mode.status(),reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(fixture.calls.load(Ordering::SeqCst),4);
+    server.abort();
+}
