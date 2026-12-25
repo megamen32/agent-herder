@@ -262,7 +262,7 @@ pub fn decide_send(
 
 #[path = "adapter_relax.rs"]
 mod relax;
-pub use relax::relax_unknown;
+pub use relax::{recheck_send, relax_unknown};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestKey(pub String);
