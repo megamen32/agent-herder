@@ -26,6 +26,21 @@ impl<T> Roster<T> {
         self.owners().len()
     }
 
+    /// Puts `owner` in the seat at `index`, copying the list as `push` does.
+    /// An index past the end changes nothing.
+    pub(crate) fn replace_at(&self, index: usize, owner: T) {
+        let mut guard = self
+            .owners
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if index >= guard.len() {
+            return;
+        }
+        let mut next: Vec<Arc<T>> = guard.iter().cloned().collect();
+        next[index] = Arc::new(owner);
+        *guard = Arc::new(next);
+    }
+
     /// Appends one owner after the existing ones. Callers check admission first.
     pub(crate) fn push(&self, owner: T) {
         let mut guard = self

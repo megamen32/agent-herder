@@ -5,6 +5,10 @@ mod browser_backend;
 mod bindings;
 #[path = "scoped_profile/launch.rs"]
 mod launch;
+#[path = "scoped_profile/protected_read.rs"]
+mod protected_read;
+#[path = "scoped_profile/fingerprint.rs"]
+mod fingerprint;
 #[path = "scoped_profile/trust.rs"]
 mod trust;
 #[path = "scoped_profile/types.rs"]
@@ -18,6 +22,7 @@ mod enrollment_tests;
 mod opened_owner;
 
 pub use launch::{open, open_owner};
+pub use protected_read::read_trusted_text;
 // Public paths kept for callers outside this binary; the integration test that
 // includes this file does not use every re-export.
 #[allow(unused_imports)]

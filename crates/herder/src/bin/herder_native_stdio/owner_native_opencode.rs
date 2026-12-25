@@ -298,6 +298,7 @@ pub async fn build(
         .with_create_policy(policy.clone())
         .with_reconciler(reconciler);
     Ok(BoundOwner {
+        seat: Default::default(),
         canonical_chat_owner: false,
         callback_mode: Some(catalog::DeliveryMode::Queue),
         callback_control: None,

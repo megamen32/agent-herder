@@ -162,7 +162,7 @@ impl ApplicationPort for OwnerApp {
                     ),
                 });
             }
-            if let Some(result) = self.policy.discover_instance(identity, &request, Some(&capabilities)) {
+            if let Some(result) = self.policy.discover_instance(identity, &request, Some(&capabilities), None) {
                 return Some(result);
             }
             if matches!(

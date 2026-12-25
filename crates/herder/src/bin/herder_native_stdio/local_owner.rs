@@ -23,6 +23,8 @@ mod owner_native_opencode;
 mod owner_opencode;
 #[path = "owner_policy.rs"]
 mod owner_policy;
+#[path = "owner_refresh.rs"]
+pub mod owner_refresh;
 #[path = "owner_rag.rs"]
 mod owner_rag;
 #[path = "owner_reads.rs"]

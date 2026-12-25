@@ -150,10 +150,13 @@ impl ApplicationPort for App {
                     .await,
                 );
             }
-            if let Some(result) =
-                self.policy
-                    .discover_instance(identity, &request, Some(&self.adapter.capabilities()))
-            {
+            let runner = self.adapter.runner_executable();
+            if let Some(result) = self.policy.discover_instance(
+                identity,
+                &request,
+                Some(&self.adapter.capabilities()),
+                Some(runner.as_path()),
+            ) {
                 return Some(result);
             }
             if let catalog::Request::Automation(catalog::Automation::WaitStatus {

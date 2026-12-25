@@ -22,6 +22,7 @@ pub fn profile_paths(args: &[&str]) -> Result<Vec<std::path::PathBuf>, &'static 
             | "--auth-config"
             | "--web-root"
             | "--public-origin"
+            | "--owner-profile-list"
             | "--issue-oauth-token" => {
                 index += 2;
             }

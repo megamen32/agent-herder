@@ -157,6 +157,11 @@ impl RecoveryListing for AhapOpenCode {
     }
 }
 impl AhapOpenCode {
+    /// The executable of the runner behind this adapter now; it changes on a runner swap.
+    pub fn runner_executable(&self) -> std::path::PathBuf {
+        self.client.runner_executable()
+    }
+
     pub fn new(
         client: Arc<AhapClient>,
         instance: InstanceRef,

@@ -6,6 +6,33 @@ use herder::application::scoped_stop::{
     wait_automation::DependencyRegistry,
 };
 use std::collections::HashMap;
+use crate::local_owner::owner_refresh::{plan::{Runner, Seat}, runner::Launch};
+use herder::adapters::ahap::{ReplaceError, RunnerLaunch};
+use std::time::Duration;
+
+/// Why a runner swap did not happen.
+#[derive(Debug)]
+pub enum SwapError {
+    /// Another swap or a call in flight outlasted the patience. Not a failure: try again.
+    Busy,
+    Failed(String),
+}
+
+/// The planner's view of one running owner.
+fn seat_of(binding: &BoundOwner) -> Seat {
+    Seat {
+        instance: binding.instance.instance_id.clone(),
+        principal: binding.policy.principal.0.clone(),
+        fingerprint: binding.seat.fingerprint.clone(),
+        launch: binding.seat.ahap.as_ref().map(|client| Launch {
+            executable: client.runner_executable(),
+            args: client.runner_args(),
+        }),
+        available: binding.adapter_available,
+        runner: binding.seat.runner(),
+        reason: binding.startup_reason.clone(),
+    }
+}
 
 /// Pure: whether one more owner may join a running process. All owners share
 /// one principal, each instance appears once, and the owner limit holds.
@@ -79,6 +106,13 @@ fn build_one(
     registry: Arc<DependencyRegistry>,
     runtime: &tokio::runtime::Handle,
 ) -> Result<BoundOwner, String> {
+    let fingerprint = profile.fingerprint.clone();
+    let ahap_runner = profile.owner.has_ahap_runner();
+    let seat = move |mut binding: BoundOwner| {
+        binding.seat.fingerprint = fingerprint.clone();
+        binding.seat.ahap_runner = ahap_runner;
+        binding
+    };
     let fallback = profile.clone();
     let harness = profile.owner.kind.clone();
     let instance = profile.owner.instance.clone();
@@ -93,7 +127,7 @@ fn build_one(
     }
     .map_err(|error| error.to_string());
     match result {
-        Ok(binding) => Ok(binding),
+        Ok(binding) => Ok(seat(binding)),
         Err(error) => {
             let reason = error.to_string();
             herder::qlog!(
@@ -101,6 +135,7 @@ fn build_one(
                 harness, instance
             );
             super::super::owner_unavailable::build_with_reason(fallback, registry, reason)
+                .map(seat)
                 .map_err(|error| error.to_string())
         }
     }
@@ -250,6 +285,10 @@ impl LiveOwners {
             .await
             .map_err(|error| error.to_string())?;
         let mut binding = built?;
+        // A dead adapter is not seated: the watcher retries the profile later.
+        if !binding.adapter_available {
+            return Err(unavailable_reason(&binding));
+        }
         self.limits
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
@@ -269,6 +308,85 @@ impl LiveOwners {
         super::port::FleetPort::attach(&self.roster);
         Ok(())
     }
+
+    /// The owners as the planner sees them now.
+    pub fn seats(&self) -> Vec<Seat> {
+        self.roster.owners().iter().map(|binding| seat_of(binding)).collect()
+    }
+
+    /// Replaces the runner behind one owner. Runs off the async runtime: the wait for a call in
+    /// flight blocks.
+    pub async fn swap(&self, instance: &str, launch: Launch, patience: Duration) -> Result<(), SwapError> {
+        let owner = self
+            .roster
+            .owners()
+            .iter()
+            .find(|binding| binding.instance.instance_id == instance)
+            .cloned()
+            .ok_or_else(|| SwapError::Failed("no such owner".into()))?;
+        let client = owner
+            .seat
+            .ahap
+            .clone()
+            .ok_or_else(|| SwapError::Failed("owner has no AHAP runner".into()))?;
+        let replacement = RunnerLaunch { executable: launch.executable, args: launch.args };
+        let result = tokio::task::spawn_blocking(move || client.replace_runner(replacement, patience))
+            .await
+            .map_err(|error| SwapError::Failed(error.to_string()))?;
+        match result {
+            Ok(()) => Ok(()),
+            Err(ReplaceError::Busy) => Err(SwapError::Busy),
+            Err(error) => Err(SwapError::Failed(error.to_string())),
+        }
+    }
+
+    /// Rebuilds one owner from its profile. Nothing changes unless the new owner is available;
+    /// otherwise the old seat stays and the reason comes back.
+    pub async fn reconnect(&self, profile: OpenedOwner) -> Result<(), String> {
+        let _admission = self.admission.lock().await;
+        let instance = profile.owner.instance.clone();
+        let index = self
+            .roster
+            .owners()
+            .iter()
+            .position(|binding| binding.instance.instance_id == instance)
+            .ok_or_else(|| "no such owner".to_owned())?;
+        let list_config = list_configs(std::slice::from_ref(&profile));
+        let registry = self.registry.clone();
+        let runtime = self.runtime.clone();
+        let built = tokio::task::spawn_blocking(move || build_one(profile, registry, &runtime))
+            .await
+            .map_err(|error| error.to_string())?;
+        let mut binding = built?;
+        if !binding.adapter_available {
+            return Err(unavailable_reason(&binding));
+        }
+        self.limits
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .apply(&mut binding, &list_config);
+        self.registry
+            .replace(binding.source.clone())
+            .map_err(str::to_owned)?;
+        self.driver
+            .replace(binding.driver_owner())
+            .map_err(str::to_owned)?;
+        herder::application::completion::extend_callback_delivery(
+            crate::local_owner::callback_routes(std::iter::once(&binding)),
+        );
+        self.waker.admit(&binding);
+        self.roster.replace_at(index, binding);
+        super::port::FleetPort::attach(&self.roster);
+        Ok(())
+    }
+}
+
+/// The reason an owner is not available: its startup failure.
+fn unavailable_reason(binding: &BoundOwner) -> String {
+    binding
+        .startup_reason
+        .clone()
+        .unwrap_or_else(|| "adapter unavailable".to_owned())
 }
 
 /// Pure: the index of the owner that answers for the process. The first one whose

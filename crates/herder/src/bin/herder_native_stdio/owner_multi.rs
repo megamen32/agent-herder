@@ -126,4 +126,4 @@ use listing::*;
 use port::*;
 use routes::*;
 pub(super) use serve::serve_bindings;
-pub use serve::{LiveOwners, build_http, serve};
+pub use serve::{LiveOwners, SwapError, build_http, serve};

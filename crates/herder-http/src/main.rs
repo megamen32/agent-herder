@@ -13,6 +13,8 @@ mod access;
 mod adapter_profile;
 mod auth_trace;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod caller;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod drain;
 mod hooks;
 mod oauth;
@@ -21,6 +23,8 @@ mod oidc;
 mod operator;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod panel;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod owner_list;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod preflight;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -44,6 +48,8 @@ use std::{
     sync::Arc,
 };
 use tower_http::services::ServeDir;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use caller::has_local_opencode_caller;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn sso_owner_subject(principal: &str, configured: Option<String>) -> String {
@@ -117,6 +123,7 @@ async fn run(ownership: &mut production::Ownership) -> Result<(), Box<dyn std::e
     let arg_refs: Vec<&str> = raw_args.iter().map(String::as_str).collect();
     let mut args = raw_args.iter().skip(1);
     let (mut config, mut web, mut insecure) = (None, None, false);
+    let mut profile_list = None;
     let mut public_origin = None;
     let mut issue_token = None;
     while let Some(flag) = args.next() {
@@ -128,6 +135,11 @@ async fn run(ownership: &mut production::Ownership) -> Result<(), Box<dyn std::e
         match flag.as_str() {
             "--listen" => addr = value.parse()?,
             "--trusted-owner-profile" => {}
+            "--owner-profile-list" => {
+                if profile_list.replace(PathBuf::from(value)).is_some() {
+                    return Err("--owner-profile-list given twice".into());
+                }
+            }
             "--auth-config" => config = Some(value),
             "--web-root" => web = Some(PathBuf::from(value)),
             "--public-origin" => public_origin = Some(value),
@@ -196,10 +208,13 @@ async fn run(ownership: &mut production::Ownership) -> Result<(), Box<dyn std::e
             resource: format!("{origin}/mcp"),
         };
     }
-    let mut profiles = profile_paths
+    let profiles = profile_paths
         .iter()
         .map(|path| local_owner::scoped_profile::open_http_owner(path))
         .collect::<Result<Vec<_>, _>>()?;
+    let service_exec = matches!(&cfg, access::Config::OAuth { .. } | access::Config::Oidc(_));
+    let (mut profiles, watch) =
+        owner_list::start_profiles(profiles, &profile_paths, profile_list, service_exec);
     let owner = profiles
         .first()
         .ok_or("--trusted-owner-profile required")?
@@ -226,7 +241,7 @@ async fn run(ownership: &mut production::Ownership) -> Result<(), Box<dyn std::e
     }
     ownership.claim(&mut profiles)?;
     let owner = profiles[0].owner.clone();
-    if profiles.len() == 1 {
+    if profiles.len() == 1 && watch.is_none() {
         let profile = profiles.pop().ok_or("--trusted-owner-profile required")?;
         let (server, _callback_bindings) = local_owner::server(profile).await?;
         let server = Arc::new(server);
@@ -252,6 +267,9 @@ async fn run(ownership: &mut production::Ownership) -> Result<(), Box<dyn std::e
     }
 
     let live = local_owner::owner_multi::build_http(profiles).await?;
+    if let Some(options) = watch {
+        local_owner::owner_refresh::run::start(live.clone(), options);
+    }
     let server = live.primary();
     let readers = preflight::live_readers(live.clone());
     let handler = live.clone();
@@ -271,92 +289,6 @@ async fn run(ownership: &mut production::Ownership) -> Result<(), Box<dyn std::e
         oauth,
     )
     .await
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn has_local_opencode_caller<'a>(
-    owner: &local_owner::scoped_profile::OwnerProfile,
-    profiles: impl IntoIterator<Item = &'a local_owner::scoped_profile::OwnerProfile>,
-) -> bool {
-    // The header carries a session ID only, so it cannot select a remote node or owner.
-    profiles.into_iter().any(|binding| {
-        binding.kind == "opencode"
-            && binding.node == owner.node
-            && binding.principal == owner.principal
-    })
-}
-
-#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
-mod caller_profile_tests {
-    use super::{has_local_opencode_caller, local_owner::scoped_profile::OwnerProfile};
-
-    fn profile(kind: &str, node: &str, principal: &str) -> OwnerProfile {
-        serde_json::from_value(serde_json::json!({
-            "kind": kind, "node": node, "principal": principal, "instance": kind,
-            "executable": "/fixture/runner", "code_home": "/fixture", "cwd": "/fixture"
-        }))
-        .unwrap()
-    }
-
-    #[test]
-    fn owner_request_limit_defaults_and_clamps_invalid_values() {
-        use serde_json::json;
-        let mut profile = json!({"kind":"codex","node":"local","principal":"owner","instance":"codex",
-            "executable":"/fixture/runner","code_home":"/fixture","cwd":"/fixture"});
-        assert_eq!(
-            serde_json::from_value::<OwnerProfile>(profile.clone())
-                .unwrap()
-                .request_limit,
-            8
-        );
-        profile["request_limit"] = json!(2);
-        assert_eq!(
-            serde_json::from_value::<OwnerProfile>(profile.clone())
-                .unwrap()
-                .request_limit,
-            2
-        );
-        for (value, expected) in [
-            (json!(0), 8),
-            (json!(9), 9),
-            (json!(999), 64),
-            (json!("4"), 8),
-            (json!(-1), 8),
-            (json!(null), 8),
-        ] {
-            profile["request_limit"] = value;
-            assert_eq!(
-                serde_json::from_value::<OwnerProfile>(profile.clone())
-                    .unwrap()
-                    .request_limit,
-                expected
-            );
-        }
-    }
-
-    #[test]
-    fn codex_primary_uses_only_the_same_owner_and_node_opencode_binding() {
-        let codex = profile("codex", "local", "owner");
-        let zcode = profile("zcode", "local", "owner");
-        let chatgpt = profile("chatgpt", "local", "owner");
-        let remote = profile("opencode", "remote", "owner");
-        let other_owner = profile("opencode", "local", "other");
-        let opencode = profile("opencode", "local", "owner");
-
-        assert!(!has_local_opencode_caller(
-            &codex,
-            [&codex, &zcode, &chatgpt]
-        ));
-        assert!(!has_local_opencode_caller(
-            &codex,
-            [&codex, &remote, &other_owner]
-        ));
-        assert!(has_local_opencode_caller(
-            &codex,
-            [&codex, &zcode, &chatgpt, &opencode]
-        ));
-        assert!(has_local_opencode_caller(&opencode, [&opencode]));
-    }
 }
 
 #[cfg(unix)]

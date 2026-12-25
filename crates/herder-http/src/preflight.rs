@@ -222,26 +222,32 @@ pub fn live_readers(live: herder::local_owner::owner_multi::LiveOwners) -> Reade
 }
 
 /// The panel's sources, kept across requests: an owner keeps its snapshot cache,
-/// and an owner added at runtime gets one when it first appears. With no readers
-/// (a single profile) the panel is `own` alone.
+/// an owner added at runtime gets one when it first appears, and an owner rebuilt by a
+/// reconnect gets a new one. With no readers (a single profile) the panel is `own` alone.
 pub fn live_sources(readers: Readers, own: crate::panel::Source) -> crate::panel::Sources {
-    let known = std::sync::Mutex::new((
-        std::collections::HashSet::<(String, String)>::new(),
-        Vec::<crate::panel::Source>::new(),
-    ));
+    type Known = (
+        String,
+        String,
+        herder::application::scoped_stop::mcp_task_server::ScopedTaskServer,
+        crate::panel::Source,
+    );
+    let known = std::sync::Mutex::new(Vec::<Known>::new());
     Arc::new(move || {
         let found = readers();
         if found.is_empty() {
             return Arc::new(vec![own.clone()]);
         }
         let mut known = known.lock().unwrap_or_else(|poison| poison.into_inner());
-        let (seen, sources) = &mut *known;
         for (host, id, kind, server) in found {
-            if seen.insert((id.clone(), host.clone())) {
-                sources.push(crate::panel::Source::new(&id, &host, &kind, Arc::new(server)));
+            let position = known.iter().position(|(h, i, _, _)| *h == host && *i == id);
+            let source = || crate::panel::Source::new(&id, &host, &kind, Arc::new(server.clone()));
+            match position {
+                Some(index) if known[index].2.same_as(&server) => {}
+                Some(index) => known[index] = (host.clone(), id.clone(), server.clone(), source()),
+                None => known.push((host.clone(), id.clone(), server.clone(), source())),
             }
         }
-        Arc::new(sources.clone())
+        Arc::new(known.iter().map(|(_, _, _, source)| source.clone()).collect())
     })
 }
 

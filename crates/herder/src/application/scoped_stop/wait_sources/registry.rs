@@ -93,6 +93,25 @@ impl DependencyRegistry {
         *guard = Some(Arc::new(next));
         Ok(())
     }
+    /// Replaces the source of the same instance. The whole resulting list gets the same
+    /// validation as `configure`; on error the previous list stays in place.
+    pub fn replace(&self, source: Arc<DependencySource>) -> std::result::Result<(), &'static str> {
+        let mut guard = self.write();
+        let current = guard.as_ref().ok_or("dependency_registry_unavailable")?;
+        let same = |other: &DependencySource| {
+            other.instance.node.0 == source.instance.node.0
+                && other.instance.instance_id == source.instance.instance_id
+        };
+        let index = current
+            .iter()
+            .position(|other| same(other))
+            .ok_or("dependency_registry_unavailable")?;
+        let mut next: Vec<Arc<DependencySource>> = current.iter().cloned().collect();
+        next[index] = source;
+        validate_source_set(&source_facts(&next)?)?;
+        *guard = Some(Arc::new(next));
+        Ok(())
+    }
     fn read(&self) -> RwLockReadGuard<'_, Option<Arc<Vec<Arc<DependencySource>>>>> {
         // The list is replaced whole, so a poisoned lock still holds a usable value.
         self.sources.read().unwrap_or_else(|poison| poison.into_inner())

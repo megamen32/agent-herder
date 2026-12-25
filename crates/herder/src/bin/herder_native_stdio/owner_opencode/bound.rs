@@ -67,8 +67,9 @@ impl BoundOwner {
     }
 
     pub fn driver_owner(&self) -> AutomationOwner {
+        let key = self.instance.instance_id.clone();
         if !self.adapter_available {
-            return AutomationOwner::new(self.identity.clone(), vec![]);
+            return AutomationOwner::new(self.identity.clone(), vec![]).keyed(key);
         }
         let mut modules: Vec<Arc<dyn AutomationTick>> = Vec::new();
         if let Some(process) = &self.process {
@@ -81,7 +82,7 @@ impl BoundOwner {
         if let Some(autopilot) = &self.autopilot {
             modules.push(autopilot.clone());
         }
-        AutomationOwner::new(self.identity.clone(), modules)
+        AutomationOwner::new(self.identity.clone(), modules).keyed(key)
     }
 }
 pub(crate) fn merge_wait_status(

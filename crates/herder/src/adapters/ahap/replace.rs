@@ -69,6 +69,11 @@ impl AhapClient {
         self.live().config.executable.clone()
     }
 
+    /// The arguments of the runner this client currently talks to.
+    pub fn runner_args(&self) -> Vec<String> {
+        self.live().config.args.clone()
+    }
+
     /// Replaces the runner process behind this client. A call in flight finishes on the old runner,
     /// the old runner is retired before the new one gets any call, and every failure before the
     /// install leaves the old runner serving.

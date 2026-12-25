@@ -64,13 +64,21 @@ pub trait AutomationTick: Send + Sync + 'static {
 pub struct AutomationOwner {
     identity: ConnectionIdentity,
     modules: Vec<Weak<dyn AutomationTick>>,
+    /// Owners with the same key share one slot: a newcomer takes it over once the tick ends.
+    key: Option<String>,
 }
 impl AutomationOwner {
     pub fn new(identity: ConnectionIdentity, modules: Vec<Arc<dyn AutomationTick>>) -> Self {
         Self {
             identity,
             modules: modules.iter().map(Arc::downgrade).collect(),
+            key: None,
         }
+    }
+
+    pub fn keyed(mut self, key: String) -> Self {
+        self.key = Some(key);
+        self
     }
 }
 
@@ -118,6 +126,13 @@ impl GrowableDriver {
         *admitted += 1;
         Ok(())
     }
+
+    /// Takes over the slot of the owner with the same key, after its running tick ends.
+    /// The count of owners does not change.
+    pub fn replace(&self, owner: AutomationOwner) -> Result<(), &'static str> {
+        let _admitted = self.admitted.lock().unwrap_or_else(|poison| poison.into_inner());
+        self.incoming.send(owner).map_err(|_| "driver_stopped")
+    }
 }
 
 fn check_owner_count(count: usize) -> io::Result<()> {
@@ -135,16 +150,39 @@ fn has_room(admitted: usize) -> bool {
     admitted < MAX_AUTOMATION_OWNERS
 }
 
+/// One owner and its tick in flight. A replacement waits in `pending` until the tick ends.
+struct Slot {
+    owner: AutomationOwner,
+    running: Option<tokio::task::JoinHandle<()>>,
+    pending: Option<AutomationOwner>,
+}
+
+impl Slot {
+    fn new(owner: AutomationOwner) -> Self {
+        Self { owner, running: None, pending: None }
+    }
+}
+
+/// Pure over the slot list: a keyed owner that already has a slot replaces it when that tick
+/// ends; anything else gets a new slot.
+fn admit_or_replace(slots: &mut Vec<Slot>, owner: AutomationOwner) {
+    let existing = owner
+        .key
+        .as_ref()
+        .and_then(|key| slots.iter_mut().find(|slot| slot.owner.key.as_ref() == Some(key)));
+    match existing {
+        Some(slot) => slot.pending = Some(owner),
+        None => slots.push(Slot::new(owner)),
+    }
+}
+
 fn run(
     owners: Vec<AutomationOwner>,
     mut incoming: Option<tokio::sync::mpsc::UnboundedReceiver<AutomationOwner>>,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut slots: Vec<_> = owners
-            .into_iter()
-            .map(|owner| (owner, None::<tokio::task::JoinHandle<()>>))
-            .collect();
+        let mut slots: Vec<Slot> = owners.into_iter().map(Slot::new).collect();
         let mut interval = tokio::time::interval(Duration::from_secs(2));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         tokio::pin!(shutdown);
@@ -156,18 +194,23 @@ fn run(
             }
             if let Some(receiver) = incoming.as_mut() {
                 while let Ok(owner) = receiver.try_recv() {
-                    slots.push((owner, None));
+                    admit_or_replace(&mut slots, owner);
                 }
             }
             let mut alive = false;
-            for (owner, running) in &mut slots {
-                if running.as_ref().is_some_and(|task| !task.is_finished()) {
+            for slot in &mut slots {
+                if slot.running.as_ref().is_some_and(|task| !task.is_finished()) {
                     alive = true;
                     continue;
                 }
-                if let Some(done) = running.take() {
+                if let Some(done) = slot.running.take() {
                     let _ = done.await;
                 }
+                if let Some(next) = slot.pending.take() {
+                    slot.owner = next;
+                }
+                let owner = &slot.owner;
+                let running = &mut slot.running;
                 let modules: Vec<_> = owner.modules.iter().filter_map(Weak::upgrade).collect();
                 if modules.is_empty() {
                     continue;
@@ -184,8 +227,8 @@ fn run(
                 break;
             }
         }
-        for (_, running) in slots {
-            if let Some(tick) = running {
+        for slot in slots {
+            if let Some(tick) = slot.running {
                 let _ = tick.await;
             }
         }
@@ -299,5 +342,32 @@ mod tests {
         let driver = start_growable(owners).unwrap();
         let extra = AutomationOwner::new(ConnectionIdentity::new(Caller::Unknown, None), vec![]);
         assert_eq!(driver.add(extra), Err("invalid_owner_count"));
+    }
+}
+
+#[cfg(test)]
+mod slot_tests {
+    use super::*;
+    use crate::auth::identity::{Caller, ConnectionIdentity};
+
+    fn owner(key: Option<&str>) -> AutomationOwner {
+        let owner = AutomationOwner::new(ConnectionIdentity::new(Caller::Unknown, None), vec![]);
+        match key {
+            Some(key) => owner.keyed(key.into()),
+            None => owner,
+        }
+    }
+
+    #[test]
+    fn keyed_newcomer_takes_its_slot_and_others_are_appended() {
+        let mut slots = vec![Slot::new(owner(Some("a"))), Slot::new(owner(None))];
+        admit_or_replace(&mut slots, owner(Some("a")));
+        assert_eq!(slots.len(), 2, "same key reuses the slot");
+        assert!(slots[0].pending.is_some(), "the newcomer waits for the running tick");
+        admit_or_replace(&mut slots, owner(Some("c")));
+        assert_eq!(slots.len(), 3, "a new key gets a new slot");
+        assert!(slots[2].pending.is_none());
+        admit_or_replace(&mut slots, owner(None));
+        assert_eq!(slots.len(), 4, "an unkeyed owner is always appended");
     }
 }
