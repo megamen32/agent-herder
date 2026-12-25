@@ -8,7 +8,13 @@ struct DeadChat(RetryingChild);
 impl ApplicationPort for DeadChat {
     fn call<'a>(&'a self, identity: &'a ConnectionIdentity, request: catalog::Request) -> ApplicationFuture<'a> {
         Box::pin(async move {
-            let stop = matches!(request, catalog::Request::Stop(_));
+            let mut stop = false;
+            if let catalog::Request::Stop(catalog::Stop::Stop { expected_delivery_key, .. }) = &request {
+                stop = true;
+                // A late stop must name this delivery, or it may hit the next turn of the chat.
+                let sent = self.0.0.lock().unwrap().iter().find(|event| event["op"] == "deliver").unwrap()["key"].clone();
+                assert_eq!(json!(expected_delivery_key), sent);
+            }
             let answer = self.0.call(identity, request).await;
             if stop { None } else { answer }
         })
