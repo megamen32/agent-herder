@@ -172,8 +172,8 @@ fn a_submitted_form_is_judged_by_the_answers_of_the_site() {
         (json!({"ok":false,"status":0}), Value::Null, Submitted::Unanswered),
         (Value::Null, json!({"ok":false,"status":404}), Submitted::WithoutLogin),
         (Value::Null, json!({"ok":false,"status":502}), refused("ChatGPT answered with status 502")),
-        (Value::Null, json!({"ok":true,"status":200}), Submitted::Unanswered),
-        (Value::Null, Value::Null, Submitted::Unanswered),
+        (Value::Null, json!({"ok":true,"status":200}), Submitted::Waiting),
+        (Value::Null, Value::Null, Submitted::Waiting),
     ] {
         let answer = json!({"created":created,"discovered":discovered,"connect":true});
         assert_eq!(submitted(&answer), expected, "{answer}");
