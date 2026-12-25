@@ -22,6 +22,21 @@ pub(super) fn confirmed(snapshot: &Value, route: &str, before: &[String], text: 
     shows(prompt["text"].as_str()?, text).then(|| id.to_owned())
 }
 
+/// Pure: the id of the one prompt the tab draws after the last prompt known before the click, whatever its text. The page draws
+/// a prompt as markup and may lose words of it (live 25.12: a prompt in a known chat read `text_differs` for 45 and 113 seconds,
+/// and the profile's one runner was held all that time). `None` when no known prompt is drawn (nothing says where the new ones
+/// begin) or when more than one follows: then the text decides again. The same rule as for the prompts of the page's stream.
+pub(super) fn only_new(snapshot: &Value, route: &str, before: &[String]) -> Option<String> {
+    if snapshot["href"] != format!("{ORIGIN}/c/{route}") {
+        return None;
+    }
+    let prompts = snapshot["prompts"].as_array()?;
+    let known = prompts.iter().rposition(|prompt| prompt["id"].as_str().is_some_and(|id| before.iter().any(|old| old == id)))?;
+    let [prompt] = &prompts[known + 1..] else { return None };
+    prompt["text"].as_str().filter(|text| !text.trim().is_empty())?;
+    prompt["id"].as_str().filter(|id| native_id(id)).map(str::to_owned)
+}
+
 /// The longest label of a button under a folded prompt ("Показать ещё", "Show more") that is not taken for text.
 const LABEL_CHARS: usize = 40;
 
@@ -51,7 +66,11 @@ pub(in crate::adapters::chatgpt) async fn upgrade(
         validate(&result, &reader.account_scope).map_err(|_| "validate")?;
         let value = result.get_mut("value").map(Value::take).ok_or("no_value")?;
         let snapshot: Value = serde_json::from_str(value.as_str().ok_or("not_string")?).map_err(|_| "parse")?;
-        confirmed(&snapshot, route, before, text).ok_or_else(|| unmatched(&snapshot, route, before, text))
+        confirmed(&snapshot, route, before, text).or_else(|| {
+            let id = only_new(&snapshot, route, before)?;
+            crate::adapters::chatgpt::diag_emit("chatgpt receipt accepted from the only new prompt the tab draws: its text is not the text sent");
+            Some(id)
+        }).ok_or_else(|| unmatched(&snapshot, route, before, text))
     }
     .await;
     match shown {
@@ -117,6 +136,26 @@ mod tests {
         ] {
             assert_eq!(unmatched(&snapshot, ROUTE, &before, "x"), reason);
         }
+    }
+
+    #[test]
+    fn table_the_one_prompt_drawn_after_the_last_known_one_is_ours_whatever_its_text() {
+        let href = format!("https://chatgpt.com/c/{ROUTE}");
+        let before = vec!["old-1".to_string(), "old-2".to_string()];
+        let row = |id: &str, text: Value| json!({"id": id, "text": text});
+        let (old_1, old_2) = (row("old-1", json!("a")), row("old-2", json!("b")));
+        for (name, snapshot, expected) in [
+            ("one after the last known", json!({"href":href,"prompts":[row("older-0", json!("x")), old_1, old_2, row("new-3", json!("other"))]}), Some("new-3")),
+            ("nothing new", json!({"href":href,"prompts":[old_1, old_2]}), None),
+            ("two new: the text decides", json!({"href":href,"prompts":[old_2, row("new-3", json!("c")), row("new-4", json!("d"))]}), None),
+            ("no known prompt is drawn", json!({"href":href,"prompts":[row("new-3", json!("c"))]}), None),
+            ("no text yet", json!({"href":href,"prompts":[old_2, row("new-3", Value::Null)]}), None),
+            ("another chat", json!({"href":"https://chatgpt.com/c/other","prompts":[old_2, row("new-3", json!("c"))]}), None),
+            ("bad id", json!({"href":href,"prompts":[old_2, row("new 3", json!("c"))]}), None),
+        ] {
+            assert_eq!(only_new(&snapshot, ROUTE, &before), expected.map(str::to_owned), "{name}");
+        }
+        assert_eq!(only_new(&json!({"href":href,"prompts":[old_1]}), ROUTE, &[]), None, "nothing known before");
     }
 
     const ROUTE: &str = "6b27aa31-f990-83ed-a017-3b52bf8f7535";
