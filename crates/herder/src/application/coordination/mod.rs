@@ -11,6 +11,8 @@ pub mod channel;
 #[cfg(unix)]
 pub mod channel_store;
 pub mod coordinator;
+#[cfg(unix)]
+pub mod first_answer;
 pub mod goals;
 pub mod hand_out;
 pub mod harness_lists;

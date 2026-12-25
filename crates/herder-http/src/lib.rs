@@ -7,6 +7,8 @@ pub mod history;
 #[cfg(unix)]
 pub mod mailbox;
 #[cfg(unix)]
+pub mod mailbox_first;
+#[cfg(unix)]
 pub mod mailbox_said;
 pub mod primary;
 
