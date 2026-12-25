@@ -105,7 +105,7 @@ fn said(body: &str) -> Option<String> {
 }
 
 /// What people see in the channel, oldest first.
-fn messages(mut rows: Vec<Value>, limit: usize) -> Vec<Value> {
+pub(super) fn messages(mut rows: Vec<Value>, limit: usize) -> Vec<Value> {
     rows.sort_by(|a, b| a["created_at"].as_str().cmp(&b["created_at"].as_str()));
     let mut found: Vec<_> = rows
         .iter()
@@ -116,6 +116,15 @@ fn messages(mut rows: Vec<Value>, limit: usize) -> Vec<Value> {
         })
         .collect();
     found.split_off(found.len().saturating_sub(limit))
+}
+
+/// Where the messages of an address are, and whether the newest come first: a channel is served from
+/// its newest message, a thread from its first.
+pub(super) fn place(at: &Address) -> (String, bool) {
+    match at {
+        Address::Channel(id) => (format!("{CHANNELS}/{id}/timeline"), true),
+        Address::Thread { channel, message } => (format!("{CHANNELS}/{channel}/threads/{message}"), false),
+    }
 }
 
 /// Channels named in `text` that are not known yet.
@@ -310,13 +319,10 @@ impl Web {
     }
 
     pub(super) async fn channel_call(&self, at: Address, call: &Call) -> Result<Value, Fault> {
-        let (id, path) = match &at {
-            Address::Channel(id) => (id, format!("{CHANNELS}/{id}/timeline")),
-            Address::Thread { channel, message } => (channel, format!("{CHANNELS}/{channel}/threads/{message}")),
-        };
+        let (Address::Channel(id) | Address::Thread { channel: id, .. }) = &at;
+        let (path, newest_first) = place(&at);
         let limit = call.params.limit.unwrap_or(u32::MAX) as usize;
-        // A channel is served from its newest message, a thread from its first.
-        let enough = if matches!(at, Address::Channel(_)) { limit } else { usize::MAX };
+        let enough = if newest_first { limit } else { usize::MAX };
         match (call.method(), &at) {
             ("getSession", Address::Channel(_)) => {
                 let row = channel_row(&self.channel(id).await?, false).ok_or(ERROR)?;

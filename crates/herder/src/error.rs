@@ -44,6 +44,14 @@ pub struct Diagnostic {
     pub reason: Option<&'static str>,
 }
 
+/// Explicit admission and terminal turn failure; this is never a before-send refusal.
+pub(crate) fn admitted_turn_failure(body: &Value) -> bool {
+    body["code"] == "native_turn_failed" && body["outcome"] == "turn_failed"
+        && body["admitted"] == true && body["nonRetryable"] == true
+        && body["effect"] == "confirmed" && body["retry"] == "forbidden"
+        && body["reason"].as_str().is_some_and(|reason| !reason.is_empty())
+}
+
 fn mode_name(mode: SendMode) -> &'static str {
     match mode {
         SendMode::Current => "current",

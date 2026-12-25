@@ -1,6 +1,39 @@
 use super::*;
 
 impl WorkflowApplication {
+    /// Persist exact non-retryable admission even if STOP arrived mid-send.
+    /// Returns true only for a saved admission whose ask may still conclude;
+    /// during cancellation retain the evidence without scheduling continuation.
+    pub(super) fn save_failed_admission(&self,id:&str,call:&PendingCall,generation:u64,request_key:&str,failure:&Value,readback:bool)->bool {
+        let mut continue_ask=false;
+        let result=self.jobs.update(id,|job|{
+            let waiting=job.state==JobState::Waiting;
+            if !waiting && job.state!=JobState::Cancelling {return;}
+            if let Some(result)=job.result.as_mut().filter(|v|v.is_object()) {
+                if !result["pending"].as_array().is_some_and(|pending| pending.iter().any(|entry| entry["key"]==call.key && entry["issued_rev"].as_u64().unwrap_or_default()==call.issued_rev)) {return;}
+                if result["generations"][&call.key].as_u64().unwrap_or_default()!=generation {return;}
+                let dispatch=&mut result["dispatch"][&call.key];
+                if readback && dispatch["delivery_key"]!=request_key && dispatch["idle_delivery_key"]!=request_key {return;}
+                if super::ask_accepted::record_terminal_admission(dispatch,failure) {
+                    continue_ask=waiting;
+                    dispatch["delivery_key"]=json!(request_key);
+                    dispatch["admission_issued_rev"]=json!(call.issued_rev);
+                    // Pin the host-authored evidence in the same store update.
+                    // A concurrent terminal snapshot must not erase the only
+                    // no-replay proof when its result becomes guest output.
+                    let evidence=dispatch.clone();
+                    if let Some(metadata)=job.metadata.get_or_insert_with(||json!({})).as_object_mut() {
+                        let pinned=metadata.entry("non_retryable_admissions").or_insert_with(||json!({}));
+                        if let Some(entries)=pinned.as_object_mut() {
+                            entries.entry(call.key.clone()).or_insert(evidence);
+                        }
+                    }
+                }
+            }
+        });
+        result.is_ok() && continue_ask
+    }
+
     pub(super) fn fail_ask(&self, id: &str, source: &str, journal: &Journal, call: &PendingCall, error: &str) {
         self.fail_ask_with_retry(id, source, journal, call, error, true, None);
     }
@@ -142,6 +175,7 @@ impl WorkflowApplication {
         journal: &Journal,
         call: &PendingCall,
         dispatch: &Value,
+        generation: u64,
     ) {
         let Some(host) = &self.host else {
             return;
@@ -196,6 +230,7 @@ impl WorkflowApplication {
             .is_none()
             .then(|| delivery_receipt_deadline(&call, dispatch))
             .flatten();
+        let receipt_key = request_key.to_owned();
         tokio::spawn(async move {
             let read = port.call(&identity, request);
             let response = match deadline {
@@ -211,6 +246,13 @@ impl WorkflowApplication {
             };
             let mut rejected_original = false;
             if let Some(content) = response.and_then(|result| result.structured_content) {
+                if let Some(failure) = content.get("turn_failure").filter(|v| crate::error::admitted_turn_failure(v)) {
+                    if application.save_failed_admission(&id,&call,generation,&receipt_key,failure,true) {
+                        application.fail_ask_with_retry(&id,&source,&journal,&call,&format!("deliver failed after admission: {}",failure["reason"]),false,None);
+                    }
+                    application.finish_host_operation(&inflight_key);
+                    return;
+                }
                 let rejected = matches!(
                     content["state"].as_str(),
                     Some("refused" | "failed" | "rejected" | "definitely_not_sent")

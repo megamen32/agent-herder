@@ -256,21 +256,14 @@ impl WorkflowApplication {
                 job.state,
                 JobState::Queued | JobState::Waiting | JobState::Interrupted
             ) {
-                if let Some(result) = &job.result
-                    && let Ok(mut stored) =
-                        serde_json::from_value::<Journal>(result["journal"].clone())
-                {
-                    let pending: Vec<PendingCall> =
-                        serde_json::from_value(result["pending"].clone()).unwrap_or_default();
-                    for call in pending {
-                        if !stored.contains_key(&call.key)
-                            && let Some(value) = journal.get(&call.key).cloned()
-                        {
-                            stamp_journal(&mut stored, &call, value);
-                        }
-                    }
-                    journal = stored;
-                }
+                let Ok(prepared) = workflows_core::journal::prepare_claimed_journal(
+                    job.result.as_ref(), std::mem::take(&mut journal),
+                ) else {
+                    // An unreadable saved receipt cannot authorize a new claim.
+                    // Returning false leaves the original durable snapshot intact.
+                    return false;
+                };
+                journal = prepared;
                 if let Some(result) = job.result.as_mut() {
                     result["resume_intent"] = json!(false);
                 }
@@ -319,5 +312,28 @@ impl WorkflowApplication {
             .ok()
             .flatten()
             .is_some_and(|job| matches!(job.state, JobState::Cancelling | JobState::Cancelled))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unreadable_saved_journal_cannot_claim_or_replace_snapshot() {
+        let directory = tempfile::tempdir().unwrap();
+        let application = WorkflowApplication::open(&directory.path().join("synthetic.db")).unwrap();
+        let job = application.jobs.start("workflow", "unreadable-journal", None).unwrap();
+        application.jobs.update(&job.id, |job| {
+            job.result = Some(json!({
+                "source": "", "resume_intent": true, "pending": [],
+                "journal": {"valid":{"ok":true,"value":null},"unreadable":false}
+            }));
+            job.metadata = Some(json!({"journal":{"valid":{"ok":true,"value":null}}}));
+        }).unwrap().unwrap();
+        let before = application.jobs.get(&job.id).unwrap().unwrap();
+        // No Tokio runtime or guest source: starting an advance at all fails this test.
+        application.spawn_advance(job.id.clone(), String::new(), Journal::new());
+        assert_eq!(application.jobs.get(&job.id).unwrap().unwrap(), before);
     }
 }

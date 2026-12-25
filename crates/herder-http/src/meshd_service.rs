@@ -25,13 +25,19 @@ struct Owner {
     knows: SessionLookup,
 }
 
+/// How long one instance may take. The neighbour reads sessions in the
+/// background and asks again, so a slow harness must not lose its chats.
+fn patience(tool: &str) -> Duration {
+    Duration::from_secs(if tool == "session_list" { 10 } else { 2 })
+}
+
 async fn listing(
     call: &service::Dispatch,
     tool: &str,
     args: serde_json::Value,
 ) -> Result<serde_json::Value, &'static str> {
     let request = AssertUnwindSafe(async { call(tool.to_owned(), args).await }).catch_unwind();
-    tokio::time::timeout(Duration::from_secs(2), request)
+    tokio::time::timeout(patience(tool), request)
         .await
         .map(|r| r.unwrap_or(Err("owner_failed")))
         .unwrap_or(Err("owner_deadline"))

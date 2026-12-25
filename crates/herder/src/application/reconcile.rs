@@ -67,6 +67,7 @@ fn sha256(data: &[u8]) -> [u8; 32] {
 #[derive(Debug, PartialEq, Eq)]
 pub enum DurableDispatch {
     Admitted(NativeReceipt),
+    TurnFailed { receipt: Option<NativeReceipt>, reason: String },
     /// A verified hold won the gate before the native handoff: no send occurred.
     StoppedBeforeHandoff,
     /// The native control proved no submission occurred; the key remains consumed.
@@ -252,7 +253,10 @@ pub(crate) fn encode_native_receipt(
     binding: &ReceiptBinding<'_>,
     receipt: &NativeReceipt,
 ) -> Option<String> {
-    let raw = serde_json::to_string(&envelope(binding, receipt, None)?).ok()?;
+    encode_native_receipt_with_sender(binding, receipt, None)
+}
+pub(crate) fn encode_native_receipt_with_sender(binding: &ReceiptBinding<'_>, receipt: &NativeReceipt, sender: Option<&DeliveryPeer>) -> Option<String> {
+    let raw = serde_json::to_string(&envelope(binding, receipt, sender)?).ok()?;
     (raw.len() <= 65536).then_some(raw)
 }
 

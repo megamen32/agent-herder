@@ -177,6 +177,7 @@ reread target state. A JSON-RPC ID is not a deduplication key.
 | `getRawTranscript` | id | {bytes_base64,complete:boolean,source,timestampCoverage,limitations?}? | O | read |
 | `getCodexHistoryPage` | id, limit:number, cursor? | CodexHistoryPage? | O | read |
 | `getSessionMessages` | id, limit?:number, recoverInputId? (Claude) | SessionMessageView[]? | O | read |
+| `listHistory` | options:{ids,fromMs,toMs,after?:{id:number}} | {entries:{id,atMs,role,text}[],read:id[],pending:id[],next?:{id:number}}: what the sessions said and which tools they called in the span; `pending` ones are ready on a later call, and `next` counts the entries already given of a session that goes on, to be passed back in `after` | O | read |
 | `getSessionMessagesPage` | id, limit?:number | SessionMessageHistoryPage? | O | read |
 | `getFirstUserMessage` | id | SessionMessageView? | O | read |
 | `getNativeMessageLinkage` | id | {latestUserId?,finalAssistantId?,finalAssistantNativeParentMessageId?}? | O | read |
@@ -272,6 +273,19 @@ reconciliation. A result with `ok:false` is an application receipt. Preserve
 `notSubmitted`, `nonRetryable`, `admission`, quota details and native IDs.
 Reject unsupported methods before effects; never switch providers after an
 ambiguous write.
+
+For `sendMessage` only, an adapter may return `-32000` with
+`error.data:{admitted:true,nonRetryable:true,reason:"..."}` when the input was
+admitted and its turn failed. Optional `nativeInputMessageId`, `inputId`,
+`sessionId` and `harness` belong to this invocation; contradictory or unrelated
+fields are not admission evidence. The owner preserves a bounded reason and
+only a genuine native receipt. It records the delivery effect as confirmed,
+but the task result is a terminal error `native_turn_failed` with
+`admitted:true,nonRetryable:true,retry:"forbidden"`, never a successful turn or
+permission to send again. Missing receipt is not a before-send refusal;
+a supplied malformed, stale or mismatched receipt is UNKNOWN instead.
+The workflow host retains terminal admission evidence through finalization
+and refuses same-run resume that could send the already admitted input again.
 
 ## What moves out of the TS heap
 

@@ -79,6 +79,7 @@ pub struct CompletionCore<F> {
 #[derive(Debug)]
 pub enum OutboxError {
     StoreUnavailable,
+    InvalidRecord,
     LeaseUnavailable,
 }
 

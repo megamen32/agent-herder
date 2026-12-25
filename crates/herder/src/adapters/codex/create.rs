@@ -116,7 +116,7 @@ fn classify_create_result(request_key: &str, response: CreateResponse) -> Native
         Err(SubmitError::DefinitelyNotSent { reason }) => {
             NativeCreateOutcome::DefinitelyNotSent { reason }
         }
-        Err(SubmitError::OutcomeUnknown { .. } | SubmitError::BrowserOutcomeUnknown(_)) => {
+        Err(SubmitError::OutcomeUnknown { .. } | SubmitError::BrowserOutcomeUnknown(_) | SubmitError::TurnFailed { .. }) => {
             NativeCreateOutcome::Unknown
         }
     }

@@ -29,6 +29,12 @@ impl WorkflowApplication {
         {
             return Err("workflow_run_not_resumable");
         }
+        // A resume allocates new delivery generations. A terminal admitted
+        // failure explicitly forbids resubmission; a new request must be
+        // independently authorized instead of reopening this run.
+        if super::ask_accepted::resume_has_nonretryable_admission(&job) {
+            return Err("workflow_resume_non_retryable_admission");
+        }
         let snapshot = job.metadata.as_ref().ok_or("workflow_snapshot_missing")?;
         let old: Journal = serde_json::from_value(snapshot["journal"].clone())
             .map_err(|_| "workflow_snapshot_invalid")?;
@@ -72,7 +78,9 @@ impl WorkflowApplication {
                     .map_err(|_| "workflow_store_unavailable")?;
                 let source = compile_workflow(&compose_source(&blocks, &definition.source))
                     .map_err(|_| "workflow_compile_failed")?;
-                (source, true)
+                let previous = snapshot["source"].as_str().ok_or("workflow_snapshot_invalid")?;
+                let source_changed = source != previous;
+                (source, source_changed)
             }
         };
         let kept = native_resume_journal(
@@ -89,10 +97,12 @@ impl WorkflowApplication {
             .filter(|key| !kept.contains_key(*key))
             .cloned()
             .collect();
-        if dropped
-            .iter()
-            .any(|key| snapshot["dispatch"][key]["stage"] == "reconcile")
-        {
+        if resume_dispatch_guard::dispatch_requires_reconciliation(
+            snapshot, job.result.as_ref(), |key, receipt| {
+                kept.get(key).is_some_and(|value| value.is_ok() && value.native_receipt().is_none()
+                    && serde_json::from_value::<JournalValue>(receipt.clone()).is_ok_and(|saved| &saved == value))
+            },
+        ) {
             return Err("workflow_resume_requires_reconciliation");
         }
         if self.host.is_none()

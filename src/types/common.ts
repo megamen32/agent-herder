@@ -435,7 +435,6 @@ export interface SessionSnapshotReceipt {
 }
 
 export interface HarnessAdapter {
-  readonly fleetCodexHealth?: import("../mesh/fleet-codex-health.js").FleetCodexProbe;
   readCompletionState?(id: string): Promise<import("../session-completion.js").CodexTurnState | null>;
   /** Harness type identifier */
   readonly type: HarnessType;

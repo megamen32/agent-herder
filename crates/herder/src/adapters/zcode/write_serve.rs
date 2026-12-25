@@ -396,7 +396,8 @@ impl Writes {
         match (settled.is_ok(), result) {
             (true, Some(outcome)) => {
                 // The native command is the normalized one that `sendPrompt` carried.
-                sync_reply(outcome, input, send_sync::native::user_message(&self.native, session, command))
+                let receipt=send_sync::native::user_message_for_outcome(&self.native,session,command,&outcome);
+                sync_reply(outcome,input,receipt)
             }
             (false, Some(_)) => Err(UNKNOWN),
             (_, None) => Err(DENIED),
@@ -465,10 +466,14 @@ fn sync_reply(outcome: Outcome, input: &str, native_message: Option<String>) -> 
             reply["pending"] = json!(true);
             Ok(reply)
         }
-        Outcome::TurnFailed(message) => Err(Fault {
-            data: Some(json!({"reason": message, "admitted": true, "nonRetryable": true})),
-            ..DENIED
-        }),
+        Outcome::TurnFailed(message) => {
+            let mut data = json!({"reason":message,"admitted":true,"nonRetryable":true});
+            if let Some(id) = native_message {
+                data["nativeInputMessageId"] = json!(id);
+                data["inputId"] = json!(input);
+            }
+            Err(Fault { data:Some(data), ..DENIED })
+        },
         Outcome::Refused(reason) => Err(refused(&reason)),
         Outcome::Failed(message) if message == send_sync::OUTCOME_UNKNOWN => Err(UNKNOWN),
         Outcome::Failed(message) => Err(refused(&message)),

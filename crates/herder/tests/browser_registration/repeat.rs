@@ -22,6 +22,28 @@ fn create(owner: &mut Wire, args: Value) {
     }
 }
 
+
+// The fixture directory is removed on drop; preserve bounded reason counts on a
+// timeout, not its raw log, prompts, paths, accounts or any credentials.
+fn repeat_reload_diagnostics(home: &Path) -> Vec<(&'static str, usize)> {
+    let Ok(log) = fs::read_to_string(home.join("native-diag.log")) else {
+        return vec![("native-diag-unavailable", 1)];
+    };
+    [
+        "chatgpt page not loaded again",
+        "chatgpt page reload scheduled",
+        "chatgpt page reload outcome unknown",
+        "chatgpt native op=baseline error=",
+        "chatgpt native op=fill",
+        "chatgpt native op=click",
+        "chatgpt network script ready=false",
+        "chatgpt draft kept",
+    ]
+    .into_iter()
+    .map(|tag| (tag, log.lines().filter(|line| line.contains(tag)).count()))
+    .collect()
+}
+
 #[test]
 #[ignore = "requires the browser CI fixture with Playwright and Chrome"]
 fn auto_continue_repeat_notifies_parent_after_exactly_one_prompt() {
@@ -110,7 +132,11 @@ fn auto_continue_repeat_notifies_parent_after_exactly_one_prompt() {
             );
             break;
         }
-        assert!(Instant::now() < deadline, "missing callback: {sends:?}");
+        assert!(
+            Instant::now() < deadline,
+            "missing callback: {sends:?}; reload diagnostics: {:?}",
+            repeat_reload_diagnostics(home)
+        );
         std::thread::sleep(Duration::from_secs(1));
     }
     drop(browser.input.take());
