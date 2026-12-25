@@ -26,3 +26,6 @@ pub struct ScopedCreateApplication<C, I, G, R, D, P> {
     policy: Arc<P>,
     retain_until: String,
 }
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod delayed_named_tests;

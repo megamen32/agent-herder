@@ -136,11 +136,6 @@ where
                             json!({"code":"create_not_sent","effect":"none"}),
                         )
                     }
-                    Ok(Ok(RecoveredCreate::Missing)) if recover_only => {
-                        CallToolResult::structured_error(
-                            json!({"code":"create_not_sent","effect":"none"}),
-                        )
-                    }
                     Ok(Err(GateError::IdempotencyConflict)) => CallToolResult::structured_error(
                         json!({"code":"idempotency_conflict","effect":"none"}),
                     ),
@@ -149,6 +144,9 @@ where
                     Ok(Err(GateError::Busy)) => {
                         CallToolResult::structured_error(json!(Diagnostic::scope_busy()))
                     }
+                    // Missing is only a read snapshot. A delayed original named
+                    // request can still reach admission after recover_only returns;
+                    // only a durable DefinitelyNotSent above proves absence.
                     _ => CallToolResult::structured_error(json!(Diagnostic::create_unknown(Some(
                         receipt_ref
                     )))),
