@@ -89,10 +89,12 @@ impl WorkflowApplication {
             .filter(|key| !kept.contains_key(*key))
             .cloned()
             .collect();
-        if dropped
-            .iter()
-            .any(|key| snapshot["dispatch"][key]["stage"] == "reconcile")
-        {
+        if resume_dispatch_guard::dispatch_requires_reconciliation(
+            snapshot, job.result.as_ref(), |key, receipt| {
+                kept.get(key).is_some_and(|value| value.is_ok() && value.native_receipt().is_none()
+                    && serde_json::from_value::<JournalValue>(receipt.clone()).is_ok_and(|saved| &saved == value))
+            },
+        ) {
             return Err("workflow_resume_requires_reconciliation");
         }
         if self.host.is_none()
