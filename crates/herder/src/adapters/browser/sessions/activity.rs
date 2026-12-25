@@ -90,7 +90,7 @@ impl Sessions {
         target: Option<&str>,
     ) -> Result<BrowserActivity, RpcError> {
         self.release_finished_writer(config).await;
-        self.take_up(id).await;
+        self.take_up(config, id).await;
         if let Some((route, page)) = &mut self.writer
             && route == id
         {

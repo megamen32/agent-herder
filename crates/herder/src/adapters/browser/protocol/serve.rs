@@ -241,7 +241,7 @@ async fn a_restless_dispatcher_ticks_until_it_is_done_and_a_request_is_still_ans
     let asking = async move {
         let request = format!("{}\n", json!({"jsonrpc":"2.0","id":1,"method":"getSession","params":{}}));
         let (start, end) = request.split_at(20);
-        client.write_all(start.as_bytes()).await.unwrap(); // half a line: a tick loses nothing of it
+        client.write_all(start.as_bytes()).await.unwrap(); // half a line: nothing of it is lost
         tokio::time::sleep(TICK * 3 / 2).await;
         client.write_all(end.as_bytes()).await.unwrap();
         // Requests that leave no pause of a tick between them do not keep the dispatcher from its work.
@@ -326,7 +326,8 @@ fn table_only_a_restless_dispatcher_ticks_and_not_before_its_time() {
 
 /// The next request; while none comes the dispatcher does its own work.
 async fn next_frame_or_ticks<D: Dispatcher>(dispatcher: &mut D, due: &mut Instant, input: &mut (impl AsyncBufRead + Unpin), line: &mut Vec<u8>) -> io::Result<Frame> {
-    while dispatcher.restless() {
+    // A request that has begun is read to its end: half of one is not left behind for a tick.
+    while dispatcher.restless() && line.is_empty() {
         if let Ok(frame) = tokio::time::timeout_at(*due, next_frame(input, line)).await {
             return frame;
         }

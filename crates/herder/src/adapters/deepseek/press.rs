@@ -3,12 +3,16 @@
 //! The owner allowed it (25.12) for the chats that herder's own `@mcp` message gave the tools.
 
 use serde::Deserialize;
+use tokio::time::{Duration, timeout};
 
 use super::{DeepSeekReader, operation};
 
 /// How many looks in a row may fail (the tab is loading, the browser is away) before the page is left alone. It is not the end:
 /// the next read of the chat that finds the model still at the tools takes the presses up again.
 const MISSES: u32 = 30;
+
+/// How long a look or a press may take: requests wait meanwhile.
+const PATIENCE: Duration = Duration::from_secs(5);
 
 /// What the next look at the page needs to know.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,11 +67,11 @@ impl DeepSeekReader {
     /// Presses the call that waits for it, if there is one.
     pub(crate) async fn press_tool(&mut self) {
         let Some(watch) = self.tools else { return };
-        let aimed = self.cdp.evaluate(&operation("aim()")).await.ok();
-        self.tools = match watch.after(aimed.and_then(|value| serde_json::from_value(value).ok())) {
+        let aimed = self.aim().await;
+        self.tools = match watch.after(aimed) {
             Step::Press(next) => {
                 // A key that got lost is no harm: the page tells again that the call waits.
-                let _ = self.cdp.press_enter().await;
+                let _ = timeout(PATIENCE, self.press(next)).await;
                 Some(next)
             }
             Step::Wait(next) => Some(next),
@@ -77,6 +81,18 @@ impl DeepSeekReader {
                 None
             }
         };
+    }
+
+    async fn aim(&mut self) -> Option<Aim> {
+        let told = timeout(PATIENCE, self.cdp.evaluate(&operation("aim()"))).await.ok()?.ok()?;
+        serde_json::from_value(told).ok()
+    }
+
+    /// The focus is set again right before the key: a person may have clicked somewhere else while the tab was made ready.
+    async fn press(&mut self, watch: Watch) {
+        if self.cdp.ready_for_keys().await.is_ok() && matches!(watch.after(self.aim().await), Step::Press(_)) {
+            let _ = self.cdp.press_enter().await;
+        }
     }
 }
 

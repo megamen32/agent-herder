@@ -1,7 +1,7 @@
 //! The tabs in which a model works with tools. Its calls are pressed between two requests, also in a tab whose chat is
 //! not the one written to now: such a tab stays with the runner until the model is done.
 
-use super::{Page, Sessions};
+use super::{Config, Page, Sessions};
 
 impl Sessions {
     pub(in crate::adapters::browser) fn tools_run(&self) -> bool {
@@ -22,10 +22,17 @@ impl Sessions {
     }
 
     /// The tab kept for the tools of this chat becomes the writer again: only it knows of them and hears the answer.
-    pub(super) async fn take_up(&mut self, remote: &str) {
-        if let Some(page) = self.at_tools.remove(remote) {
+    /// A tab that is gone or shows something else is let go, and the chat is read as any other.
+    pub(super) async fn take_up(&mut self, config: &Config, remote: &str) {
+        if self.writer.as_ref().is_some_and(|(route, _)| route == remote) {
+            return;
+        }
+        let Some(mut page) = self.at_tools.remove(remote) else { return };
+        if page.on_route(config.provider, remote).await.unwrap_or(false) {
             self.release_writer().await;
             self.writer = Some((remote.to_owned(), page));
+        } else {
+            page.release().await;
         }
     }
 }

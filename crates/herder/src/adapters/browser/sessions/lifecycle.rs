@@ -42,7 +42,10 @@ impl Sessions {
                 active.stop();
                 hint.retired.push(page);
             } else if page.tools_run() {
-                self.at_tools.insert(chat, page);
+                // One tab per chat: an older one had left the chat, else it would have been the writer.
+                if let Some(old) = self.at_tools.insert(chat, page) {
+                    old.release().await;
+                }
             } else {
                 page.release().await;
             }
