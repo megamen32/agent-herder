@@ -260,10 +260,10 @@ pub fn is_absent(result: &Result<Option<ConversationSnapshot>, PassiveError>) ->
     matches!(result, Ok(None))
 }
 
-/// Pure: whether a chat read failed on the bridge or the browser (transport). Such a chat is not read:
+/// Pure: whether a chat read failed on the bridge or the browser (transport), or on a page without the conversation. Such a chat is not read:
 /// it takes a penalty stamp, and the sweep goes on with the next allowed chat.
 pub fn is_failed_read(result: &Result<Option<ConversationSnapshot>, PassiveError>) -> bool {
-    matches!(result, Err(PassiveError::Transport))
+    matches!(result, Err(PassiveError::Transport | PassiveError::NoData))
 }
 
 #[cfg(test)]
@@ -329,6 +329,7 @@ mod tests {
         let snapshot = ConversationSnapshot { messages: Vec::new(), omitted: None, contiguous_tail_start: None };
         let cases: Vec<(Result<Option<ConversationSnapshot>, PassiveError>, bool)> = vec![
             (Err(PassiveError::Transport), true),
+            (Err(PassiveError::NoData), true),
             (Ok(None), false),
             (Ok(Some(snapshot)), false),
             (Err(PassiveError::RateLimited(None)), false),

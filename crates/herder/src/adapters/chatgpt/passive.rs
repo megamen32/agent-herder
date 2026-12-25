@@ -148,7 +148,7 @@ mod tests {
         );
         assert_eq!(
             classify_read_error(&ChatGptReadError::InvalidResponse),
-            PassiveError::Transport
+            PassiveError::NoData
         );
         assert_eq!(
             classify_read_error(&ChatGptReadError::ProviderStatus(500)),
@@ -230,6 +230,9 @@ pub fn select_target(
 #[derive(Debug, PartialEq, Eq)]
 pub enum PassiveError {
     Transport,
+    /// The browser and the page answered, but the page does not hold the conversation (its data are not loaded yet).
+    /// It says something of this one tab, not of the account.
+    NoData,
     Duplicate,
     AccountChanged,
     /// Refused for a cooldown; `Some` when the refusal names how long it lasts, in ms.
@@ -243,6 +246,7 @@ fn classify_read_error(error: &ChatGptReadError) -> PassiveError {
         ChatGptReadError::RateLimited(retry_after_ms) => PassiveError::RateLimited(Some(*retry_after_ms)),
         ChatGptReadError::ProviderStatus(429) => PassiveError::RateLimited(None),
         ChatGptReadError::Cdp(error) => cdp_passive_error(error),
+        ChatGptReadError::InvalidResponse => PassiveError::NoData,
         _ => PassiveError::Transport,
     }
 }

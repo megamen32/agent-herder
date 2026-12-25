@@ -143,3 +143,46 @@ fn the_browser_call_is_the_cause_before_the_word_of_the_reader() {
         assert_eq!(read_cause(kept, reader.map(Into::into)).as_deref(), expected);
     }
 }
+
+#[derive(Default)]
+struct OnePace(std::sync::Mutex<Pace>);
+
+impl super::cron_state::PaceStore for OnePace {
+    fn load(&self, _: &str) -> std::io::Result<Pace> {
+        Ok(self.0.lock().unwrap().clone())
+    }
+    fn save(&self, _: &str, pace: &Pace) -> std::io::Result<()> {
+        *self.0.lock().unwrap() = pace.clone();
+        Ok(())
+    }
+}
+
+/// Live 25.12.2026 23:27: the tabs of two old chats, just opened by another reader, had not loaded their conversations
+/// yet. The browser answered every call, and still the account was paused for two minutes, the chat of the open run with it.
+#[tokio::test]
+async fn a_page_without_its_conversation_does_not_pause_the_account() {
+    let claim = || Ok(json!({"tabId": 1, "leaseId": "lease", "sessionId": "session"}));
+    let page = json!({"result": {"value": {"origin": "https://chatgpt.com", "path": "/c/abc", "href": "https://chatgpt.com/c/abc", "scope": "acct", "error": "cache_miss"}}});
+    for (name, claim, page, paused) in [
+        ("the page has no conversation yet", claim(), page, false),
+        ("the browser refused the tab", Err("TAB_NOT_FOUND"), Value::Null, true),
+    ] {
+        let identity = CdpTargetIdentity { node_id: "n".into(), instance_id: "i".into(), browser_context_id: "bt-1".into(), target_id: "bezbrowser".into() };
+        let browser = Arc::new(OneTab { claim, page, loses_lease: false.into(), refused: &[] });
+        let store = OnePace::default();
+        let outcome = super::cron::tick(true, &store, || 0, &tokio::sync::Mutex::new(()), browser, identity, "pro100", "acct", &["abc".into()]).await.unwrap();
+        let super::cron::Outcome::Swept(sweep) = outcome else { panic!("{name}: the sweep runs") };
+        assert_eq!(super::cron::paused_after_sweep(&sweep), paused, "{name}: {:?}", sweep.found);
+        assert!(store.0.lock().unwrap().last_failed_ms.contains_key("abc"), "{name}: the chat itself waits its interval");
+    }
+}
+
+#[test]
+fn a_page_without_its_conversation_does_not_keep_an_old_pause_alive() {
+    use super::{backoff::Backoff, cron::error_reading, pace::{Reading, after_sweep}};
+    use crate::adapters::chatgpt::passive::PassiveError;
+    let state = Pace { backoff: Backoff { failures: 5, until_ms: 1 }, ..Pace::default() };
+    let no_data = error_reading(&PassiveError::NoData);
+    assert_eq!(after_sweep(&state, 10, &[Reading::Read, no_data]), Backoff::default(), "another chat was read: the account is well");
+    assert_eq!(after_sweep(&state, 10, &[no_data]), state.backoff, "alone it neither lengthens nor clears the schedule");
+}
