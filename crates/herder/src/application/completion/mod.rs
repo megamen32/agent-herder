@@ -14,6 +14,7 @@ mod deliver;
 mod engine;
 mod lease;
 mod routes;
+mod recorded;
 mod stale;
 mod stale_apply;
 mod types;
@@ -24,6 +25,7 @@ mod delivery_tests;
 mod tests;
 
 pub use decide::outbox_key;
+pub use recorded::recorded_keys;
 pub use deliver::{OutboxStore, deliver_due, deliver_due_if, outbox_for_child, outbox_status};
 pub use stale::{
     STALE_REASON, StaleClose, StalePlan, StalePolicy, StaleReason, StaleRow, plan_stale,
