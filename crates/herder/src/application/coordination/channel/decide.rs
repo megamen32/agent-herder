@@ -4,6 +4,7 @@
 
 use super::model::{Answer, Channel, Edit, Entry, Kind, MAX_TEXT_BYTES, Member, Post, Target};
 use super::tag::Tag;
+use super::address::{holder_of, role_of, role_wait, waits_upto};
 use super::task::check_areas;
 use super::parse::render_entry;
 use sha2::{Digest, Sha256};
@@ -87,8 +88,22 @@ pub fn unread_for<'a>(channel: &'a Channel, me: &str, now_ms: i64) -> Vec<&'a Po
     channel
         .posts
         .iter()
-        .filter(|post| post.seq > seen && !given(post.seq) && post.from != me && visible(post, now_ms))
+        .filter(|post| {
+            post.from != me
+                && visible(post, now_ms)
+                && (role_wait(channel, me, post.seq).is_some()
+                    || (post.seq > seen && !given(post.seq) && !only_roles(channel, post, me)))
+        })
         .collect()
+}
+
+/// A letter addressed to roles only reaches their holder through the waiting
+/// list, so a new holder does not get what the old one handled. Everyone else
+/// reads it like any letter of the topic.
+fn only_roles(channel: &Channel, post: &Post, me: &str) -> bool {
+    !post.to.is_empty()
+        && post.to.iter().all(|to| role_of(channel, to).is_some())
+        && post.to.iter().any(|to| holder_of(channel, to).as_deref() == Some(me))
 }
 
 /// Posts after a cursor (a seq), the basis of `events/poll` and of
@@ -228,7 +243,8 @@ pub fn decide_join(channel: &Channel, member: Member) -> Result<JoinDecision, Co
 pub fn decide_read(channel: &Channel, me: &str, up_to: Option<u64>, at: &str) -> Option<String> {
     let target = up_to.unwrap_or(channel.last_seq).min(channel.last_seq);
     let seen = channel.read.get(me).copied().unwrap_or(0);
-    (target > seen).then(|| {
+    let moves = target > seen || waits_upto(channel, me, target);
+    moves.then(|| {
         render_entry(&Entry::Read {
             from: me.into(),
             up_to: target,
