@@ -293,7 +293,7 @@ jobs:
           for c in ${{ steps.affected.outputs.crates }}; do
             m="crates/$c/Cargo.toml"
             if [ "$c" = herder ] && [ "${{ matrix.part }}" = herder ]; then
-              cargo test --locked --manifest-path "$m" --lib --bins
+              cargo test --locked --manifest-path "$m" --lib --bins --test ahap_opencode_lifecycle --no-fail-fast
               # The watchdog and auto-continue scenarios live in an integration target that no other job runs.
               cargo test --locked --manifest-path "$m" --test canonical_waits
               # Calls between machines over a real pair of sockets.

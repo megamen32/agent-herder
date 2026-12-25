@@ -274,6 +274,19 @@ impl ScopedTaskServer {
         Some(result)
     }
 
+    /// Internal panel-only read: the typed variant cannot be decoded from MCP input.
+    pub async fn panel_permission_state(
+        &self, session_ref: String, instance_ref: String, host_id: String,
+        harness: String, native_session_id: String,
+    ) -> Option<CallToolResult> {
+        self.inner.call_application_entry(catalog::Dispatched {
+            request: catalog::Request::Session(catalog::Session::PermissionStateForPanel {
+                session_ref, instance_ref, host_id, harness, native_session_id,
+            }),
+            access: catalog::Access::Read,
+        }).await
+    }
+
     /// Deliver a verified webhook event through the same owner application
     /// used by the native MCP path.
     pub async fn workflow_trigger(&self, event: Value) -> Option<CallToolResult> {
