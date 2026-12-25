@@ -305,9 +305,22 @@ async fn next_frame(input: &mut (impl AsyncBufRead + Unpin), line: &mut Vec<u8>)
 
 /// Does the dispatcher's own work when its time has come, also between requests that follow each other without a pause.
 async fn tick_if_due<D: Dispatcher>(dispatcher: &mut D, due: &mut Instant) {
-    if dispatcher.restless() && Instant::now() >= *due {
+    if tick_due(dispatcher.restless(), Instant::now(), *due) {
         dispatcher.tick().await;
         *due = Instant::now() + TICK;
+    }
+}
+
+/// Pure: whether the dispatcher's own work has its turn now.
+fn tick_due(restless: bool, now: Instant, due: Instant) -> bool {
+    restless && now >= due
+}
+
+#[test]
+fn table_only_a_restless_dispatcher_ticks_and_not_before_its_time() {
+    let due = Instant::now() + TICK;
+    for (restless, now, expected) in [(true, due, true), (true, due + TICK, true), (true, due - TICK / 2, false), (false, due + TICK, false)] {
+        assert_eq!(tick_due(restless, now, due), expected, "{restless}");
     }
 }
 

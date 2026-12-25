@@ -181,7 +181,7 @@ pub(super) struct Sessions {
     anchor_slot: anchor::Slot,
     writer: Option<(String, Page)>,
     /// Former writers whose model still works with tools.
-    at_tools: Vec<Page>,
+    at_tools: std::collections::HashMap<String, Page>,
     reserved: std::collections::HashMap<String, Page>,
     drafts: DraftStore,
     foreign_warning: Option<Value>,

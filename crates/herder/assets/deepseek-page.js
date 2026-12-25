@@ -90,13 +90,13 @@
     const button = () => [...document.querySelectorAll(".ds-message")].at(-1)?.querySelector(".ds-markdown .mcp-inline-play");
     if (openChat() !== id || chatOf(id).turns.at(-1)?.stopped || tools.left-- <= 0 || !await until(button, 5_000) || state.tools !== tools) return over();
     const turn = state.turn;
-    tools.button = button;
-    const pressed = event => { if (event.isTrusted && button()?.contains(event.target)) tools.button = null; };
+    tools.call = button; tools.pressed = false;
+    const pressed = event => { if (event.isTrusted && button()?.contains(event.target)) tools.pressed = true; };
     document.addEventListener("click", pressed, true);
     // The bridge sends with the Enter key, which a site may not take: then the result still stands in the box.
     const written = () => composer()?.box.value.startsWith("[MCP ");
     const went = await until(() => state.turn > turn || written() || state.tools !== tools, 120_000);
-    document.removeEventListener("click", pressed, true); tools.button = null;
+    document.removeEventListener("click", pressed, true); tools.call = null;
     if (!went || state.tools !== tools) return over();
     if (await until(() => state.turn > turn || state.tools !== tools, 6_000)) return;
     if (written() && enabled(composer().button)) composer().button.click();
@@ -132,13 +132,11 @@
       if (state.draft && await until(() => composer()?.box.value === "", 5_000)) put(composer().box, state.draft);
       return true;
     },
-    /** Puts the focus on the call that waits for a press, so that the Enter key presses it: "ready". A call that was
-     *  pressed is not aimed at again. "over": the model has no tools any more. */
+    /** Puts the focus on the button of the last call, where the Enter key presses it, and tells how the call stands. */
     aim() {
-      if (!state.tools) return "over";
-      const button = state.tools.button?.();
+      const { tools } = state, button = tools?.call?.();
       button?.focus({ preventScroll: true });
-      return button && document.activeElement === button ? "ready" : "wait";
+      return { tools: !!tools, focused: !!button && document.activeElement === button, pressed: !!tools?.pressed };
     },
     /** The send button is the stop button while an answer runs; only then may this be called. */
     stop() {

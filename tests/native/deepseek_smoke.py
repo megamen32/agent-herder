@@ -108,6 +108,7 @@ def run(stack, bins, root):
     first = mutate(rpc, "session_create", {"instance_ref": INSTANCE, "request_key": "tools-2",
                                            "prompt": "@mcp А теперь?"})["create"]["session_ref"]
     mutate(rpc, "session_create", {"instance_ref": INSTANCE, "request_key": "beside", "prompt": "Рядом."})
+    exact(status(rpc, first), "running", "the first chat still works")
     world.flag("slow", on=False)
     exact(wait_for(lambda: len(world.rows("call")) == 2, 30), True, "the call of the first chat is pressed")
     exact(wait_for(lambda: texts(rpc, first)[-1:] == ["Нашёл: server-100."], 30), True, "its result is answered")

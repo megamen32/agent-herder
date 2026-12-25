@@ -4,23 +4,28 @@
 use super::{Page, Sessions};
 
 impl Sessions {
-    fn pages(&mut self) -> impl Iterator<Item = &mut Page> {
-        std::iter::once(&mut self.anchor).chain(self.writer.iter_mut().map(|(_, page)| page)).chain(self.at_tools.iter_mut())
-    }
-
     pub(in crate::adapters::browser) fn tools_run(&self) -> bool {
         self.anchor.tools_run() || self.writer.iter().any(|(_, page)| page.tools_run()) || !self.at_tools.is_empty()
     }
 
     pub(in crate::adapters::browser) async fn press_tools(&mut self) {
-        for page in self.pages().filter(|page| page.tools_run()) {
+        let held = self.writer.iter_mut().map(|(_, page)| page).chain(self.at_tools.values_mut());
+        for page in std::iter::once(&mut self.anchor).chain(held).filter(|page| page.tools_run()) {
             page.press_tool().await;
         }
-        let (running, done) = std::mem::take(&mut self.at_tools).into_iter().partition(Page::tools_run);
-        self.at_tools = running;
-        let done: Vec<Page> = done;
-        for page in done {
-            page.release().await;
+        let done: Vec<String> = self.at_tools.iter().filter(|(_, page)| !page.tools_run()).map(|(chat, _)| chat.clone()).collect();
+        for chat in done {
+            if let Some(page) = self.at_tools.remove(&chat) {
+                page.release().await;
+            }
+        }
+    }
+
+    /// The tab kept for the tools of this chat becomes the writer again: only it knows of them and hears the answer.
+    pub(super) async fn take_up(&mut self, remote: &str) {
+        if let Some(page) = self.at_tools.remove(remote) {
+            self.release_writer().await;
+            self.writer = Some((remote.to_owned(), page));
         }
     }
 }

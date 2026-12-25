@@ -325,6 +325,10 @@ impl DeepSeekReader {
             return Err(DeepSeekReadError::WrongOrigin);
         }
         let snapshot = Snapshot::from(&heard);
+        if heard.tools && self.tools.is_none() {
+            // The tab did not answer for a while (see `Step::Lost`), and the model still works with its tools.
+            self.tools = press::Watch::of(1);
+        }
         if let (Some(turn), Some(id)) = (heard.settled(), snapshot.chat()) {
             // Only a saving: the raw streams stay when it fails.
             let _ = self.cdp.evaluate(&operation(&format!("keep({},{turn},{})", json!(id), json!(heard.chat())))).await;
