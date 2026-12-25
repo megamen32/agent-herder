@@ -72,7 +72,18 @@ def run(stack, bins, root):
                                                   "request_key": "blink"})
     exact(wait_for(lambda: world.page(tab, READ) == DRAFT, 15), True, "the draft is back after an unconfirmed clear")
     exact(len(world.rows("send")), before, f"nothing was sent: {task['status']}")
-    return {"cases": [name for name, *_ in CASES] + ["unconfirmed clear"]}
+    new_chat_over_a_file(world, rpc)
+    return {"cases": [name for name, *_ in CASES] + ["unconfirmed clear", "file in the draft of a new chat"]}
+
+
+def new_chat_over_a_file(world, rpc):
+    """Live 25.12 (pro100): a long text pasted into the box of a new chat stayed there as a file, the site gave it to every new
+    chat, and each create was refused with chatgpt_foreign_draft_confirmation_unavailable: there was nobody to ask."""
+    world.flag("home-file")
+    created = mutate(rpc, "session_create", {"instance_ref": CHATGPT, "request_key": "over-a-file", "prompt": "Ответь: ГОТОВ по *.rs"})
+    exact((created.get("prompt") or {}).get("outcome"), "confirmed", f"a new chat is started over the file: {created}")
+    sent = world.rows("send")[-1]
+    exact((sent["text"], sent.get("files")), ("Ответь: ГОТОВ по *.rs", None), "the site gets our text and not the file")
 
 
 def main(run=run, about=__doc__):

@@ -112,7 +112,9 @@ async function useForeignDraft(request, {exact, surface, sameAccount}) {
     // Loss is explicitly approved for this snapshot, not for later owner edits.
     const {editor, form} = current;
     const remove = '[data-testid*="remove-file"],[aria-label^="Remove file" i],[aria-label^="Remove attachment" i],' +
-      '[aria-label^="Remove image" i],[aria-label^="Удалить файл" i],[aria-label^="Удалить вложение" i],[aria-label^="Удалить изображение" i]';
+      '[aria-label^="Remove image" i],[aria-label^="Удалить файл" i],[aria-label^="Удалить вложение" i],[aria-label^="Удалить изображение" i],' +
+      // A pasted text kept as a file: "Удалить вложение с вставленным текстом" and its English twin.
+      '.group\\/composer-attachment button[aria-label^="Remove " i],.group\\/composer-attachment button[aria-label^="Удалить " i]';
     for (const button of form.querySelectorAll(remove)) button.click();
     for (const input of document.querySelectorAll('input[type="file"]')) {
       if (input.files?.length && (input.form === form || input.closest('form') === form || (!input.form && ['upload-files','upload-photos'].includes(input.id)))) {

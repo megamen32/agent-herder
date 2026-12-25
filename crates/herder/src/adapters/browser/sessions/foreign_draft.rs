@@ -14,7 +14,7 @@ pub(super) const RESTORE_BUDGET: Duration = Duration::from_secs(8);
 mod plan;
 pub(super) use plan::receipt_input_matches;
 use plan::{
-    ForeignDraftPlan, foreign_draft_plan, refused_restore, restoration_allowed,
+    ForeignDraftPlan, foreign_draft_plan, refused_answer, refused_restore, restoration_allowed,
     should_prepare_foreign,
 };
 
@@ -102,20 +102,15 @@ async fn save_and_clear(
             .unwrap_or(attempt.deadline)
             .min(Instant::now() + Duration::from_secs(45));
         let answer = confirmation::ask(attempt.config, key, &nonce, question, until).await;
-        if answer != Answer::Continue {
+        if let Some(refusal) = refused_answer(answer) {
             let code = match answer {
                 Answer::Cancel => "chatgpt_foreign_draft_cancelled",
-                Answer::Unavailable => "chatgpt_foreign_draft_confirmation_unavailable",
                 _ => "chatgpt_foreign_draft_confirmation_pending",
             };
             let mut value = warning(drafts, key, code, None);
             value["request_id"] = json!(nonce);
             record_warning(warnings, value);
-            return Err(Refused(match answer {
-                Answer::Cancel => Refusal::ForeignDraftCancelled,
-                Answer::Unavailable => Refusal::ForeignDraftConfirmationUnavailable,
-                _ => Refusal::ForeignDraftConfirmationPending,
-            }));
+            return Err(Refused(refusal));
         }
     }
     if let Some(text) = text {

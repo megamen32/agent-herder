@@ -194,7 +194,6 @@ pub(crate) fn safe_refusal_reason(reason: &str) -> Option<&'static str> {
         "chatgpt_foreign_draft_save_failed" => Some("chatgpt_foreign_draft_save_failed"),
         "chatgpt_foreign_draft_cancelled" => Some("chatgpt_foreign_draft_cancelled"),
         "chatgpt_foreign_draft_confirmation_pending" => Some("chatgpt_foreign_draft_confirmation_pending"),
-        "chatgpt_foreign_draft_confirmation_unavailable" => Some("chatgpt_foreign_draft_confirmation_unavailable"),
         "chatgpt_attachments_pending" => Some("chatgpt_attachments_pending"),
         "chatgpt_attempt_pending" => Some("chatgpt_attempt_pending"),
         "chatgpt_mode_unavailable" => Some("chatgpt_mode_unavailable"),

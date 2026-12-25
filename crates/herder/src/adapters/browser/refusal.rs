@@ -49,7 +49,6 @@ pub enum Refusal {
     ForeignDraftSaveFailed,
     ForeignDraftCancelled,
     ForeignDraftConfirmationPending,
-    ForeignDraftConfirmationUnavailable,
     Attachments,
     Attempt,
     Mode,
@@ -100,9 +99,6 @@ impl BrowserSubmitError {
                 ForeignDraftSaveFailed => "chatgpt_foreign_draft_save_failed",
                 ForeignDraftCancelled => "chatgpt_foreign_draft_cancelled",
                 ForeignDraftConfirmationPending => "chatgpt_foreign_draft_confirmation_pending",
-                ForeignDraftConfirmationUnavailable => {
-                    "chatgpt_foreign_draft_confirmation_unavailable"
-                }
                 Attachments => "chatgpt_attachments_pending",
                 Attempt => "chatgpt_attempt_pending",
                 Mode => "chatgpt_mode_unavailable",

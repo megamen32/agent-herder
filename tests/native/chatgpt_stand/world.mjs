@@ -62,7 +62,7 @@ function conversation(id) {
 const inventory = () => ({ offset: 0, total: chats.size, items: [...chats].map(([id, rows]) => ({ id, title: "Fixture " + id.slice(0, 4), create_time: rows[0].time, update_time: rows.at(-1).time, async_status: 0 })).reverse() });
 
 // ---- the page (runs in Chrome)
-function pageMain(initial, sidebar, account, hydrate, newMarkup, rendered) {
+function pageMain(initial, sidebar, account, hydrate, newMarkup, rendered, homeFile) {
   const form = document.querySelector("form"), main = document.querySelector("main");
   let box = document.querySelector("#prompt-textarea");
   const send = form.querySelector("[data-testid=send-button]"), stop = form.querySelector("[data-stop]");
@@ -141,13 +141,22 @@ function pageMain(initial, sidebar, account, hydrate, newMarkup, rendered) {
     box.addEventListener("input", () => { if (loading) { loading = false; redraw(); } }, { once: true });
     setTimeout(() => { if (loading && !typed()) redraw(); loading = false; addPicker(); }, hydrate);
   };
+  // With `home-file` a new chat opens with the site's saved draft: a long pasted text the site keeps as a file, until its own
+  // button takes it out. The chip and the button are those of pro100 and maha of 25.12.
+  let chip = null;
+  if (homeFile) {
+    chip = document.createElement("span"); chip.className = "group/composer-attachment";
+    for (const label of ["слово слово слово…", "Remove pasted text attachment"]) { const b = document.createElement("button"); b.type = "button"; b.setAttribute("aria-label", label); chip.append(b); }
+    chip.lastChild.onclick = () => { chip.remove(); chip = null; fetch("/fixture/home-file/removed", { method: "POST" }); };
+    form.prepend(chip);
+  }
   form.onsubmit = async event => {
     event.preventDefault(); if (send.disabled) return;
     const text = typed(), id = crypto.randomUUID();
     blank(); controls(); append("user", id, text); running(true);
     // Like the site after a failed request: the page shows the answer it gets another way, its data do not get the turn.
     const lost = async () => { const answer = await (await fetch("/fixture/answer/" + chatId())).json(); append("assistant", answer.id, answer.text); running(false); };
-    const response = await window.fetch("/backend-api/f/conversation", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ action: "next", ...(chatId() ? { conversation_id: chatId() } : {}), messages: [{ id, author: { role: "user" }, content: { content_type: "text", parts: [text] } }] }) }).catch(() => null);
+    const response = await window.fetch("/backend-api/f/conversation", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ action: "next", ...(chatId() ? { conversation_id: chatId() } : {}), messages: [{ id, author: { role: "user" }, content: { content_type: "text", parts: [text] }, ...(chip ? { metadata: { attachments: [{ name: "pasted.txt" }] } } : {}) }] }) }).catch(() => null);
     if (!response) return lost();
     // A stream the site cut is read as far as it came.
     let body = ""; try { for await (const part of response.body.pipeThrough(new TextDecoderStream())) body += part; } catch {}
@@ -159,7 +168,7 @@ function pageMain(initial, sidebar, account, hydrate, newMarkup, rendered) {
   };
 }
 function render(id) {
-  const args = JSON.stringify([id && chats.has(id) ? conversation(id) : null, inventory(), account, flag("hydrate") ? Number(readFileSync(join(dir, "hydrate"), "utf8")) || 3000 : 0, flag("new-markup"), flag("rendered-prompt")]).replaceAll("<", "\\u003c");
+  const args = JSON.stringify([id && chats.has(id) ? conversation(id) : null, inventory(), account, flag("hydrate") ? Number(readFileSync(join(dir, "hydrate"), "utf8")) || 3000 : 0, flag("new-markup"), flag("rendered-prompt"), !id && flag("home-file")]).replaceAll("<", "\\u003c");
   return `<!doctype html><html data-theme-account-id="${account}" data-theme-user-id="${user}"><meta charset="utf-8"><title>Fixture</title><main></main>
   <form><div id="prompt-textarea" contenteditable="true" role="textbox" data-composer-markdown style="min-height:20px;white-space:pre-wrap"></div>
   <input id="upload-files" type="file" multiple hidden><button id="composer-submit-button" data-testid="send-button" aria-label="Send message" type="submit">Send</button>
@@ -174,6 +183,7 @@ async function serve(q, s) {
   const { pathname: p } = new URL(q.url, "https://chatgpt.com"); requests[p.replace(/[0-9a-f-]{36}/, ":id")] = (requests[p.replace(/[0-9a-f-]{36}/, ":id")] ?? 0) + 1;
   const json = (b, c = 200) => s.writeHead(c, { "content-type": "application/json", "cache-control": "no-store" }).end(JSON.stringify(b));
   if (q.method === "GET" && (p === "/" || p.startsWith("/c/"))) { if (flag("net-error")) { rmSync(join(dir, "net-error"), { force: true }); log("net-error", { p }); return q.socket.end(BROKEN); } log("document", { p }); return s.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" }).end(render(p === "/" ? null : p.slice(3))); }
+  if (p === "/fixture/home-file/removed") { rmSync(join(dir, "home-file"), { force: true }); return json({}); }
   if (p.startsWith("/fixture/answer/")) return json(chats.get(p.slice(16)).at(-1));
   if (p === "/chat") return s.writeHead(302, { location: "/" }).end();
   if (p === "/favicon.ico") return s.writeHead(204).end();
@@ -190,7 +200,7 @@ async function serve(q, s) {
     const id = body.conversation_id ?? randomUUID(); sends++;
     if (!chats.has(id)) chats.set(id, []);
     const answer = { id: randomUUID(), text: reply(text) };
-    log("send", { chat: id, message: m.id, answer: answer.id, text: text.slice(0, 600), reply: answer.text.slice(0, 90) });
+    log("send", { chat: id, message: m.id, answer: answer.id, text: text.slice(0, 600), reply: answer.text.slice(0, 90), ...(m.metadata?.attachments ? { files: m.metadata.attachments.length } : {}) });
     chats.get(id).push({ id: m.id, role: "user", text, time: Date.now() / 1000 });
     if (flag("lost-reply")) {
       chats.get(id).push({ id: answer.id, role: "assistant", text: answer.text, time: Date.now() / 1000 });

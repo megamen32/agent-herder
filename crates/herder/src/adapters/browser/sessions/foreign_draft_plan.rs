@@ -1,6 +1,6 @@
 #[cfg(test)]
 use super::json;
-use super::{BrowserSubmitError, Question, Refusal, Value};
+use super::{Answer, BrowserSubmitError, Question, Refusal, Value};
 pub(super) fn restoration_allowed(result: &Result<String, BrowserSubmitError>) -> bool {
     matches!(
         result,
@@ -39,6 +39,28 @@ pub(super) fn foreign_draft_plan(value: &Value, durable: Option<bool>) -> Foreig
         (Decision::WarnAndContinue, Some(text), _) => ForeignDraftPlan::Save(text),
         (_, text, _) if attachments => ForeignDraftPlan::Ask(Question::Attachments, text),
         (_, text, _) => ForeignDraftPlan::Ask(Question::Unreadable, text),
+    }
+}
+
+/// Pure: the refusal an answer about a draft that cannot be kept leads to. With nobody to ask, the send goes on and a warning
+/// says what was dropped: a file left in the box of a new chat stopped every new chat of the profile (pro100, 25.12).
+pub(super) fn refused_answer(answer: Answer) -> Option<Refusal> {
+    match answer {
+        Answer::Continue | Answer::Unavailable => None,
+        Answer::Cancel => Some(Refusal::ForeignDraftCancelled),
+        Answer::Pending => Some(Refusal::ForeignDraftConfirmationPending),
+    }
+}
+
+#[test]
+fn only_a_person_stops_a_send_over_a_draft_that_cannot_be_kept() {
+    for (answer, expected) in [
+        (Answer::Continue, None),
+        (Answer::Unavailable, None),
+        (Answer::Cancel, Some(Refusal::ForeignDraftCancelled)),
+        (Answer::Pending, Some(Refusal::ForeignDraftConfirmationPending)),
+    ] {
+        assert_eq!(refused_answer(answer), expected);
     }
 }
 
