@@ -2,9 +2,12 @@
 use super::{
     journal::{Journal, State},
     plan::{self, HOUR},
+    settings::Settings,
 };
 
 const DAY: i64 = 24 * HOUR;
+/// A provider may be busy for a while; longer than this the owner should know.
+const BLIND: i64 = 3 * HOUR;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Letter {
@@ -30,12 +33,13 @@ fn window(name: &str) -> &'static str {
 }
 
 /// Letters not sent yet, in a stable order.
-pub fn pending(journal: &Journal, lead_ms: i64, now: i64) -> Vec<Letter> {
+pub fn pending(journal: &Journal, settings: &Settings, now: i64) -> Vec<Letter> {
     let mut letters = Vec::new();
     let mut add = |key: String, important: bool, text: String| letters.push(Letter { key, important, text });
     for (id, account) in &journal.accounts {
         let who = &account.label;
-        let units = plan::units(id, &account.resets, lead_ms);
+        let early = if settings.spends_exhausted(&account.provider) { "при исчерпанном лимите или " } else { "" };
+        let units = plan::units(id, &account.resets, settings.lead_ms);
         for unit in &units {
             let (key, what) = (&unit.key, window(&unit.reset.window));
             let (due, end) = (moscow(unit.due_ms), moscow(unit.expires_ms));
@@ -56,7 +60,7 @@ pub fn pending(journal: &Journal, lead_ms: i64, now: i64) -> Vec<Letter> {
                 add(format!("missed:{key}"), true, format!("{who}: срок ({what}) вышел {end}, {fate}: {why}."));
                 continue;
             }
-            add(format!("found:{key}"), false, format!("{who}: есть {what}, сгорает {end}. Применю сам {due}."));
+            add(format!("found:{key}"), false, format!("{who}: есть {what}, сгорает {end}. Применю сам {early}{due}."));
             if let Some(claim) = claim {
                 add(
                     format!("trouble:{key}"),
@@ -65,13 +69,25 @@ pub fn pending(journal: &Journal, lead_ms: i64, now: i64) -> Vec<Letter> {
                 );
             }
         }
+        let holds = units.iter().any(|unit| {
+            unit.expires_ms > now && !journal.claims.get(&unit.key).is_some_and(|claim| claim.state.settled())
+        });
+        if let (true, Some(why), Some(since)) = (holds, &account.look.failure, account.look.failing_since_ms)
+            && now - since >= HOUR
+        {
+            add(
+                format!("unmeasured:{id}"),
+                true,
+                format!("{who}: не вижу, сколько лимита потрачено ({}). Если он кончится раньше срока, сброс нужно применить вручную.", reason(why)),
+            );
+        }
         let Some(failure) = &account.failure else { continue };
         let burning = units.iter().filter(|unit| {
             unit.expires_ms > now
                 && unit.expires_ms - now < 2 * DAY
                 && !journal.claims.get(&unit.key).is_some_and(|claim| claim.state.settled())
         });
-        let long = account.failing_since_ms.is_some_and(|since| now - since >= DAY);
+        let long = account.failing_since_ms.is_some_and(|since| now - since >= BLIND);
         if let Some(unit) = burning.min_by_key(|unit| unit.expires_ms) {
             let end = moscow(unit.expires_ms);
             add(
@@ -109,6 +125,8 @@ fn reason(code: &str) -> &str {
         "rate_limited" => "провайдер просит подождать",
         "provider_unreachable" | "no_answer" | "no answer yet" => "провайдер не ответил",
         "not_limited" | "nothing_to_reset" => "лимит ещё почти не потрачен, провайдер не даёт сбросить",
+        "usage_unsupported" => "для этого провайдера пока не умею",
+        "claude_cli_unavailable" => "на сервере не запускается Claude CLI",
         "client_version" => "провайдер требует более новую версию Claude CLI",
         other => other,
     }

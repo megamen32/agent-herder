@@ -2,8 +2,8 @@
 
 use leak_watch::fingerprint::{make, Fingerprints, Matcher};
 use leak_watch::git::{list, Account, Checker};
-use leak_watch::plan::{to_check, Repo, Seen, State};
-use leak_watch::report::{fresh, text, Finding};
+use leak_watch::plan::{to_check, Repo, Seen, State, Task};
+use leak_watch::report::{by_place, fresh, text, worth_telling, Finding};
 use leak_watch::shape::Shapes;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Error, Read, Write};
@@ -69,14 +69,19 @@ fn notify(message: &str) -> io::Result<()> {
 /// Told first, remembered after: if the owner could not be told, the repository is checked again next round.
 fn record(place: &Place, found: Vec<Finding>) -> io::Result<()> {
     let mut known: BTreeSet<String> = place.read("known.json")?;
-    for f in found {
-        let Some(f) = fresh(vec![f], &mut known).pop() else { continue };
-        if f.public || f.stored {
-            notify(&text(&f))?;
+    for place_found in by_place(found) {
+        let new = fresh(place_found, &mut known);
+        if new.is_empty() {
+            continue;
         }
-        println!("{}", text(&f));
+        if new.iter().any(worth_telling) {
+            notify(&text(&new))?;
+        }
+        println!("{}", text(&new));
         let mut log = std::fs::OpenOptions::new().append(true).create(true).mode(0o600).open(place.0.join("findings.jsonl"))?;
-        writeln!(log, "{}", serde_json::to_string(&f)?)?;
+        for f in &new {
+            writeln!(log, "{}", serde_json::to_string(f)?)?;
+        }
         place.write("known.json", &known)?;
     }
     Ok(())
@@ -96,9 +101,12 @@ fn round(place: &Place, accounts: &[Account], all: bool, seed: bool) -> io::Resu
                 continue;
             }
         };
-        for (repo, before) in to_check(&repos, &state).into_iter().map(|(r, b)| (r.clone(), b)).collect::<Vec<_>>() {
+        for (repo, task) in to_check(&repos, &state).into_iter().map(|(r, t)| (r.clone(), t)).collect::<Vec<_>>() {
             let url = repo.url();
-            let done = if seed { checker.tips_only(account, &url).map(|t| (Vec::new(), t)) } else { checker.check(account, &repo, &url, &before) };
+            let done = match task {
+                Task::Since(before) if !seed => checker.check(account, &repo, &url, &before),
+                _ => checker.tips_only(account, &url).map(|t| (Vec::new(), t)),
+            };
             match done {
                 Ok((found, tips)) => {
                     if let Err(e) = record(place, found) {

@@ -24,10 +24,10 @@ fn an_address_is_a_channel_or_a_message_in_one() {
 #[test]
 fn a_channel_points_at_the_session_it_has_now() {
     let channel = |template: &str| json!({"id":ROOM,"name":"bezhands","template":template,
-        "channel_session_id":"cse_01Now","last_activity_at":"2026-12-24T13:00:00Z"});
+        "channel_session_id":"cse_01Now","created_at":"2026-12-22T10:00:00Z","last_activity_at":"2026-12-24T13:00:00Z"});
     let row = channel_row(&channel("aibo_room"), false).unwrap();
     assert_eq!((&row["id"], &row["title"], &row["status"]), (&json!(ROOM), &json!("bezhands"), &json!("idle")));
-    assert_eq!(row["meta"], json!({"claudeWeb":true,"kind":"duet","sessionId":"session_01Now"}));
+    assert_eq!(row["meta"], json!({"claudeWeb":true,"createdAt":"2026-12-22T10:00:00Z","kind":"duet","sessionId":"session_01Now"}));
     assert_eq!(channel_row(&channel("project"), true).unwrap()["meta"]["kind"], "project");
     assert!(channel_row(&json!({"id":"session_01A"}), false).is_none());
 }
@@ -120,12 +120,12 @@ fn reply(path: &str) -> Option<Value> {
         _ if of(FAR, "/timeline?limit=100") => json!({"data":[]}),
         _ if path == "/v1/sessions/session_01R/events?limit=100" => json!({"data":[{"rooms":FAR}]}),
         _ if path.starts_with("/v1/sessions/session_01") => json!({"data":[]}),
-        _ if path == "/v1/sessions/?limit=100" => json!({"data":[{"id":"session_01Own","title":"own"}],"has_more":false}),
+        _ if path == "/v1/sessions/?limit=100" => json!({"data":[{"id":"session_01Own","title":"own","created_at":"2026-12-12T07:00:00Z"}],"has_more":false}),
         _ if path == "/v1/code/sessions/cse_01Long/events?limit=100&sort_order=desc" => json!({"next_cursor":"7","data":[
-            {"sequence_num":"9","payload":{"type":"assistant","uuid":"u9","message":{"role":"assistant","content":"last"}}},
+            {"sequence_num":"9","created_at":"2026-12-13T09:00:00Z","payload":{"type":"assistant","uuid":"u9","message":{"role":"assistant","content":"last"}}},
             {"sequence_num":"8","payload":{"type":"system"}}]}),
         _ if path == "/v1/code/sessions/cse_01Long/events?limit=100&sort_order=desc&cursor=7" => json!({"next_cursor":"1","data":[
-            {"sequence_num":"7","payload":{"type":"user","uuid":"u7","message":{"role":"user","content":"ask"}}}]}),
+            {"sequence_num":"7","payload":{"type":"user","uuid":"u7","timestamp":"2026-12-13T08:00:00Z","message":{"role":"user","content":"ask"}}}]}),
         _ => return None,
     })
 }
@@ -172,6 +172,7 @@ async fn everything_an_account_holds_is_listed_and_read() {
         assert_eq!(find(id)["parentThreadId"], Value::Null);
     }
     assert_eq!(list.as_array().unwrap().len(), 7, "{list}");
+    assert_eq!(find("session_01Own")["meta"]["createdAt"], "2026-12-12T07:00:00Z");
 
     assert_eq!(ask("getSession", json!({"id":ROOM})).await.unwrap()["meta"]["sessionId"], "session_01R");
     assert!(ask("getSession", json!({"id":FOREIGN})).await.is_err());
@@ -181,5 +182,7 @@ async fn everything_an_account_holds_is_listed_and_read() {
     assert_eq!(texts(ask("getSessionMessages", json!({"id":ROOM,"limit":10})).await.unwrap()), ["ask", "reply"]);
     // The tail of a session is read without walking through all of it.
     let tail = ask("getSessionMessages", json!({"id":"session_01Long","limit":2})).await.unwrap();
+    let times: Vec<_> = tail.as_array().unwrap().iter().map(|row| row["timestamp"].clone()).collect();
+    assert_eq!(times, ["2026-12-13T08:00:00Z", "2026-12-13T09:00:00Z"], "a search by day needs the time of a message");
     assert_eq!(texts(tail), ["ask", "last"]);
 }

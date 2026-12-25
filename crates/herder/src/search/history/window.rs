@@ -27,6 +27,13 @@ impl Window {
     }
 
     /// Whether a session alive between these moments can have worked in the span.
+    /// Whether a session could have worked in the span, by the dates its list gives. A date that is
+    /// missing or unreadable rules nothing out.
+    pub fn may_touch(self, created: Option<&str>, updated: Option<&str>) -> bool {
+        let ms = |text: Option<&str>| text.and_then(|text| moment(text, false));
+        self.touches(ms(created).unwrap_or(i64::MIN), ms(updated).unwrap_or(i64::MAX))
+    }
+
     pub fn touches(self, created_ms: i64, updated_ms: i64) -> bool {
         created_ms < self.to_ms && updated_ms >= self.from_ms
     }
@@ -63,6 +70,22 @@ mod tests {
 
     fn ms(text: &str) -> i64 {
         DateTime::parse_from_rfc3339(text).unwrap().timestamp_millis()
+    }
+
+    #[test]
+    fn table_dates_of_a_list_rule_a_session_out() {
+        let day = Window { from_ms: ms("2026-12-13T00:00:00Z"), to_ms: ms("2026-12-14T00:00:00Z") };
+        for (created, updated, expected) in [
+            (None, None, true),
+            (Some("garbled"), Some("garbled"), true),
+            (Some("2026-12-10T00:00:00Z"), Some("2026-12-20T00:00:00Z"), true),
+            (None, Some("2026-12-12T23:59:59Z"), false),
+            (None, Some("2026-12-13T00:00:00Z"), true),
+            (Some("2026-12-14T00:00:00Z"), None, false),
+            (Some("2026-12-13T23:59:59.5Z"), None, true),
+        ] {
+            assert_eq!(day.may_touch(created, updated), expected, "{created:?} {updated:?}");
+        }
     }
 
     #[test]
