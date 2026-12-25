@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 mod wire;
 pub use wire::*;
+pub mod readonly_permission;
 
 // Describe what senders emit, not the wider set tolerated by Serde readers.
 fn schema<T: JsonSchema>() -> Value {

@@ -19,8 +19,11 @@ impl ApplicationPort for PermissionOwner {
                 }
                 return Some(CallToolResult::structured(json!({"session_ref":"session:fixture","owner":{"instance_ref":"fixture-instance","node_ref":"fixture-host","harness":"zcode","native_session_id":"fixture-session"}})));
             }
-            // The baseline dispatches no owner permission-state read. Narrow this
-            // fixture to the exact hidden typed read when the implementation exists.
+            let catalog::Request::Session(catalog::Session::PermissionStateForPanel {
+                session_ref, instance_ref, host_id, harness, native_session_id,
+            }) = request else { panic!("unexpected non-read operation {request:?}"); };
+            assert_eq!((session_ref.as_str(),instance_ref.as_str(),host_id.as_str(),harness.as_str(),native_session_id.as_str()),
+                ("session:fixture","fixture-instance","fixture-host","zcode","fixture-session"));
             self.calls.fetch_add(1, Ordering::SeqCst);
             Some(CallToolResult::structured(self.reply.lock().unwrap().clone()))
         })
@@ -34,11 +37,17 @@ fn native() -> Value {
         "observedAt":"2026-12-25T00:00:00Z"})
 }
 
+fn summary() -> Value {
+    use herder::adapters::ahap_contract::{Target, readonly_permission::project_native};
+    let target=Target {host_id:"fixture-host".into(),harness:"zcode".into(),session_id:"fixture-session".into()};
+    serde_json::to_value(project_native(native(),&target).unwrap()).unwrap()
+}
+
 #[tokio::test]
 async fn exact_permission_state_get_is_read_only_and_never_exposes_pending_details() {
     let dir = tempfile::tempdir().unwrap();
     let authority = Arc::new(ScopedAuthority::new(dir.path().join("db"),dir.path().join("gate"),"fixture".into()).unwrap());
-    let fixture = Arc::new(PermissionOwner { calls: AtomicUsize::new(0), reply: std::sync::Mutex::new(native()) });
+    let fixture = Arc::new(PermissionOwner { calls: AtomicUsize::new(0), reply: std::sync::Mutex::new(summary()) });
     let owner = Arc::new(ScopedTaskServer::new(ConnectionIdentity::new(Caller::Principal(VerifiedPrincipal { id: PrincipalId("fixture-owner".into()) }),None),vec![],authority,fixture.clone()));
     let panel = Panel { sources: crate::panel::fixed_sources(vec![crate::panel::Source::new("fixture-instance","fixture-host","zcode",owner.clone())]),server:owner.into(),harness:"zcode".into(),host:"fixture-host".into() };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -59,9 +68,9 @@ async fn exact_permission_state_get_is_read_only_and_never_exposes_pending_detai
     assert!(!state.to_string().contains("private-"));
     assert!(display.get("pendingRequests").is_none());
     for bad in [json!(null), {
-        let mut x=native();x["target"]["sessionId"]=json!("foreign");x
+        let mut x=summary();x["target"]["sessionId"]=json!("foreign");x
     }, {
-        let mut x=native();x["pendingRequests"]=json!("malformed");x
+        let mut x=summary();x["pendingCount"]=json!("malformed");x
     }] {
         *fixture.reply.lock().unwrap()=bad;
         assert_eq!(read().await["available"],false);

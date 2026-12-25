@@ -1,5 +1,6 @@
 import * as React from 'react';
 import './native-permission.css';
+import type { HarnessPermissionState } from '../types/index.js';
 
 export type NativePermissionTarget={hostId:string;harness:string;sessionId:string;requestId:string};
 export type NativePermissionResponse='allow'|'deny';
@@ -9,11 +10,32 @@ const legacyTargetKey=(target:NativePermissionTarget)=>JSON.stringify([target.ha
 
 export type NativePermissionActionability='actionable'|'unsupported'|'stale'|'unavailable';
 type NativePermissionActionTarget=Omit<NativePermissionTarget,'hostId'>&{hostId?:string};
+export type ReadonlyPermissionModeRead={available:boolean;permissionState?:HarnessPermissionState&{pendingCount:number};reason?:string};
+export function decodeReadonlyPermissionMode(raw:unknown,target:HarnessPermissionState['target']):ReadonlyPermissionModeRead{
+ const value=raw as {available?:unknown;permissionState?:unknown;reason?:unknown}|undefined;
+ const unavailable=():ReadonlyPermissionModeRead=>({available:false,reason:typeof value?.reason==='string'?value.reason:'Нативное состояние разрешений недоступно.'});
+ if(value?.available!==true||!value.permissionState||typeof value.permissionState!=='object'||Array.isArray(value.permissionState))return unavailable();
+ const state=value.permissionState as {target?:HarnessPermissionState['target'];scope?:unknown;currentMode?:unknown;canSetMode?:unknown;pendingCount?:unknown;observedAt?:unknown;pendingRequests?:unknown;supportedModes?:unknown};
+ if(state.target?.hostId!==target.hostId||state.target?.harness!==target.harness||state.target?.sessionId!==target.sessionId
+  ||state.scope!=='session'||state.canSetMode!==false||typeof state.pendingCount!=='number'||!Number.isSafeInteger(state.pendingCount)||state.pendingCount<0
+  ||typeof state.observedAt!=='string'||!Number.isFinite(Date.parse(state.observedAt))
+  ||state.pendingRequests!==undefined||state.supportedModes!==undefined
+  ||(state.currentMode!==undefined&&(typeof state.currentMode!=='string'||!/^[A-Za-z0-9_-]{1,64}$/.test(state.currentMode))))return unavailable();
+ return{available:true,permissionState:{target,scope:'session',canSetMode:false,pendingRequests:[],pendingCount:state.pendingCount,
+   supportedModes:[],observedAt:state.observedAt,...(typeof state.currentMode==='string'?{currentMode:state.currentMode}:{})}};
+}
+
+export function ReadonlyPermissionModeFacts({state}:{state:NonNullable<ReadonlyPermissionModeRead['permissionState']>}) {
+ return <div className="permission-mode-facts"><span>Текущий режим</span><strong>{state.currentMode||'не сообщён средой'}</strong><span>Область</span><strong>{state.scope}</strong><span>Ожидают решения</span><strong>{state.pendingCount}</strong></div>;
+}
+
 export function nativePermissionActionability(state:unknown,target:NativePermissionActionTarget):NativePermissionActionability{
   if(!target.hostId||!state||typeof state!=='object'||Array.isArray(state))return 'unavailable';
-  const snapshot=state as {target?:{hostId?:unknown;harness?:unknown;sessionId?:unknown};pendingRequests?:Array<{id?:unknown;canRespond?:unknown}>};
+  const snapshot=state as {target?:{hostId?:unknown;harness?:unknown;sessionId?:unknown};canSetMode?:unknown;pendingCount?:unknown;pendingRequests?:Array<{id?:unknown;canRespond?:unknown}>};
   if(snapshot.target?.hostId!==target.hostId||snapshot.target?.harness!==target.harness||snapshot.target?.sessionId!==target.sessionId)return 'stale';
-  const request=snapshot.pendingRequests?.find((item)=>item?.id===target.requestId);
+  if(snapshot.pendingCount!==undefined)return snapshot.canSetMode===false&&snapshot.pendingRequests===undefined&&typeof snapshot.pendingCount==='number'&&Number.isSafeInteger(snapshot.pendingCount)&&snapshot.pendingCount>=0?'unsupported':'unavailable';
+  if(!Array.isArray(snapshot.pendingRequests))return 'unavailable';
+  const request=snapshot.pendingRequests.find((item)=>item?.id===target.requestId);
   if(!request)return 'stale';
   return request.canRespond===true?'actionable':'unsupported';
 }

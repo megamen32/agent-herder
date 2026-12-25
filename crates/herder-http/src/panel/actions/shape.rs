@@ -143,14 +143,25 @@ pub(super) fn tier_state(row: &Value, session_id: &str) -> Value {
     state
 }
 
-/// The native permission state is not ported: the strip then stays in its
-/// "unavailable" state and offers no answer, which is the fail-closed reading.
+/// Unsupported, denied or malformed native readback stays unavailable.
 pub(super) fn permission_state_unavailable(host_id: &str) -> Value {
     json!({
         "available": false,
         "hostId": host_id,
-        "reason": "Нативное состояние разрешений ещё не перенесено на Rust-сервер; ответ не отправлен.",
+        "reason": "Нативное состояние разрешений для этой сессии недоступно; ответ не отправлен.",
     })
+}
+
+pub(super) fn permission_state_answer(
+    host: &str, harness: &str, id: &str, result: Option<rmcp::model::CallToolResult>,
+) -> Value {
+    use herder::adapters::ahap_contract::{Target, readonly_permission::verify_summary};
+    let target = Target { host_id:host.into(), harness:harness.into(), session_id:id.into() };
+    let summary = result.filter(|value| value.is_error != Some(true))
+        .and_then(|value| value.structured_content)
+        .and_then(|value| verify_summary(value,&target));
+    summary.map_or_else(|| permission_state_unavailable(host),
+        |value| json!({"available":true,"hostId":host,"permissionState":value}))
 }
 
 /// Validates a permission-mode change. The change itself is not ported, so a
