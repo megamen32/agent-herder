@@ -106,7 +106,7 @@ for (const [width,harness] of [[1363,'chatgpt'],[390,'opencode'],[1363,'codex']]
     } else {
       await page.getByText(/Команда \/goal требует текст и поддерживаемую сессию; сообщение не отправлено/).waitFor();
       assert.equal(await message.inputValue(),seed); assert.deepEqual(mutations,[]);
-      
+
     }
     await message.fill('/goal');
     await message.press('Enter');
