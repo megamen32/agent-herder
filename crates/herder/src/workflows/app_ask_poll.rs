@@ -131,6 +131,21 @@ impl WorkflowApplication {
         })
     }
 
+    /// Remember once when a sent ask was first seen past its wall clock limit.
+    pub(super) fn note_expiry(&self, id: &str, key: &str, dispatch: &Value) {
+        if dispatch["dispatched"] != true || dispatch["terminal_turn"] == true || dispatch["expiry_seen_at"].is_u64() {
+            return;
+        }
+        let _ = self.jobs.update(id, |job| {
+            if let Some(dispatch) = job.result.as_mut().and_then(|result| result["dispatch"].get_mut(key))
+                && dispatch.is_object()
+                && !dispatch["expiry_seen_at"].is_u64()
+            {
+                dispatch["expiry_seen_at"] = json!(unix_ms());
+            }
+        });
+    }
+
     pub(super) fn stop_expired_ask(
         &self,
         id: &str,

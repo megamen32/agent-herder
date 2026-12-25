@@ -242,12 +242,15 @@ impl WorkflowApplication {
                 let fresh;
                 let mut dispatch = &result["dispatch"][&call.key];
                 if let Some(error) = wall_timeout(call, dispatch) {
+                    self.note_expiry(&job.id, &call.key, dispatch);
                     {
                         let inflight = self
                             .inflight
                             .lock()
                             .expect("workflow dispatch state is not poisoned");
-                        if inflight.contains_key(&format!("poll:{}:{}", job.id, call.key)) {
+                        if inflight.contains_key(&format!("poll:{}:{}", job.id, call.key))
+                            && !abandoned(dispatch, unix_ms())
+                        {
                             continue;
                         }
                         // The completed poll may have replaced T1 with a correction turn.
@@ -276,6 +279,11 @@ impl WorkflowApplication {
                         {
                             self.fail_ask(&job.id, source, &journal, call, &error);
                         }
+                        continue;
+                    }
+                    if abandoned(dispatch, unix_ms()) {
+                        let error = format!("{error}; outcome unknown, its turn gave no proof of stopping");
+                        self.fail_ask_with_retry(&job.id, source, &journal, call, &error, false, Some(dispatch));
                         continue;
                     }
                     if dispatch["awaiting_receipt"] != true {
@@ -343,7 +351,13 @@ impl WorkflowApplication {
                     if let Some(previous) = previous
                         && let Some(error) = wall_timeout(call, previous)
                     {
-                        if previous["dispatched"] == true && previous["terminal_turn"] != true {
+                        if let Some(key) = call.args["continue_key"].as_str() {
+                            self.note_expiry(&job.id, key, previous);
+                        }
+                        if abandoned(previous, unix_ms()) {
+                            let error = format!("{error}; outcome unknown, its turn gave no proof of stopping");
+                            self.fail_ask_with_retry(&job.id, source, &journal, call, &error, false, None);
+                        } else if previous["dispatched"] == true && previous["terminal_turn"] != true {
                             self.stop_expired_ask(&job.id, source, &journal, call, previous, error);
                         } else {
                             self.fail_ask(&job.id, source, &journal, call, &error);
