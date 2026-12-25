@@ -43,7 +43,7 @@ use native_exec::NativeExec;
 use tokio::io::{AsyncRead, AsyncReadExt};
 #[cfg(target_os = "linux")]
 mod coderabbit;
-mod dispatch; mod dispatch_decide; pub(crate) mod autopilot; mod immediate_host; use immediate_host::*; use workflows_core::receipts::*; use workflows_core::journal::{journal_has_unconfirmed_effect, unconfirmed_external_effect}; mod journal; mod resume; pub use journal::{JournalValue, JournalSettlement}; use journal::{sequence_journal, stamp_journal}; pub use resume::resume_journal; use resume::native_resume_journal;
+mod dispatch; mod dispatch_decide; pub mod fleet_route; pub(crate) mod autopilot; mod immediate_host; use immediate_host::*; use workflows_core::receipts::*; use workflows_core::journal::{journal_has_unconfirmed_effect, unconfirmed_external_effect}; mod journal; mod resume; pub use journal::{JournalValue, JournalSettlement}; use journal::{sequence_journal, stamp_journal}; pub use resume::resume_journal; use resume::native_resume_journal;
 
 mod webhook;
 pub use webhook::*;
