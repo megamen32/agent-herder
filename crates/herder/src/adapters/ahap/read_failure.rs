@@ -62,8 +62,15 @@ impl From<AhapError> for ReadFailure {
     }
 }
 
+/// Who the failed read was for: the runner instance and the chat (ids only, never text).
+pub(super) fn subject(instance: &str, params: &Value) -> String {
+    let safe = |v: &str, n: usize| -> String { v.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')).take(n).collect() };
+    let chat = ["sessionId", "session_id", "chatId", "id"].iter().find_map(|k| params[*k].as_str()).map(|v| safe(v, 64)).unwrap_or_else(|| "-".into());
+    format!("instance={} chat={chat}", safe(instance, 64))
+}
+
 /// Short codes only (never the message): what the owner process answered to a failed read.
-fn remote_line(error: &Value, method: &str) -> String {
+fn remote_line(error: &Value, method: &str, subject: &str) -> String {
     let code = |v: &Value| -> String {
         match v {
             Value::String(s) => s.chars().filter(|c| !c.is_control()).take(60).collect(),
@@ -76,26 +83,26 @@ fn remote_line(error: &Value, method: &str) -> String {
         None => String::new(),
     };
     let method: String = method.chars().filter(|c| c.is_ascii_alphanumeric()).take(40).collect();
-    format!("method={method} code={} data_error={} stage={}{busy}", code(&error["code"]), code(&error["data"]["error"]), code(&error["data"]["stage"]))
+    format!("{subject} method={method} code={} data_error={} stage={}{busy}", code(&error["code"]), code(&error["data"]["error"]), code(&error["data"]["stage"]))
 }
 
 #[test]
 fn the_remote_line_carries_codes_and_never_the_message() {
-    let line = remote_line(&json!({"code": -32000, "message": "private text", "data": {"error": "preflight", "stage": "read\nx"}}), "getSessionMessages");
-    assert_eq!(line, "method=getSessionMessages code=-32000 data_error=preflight stage=readx");
-    assert_eq!(remote_line(&json!({}), "x y"), "method=xy code=- data_error=- stage=-");
-    let busy = remote_line(&json!({"code": -32000, "data": {"error": "runner_busy_with_a_write", "busyMethod": "createSession", "busyForMs": 8246}}), "getSessionMessages");
+    let line = remote_line(&json!({"code": -32000, "message": "private text", "data": {"error": "preflight", "stage": "read\nx"}}), "getSessionMessages", "instance=a chat=b");
+    assert_eq!(line, "instance=a chat=b method=getSessionMessages code=-32000 data_error=preflight stage=readx");
+    assert_eq!(remote_line(&json!({}), "x y", "i"), "i method=xy code=- data_error=- stage=-");
+    let busy = remote_line(&json!({"code": -32000, "data": {"error": "runner_busy_with_a_write", "busyMethod": "createSession", "busyForMs": 8246}}), "getSessionMessages", "s");
     assert!(busy.ends_with("held_by=createSession held_ms=8246"), "{busy}");
 }
 
 impl ReadFailure {
     pub(super) fn remote(error: &Value) -> Self {
-        Self::remote_of(error, "-")
+        Self::remote_of(error, "-", "instance=- chat=-")
     }
 
     /// The failure a runner answered to the read `method`; the line names the method and, for a busy refusal, the call in flight.
-    pub(super) fn remote_of(error: &Value, method: &str) -> Self {
-        crate::application::log_queue::line(format!("ahap: remote read error {}", remote_line(error, method)));
+    pub(super) fn remote_of(error: &Value, method: &str, subject: &str) -> Self {
+        crate::application::log_queue::line(format!("ahap: remote read error {}", remote_line(error, method, subject)));
         match error["data"]["error"].as_str() {
             Some("rate_limited") => Self::RateLimited(error["data"]["retry_after_ms"].as_u64()),
             Some(code @ ("draft_stale" | "no_mounted_tab" | "local_read_pause")) => Self::Paused(
@@ -179,4 +186,10 @@ fn a_cause_the_runner_named_is_shown_and_any_other_text_is_not() {
     assert_eq!(named.diagnostic("o")["error"], "draft_limit");
     assert_eq!(ReadFailure::remote(&json!({"data": {"error": "private text"}})), ReadFailure::Remote);
     assert_eq!(ReadFailure::remote(&json!({"data": {"error": "runner_busy_with_a_write"}})).diagnostic("o")["stage"], "adapter");
+}
+
+#[test]
+fn the_subject_names_the_instance_and_the_chat_and_nothing_else() {
+    assert_eq!(subject("chatgpt-maha-srv", &json!({"sessionId": "6b2d9157-5c74", "text": "private"})), "instance=chatgpt-maha-srv chat=6b2d9157-5c74");
+    assert_eq!(subject("x y", &json!({})), "instance=xy chat=-");
 }

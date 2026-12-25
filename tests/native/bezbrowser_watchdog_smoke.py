@@ -78,16 +78,13 @@ def refused_claims(audit):
     return sum(1 for line in lines if line.get("tool") == "browser_tab_claim" and line.get("code") == "TAB_LEASED")
 
 
-def settled(reply):
-    """A send is confirmed by the page's own event, which may come before the page paints the answer."""
-    return not reply.get("isError") and bool(reply["structuredContent"].get("assistant"))
-
-
 def settled_status_reply(rpc, session, deadline_s=15.0, pause_s=1.0):
     started = time.monotonic()
     while True:
         reply, _ = status_reply(rpc, session)
-        if settled(reply) or time.monotonic() - started > deadline_s:
+        # An accepted send with no answer yet is `running`; the settled status is the one with the answer.
+        running = not reply.get("isError") and reply["structuredContent"].get("status") == "running"
+        if (not reply.get("isError") and not running) or time.monotonic() - started > deadline_s:
             return reply, time.monotonic() - started
         time.sleep(pause_s)
 
@@ -105,7 +102,7 @@ def observed_steps(stack, bins, home, case, fixture, setup, mutate):
     config = write_config(protected, setup, case / "bezbrowser-audit.jsonl", flags)
     rpc = start_owner(stack, bins, home, owner_profile(bins, home, setup, config))
     session = create_chat(rpc, mutate)
-    # The display read is cache-only: it carries the answer once the page has painted it.
+    # The display read is cache-only: it answers once the page has re-fetched its history.
     reply, elapsed = settled_status_reply(rpc, session)
     # Expected: the watchdog sees the settled reply through the session's own writer tab.
     # Observed on this stack: the display read claims the tab without a lease, the writer
@@ -117,7 +114,7 @@ def observed_steps(stack, bins, home, case, fixture, setup, mutate):
     value = reply["structuredContent"]
     exact(value.get("status"), "idle", "observed status after a settled reply")
     check("cacheMiss" not in value, f"observed status carries a cache miss: {value.get('cacheMiss')}")
-    check(bool(value.get("assistant")), "observed status has no assistant text")
+    check(bool(value.get("assistant")), f"observed status has no assistant text: {json.dumps(value, ensure_ascii=False)[:1400]}")
     snapshot = fixture.call("snapshot")
     exact(snapshot["unexpected"], [], "unexpected browser requests")
     rpc.close()

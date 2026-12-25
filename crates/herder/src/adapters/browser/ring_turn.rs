@@ -15,6 +15,28 @@ pub(super) fn turn_at(items: &[Value], chat: &str) -> Option<(&'static str, u64)
     network_events::turn_at(items, chat)
 }
 
+/// Pure: the status of a display read. A page that shows no stop button and no answer yet while the ring says the turn is
+/// running (the stream of this chat is open: the send was accepted, the answer has not come) is still `running`, never an
+/// `idle` with no text (that reads as "the turn ended without an answer"). A shown answer keeps the page's own word.
+pub(super) fn settled_status(status: &'static str, turn: Option<&str>, assistant: Option<&str>) -> &'static str {
+    if status == "idle" && turn == Some("running") && assistant.is_none_or(|text| text.trim().is_empty()) { "running" } else { status }
+}
+
+#[test]
+fn an_idle_page_with_no_answer_while_the_stream_is_open_is_running() {
+    for (status, turn, assistant, expected) in [
+        ("idle", Some("running"), None, "running"),
+        ("idle", Some("running"), Some("  "), "running"),
+        ("idle", Some("running"), Some("answer"), "idle"),
+        ("idle", Some("ended"), None, "idle"),
+        ("idle", None, None, "idle"),
+        ("unknown", Some("running"), None, "unknown"),
+        ("running", Some("ended"), None, "running"),
+    ] {
+        assert_eq!(settled_status(status, turn, assistant), expected, "{status} {turn:?} {assistant:?}");
+    }
+}
+
 /// `None` when the ring cannot be read or has nothing about the chat.
 pub(super) async fn of(mcp: Arc<dyn BrowserMcp + Send + Sync>, browser: &str, chat: &str) -> Option<(&'static str, u64)> {
     turn_at(&super::page::ring_events(mcp, browser, chat).await?, chat)
