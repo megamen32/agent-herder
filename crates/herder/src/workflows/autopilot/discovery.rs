@@ -82,28 +82,48 @@ pub struct Discovery {
 }
 
 
+/// A browser call that went wrong, and what went wrong in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CallFailure {
+    pub(super) tool: String,
+    pub(super) what: String,
+}
+
+/// Pure: the failure to keep after one more call of `tool`. A new failure replaces the old one; a good answer of the
+/// same tool means the read recovered from it (a lost lease is claimed again and its command repeated).
+pub(super) fn kept_failure(kept: Option<CallFailure>, tool: &str, what: Option<String>) -> Option<CallFailure> {
+    match what {
+        Some(what) => Some(CallFailure { tool: tool.into(), what }),
+        None => kept.filter(|failure| failure.tool != tool),
+    }
+}
+
+/// Pure: why a read failed: the browser call it did not recover from, else what the reader found wrong.
+pub(super) fn read_cause(kept: Option<CallFailure>, reader: Option<String>) -> Option<String> {
+    kept.map(|failure| format!("{}: {}", failure.tool, failure.what)).or(reader)
+}
+
 /// Pure: what went wrong in one browser call: a refusal of the bridge, or the first line of an error the page threw.
-fn call_failure(tool: &str, answer: &Result<Value, ParentSinkError>) -> Option<String> {
+fn call_failure(answer: &Result<Value, ParentSinkError>) -> Option<String> {
     let thrown = |value: &Value| {
         let details = [value, &value["result"]].into_iter().map(|part| &part["exceptionDetails"]).find(|part| !part.is_null())?;
         let text = details["exception"]["description"].as_str().or_else(|| details["text"].as_str()).unwrap_or_default();
         Some(format!("the page threw: {}", text.lines().next().unwrap_or_default()))
     };
-    let failure = match answer {
-        Ok(value) => thrown(value)?,
-        Err(error) => listing_detail(error.code, &error.message),
-    };
-    Some(format!("{tool}: {failure}"))
+    match answer {
+        Ok(value) => thrown(value),
+        Err(error) => Some(listing_detail(error.code, &error.message)),
+    }
 }
 
-/// The browser with a note of the last call that went wrong in this read, for the reason of a failed one.
+/// The browser with a note of the last call this read did not recover from, for the reason of a failed one.
 struct Noting {
     inner: Arc<dyn BrowserMcp + Send + Sync>,
-    failure: Mutex<Option<String>>,
+    failure: Mutex<Option<CallFailure>>,
 }
 
 impl Noting {
-    fn take(&self) -> Option<String> {
+    fn take(&self) -> Option<CallFailure> {
         self.failure.lock().unwrap_or_else(PoisonError::into_inner).take()
     }
 }
@@ -111,9 +131,9 @@ impl Noting {
 impl BrowserMcp for Noting {
     fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
         let answer = self.inner.call(tool, args);
-        if let Some(failure) = call_failure(tool, &answer) {
-            *self.failure.lock().unwrap_or_else(PoisonError::into_inner) = Some(failure);
-        }
+        let mut kept = self.failure.lock().unwrap_or_else(PoisonError::into_inner);
+        *kept = kept_failure(kept.take(), tool, call_failure(&answer));
+        drop(kept);
         answer
     }
 }
@@ -127,7 +147,7 @@ async fn read_chat(
     let mut reader = match passive::observe(noting.clone(), identity, browser, id, account).await {
         Ok(Some(reader)) => reader,
         Ok(None) => return (Ok(None), None),
-        Err(error) => return (Err(error), noting.take()),
+        Err(error) => return (Err(error), read_cause(noting.take(), None)),
     };
     let read = reader.read_conversation_or_cause().await;
     // The release of the tab may be refused too; that is not why the read failed.
@@ -135,7 +155,7 @@ async fn read_chat(
     reader.close().await;
     match read {
         Ok(snapshot) => (Ok(Some(snapshot)), None),
-        Err((error, cause)) => (Err(error), failure.or(Some(cause))),
+        Err((error, cause)) => (Err(error), read_cause(failure, Some(cause))),
     }
 }
 
