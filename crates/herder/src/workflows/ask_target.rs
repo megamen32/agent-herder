@@ -57,6 +57,16 @@ pub fn not_sent(refusal: Option<Value>) -> Value {
     }
 }
 
+/// Pure: whether a workflow created the session of this ask. A retry that goes on in an earlier
+/// session keeps what was recorded about that session, whatever its own arguments say.
+pub fn created_child(continued: &Value, given: &Target) -> bool {
+    if continued["session_ref"].is_string() {
+        continued["created_child"] == true
+    } else {
+        *given == Target::Create
+    }
+}
+
 /// Pure: how to put away the child of an answered ask. Only a session the ask created itself, and
 /// only where a finished session goes on spending. It can still be read, messaged and restored.
 pub fn archive_answered(dispatch: &Value, caps: &HarnessCaps, ask: &str) -> Option<catalog::Request> {
@@ -127,6 +137,22 @@ mod tests {
         ];
         for (refusal, expected) in cases {
             assert_eq!(not_sent(refusal.clone()), expected, "{refusal:?}");
+        }
+    }
+
+    #[test]
+    fn a_continued_session_keeps_its_origin() {
+        let role = Target::Existing("session:a".into());
+        let foreign = json!({"session_ref": "session:a", "created_child": false});
+        let own = json!({"session_ref": "session:a", "created_child": true});
+        for (continued, given, expected) in [
+            (&Value::Null, &Target::Create, true),
+            (&Value::Null, &role, false),
+            (&foreign, &Target::Create, false),
+            (&own, &Target::Create, true),
+            (&json!({"session_ref": "session:a"}), &Target::Create, false),
+        ] {
+            assert_eq!(created_child(continued, given), expected, "{continued} {given:?}");
         }
     }
 

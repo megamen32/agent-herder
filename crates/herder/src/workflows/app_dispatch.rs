@@ -181,6 +181,7 @@ impl WorkflowApplication {
         } else {
             inherited
         };
+        let created_child = ask_target::created_child(existing, &given);
         let (session_ref, native_session_id) = if let Some(session_ref) =
             existing["session_ref"].as_str()
         {
@@ -281,7 +282,7 @@ impl WorkflowApplication {
                         });
                     let dispatch = &mut result["dispatch"][&call.key];
                     dispatch["session_ref"] = json!(session_ref);
-                    dispatch["created_child"] = json!(given == ask_target::Target::Create);
+                    dispatch["created_child"] = json!(created_child);
                     dispatch["native_session_id"] = json!(native_session_id);
                     dispatch["child_instance"] = json!(instance);
                     dispatch["instance"] = json!(remote_instance);

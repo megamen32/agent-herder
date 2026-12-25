@@ -261,3 +261,7 @@ TS-адаптер `ZcodeAdapter` и раннер `src/ahap-zcode-runner.ts` уд
 - [ ] Автопилот (`workflows/autopilot/bezbrowser.rs`) берёт профили только из аргументов запуска: новый аккаунт ChatGPT, подключённый через список, он увидит после перезапуска.
 - [ ] Заголовок `x-opencode-session` принимается, только если OpenCode был среди профилей при запуске.
 - [ ] Встроенный Codex или OpenCode (URL), который не поднялся при запуске, без перезапуска не пересобирается: права на восстановление (production claim) добавляются в профиль только в памяти при старте.
+
+# Archived workers (2026-12-25, PR #1247)
+
+- [ ] An archived OpenCode session that gets a new message works on it, but herder shows it as stopped and neither watches nor recovers it (`watchdog.rs::live_status`, `recovery/observation.rs`). Archiving is automatic now for a worker's session after its answer, so a later message through herder should first take the session out of the archive.
