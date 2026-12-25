@@ -88,12 +88,12 @@ fn ttl_heartbeat_and_dead_waiters() {
     assert_eq!(q.run(Operation::Status, 15)["holder"]["session_id"], "c");
 }
 #[test]
-fn unknown_grant_ack_retries_same_id_then_stops() {
+fn an_untold_grant_is_retried_until_it_is_confirmed() {
     let mut q = Queue::default();
     q.run(acquire("a", 1000, 0), 0);
     q.run(acquire("b", 1000, 0), 0);
     q.run(Operation::Release("a".into()), 1);
-    for t in [1, 31, 61] {
+    for t in [1, 31, 61, 91, 121] {
         assert_eq!(
             q.run(Operation::TakeNotification("q-b".into()), t)["grant"]["queue_id"],
             "q-b"
@@ -103,11 +103,12 @@ fn unknown_grant_ack_retries_same_id_then_stops() {
                 .is_null()
         );
     }
+    q.run(Operation::Confirm("q-b".into()), 121);
     assert!(
-        q.run(Operation::TakeNotification("q-b".into()), 91)
+        q.run(Operation::TakeNotification("q-b".into()), 151)
             .is_null()
     );
-    assert_eq!(q.run(Operation::Status, 91)["holder"]["session_id"], "b");
+    assert_eq!(q.run(Operation::Status, 151)["holder"]["session_id"], "b");
 }
 #[test]
 fn disk_round_trip_offline_append_and_restart() {

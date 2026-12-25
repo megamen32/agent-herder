@@ -413,3 +413,70 @@ async fn an_agent_known_from_another_topic_is_woken_by_an_item_and_by_a_letter()
     Waker::default().round(&store, true, deliver).await.unwrap();
     assert_eq!(*sent.lock().unwrap(), ["session:fixer", "session:reader"]);
 }
+
+/// Measured on 25.12: of three waiters whose turn came only the one that had
+/// called itself by herder's own reference was told.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_waiter_is_woken_when_its_turn_comes_whatever_it_calls_itself() {
+    use herder::application::{lease_announce, lease_queue::{self, LiveScan, Operation}, lease_turn};
+    let dir = tempfile::tempdir().unwrap();
+    let (store, leases) = (ChannelStore::new(dir.path().join("mail")), dir.path().join("leases"));
+    let context = Context::now("mcp:test".into()).unwrap();
+    mailbox::call(&store, "mailbox_join", serde_json::json!({"topic":"agents","me":"known","session":"session:known"}), &context).unwrap();
+    let acquire = |resource: &str, holder: &str, id: u64, session: Option<&str>| {
+        let op = lease_queue::acquire_op(holder, Some(600), None, std::time::Duration::new(100, id as u32));
+        let answer = lease_queue::apply(&leases, resource, op, 100);
+        let caller = lease_announce::Caller { session: session.map(Into::into), mark: None };
+        lease_announce::promise(Some(store.clone()), answer, caller)
+    };
+    let waiters = [
+        ("known", None, "session:known"),
+        ("claude-web:session_1", None, "claude-web:session_1"),
+        ("seen by its connection", Some("codex:01a"), "codex:01a"),
+    ];
+    for (n, (holder, session, _)) in waiters.iter().enumerate() {
+        let resource = format!("phone-{n}");
+        assert!(acquire(&resource, "first", 1, None)["meanwhile"].is_null(), "granted at once");
+        let queued = acquire(&resource, holder, 2, *session);
+        assert_eq!(queued["wake"]["on"], true, "{queued}");
+        assert!(queued["meanwhile"].as_str().unwrap().contains("switch to other work"));
+    }
+    let stranger = acquire("phone-0", "stranger", 3, None);
+    assert!(stranger["wake"]["ask"].as_str().unwrap().contains(r#""topic":"resources","me":"stranger""#), "{stranger}");
+
+    let sent = std::sync::Mutex::new(Vec::new());
+    let refuse = std::sync::atomic::AtomicBool::new(true);
+    let deliver = |args: serde_json::Value| {
+        let refused = refuse.load(std::sync::atomic::Ordering::Relaxed);
+        if !refused {
+            sent.lock().unwrap().push(args["session_ref"].as_str().unwrap().to_owned());
+            assert!(args["message"].as_str().unwrap().contains("Your turn: phone-"), "{args}");
+        }
+        async move { if refused { Err("busy".into()) } else { Ok(()) } }
+    };
+    lease_turn::pass(&store, &leases, &mut LiveScan::default(), 101);
+    wake(&mut Waker::default(), &store, true, deliver).await;
+    for n in 0..waiters.len() {
+        lease_queue::apply(&leases, &format!("phone-{n}"), Operation::Release("first".into()), 102);
+    }
+    // The mailbox is broken when the turn comes; then a session refuses; herder restarts after each.
+    let topic = store.topic_path("resources").unwrap();
+    let aside = topic.with_extension("aside");
+    std::fs::rename(&topic, &aside).unwrap();
+    std::fs::create_dir(&topic).unwrap();
+    lease_turn::pass(&store, &leases, &mut LiveScan::default(), 103);
+    std::fs::remove_dir(&topic).unwrap();
+    std::fs::rename(&aside, &topic).unwrap();
+    for now in [140, 180] {
+        lease_turn::pass(&store, &leases, &mut LiveScan::default(), now);
+    }
+    wake(&mut Waker::default(), &store, true, deliver).await;
+    assert!(sent.lock().unwrap().is_empty());
+    refuse.store(false, std::sync::atomic::Ordering::Relaxed);
+    for _ in 0..2 {
+        wake(&mut Waker::default(), &store, true, deliver).await;
+    }
+    let mut sent = sent.into_inner().unwrap();
+    sent.sort();
+    assert_eq!(sent, ["claude-web:session_1", "codex:01a", "session:known"], "each once");
+}

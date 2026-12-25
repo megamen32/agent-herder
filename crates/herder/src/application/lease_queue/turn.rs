@@ -1,0 +1,120 @@
+//! Who is told that its turn came, where, and in which words (no I/O).
+//! The letter goes through the mailbox: it reaches every kind of session, is
+//! repeated after a refusal and survives a restart of herder.
+
+use super::notice::until;
+use crate::application::coordination::{channel::key_hash, mailbox_marks};
+use serde_json::{Value, json};
+
+/// Turn letters have a topic of their own: they concern one reader each.
+pub const TURNS: &str = "resources";
+/// The sender of turn letters.
+const HERDER: &str = "herder-queue";
+
+/// The mailbox id of a holder: ids have no spaces, and the code that a notice
+/// adds to an id is not a part of it.
+pub fn member(holder: &str) -> String {
+    let id = holder.split_whitespace().collect::<Vec<_>>().join("-");
+    mailbox_marks::without_code(&id).to_owned()
+}
+
+/// The session a holder names by itself: a herder reference, `harness:id`, or
+/// a bare native id next to its harness.
+pub fn address(holder: &str, harness: Option<&str>) -> Option<String> {
+    let session = crate::application::coordination::mailbox_session::canonical(holder);
+    if session.contains(char::is_whitespace) || session.is_empty() {
+        return None;
+    }
+    if session.split_once(':').is_some_and(|(kind, id)| !kind.is_empty() && !id.is_empty()) {
+        return Some(session);
+    }
+    harness.filter(|name| !name.is_empty()).map(|name| format!("{name}:{session}"))
+}
+
+/// What a queued caller does meanwhile.
+pub fn meanwhile(wakes: bool) -> &'static str {
+    if wakes {
+        "You are in the queue: switch to other work you have, herder writes into this session when your turn comes. \
+Do not poll. End your turn to wait only if nothing else is left."
+    } else {
+        "You are in the queue, but herder cannot write to you yet: do once what wake.ask says, then switch to other work \
+you have. Do not poll. End your turn to wait only if nothing else is left."
+    }
+}
+
+/// `mailbox_post` arguments for the holder whose turn came. The nonce is the
+/// place in the queue, so a repeated attempt writes nothing new.
+pub fn turn_letter(resource: &str, holder: &Value) -> Option<Value> {
+    let name = holder["session_id"].as_str()?;
+    let queue_id = holder["queue_id"].as_str()?;
+    let args = json!({"resource_ref": resource, "holder": name});
+    Some(json!({
+        "topic": TURNS,
+        "me": HERDER,
+        "tag": "log",
+        "to": [member(name)],
+        "nonce": key_hash(&format!("turn|{resource}|{queue_id}")),
+        "text": format!(
+            "Your turn: {resource} is yours until {}. If you are busy with something else, finish that step first. \
+Keep it longer: resource_heartbeat {args}. Done, or no longer needed: resource_lease_release {args}, the next in the queue \
+is told at once. If that time has already passed, call resource_acquire again.",
+            until(holder),
+        ),
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_holder_is_found_by_whatever_it_called_itself() {
+        for (holder, harness, known) in [
+            ("session:1", None, Some("session:1")),
+            ("claude-web:session_1", None, Some("claude-web:session_1")),
+            ("https://claude.ai/code/session_1", None, Some("claude-web:session_1")),
+            ("ses_1", Some("opencode"), Some("opencode:ses_1")),
+            ("claude-k3s", None, None),
+            ("claude-k3s", Some(""), None),
+            ("codex:", None, None),
+            ("two words: x", Some("codex"), None),
+            ("", Some("codex"), None),
+        ] {
+            assert_eq!(address(holder, harness).as_deref(), known, "{holder}");
+        }
+        assert_eq!(member("claude deploy"), "claude-deploy");
+        assert_eq!(member("dot~0123456789abcdef"), "dot");
+        assert_eq!(member("dot~x"), "dot~x");
+    }
+
+    #[test]
+    fn the_letter_says_what_to_do_with_the_turn() {
+        // 2026-12-24T13:10:00Z
+        let holder = json!({"session_id": "claude deploy", "queue_id": "q-1", "expires_at": 1_798_117_800});
+        let letter = turn_letter("chrome-maha", &holder).unwrap();
+        assert_eq!(letter["to"], json!(["claude-deploy"]));
+        assert_eq!(letter["nonce"], turn_letter("chrome-maha", &holder).unwrap()["nonce"]);
+        // A project release is named by the path of its repository.
+        let long = turn_letter(&"/srv/project".repeat(20), &holder).unwrap();
+        assert_ne!(long["nonce"], letter["nonce"]);
+        assert!(long["nonce"].as_str().unwrap().len() <= 128, "the mailbox takes no longer one");
+        let text = letter["text"].as_str().unwrap();
+        for part in [
+            "chrome-maha is yours until 16:10 МСК 24.12",
+            r#"resource_lease_release {"holder":"claude deploy","resource_ref":"chrome-maha"}"#,
+            "resource_acquire again",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        assert_eq!(turn_letter("chrome-maha", &Value::Null), None);
+    }
+
+    #[test]
+    fn a_waiter_is_sent_to_other_work_first() {
+        for wakes in [true, false] {
+            let text = meanwhile(wakes);
+            assert!(text.contains("switch to other work") && text.contains("Do not poll") && text.contains("only if nothing else"));
+            assert_eq!(text.contains("wake.ask"), !wakes);
+        }
+    }
+}

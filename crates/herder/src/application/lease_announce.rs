@@ -3,7 +3,7 @@
 
 use super::{
     coordination::{channel_store::ChannelStore, mailbox},
-    lease_queue,
+    lease_queue, lease_turn,
 };
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -26,17 +26,46 @@ fn outcome(sent: Result<Value, String>) -> Value {
     }
 }
 
+fn patiently(work: impl FnOnce() -> Result<Value, String> + Send + 'static) -> Result<Value, String> {
+    let (done, result) = std::sync::mpsc::channel();
+    std::thread::spawn(move || done.send(work()));
+    result.recv_timeout(PATIENCE).unwrap_or_else(|_| Err("mailbox_slow".into()))
+}
+
 /// Adds the advice and the letter's fate to the answer of an acquire.
 pub fn announce(store: Option<ChannelStore>, resource: &str, mut answer: Value) -> Value {
     if let Some(advice) = lease_queue::advice(resource, &answer) {
         answer["advice"] = json!(advice);
     }
     if let (Some(store), Some(letter)) = (store, lease_queue::letter(resource, &answer)) {
-        let (done, result) = std::sync::mpsc::channel();
-        std::thread::spawn(move || done.send(post(&store, letter)));
-        answer["letter"] = outcome(result.recv_timeout(PATIENCE).unwrap_or_else(|_| Err("mailbox_slow".into())));
+        answer["letter"] = outcome(patiently(move || post(&store, letter)));
     }
     answer
+}
+
+/// Tells an agent that was queued what to do meanwhile, and enters it where
+/// its turn will be announced. `caller` is what the connection shows of it.
+pub fn promise(store: Option<ChannelStore>, mut answer: Value, caller: Caller) -> Value {
+    let (Some(store), true, Some(holder)) = (store, answer["status"] == "queued", answer["session_id"].as_str()) else {
+        return answer;
+    };
+    let (holder, harness) = (holder.to_owned(), answer["holder_info"]["harness"].as_str().map(str::to_owned));
+    let wake = patiently(move || {
+        let mut ctx = mailbox::Context::now("resource".into()).map_err(|error| error.to_string())?;
+        (ctx.session, ctx.mark) = (caller.session, caller.mark);
+        lease_turn::enlist(&store, &holder, harness.as_deref(), &ctx)
+    });
+    let wake = wake.unwrap_or_else(|error| json!({"on": false, "error": error, "ask": "call resource_acquire again"}));
+    answer["meanwhile"] = json!(lease_queue::meanwhile(wake["on"] == true));
+    answer["wake"] = wake;
+    answer
+}
+
+/// How a connection names the session behind it, if it does.
+#[derive(Default)]
+pub struct Caller {
+    pub session: Option<String>,
+    pub mark: Option<String>,
 }
 
 /// One lease request from a script on this host; works while herder is down.
