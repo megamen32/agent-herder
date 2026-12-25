@@ -205,3 +205,16 @@ fn a_long_context_fits_one_question() {
     assert!(units(&review) <= QUESTION_UNITS, "{}", units(&review));
     assert_eq!(data(&review)["owner_messages"].as_array().unwrap().len(), 3, "the ids of the owner's messages stay");
 }
+
+#[test]
+fn wait_needs_a_next_prompt_and_the_leader_is_told_when_to_use_it() {
+    let wait = |next: Option<&str>, reason: Option<&str>| parse_verdict(&serde_json::json!({"verdict": "wait", "next_prompt": next, "reason": reason}).to_string());
+    assert_eq!(wait(Some("дочитай журнал"), None), Ok(Verdict::Wait("дочитай журнал".into())));
+    assert_eq!(wait(None, None), Err(VerdictError::InvalidFields));
+    assert_eq!(wait(None, Some("503")), Err(VerdictError::InvalidFields));
+    assert_eq!(wait(Some(" "), None), Err(VerdictError::EmptyPrompt));
+    assert_eq!(wait(Some("/autopilot off"), None), Err(VerdictError::ControlCommand));
+    let prompt = review_context(Some("g"), Some("r"), &[], None, &[], 5, None, None);
+    assert!(prompt.contains("wait с null reason") && REVIEW_RULES.contains("owner_unavailable"));
+    assert!(!REVIEW_RULES.contains("или не работает внешний сервис"), "an outage is no reason to ask a person");
+}

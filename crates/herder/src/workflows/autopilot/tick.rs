@@ -408,7 +408,7 @@ fn observe_turn(
 ) -> Vec<Effect> {
     let run = chat.runtime.run.as_mut().unwrap();
     if !matches!(run.state.phase, Phase::Waiting) || !chat.runtime.pending.is_empty() {
-        return vec![];
+        return apply(chat, Event::Tick { at });
     }
     let start = &chat.active.as_ref().unwrap().start;
     let source = if let Some(user) = run.expected_user.as_deref() {

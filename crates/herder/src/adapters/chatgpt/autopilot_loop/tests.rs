@@ -211,3 +211,37 @@ fn five_returned_claims_ask_the_thread() {
     assert!(matches!(returned(s, 8, true).1, Action::SendCorrection { .. }), "an answer starts the count again");
     assert!(matches!(returned(run(false), 6, false).1, Action::SendCorrection { .. }), "without a claim only the common limit counts");
 }
+
+#[test]
+fn an_outage_is_waited_out_longer_each_time_then_a_person_is_asked() {
+    let mut s = state();
+    let mut at = 0;
+    for (n, minutes) in OUTAGE_WAITS_MIN.into_iter().enumerate() {
+        let id = n.to_string();
+        // The same words every time: an outage is not "results that change nothing".
+        let (held, a) = verdict(result(s, &id, "503", at).0, &id, Verdict::Wait("again".into()), at);
+        assert_eq!(a, Action::Noop, "wait {n}: nobody is told");
+        let due = at + minutes * 60;
+        assert_eq!(advance(held.clone(), Event::TimedOut).1, Action::Noop);
+        let (held, early) = advance(held, Event::Tick { at: due - 1 });
+        assert_eq!(early, Action::Noop, "wait {n}");
+        let (sent, a) = advance(held, Event::Tick { at: due });
+        assert_eq!(a, Action::SendCorrection { text: "again".into(), delivery_key: delivery_key("run", &id) }, "wait {n}");
+        assert_eq!((sent.last_progress_at, sent.pause_deadline, sent.resume.clone()), (due, None, None));
+        s = confirm(sent, &id, due);
+        at = due;
+    }
+    let (s, a) = verdict(result(s, "last", "503", at).0, "last", Verdict::Wait("again".into()), at);
+    assert!(matches!(a, Action::NotifyPaused { reason } if reason.contains("again")));
+    assert_eq!(advance(s, Event::Tick { at: at + 80_000 }).1, Action::Noop, "a pause for a person has no end of its own");
+}
+#[test]
+fn a_continue_or_a_person_ends_the_count_of_waits() {
+    let held = || verdict(result(state(), "1", "503", 0).0, "1", Verdict::Wait("again".into()), 0).0;
+    let (s, _) = advance(held(), Event::HumanInput { at: 10 });
+    assert_eq!((s.phase.clone(), s.outage_waits, s.resume.clone()), (Phase::Waiting, 0, None));
+    assert_eq!(advance(s, Event::Tick { at: 1000 }).1, Action::Noop, "the person's word takes the place of the held text");
+    let (s, _) = advance(held(), Event::Tick { at: 120 });
+    let (s, _) = verdict(result(s, "2", "works", 130).0, "2", Verdict::Continue("next".into()), 131);
+    assert_eq!(s.outage_waits, 0);
+}
