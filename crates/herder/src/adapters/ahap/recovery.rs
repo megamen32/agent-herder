@@ -59,7 +59,7 @@ impl AhapClient {
         self.publish(Live { side: state.side.clone(), ..(*live).clone() });
         Ok(())
     }
-    pub(super) fn call_checked_out(&self, state: &mut State, method: &str, params: Value, deadline: Instant) -> Result<Value, AhapError> {
+    pub(super) fn call_checked_out(&self, state: &mut State, method: &str, params: Value, deadline: Instant, budget: &call_budget::CallBudget) -> Result<Value, AhapError> {
         let mut attempted = false;
         loop {
             // Only clean EOF from the reader pump is used before writing anything.
@@ -88,7 +88,7 @@ impl AhapClient {
                 state.init_pending = false;
                 if method == "init" { return result; }
             }
-            let result = rpc(state, method, params.clone(), deadline.saturating_duration_since(Instant::now()), &self.harness);
+            let result = rpc(state, method, params.clone(), budget.rpc_timeout(deadline.saturating_duration_since(Instant::now())), &self.harness);
             if let Err(error) = &result {
                 if retry_after(error, state.transport_closed, state.write_restart_safe, attempted, self.owner_managed, method) { continue; }
                 if matches!(error, AhapError::BeforeSend) && state.transport_closed && state.write_restart_safe && is_write(method) {

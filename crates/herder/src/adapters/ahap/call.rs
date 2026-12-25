@@ -1,6 +1,6 @@
 //! The connection's own calls. A call checks the runner out and speaks to it (recovery.rs). A read that may overtake a call in flight is answered on the side.
 use super::{
-    AhapClient, AhapError, ReadFailure, StateLease, read_failure::safe_read, side,
+    AhapClient, AhapError, ReadFailure, StateLease, call_budget::CallBudget, read_failure::safe_read, side,
 };
 use serde_json::Value;
 use std::{
@@ -58,14 +58,17 @@ impl AhapClient {
         if let Some(result) = self.try_side_read(method, &params) {
             return result;
         }
-        let deadline = Instant::now() + self.timeout;
-        let mut lease = self.checkout(deadline).map_err(|e| match e {
+        let started = Instant::now();
+        let budget = CallBudget::for_method(&self.harness, method, self.timeout);
+        let mut lease = self.checkout(started + budget.queue_timeout()).map_err(|e| match e {
             AhapError::BeforeSend if safe_read(method) => {
                 AhapError::Read(ReadFailure::QueueTimeout)
             }
             e => e,
         })?;
+        let checked_out = Instant::now();
+        let deadline = checked_out + budget.preflight_timeout(checked_out.saturating_duration_since(started));
         let s = lease.state.as_mut().expect("checked out AHAP state");
-        self.call_checked_out(s, method, params, deadline)
+        self.call_checked_out(s, method, params, deadline, &budget)
     }
 }

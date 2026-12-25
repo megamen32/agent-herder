@@ -2,6 +2,7 @@
 //! Mutations are never replayed after any possible write. One replacement
 //! is allowed only when local transport proves zero request bytes were sent.
 mod call;
+mod call_budget;
 mod env;
 mod live;
 mod read_failure;
@@ -98,7 +99,7 @@ pub struct AhapClient {
     // Replaced as one unit by a runner swap; readers take a snapshot.
     live: RwLock<Arc<Live>>,
     // The mutex protects a short checkout, never the subprocess RPC itself.
-    // Waiters sleep on the condition variable within their own call deadline.
+    // Waiters sleep within their own bounded queue deadline.
     state: Mutex<Option<State>>,
     available: Condvar,
     // One swap at a time; a second caller is Busy.

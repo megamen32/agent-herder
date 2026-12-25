@@ -15,21 +15,20 @@ fn fixture(body: &str, timeout: Duration) -> (Fixture, AhapClient) {
     fixture_mode(body, timeout, false)
 }
 fn fixture_mode(body: &str, timeout: Duration, lazy: bool) -> (Fixture, AhapClient) {
-    let dir = std::env::temp_dir().join(format!(
-        "herder-ahap-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    fs::create_dir(&dir).unwrap();
+    fixture_harness(body, timeout, lazy, "opencode")
+}
+fn fixture_harness(body: &str, timeout: Duration, lazy: bool, harness: &str) -> (Fixture, AhapClient) {
+    let dir = tempfile::Builder::new()
+        .prefix("herder-ahap-")
+        .tempdir()
+        .unwrap()
+        .keep();
     let executable = dir.join("adapter");
     fs::write(&executable, body).unwrap();
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
     let config = AhapConfig {
         instance_id: "node-a/profile-a".into(),
-        harness: "opencode".into(),
+        harness: harness.into(),
         executable: fs::canonicalize("/usr/bin/python3").unwrap(),
         args: vec![executable.to_string_lossy().into_owned()],
         cwd: dir.clone(),
@@ -531,7 +530,7 @@ fn two_runners_that_close_stdin_before_a_mutation_are_not_restarted_forever() {
 fn owner_managed_runner_requires_a_fresh_owner_claim() {
     let script = format!("{SCRIPT} if m=='init': sys.exit(0)\n");
     let (f, initial) = fixture(&script, Duration::from_secs(2));
-    let config = initial.config.clone();
+    let config = initial.live().config.clone();
     drop(initial);
     fs::write(f.0.join("trace"), "").unwrap();
     let held = fs::File::create(f.0.join("owner-lock")).unwrap();
@@ -556,3 +555,6 @@ fn replacement_capability_change_reports_reason_and_never_writes() {
     assert!(matches!(result, Err(AhapError::NotSubmitted(ref reason)) if reason.contains("capabilities")), "{result:?}");
     assert_eq!(fs::read_to_string(f.0.join("trace")).unwrap(), "initialize\ninit\ninitialize\ninit\n");
 }
+
+#[path = "ahap/tests/create_queue.rs"]
+mod create_queue;
