@@ -27,6 +27,10 @@ pub(super) enum Answer {
     Unknown,
     Busy,
     Sent,
+    /// A create that made the chat; its first message was refused with nothing sent.
+    PromptRefused,
+    /// A create that made the chat; nobody knows whether its first message was sent.
+    PromptUnknown,
 }
 
 #[derive(Default)]
@@ -76,6 +80,7 @@ impl ApplicationPort for Owner {
                     match self.answers.lock().unwrap().pop_front().expect("a scripted answer for every deliver") {
                         Answer::Refused => Some(CallToolResult::structured_error(recorded_refusal())),
                         Answer::Unknown => Some(CallToolResult::structured_error(json!({"code": "outcome_unknown", "effect": "unknown"}))),
+                        Answer::PromptRefused | Answer::PromptUnknown => unreachable!("an answer to a create"),
                         Answer::Busy => Some(CallToolResult::structured_error(json!({"code": "scope_busy", "effect": "none"}))),
                         Answer::Sent => Some(CallToolResult::structured(json!({"outcome": "confirmed",
                             "native_receipt_id": format!("ahap-receipt:v1:{}", json!({"kind": "message", "native_id": SENT_ID}))}))),
@@ -89,6 +94,11 @@ impl ApplicationPort for Owner {
                             "create": {"effect": "none"}, "prompt": {"effect": "none"}, "reason": "AHAP request not sent"}))),
                         Answer::Sent => Some(CallToolResult::structured(json!({"callback": {"state": "disabled"},
                             "create": {"effect": "confirmed", "session_ref": "session:new"}, "prompt": {"outcome": "confirmed"}}))),
+                        // The bodies of `create_task/authority.rs` for a chat whose first message is not confirmed.
+                        Answer::PromptRefused => Some(CallToolResult::structured_error(json!({"create": {"effect": "confirmed", "session_ref": "session:new"},
+                            "prompt": {"code": "adapter_refused", "reason": "chatgpt_click_refused", "effect": "none", "retry": "forbidden"}}))),
+                        Answer::PromptUnknown => Some(CallToolResult::structured_error(json!({"create": {"effect": "confirmed", "session_ref": "session:new"},
+                            "prompt": {"code": "outcome_unknown", "effect": "unknown", "retry": "forbidden"}}))),
                         _ => Some(CallToolResult::structured_error(json!({"code": "outcome_unknown", "effect": "unknown"}))),
                     }
                 }

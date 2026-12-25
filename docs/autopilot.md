@@ -80,7 +80,8 @@ The goal is kept: its run begins with the first answer in that session. A turn a
   always waits for the leader, and a question that never reached the leader is asked again instead.
 - A ChatGPT chat may stop seeing its tools. When the executor says so twice in a row, the leader answers `new_chat`: the run ends
   without a report, and herder opens a new chat of the same account with the goal and what is done. A task moves at most twice; then
-  the run pauses and asks. If the new chat cannot be opened, the thread gets the report that the work stopped. A session of another
+  the run pauses and asks. A chat that came up without its first message gets it in place. If the
+  new chat or its first message is never confirmed, the thread gets a report that says so. A session of another
   harness starts the task anew in place.
 - A long prompt or reason of the leader is cut, never refused.
 - A question to the leader or the summarizer always fits one message (15000 of the 16000 UTF-16 units a page takes). What is too long

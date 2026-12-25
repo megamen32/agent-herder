@@ -207,6 +207,7 @@ mod tests {
             preceding: vec![],
             previous_answer: None,
             blocked_reason: None,
+            moves: 0,
         };
         let mut record = ChatRecord::new("p", "c");
         record.version = 7;
@@ -296,6 +297,7 @@ mod tests {
                     preceding: vec![],
                     previous_answer: None,
                     blocked_reason: None,
+                    moves: 0,
                 };
                 record.active = Some(Active { start, off_requested: false, run_id: Some("job-1".into()) });
             }
@@ -336,6 +338,7 @@ mod tests {
                 preceding: vec![],
                 previous_answer: None,
                 blocked_reason: None,
+                moves: 0,
             },
             off_requested: false,
             run_id: Some("job-1".into()),

@@ -20,13 +20,13 @@ fn new_chat_verdict() -> String {
     json!({"verdict": "new_chat", "next_prompt": DONE_SO_FAR, "reason": null}).to_string()
 }
 
-/// The recorded run at the moment its leader has answered `verdict`. `hint` is the text of its `/autopilot` command.
-fn reviewed(directory: &std::path::Path, owner: &Arc<Owner>, claude: &Arc<Claude>, verdict: &str, hint: Option<&str>) -> (WorkflowApplication, ConversationSnapshot) {
+/// The recorded run at the moment its leader has answered `verdict`. `moves` is how often the task has already moved.
+fn reviewed(directory: &std::path::Path, owner: &Arc<Owner>, claude: &Arc<Claude>, verdict: &str, moves: u32) -> (WorkflowApplication, ConversationSnapshot) {
     let app = application_owing(directory, owner, None, claude);
     let store = edge::WorkflowEdge { application: &app, selected: tick_edge::selected(&app.workflows).unwrap(), profile: "maha", chat: CHAT };
     let (mut chat, token): (ChatRecord, _) = store.load("maha", CHAT).unwrap();
     let start = &mut chat.active.as_mut().unwrap().start;
-    start.hint = hint.map(str::to_owned);
+    start.moves = moves;
     let answer = start.previous_answer.clone().unwrap();
     let messages = start.preceding.iter().cloned().chain([answer.clone()]).collect();
     let run = chat.runtime.run.as_mut().unwrap();
@@ -60,7 +60,7 @@ fn minutes(app: &WorkflowApplication, page: &ConversationSnapshot, count: u64) -
 fn a_long_reason_of_the_leader_pauses_the_run_and_reaches_the_thread() {
     let directory = tempfile::tempdir().unwrap();
     let owner = Arc::new(Owner { answers: Mutex::new([Answer::Sent].into()), ..Owner::default() });
-    let (app, page) = reviewed(directory.path(), &owner, &Arc::default(), RECORDED_BLOCKED, None);
+    let (app, page) = reviewed(directory.path(), &owner, &Arc::default(), RECORDED_BLOCKED, 0);
     minutes(&app, &page, 1);
     let after = record(&app);
     assert_eq!(after.last_stop.map(|stop| stop.reason), None, "a blocked run waits for the person");
@@ -72,7 +72,7 @@ fn a_long_reason_of_the_leader_pauses_the_run_and_reaches_the_thread() {
 fn a_chat_without_its_tool_goes_on_in_one_new_chat() {
     let directory = tempfile::tempdir().unwrap();
     let owner = Arc::new(Owner { creates: Mutex::new([Answer::Refused, Answer::Unknown, Answer::Sent].into()), ..Owner::default() });
-    let (app, page) = reviewed(directory.path(), &owner, &Arc::default(), &new_chat_verdict(), Some("доведи правку до PR"));
+    let (app, page) = reviewed(directory.path(), &owner, &Arc::default(), &new_chat_verdict(), 0);
     let warnings = minutes(&app, &page, 6);
 
     let created = owner.created.lock().unwrap().clone();
@@ -88,16 +88,59 @@ fn a_chat_without_its_tool_goes_on_in_one_new_chat() {
     assert!(after.active.is_none() && after.roles.is_none() && after.runtime.callbacks.is_empty());
 }
 
+/// The start as the sweep reads it from the new chat: the message herder wrote and the first answer to it.
+fn start_of_the_new_chat(text: &str) -> super::Start {
+    let message = |id: &str, role: &str, text: &str, end: Option<bool>| {
+        serde_json::from_value(json!({"id": id, "role": role, "text": text, "attachments": [], "end_turn": end,
+            "completion_status": end.map(|_| "finished_successfully")}))
+        .unwrap()
+    };
+    let messages = [message("m1", "user", text, None), message("m2", "assistant", "GPT Admin не виден", Some(true))];
+    let fresh = ChatRecord { cursor: Some(String::new()), ..ChatRecord::new("maha", "new-chat") };
+    super::apply_messages(&fresh, &messages, &Default::default()).unwrap().queue.remove(0)
+}
+
 #[test]
 fn the_moves_of_one_task_are_limited() {
     let directory = tempfile::tempdir().unwrap();
     let owner = Arc::new(Owner { answers: Mutex::new([Answer::Sent].into()), ..Owner::default() });
-    let last = new_chat::first_message("цель", "шаг 2", new_chat::MAX_MOVES);
-    let hint = last.strip_prefix("/autopilot\n");
-    let (app, page) = reviewed(directory.path(), &owner, &Arc::default(), &new_chat_verdict(), hint);
+    let last = start_of_the_new_chat(&new_chat::first_message("цель", "шаг 2", new_chat::MAX_MOVES));
+    let (app, page) = reviewed(directory.path(), &owner, &Arc::default(), &new_chat_verdict(), last.moves);
     minutes(&app, &page, 1);
     assert!(owner.created.lock().unwrap().is_empty());
     assert!(matches!(record(&app).runtime.run.unwrap().state.phase, Phase::Paused { .. }), "the person is asked");
+}
+
+/// The chat was made, its first message was not sent: the message goes into that chat, and no second chat appears.
+#[test]
+fn a_new_chat_without_its_first_message_gets_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let owner = Arc::new(Owner {
+        creates: Mutex::new([Answer::PromptRefused, Answer::PromptRefused].into()),
+        answers: Mutex::new([Answer::Unknown, Answer::Sent].into()),
+        ..Owner::default()
+    });
+    let (app, page) = reviewed(directory.path(), &owner, &Arc::default(), &new_chat_verdict(), 0);
+    let warnings = minutes(&app, &page, 4);
+    let created = owner.created.lock().unwrap().clone();
+    let calls = owner.calls.lock().unwrap().clone();
+    assert!(created.len() == 2 && created[0].1 == created[1].1, "the same creation is read again: {warnings:?}");
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert!(calls.iter().all(|call| call.0 == "session:new" && call.1 == calls[0].1 && call.2 == created[0].2), "{calls:?}");
+    assert!(record(&app).runtime.callbacks.is_empty());
+}
+
+/// Nobody knows whether the first message was sent: it is asked about, never sent again, and the thread hears it.
+#[test]
+fn a_first_message_with_an_unknown_outcome_is_not_sent_again() {
+    let directory = tempfile::tempdir().unwrap();
+    let owner = Arc::new(Owner { creates: Mutex::new((0..20).map(|_| Answer::PromptUnknown).collect()), ..Owner::default() });
+    let claude = Arc::new(Claude::default());
+    let (app, page) = reviewed(directory.path(), &owner, &claude, &new_chat_verdict(), 0);
+    minutes(&app, &page, 14);
+    assert!(owner.calls.lock().unwrap().is_empty());
+    assert!(owner.created.lock().unwrap().iter().all(|created| created.1.ends_with(":open")), "one creation only");
+    assert_eq!(claude.0.lock().unwrap().len(), 1);
 }
 
 /// No new chat can be opened: the thread hears that the work stopped, with the last result.
@@ -106,7 +149,7 @@ fn a_new_chat_that_never_opens_is_reported_to_the_thread() {
     let directory = tempfile::tempdir().unwrap();
     let owner = Arc::new(Owner { creates: Mutex::new((0..20).map(|_| Answer::Unknown).collect()), ..Owner::default() });
     let claude = Arc::new(Claude::default());
-    let (app, page) = reviewed(directory.path(), &owner, &claude, &new_chat_verdict(), None);
+    let (app, page) = reviewed(directory.path(), &owner, &claude, &new_chat_verdict(), 0);
     minutes(&app, &page, 14);
     let sent = claude.0.lock().unwrap().clone();
     assert_eq!(sent.len(), 1, "{sent:?}");

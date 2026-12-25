@@ -36,6 +36,7 @@ fn running(run_key: &str) -> ChatRecord {
             preceding: vec![],
             previous_answer: None,
             blocked_reason: None,
+            moves: 0,
         },
         off_requested: false,
         run_id: None,

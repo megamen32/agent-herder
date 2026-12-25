@@ -12,7 +12,7 @@ mod new_chat_e2e_tests;
 
 use crate::adapters::chatgpt::{
     NormalizedMessage, Role,
-    autopilot_commands::{Command, DetectionError, InitialContext, detect_commands, first_result, initial_context},
+    autopilot_commands::{Command, DetectionError, InitialContext, detect_commands, first_result, initial_context, task_body},
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -31,6 +31,9 @@ pub struct Start {
     pub preceding: Vec<NormalizedMessage>,
     pub previous_answer: Option<NormalizedMessage>,
     pub blocked_reason: Option<String>,
+    /// New chats this task has already moved through, from the message herder opened this one with.
+    #[serde(default)]
+    pub moves: u32,
 }
 
 impl Start {
@@ -216,6 +219,7 @@ fn apply_messages(
                 next.queue.clear();
             }
             Command::Start(hint) => {
+                let opening = messages.iter().find(|message| message.id == command.id).and_then(|message| task_body(&message.text));
                 let context = initial_context(
                     messages,
                     &command.id,
@@ -233,6 +237,7 @@ fn apply_messages(
                     preceding: context.preceding,
                     previous_answer,
                     blocked_reason,
+                    moves: new_chat::moves(opening),
                 });
             }
             // The command is itself the task: its result is the first finished answer after it, wherever in
@@ -250,6 +255,7 @@ fn apply_messages(
                     preceding: vec![],
                     previous_answer: None,
                     blocked_reason: None,
+                    moves: 0,
                 }];
             }
         }
