@@ -283,7 +283,7 @@ def update(env: Env, unit: str, runner: Path, new_sha: str, requested: list[str]
         if old_exec[name] == str(runner):
             continue
         data = retarget(loaded.docs[path], str(runner))
-        targets[name] = str(Path(path).resolve(strict=True).with_name(snapshot_name(name, data)))
+        targets[name] = str(Path(path).with_name(snapshot_name(name, data)))
         changes[name] = data
     if not targets:
         return {"state": "unchanged", "mainpid": loaded.pid, "instances": names}
@@ -295,7 +295,9 @@ def update(env: Env, unit: str, runner: Path, new_sha: str, requested: list[str]
     with lists.ListLock(loaded.list_path):
         require_same_list(loaded)
         for name, path in targets.items():
-            runners.snapshot(Path(path), changes[name], lists.write_private)
+            # Written and checked behind a link; the list keeps the name that `database` and `gate` use.
+            real = Path(path).parent.resolve(strict=True) / Path(path).name
+            runners.snapshot(real, changes[name], lists.write_private)
         backup = lists.save_backup(loaded.list_path, env.stamp())
         script = str(Path(__file__).resolve())
         return {**plan, **settle(

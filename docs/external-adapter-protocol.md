@@ -99,6 +99,9 @@ must match):
   finishes on the old runner; the swap waits up to 600 seconds.
 - A seat that is down (its runner failed at start, or later) is rebuilt from
   its profile. The new owner is seated only when its adapter is available.
+  An owner that herder serves itself (native Codex, OpenCode URL binding) is
+  not rebuilt: its production claim is made only at start. The status says
+  `failed` with the reason, and it needs a restart.
 - A new instance is added when it needs no production claim.
 
 These still need a restart. The owner keeps serving; the status says

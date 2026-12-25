@@ -347,10 +347,13 @@ class HerderStatusFlow(unittest.TestCase):
         with patch.object(refresh.runners, "trusted", trusted):
             result = refresh.update(self.env(), "unit", self.new, self.new_sha, None, True, 30, False)
         self.assertEqual(result["state"], "completed")
-        # The file behind the link is still checked, and the new profiles are named without the link.
+        # The file behind the link is still checked, before and after the write.
         self.assertIn(self.root / "real" / "arg.json", checked)
-        for path in lists.parse_list(self.list_path.read_bytes()):
-            self.assertEqual(Path(path), Path(path).resolve())
+        # herder opens a profile only when its directory is literally the one of `database` and `gate`
+        # (open_profile in scoped_profile/launch.rs), so the new profile keeps the name through the link.
+        new = next(p for p in lists.parse_list(self.list_path.read_bytes()) if "profile-b-" in p)
+        self.assertEqual(Path(new).parent, self.arg.parent)
+        self.assertIn(Path(new).resolve(), checked)
 
 
 if __name__ == "__main__":

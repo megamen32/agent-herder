@@ -48,6 +48,21 @@ fn an_owner_served_inside_herder_is_kept_even_when_its_profile_still_names_a_scr
     }
 }
 
+/// The production claim adds recovery rights to the profile in memory only (herder-http
+/// production.rs). A rebuild from the file would lose them, so such an owner waits for a restart.
+#[test]
+fn a_native_owner_that_failed_at_start_is_not_rebuilt_from_its_file() {
+    let owner = owner(json!({"kind":"codex","ahap_script":"/old/adapter.js",
+        "ahap_env":{"AHAP_CODEX_BIN":"/c","CODEX_HOME":"/h","AHAP_CODEX_CWD":"/h"}}));
+    let down = Seat { available: false, reason: Some("no socket".into()), ..native_seat(&owner) };
+    let rows = plan::plan(&[down], &[wanted(&owner)]);
+    assert_eq!(rows, vec![("i".to_owned(), Action::Keep)]);
+    assert_eq!(
+        settle::row_state(&rows[0].1, false, Some("no socket"), None),
+        (State::Failed, Some("no socket".to_owned()))
+    );
+}
+
 #[test]
 fn runner_profiles_still_name_a_runner() {
     for extra in [
