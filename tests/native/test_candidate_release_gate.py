@@ -25,6 +25,24 @@ def receipt():
 
 
 class CandidateReleaseGateTest(unittest.TestCase):
+    def test_explicit_historical_skip_is_not_printed_as_zcode_pass(self):
+        import contextlib
+        import io
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'receipt.json'
+            args = ['gate', '/candidate', 'a' * 40, '/codex', '/opencode', str(path), '--skip-zcode']
+            completed = SimpleNamespace(returncode=2, stdout=json.dumps(receipt()), stderr='')
+            with patch.object(sys, 'argv', args), patch.object(candidate_release_gate.subprocess, 'run',
+                    return_value=completed), patch.object(candidate_release_gate, 'run_zcode_candidate') as local, \
+                    contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(candidate_release_gate.main(), 0)
+                local.assert_not_called()
+            self.assertIn('ZCode SKIPPED', output.getvalue())
+            self.assertNotIn('ZCode PASS', output.getvalue())
+            record = json.loads(path.read_text())
+            self.assertEqual(record['zcode_candidate'], 'SKIPPED')
+            self.assertEqual(record['release'], 'INCOMPLETE')
+
     def test_zcode_unavailable_invalidates_receipt_and_fails(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'receipt.json'

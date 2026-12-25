@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Run the isolated native CLI candidate stage, never attest a release."""
+"""Run candidate-only gates, never attest an installed release.
+
+Positional invocation is the historical TS aggregate candidate. A fresh
+Rust ZCode V1 artifact has its own lane: --zcode-native-v1 CONFIG SOURCE_SHA
+RECEIPT. This lane never satisfies the aggregate CLI or V1 release gate.
+"""
 import argparse
 import json
 import os
@@ -250,9 +255,40 @@ def _validate_v1_cli(args):
     return 0
 
 
+def _zcode_native_cli(args):
+    """A single Rust ZCode candidate lane is never a release acceptance."""
+    if len(args) != 3:
+        print('native ZCode requires config, exact source SHA and receipt', file=sys.stderr)
+        return 2
+    config, sha, receipt = args
+    write_receipt(receipt, {'cli_candidate': 'INCOMPLETE', 'zcode_candidate': 'INCOMPLETE',
+                            'release': 'INCOMPLETE'})
+    from zcode_candidate_v1 import run_native_candidate, validate_native_report
+    try:
+        parsed = _v1_json(config)
+        result = run_native_candidate(parsed, sha)
+        if (result.get('scope') != 'v1-zcode-native-candidate-only' or result.get('status') != 'PASS'
+                or result.get('source_sha') != sha or result.get('artifact_sha256') != parsed.get('manifest_sha256')
+                or result.get('runtime_sha256') != parsed.get('zcode_runtime_sha256')):
+            raise ValueError('native candidate scope or identity invalid')
+        validate_native_report(result.get('report'), result['artifact_sha256'])
+    except subprocess.TimeoutExpired:
+        print('native ZCode candidate timed out; do not replay, inspect retained fixture evidence', file=sys.stderr)
+        return 2
+    except (ValueError, RuntimeError, OSError, KeyError, TypeError, AttributeError) as error:
+        print(f'native ZCode candidate failed: {error}', file=sys.stderr)
+        return 2
+    write_receipt(receipt, {'cli_candidate': 'INCOMPLETE', 'zcode_candidate': 'PASS',
+                            'release': 'INCOMPLETE', 'native_zcode_report': result})
+    print('Rust V1 ZCode candidate lane PASS; aggregate CLI and release INCOMPLETE')
+    return 0
+
+
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == '--validate-v1':
         return _validate_v1_cli(sys.argv[2:])
+    if len(sys.argv) > 1 and sys.argv[1] == '--zcode-native-v1':
+        return _zcode_native_cli(sys.argv[2:])
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('release', 'sha', 'codex', 'opencode', 'receipt'):
         parser.add_argument(name)
@@ -262,6 +298,10 @@ def main():
     args = parser.parse_args()
     release, sha, codex, opencode, receipt = (getattr(args, key) for key in ('release', 'sha', 'codex', 'opencode', 'receipt'))
     invalidate_receipt(receipt)
+    root = Path(release)
+    if (root / 'manifest.json').is_file() and (
+            not (root / 'build-manifest.json').is_file() or (root / 'fixture/herder_native_stdio').exists()):
+        raise ValueError('native V1 artifact is not a legacy aggregate CLI candidate; use --zcode-native-v1')
     mode = select_zcode_mode(release, args.zcode_local_runtime, args.zcode_local_runtime_sha256)
     if mode:
         from zcode_candidate_local import check_runtime
@@ -292,7 +332,8 @@ def main():
     output['elapsed_seconds'] = round(time.monotonic() - start, 3)
     path = Path(receipt)
     write_receipt(path, output)
-    print(f"Codex/OpenCode/ZCode candidate PASS; full release INCOMPLETE; receipt {path}")
+    zcode_status = output['zcode_candidate']
+    print(f"Codex/OpenCode candidate PASS; ZCode {zcode_status}; full release INCOMPLETE; receipt {path}")
     return 0
 
 
