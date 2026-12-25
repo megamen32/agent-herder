@@ -167,7 +167,7 @@ impl WorkflowApplication {
     pub(super) fn spawn_advance(&self, id: String, source: String, journal: Journal) {
         self.spawn_advance_with_cursor(id, source, journal, None);
     }
-
+    /// Whether this answer settled the ask; a stale poll changes nothing.
     pub(super) fn spawn_advance_from_poll(
         &self,
         id: String,
@@ -176,9 +176,9 @@ impl WorkflowApplication {
         key: String,
         dispatch: Value,
         cursor: Option<String>,
-    ) {
+    ) -> bool {
         let Some(answer) = journal.get(&key).cloned() else {
-            return;
+            return false;
         };
         let mut claimed_journal = None;
         let persisted = self.jobs.claim_workflow(&id, |job| {
@@ -234,7 +234,7 @@ impl WorkflowApplication {
         });
         let Some(journal) = claimed_journal.filter(|_| matches!(persisted, Ok(true))) else {
             crate::application::log_queue::line(format!("[workflow {id}] discarded stale poll for {key}"));
-            return;
+            return false;
         };
         let application = self.clone_for_task();
         tokio::spawn(async move {
@@ -242,6 +242,7 @@ impl WorkflowApplication {
                 .advance_with_cursor(id, source, journal, cursor.map(|cursor| (key, cursor)))
                 .await;
         });
+        true
     }
 
     pub(super) fn spawn_advance_with_cursor(

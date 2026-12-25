@@ -46,6 +46,11 @@ pub trait ApplicationPort: Send + Sync + 'static {
         identity: &'a ConnectionIdentity,
         request: catalog::Request,
     ) -> ApplicationFuture<'a>;
+
+    /// The harness behind an instance, for a port that reaches several.
+    fn instance_harness(&self, _instance_ref: &str) -> Option<String> {
+        None
+    }
 }
 
 /// Request-scoped gate for a trusted HTTP ingress. The ingress supplies the

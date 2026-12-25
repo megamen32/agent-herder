@@ -22,6 +22,13 @@ impl FleetPort {
 }
 
 impl herder::mcp::transport::ApplicationPort for FleetPort {
+    fn instance_harness(&self, instance_ref: &str) -> Option<String> {
+        let owner = MultiOwner {
+            bindings: snapshot(&self.bindings)?,
+        };
+        owner.by_instance(instance_ref).ok().map(|binding| binding.harness.clone())
+    }
+
     fn call<'a>(
         &'a self,
         _identity: &'a herder::auth::identity::ConnectionIdentity,

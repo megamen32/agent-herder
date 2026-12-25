@@ -197,15 +197,25 @@ pub(super) fn launch_recovery_owner_with_config(
     f: &Fixture,
     config: Option<&std::path::Path>,
 ) -> std::process::Child {
+    launch_owners(f, config, &[])
+}
+
+/// One process with the owner of `f` and those of `others`.
+pub(super) fn launch_owners(
+    f: &Fixture,
+    config: Option<&std::path::Path>,
+    others: &[&Fixture],
+) -> std::process::Child {
     use std::io::{BufRead, BufReader, Write};
     let mut command = Command::new(env!("CARGO_BIN_EXE_herder_native_stdio"));
     if let Some(config) = config {
         command.env("HERDER_PROCESS_CONFIG", config);
     }
+    for owner in std::iter::once(&f).chain(others) {
+        command.arg("--trusted-owner-profile").arg(&owner.profile);
+    }
     let mut child = command
         .env("AGENT_HERDER_CHANNEL_DIR", f.root.join("channels"))
-        .arg("--trusted-owner-profile")
-        .arg(&f.profile)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -406,6 +416,16 @@ pub(super) fn start_opencode_fixture_with_id(
     (server, owner, session)
 }
 
+pub(super) fn write_opencode_profile(f: &Fixture, instance: &str, native_session_id: &str, port: u16) {
+    fs::write(&f.profile, serde_json::json!({"database":f.db,"gate":f.gate,"generation":"generation","owner":{
+        "principal":"owner","node":"local","instance":instance,"kind":"opencode",
+        "executable":fs::canonicalize("/usr/bin/python3").unwrap(), "code_home":f.root, "cwd":f.root,
+        "ahap_base_url":format!("http://127.0.0.1:{port}"),
+        "ahap_env":{"AHAP_OPENCODE_PASSWORD":"fixture-only"},
+        "caller_session":{"hostId":"local","harness":"opencode","nativeSessionId":native_session_id}
+    }}).to_string()).unwrap();
+}
+
 /// The native OpenCode owner over a server that listens already.
 pub(super) fn start_opencode_owner(
     f: &Fixture,
@@ -418,13 +438,7 @@ pub(super) fn start_opencode_owner(
     };
     use serde_json::json;
 
-    fs::write(&f.profile, json!({"database":f.db,"gate":f.gate,"generation":"generation","owner":{
-        "principal":"owner","node":"local","instance":"native-opencode","kind":"opencode",
-        "executable":fs::canonicalize("/usr/bin/python3").unwrap(), "code_home":f.root, "cwd":f.root,
-        "ahap_base_url":format!("http://127.0.0.1:{port}"),
-        "ahap_env":{"AHAP_OPENCODE_PASSWORD":"fixture-only"},
-        "caller_session":{"hostId":"local","harness":"opencode","nativeSessionId":native_session_id}
-    }}).to_string()).unwrap();
+    write_opencode_profile(f, "native-opencode", native_session_id, port);
 
     let resources = f.root.join("resources");
     fs::create_dir(&resources).unwrap();

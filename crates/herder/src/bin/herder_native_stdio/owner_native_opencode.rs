@@ -1,5 +1,8 @@
 //! Trusted Rust owner composition for one native OpenCode HTTP instance.
 //!
+#[path = "owner_native_opencode/archive.rs"]
+mod archive;
+
 #[path = "owner_native_opencode/inbox.rs"]
 mod inbox;
 
