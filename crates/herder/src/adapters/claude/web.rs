@@ -23,7 +23,7 @@ pub(super) fn session(row: &Value, now: &str) -> Option<Value> {
         "needsPermission":false,"cwd":row["session_context"]["cwd"].as_str().unwrap_or_default(),
         "title":row["title"].as_str().filter(|s| !s.is_empty()).unwrap_or("Untitled session"),
         "lastActivity":row["updated_at"].as_str().or(row["created_at"].as_str()).unwrap_or(now),
-        "meta":{"claudeWeb":true,"origin":row["origin"],"parentSessionId":row["parent_session_id"]}});
+        "meta":{"claudeWeb":true,"createdAt":row["created_at"],"origin":row["origin"],"parentSessionId":row["parent_session_id"]}});
     if row["configured_model"].is_string() {
         value["model"] = row["configured_model"].clone();
     }
@@ -126,7 +126,8 @@ impl Web {
             let mut page = self.fetch(&path, &query, false).await?;
             for mut event in page["data"].as_array_mut().ok_or(ERROR)?.drain(..) {
                 let at = event["sequence_num"].as_str().and_then(|n| n.parse().ok()).unwrap_or(0);
-                found.extend(message(event["payload"].take(), id, at));
+                let time = said_at(&event);
+                found.extend(message(event["payload"].take(), id, at).map(|said| timed(said, time)));
             }
             cursor = match &page["next_cursor"] {
                 Value::String(next) if !next.is_empty() => Some(next.clone()),
@@ -187,6 +188,30 @@ impl Web {
     }
 }
 
+/// Pure: when an event happened, by its own word or else by the server's.
+fn said_at(event: &Value) -> Option<String> {
+    [&event["payload"]["timestamp"], &event["created_at"]].into_iter().find_map(Value::as_str).map(str::to_owned)
+}
+
+fn timed(mut message: Value, time: Option<String>) -> Value {
+    if let Some(time) = time {
+        message["timestamp"] = json!(time);
+    }
+    message
+}
+
+/// Pure: a transcript whose every message has its time says so.
+fn time_coverage(messages: &[Value]) -> &'static str {
+    let timed = messages.iter().filter(|message| message["timestamp"].is_string()).count();
+    if timed == 0 {
+        "none"
+    } else if timed < messages.len() {
+        "partial"
+    } else {
+        "native"
+    }
+}
+
 /// Room for the text in one frame to the owner, base64 included.
 const RAW_LIMIT: usize = 2 * 1024 * 1024;
 
@@ -205,7 +230,7 @@ pub(super) fn web_raw(id: &str, messages: &[Value]) -> Value {
         })
         .collect();
     lines.reverse();
-    json!({"bytes_base64":STANDARD.encode(lines.join("\n")),"complete":false,"timestampCoverage":"none",
+    json!({"bytes_base64":STANDARD.encode(lines.join("\n")),"complete":false,"timestampCoverage":time_coverage(messages),
         "limitations":["Messages only: tool calls, tool results and reasoning are not included."],
         "source":{"kind":"native-api","location":id,"format":"jsonl"}})
 }
