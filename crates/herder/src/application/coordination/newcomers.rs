@@ -30,13 +30,13 @@ fn known_elsewhere(channels: &[Channel], id: &str) -> Option<Member> {
         .cloned()
 }
 
-/// The newest alias of `id` in another topic that still has a holder.
+/// The newest word of the other topics on the alias `id`; without a holder it was given up.
 fn alias_elsewhere(others: &[Channel], id: &str) -> Option<Address> {
     let key = normal_name(id);
     others
         .iter()
         .filter_map(|other| other.addresses.get(&key))
-        .filter(|address| address.kind == AddressKind::Alias && address.holder.is_some())
+        .filter(|address| address.kind == AddressKind::Alias)
         .max_by_key(|address| address.at_ms)
         .cloned()
 }
@@ -64,7 +64,8 @@ pub fn introduction(here: &Channel, others: &[Channel], id: &str, at: &str) -> O
     };
     let key = normal_name(id);
     let mut lines = Vec::new();
-    if here.addresses.get(&key).is_none_or(|local| local.at_ms < alias.at_ms) {
+    // A release is news only where the name is still held.
+    if here.addresses.get(&key).map_or(alias.holder.is_some(), |local| local.at_ms < alias.at_ms) {
         lines.push(render_entry(&Entry::Address(AddressLine {
             from: "known-elsewhere".into(),
             name: key,
@@ -131,6 +132,16 @@ mod tests {
             r#"{"type":"address","from":"x","name":"gpt","kind":"alias","holder":"b","atMs":9}"#
         ));
         assert_eq!(introduction(&newer, &others, "gpt", "at"), None, "already as new");
+    }
+
+    #[test]
+    fn a_name_given_up_elsewhere_is_given_up_here_too() {
+        let line = |holder: &str, at: i64| format!(r#"{{"type":"address","from":"b","name":"gpt","kind":"alias"{holder},"atMs":{at}}}"#);
+        let (held, freed) = (fold(&line(r#","holder":"b""#, 5)), fold(&line("", 7)));
+        let release = introduction(&held, &[held.clone(), freed.clone()], "gpt", "at").expect("the release");
+        assert!(!release.contains("holder"), "{release}");
+        assert_eq!(introduction(&Channel::default(), &[held, freed.clone()], "gpt", "at"), None, "an old copy does not spread");
+        assert_eq!(introduction(&freed, &[fold(&line(r#","holder":"b""#, 5))], "gpt", "at"), None);
     }
 
     #[test]

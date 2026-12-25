@@ -25,6 +25,13 @@ pub fn relax_unknown(snapshot: &SessionSnapshot, mode: SendMode) -> (SendMode, S
     }
 }
 
+/// Pure: the check right before a send, on a status read again. The plan is fixed by then: only its state is judged, by the
+/// rules of the first decision. So a queued send whose target still tells no activity goes out instead of being refused.
+pub fn recheck_send(snapshot: &SessionSnapshot, planned: SendMode) -> Result<DispatchPlan, DecisionError> {
+    let relaxed = (planned == SendMode::Queue).then(|| relax_unknown(snapshot, planned).1);
+    decide_send(relaxed.as_ref().unwrap_or(snapshot), &SendCommand { mode: planned })
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::tests::snapshot;
@@ -47,5 +54,18 @@ mod tests {
         let mut no_queue = snapshot(SessionActivity::Unknown);
         no_queue.capabilities.retain(|c| c.name != SendMode::Queue.capability_name());
         assert_eq!(relax_unknown(&no_queue, SendMode::Start).0, SendMode::Start, "no queue offered: refused as before");
+    }
+
+    #[test]
+    fn table_the_check_before_the_send_agrees_with_the_first_decision() {
+        let unknown = snapshot(SessionActivity::Unknown);
+        assert_eq!(recheck_send(&unknown, SendMode::Queue).unwrap().mode, SendMode::Queue);
+        for mode in [SendMode::Start, SendMode::Current] {
+            assert_eq!(recheck_send(&unknown, mode), Err(DecisionError::ActivityUnknown), "{mode:?}");
+        }
+        let stopped = SessionSnapshot { human_stop: true, ..unknown };
+        assert_eq!(recheck_send(&stopped, SendMode::Queue), Err(DecisionError::Stopped));
+        let idle = snapshot(SessionActivity::Idle);
+        assert_eq!(recheck_send(&idle, SendMode::Start), decide_send(&idle, &SendCommand { mode: SendMode::Start }));
     }
 }

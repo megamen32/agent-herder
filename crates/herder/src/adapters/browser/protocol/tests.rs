@@ -478,3 +478,53 @@ async fn a_listing_while_the_runner_is_busy_takes_in_what_the_page_listed() {
     }).await.expect("the look behind the answer never ended");
     assert_eq!(rows[0]["title"], "Чат", "{rows}");
 }
+
+/// The wire between the owner and the runner: a send that arrives behind waiting reads runs next, and a shutdown still
+/// comes after everything that was asked before it.
+#[tokio::test]
+async fn a_send_overtakes_the_reads_that_wait_and_a_shutdown_does_not() {
+    use super::serve::{Dispatcher, serve_with};
+    use std::{sync::Arc, time::Duration};
+    use tokio::{io::{AsyncReadExt, AsyncWriteExt, BufReader}, sync::Notify, time::timeout};
+    struct Fake { started: Arc<Notify>, gate: Arc<Notify>, order: Vec<String> }
+    impl Dispatcher for Fake {
+        type Busy = ();
+        fn busy(&self) {}
+        async fn answer_while_busy(_: &(), _: &str, _: &Value) -> Option<Result<Value, RpcError>> { None }
+        async fn dispatch(&mut self, method: &str, params: &Value) -> Result<Value, RpcError> {
+            self.order.push(format!("{method} {}", params["id"].as_str().unwrap_or_default()));
+            if self.order.len() == 1 {
+                self.started.notify_one();
+                self.gate.notified().await;
+            }
+            Ok(Value::Null)
+        }
+        async fn tab_ask(&self, _: &Value) -> Value { Value::Null }
+        async fn finish(&mut self) -> std::io::Result<()> { Ok(()) }
+    }
+
+    tokio::task::LocalSet::new().run_until(async {
+        let (started, gate) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let (client, server) = tokio::io::duplex(16 * 1024);
+        let (mut read, mut write) = tokio::io::split(client);
+        let (server_read, server_write) = tokio::io::split(server);
+        let mut fake = Fake { started: started.clone(), gate: gate.clone(), order: Vec::new() };
+        let serving = tokio::task::spawn_local(async move {
+            serve_with(&mut fake, BufReader::new(server_read), server_write, Duration::from_secs(60)).await.unwrap();
+            fake.order
+        });
+        let calls = [("getSessionMessages", "a"), ("getSessionMessages", "b"), ("getSessionMessages", "c"), ("sendMessage", "d"), ("shutdown", "")];
+        let frame = |id: usize| format!("{}\n", json!({"jsonrpc":"2.0","id":id,"method":calls[id].0,"params":{"id":calls[id].1}}));
+        write.write_all(frame(0).as_bytes()).await.unwrap();
+        timeout(Duration::from_secs(5), started.notified()).await.expect("the first read started");
+        for id in 1..calls.len() { write.write_all(frame(id).as_bytes()).await.unwrap(); }
+        write.shutdown().await.unwrap();
+        for _ in 0..50 { tokio::task::yield_now().await; } // the frames reach the queue while the first read runs
+        gate.notify_one();
+        let order = timeout(Duration::from_secs(5), serving).await.expect("the runner ended").unwrap();
+        assert_eq!(order, ["getSessionMessages a", "sendMessage d", "getSessionMessages b", "getSessionMessages c", "shutdown "]);
+        let mut output = String::new();
+        read.read_to_string(&mut output).await.unwrap();
+        assert_eq!(output.lines().count(), calls.len(), "every call is answered: {output}");
+    }).await;
+}

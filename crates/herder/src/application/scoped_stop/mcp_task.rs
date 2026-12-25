@@ -126,11 +126,8 @@ impl ScopedAuthority {
                                 "resolve the authorized HumanStop hold before using a new request key",
                             )
                         } else if diagnostic["outcome"] == "rejected" {
-                            (
-                                "adapter_refused",
-                                None,
-                                "check the configured adapter and request before using a new request key",
-                            )
+                            let (field, expected) = crate::error::refusal_advice(diagnostic["reason"].as_str());
+                            ("adapter_refused", field, expected)
                         } else {
                             return Err(GateError::Store);
                         };

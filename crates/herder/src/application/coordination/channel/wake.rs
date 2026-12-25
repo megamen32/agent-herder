@@ -70,12 +70,20 @@ pub fn due_wakes(channel: &Channel, now_ms: i64) -> Vec<Wake> {
                 .filter(|post| calls_for(channel, post, me))
                 .filter(|post| is_first(channel, sharing, post, me))
                 .partition(|post| role_wait(channel, me, post.seq).unwrap_or(post.seq <= woken));
-            let waits = told.iter().any(|post| !given.is_some_and(|given| given.contains_key(&post.seq)));
+            let refused = channel.refused.get(me);
+            // Not in any notice so far; a letter in an unconfirmed one may have arrived.
+            let ungiven: Vec<&Post> = told
+                .into_iter()
+                .filter(|post| !given.is_some_and(|given| given.contains_key(&post.seq)))
+                .collect();
             let shown = letters.iter().any(|post| post.text.chars().count() <= FULL_CHARS);
-            if waits && !shown && now_ms < woken_at.saturating_add(REWAKE_MS) {
+            if refused.is_none() && !shown && !ungiven.is_empty() && now_ms < woken_at.saturating_add(REWAKE_MS) {
                 return None;
             }
             let up_to = letters.last()?.seq;
+            // The refused letters go again; those an earlier notice covered do not.
+            let again = ungiven.into_iter().filter(|post| refused.is_some_and(|refusal| post.seq > refusal.after));
+            let letters: Vec<&Post> = again.chain(letters).collect();
             let addressed = addressed_roles(channel, &letters);
             let lapsed = addressed
                 .iter()

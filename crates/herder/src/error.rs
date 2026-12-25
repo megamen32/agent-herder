@@ -168,10 +168,19 @@ fn delivery_refusal_reason_is_bounded_and_redacted() {
     }
 }
 
+/// Pure: the field a refused send names and what its sender does next.
+pub(crate) fn refusal_advice(reason: Option<&str>) -> (Option<&'static str>, &'static str) {
+    match reason {
+        Some("message_too_long") => (Some("message"), "a shorter message, or the long part as an attached file; the same text is refused again"),
+        _ => (None, "check the configured adapter and request before using a new request key"),
+    }
+}
+
 pub(crate) fn safe_refusal_reason(reason: &str) -> Option<&'static str> {
     match reason {
         "native adapter reports no admission" | "native_not_submitted" => Some("native_not_submitted"),
         "browser_before_send" => Some("browser_before_send"),
+        "message_too_long" => Some("message_too_long"),
         "browser_scope_check_failed" => Some("browser_scope_check_failed"),
         "browser_page_unavailable" => Some("browser_page_unavailable"),
         "browser_tab_capacity" => Some("browser_tab_capacity"),
@@ -222,6 +231,7 @@ mod refusal_reason_tests {
         for (raw, expected) in [
             ("native adapter reports no admission", Some("native_not_submitted")),
             ("browser_before_send", Some("browser_before_send")),
+            ("message_too_long", Some("message_too_long")),
             ("browser_tab_capacity", Some("browser_tab_capacity")),
             ("browser_tab_identity", Some("browser_tab_identity")),
             ("browser_site_refused", Some("browser_site_refused")),
@@ -229,6 +239,15 @@ mod refusal_reason_tests {
             ("chatgpt_composer_preflight: private text", None),
         ] {
             assert_eq!(safe_refusal_reason(raw), expected);
+        }
+    }
+
+    #[test]
+    fn a_refusal_for_length_tells_the_sender_to_shorten_the_message() {
+        let (field, expected) = refusal_advice(Some("message_too_long"));
+        assert_eq!((field, expected.contains("shorter")), (Some("message"), true));
+        for other in [Some("browser_before_send"), None] {
+            assert_eq!(refusal_advice(other).0, None);
         }
     }
 

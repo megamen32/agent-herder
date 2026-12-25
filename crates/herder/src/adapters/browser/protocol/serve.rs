@@ -4,8 +4,8 @@
 //! wait), and the owner used to answer nothing meanwhile: listings, status reads and the watchdog
 //! timed out behind it. Now, once a call has been in flight longer than `GRACE`, reads that wait
 //! behind it (and those that arrive later) are answered from what needs no tab
-//! (`answer_while_busy`); everything else waits its turn in order. A fast call changes nothing:
-//! requests are handled exactly one after the other.
+//! (`answer_while_busy`); everything else waits its turn. Requests are handled one after the other, in order,
+//! but a write goes before the reads that wait ahead of it (`next_index`).
 
 use super::super::Config;
 use super::request::*;
@@ -141,6 +141,62 @@ struct Call {
     arrived: Instant,
 }
 
+/// The reads that may wait: a user's send, a create or any other write goes before them in the queue.
+fn background_read(method: &str) -> bool {
+    matches!(method, "getSessionMessages" | "watchdogObserve" | "listSessions" | "getSession")
+}
+
+/// Nothing moves over these: a shutdown answers the calls before it, a start comes before the calls behind it.
+fn fixed(method: &str) -> bool {
+    matches!(method, "initialize" | "init" | "shutdown")
+}
+
+/// Pure: the call to run next: the oldest write when only reads wait before it (a send is not stuck behind ten reads of the
+/// scan), else the oldest call.
+fn next_index(queue: &VecDeque<Call>) -> usize {
+    queue.iter().position(|call| !background_read(&call.method)).filter(|&at| !fixed(&queue[at].method)).unwrap_or(0)
+}
+
+/// Pure: a read that is already queued with the same parameters is not queued twice.
+fn duplicate_read(queue: &VecDeque<Call>, call: &Call) -> bool {
+    background_read(&call.method) && queue.iter().any(|queued| queued.method == call.method && queued.params == call.params)
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+
+    fn call(method: &str, params: Value) -> Call {
+        Call { id: Value::Null, method: method.into(), params, arrived: Instant::now() }
+    }
+
+    #[test]
+    fn table_the_next_call_is_the_oldest_write_unless_a_start_or_an_end_stands_before_it() {
+        let (read, send) = ("getSessionMessages", "sendMessage");
+        for (methods, next) in [
+            (vec![], 0), (vec![read, read], 0), (vec![read, read, send], 2), (vec![read, "cancelTurn", send], 1),
+            (vec![read, "shutdown"], 0), (vec![read, "shutdown", send], 0), (vec!["init", read, send], 0),
+        ] {
+            let queue: VecDeque<Call> = methods.iter().map(|method| call(method, Value::Null)).collect();
+            assert_eq!(next_index(&queue), next, "{methods:?}");
+        }
+    }
+
+    #[test]
+    fn table_only_the_same_read_with_the_same_parameters_is_a_duplicate() {
+        let queue = VecDeque::from([call("getSessionMessages", json!({"id": "a", "limit": 50})), call("sendMessage", json!({"id": "a"}))]);
+        for (method, params, duplicate) in [
+            ("getSessionMessages", json!({"id": "a", "limit": 50}), true),
+            ("getSessionMessages", json!({"id": "b", "limit": 50}), false),
+            ("getSessionMessages", json!({"id": "a", "limit": 50, "recoverInputId": "x"}), false), // the receipt of a send
+            ("watchdogObserve", json!({"id": "a", "limit": 50}), false),
+            ("sendMessage", json!({"id": "a"}), false),
+        ] {
+            assert_eq!(duplicate_read(&queue, &call(method, params.clone())), duplicate, "{method} {params}");
+        }
+    }
+}
+
 /// Pure: the diag line of a call that stood in the queue for a second or more before it ran; `None` when it did not.
 fn queued_line(method: &str, queued_ms: u64, params: &Value) -> Option<String> {
     (queued_ms >= 1_000).then(|| super::outcome_line::tagged(format!("chatgpt queued method={} queued_ms={queued_ms}", method.chars().filter(|c| c.is_ascii_alphanumeric()).take(40).collect::<String>()), params))
@@ -247,6 +303,7 @@ async fn run_call<D: Dispatcher>(
                     Frame::Reply(reply) => write_response(output, &Value::Null, reply).await?,
                     Frame::Call(other) => match if late { answer_busy::<D>(&busy, &other).await } else { None } {
                         Some(answer) => respond_while(output, &other.id, answer, &call, &other, started).await?,
+                        None if duplicate_read(queue, &other) => respond_while(output, &other.id, Err(RpcError::Busy), &call, &other, started).await?,
                         None => queue.push_back(other),
                     },
                 },
@@ -282,7 +339,7 @@ pub(super) async fn serve_with<D: Dispatcher>(
     let mut eof = false;
     let transport = async {
         loop {
-            let call = match queue.pop_front() {
+            let call = match queue.remove(next_index(&queue)) {
                 Some(call) => call,
                 None if eof => break,
                 None => match next_frame(&mut input, &mut line).await? {
