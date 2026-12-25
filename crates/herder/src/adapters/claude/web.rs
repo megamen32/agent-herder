@@ -45,11 +45,21 @@ pub(super) struct Web {
     pub(super) api: String,
     /// Where the rooms that no list shows are kept.
     pub(super) rooms: Option<PathBuf>,
+    /// How long one chat is read back for.
+    patience: Duration,
 }
+
+/// A long chat holds thousands of events between a few messages. What was found
+/// in time is an answer; all of it too late is none.
+fn read_on(found: usize, enough: usize, spent: Duration, patience: Duration) -> bool {
+    found < enough && (found == 0 || spent < patience)
+}
+
 impl Web {
     #[cfg(test)]
     pub(super) fn at(api: String) -> Self {
-        Self { client: Client::builder().no_proxy().build().unwrap(), token: "fixture".into(), api, rooms: None }
+        let client = Client::builder().no_proxy().build().unwrap();
+        Self { client, token: "fixture".into(), api, rooms: None, patience: PATIENCE }
     }
 
     pub(super) async fn fetch(&self, path: &str, query: &[(&str, &str)], interrupt: bool) -> Result<Value, Fault> {
@@ -118,6 +128,7 @@ impl Web {
     /// The flag tells whether the start of the session was reached.
     async fn recent(&self, id: &str, enough: usize, pages: usize) -> Result<(Vec<Value>, bool), Fault> {
         let path = format!("../code/sessions/{}/events", id.replacen("session_", "cse_", 1));
+        let started = tokio::time::Instant::now();
         let (mut found, mut cursor) = (vec![], None::<String>);
         for _ in 0..pages {
             let mut query = vec![("limit", "100"), ("sort_order", "desc")];
@@ -135,7 +146,7 @@ impl Web {
                 Value::Number(next) => Some(next.to_string()),
                 _ => None,
             };
-            if found.len() >= enough || cursor.is_none() {
+            if cursor.is_none() || !read_on(found.len(), enough, started.elapsed(), self.patience) {
                 break;
             }
         }
@@ -291,6 +302,8 @@ pub(super) fn plan(method: &str) -> Plan {
 
 /// Each account gets its own deadline, so a stalled one cannot hide the rest.
 const ACCOUNT: Duration = Duration::from_secs(15);
+/// Leaves room within that for the login and the last page.
+const PATIENCE: Duration = Duration::from_secs(8);
 
 async fn web(api: &str, dir: &Path) -> Result<Web, Fault> {
     let cli = PathBuf::from(std::env::var_os("CLAUDE_BIN").unwrap_or_else(|| "claude".into()));
@@ -300,7 +313,7 @@ async fn web(api: &str, dir: &Path) -> Result<Web, Fault> {
     let token = auth["claudeAiOauth"]["accessToken"].as_str().filter(|s| !s.is_empty()).ok_or(ERROR)?.to_owned();
     let client =
         Client::builder().redirect(Policy::none()).retry(reqwest::retry::never()).build().map_err(|_| ERROR)?;
-    Ok(Web { client, token, api: api.into(), rooms: super::channels::memory() })
+    Ok(Web { client, token, api: api.into(), rooms: super::channels::memory(), patience: PATIENCE })
 }
 
 async fn bounded<T>(task: impl std::future::Future<Output = Result<T, Fault>>) -> Result<T, Fault> {
@@ -367,6 +380,38 @@ mod account_tests {
             let row = json!({"id":"session_ABC","connection_status":connection});
             assert_eq!(session(&row, "now").unwrap()["status"], status, "{row}");
         }
+    }
+
+    #[test]
+    fn a_long_chat_is_read_back_only_for_so_long() {
+        let seconds = Duration::from_secs;
+        for (found, spent, on) in [(3, 1, true), (3, 8, false), (0, 8, true), (200, 1, false)] {
+            assert_eq!(read_on(found, 200, seconds(spent), seconds(8)), on, "{found} after {spent}");
+        }
+    }
+
+    /// Live 25.12 23:43: the messages of a chat with thousands of tool calls were never there in time, so
+    /// nothing of it could be read. Its start is not reached here either, but its newest words are given.
+    #[tokio::test]
+    async fn a_chat_too_long_to_read_in_time_gives_its_newest_messages() {
+        use std::io::{BufRead, BufReader, Write};
+        let socket = crate::test_ports::loopback_listener();
+        let api = format!("http://{}/v1/sessions/", socket.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for (page, stream) in socket.incoming().enumerate() {
+                let mut stream = stream.unwrap();
+                BufReader::new(&stream).lines().map(Result::unwrap).take_while(|line| !line.is_empty()).for_each(drop);
+                let at = 1000 - page;
+                let body = json!({"next_cursor":format!("before-{at}"),"data":[{"sequence_num":at.to_string(),
+                    "payload":{"type":"assistant","uuid":format!("u{at}"),"message":{"role":"assistant","content":format!("said {at}")}}}]})
+                .to_string();
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let web = Web { patience: Duration::ZERO, ..Web::at(api) };
+        let (messages, whole) = web.recent("session_ABC", 200, 50).await.unwrap();
+        assert_eq!((messages.len(), whole), (1, false), "{messages:?}");
+        assert_eq!(messages[0]["text"], "said 1000");
     }
 
     #[test]
