@@ -1,0 +1,9 @@
+[Unit]
+Description=Check every three minutes that main of agent-herder compiles
+
+[Timer]
+OnBootSec=3min
+OnUnitInactiveSec=3min
+
+[Install]
+WantedBy=timers.target

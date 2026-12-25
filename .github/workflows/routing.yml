@@ -71,6 +71,7 @@ jobs:
           python3 deploy/fleet/shared-resource-test.py
           python3 -m unittest discover -s tests/native -p test_release_channel.py
           python3 -m unittest discover -s tests/native -p test_release_reliability.py
+          python3 -m unittest discover -s tests/native -p test_main_compiles_mail.py
           python3 -m unittest discover -s tests/native -p 'test*zcode_*.py'
 
       - name: Verify rendered session identity and ChatGPT page scripts (TS)
