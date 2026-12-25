@@ -1,0 +1,15 @@
+[Unit]
+Description=leakwatch: secrets in GitHub pushes
+
+[Service]
+EnvironmentFile=-%h/.config/leakwatch.env
+ExecStart=%h/.local/bin/leakwatch run
+Restart=always
+RestartSec=60
+Nice=10
+IOWeight=20
+CPUQuota=50%
+MemoryMax=1G
+
+[Install]
+WantedBy=default.target
