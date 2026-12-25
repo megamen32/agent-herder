@@ -79,9 +79,9 @@ impl Cooling {
 
     /// Whether letters that can wait, the oldest written at `since_ms`, stay
     /// for now. `status` is the answer of `session_status`; without a clear
-    /// last activity in it the letters go.
+    /// state and last activity in it the letters go.
     pub fn holds(&self, status: &Value, since_ms: i64, now_ms: i64) -> bool {
-        if now_ms.saturating_sub(since_ms) >= self.max_wait_ms || is_running(status) {
+        if now_ms.saturating_sub(since_ms) >= self.max_wait_ms || !is_quiet(status) {
             return false;
         }
         let last = activity_ms(&status["lastActivityAt"]).and_then(|at| i64::try_from(at).ok());
@@ -90,20 +90,25 @@ impl Cooling {
     }
 }
 
-fn is_running(status: &Value) -> bool {
-    matches!(status["status"].as_str(), Some("running" | "busy" | "active" | "in_progress"))
+/// Surely in no turn now; an unknown state is not that.
+pub(super) fn is_quiet(status: &Value) -> bool {
+    let quiet = ["idle", "stopped", "completed", "done", "failed", "error", "interrupted", "cancelled"];
+    status["status_authoritative"] != false && status["status"].as_str().is_some_and(|state| quiet.contains(&state))
 }
 
-/// The settings as they are now, so a change needs no restart. An unreadable
-/// document means the defaults.
-pub fn load() -> Cooling {
-    let section = document::document_path().map_or(Ok(Value::Null), |path| document::read_section(&path, SECTION));
-    let (cooling, warnings) = parse(&section.unwrap_or_else(|error| {
-        crate::application::log_queue::line(format!("mail settings unreadable: {error}"));
-        Value::Null
-    }));
-    warnings.into_iter().for_each(crate::application::log_queue::line);
-    cooling
+/// The settings as they are now, so a change needs no restart. Without a
+/// document the defaults; an unreadable one says nothing, so nothing is held.
+pub fn load() -> Option<Cooling> {
+    document::document_path().map_or_else(|| Some(Cooling::default()), |path| read(&path))
+}
+
+fn read(path: &std::path::Path) -> Option<Cooling> {
+    let say = crate::application::log_queue::line;
+    let section = document::read_section(path, SECTION);
+    let section = section.inspect_err(|error| say(format!("mail settings unreadable: {error}"))).ok()?;
+    let (cooling, warnings) = parse(&section);
+    warnings.into_iter().for_each(say);
+    Some(cooling)
 }
 
 #[cfg(test)]
@@ -144,9 +149,24 @@ mod tests {
         let mut running = cold.clone();
         running["status"] = json!("running");
         assert!(!cooling.holds(&running, NOW, NOW), "it works, so its cache is warm");
-        for unknown in [Value::Null, json!({"status":"idle"}), json!({"status":"idle","lastActivityAt":"?"})] {
+        let mut unsure = cold.clone();
+        unsure["status_authoritative"] = json!(false);
+        let mut strange = cold.clone();
+        strange["status"] = json!("unknown");
+        for unknown in [unsure, strange, Value::Null, json!({"status":"idle"}), json!({"status":"idle","lastActivityAt":"?"})] {
             assert!(!cooling.holds(&unknown, NOW, NOW), "{unknown}");
         }
+    }
+
+    #[test]
+    fn a_broken_document_holds_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        assert_eq!(read(&path), Some(Cooling::default()), "no document yet");
+        std::fs::write(&path, "{").unwrap();
+        assert_eq!(read(&path), None);
+        std::fs::write(&path, r#"{"mail":{"max_wait_minutes":1}}"#).unwrap();
+        assert_eq!(read(&path).unwrap().max_wait_ms, MINUTE_MS);
     }
 
     #[test]

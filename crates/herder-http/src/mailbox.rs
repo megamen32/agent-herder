@@ -401,8 +401,8 @@ pub fn spawn_waker(store: ChannelStore, owners: Owners) {
         Box::pin(async move {
             let Some(status) = owners.status(session).await else { return false };
             let Ok(now) = Context::now("wake".into()) else { return false };
-            let cooling = tokio::task::spawn_blocking(mailbox_cold::load).await.unwrap_or_default();
-            cooling.holds(&status, since_ms, now.now_ms)
+            let cooling = tokio::task::spawn_blocking(mailbox_cold::load).await.ok().flatten();
+            cooling.is_some_and(|cooling| cooling.holds(&status, since_ms, now.now_ms))
         })
     });
     let deliver = move |mut args: Value| {
