@@ -180,7 +180,7 @@ function describeTime(value: string): string {
   return Number.isNaN(date.getTime()) ? value : date.toLocaleString("ru-RU", { dateStyle: "medium", timeStyle: "short" });
 }
 
-function statusLine(wait: QuotaRecoveryWait | null) {
+export function statusLine(wait: QuotaRecoveryWait | null) {
   if (!wait) return <p className="settings-help" role="status">Нет ожидающего восстановления по квоте.</p>;
   return <div className="quota-recovery-wait" role="status">
     <strong>{quotaWaitStateLabel(wait.state) ?? "Состояние ожидания обновлено"}</strong>

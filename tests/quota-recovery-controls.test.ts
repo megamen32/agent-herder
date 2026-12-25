@@ -1,3 +1,4 @@
+import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   LatestQuotaStatusRequest,
@@ -6,6 +7,7 @@ import {
   quotaWaitStateLabel,
   quotaWaitStatusPath,
   readQuotaWaitStatus,
+  statusLine,
   readWaitForQuota,
   writeWaitForQuota,
   type QuotaRecoverySession,
@@ -73,6 +75,37 @@ describe("quota recovery controls API client", () => {
     });
   });
 
+
+  it("renders the actual not_ported response as unavailable, not an empty wait", async () => {
+    const fetch = vi.fn(async () => jsonResponse({ available: false, reason: "not_ported", wait: null, waits: [] }));
+    vi.stubGlobal("fetch", fetch);
+    const status = await readQuotaWaitStatus(session);
+    const view = renderToStaticMarkup(statusLine(status));
+    expect(view).toContain("Состояние ожидания недоступно");
+    expect(view).not.toContain("Нет ожидающего восстановления");
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetch.mock.calls[0]?.[1]).toMatchObject({ cache: "no-store" });
+  });
+
+  it.each([
+    { waits: [] },
+    { available: true, waits: [], complete: false },
+    { available: true, waits: [], partial: true },
+    { available: true, wait: null },
+    { available: true, waits: "invalid" },
+    {},
+  ])("incomplete or malformed evidence never renders confirmed empty (%j)", async body => {
+    vi.stubGlobal("fetch", vi.fn(async () => jsonResponse(body)));
+    const status = await readQuotaWaitStatus(session);
+    const view = renderToStaticMarkup(statusLine(status));
+    expect(view).toContain("Состояние ожидания не подтверждено");
+    expect(view).not.toContain("Нет ожидающего восстановления");
+  });
+
+  it("renders confirmed empty only for available true and an explicit empty list", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => jsonResponse({ available: true, wait: null, waits: [] })));
+    expect(renderToStaticMarkup(statusLine(await readQuotaWaitStatus(session)))).toContain("Нет ожидающего восстановления");
+  });
   it("returns null only for an explicit empty queue response", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => jsonResponse({ waits: [] })));
     await expect(readQuotaWaitStatus(session)).resolves.toBeNull();
