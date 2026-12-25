@@ -240,10 +240,9 @@ impl OpenCodeSessionReader {
         if query.contains("cursor=") || unanswered::waiting(&page.messages, now_ms()).is_none() {
             return Ok(page);
         }
-        // Without this evidence nothing is claimed about the turn.
-        match self.active_ids().await {
-            Ok(active) if !active.contains(&address.native_session_id) => {}
-            _ => return Ok(page),
+        let active = self.active_ids().await.ok();
+        if !unanswered::idle(active.as_ref(), &address.native_session_id) {
+            return Ok(page);
         }
         // The answer may have come between the two reads above.
         let mut page = self.native_message_page(address, request_id, query).await?;

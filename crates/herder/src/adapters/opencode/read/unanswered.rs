@@ -1,14 +1,23 @@
 //! A prompt that OpenCode admitted and then dropped. Some versions leave no
 //! message about a turn they could not start, so the chat would stay silent.
 use super::OpenCodeMessage;
+use std::collections::BTreeSet;
 
 /// OpenCode starts a turn within this time after it admits the prompt.
 const START: f64 = 10_000.0;
 
 /// The prompt that ends this history and is old enough to have been answered.
+/// A message of the same millisecond may be its answer, so it counts as one.
 pub(super) fn waiting(messages: &[OpenCodeMessage], now_ms: f64) -> Option<&OpenCodeMessage> {
-    let last = messages.iter().max_by(|a, b| a.created.total_cmp(&b.created))?;
-    (last.role == "user" && now_ms - last.created >= START).then_some(last)
+    let prompt = messages.iter().filter(|message| message.role == "user").max_by(|a, b| a.created.total_cmp(&b.created))?;
+    let followed = messages.iter().any(|message| message.role != "user" && message.created >= prompt.created);
+    (!followed && now_ms - prompt.created >= START).then_some(prompt)
+}
+
+/// Whether OpenCode is known to run no turn in `session`. An activity list that
+/// could not be read (`None`) proves nothing.
+pub(super) fn idle(active: Option<&BTreeSet<String>>, session: &str) -> bool {
+    active.is_some_and(|active| !active.contains(session))
 }
 
 /// The end of the turn that `prompt` never got, as any failed turn ends.
@@ -54,10 +63,19 @@ mod tests {
             (vec![message("user", 5.0)], 4.0 + START, false),
             (vec![message("assistant", 6.0), message("user", 5.0)], 9.0 + START, false),
             (vec![message("assistant", 6.0), message("user", 7.0)], 9.0 + START, true),
+            (vec![message("assistant", 5.0), message("user", 5.0)], 9.0 + START, false),
+            (vec![message("user", 5.0), message("assistant", 5.0)], 9.0 + START, false),
             (vec![], START, false),
         ] {
             assert_eq!(waiting(&rows, now).is_some(), expected, "{rows:?} {now}");
         }
+    }
+
+    #[test]
+    fn only_a_read_activity_list_proves_that_nothing_runs() {
+        let list = |id: &str| BTreeSet::from([id.to_owned()]);
+        assert!(idle(Some(&list("other")), "ses_1") && idle(Some(&BTreeSet::new()), "ses_1"));
+        assert!(!idle(Some(&list("ses_1")), "ses_1") && !idle(None, "ses_1"));
     }
 
     #[test]

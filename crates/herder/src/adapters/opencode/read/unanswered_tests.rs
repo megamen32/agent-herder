@@ -21,7 +21,7 @@ fn answer(created: f64) -> Value {
 
 /// Serves `histories` one read after another, the last one for good.
 async fn read(active: Value, histories: Vec<Vec<Value>>, page: Option<&str>) -> Vec<Value> {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = crate::test_ports::loopback_listener_async();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let histories = Arc::new(Mutex::new(histories));
     tokio::spawn(async move {
