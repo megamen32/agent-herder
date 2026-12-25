@@ -1,6 +1,6 @@
 //! Effects at the edge: the Unix socket meshd forwards herder calls to.
 //! Each connection carries one JSON request through EOF and one JSON reply.
-use super::wire;
+use super::{long_call::LongCalls, wire};
 use serde_json::Value;
 use std::{collections::BTreeSet, future::Future, path::Path, pin::Pin, sync::Arc, time::Duration};
 use tokio::{
@@ -37,19 +37,20 @@ pub async fn serve(listener: UnixListener, allowed: BTreeSet<String>, dispatch: 
         crate::qlog!("[agent-herder] warning: meshd service admits every verified roster member; set AGENT_HERDER_MESHD_ALLOWED_PEERS to narrow it");
     }
     let allowed = Arc::new(allowed);
+    let calls = Arc::new(LongCalls::default());
     loop {
         let Ok((stream, _)) = listener.accept().await else {
             tokio::time::sleep(Duration::from_millis(100)).await;
             continue;
         };
-        let (allowed, dispatch) = (allowed.clone(), dispatch.clone());
+        let (allowed, dispatch, calls) = (allowed.clone(), dispatch.clone(), calls.clone());
         tokio::spawn(async move {
-            let _ = handle(stream, &allowed, &dispatch).await;
+            let _ = handle(stream, &allowed, &dispatch, &calls).await;
         });
     }
 }
 
-async fn handle(mut stream: UnixStream, allowed: &BTreeSet<String>, dispatch: &Dispatch) -> std::io::Result<()> {
+async fn handle(mut stream: UnixStream, allowed: &BTreeSet<String>, dispatch: &Dispatch, calls: &LongCalls) -> std::io::Result<()> {
     let mut bytes = Vec::new();
     let read = tokio::time::timeout(
         DISPATCH_DEADLINE,
@@ -57,14 +58,14 @@ async fn handle(mut stream: UnixStream, allowed: &BTreeSet<String>, dispatch: &D
     )
     .await;
     let outcome = match read {
-        Ok(Ok(_)) => answer(&bytes, allowed, dispatch).await,
+        Ok(Ok(_)) => answer(&bytes, allowed, dispatch, calls).await,
         _ => Err("invalid_request"),
     };
     stream.write_all(&wire::encode_reply(outcome)).await?;
     stream.shutdown().await
 }
 
-async fn answer(bytes: &[u8], allowed: &BTreeSet<String>, dispatch: &Dispatch) -> Result<Value, &'static str> {
+async fn answer(bytes: &[u8], allowed: &BTreeSet<String>, dispatch: &Dispatch, calls: &LongCalls) -> Result<Value, &'static str> {
     let inbound = wire::parse_inbound(bytes)?;
     if !wire::admits(&inbound.peer, allowed) {
         return Err("meshd_peer_not_allowed");
@@ -72,7 +73,5 @@ async fn answer(bytes: &[u8], allowed: &BTreeSet<String>, dispatch: &Dispatch) -
     if inbound.tool == wire::PING {
         return Ok(serde_json::json!({"service": wire::SERVICE}));
     }
-    tokio::time::timeout(DISPATCH_DEADLINE, dispatch(inbound.tool, inbound.arguments))
-        .await
-        .map_err(|_| "owner_deadline")?
+    calls.answer(&inbound.peer, inbound.tool, inbound.arguments, dispatch, DISPATCH_DEADLINE).await
 }

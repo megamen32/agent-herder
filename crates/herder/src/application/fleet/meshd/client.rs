@@ -1,5 +1,5 @@
 //! Effects at the edge: one HTTP/1.1 exchange per call on the local meshd socket.
-use super::wire::{self, MeshdFailure};
+use super::{long_call, wire::{self, MeshdFailure}};
 use serde_json::Value;
 use std::{path::PathBuf, sync::atomic::{AtomicU64, Ordering}, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -75,7 +75,18 @@ impl MeshdClient {
                 Err(_) => return Err(MeshdFailure::NoService),
             }
         }
-        self.send(peer, tool, arguments).await
+        let started = std::time::Instant::now();
+        loop {
+            // The peer keeps a slow read running; the same question collects its answer.
+            match self.send(peer, tool, arguments).await {
+                Err(MeshdFailure::Refused("fleet_read_deadline"))
+                    if long_call::asked_again(tool) && started.elapsed() < long_call::PATIENCE =>
+                {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                done => return done,
+            }
+        }
     }
 
     async fn send(&self, peer: &str, tool: &str, arguments: &Value) -> Result<Value, MeshdFailure> {

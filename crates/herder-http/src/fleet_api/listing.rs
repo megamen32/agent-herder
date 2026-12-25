@@ -21,7 +21,8 @@ pub(super) async fn directory(
         .map(|s| serde_json::from_str(s))
         .transpose()
         .map_err(|_| invalid("inventory_cursor_invalid"))?;
-    let known = |host: &str| fleet.peers.iter().any(|p| p.host == host);
+    let peers = fleet.everyone().await;
+    let known = |host: &str| peers.iter().any(|p| p.host == host);
     if query.get("hostId").is_some_and(|h| !known(h)) {
         return Err(invalid("inventory_host_invalid"));
     }
@@ -32,7 +33,7 @@ pub(super) async fn directory(
         return Err(invalid("inventory_cursor_invalid"));
     }
     let mut tasks = tokio::task::JoinSet::new();
-    for (idx, peer) in fleet.peers.iter().enumerate() {
+    for (idx, peer) in peers.iter().enumerate() {
         if query.get("hostId").is_some_and(|h| *h != peer.host)
             || cursors
                 .as_ref()
@@ -40,9 +41,8 @@ pub(super) async fn directory(
         {
             continue;
         }
-        let fleet = fleet.clone();
+        let peer = peer.clone();
         tasks.spawn(async move {
-            let peer = &fleet.peers[idx];
             let meta = peer.metadata().await;
             let list = if inventory && meta.is_ok() {
                 Some(
@@ -69,7 +69,7 @@ pub(super) async fn directory(
     let mut groups: BTreeMap<String, Host> = BTreeMap::new();
     while let Some(next) = tasks.join_next().await {
         let (idx, meta, list) = next.map_err(|_| invalid("fleet_reader_failed"))?;
-        let peer = &fleet.peers[idx];
+        let peer = &peers[idx];
         let host = groups.entry(peer.host.clone()).or_default();
         let meta = match meta {
             Ok(v) => v,

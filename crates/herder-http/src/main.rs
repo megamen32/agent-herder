@@ -412,7 +412,7 @@ async fn serve_http<H: ServerHandler + 'static>(
     );
     let home = std::env::home_dir().ok_or("owner home directory unavailable")?;
     let native = server.clone();
-    let mut peers = vec![fleet_api::Peer {
+    let mut peers = vec![Arc::new(fleet_api::Peer {
         host: node.clone(),
         instance: instance.clone(),
         harness: harness.clone(),
@@ -429,10 +429,12 @@ async fn serve_http<H: ServerHandler + 'static>(
                 result.structured_content.ok_or("fleet_invalid_response")
             })
         }),
-    }];
+    })];
     for peer in peer_profiles {
-        peers.push(fleet_api::Peer::configured(peer));
+        peers.push(Arc::new(fleet_api::Peer::configured(peer)));
     }
+    #[cfg(unix)]
+    herder::application::fleet::meshd::neighbours::start(&node);
     #[cfg(unix)]
     meshd_service::serve(server.clone(), &readers);
     let fleet = Arc::new(fleet_api::Fleet {

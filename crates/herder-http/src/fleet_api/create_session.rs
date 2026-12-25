@@ -25,8 +25,9 @@ pub(super) async fn create(
         )
     };
     let mut selected = fleet
-        .peers
-        .iter()
+        .everyone()
+        .await
+        .into_iter()
         .filter(|p| p.host == host && p.harness == harness);
     let Some(peer) = selected.next() else {
         return Ok(reject("native_create_unavailable"));
