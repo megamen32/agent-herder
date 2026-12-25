@@ -16,13 +16,21 @@ jobs:
           xcodebuild -version; xcrun simctl list runtimes
           which xcodegen || brew install xcodegen
           xcodegen generate
-          python3 serve.py >/tmp/serve.log 2>&1 &
+          mkdir /tmp/tls; cd /tmp/tls
+          openssl req -x509 -newkey rsa:2048 -nodes -days 30 -keyout ca.key -out ca.pem -subj "/CN=Probe CA" -addext basicConstraints=critical,CA:TRUE
+          openssl req -newkey rsa:2048 -nodes -keyout srv.key -out srv.csr -subj "/CN=localtest.me"
+          printf 'subjectAltName=DNS:localtest.me,DNS:*.localtest.me,DNS:*.llm.localtest.me\nextendedKeyUsage=serverAuth\n' > ext
+          openssl x509 -req -in srv.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 30 -extfile ext -out srv.pem
+          cd - ; sudo python3 serve.py /tmp/tls/srv.pem /tmp/tls/srv.key >/tmp/serve.log 2>&1 &
           defaults write com.apple.iphonesimulator ConnectHardwareKeyboard -bool false
-          sleep 1; curl -sS http://admin.llm.localtest.me:8099/ | head -c 200
+          sleep 4; curl -sS --cacert /tmp/tls/ca.pem https://admin.llm.localtest.me/ | head -c 200
       - name: test
         run: |
           DEV=$(xcrun simctl list devices available -j | python3 -c "import json,sys; d=json.load(sys.stdin)['devices']; r=sorted(k for k in d if 'iOS-26' in k and d[k])[-1]; print(next(x['udid'] for x in d[r] if x['name'].startswith('iPhone 17')))")
           xcrun simctl boot $DEV; xcrun simctl bootstatus $DEV -b | tail -1
+          xcrun simctl keychain $DEV add-root-cert /tmp/tls/ca.pem
+          xcrun simctl spawn $DEV notifyutil -s com.apple.BiometricKit.enrollmentChanged 1
+          xcrun simctl spawn $DEV notifyutil -p com.apple.BiometricKit.enrollmentChanged
           set -o pipefail
           xcodebuild test -project Probe.xcodeproj -scheme Probe -destination "id=$DEV" -resultBundlePath /tmp/r.xcresult 2>&1 | tee /tmp/x.log | grep -E "PROBE|error:|Test Case|\*\* " || true
           xcrun xcresulttool export attachments --path /tmp/r.xcresult --output-path /tmp/shots || true

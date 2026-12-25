@@ -3,10 +3,11 @@ import AuthenticationServices
 
 typealias Reg = (user: String, id: String, type: ASCredentialServiceIdentifier.IdentifierType)
 let sets: [String: [Reg]] = [
+  "control": [("c-sauce", "www.saucedemo.com", .domain)],
   // What Bitwarden 2026.12.0 does for Host / base-domain logins.
   "domain": [("d-llm", "llm.localtest.me", .domain), ("d-grafana", "grafana.localtest.me", .domain)],
   // What older versions did, and what is still done for Exact / Starts with / Regex.
-  "url": [("u-llm", "http://llm.localtest.me:8099", .URL), ("u-grafana", "http://grafana.localtest.me:8099", .URL)],
+  "url": [("u-llm", "https://llm.localtest.me", .URL), ("u-grafana", "https://grafana.localtest.me", .URL)],
   "regex": [("r-llm", "^https?://([a-z0-9-]+\\.)*llm\\.localtest\\.me", .URL)],
   "parent": [("p-parent", "localtest.me", .domain), ("p-llm", "llm.localtest.me", .domain)],
 ]

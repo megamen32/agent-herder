@@ -3,7 +3,7 @@ import XCTest
 final class ProbeTests: XCTestCase {
   let safari = XCUIApplication(bundleIdentifier: "com.apple.mobilesafari")
   let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
-  let users = ["d-llm", "d-grafana", "u-llm", "u-grafana", "r-llm", "p-parent", "p-llm"]
+  let users = ["d-llm", "d-grafana", "u-llm", "u-grafana", "r-llm", "p-parent", "p-llm", "c-sauce"]
 
   func shot(_ name: String) {
     let a = XCTAttachment(screenshot: XCUIScreen.main.screenshot()); a.name = name; a.lifetime = .keepAlways; add(a)
@@ -24,11 +24,11 @@ final class ProbeTests: XCTestCase {
   }
   func visit(_ host: String, _ set: String, picker: Bool = false) {
     safari.activate()
-    safari.open(URL(string: "http://\(host):8099/")!)
+    safari.open(URL(string: "https://\(host)/")!)
     sleep(5)
     let field = safari.webViews.textFields.firstMatch
     guard field.waitForExistence(timeout: 30) else { print("PROBE \(set) \(host) NO-FIELD"); shot("nofield-\(set)-\(host)"); print(safari.debugDescription.prefix(5000)); return }
-    field.tap(); sleep(4)
+    field.tap(); sleep(4); if safari.keyboards.count == 0 { field.tap(); sleep(4) }
     let tree = safari.debugDescription
     let title = safari.webViews.staticTexts.firstMatch.label
     print("PROBE \(set) \(host) page=\(title) keyboard=\(safari.keyboards.count) SUGGESTED=\(users.filter { tree.contains($0) })")
@@ -46,6 +46,7 @@ final class ProbeTests: XCTestCase {
     for h in hosts { visit(h + ".localtest.me", set) }
   }
   let all = ["llm", "admin.llm", "grafana", "other"]
+  func test0Control() { print("PROBE-STATUS \(register("control"))"); visit("www.saucedemo.com", "control", picker: true) }
   func test1Domain() { run("domain", all) }
   func test2Url() { run("url", all) }
   func test3Regex() { run("regex", all) }
