@@ -347,6 +347,17 @@ async fn an_item_wakes_its_assignee_when_the_items_before_it_are_closed() {
     let ui = listed["tasks"].as_array().unwrap().iter().find(|task| task["id"] == "ui").unwrap();
     assert_eq!((&ui["route"], &ui["folder"]), (&serde_json::json!([{"instance":"pro100"}]), &"/srv/herder".into()), "{ui}");
     assert_eq!(models("api"), serde_json::json!(["MiniMax M4", "Claude Sonnet"]), "{listed}");
+    // What the hand-out workflow does: start, take, answer.
+    call("goal_set", serde_json::json!({"me":"lead","id":"docs","text":"describe it","size":"S"}));
+    let start = call("goal_list", serde_json::json!({"start":4}))["start"].clone();
+    assert_eq!((start.as_array().unwrap().len(), &start[0]["id"]), (1, &"docs".into()), "{start}");
+    let me = start[0]["me"].as_str().unwrap();
+    assert!(call("goal_set", serde_json::json!({"me":me,"id":"docs","state":"active"}))["heldBy"].is_null());
+    let late = call("goal_set", serde_json::json!({"me":"herder-hands-late","id":"docs","state":"active"}));
+    assert_eq!(late["heldBy"], me, "{late}");
+    let answer = serde_json::json!({"outcome":"not_done","result":"too hard"});
+    let harder = call("goal_set", serde_json::json!({"me":me,"id":"docs","answer":answer}));
+    assert_eq!((&harder["task"]["size"], &harder["task"]["standing"]), (&"M".into(), &"free".into()), "{harder}");
 
     let sent = std::sync::Mutex::new(Vec::new());
     let deliver = |args: serde_json::Value| {

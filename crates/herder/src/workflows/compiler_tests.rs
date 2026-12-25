@@ -50,10 +50,10 @@ fn named_step_callback_without_proven_body_is_diagnosed() {
     }
 }
 
-/// The program that hands out shared items is kept as text; it must stay valid.
 #[test]
-fn the_hand_out_workflow_compiles() {
-    let source = include_str!("../../../../docs/workflows/hand-out.ts");
-    let compiled = compile_workflow(source).unwrap();
-    assert!(compiled.contains("globalThis.main"), "{compiled}");
+fn the_hand_out_workflow_compiles_and_asks_to_run_every_minute() {
+    let source = include_str!("../../workflows/hand-out.ts");
+    compile_workflow(source).unwrap();
+    let triggers = workflow_triggers_from_source(source).unwrap();
+    assert_eq!(triggers[0].cron.as_deref(), Some("* * * * *"));
 }

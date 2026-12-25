@@ -1,48 +1,47 @@
 import { afterEach, expect, test, vi } from "vitest";
-import main, { brief, outcome, startable, type Item } from "../docs/workflows/hand-out.js";
-
-const item = (id: string, patch: Partial<Item> = {}): Item => ({ id, from: "lead", text: `do ${id}`, state: "open", standing: "free", size: "S", folder: "/srv/p", route: [{ instance: "oc", model: "glm" }], ...patch });
+import main from "../crates/herder/workflows/hand-out.js";
 
 afterEach(() => vi.unstubAllGlobals());
 
-test("only sized items with a place and a folder start, those others wait for first", () => {
-  const tasks = [
-    item("alone"), item("first"), item("next", { after: ["FIRST"], standing: "after" }), item("lead's", { size: undefined }),
-    item("no place", { route: [] }), item("no folder", { folder: null }), item("asked", { standing: "asked" }),
-    item("running", { standing: "held", assignee: "herder-hands" }),
-  ];
-  expect(startable(tasks, 9).map((task) => task.id)).toEqual(["first", "alone"]);
-  expect(startable(tasks, 2).map((task) => task.id)).toEqual(["first"]);
-  expect(startable(tasks, 1)).toEqual([]);
-});
-
-test("the brief carries the results of the items before", () => {
-  const text = brief("p", item("ui", { after: ["api"], check: "page opens" }), [item("api", { note: "PR 7" }), item("other", { note: "secret" })], "no access");
-  for (const part of ["do ui", "Done when: page opens", "- api: PR 7", "did not finish it: no access"]) expect(text).toContain(part);
-  expect(text).not.toContain("secret");
-});
-
-test("an unfinished item goes to stronger models, the strongest leave it to the author", () => {
-  expect(outcome(item("a"), { done: true, result: "PR 1" })).toEqual({ state: "done", note: "PR 1" });
-  expect(outcome(item("a"), { done: false, result: "x" })).toMatchObject({ state: "open", size: "M" });
-  expect(outcome(item("a", { size: "L" }), { done: false, result: "x" })).toMatchObject({ state: "blocked", assignee: "lead" });
-});
-
-test("a run takes an item, asks its models in the folder and closes it with the answer", async () => {
-  const calls: any[] = [];
+/** Runs the workflow on one topic; `answers` are what the models say, an Error is an ask that failed. */
+async function run(ids: string[], answers: Array<Record<string, string> | Error>, heldBy?: string) {
+  const sets: any[] = [];
   const asked: any[] = [];
-  const answers = [{ done: false, result: "tests fail" }, { done: true, result: "PR 8" }];
+  const start = ids.map((id) => ({ id, me: "herder-hands-1", prompt: `do ${id}`, route: [{ instance: "oc", model: "glm" }], folder: "/srv/p" }));
   vi.stubGlobal("state", { get: async () => ({ enabled: true, target: "t", topics: ["p"] }) });
   vi.stubGlobal("retry", (_: number, fn: (attempt: number) => unknown) => fn(1));
   vi.stubGlobal("mcp", async (_: string, tool: string, args: any) => {
-    if (tool === "goal_list") return JSON.stringify({ tasks: [item("a"), item("taken")] });
-    calls.push(args);
-    return args.id === "taken" ? { heldBy: "dot" } : {};
+    if (tool === "goal_list") return JSON.stringify({ start });
+    sets.push(args);
+    return { heldBy: heldBy ?? null };
   });
-  vi.stubGlobal("ask", async (prompt: string, options: any) => { asked.push({ prompt, options }); return answers.shift(); });
-  const result = await main();
-  expect(result).toEqual([{ id: "a", state: "done", note: "PR 8" }, { id: "taken", heldBy: "dot" }]);
-  expect(asked[0].options.route).toEqual([{ instance: "oc", model: "glm", cwd: "/srv/p", retries: 2 }]);
+  vi.stubGlobal("ask", async (prompt: string, options: any) => {
+    asked.push({ prompt, route: options.route });
+    const answer = answers.shift();
+    if (answer instanceof Error) throw answer;
+    return answer;
+  });
+  return { result: await main(), sets, asked };
+}
+
+test("an item is taken, tried twice in its folder and answered", async () => {
+  const { result, sets, asked } = await run(["a"], [{ outcome: "not_done", result: "tests fail" }, { outcome: "done", result: "PR 8" }]);
+  expect(result).toEqual([{ id: "a", outcome: "done" }]);
+  expect(asked[0].route).toEqual([{ instance: "oc", model: "glm", cwd: "/srv/p", retries: 2 }]);
   expect(asked[1].prompt).toContain("tests fail");
-  expect(calls.filter((args) => args.id === "a").map((args) => args.state)).toEqual(["active", "done"]);
+  expect(sets).toEqual([
+    { topic: "p", me: "herder-hands-1", id: "a", state: "active" },
+    { topic: "p", me: "herder-hands-1", id: "a", answer: { outcome: "done", result: "PR 8" } },
+  ]);
+});
+
+test("a worker that may still be running is not started again", async () => {
+  const { sets, asked } = await run(["a"], [new Error("prompt delivery outcome unknown, not sent again")]);
+  expect(asked).toHaveLength(1);
+  expect(sets[1].answer.outcome).toBe("lost");
+});
+
+test("an item somebody took meanwhile is left alone", async () => {
+  const { result, asked } = await run(["a"], [], "dot");
+  expect([result, asked]).toEqual([[{ id: "a", heldBy: "dot" }], []]);
 });
