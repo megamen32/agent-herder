@@ -7,7 +7,7 @@
 //! (`answer_while_busy`); everything else waits its turn. Requests are handled one after the other, in order,
 //! but a write goes before the reads that wait ahead of it (`next_index`).
 
-use super::super::Config;
+use super::super::{Config, sessions::read_gap};
 use super::request::*;
 use super::runner::*;
 use super::*;
@@ -56,7 +56,8 @@ impl Dispatcher for Runner {
         if method == "getSessionMessages" && super::read_refusals::recently_refused(params) {
             return Err(RpcError::Unavailable);
         }
-        let result = Runner::dispatch(self, method, params).await;
+        let asker = read_gap::Asker::of(params);
+        let result = read_gap::asked_by(asker, Runner::dispatch(self, method, params)).await;
         if method == "getSessionMessages" { super::read_refusals::note(params, matches!(result, Err(RpcError::Unavailable))); }
         if matches!(method, "getSessionMessages" | "watchdogObserve" | "listSessions") {
             super::super::tab_room::sweep_idle_if_due(&self.config).await;
