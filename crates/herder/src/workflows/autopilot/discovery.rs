@@ -93,6 +93,8 @@ pub(super) struct CallFailure {
 /// same tool means the read recovered from it (a lost lease is claimed again and its command repeated).
 pub(super) fn kept_failure(kept: Option<CallFailure>, tool: &str, what: Option<String>) -> Option<CallFailure> {
     match what {
+        // The release of the tab may be refused too; that is not why the read failed.
+        Some(_) if tool == "browser_tab_release" => kept,
         Some(what) => Some(CallFailure { tool: tool.into(), what }),
         None => kept.filter(|failure| failure.tool != tool),
     }
@@ -103,12 +105,19 @@ pub(super) fn read_cause(kept: Option<CallFailure>, reader: Option<String>) -> O
     kept.map(|failure| format!("{}: {}", failure.tool, failure.what)).or(reader)
 }
 
-/// Pure: what went wrong in one browser call: a refusal of the bridge, or the first line of an error the page threw.
+/// Pure: the text with every part in double quotes replaced by an ellipsis; a quote that never ends hides the rest.
+pub(super) fn without_quoted(text: &str) -> String {
+    let parts: Vec<_> = text.split('"').enumerate().map(|(index, part)| if index % 2 == 1 { "…" } else { part }).collect();
+    parts.join("\"")
+}
+
+/// Pure: what went wrong in one browser call: a refusal of the bridge, or the first line of an error the page
+/// threw, without the data it quotes.
 fn call_failure(answer: &Result<Value, ParentSinkError>) -> Option<String> {
     let thrown = |value: &Value| {
         let details = [value, &value["result"]].into_iter().map(|part| &part["exceptionDetails"]).find(|part| !part.is_null())?;
         let text = details["exception"]["description"].as_str().or_else(|| details["text"].as_str()).unwrap_or_default();
-        Some(format!("the page threw: {}", text.lines().next().unwrap_or_default()))
+        Some(format!("the page threw: {}", without_quoted(text.lines().next().unwrap_or_default())))
     };
     match answer {
         Ok(value) => thrown(value),
@@ -149,8 +158,10 @@ async fn read_chat(
         Ok(None) => return (Ok(None), None),
         Err(error) => return (Err(error), read_cause(noting.take(), None)),
     };
+    // The tab is ready: what was refused on the way to it is not why the read fails.
+    drop(noting.take());
     let read = reader.read_conversation_or_cause().await;
-    // The release of the tab may be refused too; that is not why the read failed.
+    // Read before the close: what is refused while the tab is let go is not why the read failed.
     let failure = noting.take();
     reader.close().await;
     match read {
