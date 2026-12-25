@@ -37,7 +37,7 @@ class RunnerPlan(unittest.TestCase):
 
     def setUp(self):
         self.docs = {Path('/authority') / name: json.dumps({
-            'owner': {'kind': 'chatgpt', 'instance': name, 'executable': '/old/herder_native_stdio'},
+            'owner': {'kind': runners.KINDS.get(name, 'chatgpt'), 'instance': name, 'executable': '/old/herder_native_stdio'},
             'generation': 'pinned',
         }).encode() for name in (*runners.NAMES, 'chatgpt-diagnostic')}
         self.new = Path('/new/herder_native_stdio')
@@ -58,8 +58,8 @@ class RunnerPlan(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'missing'):
             runners.plan(self.docs, self.new)
 
-    def test_the_aliases_without_srv_may_be_dropped_from_the_launch(self):
-        for alias in ('chatgpt-maha', 'chatgpt-pro100'):
+    def test_the_runners_that_are_not_required_may_be_dropped_from_the_launch(self):
+        for alias in sorted(runners.NAMES - runners.REQUIRED):
             del self.docs[Path('/authority') / alias]
         plan = runners.plan(self.docs, self.new)
         self.assertEqual({p.name for p in plan}, runners.REQUIRED)
