@@ -6,6 +6,8 @@ pub mod fleet_api;
 pub mod history;
 #[cfg(unix)]
 pub mod mailbox;
+#[cfg(unix)]
+pub mod mailbox_said;
 pub mod primary;
 
 /// Collect the trusted owner profiles passed to the HTTP runtime.
