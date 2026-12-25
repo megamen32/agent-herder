@@ -110,3 +110,21 @@ test("the fake HTTP room supplies two ascending pages with null cursor fields", 
     assert.deepEqual(empty.page.items,[]);
   } finally { server.closeAllConnections(); await new Promise(resolve=>server.close(resolve)); }
 });
+
+test("missing document id permits exactly the requested first room page, not an older read", async () => {
+  const rust = await readFile(new URL("../../crates/herder/src/adapters/chatgpt/native/dots_page.rs", import.meta.url), "utf8");
+  const operation = new Function("return " + rust.slice(rust.indexOf('r#"') + 3, rust.lastIndexOf('"#')))();
+  const doc = {messaging_room_id:DOT_ROOM,owner_account_user_id:DOT_OWNER};
+  const calls=[];
+  const opts={op:"dotRead",tbo:DOT_TBO,scope:"legacy-id-absent",history:true,limit:20};
+  const context={get:async path=>{
+    calls.push(path);
+    if(path==="/backend-api/tbo/"+DOT_TBO) return doc;
+    return {items:[],prev_cursor:null,next_cursor:null};
+  },sameAccount:async()=>true,fail:reason=>{throw Error(reason)}};
+  assert.deepEqual(JSON.parse(JSON.stringify((await operation(opts,context)).tbo)),doc);
+  assert.deepEqual(calls,["/backend-api/tbo/"+DOT_TBO,"/backend-api/messaging/rooms/"+DOT_ROOM+"/messages?limit=20"]);
+  await assert.rejects(operation({...opts,before:DOT_ROOM+"~older"},context),/identity|invalid/);
+  assert.equal(calls.filter(path=>path.includes("/messages")).length,1);
+  await assert.rejects(operation({...opts,scope:"explicit-null"}, {...context,get:async()=>({...doc,id:null})}),/identity|invalid/);
+});
