@@ -28,9 +28,10 @@ async function chatGptDots(request, {get, fail, sameAccount, visible}) {
       const data = await get('/backend-api/tbo/' + request.tbo);
       doc = {id: data?.id, messaging_room_id: data?.messaging_room_id, owner_account_user_id: data?.owner_account_user_id};
       if (typeof doc.messaging_room_id !== 'string' || !/^[0-9a-f]{32}$/.test(doc.messaging_room_id)) fail('invalid');
-      if (request.history && doc.id !== request.tbo) fail('identity');
+      if (request.history && doc.id !== undefined && doc.id !== request.tbo) fail('identity');
       memo.docs.set(request.tbo, doc);
     }
+    if (request.history && request.before !== undefined && doc.id !== request.tbo) fail('identity');
     const path = '/backend-api/messaging/rooms/' + doc.messaging_room_id + '/messages';
     if (!request.history) {
       const page = await get(path);

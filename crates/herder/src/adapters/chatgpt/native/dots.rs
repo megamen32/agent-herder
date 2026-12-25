@@ -139,7 +139,7 @@ impl ChatGptReader {
     }
 
     async fn dot_history_snapshot(&mut self, remote: &str, limit: usize) -> Result<ConversationSnapshot, ChatGptReadError> {
-        use dots::history::{RoomBinding, RoomHistory};
+        use dots::{history::RoomBinding, FirstHistory};
         let tbo=dots::tbo_id(remote).ok_or(ChatGptReadError::InvalidResponse)?;
         // Keep the existing cooldown/display fallback on the first read; a
         // later refusal stops at the last verified suffix and never retries.
@@ -152,8 +152,10 @@ impl ChatGptReader {
         };
         let base=json!({"tbo":tbo,"history":true,"limit":20});
         let first=self.dots_op("dotRead", base.clone(), file).await?;
-        let room=RoomBinding::from_tbo(&tbo,&first["tbo"]).ok_or(ChatGptReadError::InvalidResponse)?;
-        let mut history=RoomHistory::start_before(room,&first["page"],limit).map_err(|_|ChatGptReadError::InvalidResponse)?;
+        let mut history=match dots::first_history(&tbo,&first["tbo"],&first["page"],limit).map_err(|_|ChatGptReadError::InvalidResponse)? {
+            FirstHistory::Page(history)=>history,
+            FirstHistory::Legacy(messages)=>return Ok(ConversationSnapshot { messages, omitted:Some(true), contiguous_tail_start:None }),
+        };
         while let Some(before)=history.older_cursor().map(str::to_owned) {
             let file=match gate(self).await {
                 Ok(file)=>file,

@@ -120,6 +120,43 @@ fn message_row(item: &Value, own: &str) -> Option<NormalizedMessage> {
     })
 }
 
+/// First-page decision in the bounded history reader; no network effects.
+pub enum FirstHistory {
+    Page(history::RoomHistory),
+    Legacy(Vec<NormalizedMessage>),
+}
+
+pub fn first_history(requested: &str, doc: &Value, page: &Value, limit: usize) -> Result<FirstHistory, history::HistoryError> {
+    use history::HistoryError::{ForeignRoom, MalformedPage};
+    // The exact requested tbo URI and pinned account permit the former first
+    // page projection when the document omits id, but never when it contradicts it.
+    tbo_parts(requested).ok_or(ForeignRoom)?;
+    let room=room_id(doc).filter(|room|lower_hex(room,32)).ok_or(ForeignRoom)?;
+    let own=owner(doc).filter(|id|id.len()<=512 && !id.chars().any(char::is_control)).ok_or(ForeignRoom)?;
+    if doc.get("id").is_some_and(|id|id.as_str()!=Some(requested)) { return Err(ForeignRoom); }
+    for (key,expected) in [("room_id",room),("messaging_room_id",room),("tbo_id",requested),("owner_account_user_id",own)] {
+        if page.get(key).is_some_and(|value|value.as_str()!=Some(expected)) { return Err(ForeignRoom); }
+    }
+    if limit==0 { return Err(MalformedPage); }
+    if let Some(binding)=history::RoomBinding::from_tbo(requested,doc) {
+        match history::RoomHistory::start_before(binding,page,limit) {
+            Ok(history)=>return Ok(FirstHistory::Page(history)),
+            Err(history::HistoryError::MalformedPage | history::HistoryError::ConflictingOverlap)=>{},
+            Err(error)=>return Err(error),
+        }
+    }
+    // A strict first-page failure disables pagination rather than erasing
+    // readable legacy rows. Do not fetch a second first page or sort/merge
+    // ambiguous observations. The legacy projection deduplicates in wire order.
+    let rows=messages(page,own);
+    let skip=rows.len().saturating_sub(limit);
+    Ok(FirstHistory::Legacy(rows.into_iter().skip(skip).collect()))
+}
+
+#[cfg(test)]
+#[path = "dots/first_history_tests.rs"]
+mod first_history_tests;
+
 /// What the Dot composer (`{editors, text}` as the page reports it) needs before a send.
 #[derive(Debug, PartialEq, Eq)]
 pub enum ComposerPlan {
