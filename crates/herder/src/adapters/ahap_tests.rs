@@ -18,15 +18,11 @@ fn fixture_mode(body: &str, timeout: Duration, lazy: bool) -> (Fixture, AhapClie
     fixture_harness(body, timeout, lazy, "opencode")
 }
 fn fixture_harness(body: &str, timeout: Duration, lazy: bool, harness: &str) -> (Fixture, AhapClient) {
-    let dir = std::env::temp_dir().join(format!(
-        "herder-ahap-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    fs::create_dir(&dir).unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("herder-ahap-")
+        .tempdir()
+        .unwrap()
+        .keep();
     let executable = dir.join("adapter");
     fs::write(&executable, body).unwrap();
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
