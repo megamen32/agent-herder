@@ -110,6 +110,19 @@ fn autopilot_working_reads_a_tick_without_runs_reads_the_idle_chats_once_per_int
     assert_eq!(tick(&store, &browser, 1_060_000, &[]), ids(&["f"]), "the chats read a minute ago wait their interval");
 }
 
+/// Live 25.12 16:56 to 17:02: the first read of three new chats failed while their page was loading. Every minute
+/// herder opened another old chat, never read by the autopilot, which took the tick's first read, so the new chats
+/// and their `/autopilot` were not tried again.
+#[test]
+fn autopilot_working_reads_a_chat_whose_first_read_failed_is_tried_again_beside_new_tabs() {
+    let failed = BTreeMap::from([("a".to_owned(), 800_000), ("b".to_owned(), 860_000)]);
+    let read = ["c", "d", "e"].map(|chat| (chat.to_owned(), 900_000));
+    let store = Store(Mutex::new(Pace { last_read_ms: BTreeMap::from(read), last_failed_ms: failed, ..Pace::default() }));
+    let browser = Arc::new(Browser::default());
+    assert_eq!(tick(&store, &browser, 1_000_000, &[]), ids(&["f", "a"]), "one such chat per tick, the stalest");
+    assert_eq!(tick(&store, &browser, 1_060_000, &[]), ids(&["b"]));
+}
+
 #[test]
 fn autopilot_working_reads_a_rate_limit_ends_the_tick() {
     let store = Store(Mutex::new(Pace { last_read_ms: BTreeMap::from([("a".into(), 1), ("b".into(), 2), ("c".into(), 3), ("d".into(), 900_000), ("e".into(), 900_000), ("f".into(), 900_000)]), ..Pace::default() }));
@@ -136,17 +149,20 @@ fn autopilot_working_reads_next_table() {
     for (name, active, touched, read, started, expected) in cases {
         assert_eq!(next(&listed, &state, now, &ids(active), &ids(touched), read, started).as_deref(), expected, "{name}");
     }
-    // Idle chats follow the runs, the stalest first, each at its own longer interval; a chat whose every read
-    // failed is not tried a second time in the tick.
+    // Idle chats follow the runs, the stalest first, each at its own longer interval. One chat whose every read
+    // failed goes before them, and a second one waits for another tick.
     let later = 400_000;
+    let failed = Pace { last_failed_ms: BTreeMap::from([("dead".into(), 1), ("dead2".into(), 2)]), ..state.clone() };
     let idle: Vec<(&str, &[&str], Pace, Option<&str>)> = vec![
         ("the stalest idle chat", &[], state.clone(), Some("b")),
-        ("then the next", &["b"], state.clone(), Some("a")),
-        ("a dead chat waits for another tick", &["a", "b", "c"], Pace { last_failed_ms: BTreeMap::from([("dead".into(), 1)]), ..state }, None),
+        ("then the next", &["b"], state, Some("a")),
+        ("a chat never read goes before them", &["c"], failed.clone(), Some("dead")),
+        ("one such chat in a tick", &["c", "dead"], failed.clone(), Some("b")),
+        ("the second one waits", &["a", "b", "c", "dead"], failed, None),
     ];
-    let listed = ids(&["a", "b", "c", "dead"]);
+    let listed = ids(&["a", "b", "c", "dead", "dead2"]);
     for (name, touched, state, expected) in idle {
-        let listed: Vec<String> = listed.iter().filter(|chat| *chat != "dead" || !state.last_failed_ms.is_empty()).cloned().collect();
+        let listed: Vec<String> = listed.iter().filter(|chat| !chat.starts_with("dead") || !state.last_failed_ms.is_empty()).cloned().collect();
         assert_eq!(next(&listed, &state, later, &[], &ids(touched), 1, later).as_deref(), expected, "{name}");
     }
 }
