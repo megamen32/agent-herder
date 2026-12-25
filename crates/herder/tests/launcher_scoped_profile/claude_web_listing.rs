@@ -173,6 +173,48 @@ exit 1
     let _ = child.wait();
 }
 
+/// The store is shared by all operations of herder: on the server 30 messages an
+/// hour were refused because another one held it at that very moment.
+#[test]
+fn a_message_waits_for_a_store_that_is_busy_for_a_moment() {
+    let claude = owner("claude");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_herder_native_stdio"))
+        .env_remove("CODEX_THREAD_ID")
+        .env("HERDER_CLAUDE_WEB_CLI", cloud_cli(&claude))
+        .env("HERDER_CLAUDE_WEB_CONFIG_DIR", &claude.root)
+        .arg("--trusted-owner-profile")
+        .arg(&claude.profile)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let meta = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities":{}});
+    let mut tell = |key: &str| -> Value {
+        writeln!(input, "{}", json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"_meta":meta,"name":"deliver_message","arguments":{
+                "session_ref":"claude-web:session_01claude","message":"hello",
+                "mode":"queue","request_key":key}}})).unwrap();
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        serde_json::from_str::<Value>(&line).unwrap()["result"]["structuredContent"].clone()
+    };
+    assert_eq!(tell("free")["outcome"], "delivered");
+    let gate = fs::metadata(&claude.gate).unwrap();
+    let held = acquire_pinned(&claude.gate, gate.dev(), gate.ino()).unwrap();
+    let holder = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        drop(held);
+    });
+    let answer = tell("busy");
+    assert_eq!(answer["outcome"], "delivered", "{answer}");
+    holder.join().unwrap();
+    drop(input);
+    let _ = child.wait();
+}
+
 /// A runner that sees a channel of a connected account and a thread in it.
 const CHANNEL_ADAPTER: &str = r#"import json,os,sys
 kind=os.environ['AHAP_HARNESS']
