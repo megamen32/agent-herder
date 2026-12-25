@@ -2,7 +2,8 @@ use serde_json::Value;
 
 pub const SCRIPT_NAME: &str = "herder-chatgpt-answer-ready";
 pub const EVENT_NAME: &str = "answer-ready";
-pub const SCRIPT_SOURCE: &str = include_str!("answer-ready.js");
+/// The script, with the selectors of the page put in (`dom_selectors`).
+pub static SCRIPT_SOURCE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| super::dom_selectors::fill(include_str!("answer-ready.js")));
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnswerReady {

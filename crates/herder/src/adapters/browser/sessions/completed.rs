@@ -348,7 +348,7 @@ pub(super) async fn tab_showing(config: &Config, remote: &str) -> Option<u64> {
 
 /// Open (or reuse) a reading tab on `remote`, let the page load the chat itself, run `op` on it and
 /// keep the tab for the next read when `op` worked. `stage` names `op` in the diag lines.
-async fn with_opened_tab<T: Send + 'static>(
+pub(super) async fn with_opened_tab<T: Send + 'static>(
     config: &Config,
     remote: &str,
     stage: &'static str,
@@ -420,7 +420,7 @@ async fn with_opened_tab<T: Send + 'static>(
                 // The page loads the chat itself right after the navigation. Read what it loaded, not
                 // earlier: a read before that finds no cache and fetches on its own, which is how the
                 // profile got its 429 cooldowns.
-                if let Page::ChatGpt(reader) = &mut *page {
+                if let Page::ChatGpt(reader) = &mut *page && !crate::adapters::chatgpt::dots::is_session(&remote) { // a Dot has no such cache
                     for _ in 0..WARM_POLLS {
                         if reader.snapshot_mode(&remote, true, true).await.is_ok() { break; }
                         tokio::time::sleep(WARM_POLL).await;

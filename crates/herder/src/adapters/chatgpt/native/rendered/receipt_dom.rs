@@ -31,7 +31,7 @@ fn shows(bubble: &str, text: &str) -> bool {
     let (bubble, text) = (bubble.trim(), text.trim());
     bubble.strip_prefix(text).is_some_and(|rest| {
         rest.is_empty() || rest.starts_with('\n') && !rest.trim().contains('\n') && rest.trim().chars().count() <= LABEL_CHARS
-    })
+    }) || super::super::super::network_events::same_text(bubble, text) // the editor may have rewritten the markup of what we typed
 }
 
 /// The page's receipt read, or, for an existing chat whose page read has no message yet (a failed read, or cached data

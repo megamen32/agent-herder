@@ -117,11 +117,11 @@ class RpcProcess:
                     self.process.wait()
 
 
-def rpc_tool(client, name, arguments, tasks=True):
+def rpc_tool(client, name, arguments, tasks=True, timeout=RPC_TIMEOUT):
     meta = inline_client_meta()
     if not tasks:
         meta["io.modelcontextprotocol/clientCapabilities"]["extensions"] = {}
-    return client.request("tools/call", {"_meta": meta, "name": name, "arguments": arguments})
+    return client.request("tools/call", {"_meta": meta, "name": name, "arguments": arguments}, timeout)
 
 
 def _schema_literals(value):

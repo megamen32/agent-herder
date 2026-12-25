@@ -178,6 +178,11 @@ impl Edges for SessionChat<'_> {
     async fn stop(&self, run_key: &str, reason: &str) -> Result<(), String> {
         production_edges::stop_admitted_run(self.app, self.workflow, run_key, reason)
     }
+
+    /// A session keeps its tools from turn to turn, so the task starts anew in the same one.
+    async fn open(&self, key: &str, text: &str) -> Result<(), String> {
+        self.send(key, text).await.map(|_| ())
+    }
 }
 
 #[cfg(test)]

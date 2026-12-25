@@ -92,6 +92,7 @@ mod tests {
                 preceding: vec![],
                 previous_answer: None,
                 blocked_reason: None,
+                moves: 0,
             };
             record.active = Some(Active { start, off_requested: false, run_id: None });
         }

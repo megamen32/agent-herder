@@ -18,9 +18,10 @@ pub fn finish_text(reason: &str, result: &str, chat: &str) -> String {
 }
 
 /// Pure: the finish callback of the run that `reason` stops, read from the record before the run
-/// is cleared. None for a human stop, for a run without a callback thread, and without a run.
+/// is cleared. None for a human stop, for a run that goes on in a new chat, for a run without a callback thread,
+/// and without a run.
 pub fn effect(chat: &ChatRecord, reason: &str) -> Option<Effect> {
-    if reason == HUMAN_STOP {
+    if reason == HUMAN_STOP || reason == super::new_chat::MOVED {
         return None;
     }
     let run = chat.runtime.run.as_ref()?;
@@ -78,6 +79,7 @@ mod tests {
                 preceding: vec![],
                 previous_answer: None,
                 blocked_reason: None,
+                moves: 0,
             };
             record.active = Some(Active { start, off_requested: false, run_id: None });
         }

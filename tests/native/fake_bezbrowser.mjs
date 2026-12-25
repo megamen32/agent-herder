@@ -16,7 +16,7 @@ import {
   conversationIdFromUrl, historyRefetchScript,
   admitCreate, auditRecord, busyRefusal, claimTab, classifyTool, clearScript, commandGate, focusScript,
   initialState, keyEventParams, openTabCount, parseCall, parseHoldTabs, releaseTab, syncTargets,
-  tabIdFor, tabListing, themeScript, toolError, toolResult,
+  tabIdFor, tabListing, targetIdFor, themeScript, toolError, toolResult,
 } from "./fake_bezbrowser_core.mjs";
 
 const DEFAULT_TTL_MS = 5 * 60 * 1000;
@@ -49,7 +49,7 @@ function parseArgv(argv) {
   };
 }
 
-function connect(url) {
+function connect(url, onEvent = () => {}) {
   const ws = new WebSocket(url);
   const pending = new Map();
   let nextId = 1;
@@ -59,6 +59,7 @@ function connect(url) {
   });
   ws.onmessage = event => {
     const message = JSON.parse(event.data);
+    if (message.method) onEvent(message);
     const waiter = pending.get(message.id);
     if (!waiter) return;
     pending.delete(message.id);
@@ -82,9 +83,20 @@ async function main() {
   const sharedPath = options.audit + ".state.json";
   const holds = parseHoldTabs(options.holdTabs);
   if (!holds.ok) throw new Error(holds.code);
-  const cdp = connect(options.cdpUrl);
-  await cdp.opened;
+  // The page scripts of the real bridge: a saved script runs in the tab's page, and what it emits is kept in a ring that
+  // `browser_script_events` reads. The page's own events are the receipt of a send, so the fixture must have them.
   const sessions = new Map();
+  const events = [];
+  let seq = 0;
+  const scripts = new Map();
+  const cdp = connect(options.cdpUrl, message => {
+    if (message.method !== "Runtime.bindingCalled" || message.params?.name !== "__bzEmit") return;
+    const targetId = [...sessions].find(([, sessionId]) => sessionId === message.sessionId)?.[0];
+    const emitted = JSON.parse(message.params.payload);
+    events.push({ seq: ++seq, script: emitted.script, name: emitted.name, data: emitted.data, ts: Date.now(),
+      tabId: targetId === undefined ? undefined : tabIdFor(state, targetId), browserId: options.browserId });
+  });
+  await cdp.opened;
   let state = initialState();
   let urls = {};
 
@@ -95,6 +107,8 @@ async function main() {
     if (!sessions.has(targetId)) {
       const { sessionId } = await cdp.send("Target.attachToTarget", { targetId, flatten: true });
       await cdp.send("Page.enable", {}, sessionId);
+      await cdp.send("Runtime.enable", {}, sessionId);
+      await cdp.send("Runtime.addBinding", { name: "__bzEmit" }, sessionId);
       await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: theme }, sessionId);
       await cdp.send("Runtime.evaluate", { expression: theme, returnByValue: true }, sessionId);
       sessions.set(targetId, sessionId);
@@ -205,6 +219,23 @@ async function main() {
     return { sent: true };
   };
 
+  const script = async (name, args) => {
+    if (name === "browser_script_events") {
+      const hit = events.filter(e => e.seq > (args.since ?? 0) && (!args.script || e.script === args.script)
+        && (args.tabId === undefined || e.tabId === args.tabId)).slice(0, args.limit ?? 100);
+      return toolResult({ events: hit, next: hit.length ? hit.at(-1).seq : Math.max(args.since ?? 0, 0) });
+    }
+    const targetId = targetIdFor(state, args.scope?.tabId);
+    if (targetId === undefined) return toolError("INVALID_SCOPE", "the tab of the script is not open");
+    const sessionId = await sessionFor(targetId);
+    const source = `(()=>{const bezbrowser={emit:(name,data)=>globalThis.__bzEmit?.(JSON.stringify({script:${JSON.stringify(args.name)},name,data}))};` +
+      `if(location.origin!=="https://chatgpt.com")return;${args.code}\n})()`;
+    await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source }, sessionId);
+    await cdp.send("Runtime.evaluate", { expression: source, returnByValue: true }, sessionId).catch(() => {});
+    scripts.set(args.name, { tabId: args.scope.tabId });
+    return toolResult({ revision: scripts.size, armed: args.scope.leaseId !== undefined });
+  };
+
   const callTool = async (name, args) => {
     const kind = classifyTool(name);
     if (!kind) return toolError("UNKNOWN_TOOL", name);
@@ -215,7 +246,7 @@ async function main() {
     const flags = readFlags(options.flagDir);
     switch (kind) {
       case "status":
-        return toolResult({ browsers: [{ browserId: options.browserId, userScripts: "unavailable" }] });
+        return toolResult({ browsers: [{ browserId: options.browserId, userScripts: "available" }] });
       case "tabs":
         return handleTab(args, flags);
       case "claim":
@@ -233,7 +264,7 @@ async function main() {
       case "upload":
         return toolError("UNSUPPORTED", "fake bezbrowser has no file input support");
       case "script":
-        return toolResult(name === "browser_script_events" ? { next: 0, events: [] } : { saved: true });
+        return script(name, args);
       default:
         return toolError("UNKNOWN_TOOL", name);
     }

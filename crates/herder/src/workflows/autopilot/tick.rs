@@ -86,10 +86,9 @@ pub enum Effect {
         thread: String,
         text: String,
     },
-    StopRun {
-        run_key: String,
-        reason: String,
-    },
+    /// The task goes on in a new chat (`new_chat`), whose first message is `text`.
+    OpenChat { run_key: String, text: String, fallback: Option<Box<Effect>> },
+    StopRun { run_key: String, reason: String },
     Backoff {
         until: u64,
     },
@@ -145,6 +144,7 @@ pub fn tick(
             Effect::SendCorrection { delivery_key, .. } => delivery_key.clone(),
             Effect::StopRun { run_key, .. } => format!("{run_key}:stop"),
             Effect::CallbackFinish { run_key, .. } => format!("{run_key}:finish"),
+            Effect::OpenChat { run_key, .. } => format!("{run_key}:open"),
             _ => format!(
                 "{}:{version}:{index}",
                 chat.active.as_ref().unwrap().start.manual_key
@@ -157,7 +157,7 @@ pub fn tick(
             attempts: 0,
         };
         match effect {
-            Effect::CallbackClaude { .. } | Effect::CallbackFinish { .. } => chat.runtime.callbacks.push(intent),
+            Effect::CallbackClaude { .. } | Effect::CallbackFinish { .. } | Effect::OpenChat { .. } => chat.runtime.callbacks.push(intent),
             _ => chat.runtime.pending.push(intent),
         }
     }
@@ -504,8 +504,10 @@ fn receive(chat: &mut ChatRecord, effect: Effect, body: String, at: u64) -> Opti
         }
         Effect::AskLeader { result_id, .. } => Some(match parse_verdict(&body) {
             Ok(verdict) => {
+                let (verdict, open) = super::new_chat::prepared(verdict, chat);
+                let run = chat.runtime.run.as_ref().unwrap();
                 let event = review_event(result_id, verdict, run.human.len(), claims_end(run), at);
-                apply(chat, event)
+                super::new_chat::followed(apply(chat, event), open)
             }
             Err(_) => fail(chat),
         }),

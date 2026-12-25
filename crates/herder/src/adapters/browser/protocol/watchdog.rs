@@ -202,6 +202,7 @@ async fn observe_inner(
         crate::adapters::browser::BrowserActivity::Idle => "idle",
         crate::adapters::browser::BrowserActivity::Unknown => "unknown",
     };
+    let status = super::super::ring_turn::settled_status(status, turn, assistant.as_deref());
     let mut value = json!({"id":session,"status":status,"input":null,"assistant":assistant});
     if let Some(label) = turn {
         value["turn"] = json!(label);

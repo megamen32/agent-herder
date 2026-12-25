@@ -31,7 +31,7 @@ fn autopilot_role_reservation_is_atomic_with_chat_cas() {
     let repo = crate::workflows::WorkflowRepository::open(tmp.path().join("workflows.json")).unwrap();
     let reserve = |chat: &str, worker: &str| {
         let (mut record, token) = edge::load_chat(&repo, "autopilot", "p", chat, None).unwrap();
-        let start = Start { command_id: "a".into(), manual_key: manual_key("p", chat, "a"), hint: None, goal: None, preceding: vec![], previous_answer: None, blocked_reason: None };
+        let start = Start { command_id: "a".into(), manual_key: manual_key("p", chat, "a"), hint: None, goal: None, preceding: vec![], previous_answer: None, blocked_reason: None, moves: 0 };
         record.active = Some(Active { start, off_requested: false, run_id: None });
         record.roles = Some(roles::Reservation { worker: worker.into(), summarizer: "s".into(), leader: "l".into() });
         record.version += 1;
@@ -329,6 +329,7 @@ fn awaiting_start(command: &str) -> Start {
         preceding: vec![],
         previous_answer: None,
         blocked_reason: None,
+        moves: 0,
     }
 }
 fn unfinished(id: &str) -> NormalizedMessage {

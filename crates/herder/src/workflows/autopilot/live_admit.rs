@@ -84,6 +84,7 @@ mod tests {
             preceding: vec![],
             previous_answer: None,
             blocked_reason: None,
+            moves: 0,
         }
     }
 

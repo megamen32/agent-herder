@@ -149,6 +149,9 @@ pub(crate) enum Submitted {
     WithoutLogin,
     /// The words of the site; nothing was created.
     Refused(String),
+    /// The site is still at work.
+    Waiting,
+    /// The request broke off: the app may exist.
     Unanswered,
 }
 
@@ -160,7 +163,7 @@ pub(crate) fn submitted(answer: &Value) -> Submitted {
         (Some(false), _) => Submitted::Refused(refusal_text(created)),
         (None, Some(false)) if discovered["status"] == 404 => Submitted::WithoutLogin,
         (None, Some(false)) => Submitted::Refused(refusal_text(discovered)),
-        _ => Submitted::Unanswered,
+        _ => Submitted::Waiting,
     }
 }
 

@@ -4,7 +4,14 @@ import {createContext, runInContext} from 'node:vm';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 
-const source = readFileSync(new URL('./answer-ready.js', import.meta.url), 'utf8');
+
+// The selectors of the page are put into the scripts by Rust (`dom_selectors.rs`); the tests read them from the same place.
+const fillSelectors = source => {
+  const rust = readFileSync(new URL('./dom_selectors.rs', import.meta.url), 'utf8');
+  const get = name => JSON.parse('"' + rust.match(new RegExp('const ' + name + ': &str = "(.*)";'))[1] + '"');
+  return source.replace(/__(ASSISTANT_TURN|USER_TURN|ID_HOLDER)__/g, (_, key) => get(key));
+};
+const source = fillSelectors(readFileSync(new URL('./answer-ready.js', import.meta.url), 'utf8'));
 
 function fixture() {
   let now = 0;
@@ -157,4 +164,10 @@ test('expiry cannot certify cleanup of a replaced foreign slot', async () => {
   assert.equal(f.getSlot(), foreign);
   f.setSlot(undefined);
   f.clean();
+});
+
+test('the observer looks for the assistant turn of the new markup as well as of the old one', () => {
+  assert.ok(source.includes('data-chatgpt-assistant-response'), 'the new markup');
+  assert.ok(source.includes('data-message-author-role="assistant"'), 'the old markup');
+  assert.ok(!source.includes('__ASSISTANT_TURN__'), 'no placeholder is left');
 });

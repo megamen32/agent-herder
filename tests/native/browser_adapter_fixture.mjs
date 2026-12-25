@@ -9,7 +9,7 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
-import { buffer as readBytes, json as readJson } from "node:stream/consumers";
+import { buffer as readBytes, json as readJson } from "node:stream/consumers"; import { eventStream } from "./browser_fixture_event_stream.mjs";
 import { build as buildExtension } from "../../integrations/chrome/agent-herder/build.mjs"; import { initialPickerState, modelPickerHtml } from "./fixture_model_picker.mjs"; import { createDots } from "./fixture_dots.mjs";
 
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright-core");
@@ -158,7 +158,7 @@ function installPage(harness, initialRows, activeInput, supersede) {
     const node = document.createElement("article");
     node.className = row.role + "-message";
     node.dataset.messageAuthorRole = row.role;
-    node.dataset.messageId = row.id;
+    node.dataset.messageId = row.id; if (harness === "chatgpt" && row.role === "user") node.dataset.acceptedPromptId = row.id; // the site marks the bubble it accepted
     node.id = "message-" + row.id;
     node.textContent = row.text;
     for (const file of row.files ?? []) {
@@ -226,9 +226,8 @@ function installPage(harness, initialRows, activeInput, supersede) {
   form.onsubmit = async event => {
     event.preventDefault();
     if (submit.disabled || activeInput) return;
-    const result = await post("/__fixture/send", {
-      id: chatId(), text: composer.value ?? composer.innerText, files: uploaded.slice(), model: document.querySelector("[data-model-slug]")?.dataset.modelSlug ?? null,
-    });
+    const result = await post("/__fixture/send", { id: chatId(), text: composer.value ?? composer.innerText, files: uploaded.slice(), model: document.querySelector("[data-model-slug]")?.dataset.modelSlug ?? null });
+    if (harness === "chatgpt") { await (await fetch("/backend-api/f/conversation", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ action: "next", conversation_id: chatId() || null, fixture_chat: result.id, messages: [{ id: result.rows[0].id, author: { role: "user" }, content: { content_type: "text", parts: [result.rows[0].text] } }] }) })).text(); const data = await fetch("/backend-api/conversation/" + result.id).then(r => r.ok ? r.json() : null, () => null); if (data) document.querySelector("main")["__reactFiber$fixture"] = { return: null, memoizedProps: { client: { getQueryCache: () => ({ getAll: () => [{ queryKey: ["chatgpt-conversation", result.id], isActive: () => true, state: { status: "success", isInvalidated: false, fetchStatus: "idle", data, dataUpdatedAt: Date.now() } }] }) } } }; } // the page then holds the chat it made, as the site does in its query cache
     history.replaceState({}, "", "/c/" + result.id);
     if ("value" in composer) composer.value = ""; else composer.textContent = "";
     uploaded.length = 0;
@@ -321,6 +320,7 @@ async function serve(request, response) {
       active.delete(id);
       return json({ stopped: true });
     }
+    if (harness === "chatgpt" && method === "POST" && path === "/backend-api/f/conversation") { const want = (await readJson(request)).fixture_chat; return eventStream(response, sends.findLast(x => x.id === want), receiptUnavailable); }
     if (method === "POST" && path === "/__fixture/send") {
       count("submit");
       const { id: addressed, text, files: selected, model } = await readJson(request);

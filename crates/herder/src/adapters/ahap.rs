@@ -78,6 +78,7 @@ struct State {
     transport_closed: bool,
     timeout_reaped: bool,
     init_pending: bool,
+    instance: String,
 }
 pub struct AhapClient {
     config: AhapConfig,
@@ -281,7 +282,7 @@ fn rpc(
                 return Err(protocol_failure(s, method));
             }
             return Err(if safe_read(method) {
-                AhapError::Read(ReadFailure::remote_of(&object["error"], method))
+                AhapError::Read(ReadFailure::remote_of(&object["error"], method, &read_failure::subject(&s.instance, &params)))
             } else if let Some(reason) = tab_limit::rejected(harness, method, object) {
                 AhapError::ChatGptTabLimit(reason)
             } else if object.len() == 3
@@ -389,7 +390,7 @@ impl AhapClient {
         // that merely came at the same moment, and made the connection unusable for a call. Every sender waits for its own
         // acknowledgement within its deadline, so there is at most one entry per waiting caller.
         let (writer, write_rx) = mpsc::channel();
-        let side = Side::new(writer.clone());
+        let side = Side::new(writer.clone(), &config.instance_id);
         let pump_side = side.clone();
         thread::spawn(move || frames(out, tx, pump_side));
         thread::spawn(move || writes(input, write_rx));
@@ -405,6 +406,7 @@ impl AhapClient {
             transport_closed: false,
             timeout_reaped: false,
             init_pending: false,
+            instance: config.instance_id.clone(),
         };
         let init = rpc(
             &mut state,

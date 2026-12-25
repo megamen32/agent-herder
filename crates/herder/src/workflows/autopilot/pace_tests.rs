@@ -186,7 +186,9 @@ fn autopilot_pace_stalest_first_table() {
     let stamps = |reads: &[(&str, u64)]| -> BTreeMap<String, u64> { reads.iter().map(|(c, t)| ((*c).to_owned(), *t)).collect() };
     let cases: Vec<(Vec<&str>, Vec<(&str, u64)>, Vec<&str>)> = vec![
         (vec![], vec![], vec![]),
-        (vec!["c", "a", "b"], vec![], vec!["a", "b", "c"]),
+        (vec!["c", "a", "b"], vec![], vec!["c", "b", "a"]),
+        (vec!["01", "03", "02"], vec![], vec!["03", "02", "01"]),
+        (vec!["a", "b", "c", "d", "e"], vec![("a", 20), ("b", 10), ("c", 10)], vec!["e", "d", "b", "c", "a"]),
         (vec!["a", "b", "c"], vec![("a", 300), ("b", 100), ("c", 200)], vec!["b", "c", "a"]),
         (vec!["a", "b", "c"], vec![("a", 100), ("c", 50)], vec!["b", "c", "a"]),
         (vec!["a", "b", "a"], vec![("a", 10)], vec!["b", "a"]),
@@ -204,12 +206,12 @@ fn autopilot_pace_pick_read_table() {
     let state = |reads: &[(&str, u64)]| with_reads(reads);
     let none: &[String] = &[];
     let cases: Vec<(Pace, u64, Option<&str>)> = vec![
-        // Nothing read yet: the first chat in id order.
-        (Pace::default(), 0, Some("a")),
+        // Nothing read yet: the newest chat (largest id).
+        (Pace::default(), 0, Some("c")),
         // Inside the account gap after any read: no chat at all, whatever their own times.
         (state(&[("a", 0)]), 44_999, None),
         // The gap passed: the stalest chat (never read beats read; then least recent).
-        (state(&[("a", 0)]), 45_000, Some("b")),
+        (state(&[("a", 0)]), 45_000, Some("c")),
         (state(&[("a", 100_000), ("b", 90_000)]), 220_000, Some("c")),
         (state(&[("a", 10_000), ("b", 20_000), ("c", 30_000)]), 310_000, Some("a")),
         // Every chat was read recently: the gap has passed, but no chat has its interval yet.
@@ -229,9 +231,9 @@ fn autopilot_pace_pick_read_skipping_table() {
     let none: &[String] = &[];
     let cases: Vec<(Pace, u64, Vec<&str>, Option<&str>)> = vec![
         // Nothing skipped: the stalest chat, as pick_read.
-        (Pace::default(), 0, vec![], Some("a")),
+        (Pace::default(), 0, vec![], Some("c")),
         // A probed absent chat is passed over; the next stalest chat is picked in the same tick.
-        (Pace::default(), 0, vec!["a"], Some("b")),
+        (Pace::default(), 0, vec!["a"], Some("c")),
         (Pace::default(), 0, vec!["a", "b"], Some("c")),
         (Pace::default(), 0, vec!["a", "b", "c"], None),
         // The account gap still holds, whatever is skipped.
@@ -336,9 +338,9 @@ fn autopilot_pace_failed_chat_waits_its_interval_and_is_not_the_account_gap() {
     let none: &[String] = &[];
     let cases: Vec<(Pace, u64, Option<&str>)> = vec![
         // A failed chat is attempted last: the never-read chats go first.
-        (failed_at(&[("a", 0)]), 0, Some("b")),
+        (failed_at(&[("a", 0)]), 0, Some("c")),
         // Only a successful read holds the account gap: a failed read alone does not.
-        (failed_at(&[("a", 0)]), 1, Some("b")),
+        (failed_at(&[("a", 0)]), 1, Some("c")),
         // A successful read of b holds the gap, whatever the failed read of a.
         (Pace { last_read_ms: with_reads(&[("b", 0)]).last_read_ms, ..failed_at(&[("a", 0)]) }, 44_999, None),
         (Pace { last_read_ms: with_reads(&[("b", 0)]).last_read_ms, ..failed_at(&[("a", 0)]) }, 45_000, Some("c")),

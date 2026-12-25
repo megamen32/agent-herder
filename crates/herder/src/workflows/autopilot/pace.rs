@@ -168,13 +168,18 @@ pub fn next_read_at(last_read_ms: Option<u64>, now_ms: u64) -> u64 {
 }
 
 /// Pure: the listed chats in read order: never attempted first, then the least recently attempted;
-/// ties keep the chat id order. A chat listed twice is ordered once.
+/// never attempted chats use descending id (newest first); attempted ties use ascending id.
+/// A chat listed twice is ordered once.
 pub fn stalest_first(listed: &[String], last_read_ms: &BTreeMap<String, u64>) -> Vec<String> {
     let mut chats: Vec<String> = listed.to_vec();
     chats.sort();
     chats.dedup();
-    // A stable sort keeps the id order inside each key: never read sorts first, then the oldest read.
-    chats.sort_by_key(|chat| last_read_ms.get(chat).map_or((0, 0), |last| (1, *last)));
+    chats.sort_by(|a, b| match (last_read_ms.get(a), last_read_ms.get(b)) {
+        (None, None) => b.cmp(a),
+        (None, Some(_)) => std::cmp::Ordering::Less,
+        (Some(_), None) => std::cmp::Ordering::Greater,
+        (Some(a_ms), Some(b_ms)) => a_ms.cmp(b_ms).then_with(|| a.cmp(b)),
+    });
     chats
 }
 

@@ -347,7 +347,7 @@ fn autopilot_cron_failed_chats_table() {
 #[test]
 fn autopilot_cron_active_chats_table() {
     use crate::workflows::autopilot::{Active, Start};
-    let start = Start { command_id: "cmd".into(), manual_key: "key".into(), hint: None, goal: None, preceding: Vec::new(), previous_answer: None, blocked_reason: None };
+    let start = Start { command_id: "cmd".into(), manual_key: "key".into(), hint: None, goal: None, preceding: Vec::new(), previous_answer: None, blocked_reason: None, moves: 0 };
     let idle = |profile: &str, chat: &str| serde_json::to_value(ChatRecord::new(profile, chat)).unwrap();
     let running = |profile: &str, chat: &str| {
         let mut record = ChatRecord::new(profile, chat);
@@ -553,22 +553,22 @@ fn mounting_sweep_at(store: &Store, bridge: &Arc<Mounting>, now_ms: u64) -> Outc
 #[test]
 fn autopilot_cron_absent_tab_is_not_stamped_and_the_next_chat_is_read_in_the_same_tick() {
     let store = Store::default();
-    // "a" has an open tab that no longer holds it; "b" is read.
-    let bridge = Mounting::new(&["a", "b"]);
-    bridge.mount("b");
+    // "b" has an open tab that no longer holds it; "a" is read.
+    let bridge = Mounting::new(&["b", "a"]);
+    bridge.mount("a");
     let Outcome::Swept(sweep) = mounting_sweep_at(&store, &bridge, 0) else { panic!("the sweep runs") };
-    assert_eq!(bridge.claims(), vec!["a", "b"], "the absent tab is probed, then the next chat is read in the same tick");
-    assert_eq!(store.paces.borrow()["maha"].last_read_ms, BTreeMap::from([("b".to_owned(), 0)]), "only the read chat is stamped");
+    assert_eq!(bridge.claims(), vec!["b", "a"], "the absent tab is probed, then the next chat is read in the same tick");
+    assert_eq!(store.paces.borrow()["maha"].last_read_ms, BTreeMap::from([("a".to_owned(), 0)]), "only the read chat is stamped");
     assert!(sweep.waiting.is_empty(), "nothing waits: {:?}", sweep.waiting);
 
-    // Two minutes later the account gap has passed; "b" is inside its own interval, "a" is probed again and not stamped.
+    // Two minutes later the account gap has passed; "a" is inside its own interval, "b" is probed again and not stamped.
     let Outcome::Swept(_) = mounting_sweep_at(&store, &bridge, 120_000) else { panic!("the sweep runs") };
-    assert_eq!(bridge.claims(), vec!["a", "b", "a"], "the absent tab does not hold the account gap or its own slot");
-    assert_eq!(store.paces.borrow()["maha"].last_read_ms, BTreeMap::from([("b".to_owned(), 0)]));
+    assert_eq!(bridge.claims(), vec!["b", "a", "b"], "the absent tab does not hold the account gap or its own slot");
+    assert_eq!(store.paces.borrow()["maha"].last_read_ms, BTreeMap::from([("a".to_owned(), 0)]));
 
-    // The tab of "a" holds its chat again: at five minutes "a" (never read) is the first chat read.
-    bridge.mount("a");
+    // The tab of "b" holds its chat again: at five minutes "b" (never read) is the first chat read.
+    bridge.mount("b");
     let Outcome::Swept(_) = mounting_sweep_at(&store, &bridge, 300_000) else { panic!("the sweep runs") };
-    assert_eq!(bridge.claims(), vec!["a", "b", "a", "a"], "the chat with its tab is read first");
-    assert_eq!(store.paces.borrow()["maha"].last_read_ms.get("a"), Some(&300_000));
+    assert_eq!(bridge.claims(), vec!["b", "a", "b", "b"], "the chat with its tab is read first");
+    assert_eq!(store.paces.borrow()["maha"].last_read_ms.get("b"), Some(&300_000));
 }

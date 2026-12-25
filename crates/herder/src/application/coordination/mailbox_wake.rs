@@ -9,7 +9,7 @@ use super::{
     mailbox_notice::{Notice, notice},
 };
 use serde_json::{Value, json};
-use std::{collections::HashMap, io, time::SystemTime};
+use std::{collections::{HashMap, HashSet}, io, time::SystemTime};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TopicWake {
@@ -59,6 +59,23 @@ impl Scan {
         }
         Ok(due)
     }
+}
+
+/// The wakes that may start now, the longest waiting letter first, so that a
+/// busy topic does not keep another one out of a session they share. `busy`
+/// are the sessions that still take an earlier delivery.
+pub fn startable(
+    mut due: Vec<TopicWake>,
+    busy: &HashSet<String>,
+    may_try: impl Fn(&TopicWake) -> bool,
+) -> Vec<TopicWake> {
+    due.retain(|due| may_try(due) && !busy.contains(&due.wake.session));
+    due.sort_by(|a, b| waits_since(a).cmp(&waits_since(b)));
+    due
+}
+
+fn waits_since(due: &TopicWake) -> Option<&str> {
+    due.wake.letters.first()?.at.as_deref()
 }
 
 /// Writes the letters about items that became due; `true` when it wrote any.
@@ -180,7 +197,21 @@ pub fn record(
 
 #[cfg(test)]
 mod tests {
+    use super::super::channel::Post;
     use super::*;
+
+    #[test]
+    fn the_longest_waiting_letter_goes_first_and_busy_sessions_wait() {
+        let due = |topic: &str, session: &str, at: &str| {
+            let letter = Post { at: Some(at.into()), ..Post::default() };
+            let wake = Wake { member: "m".into(), session: session.into(), up_to: 1, letters: vec![letter] };
+            TopicWake { topic: topic.into(), wake }
+        };
+        let all = vec![due("a", "1", "T3"), due("b", "1", "T1"), due("c", "2", "T0"), due("later", "3", "T0")];
+        let busy = HashSet::from(["2".to_owned()]);
+        let started = startable(all, &busy, |due| due.topic != "later");
+        assert_eq!(started, [due("b", "1", "T1"), due("a", "1", "T3")]);
+    }
 
     #[test]
     fn only_a_served_name_makes_a_native_address() {

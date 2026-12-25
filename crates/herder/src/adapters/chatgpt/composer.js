@@ -203,8 +203,8 @@ return Object.assign(async function useChatGptComposer(request, {list, firstInve
   };
   // Keep the ordered user IDs even for messages that have no visible text.
   // A changed branch must not turn a previously sent duplicate into a receipt.
-  const userTail = async (target, expected = null) => {
-    const data = await conversation(target, 4);
+  const userTail = async (target, expected = null, offline = false) => {
+    const data = await conversation(target, 4, false, false, offline);
     if (!expected && await activity(target, data) === 'busy') fail('preflight');
     const users = [];
     for (const m of newestFirst(data)) {
@@ -567,14 +567,13 @@ return Object.assign(async function useChatGptComposer(request, {list, firstInve
         interrupted: witness.interrupted, outsideSend: witness.outsideSend}));
     if (!bound()) fail('preflight');
     let users;
-    try { users = await userTail(target, witness.expected); }
+    try { users = await userTail(target, witness.expected, request.offline === true); }
     catch (error) {
       if (id !== null || error.status !== 404 || !bound()) throw error;
       return {id: target, messageId: null};
     }
     if (!bound()) fail('preflight');
-    const before = request.before;
-    const anchor = before.at(-1);
+    const before = request.before, anchor = before.at(-1);
     const position = anchor === undefined ? -1 : users.findIndex(m => m.id === anchor);
     if (anchor !== undefined && position === -1) fail('preflight');
     const after = users.slice(position + 1);
@@ -582,6 +581,7 @@ return Object.assign(async function useChatGptComposer(request, {list, firstInve
     if (id === null && after.length && witness.degraded) {
       const age = Math.abs(after[0].created * 1000 - witness.clicked);
       if (!Number.isFinite(after[0].created) || !(age <= 180_000)) fail('preflight');
+    } else if (id === null && after.length && request.offline === true) { if (!Number.isFinite(after[0].created) || !(Math.abs(after[0].created * 1000 - witness.clicked) <= 180_000)) fail('preflight'); // no list of ours: as new as the click
     } else if (id === null && after.length) {
       const now = await inventory();
       if (!bound()) fail('preflight');

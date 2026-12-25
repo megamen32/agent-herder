@@ -167,6 +167,12 @@ async function chatGptExtensions(request, {fail, visible}) {
     await until(() => enabled(submit), 5000);
     return {ready: !!enabled(submit), name: name.value, url: url.value};
   }
+  // With OAuth the page asks the server for its settings first, and creates nothing when that fails.
+  const created = async () => {
+    await until(() => seen().created || (seen().discovered && !seen().discovered.ok), request.waitMs);
+    const {created = null, discovered = null} = seen();
+    return {created, discovered, connect: !!created?.ok && !!await until(() => dialog() && connecting(), 15000)};
+  };
   if (request.op === 'extCreate') {
     const submit = () => dialog()?.querySelector('form button[type="submit"]');
     const auth = authentication(dialog()?.querySelector('form'));
@@ -175,11 +181,10 @@ async function chatGptExtensions(request, {fail, visible}) {
     if (!await until(() => enabled(submit()), 5000)) return missing('submit_button');
     observe();
     submit().click();
-    // With OAuth the page asks the server for its settings first, and creates nothing when that fails.
-    await until(() => seen().created || (seen().discovered && !seen().discovered.ok), request.waitMs);
-    const {created = null, discovered = null} = seen();
-    return {created, discovered, connect: !!created?.ok && !!await until(() => dialog() && connecting(), 15000)};
+    return created();
   }
+  // Another look for the same answer; nothing is pressed.
+  if (request.op === 'extCreated') return created();
   if (request.op === 'extConnect') {
     observe();
     const connect = await until(connecting, request.waitMs);

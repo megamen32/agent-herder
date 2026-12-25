@@ -333,6 +333,7 @@ mod tests {
             preceding: vec![],
             previous_answer: None,
             blocked_reason: Some("Missing result".into()),
+            moves: 0,
         });
         assert_eq!(blocked_warning("work", &queued).as_deref(), Some("chat work: start blocked: Missing result"));
 

@@ -64,12 +64,18 @@ pub(super) async fn bound<S: Source>(
     feed.cursor = next;
     feed.events.extend(network_events::parse_all(&items));
     let Pick::One(chat) = network_events::chat_of_click(&feed.events, feed.clicked_ms, before) else { return None };
+    // The page named the prompt itself (the id it gave it): the chat is proved without a read of ours. One prompt in the chat since
+    // our click is ours whatever the editor made of the text (a table, HTML, emoji, maths...): the text is only a warning.
+    if let Some((message, differs)) = network_events::ours_among(&feed.events, &chat, text) {
+        if differs { crate::adapters::chatgpt::diag_emit("chatgpt receipt accepted from the only prompt of the new chat: its text is not the text sent"); }
+        return Some((chat, message));
+    }
     if feed.last_proof.is_some_and(|at| now.duration_since(at) < PROOF_EVERY) {
         return None;
     }
     feed.last_proof = Some(now);
     let (message, said) = source.first_user(&chat).await?;
-    (network_events::normalize(&said) == network_events::normalize(text)).then_some((chat, message))
+    network_events::same_text(&said, text).then_some((chat, message))
 }
 
 #[cfg(test)]
@@ -144,6 +150,49 @@ mod tests {
             let _ = bound(&mut source, &mut feed, "hello", &[], t0 + Duration::from_secs(seconds)).await;
         }
         assert_eq!(source.proofs, 2, "the first look and the one after ten seconds");
+    }
+
+    fn prompt(id: &str, message: &str, part: u64, parts: u64, text: &str) -> Value {
+        json!({"name": "prompt", "data": {"conversationId": id, "messageId": message, "part": part, "parts": parts, "text": text}})
+    }
+
+    /// 25.12 (chat 6b2daace): the prompt was in the ring a second after the click while the receipt polled forty times.
+    #[tokio::test]
+    async fn the_prompt_event_proves_the_chat_without_any_read() {
+        let mut source = fake(vec![vec![conv(CHAT, 10_100), prompt(CHAT, "m-1", 1, 1, "hello")]], None);
+        let mut feed = Feed::new(10_000);
+        assert_eq!(bound(&mut source, &mut feed, "hello", &[], Instant::now()).await, Some((CHAT.to_owned(), "m-1".to_owned())));
+        assert_eq!(source.proofs, 0);
+        // A late event, in the look after the first one found nothing.
+        let mut source = fake(vec![vec![conv(CHAT, 10_100)], vec![prompt(CHAT, "m-2", 1, 2, "hel"), prompt(CHAT, "m-2", 2, 2, "lo")]], None);
+        let mut feed = Feed::new(10_000);
+        let t0 = Instant::now();
+        assert!(bound(&mut source, &mut feed, "hello", &[], t0).await.is_none());
+        assert_eq!(bound(&mut source, &mut feed, "hello", &[], t0 + Duration::from_secs(1)).await, Some((CHAT.to_owned(), "m-2".to_owned())));
+    }
+
+    #[tokio::test]
+    async fn the_only_prompt_is_ours_whatever_the_editor_made_of_the_text() {
+        let mut source = fake(vec![vec![conv(CHAT, 10_100), prompt(CHAT, "m-1", 1, 1, "| a | b |\n|---|---|\n<b>x</b> 😀 $x^2$")]], None);
+        let mut feed = Feed::new(10_000);
+        assert_eq!(bound(&mut source, &mut feed, "hello", &[], Instant::now()).await, Some((CHAT.to_owned(), "m-1".to_owned())));
+        assert_eq!(source.proofs, 0);
+    }
+
+    #[tokio::test]
+    async fn a_missing_part_or_two_foreign_prompts_prove_nothing() {
+        for batch in [
+            vec![prompt(CHAT, "m-1", 1, 2, "hel")],
+            vec![prompt(CHAT, "m-1", 1, 1, "not ours"), prompt(CHAT, "m-2", 1, 1, "nor this")],
+        ] {
+            let mut source = fake(vec![vec![vec![conv(CHAT, 10_100)], batch].concat()], None);
+            let mut feed = Feed::new(10_000);
+            assert!(bound(&mut source, &mut feed, "hello", &[], Instant::now()).await.is_none());
+        }
+        // Two prompts: the text decides.
+        let mut source = fake(vec![vec![conv(CHAT, 10_100), prompt(CHAT, "m-1", 1, 1, "other"), prompt(CHAT, "m-2", 1, 1, "hello")]], None);
+        let mut feed = Feed::new(10_000);
+        assert_eq!(bound(&mut source, &mut feed, "hello", &[], Instant::now()).await, Some((CHAT.to_owned(), "m-2".to_owned())));
     }
 
     #[tokio::test]

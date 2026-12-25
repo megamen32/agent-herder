@@ -95,10 +95,14 @@
           const busy = [...document.querySelectorAll('button')].some(button =>
             button.getAttribute('data-testid') === 'stop-button' ||
             /^(Stop generating|Stop response|Остановить генерацию|Остановить ответ|Остановить)$/i.test(button.getAttribute('aria-label') || ''));
-          const messages = document.querySelectorAll('[data-message-author-role="assistant"][data-message-id]');
+          const messages = document.querySelectorAll('__ASSISTANT_TURN__');
+          const idOf = node => node?.getAttribute('data-message-id') ?? node?.getAttribute('data-dil-message-id') ??
+            node?.querySelector?.('__ID_HOLDER__')?.getAttribute('data-message-id') ??
+            node?.querySelector?.('__ID_HOLDER__')?.getAttribute('data-dil-message-id') ??
+            node?.closest?.('__ID_HOLDER__')?.getAttribute('data-message-id') ?? node?.closest?.('__ID_HOLDER__')?.getAttribute('data-dil-message-id') ?? null;
           const result = decide(state, {owned: globalThis[key] === handle, documentId: documentId(),
             target: options.conversationId, route: route(), busy,
-            messageId: messages[messages.length - 1]?.getAttribute('data-message-id') ?? null,
+            messageId: idOf(messages[messages.length - 1]),
             nowMs: clock(), wallMs: Date.now(), deadlineMs: options.deadlineMs});
           state = result.state;
           clearTimeout(debounce);
