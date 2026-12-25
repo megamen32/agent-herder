@@ -3,6 +3,7 @@
 #[cfg(unix)]
 pub mod authority_channel;
 pub mod fleet_api;
+pub mod history;
 #[cfg(unix)]
 pub mod mailbox;
 

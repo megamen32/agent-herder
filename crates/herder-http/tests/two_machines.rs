@@ -1,0 +1,238 @@
+//! Two real herder processes joined by a stand-in for meshd: each shows, reads and
+//! writes the other's chats, and one of them dying does not touch the other's list.
+#![cfg(any(target_os = "linux", target_os = "macos"))]
+use herder::{application::target_gate::acquire_pinned, store::Writer};
+use rusqlite::{Connection, functions::FunctionFlags};
+use serde_json::{Value, json};
+use std::{
+    fs::{self, OpenOptions},
+    io::{BufRead, BufReader},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    time::{Duration, Instant},
+};
+
+#[path = "fixtures/mesh.rs"]
+mod mesh;
+
+struct Machine {
+    name: &'static str,
+    root: tempfile::TempDir,
+    process: Option<Child>,
+    url: String,
+}
+impl Drop for Machine {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn authority(root: &Path) -> (PathBuf, PathBuf) {
+    let (db, gate) = (root.join("state.db"), root.join("gate"));
+    drop(Writer::create_file(&db).unwrap());
+    let conn = Connection::open(&db).unwrap();
+    for (version, sql) in [
+        (1, include_str!("../../herder/src/store/migration_v1_v2.sql")),
+        (2, include_str!("../../herder/src/store/migration_v2_v3.sql")),
+    ] {
+        conn.create_scalar_function("herder_writer_version", 0, FunctionFlags::SQLITE_UTF8, move |_| Ok(version))
+            .unwrap();
+        conn.execute_batch(sql).unwrap();
+    }
+    drop(conn);
+    let file = OpenOptions::new().create_new(true).write(true).mode(0o600).open(&gate).unwrap();
+    let meta = file.metadata().unwrap();
+    let pin = acquire_pinned(&gate, meta.dev(), meta.ino()).unwrap();
+    let mut writer = Writer::open_file(&db).unwrap();
+    writer.initialize_fresh_stop_authority(&pin, "generation", "fixture").unwrap();
+    writer.migrate_search_v4(&pin).unwrap();
+    (db, gate)
+}
+
+impl Machine {
+    /// The files of one machine. Its only native session is `<name>-session`.
+    fn new(name: &'static str) -> Self {
+        let root = tempfile::Builder::new()
+            .prefix("herder-mesh-")
+            .tempdir_in(std::env::var_os("HOME").unwrap())
+            .unwrap();
+        let dir = root.path();
+        let (db, gate) = authority(dir);
+        let adapter = include_str!("fixtures/adapter.py")
+            .replace("http-session", &format!("{name}-session"))
+            // A chat is listed only once it exists, as in a real harness.
+            .replace("result = [session]", "result = [session] if messages else []")
+            .replace(
+                "        result = messages\n",
+                "        delay = Path(os.environ[\"HOME\"]) / \"delay\"\n        __import__(\"time\").sleep(float(delay.read_text()) if delay.exists() else 0)\n        result = messages\n",
+            );
+        fs::write(dir.join("adapter.py"), adapter).unwrap();
+        let owner = json!({"kind":"chatgpt","principal":"test-owner","node":name,"instance":format!("chat-{name}"),
+            "code_home":dir,"cwd":dir,"executable":fs::canonicalize("/usr/bin/python3").unwrap(),
+            "ahap_script":dir.join("adapter.py"),"ahap_env":{"AHAP_BROWSER_PAGE_ID":"fixture"}});
+        let profile = json!({"database":db,"gate":gate,"generation":"generation","owner":owner});
+        fs::write(dir.join("owner.json"), profile.to_string()).unwrap();
+        fs::set_permissions(dir.join("owner.json"), fs::Permissions::from_mode(0o600)).unwrap();
+        Self { name, root, process: None, url: String::new() }
+    }
+
+    fn path(&self, file: &str) -> PathBuf {
+        self.root.path().join(file)
+    }
+
+    fn start(&mut self, sso: &str, neighbour: &str) {
+        let mut process = Command::new(env!("CARGO_BIN_EXE_herder-http"))
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", self.root.path())
+            .env("AGENT_HERDER_SSO_CHECK_URL", format!("{sso}/check"))
+            .env("AGENT_HERDER_MESHD_SOCKET", self.path("core.sock"))
+            .env("AGENT_HERDER_MESHD_SERVICE_SOCKET", self.path("herder.sock"))
+            .env("AGENT_HERDER_MESHD_ALLOWED_PEERS", neighbour)
+            .args(["--listen", "127.0.0.1:0", "--trusted-owner-profile"])
+            .arg(self.path("owner.json"))
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut logs = BufReader::new(process.stderr.take().unwrap()).lines().map(Result::unwrap);
+        let address = logs
+            .by_ref()
+            .inspect(|line| eprintln!("{line}"))
+            .find_map(|line| Some(line.strip_prefix("herder-http: listening on ")?.to_owned()))
+            .expect("herder did not start");
+        std::thread::spawn(move || logs.for_each(|line| eprintln!("{line}")));
+        self.url = format!("http://{}", address.trim());
+        self.process = Some(process);
+    }
+
+    fn stop(&mut self) {
+        if let Some(mut process) = self.process.take() {
+            let _ = process.kill();
+            let _ = process.wait();
+        }
+    }
+
+    async fn get(&self, path: &str) -> (u16, Value) {
+        let request = reqwest::Client::new().get(format!("{}{path}", self.url)).header("Cookie", "owner=test");
+        let response = request.send().await.unwrap();
+        (response.status().as_u16(), response.json().await.unwrap_or(Value::Null))
+    }
+
+    async fn post(&self, path: &str, body: Value) -> (u16, Value) {
+        let response = reqwest::Client::new()
+            .post(format!("{}{path}", self.url))
+            .header("Cookie", "owner=test")
+            .header("Origin", &self.url)
+            .header("accept", "application/json, text/event-stream")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        (response.status().as_u16(), response.json().await.unwrap_or(Value::Null))
+    }
+
+    /// Herder lists registered sessions, so the machine's own chat starts with one prompt.
+    async fn create_session(&self) {
+        let arguments = json!({"instance_ref":format!("chat-{}", self.name),"request_key":"first","prompt":"hello","on_complete":"none"});
+        let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"session_create","arguments":arguments}});
+        let (status, created) = self.post("/mcp", call).await;
+        assert_eq!(status, 200, "{created}");
+        assert_ne!(created["result"]["isError"], true, "{created}");
+        self.chats_when(|page| hosts(page).contains(&self.name.to_owned())).await;
+    }
+
+    async fn chats_when(&self, ready: impl Fn(&Value) -> bool) -> Value {
+        let started = Instant::now();
+        loop {
+            let (status, page) = self.get("/api/fleet/chats?scope=all").await;
+            assert_eq!(status, 200, "{page}");
+            if ready(&page) {
+                return page;
+            }
+            assert!(started.elapsed() < Duration::from_secs(20), "{} shows {page}", self.name);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+}
+
+/// The machines of the listed chats.
+fn hosts(page: &Value) -> Vec<String> {
+    let mut hosts: Vec<_> = page["sessions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| row["hostId"].as_str().map(str::to_owned))
+        .collect();
+    hosts.sort();
+    hosts
+}
+
+async fn sso() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let accepted = || async { (axum::http::StatusCode::NO_CONTENT, [("X-GPTAdmin-User", "test-owner")]) };
+    let app = axum::Router::new().route("/check", axum::routing::get(accepted));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    url
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn neighbours_show_read_and_write_each_others_chats() {
+    let (key_a, key_b) = ("a".repeat(64), "b".repeat(64));
+    let (mut a, mut b) = (Machine::new("machine-a"), Machine::new("machine-b"));
+    mesh::daemon(&a.path("core.sock"), key_a.clone(), vec![(key_b.clone(), b.path("herder.sock"))]);
+    mesh::daemon(&b.path("core.sock"), key_b.clone(), vec![(key_a.clone(), a.path("herder.sock"))]);
+    let sso = sso().await;
+    a.start(&sso, &key_b);
+    b.start(&sso, &key_a);
+    a.create_session().await;
+    b.create_session().await;
+
+    let both = ["machine-a", "machine-b"];
+    for (here, there) in [(&a, &b), (&b, &a)] {
+        let page = here.chats_when(|page| hosts(page) == both).await;
+        let rows = page["sessions"].as_array().unwrap();
+        let remote = rows.iter().find(|row| row["hostId"] == there.name).unwrap();
+        assert_eq!(remote["remote"], true, "{remote}");
+        assert_eq!(remote["harness"], "chatgpt");
+        let own = rows.iter().find(|row| row["hostId"] == here.name).unwrap();
+        assert_ne!(own["remote"], true, "{own}");
+
+        let (_, directory) = here.get("/api/fleet/hosts").await;
+        let listed: Vec<_> = directory["hosts"].as_array().unwrap().iter().map(|h| &h["hostId"]).collect();
+        assert_eq!(listed, both, "{directory}");
+
+        // The read outlasts one meshd call (3 s) and still arrives.
+        fs::write(there.path("delay"), "4").unwrap();
+        let target = format!("/api/fleet/control?hostId={0}&harness=chatgpt&sessionId={0}-session", there.name);
+        let (status, details) = here.get(&format!("{target}&operation=details")).await;
+        fs::remove_file(there.path("delay")).unwrap();
+        assert_eq!(status, 200, "{details}");
+        assert_eq!(details["messages"][0]["text"], "hello", "{details}");
+
+        let input = format!("from-{}", here.name);
+        let message = json!({"operation":"message","inputId":input,"message":format!("hi from {}", here.name),"mode":"queue"});
+        let (status, sent) = here.post(&target, message).await;
+        assert_eq!(status, 200, "{sent}");
+        let answer = format!("Fixture reply to hi from {}", here.name);
+        let started = Instant::now();
+        loop {
+            let (_, details) = here.get(&format!("{target}&operation=details")).await;
+            if details["messages"].as_array().is_some_and(|m| m.iter().any(|m| m["text"] == answer)) {
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_secs(20), "{sent} {details}");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    b.stop();
+    for _ in 0..3 {
+        let started = Instant::now();
+        let (status, page) = a.get("/api/fleet/chats?scope=all").await;
+        assert_eq!(status, 200);
+        assert!(started.elapsed() < Duration::from_secs(3), "a dead neighbour must not slow the list");
+        assert!(hosts(&page).contains(&"machine-a".to_owned()), "{page}");
+    }
+}

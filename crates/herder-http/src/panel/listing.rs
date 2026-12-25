@@ -272,9 +272,12 @@ fn failure(value: &Value) -> &'static str {
 impl Panel {
     pub(super) async fn listing(&self) -> Listing {
         let start = Instant::now();
-        let results =
-            futures_util::future::join_all(self.sources.iter().map(|s| s.observe(start))).await;
-        merge(results, Instant::now())
+        let local = futures_util::future::join_all(self.sources.iter().map(|s| s.observe(start)));
+        let (results, (rows, notes)) = tokio::join!(local, super::neighbour_rows::read());
+        let mut list = merge(results, Instant::now());
+        list.rows.extend(rows);
+        list.degraded.extend(notes);
+        list
     }
 }
 

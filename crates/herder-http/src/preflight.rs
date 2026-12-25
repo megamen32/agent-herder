@@ -220,7 +220,7 @@ pub fn routes(fleet: Arc<Fleet>, readers: Vec<Reader>, production: Option<Value>
         get(move || async move {
             let peers = local
                 .iter()
-                .chain(fleet.peers.iter().skip(usize::from(!local.is_empty())));
+                .chain(fleet.peers.iter().map(|peer| &**peer).skip(usize::from(!local.is_empty())));
             let results = futures_util::future::join_all(peers.map(inspect)).await;
             let inventory = results.iter().all(|r| r.0);
             let lists = results.into_iter().flat_map(|r| r.1).collect::<Vec<_>>();

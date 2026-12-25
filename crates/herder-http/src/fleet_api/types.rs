@@ -15,7 +15,7 @@ pub struct Fleet {
     pub profile: String,
     pub principal: String,
     pub sender: Option<herder::mcp::catalog::DeliveryPeer>,
-    pub peers: Vec<Peer>,
+    pub peers: Vec<Arc<Peer>>,
 }
 
 pub(super) type Params = HashMap<String, String>;

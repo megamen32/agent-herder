@@ -106,6 +106,15 @@ impl OpenCodeApiDescription {
     }
 }
 
+/// Only a path without a description sends the reader to the next one; a refusal
+/// or a lost connection says nothing about where the description lives.
+fn described_elsewhere(answer: &Result<OpenCodeApiDescription, OpenCodeConnectionError>) -> bool {
+    matches!(
+        answer,
+        Err(OpenCodeConnectionError::InvalidDescription | OpenCodeConnectionError::HttpStatus(404))
+    )
+}
+
 /// Routes advertised by one OpenAPI document; `None` when it is not one.
 fn describe(document: &[u8]) -> Option<OpenCodeApiDescription> {
     let wire: ApiDescriptionWire = serde_json::from_slice(document).ok()?;
@@ -236,17 +245,14 @@ impl OpenCodeConnection {
 
     /// Read the current advertised routes from the same authenticated instance.
     pub async fn read_api(&self) -> Result<OpenCodeApiDescription, OpenCodeConnectionError> {
-        let mut failure = OpenCodeConnectionError::InvalidDescription;
+        let mut answer = Err(OpenCodeConnectionError::InvalidDescription);
         for path in DESCRIPTION_PATHS {
-            match self.read_description(path).await {
-                Err(
-                    error @ (OpenCodeConnectionError::InvalidDescription
-                    | OpenCodeConnectionError::HttpStatus(404)),
-                ) => failure = error,
-                done => return done,
+            answer = self.read_description(path).await;
+            if !described_elsewhere(&answer) {
+                break;
             }
         }
-        Err(failure)
+        answer
     }
 
     async fn read_description(
@@ -489,6 +495,21 @@ mod description_tests {
                 "application/json":{"schema":prompt_schema}}}}}}})
         .to_string()
         .into_bytes()
+    }
+
+    #[test]
+    fn only_a_missing_description_is_looked_for_elsewhere() {
+        use OpenCodeConnectionError::*;
+        for (error, expected) in [
+            (InvalidDescription, true),
+            (HttpStatus(404), true),
+            (HttpStatus(500), false),
+            (Unauthorized, false),
+            (Transport, false),
+        ] {
+            assert_eq!(described_elsewhere(&Err(error.clone())), expected, "{error}");
+        }
+        assert!(!described_elsewhere(&Ok(describe(&document(json!({}))).unwrap())));
     }
 
     #[test]
