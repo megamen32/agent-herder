@@ -285,7 +285,7 @@ impl ScopedAuthority {
         }
         codex_settings::record_delivery_mode(&writer, b.intent_id, effective_mode, now)?;
         if let Err(SubmitError::TurnFailed {receipt,reason}) = &outcome {
-            return super::turn_failed::settle(&mut writer, b, receipt.as_ref(), reason, now, sender);
+            return super::turn_failed::settle(&mut writer, b, generation, &self.generation, receipt.as_ref(), reason, now, sender);
         }
         if let Err(SubmitError::DefinitelyNotSent { reason }) = &outcome {
             let diagnostic = serde_json::json!({"outcome": "rejected", "native_submit": "definitely_not_sent", "reason": reason}).to_string();

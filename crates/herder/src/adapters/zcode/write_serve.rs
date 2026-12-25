@@ -396,7 +396,8 @@ impl Writes {
         match (settled.is_ok(), result) {
             (true, Some(outcome)) => {
                 // The native command is the normalized one that `sendPrompt` carried.
-                sync_reply(outcome, input, send_sync::native::user_message(&self.native, session, command))
+                let receipt=send_sync::native::user_message_for_outcome(&self.native,session,command,&outcome);
+                sync_reply(outcome,input,receipt)
             }
             (false, Some(_)) => Err(UNKNOWN),
             (_, None) => Err(DENIED),

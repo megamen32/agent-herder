@@ -88,6 +88,7 @@ mod app_artifacts;
 mod app_open;
 mod app_admit;
 mod app_resume;
+mod resume_dispatch_guard;
 
 mod app_tick;
 mod app_resource;
