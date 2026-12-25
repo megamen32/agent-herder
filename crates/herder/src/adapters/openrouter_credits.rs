@@ -46,6 +46,13 @@ pub fn parse(credits: Option<&Value>, key: Option<&Value>) -> Value {
             // A key without a cap spends the account balance, which this key
             // may not read: the cap is then not the limit.
             out["limit_reached"] = json!(left.map(|l| l <= 0.));
+        } else if raw(&d["limit"]).is_some_and(|cap| cap >= 0.0)
+            && raw(&d["limit_remaining"]).is_some_and(|left| left <= 0.0)
+        {
+            // A positive account balance cannot make a separately confirmed
+            // exhausted spending cap usable. Use raw values; a rounded
+            // display zero or a missing cap is not exhaustion evidence.
+            out["limit_reached"] = json!(true);
         }
     }
     out

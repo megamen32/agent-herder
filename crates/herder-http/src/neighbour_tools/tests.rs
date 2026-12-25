@@ -119,3 +119,14 @@ fn a_refused_create_stays_an_error_and_only_a_create_names_a_new_session() {
         assert_eq!(result.is_error == Some(true), error, "{name} {reply:?}");
     }
 }
+
+#[test]
+fn a_machine_that_never_answered_is_a_gap_and_not_a_row() {
+    let page = json!({"nodes":[{"node_ref":"here"}],"complete":true});
+    for (error, code) in [(None, "not_read_yet"), (Some("meshd_send_failed"), "meshd_send_failed")] {
+        let unread = Neighbour { key: "k".into(), error, ..Default::default() };
+        let all = join(page.clone(), "nodes", &[&unread], &Shape::default());
+        assert_eq!((&all["complete"], &all["nodes"]), (&json!(false), &page["nodes"]));
+        assert_eq!(all["sources"], json!([{"node_ref":null,"peer":"k","ok":false,"error":code}]));
+    }
+}
