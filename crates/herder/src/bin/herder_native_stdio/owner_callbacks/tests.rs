@@ -393,3 +393,19 @@ fn spooled_enrollment_becomes_a_local_register_call() {
         SpoolEntry::Drop("invalid_json")
     );
 }
+
+#[test]
+fn only_a_sure_refusal_ends_a_callback_row() {
+    for (code, ends) in [
+        ("cloud_session_archived", true),
+        ("cloud_session_needs_trusted_device", true),
+        ("cloud_session_not_found", true),
+        ("cloud_send_failed", false),
+        ("cloud_send_timeout", false),
+    ] {
+        match refusal_ends_the_row(Err(ParentSinkError::unknown(code))) {
+            Ok(receipt) => assert!(ends && receipt == Some(json!({"outcome":code})), "{code}"),
+            Err(error) => assert!(!ends && error.code == code, "{code}"),
+        }
+    }
+}

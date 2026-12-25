@@ -223,6 +223,9 @@ fn apply(channel: &mut Channel, entry: Entry) -> bool {
                 });
             slot.about = member.about.or(slot.about.take());
             if member.session.is_some() {
+                if member.session != slot.session {
+                    channel.refused.remove(&member.from);
+                }
                 slot.session = member.session;
                 slot.session_at = member.session_at.or(member.at.clone());
             }
@@ -235,8 +238,12 @@ fn apply(channel: &mut Channel, entry: Entry) -> bool {
             *seen = (*seen).max(up_to.min(channel.last_seq));
         }
         Entry::Wake {
-            from, up_to, at_ms, given, unconfirmed, ..
+            from, up_to, at_ms, given, unconfirmed, failed,
         } => {
+            match failed {
+                Some(why) => channel.refused.insert(from.clone(), why),
+                None => channel.refused.remove(&from),
+            };
             let sure = given.into_iter().map(|seq| (seq, !unconfirmed));
             channel.given.entry(from.clone()).or_default().extend(sure);
             let woken = channel.woken.entry(from).or_default();

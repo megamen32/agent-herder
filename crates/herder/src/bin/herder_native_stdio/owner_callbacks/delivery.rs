@@ -8,22 +8,19 @@ pub(super) fn send_callback(
 ) -> Result<Option<Value>, ParentSinkError> {
     if let Some(session) = cloud_wait_session(&item.parent.0) {
         let sender = herder::application::browser_chat_parent::CloudCallbackSender::default();
-        if item.payload["kind"] == "explicit_cloud_delivery" {
+        let sent = if item.payload["kind"] == "explicit_cloud_delivery" {
             let message = item.payload["message"]
                 .as_str()
                 .ok_or(ParentSinkError::unknown("invalid_callback"))?;
-            return match sender.send_explicit(session, message, &item.request_key) {
-                Err(error) if error.code == "cloud_session_not_found" => {
-                    Ok(Some(json!({"outcome":"cloud_session_not_found"})))
-                }
-                result => result.map(Some),
-            };
-        }
-        return ClaudeWebParent {
-            session_id: session,
-            sender: &sender,
-        }
-        .send(item);
+            sender.send_explicit(session, message, &item.request_key).map(Some)
+        } else {
+            ClaudeWebParent {
+                session_id: session,
+                sender: &sender,
+            }
+            .send(item)
+        };
+        return refusal_ends_the_row(sent);
     }
     let peer: DeliveryPeer = serde_json::from_value(item.payload["parent_peer"].clone())
         .map_err(|_| ParentSinkError::unknown("callback_parent_unknown"))?;
@@ -55,6 +52,18 @@ pub(super) fn send_callback(
         runtime,
     }
     .send(&routed)
+}
+
+/// A session that surely took nothing closes the row as failed: left open it
+/// would look like a message that may have arrived, and a warning about it
+/// would go to the same closed session.
+pub(super) fn refusal_ends_the_row(
+    sent: Result<Option<Value>, ParentSinkError>,
+) -> Result<Option<Value>, ParentSinkError> {
+    match sent {
+        Err(error) if session_refused(error.code) => Ok(Some(json!({"outcome":error.code}))),
+        sent => sent,
+    }
 }
 
 /// Leased rows are sent here, apart from the scan. The delivery key is stable,

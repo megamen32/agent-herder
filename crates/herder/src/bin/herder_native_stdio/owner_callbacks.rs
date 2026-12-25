@@ -43,7 +43,7 @@ mod tests;
 use retry::{CallbackStamp, busy_stamp, callback_stamp, unchanged};
 use herder::{
     application::{
-        claude_web_parent::{ClaudeWebParent, CloudCompletion, cloud_wait_session, is_claude_web},
+        claude_web_parent::{ClaudeWebParent, CloudCompletion, cloud_wait_session, is_claude_web, session_refused},
         completion::{
             self, CompletionCore, OutboxItem, ParentSink, ParentSinkError, harness_serves,
         },

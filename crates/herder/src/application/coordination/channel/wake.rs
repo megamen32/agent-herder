@@ -3,6 +3,7 @@
 
 use super::decide::unread_for;
 use super::model::{Channel, Post};
+use crate::application::claude_web_parent::session_refused;
 
 /// A member that was told of a letter but has not read it is woken again only
 /// for a newer letter and not sooner than this. A letter sent in full holds
@@ -88,7 +89,7 @@ pub fn may_try(pending: Option<Pending>, now_ms: i64) -> bool {
 
 /// What to do after a delivery attempt. An unknown outcome may have arrived,
 /// so it is recorded and never sent again; a refusal is retried with growing
-/// pauses and then given up.
+/// pauses and then given up, at once when the session itself is closed.
 pub fn after_delivery(pending: Option<Pending>, outcome: Result<(), &str>, now_ms: i64) -> Step {
     let reason = match outcome {
         Ok(()) => return Step::Record(None),
@@ -96,7 +97,7 @@ pub fn after_delivery(pending: Option<Pending>, outcome: Result<(), &str>, now_m
     };
     let failures = pending.unwrap_or_default().failures;
     match RETRY_MS.get(failures) {
-        Some(delay) if reason != OUTCOME_UNKNOWN => Step::Retry(Pending {
+        Some(delay) if reason != OUTCOME_UNKNOWN && !session_refused(reason) => Step::Retry(Pending {
             failures: failures + 1,
             retry_at_ms: now_ms.saturating_add(*delay),
         }),

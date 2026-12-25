@@ -51,7 +51,10 @@ pub(super) fn cloud_delivery(
     send: impl FnOnce() -> Result<serde_json::Value, crate::application::completion::ParentSinkError>,
 ) -> Result<serde_json::Value, &'static str> {
     use crate::{
-        application::completion::{Admission, CompletionCore, outbox_key, outbox_status},
+        application::{
+            claude_web_parent::session_refused,
+            completion::{Admission, CompletionCore, outbox_key, outbox_status},
+        },
         domain::completion::ChildCompletion,
     };
     let child = cloud_delivery_child(principal, session);
@@ -111,10 +114,10 @@ pub(super) fn cloud_delivery(
             let mut core = CompletionCore::new(writer, now_ms);
             match &attempted {
                 Ok(receipt) => core.complete(&event, lease, Some(receipt.clone())),
-                Err(error) if error.code == "cloud_session_not_found" => core.complete(
+                Err(error) if session_refused(error.code) => core.complete(
                     &event,
                     lease,
-                    Some(json!({"outcome":"cloud_session_not_found"})),
+                    Some(json!({"outcome":error.code})),
                 ),
                 Err(error) => core.release(&event, lease, error),
             }

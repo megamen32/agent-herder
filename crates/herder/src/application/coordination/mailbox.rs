@@ -203,6 +203,7 @@ fn woken_by<'a>(channel: &'a Channel, post: &Post) -> Vec<&'a str> {
         .filter(|member| {
             member.from != post.from
                 && member.session.as_deref().is_some_and(|s| !s.is_empty())
+                && !channel.refused.contains_key(&member.from)
                 && calls_for(channel, post, &member.from)
         })
         .map(|member| member.from.as_str())
