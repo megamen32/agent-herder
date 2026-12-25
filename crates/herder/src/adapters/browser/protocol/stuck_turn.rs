@@ -68,11 +68,14 @@ fn socket_cut<'a>(items: &'a [Value], chat: &str) -> Option<SocketCut<'a>> {
     let turn = &items[start..];
     let end = turn.iter().rposition(|event| mine(&event) && event["name"] == "done")?;
     let done = &turn[end]["data"];
+    let answer = done["currentMessageId"].as_str().filter(|id| !id.is_empty())?;
     if done["reason"] != "turn_complete" || done["uncertain"] == true
         || !turn[..end].iter().any(|event| mine(&event) && event["name"] == "stream_end" && event["data"]["reason"] == "aborted")
         || turn[end + 1..].iter().any(|event| mine(&event) && event["name"] == "prompt")
+        // A socket is shared by the chat: a delayed end may name an answer of an older turn.
+        || items[..start].iter().any(|event| mine(&event) && event["name"] == "answer" && event["data"]["messageId"] == answer)
         || crate::adapters::chatgpt::answer_events::confirmed(items, chat).is_some() { return None; }
-    Some(SocketCut { started: turn[0]["ts"].as_u64()?, answer: done["currentMessageId"].as_str().filter(|id| !id.is_empty())? })
+    Some(SocketCut { started: turn[0]["ts"].as_u64()?, answer })
 }
 
 /// Pure: a socket-named final answer belongs to the same prompt, not a newer turn or an older cached answer.
