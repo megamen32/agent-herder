@@ -197,6 +197,13 @@ for line in sys.stdin:
   if harness=='opencode' and not automatic:assert p['options']['start'] and p['options']['queue'] is False
   else:assert p['options']['queue'] is True and 'start' not in p['options']
   if os.environ['MODE']=='zcode_eof':sys.exit(0)
+  if os.environ['MODE'] in ('turn_failed','turn_failed_no_receipt','ordinary_error','turn_failed_conflict','turn_failed_wrong_session'):
+   mode=os.environ['MODE'];data={'admitted':True,'nonRetryable':True,'reason':'synthetic turn failed exactly'}
+   if mode=='turn_failed':data.update({'nativeInputMessageId':native_id,'inputId':'key','sessionId':session,'harness':harness})
+   if mode=='ordinary_error':data={'reason':'ordinary'}
+   if mode=='turn_failed_conflict':data.update({'notSubmitted':True})
+   if mode=='turn_failed_wrong_session':data.update({'sessionId':'wrong','nativeInputMessageId':native_id})
+   print(json.dumps({'jsonrpc':'2.0','id':r['id'],'error':{'code':-32000,'message':'remote','data':data}}),flush=True);continue
   if os.environ['MODE']=='cold_unknown':v={'ok':False,'admissionUnknown':True,'inputId':'key'}
   elif os.environ['MODE']=='runner_receipt':v={'ok':True,'admitted':True,'pending':True,'inputId':'agent-herder:auto:key'}
   elif os.environ['MODE']=='missing':v={'ok':True,'admitted':True}
@@ -419,4 +426,24 @@ fn a_create_error_without_not_submitted_proof_stays_unknown() {
         adapter.create_root_bounded("key", ""),
         Err(SubmitError::OutcomeUnknown { receipt: None, .. })
     ));
+}
+
+#[test]
+fn admitted_failed_turn_retains_receipt_and_reason_without_repeating() {
+    for harness in ["zcode", "opencode"] {
+        let mode = if harness == "opencode" { SendMode::Start } else { SendMode::Queue };
+        for fixture in ["turn_failed", "turn_failed_no_receipt", "ordinary_error", "turn_failed_conflict", "turn_failed_wrong_session", "zcode_eof"] {
+            let (f, adapter) = setup_with_policy(fixture, harness, mode, "fixture-session").unwrap();
+            let target = SessionAddress {instance: adapter.instance.clone(), native_session_id: "fixture-session".into()};
+            let result = adapter.submit_bounded(DispatchPlan {target:target.clone(), mode, expected_turn:None}, "hi", &RequestKey("key".into())).unwrap_err();
+            if matches!(fixture,"turn_failed"|"turn_failed_no_receipt") {
+                let expected = (fixture=="turn_failed").then(|| NativeReceipt {target,native_id:
+                    ReceiptReference::Message(if harness=="opencode" {"msg_ABC"} else {"native/message:β"}.into()).encode()});
+                assert_eq!(result,SubmitError::TurnFailed {receipt:expected,reason:"synthetic turn failed exactly".into()});
+            } else { assert!(matches!(result, SubmitError::OutcomeUnknown{receipt:None,..}), "{result:?}"); }
+            drop(adapter);
+            let trace=fs::read_to_string(f.0.join("trace")).unwrap();
+            assert_eq!(trace.lines().filter(|m| *m=="sendMessage").count(), 1);
+        }
+    }
 }

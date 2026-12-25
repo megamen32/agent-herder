@@ -20,7 +20,8 @@ pub(super) fn native_warning(raw: Option<&str>) -> Option<Value> {
 
 impl ScopedAuthority {
     /// Finalize and read a delivery task using the authoritative store. The
-    /// terminal status/result are persisted together and never overwritten.
+    /// terminal status/result are persisted together. A typed, provisional
+    /// admission readback may be refined only by its exact in-flight failed turn.
     /// The authenticated principal needs the exact session read grant.
     pub fn get_delivery_task(
         &self,

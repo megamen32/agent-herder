@@ -213,9 +213,7 @@ async fn dispatch(
                 Ok(admission) => {
                     Ok(json!({"outcome":"confirmed","native_id":admission.receipt.native_id}))
                 }
-                Err(error) => Ok(
-                    json!({"outcome":format_submit_error(&error),"error":error_to_string(&error)}),
-                ),
+                Err(error) => Ok(submit_error_response(&error)),
             }
         }
         "interrupt" => {
@@ -263,7 +261,19 @@ fn format_submit_error(error: &herder::domain::adapter::SubmitError) -> &'static
         herder::domain::adapter::SubmitError::DefinitelyNotSent { .. } => "definitely_not_sent",
         herder::domain::adapter::SubmitError::OutcomeUnknown { .. } => "unknown",
         herder::domain::adapter::SubmitError::BrowserOutcomeUnknown(_) => "unknown",
+        herder::domain::adapter::SubmitError::TurnFailed { .. } => "turn_failed",
     }
+}
+
+fn submit_error_response(error: &herder::domain::adapter::SubmitError) -> Value {
+    // A native, terminal turn failure is neither a failed submission nor an
+    // unknown effect. Keep the explicit admission and receipt on the CLI wire.
+    if let herder::domain::adapter::SubmitError::TurnFailed { receipt, reason } = error {
+        return json!({"ok":false,"isError":true,"outcome":"turn_failed","code":"native_turn_failed","admitted":true,
+            "nonRetryable":true,"effect":"confirmed","retry":"forbidden","reason":reason,
+            "error":reason,"native_receipt_id":receipt.as_ref().map(|r|r.native_id.as_str())});
+    }
+    json!({"outcome":format_submit_error(error),"error":error_to_string(error)})
 }
 
 fn error_to_string(error: &herder::domain::adapter::SubmitError) -> String {
@@ -318,5 +328,51 @@ impl Options {
             username,
             password,
         })
+    }
+}
+
+
+#[cfg(test)]
+mod submission_error_tests {
+    use super::*;
+    use herder::domain::adapter::{NativeReceipt, SubmitError};
+
+    #[test]
+    fn admitted_turn_failure_keeps_reason_and_receipt_and_is_never_retryable() {
+        let target=SessionAddress {instance:InstanceRef{node:herder::domain::address::NodeRef("fixture-node".into()),instance_id:"fixture-instance".into()},native_session_id:"fixture-session".into()};
+        for with_receipt in [false,true] {
+            let error=SubmitError::TurnFailed {
+                receipt:with_receipt.then(||NativeReceipt{target:target.clone(),native_id:"fixture-receipt".into()}),
+                reason:"exact fixture reason".into(),
+            };
+            assert_eq!(format_submit_error(&error),"turn_failed");
+            let body=submit_error_response(&error);
+            assert_eq!(body["outcome"],"turn_failed");
+            assert_eq!(body["ok"],false);
+            assert_eq!(body["isError"],true);
+            assert_eq!(body["code"],"native_turn_failed");
+            assert_eq!(body["admitted"],true);
+            assert_eq!(body["nonRetryable"],true);
+            assert_eq!(body["effect"],"confirmed");
+            assert_eq!(body["retry"],"forbidden");
+            assert_eq!(body["reason"],"exact fixture reason");
+            assert_eq!(body["native_receipt_id"].as_str(),with_receipt.then_some("fixture-receipt"));
+            let mut wire=Vec::new();
+            write_response(&mut wire,&json!("fixture-request"),Ok(body.clone())).unwrap();
+            let response:Value=serde_json::from_slice(&wire).unwrap();
+            assert_eq!(response["id"],"fixture-request");
+            assert_eq!(response["result"],body);
+            assert_eq!(response["result"]["isError"],true);
+        }
+    }
+
+    #[test]
+    fn older_submit_error_wire_shapes_remain_unchanged() {
+        for (error,outcome) in [
+            (SubmitError::DefinitelyNotSent{reason:"fixture denial".into()},"definitely_not_sent"),
+            (SubmitError::OutcomeUnknown{receipt:None,reason:"fixture unknown".into()},"unknown"),
+        ] {
+            assert_eq!(submit_error_response(&error),json!({"outcome":outcome,"error":format!("{error:?}")}));
+        }
     }
 }

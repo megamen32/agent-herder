@@ -22,14 +22,25 @@ pub fn receipt(found: Option<(String, Option<String>)>) -> Option<String> {
 
 /// The native user message anchored to `command` in `session`, through the pure `receipt`.
 /// The store is opened read-only and never written; an unreadable store gives no receipt.
-pub fn user_message(db: &Path, session: &str, command: &str) -> Option<String> {
+fn lookup(db: &Path, session: &str, command: &str) -> Option<(String, Option<String>)> {
     let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
-    let found = conn
-        .query_row(USER_MESSAGE, [session, command], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
-        })
-        .ok();
-    receipt(found)
+    conn.query_row(USER_MESSAGE, [session, command], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+    }).ok()
+}
+pub fn user_message(db: &Path, session: &str, command: &str) -> Option<String> {
+    receipt(lookup(db, session, command))
+}
+
+/// A correlated TurnFailed already proves admission, not successful execution.
+/// Preserve the exact submitted command's native input ID even if its turn
+/// row has a failed status. Every other outcome retains the legacy filter.
+pub fn user_message_for_outcome(db: &Path, session: &str, command: &str, outcome: &super::Outcome) -> Option<String> {
+    if matches!(outcome, super::Outcome::TurnFailed(_)) {
+        lookup(db, session, command).map(|(id, _)| id)
+    } else {
+        user_message(db, session, command)
+    }
 }
 
 #[cfg(test)]
