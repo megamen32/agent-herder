@@ -371,6 +371,7 @@ pub(super) struct GoalSet {
     /// whose result it needs or that touch the same files.
     after: Option<Vec<String>>,
     /// Shared item: S routine, M clear but real work, L hard or unclear.
+    /// Join jobs of a few minutes into one item: every worker pays for its start.
     size: Option<GoalSize>,
     /// Shared item started from `goal_list {start}`: what the worker answered.
     /// herder closes it, gives it to stronger models or returns it to its author.
