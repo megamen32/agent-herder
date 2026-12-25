@@ -4,6 +4,7 @@ use crate::adapters::chatgpt::passive::{self, ConversationSnapshot, PassiveError
 use crate::application::browser_chat_parent::BrowserMcp;
 use crate::application::completion::ParentSinkError;
 use super::pace::{self, Pace};
+use super::working_reads::{self, After};
 use super::read_deadline::{LISTING_DEADLINE, READ_DEADLINE, timed_out_text};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -73,10 +74,10 @@ pub struct Discovery {
     pub read: Vec<String>,
     /// The detail of each chat read that ran out of its wait, by chat id.
     pub details: BTreeMap<String, String>,
-    /// Chats the listing named that wait for a later tick: a sweep reads one chat at a time, and an absent
+    /// Chats the listing named that wait for a later tick: a sweep reads one idle chat, and an absent
     /// tab probed in this sweep is not waiting (its result is in `chats`).
     pub waiting: Vec<String>,
-    /// The clock when the one read of this sweep starts; None when no chat was read.
+    /// The clock when the first read of this sweep starts; None when no chat was read.
     pub read_started_ms: Option<u64>,
 }
 
@@ -100,7 +101,7 @@ pub(super) async fn within<T>(stage: &str, deadline: std::time::Duration, future
 }
 
 /// Edge: lists the tabs of the browser that the account's bezbrowser binding names, then reads each
-/// open conversation, but only the one chat `pace::pick_read` allows per tick. The browser
+/// open conversation, but only the one chat `pace::pick_read` allows per tick and the chats of open runs. The browser
 /// id is the binding's, the same id the ChatGPT adapter lists with; the profile name is not a browser id.
 pub async fn discover<C: Fn() -> u64 + Sync>(
     mcp: Arc<dyn BrowserMcp + Send + Sync>, identity: CdpTargetIdentity, account: &str, pace: &Pace, clock: &C,
@@ -136,7 +137,7 @@ pub async fn discover<C: Fn() -> u64 + Sync>(
             }
         }
     }
-    // One read per sweep: the stalest allowed chat. An absent tab (no open tab holds the chat) reached
+    // One read per sweep, the stalest allowed chat, and after it the chats of open runs (`working_reads`). An absent tab (no open tab holds the chat) reached
     // no page, so it is probed, not read: it is not stamped and the next allowed chat is tried in the
     // same sweep. A failed read (transport) of one chat is a penalty for that chat only: the next allowed
     // chat is tried in the same sweep too. A rate-limited read ends the sweep; every other chat waits for
@@ -144,7 +145,12 @@ pub async fn discover<C: Fn() -> u64 + Sync>(
     let mut probed: Vec<String> = Vec::new();
     loop {
         let read_started_ms = clock();
-        let Some(id) = pace::pick_read_skipping(&reads, pace, read_started_ms, active, &probed) else { break };
+        let first = discovery.read_started_ms;
+        let picked = match first {
+            None => pace::pick_read_skipping(&reads, pace, read_started_ms, active, &probed),
+            Some(started) => working_reads::next(&reads, pace, read_started_ms, active, &probed, discovery.read.len(), started),
+        };
+        let Some(id) = picked else { break };
         let result = match within("read", READ_DEADLINE, read_chat(mcp.clone(), identity.clone(), &browser, &id, account)).await {
             Ok(result) => result,
             Err(detail) => {
@@ -152,13 +158,14 @@ pub async fn discover<C: Fn() -> u64 + Sync>(
                 Err(PassiveError::Transport)
             }
         };
-        let absent = is_absent(&result);
-        let failed = is_failed_read(&result);
+        let after = working_reads::after(&result);
         probed.push(id.clone());
         discovery.chats.push((id.clone(), result));
-        if !absent && !failed {
+        if after != After::NotRead {
             discovery.read.push(id);
-            discovery.read_started_ms = Some(read_started_ms);
+            discovery.read_started_ms = first.or(Some(read_started_ms));
+        }
+        if after == After::Stop {
             break;
         }
     }
