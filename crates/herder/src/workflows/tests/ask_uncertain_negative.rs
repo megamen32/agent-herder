@@ -103,38 +103,55 @@ async fn persisted_host_reopen_after_accepted_ask_without_result_never_redeliver
         child: child.clone(), first: std::sync::atomic::AtomicBool::new(false),
         entered: tokio::sync::Notify::new(),
     });
-    let original = reopen_ask_host(directory.path(), provider.clone(), child.clone());
-    let run = original.start_run("ask-crash-before-ack".into(), ask_source(5000), Value::Null).unwrap();
-    tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            original.tick();
-            tokio::select! {
-                _ = provider.entered.notified() => break,
-                _ = tokio::time::sleep(Duration::from_millis(10)) => {}
-            }
-        }
-    }).await.expect("provider accepted the effect");
-    assert_eq!(child.state.lock().unwrap().sent.len(), 1);
-    let before = original.jobs.get(&run.id).unwrap().unwrap();
-    let before = before.result.unwrap()["dispatch"]["0:agent.ask"].clone();
-    assert!(before["ask_delivery_baseline"].is_object(), "baseline is saved before provider call");
-    // A fresh application reads the real persisted registry. The original task
-    // remains permanently suspended at the provider response (no post-call save).
-    drop(original);
+    // A dedicated runtime owns the original host and its spawned dispatch.
+    // Dropping just the application handle would leave that dispatch alive,
+    // retaining the legitimate registry owner lease (not a process crash).
+    let path = directory.path().to_path_buf();
+    let first_provider = provider.clone();
+    let first_child = child.clone();
+    let (id, before) = tokio::task::spawn_blocking(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (id, before, old_registry) = runtime.block_on(async {
+            let original = reopen_ask_host(&path, first_provider.clone(), first_child.clone());
+            let run = original.start_run("ask-crash-before-ack".into(), ask_source(5000), Value::Null).unwrap();
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    original.tick();
+                    tokio::select! {
+                        _ = first_provider.entered.notified() => break,
+                        _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+                    }
+                }
+            }).await.expect("provider accepted the effect");
+            assert_eq!(first_child.state.lock().unwrap().sent.len(), 1);
+            let record = original.jobs.get(&run.id).unwrap().unwrap();
+            let before = record.result.unwrap()["dispatch"]["0:agent.ask"].clone();
+            assert!(before["ask_delivery_baseline"].is_object(), "baseline is saved before provider call");
+            (run.id, before, Arc::downgrade(&original.jobs))
+        });
+        // Cancel only the synthetic host runtime. The external provider and
+        // persisted registry survive. There is no post-call save, Stop, or
+        // forced lease release; dropping all original tasks releases ownership.
+        drop(runtime);
+        assert!(old_registry.upgrade().is_none(), "the old registry and owner lease must be gone");
+        (id, before)
+    }).await.unwrap();
     let reopened = reopen_ask_host(directory.path(), provider, child.clone());
     assert!(reopened.inflight.lock().unwrap().is_empty(), "fresh host has no original task");
-    assert_eq!(before["dispatched"], true, "potential admission persisted before effect");
-    assert_eq!(before["awaiting_receipt"], true);
-    assert!(before["ask_delivery_armed"].is_object());
+    let persisted = reopened.jobs.get(&id).unwrap().unwrap().result.unwrap();
+    assert_eq!(persisted["dispatch"]["0:agent.ask"], before, "reopened exactly the stored pre-ack record");
     let done = tokio::time::timeout(Duration::from_secs(8), async {
         loop {
             reopened.tick();
             assert_eq!(child.state.lock().unwrap().sent.len(), 1, "duplicate delivery before terminal result");
-            if let Some(job) = reopened.jobs.get(&run.id).unwrap() && job.state.terminal() { break job; }
+            if let Some(job) = reopened.jobs.get(&id).unwrap() && job.state.terminal() { break job; }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }).await.unwrap_or_else(|_| panic!("reopened run stalled; sends={}, state={:?}",
-        child.state.lock().unwrap().sent.len(), reopened.jobs.get(&run.id).unwrap()));
+        child.state.lock().unwrap().sent.len(), reopened.jobs.get(&id).unwrap()));
+    assert_eq!(before["dispatched"], true, "potential admission persisted before effect");
+    assert_eq!(before["awaiting_receipt"], true);
+    assert!(before["ask_delivery_armed"].is_object());
     let state = child.state.lock().unwrap();
     assert_eq!(state.sent.len(), 1, "reopened ask re-delivered; pre-crash dispatched={}, awaiting={}",
         before["dispatched"], before["awaiting_receipt"]);
