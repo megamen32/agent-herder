@@ -78,6 +78,21 @@ impl PageConnection {
         if text.is_empty() {
             return Ok(());
         }
+        let literal = serde_json::to_string(text).map_err(|_| CdpError::Protocol)?;
+        let typed = self
+            .command(
+                "Runtime.evaluate",
+                json!({
+                    "expression": format!("({CHATGPT_LITERAL})({ticket},{literal})"),
+                    "returnByValue": true,
+                    "userGesture": false,
+                }),
+            )
+            .await?;
+        if typed.as_bool() == Some(true) {
+            return Ok(());
+        }
+        // An editor that takes no paste (a plain text box) is typed into as before.
         self.command("Input.insertText", json!({"text": text}))
             .await
             .map(|_| ())

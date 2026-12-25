@@ -42,9 +42,23 @@ def run(stack, bins, root):
     exact(own, [], "no request of ours after the click")
     diag = [line for found in home.rglob("native-diag.log") for line in found.read_text().splitlines()]
     exact([line for line in diag if "cooldown armed" in line], [], "no cooldown of the profile from our own reads")
+    arrives_as_written(rpc, world, created)
     refuse_too_long(rpc, world, created)
     second = follow_up_drawn_otherwise(rpc, world, home, created)
     return {"seconds": round(took, 1), "drawn_otherwise_seconds": second}
+
+
+def arrives_as_written(rpc, world, created):
+    """Live 25.12 (pro100): the site's editor sent `\\_\\_init\\_\\_`, `\\*.rs`, `&#x20; \\- nested` and every address twice, so the
+    model read commands and code that nobody wrote. What the site gets is what herder was given."""
+    for key, text in (
+        ("lines", "Ответь: ГОТОВ\nсм. https://a.example/b/pull/1 тут\n\n# не заголовок\n- item\n  - nested\n1. first\n\tls ~/a_b/*.rs | grep __init__\n```rust\nlet x = \"<t>\"; // C:\\\\new\n```\nend & done"),
+        ("end", "Ответь: ГОТОВ, __init__\nи *.rs\n"),
+        ("line", "Ответь: ГОТОВ, см. https://a.example/c_d и `x = a[0]` в __init__"),
+    ):
+        sent = mutate(rpc, "deliver_message", {"session_ref": created["create"]["session_ref"], "request_key": f"literal-{key}", "message": text, "mode": "start"})
+        exact(sent.get("outcome"), "confirmed", f"the text with marks is sent ({key}): {sent}")
+        exact(world.rows("send")[-1]["text"], text.strip(), f"the site gets the text as it was written ({key})")
 
 
 def follow_up_drawn_otherwise(rpc, world, home, created):

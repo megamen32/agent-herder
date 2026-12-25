@@ -78,4 +78,4 @@ jobs:
         if: steps.ts.outputs.run == 'true'
         run: |
           npx vitest run --root . --config vitest.config.ts tests/session-sidebar.test.tsx tests/session-detail-identity.test.ts
-          node --test crates/herder/assets/chatgpt-network.test.mjs crates/herder/src/adapters/chatgpt/foreign-draft-policy.test.mjs crates/herder/src/adapters/chatgpt/handoff.test.mjs
+          node --test crates/herder/assets/chatgpt-network.test.mjs crates/herder/src/adapters/chatgpt/foreign-draft-policy.test.mjs crates/herder/src/adapters/chatgpt/literal.test.mjs crates/herder/src/adapters/chatgpt/handoff.test.mjs

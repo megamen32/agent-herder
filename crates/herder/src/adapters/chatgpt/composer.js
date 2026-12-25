@@ -17,12 +17,14 @@ const baselineBlocker = (available, empty, clean, unsettled) =>
 const widget = node => node.nodeType === 1 && (node.classList?.contains('ProseMirror-widget') || node.hasAttribute?.('data-cumberbatch') || node.hasAttribute?.('inert') || (node.getAttribute?.('aria-hidden') === 'true' && node.getAttribute?.('contenteditable') === 'false')); // The page's own suggestion ("Press Tab to accept") is such a widget: never text of the draft.
 const composerText = node => node.nodeType === 3 ? (node.data ?? node.textContent ?? '') : widget(node) ? '' : node.childNodes?.length ? Array.from(node.childNodes, composerText).join('') : (node.textContent ?? '');
 const isEmpty = editor => !(typeof editor.value === 'string' ? editor.value : composerText(editor));
+// The editor ends a text that closes with a line break by one more break of its own, which is not text.
+const lastBreak = editor => editor.lastElementChild?.lastElementChild?.classList?.contains('ProseMirror-trailingBreak');
 const draft = editor => {
   if (typeof editor.value === 'string') return editor.value; const text = composerText(editor); if (!text) return '';
   const lines = Array.from(editor.childNodes || []).filter(node => !widget(node)); // CDP inserts one paragraph per line; innerText adds paragraph spacing.
   const autoLink = el => el.tagName === 'SPAN' && el.hasAttribute('data-rich-text-generated-autolink') && el.textContent && el.innerText === el.textContent && el.getAttribute('text-link-href') === el.textContent;
   const plain = p => p.tagName === 'P' && (Array.from(p.children).filter(child => !widget(child)).every(autoLink) || (!composerText(p) && p.children.length === 1 && p.children[0].tagName === 'BR'));
-  return lines.length > 1 && lines.every(plain) ? lines.map(composerText).join('\n') : editor.querySelector?.('.ProseMirror-widget,[data-cumberbatch],[inert]') ? text : editor.innerText;
+  return lines.length > 1 && lines.every(plain) ? lines.map(composerText).join('\n') : editor.querySelector?.('.ProseMirror-widget,[data-cumberbatch],[inert]') ? text : editor.innerText.replace(lastBreak(editor) ? /\n$/ : '', '');
 };
 const attachmentPreflightDecision = ({sameAttempt, outsideSend, contextValid, ready, expired}) => {
   if (sameAttempt !== true) return 'refuse';

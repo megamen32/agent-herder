@@ -11,6 +11,7 @@ const TAB_PREFIX: &str = "extension-tab-";
 const BEZBROWSER_TAB_PREFIX: &str = "bezbrowser-tab-";
 pub(crate) const BEZBROWSER_OWNER: &str = "herder-chatgpt";
 const CHATGPT_INPUT: &str = include_str!("../chatgpt/input.js");
+const CHATGPT_LITERAL: &str = include_str!("../chatgpt/literal.js");
 const LEASE_TTL: Duration = Duration::from_secs(5 * 60);
 const LEASE_RENEWAL_WINDOW: Duration = Duration::from_secs(60);
 
