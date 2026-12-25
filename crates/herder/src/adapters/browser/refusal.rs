@@ -62,6 +62,8 @@ pub enum Refusal {
     TabCapacity,
     /// The tab found is not the chat's (identity or route mismatch).
     TabIdentity,
+    /// The site answered the message with a refusal of its own (a limit, a mute): it took nothing.
+    Site,
 }
 
 impl Refusal {
@@ -111,6 +113,7 @@ impl BrowserSubmitError {
                 Click => "chatgpt_click_refused",
                 TabCapacity => "browser_tab_capacity",
                 TabIdentity => "browser_tab_identity",
+                Site => "browser_site_refused",
             }),
         }
     }

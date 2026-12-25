@@ -6,9 +6,11 @@ from pathlib import Path
 import stat
 import sys
 
-NAMES = {'chatgpt-maha', 'chatgpt-pro100', 'chatgpt-maha-srv', 'chatgpt-pro100-srv'}
+KINDS = {'chatgpt-maha': 'chatgpt', 'chatgpt-pro100': 'chatgpt', 'chatgpt-maha-srv': 'chatgpt',
+         'chatgpt-pro100-srv': 'chatgpt', 'deepseek-maha-srv': 'deepseek'}
+NAMES = set(KINDS)
 # The two runners that must always be launched; the aliases without -srv share their Chrome profiles
-# and may be dropped from the launch, after which a rollout covers only what is launched.
+# and may be dropped from the launch (as may DeepSeek), after which a rollout covers only what is launched.
 REQUIRED = {'chatgpt-maha-srv', 'chatgpt-pro100-srv'}
 
 
@@ -26,8 +28,8 @@ def plan(docs, executable):
         name = owner['instance']
         if name not in NAMES:
             continue
-        if name in seen or owner.get('kind') != 'chatgpt':
-            raise ValueError(f'duplicate or invalid ChatGPT owner: {name}')
+        if name in seen or owner.get('kind') != KINDS[name]:
+            raise ValueError(f'duplicate or invalid browser owner: {name}')
         seen.add(name)
         owner['executable'] = str(executable)
         changes[path] = json.dumps(profile, separators=(',', ':'), ensure_ascii=False).encode()
@@ -80,10 +82,10 @@ def children(parent, digest):
         proc = Path('/proc') / pid
         try:
             args = (proc / 'cmdline').read_bytes().split(b'\0')
-            if b'--instance' not in args or args[1:3] != [b'--harness', b'chatgpt']:
+            if b'--instance' not in args or args[1:2] != [b'--harness']:
                 continue
             name = os.fsdecode(args[args.index(b'--instance') + 1])
-            if name in NAMES:
+            if KINDS.get(name) == os.fsdecode(args[2]):
                 exe = proc / 'exe'
                 observed = str(exe.readlink()), digest(exe)
                 if (proc / 'stat').read_text().rsplit(')', 1)[1].split()[1] == str(parent):

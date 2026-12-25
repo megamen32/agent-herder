@@ -21,14 +21,17 @@ import { createServer as net } from "node:net";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { servePlugins } from "./plugins.mjs";
+import * as deepseek from "./deepseek.mjs";
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright-core");
 const dir = process.argv[2];            // state directory
+const other = process.env.SITE === "deepseek" ? deepseek : null; // the site of the world: chatgpt.com, or this one
+const HOST = other?.HOST ?? "chatgpt.com";
 const MODE = process.env.BRIDGE ?? "0.8.4"; // or 0.8.3: a claim always makes a new lease; no lease = events lost
 const BROWSER_ID = process.env.BROWSER_ID;
 const flag = name => existsSync(join(dir, name));
 const log = (kind, data) => appendFileSync(join(dir, "world.jsonl"), JSON.stringify({ t: Date.now(), kind, ...data }) + "\n");
 const account = "acct-fixture", user = "user-fixture";
-const scope = createHash("sha256").update(account).digest("hex");
+const scope = createHash("sha256").update(other?.ACCOUNT ?? account).digest("hex");
 const chats = new Map(); // id -> rows
 let sends = 0;
 
@@ -149,6 +152,7 @@ const requests = {};
 // A reply Chrome refuses (it repeats a dropped connection by itself).
 const BROKEN = "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n";
 async function serve(q, s) {
+  if (other) return other.serve(q, s, { flag, log });
   if (await servePlugins(q, s, { account, user, log })) return;
   const { pathname: p } = new URL(q.url, "https://chatgpt.com"); requests[p.replace(/[0-9a-f-]{36}/, ":id")] = (requests[p.replace(/[0-9a-f-]{36}/, ":id")] ?? 0) + 1;
   const json = (b, c = 200) => s.writeHead(c, { "content-type": "application/json", "cache-control": "no-store" }).end(JSON.stringify(b));
@@ -195,11 +199,11 @@ async function serve(q, s) {
 
 // ---- https + Chrome
 const tlsDir = mkdtempSync(join(dir, "tls-")); const key = join(tlsDir, "key.pem");
-const cert = execFileSync("openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", key, "-days", "1", "-subj", "/CN=chatgpt.com", "-addext", "subjectAltName=DNS:chatgpt.com,DNS:login.fixture"], { stdio: ["ignore", "pipe", "ignore"] });
+const cert = execFileSync("openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", key, "-days", "1", "-subj", "/CN=" + HOST, "-addext", `subjectAltName=DNS:${HOST},DNS:login.fixture`], { stdio: ["ignore", "pipe", "ignore"] });
 const web = https({ cert, key: readFileSync(key) }, (q, s) => serve(q, s).catch(e => { log("serve-error", { e: String(e.stack) }); try { s.writeHead(500).end(); } catch {} }));
 await new Promise(r => web.listen(0, "127.0.0.1", r));
 const spki = createHash("sha256").update(new X509Certificate(cert).publicKey.export({ type: "spki", format: "der" })).digest("base64");
-const browser = await chromium.launch({ executablePath: process.env.HERDER_FIXTURE_CHROMIUM || undefined, channel: process.env.HERDER_FIXTURE_CHROMIUM ? undefined : "chromium", headless: true, args: ["--no-sandbox", "--disable-auto-reload", "--no-proxy-server", "--host-resolver-rules=MAP chatgpt.com:443 127.0.0.1:" + web.address().port + ", MAP login.fixture:443 127.0.0.1:" + web.address().port + ", MAP * ~NOTFOUND", "--ignore-certificate-errors-spki-list=" + spki] });
+const browser = await chromium.launch({ executablePath: process.env.HERDER_FIXTURE_CHROMIUM || undefined, channel: process.env.HERDER_FIXTURE_CHROMIUM ? undefined : "chromium", headless: true, args: ["--no-sandbox", "--disable-auto-reload", "--no-proxy-server", "--host-resolver-rules=MAP " + HOST + ":443 127.0.0.1:" + web.address().port + ", MAP login.fixture:443 127.0.0.1:" + web.address().port + ", MAP * ~NOTFOUND", "--ignore-certificate-errors-spki-list=" + spki] });
 const context = await browser.newContext();
 // ---- the bridge
 const tabs = new Map(); // tabId -> {page, cdp, lease, fence}
@@ -253,7 +257,7 @@ async function call(name, a, client) {
     // 0.8.6: a scope may name the lease, the tab, or both (the lease then only confirms the right; the tab is kept).
     const t = a.scope?.tabId !== undefined ? tabs.get(a.scope.tabId) : [...tabs.values()].find(t => live(t)?.leaseId === a.scope?.leaseId);
     if (!t || Object.keys(a.scope ?? {}).length < 1 || (a.scope.leaseId !== undefined && live(t)?.leaseId !== a.scope.leaseId)) return bad("INVALID_SCOPE");
-    const src = `(()=>{const bezbrowser={emit:(name,data)=>globalThis.__bzEmit?.(JSON.stringify({script:${JSON.stringify(a.name)},name,data}))};if(location.origin!=="https://chatgpt.com")return;${a.code}\n})()`;
+    const src = `(()=>{const bezbrowser={emit:(name,data)=>globalThis.__bzEmit?.(JSON.stringify({script:${JSON.stringify(a.name)},name,data}))};if(location.origin!=="https://${HOST}")return;${a.code}\n})()`;
     const old = t.inject.get(a.name); if (old) await t.cdp.send("Page.removeScriptToEvaluateOnNewDocument", { identifier: old });
     t.inject.set(a.name, (await t.cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: src })).identifier);
     scripts.set(a.name, { name: a.name, code: a.code, scope: { browserId: BROWSER_ID, tabId: t.id, ...(a.scope.leaseId && a.scope.tabId === undefined ? { leaseId: a.scope.leaseId } : {}) }, updatedAt: Date.now() });
@@ -310,12 +314,12 @@ createInterface({ input: process.stdin }).on("line", async l => { const m = JSON
   if (m.lease_over) { const own = scripts.get(`herder-chatgpt-network-${m.lease_over}`); own.scope.leaseId = "over"; tabs.get(m.lease_over).lease = null; return console.log("true"); }
   if (m.close_chat) { const own = [...tabs.values()].filter(t => t.page.url().endsWith("/c/" + m.close_chat)); for (const t of own) await t.page.close(); return console.log(own.length); }
   if (m.only) { for (const t of [...tabs.values()]) if (!m.only.some(id => t.page.url().endsWith("/c/" + id))) await t.page.close(); return console.log("true"); }
-  if (m.fill) { while (tabs.size < m.fill) { const t = await addTab(await context.newPage()); await t.page.goto("https://chatgpt.com/c/" + randomUUID()); } return console.log(tabs.size); }
+  if (m.fill) { while (tabs.size < m.fill) { const t = await addTab(await context.newPage()); await t.page.goto("https://${HOST}/c/" + randomUUID()); } return console.log(tabs.size); }
   if (m.close) { await tabs.get(m.close).page.close(); return console.log("true"); }
   const t = tabs.get(m.tab); console.log(JSON.stringify((await t.page.evaluate(m.js).catch(e => String(e))) ?? null)); });
 const sock = join(dir, "bridge.sock"); rmSync(sock, { force: true });
 await new Promise(r => bridge.listen(sock, r));
-const home = await addTab(await context.newPage()); await home.page.goto("https://chatgpt.com/");
+const home = await addTab(await context.newPage()); await home.page.goto(`https://${HOST}/`);
 console.log(JSON.stringify({ ready: true, scope, sock }));
 const stop = async () => { await browser.close().catch(() => {}); process.exit(0); };
 process.on("SIGTERM", stop); process.on("SIGINT", stop);
