@@ -20,13 +20,12 @@ use axum::{
 };
 use std::path::PathBuf;
 
-use herder::application::scoped_stop::mcp_task_server::ScopedTaskServer;
-use std::sync::Arc;
+use herder_http::primary::Primary;
 
 pub fn routes(
     home: PathBuf,
     host: String,
-    server: Arc<ScopedTaskServer>,
+    server: Primary,
     harness: String,
 ) -> Router {
     let indexing_path = std::env::var_os("AGENT_HERDER_INDEXING_SETTINGS")

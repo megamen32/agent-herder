@@ -9,6 +9,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
+use crate::primary::Primary;
 use herder::{
     application::{
         coordination::{
@@ -257,7 +258,7 @@ impl Owner {
 
 /// The servers a wake-up can go through: a session answers only to its owner.
 pub struct Owners {
-    primary: Arc<ScopedTaskServer>,
+    primary: Primary,
     /// (node, instance, harness) of this process's own owner.
     own: (String, String, String),
     readers: Readers,
@@ -267,7 +268,7 @@ impl Owners {
     /// `readers` gives (node, instance, harness, server) of every owner as it is
     /// now; the only owner of a single profile is `primary` alone.
     pub fn new(
-        (node, id, harness, primary): (&str, &str, &str, Arc<ScopedTaskServer>),
+        (node, id, harness, primary): (&str, &str, &str, Primary),
         readers: Readers,
     ) -> Self {
         Self {
@@ -282,7 +283,7 @@ impl Owners {
         let mut all: Vec<Owner> = (self.readers)().iter().map(reader_owner).collect();
         if all.is_empty() {
             let (node, id, harness) = &self.own;
-            let single = (node.clone(), id.clone(), harness.clone(), (*self.primary).clone());
+            let single = (node.clone(), id.clone(), harness.clone(), (*self.primary.now()).clone());
             all.push(reader_owner(&single));
         }
         all
@@ -294,8 +295,7 @@ impl Owners {
         let all = self.all();
         let known = all.iter().map(|o| o.server.knows_session(&o.instance, session));
         unique(known)
-            .map_or(&self.primary, |i| &all[i].server)
-            .clone()
+            .map_or_else(|| self.primary.now(), |i| all[i].server.clone())
     }
 
     /// Herder's reference for an address in a topic: asks the owners in the

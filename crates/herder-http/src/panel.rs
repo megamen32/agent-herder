@@ -29,7 +29,8 @@ use axum::{
     response::Response,
     routing::{get, post},
 };
-use herder::{application::scoped_stop::mcp_task_server::ScopedTaskServer, mcp::catalog};
+use herder::{mcp::catalog};
+use herder_http::primary::Primary;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -37,7 +38,7 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub struct Panel {
     pub sources: Sources,
-    pub server: Arc<ScopedTaskServer>,
+    pub server: Primary,
     pub harness: String,
     pub host: String,
 }
@@ -153,7 +154,7 @@ impl Panel {
             })
             .ok_or_else(|| error(StatusCode::CONFLICT, "unverified owner"))?;
         let panel = Self {
-            server: source.server.clone(),
+            server: source.server.clone().into(),
             host: source.host.clone(),
             harness: source.harness.clone(),
             sources: self.sources.clone(),
@@ -278,7 +279,7 @@ async fn models(
             .ok_or_else(|| error(StatusCode::NOT_FOUND, "unknown harness"))?;
         let source = &sources[index];
         Panel {
-            server: source.server.clone(),
+            server: source.server.clone().into(),
             host: source.host.clone(),
             harness: source.harness.clone(),
             sources: panel.sources.clone(),

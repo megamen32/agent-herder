@@ -1,4 +1,5 @@
 use super::*;
+use herder::application::scoped_stop::mcp_task_server::ScopedTaskServer;
 use herder::{
     application::scoped_stop::ScopedAuthority,
     auth::identity::{Caller, ConnectionIdentity, PrincipalId, VerifiedPrincipal},
@@ -80,7 +81,7 @@ async fn panel_list_does_not_exhaust_node_for_unrelated_reads() {
     let ordinary = make_server();
     let panel = Panel {
         sources: crate::panel::fixed_sources(sources),
-        server: ordinary,
+        server: ordinary.into(),
         harness: "codex".into(),
         host: "node".into(),
     };

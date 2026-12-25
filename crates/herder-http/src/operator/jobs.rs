@@ -6,13 +6,13 @@ use axum::{
     routing::{get, post},
 };
 use herder::application::scoped_stop::migration_quarantine::digest;
+use herder_http::primary::Primary;
 use herder::{
-    application::{automation_jobs::JobRecord, scoped_stop::mcp_task_server::ScopedTaskServer},
+    application::automation_jobs::JobRecord,
     mcp::catalog,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::sync::Arc;
 use std::{collections::HashMap, fs, io, path::PathBuf};
 
 type Failure = (StatusCode, Json<Value>);
@@ -20,7 +20,7 @@ type Reply = Result<Json<Value>, Failure>;
 
 #[derive(Clone)]
 struct Registry {
-    server: Arc<ScopedTaskServer>,
+    server: Primary,
     path: PathBuf,
     host: String,
 }
@@ -333,7 +333,7 @@ async fn cancel(
     Ok(Json(json!({"job":job})))
 }
 
-pub(super) fn routes(home: PathBuf, host: String, server: Arc<ScopedTaskServer>) -> Router {
+pub(super) fn routes(home: PathBuf, host: String, server: Primary) -> Router {
     let path = std::env::var_os("AGENT_HERDER_JOBS_PATH")
         .filter(|p| !p.is_empty())
         .map(PathBuf::from)

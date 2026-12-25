@@ -1,12 +1,12 @@
 //! The owner's inbound side of meshd.
 use futures_util::{future::join_all, FutureExt};
+use herder_http::primary::Primary;
 use herder::{
     application::{
         fleet::meshd::{
             fanout::{self, Route},
             fit, service, wire,
         },
-        scoped_stop::mcp_task_server::ScopedTaskServer,
     },
     domain::address::{InstanceRef, NodeRef},
 };
@@ -56,7 +56,7 @@ fn owners_of(readers: &[crate::preflight::Reader]) -> Vec<Owner> {
             Owner {
                 node: node.clone(),
                 instance: id.clone(),
-                call: panel(server.clone()),
+                call: panel(server.clone().into()),
                 knows: Arc::new(move |session| server.knows_session(&instance, session)),
             }
         })
@@ -127,7 +127,7 @@ fn compose(
 
 /// Makes this owner reachable by its meshd roster key: meshd maps
 /// `[services] herder = <socket>` to `AGENT_HERDER_MESHD_SERVICE_SOCKET`.
-pub(crate) fn serve(native: Arc<ScopedTaskServer>, readers: crate::preflight::Readers) {
+pub(crate) fn serve(native: Primary, readers: crate::preflight::Readers) {
     let Some(path) = std::env::var_os("AGENT_HERDER_MESHD_SERVICE_SOCKET").map(PathBuf::from)
     else {
         return;
@@ -152,7 +152,7 @@ pub(crate) fn serve(native: Arc<ScopedTaskServer>, readers: crate::preflight::Re
     tokio::spawn(service::serve(listener, allowed, dispatch));
 }
 
-fn panel(native: Arc<ScopedTaskServer>) -> service::Dispatch {
+fn panel(native: Primary) -> service::Dispatch {
     Arc::new(move |tool, args| {
         let native = native.clone();
         Box::pin(async move {

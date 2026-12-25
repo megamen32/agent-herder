@@ -98,6 +98,10 @@ fn write_list(root: &Path, profiles: &[&PathBuf]) -> PathBuf {
 }
 
 fn spawn(root: &Path, profiles: &[&PathBuf], list: &Path, sso: &str) -> Herder {
+    spawn_with(root, profiles, list, sso, &[])
+}
+
+fn spawn_with(root: &Path, profiles: &[&PathBuf], list: &Path, sso: &str, extra: &[&str]) -> Herder {
     let log = fs::File::create(root.join("herder.log")).unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_herder-http"));
     command
@@ -111,7 +115,7 @@ fn spawn(root: &Path, profiles: &[&PathBuf], list: &Path, sso: &str) -> Herder {
     for profile in profiles {
         command.arg("--trusted-owner-profile").arg(profile);
     }
-    command.arg("--owner-profile-list").arg(list);
+    command.arg("--owner-profile-list").arg(list).args(extra);
     let child = command.stdout(Stdio::null()).stderr(log).spawn().unwrap();
     let mut herder = Herder { child, base: String::new() };
     let started = Instant::now();
@@ -322,4 +326,48 @@ async fn runners_change_without_a_restart() {
     let seen = runners(&base).await;
     assert!(seen.contains(&("c".into(), v1.0.display().to_string())), "{seen:?}");
     assert!(seen.contains(&("a".into(), v2b.0.display().to_string())), "{seen:?}");
+}
+
+/// The only adapter is down at start and comes up later. Everything that answers for the process
+/// must follow it, and the session pages ask for the owner although there is one adapter so far.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_only_adapter_comes_up_later_and_serves_every_route() {
+    let dir = tempfile::Builder::new()
+        .prefix("adapter-refresh-sole-")
+        .tempdir_in(std::env::var_os("HOME").unwrap())
+        .unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let (db, gate) = seed(&root);
+    let broken = runner(&root, "broken", Some("import sys\nsys.exit(4)\n"));
+    let d = profile(&root, &db, &gate, "d", "d", "node-d", &broken);
+    fs::create_dir_all(root.join("pids")).unwrap();
+    let list = write_list(&root, &[&d]);
+    let config = root.join("auth.json");
+    private(&config, r#"{"mode":"none"}"#);
+    let sso_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sso = format!("http://{}/check", sso_listener.local_addr().unwrap());
+    let check = |headers: axum::http::HeaderMap| async move {
+        let status = if headers.contains_key("cookie") { StatusCode::NO_CONTENT } else { StatusCode::UNAUTHORIZED };
+        (status, [("X-GPTAdmin-User", "owner")])
+    };
+    tokio::spawn(async move { axum::serve(sso_listener, Router::new().fallback(check)).await });
+    let herder = spawn_with(&root, &[&d], &list, &sso, &["--auth-config", config.to_str().unwrap()]);
+    wait_for(&root, "d failed", || row(&root, "d").filter(|r| r["state"] == "failed"));
+
+    let client = reqwest::Client::new();
+    let anonymous = client.get(format!("{}/api/sessions", herder.base)).send().await.unwrap();
+    assert_eq!(anonymous.status(), 401, "sessions are open to anyone");
+
+    fs::copy(FIXTURE, root.join("runner-broken.py")).unwrap();
+    write_list(&root, &[&d]);
+    wait_for(&root, "d current", || is_current(&root, "d", &broken.0).then_some(()));
+    let fleet = client
+        .get(format!("{}/api/fleet/sessions", herder.base))
+        .header(reqwest::header::COOKIE, "owner=test")
+        .send()
+        .await
+        .unwrap();
+    let status = fleet.status();
+    let body = fleet.text().await.unwrap();
+    assert!(status.is_success() && body.contains("http-session"), "fleet listing still asks the old owner: {status} {body}");
 }

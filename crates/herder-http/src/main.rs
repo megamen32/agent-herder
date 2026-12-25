@@ -260,7 +260,7 @@ async fn run(ownership: &mut production::Ownership) -> Result<(), Box<dyn std::e
             owner,
             accepts_opencode_caller,
             move || handler.clone(),
-            server,
+            server.into(),
             no_readers,
             ownership,
             oauth.clone(),
@@ -272,7 +272,8 @@ async fn run(ownership: &mut production::Ownership) -> Result<(), Box<dyn std::e
     if let Some(options) = watch {
         local_owner::owner_refresh::run::start(live.clone(), options);
     }
-    let server = live.primary();
+    let current = live.clone();
+    let server = herder_http::primary::Primary::live(move || current.primary());
     let readers = preflight::live_readers(live.clone());
     let handler = live.clone();
     serve_http(
@@ -291,6 +292,28 @@ async fn run(ownership: &mut production::Ownership) -> Result<(), Box<dyn std::e
         oauth,
     )
     .await
+}
+
+/// Pure: whether the session pages ask for the owner's sign-in. A single fixed profile has no
+/// readers. A process that reads its owners anew may get a second one at any time, so it asks
+/// from the start, even with one owner.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn guards_sessions(auth_mode: &str, readers: usize) -> bool {
+    auth_mode == "oauth" || (auth_mode == "none" && readers > 0)
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[test]
+fn session_pages_are_guarded_wherever_owners_may_join() {
+    for (mode, readers, want) in [
+        ("oauth", 0, true),
+        ("none", 0, false),
+        ("none", 1, true),
+        ("none", 2, true),
+        ("oidc", 2, false),
+    ] {
+        assert_eq!(guards_sessions(mode, readers), want, "{mode} {readers}");
+    }
 }
 
 #[cfg(unix)]
@@ -319,7 +342,7 @@ async fn serve_http<S: ServerHandler + 'static>(
     owner: herder::local_owner::scoped_profile::OwnerProfile,
     accepts_opencode_caller: bool,
     make_handler: impl Fn() -> S + Send + Sync + 'static,
-    server: Arc<herder::application::scoped_stop::mcp_task_server::ScopedTaskServer>,
+    server: herder_http::primary::Primary,
     readers: preflight::Readers,
     ownership: &mut production::Ownership,
     oauth: Arc<oauth::OAuthService>,
@@ -392,10 +415,10 @@ async fn serve_http<S: ServerHandler + 'static>(
     let wake_owners = herder_http::mailbox::Owners::new((&node, &fleet.profile, &harness, server.clone()), readers.clone());
     let sources = preflight::live_sources(
         readers.clone(),
-        panel::Source::new(&fleet.profile, &node, &harness, server.clone()),
+        panel::Source::new(&fleet.profile, &node, &harness, server.now()),
     );
     let production = ownership.bind(&fleet.peers[0], &readers()).await?;
-    let guard_sessions = auth_mode == "oauth" || (auth_mode == "none" && readers().len() > 1);
+    let guard_sessions = guards_sessions(auth_mode, readers().len());
     let mut routes = Router::new()
         .nest_service("/mcp", service)
         .merge(preflight::routes(fleet.clone(), readers, production))

@@ -266,3 +266,8 @@ TS-адаптер `ZcodeAdapter` и раннер `src/ahap-zcode-runner.ts` уд
 - [ ] Banked Codex resets of the ChatGPT accounts that are signed in only in the browser (maha, pro100).
 - [ ] OpenCodex access tokens are read as stored; an expired one is reported as a dead sign-in although OpenCodex could renew it.
 - [ ] MiniMax: renew the MiniMax Code token without a person, and check the answers on a live card.
+
+# Обновление адаптеров без перезапуска (2026-12-25)
+- [ ] `deploy/fleet/adapter_refresh.py` и `owner_list.py` написаны на Python рядом с `rollout-rust-http.py`, потому что делят с ним код. По AGENTS.md новый код должен быть на Rust: перенести вместе со скриптами выката.
+- [ ] Автопилот (`workflows/autopilot/bezbrowser.rs`) берёт профили только из аргументов запуска: новый аккаунт ChatGPT, подключённый через список, он увидит после перезапуска.
+- [ ] Заголовок `x-opencode-session` принимается, только если OpenCode был среди профилей при запуске.

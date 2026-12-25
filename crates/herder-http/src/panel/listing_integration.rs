@@ -1,4 +1,5 @@
 use super::*;
+use herder::application::scoped_stop::mcp_task_server::ScopedTaskServer;
 use herder::{
     application::scoped_stop::ScopedAuthority,
     auth::identity::{Caller, ConnectionIdentity, PrincipalId, VerifiedPrincipal},
@@ -67,7 +68,7 @@ async fn both_handlers_keep_the_healthy_owner_while_primary_is_held() {
             Source::new("slow", "node", "codex", primary.clone()),
             Source::new("fast", "node", "opencode", server(None)),
         ]),
-        server: primary,
+        server: primary.into(),
         harness: "codex".into(),
         host: "node".into(),
     };
@@ -148,7 +149,7 @@ async fn a_source_that_stalls_after_a_good_read_keeps_its_rows_for_every_harness
             )
             .with_cache_on_failure(false),
         ]),
-        server: codex,
+        server: codex.into(),
         harness: "codex".into(),
         host: "node".into(),
     };
@@ -206,7 +207,7 @@ async fn a_partial_page_is_kept_when_the_next_read_stalls() {
     ));
     let panel = Panel {
         sources: crate::panel::fixed_sources(vec![Source::new("opencode-1", "node", "opencode", server.clone())]),
-        server,
+        server: server.into(),
         harness: "opencode".into(),
         host: "node".into(),
     };
