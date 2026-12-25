@@ -71,14 +71,19 @@ fn observed(before: Neighbour, age: Duration, read: Result<Neighbour, &'static s
 }
 
 impl Neighbour {
-    /// Harness of the instance that owns a compact session row.
+    /// The instance that owns a session row; a row of the only instance needs no name.
+    pub fn instance<'a>(&'a self, row: &'a Value) -> Option<&'a str> {
+        let named = row.pointer("/address/instance/instance_id").or_else(|| row.get("instance_ref"));
+        match (named, self.instances.as_slice()) {
+            (Some(id), _) => id.as_str(),
+            (None, [only]) => only["instance_ref"].as_str(),
+            _ => None,
+        }
+    }
+
     pub fn harness(&self, row: &Value) -> Option<&str> {
-        let instance = row.pointer("/address/instance/instance_id").or_else(|| row.get("instance_ref"));
-        let mut owners = self.instances.iter().filter(|i| match instance {
-            Some(id) => i["instance_ref"] == *id,
-            None => self.instances.len() == 1,
-        });
-        owners.next()?["harness"].as_str()
+        let id = self.instance(row)?;
+        self.instances.iter().find(|instance| instance["instance_ref"] == id)?["harness"].as_str()
     }
 }
 
@@ -100,6 +105,13 @@ impl Neighbours {
 
     pub fn call(&self, key: &str, tool: &'static str, args: Value) -> Reply {
         (self.call)(key.to_owned(), tool, args)
+    }
+
+    /// Makes a session created there addressable before the next listing names it.
+    pub fn created(&self, key: &str, session: &str) {
+        if let Some(entry) = self.state().get_mut(key) {
+            entry.seen.sessions.push(json!({"session_ref":session}));
+        }
     }
 
     async fn read(&self, key: &str) -> Result<Neighbour, &'static str> {
