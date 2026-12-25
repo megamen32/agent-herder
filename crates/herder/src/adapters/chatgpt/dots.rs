@@ -397,6 +397,19 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_room_pages_keep_native_ids_once_in_oldest_first_order() {
+        // Two adjacent older/newer pages overlap at the boundary. The public
+        // projection must not present that native room message twice.
+        let older = vec![item("m1","person","first"), item("m2","dot","second"), item("m3","person","boundary")];
+        let newer = vec![item("m3","person","boundary"), item("m4","dot","last")];
+        let page = json!({"items":older.into_iter().chain(newer).collect::<Vec<_>>(),
+            "prev_cursor":null,"next_cursor":null});
+        let rows = messages(&page,"person");
+        let ids: Vec<_> = rows.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(ids,["m1","m2","m3","m4"],"overlap must not duplicate native message IDs");
+    }
+
+    #[test]
     fn table_room_messages_become_a_transcript_by_author() {
         let page = json!({"items": [
             item("m1", "person", "hello"),
