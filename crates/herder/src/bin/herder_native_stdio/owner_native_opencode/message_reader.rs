@@ -59,10 +59,24 @@ impl ScopedMessageReader for MessageReader {
     }
 }
 
+/// Pure: complete means that no older page is left.
 fn page(messages: OpenCodeSessionMessages) -> serde_json::Value {
     json!({
         "messages": messages.messages,
         "next_cursor": messages.next,
         "complete": messages.next.is_none(),
     })
+}
+
+#[test]
+fn a_page_is_complete_without_a_next_one() {
+    for (next, complete) in [(None, true), (Some("older"), false)] {
+        let read = page(OpenCodeSessionMessages {
+            session_id: "ses_fixture".into(),
+            messages: Vec::new(),
+            previous: None,
+            next: next.map(str::to_owned),
+        });
+        assert_eq!(read, json!({"messages":[],"next_cursor":next,"complete":complete}));
+    }
 }
