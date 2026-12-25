@@ -256,6 +256,57 @@ mod tests {
     }
 
     #[test]
+    fn malformed_nontext_page_cannot_be_confused_with_a_complete_history() {
+        let room=binding();
+        let first=page(&[5,6],Some("a"));
+        let malformed=json!({"room_id":ROOM,"items":[{}],"prev_cursor":null,"next_cursor":null});
+        let mut history=RoomHistory::start(room.clone(),&first,20).unwrap();
+        assert_eq!(history.accept_older("a",&room,&malformed),Err(HistoryError::MalformedPage));
+        assert_eq!(history.older_cursor(),None);
+        let result=history.finish().unwrap();
+        assert_eq!(ids(&result),["m5","m6"]);
+        assert!(result.omitted);
+
+        let genuine_nontext=json!({"room_id":ROOM,"items":[
+            {"id":"deleted","deleted_at":"2026-12-20T10:02:00Z","content":{}},
+            {"id":"attachment","account_user_id":"dot","created_at":"2026-12-20T10:03:00Z",
+             "content":{"attachments":[{"id":"fixture-file"}]}}
+        ],"prev_cursor":null,"next_cursor":null});
+        let mut history=RoomHistory::start(room.clone(),&first,20).unwrap();
+        history.accept_older("a",&room,&genuine_nontext).unwrap();
+        let result=history.finish().unwrap();
+        assert_eq!(ids(&result),["m5","m6"]);
+        assert!(!result.omitted);
+    }
+
+    #[test]
+    fn overlap_cannot_collapse_different_native_assistant_authors() {
+        let room=binding();
+        let first=page(&[4,5,6],Some("a"));
+        let mut older=page(&[2,3,4],None);
+        older["items"][2]["account_user_id"]=json!("another-assistant");
+        let mut history=RoomHistory::start(room.clone(),&first,20).unwrap();
+        assert_eq!(history.accept_older("a",&room,&older),Err(HistoryError::ConflictingOverlap));
+        let result=history.finish().unwrap();
+        assert_eq!(ids(&result),["m4","m5","m6"]);
+        assert!(result.omitted);
+    }
+
+    #[test]
+    fn overlap_cannot_collapse_distinct_native_submillisecond_times() {
+        let room=binding();
+        let mut first=page(&[5,6],Some("a"));
+        first["items"][0]["created_at"]=json!("2026-12-20T10:05:00.000001Z");
+        let mut older=page(&[3,4,5],None);
+        older["items"][2]["created_at"]=json!("2026-12-20T10:05:00.000002Z");
+        let mut history=RoomHistory::start(room.clone(),&first,20).unwrap();
+        assert_eq!(history.accept_older("a",&room,&older),Err(HistoryError::ConflictingOverlap));
+        let result=history.finish().unwrap();
+        assert_eq!(ids(&result),["m5","m6"]);
+        assert!(result.omitted);
+    }
+
+    #[test]
     fn malformed_foreign_and_conflicting_older_pages_do_not_replace_the_suffix() {
         let room=binding();
         assert!(RoomBinding::from_tbo(TBO,&json!({"id":"foreign","messaging_room_id":ROOM,"owner_account_user_id":"person"})).is_none());
