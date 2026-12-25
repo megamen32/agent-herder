@@ -559,7 +559,7 @@ async fn ask_recovers_unique_post_baseline_wire_prompt_without_resending() {
     application.attach_reads(child.clone());
     let run = application.start_run(
         "ask-uncertain-message".into(),
-        format!("async function main() {{ return await ask('continue', {{session:'{SESSION}', schema:{}, maxMs:5000, retries:2}}); }}", schema()),
+        format!("async function main() {{ return await ask('continue', {{session:'{SESSION}', harness:'chatgpt', schema:{}, maxMs:5000, retries:2}}); }}", schema()),
         Value::Null,
     ).unwrap();
     let done = terminal_with_ticks(&application, &run.id).await;
