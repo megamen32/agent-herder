@@ -6,7 +6,7 @@ use super::*;
 use crate::adapters::chatgpt::{dot_tasks, dots};
 use std::{collections::HashMap, sync::Mutex};
 
-/// A Dot whose tasks were listed is looked at again after this; one that could not be looked at, sooner.
+/// A Dot is looked at again after this; one whose tab was busy, sooner.
 const LOOK_AGAIN_MS: u64 = 30 * 60_000;
 const LOOK_RETRY_MS: u64 = 3 * 60_000;
 
@@ -47,7 +47,8 @@ fn now_ms() -> u64 {
     chrono::Utc::now().timestamp_millis().max(0) as u64
 }
 
-/// Look at the tasks of the Dots that are due, behind the answer of a listing: only in a tab that already shows the Dot.
+/// Look at the tasks of the Dots that are due, behind the answer of a listing: in the tab that shows the Dot, or in the one
+/// tab that reads use. One look per account in `LOOK_AGAIN_MS`, however many tasks there are.
 pub(super) fn look_behind(config: &Config, chats: &Chats) {
     if config.provider != Provider::ChatGpt || config.bezbrowser.is_none() {
         return;
@@ -64,22 +65,40 @@ pub(super) fn look_behind(config: &Config, chats: &Chats) {
         for dot in dots {
             let found = look(&config, &dot).await;
             crate::adapters::chatgpt::diag_emit(&format!("chatgpt dot tasks looked at: {}", found.map_or_else(|why| format!("no ({why})"), |count| count.to_string())));
-            if found.is_ok() {
+            if found != Err(BUSY) {
                 schedule(&dot, now_ms() + LOOK_AGAIN_MS);
             }
         }
     });
 }
 
+const BUSY: &str = "tab_busy";
+
 async fn look(config: &Config, dot: &str) -> Result<usize, &'static str> {
-    let mut page = completed::mounted_page(config, dot).await.map_err(|_| "tab_busy")?.ok_or("no_tab")?;
-    let answer = match &mut page {
-        Page::ChatGpt(reader) => reader.dot_task_list(dot).await,
-        _ => Ok(None),
+    let answer = match completed::mounted_page(config, dot).await.map_err(|_| BUSY)? {
+        Some(mut page) => {
+            let answer = tasks_on(&mut page, dot).await;
+            page.release().await;
+            answer
+        }
+        None => {
+            let shown = dot.to_owned();
+            completed::with_opened_tab(config, dot, "tasks", move |page| Box::pin(async move { tasks_on(page, &shown).await })).await
+        }
     };
-    page.release().await;
-    let answer = answer.map_err(|_| "page_failed")?.ok_or("no_panel")?;
-    Ok(seen_chats::take_in_tasks(config, dot, &answer))
+    match answer {
+        Ok(answer) => Ok(seen_chats::take_in_tasks(config, dot, &answer)),
+        // Another read had the turn.
+        Err(RpcError::Paused(..)) => Err(BUSY),
+        Err(_) => Err("page_failed"),
+    }
+}
+
+async fn tasks_on(page: &mut Page, dot: &str) -> Result<Value, RpcError> {
+    match page {
+        Page::ChatGpt(reader) => reader.dot_task_list(dot).await?.ok_or(RpcError::Unavailable),
+        _ => Err(RpcError::Unsupported),
+    }
 }
 
 impl Sessions {
