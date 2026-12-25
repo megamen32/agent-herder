@@ -83,6 +83,7 @@ impl AhapClient {
                 if let Err(cause) = result {
                     state.poison();
                     if retry_after(&cause, state.transport_closed, state.write_restart_safe, attempted, self.owner_managed, method) { continue; }
+                    crate::application::log_queue::line(format!("ahap: runner given up instance={} stage=init reason={}", self.instance_id, startup_reason(&cause)));
                     return Err(AhapError::Initialization { phase: "init", cause: Box::new(cause) });
                 }
                 state.init_pending = false;

@@ -7,7 +7,7 @@
 // lost-reply (the site takes the question and answers it, but the page's request fails: Failed to fetch),
 // drop-notice (and the bridge says that it dropped events),
 // stale (the page's query cache no longer gets new turns), cut / cut-half (the site cuts the stream of an answer after
-// its last line or in the middle, and nothing names the end of the turn), busy (tab ids another program holds). stdin: {"tab":103,"js":"..."} evaluates in a tab,
+// its last line or in the middle, and nothing names the end of the turn), busy (tab ids another program holds), offline (Chrome is closed). stdin: {"tab":103,"js":"..."} evaluates in a tab,
 // {"open":url} opens a tab nobody leases, {"close":103} closes one, {"close_chat":id} the tabs of a chat, {"only":[id]} every other tab,
 // {"fill":20} opens
 // old chats until the browser has that many tabs,
@@ -241,6 +241,7 @@ function claim(t, a, client) {
   return ok({ lease: { leaseId: t.lease.leaseId, owner: t.lease.owner, tabId: t.id, fence: t.fence }, sessionId: "s-" + client, tab: row(t) });
 }
 async function call(name, a, client) {
+  if (flag("offline")) return bad("BROWSER_OFFLINE", "The requested browser is not connected.", { browserId: BROWSER_ID });
   if (a.browserId !== undefined && a.browserId !== BROWSER_ID) return bad("BROWSER_OFFLINE", "The requested browser is not connected.", { browserId: a.browserId });
   if (name === "browser_status") return ok({ browsers: [{ browserId: BROWSER_ID, connected: true, userScripts: "available" }] });
   if (name === "browser_profiles") return ok({ profiles: [{ browserId: BROWSER_ID }] });
