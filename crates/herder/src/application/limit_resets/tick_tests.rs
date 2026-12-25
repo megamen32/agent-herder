@@ -3,10 +3,7 @@ use super::*;
 use crate::adapters::limit_resets::{Access, logins::Source};
 use plan::{HOUR, MINUTE};
 use std::sync::{Arc, Mutex};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
-};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const END: i64 = 1_798_387_199_000;
 
@@ -53,7 +50,7 @@ struct Stand {
 
 impl Stand {
     async fn new(fake: Fake) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = crate::test_ports::loopback_listener_async();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let fake = Arc::new(Mutex::new(fake));
         let state = fake.clone();
