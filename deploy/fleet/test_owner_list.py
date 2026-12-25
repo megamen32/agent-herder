@@ -335,6 +335,21 @@ class HerderStatusFlow(unittest.TestCase):
         link.symlink_to(real)
         return link / "arg.json"
 
+    def test_a_profile_that_is_a_link_itself_is_refused_as_herder_refuses_it(self):
+        real = self.root / "real"
+        real.mkdir(mode=0o700)
+        (real / "arg.json").write_bytes(profile("b", str(self.old)))
+        (real / "link.json").symlink_to(real / "arg.json")
+
+        def trusted(path, private=False):
+            if path.resolve(strict=True) != path:
+                raise ValueError(f"noncanonical path: {path}")
+
+        with patch.object(refresh.runners, "trusted", trusted):
+            self.assertTrue(refresh.read_served(real / "arg.json"))
+            with self.assertRaisesRegex(ValueError, "noncanonical"):
+                refresh.read_served(real / "link.json")
+
     def test_an_argument_profile_behind_a_symlink_does_not_stop_the_update(self):
         self.arg = self.linked_profile()
         checked = []

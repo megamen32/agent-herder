@@ -178,9 +178,15 @@ def read_profile(path: Path) -> bytes:
     return path.read_bytes()
 
 
+def real_path(path: Path) -> Path:
+    """The same file name in the directory behind any links."""
+    return path.parent.resolve(strict=True) / path.name
+
+
 def read_served(path: Path) -> bytes:
-    """A profile herder already serves. Its name may go through a link; the file behind it is checked."""
-    return read_profile(path.resolve(strict=True))
+    """A profile herder already serves. Its directory may be reached through a link, as herder allows;
+    the file itself may not be one. The checks run on the real path."""
+    return read_profile(real_path(path))
 
 
 @dataclass(frozen=True)
@@ -296,8 +302,7 @@ def update(env: Env, unit: str, runner: Path, new_sha: str, requested: list[str]
         require_same_list(loaded)
         for name, path in targets.items():
             # Written and checked behind a link; the list keeps the name that `database` and `gate` use.
-            real = Path(path).parent.resolve(strict=True) / Path(path).name
-            runners.snapshot(real, changes[name], lists.write_private)
+            runners.snapshot(real_path(Path(path)), changes[name], lists.write_private)
         backup = lists.save_backup(loaded.list_path, env.stamp())
         script = str(Path(__file__).resolve())
         return {**plan, **settle(
