@@ -64,6 +64,7 @@ pub mod adapters {
     pub mod opencode {
         pub mod connection;
         pub mod control;
+        pub mod archive;
         pub mod interrupt;
         pub mod create;
         pub mod extension_edit;

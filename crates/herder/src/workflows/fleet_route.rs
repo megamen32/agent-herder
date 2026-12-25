@@ -22,7 +22,8 @@ pub fn fleet_route(
             ..
         }) => Some((FleetTarget::Instance(instance_ref), Access::Read)),
         Request::Deliver(Deliver::Session { session_ref, .. })
-        | Request::Stop(Stop::Stop { session_ref, .. }) => {
+        | Request::Stop(Stop::Stop { session_ref, .. })
+        | Request::Session(Session::Archive { session_ref, .. }) => {
             Some((FleetTarget::Session(session_ref), Access::Mutate))
         }
         Request::Deliver(Deliver::Receipt { session_ref, .. })
@@ -79,6 +80,15 @@ mod tests {
         assert_eq!(
             fleet_route(&create).map(|(target, access)| (target, access == Access::Mutate)),
             Some((FleetTarget::Instance("chatgpt-local"), true))
+        );
+    }
+
+    #[test]
+    fn fleet_route_carries_the_archiving_of_a_finished_worker() {
+        let archive = Request::Session(Session::Archive { session_ref: "session:a".into(), request_key: "k".into() });
+        assert_eq!(
+            fleet_route(&archive).map(|(target, access)| (target, access == Access::Mutate)),
+            Some((FleetTarget::Session("session:a"), true))
         );
     }
 }
