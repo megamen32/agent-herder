@@ -25,6 +25,7 @@ Herder (BezHarness, репозиторий `agent-herder`) видит сесси
 | Остановка | Стоп от человека держится, автоматика его не обходит | [stop-and-permissions](system/stop-and-permissions.md) |
 | Несколько машин | Один центральный herder, сессии живут на своих машинах | [fleet-routing](system/fleet-routing.md) |
 | Нагрузка | Отдельная программа `loadwatch` показывает, кто грузит машину | [load-watch](load-watch.md) |
+| Утечки ключей | Отдельная программа `leakwatch` проверяет каждый пуш на GitHub: нет ли в нём ваших ключей | [leak-watch](leak-watch.md) |
 
 **Какие агенты подключаются.** В коде есть адаптеры Codex, OpenCode, Claude (включая сессии claude.ai), ZCode, ChatGPT и Z.ai через браузер, Hermes, Qoder, MiniMax Code. Новый подключается отдельным процессом по [протоколу AHAP](external-adapter-protocol.md). Что подключено на конкретной установке и что умеет каждый, отвечает `discover_instances`.
 
