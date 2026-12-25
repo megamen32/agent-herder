@@ -78,7 +78,12 @@ fn a_refused_letter_goes_again_with_the_next_one() {
     let refused = r#"{"type":"wake","from":"b","upTo":1,"atMs":1000,"failed":"cloud_session_archived"}"#;
     let both = vec!["a".to_owned(), "a".to_owned()];
     assert_eq!(wakes(&[JOIN, TO_B, refused], 2000), vec![], "no new letter, no new knock");
-    assert_eq!(wakes(&[JOIN, TO_B, refused, TO_B], 2000), vec![("b".to_owned(), 2, both)]);
+    assert_eq!(wakes(&[JOIN, TO_B, refused, TO_B], 2000), vec![("b".to_owned(), 2, both.clone())]);
+    // The first letter may have arrived: it is never sent twice.
+    let unsure = r#"{"type":"wake","from":"b","upTo":1,"atMs":900,"unconfirmed":true,"given":[1]}"#;
+    let second = r#"{"type":"wake","from":"b","upTo":2,"atMs":1000,"failed":"cloud_session_archived"}"#;
+    let lines = [JOIN, TO_B, unsure, TO_B, second, TO_B];
+    assert_eq!(wakes(&lines, 2000), vec![("b".to_owned(), 3, both)]);
 }
 
 #[test]
