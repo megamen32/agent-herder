@@ -414,7 +414,7 @@ fn a_workflow_reads_a_turn_longer_than_one_page_back_to_its_prompt() {
     let mut oldest = newest.split_off(50);
     oldest.push(json!({"type":"user","id":"msg_Prompt","text":"long work","time":{"created":1000}}));
     let port = fake_opencode::start(move |request| {
-        request.target.contains("/message?").then(|| {
+        request.target.contains("/message").then(|| {
             let second = request.target.contains("cursor=second");
             let (rows, next) = if second { (&oldest, None) } else { (&newest, Some("second")) };
             (200, json!({"data":rows,"cursor":{"next":next}}))
