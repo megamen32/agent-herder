@@ -320,12 +320,7 @@ async fn details(
         .and_then(Value::as_array)
         .ok_or_else(|| error(StatusCode::BAD_GATEWAY, "invalid messages"))?;
     let start = messages.len().saturating_sub(query.limit.unwrap_or(200));
-    let mut messages = messages[start..].to_vec();
-    for message in &mut messages {
-        if let Some(fields) = message.as_object_mut() {
-            fields.entry("parts").or_insert_with(|| json!([]));
-        }
-    }
+    let messages: Vec<_> = messages[start..].iter().map(herder_http::history::displayed).collect();
     Ok(Json(
         json!({"session":session,"messages":messages,"history":{"source":"native","complete":start==0 && result.pointer("/page/complete")==Some(&Value::Bool(true))}}),
     ))

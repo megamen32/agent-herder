@@ -67,8 +67,6 @@ export interface SessionMessageView {
   phase?: string;
   /** Native message completion status; a final channel alone does not prove completion. */
   completionStatus?: string;
-  /** Why the turn that this message ends has failed; absent for any other message. */
-  terminal_failure?: { cause?: string; httpStatus?: number | null; interrupted?: boolean };
   /** Explicit native end-of-turn marker, preserved without inferring from role/channel. */
   endTurn?: boolean;
   /** Native input→result parent linkage; absent when the harness does not prove it. */
