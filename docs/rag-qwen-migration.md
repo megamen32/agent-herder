@@ -29,3 +29,26 @@ vectors, scoped indexer tests pass and the owner independently verifies
 the permitted sources. Rebuild only those sources. Preserve the legacy
 collection and state for rollback. Never activate a full historical reindex
 from inherited opt-in alone.
+
+## Synthetic preflight
+
+Run the loopback-only integration tests, which do not need production
+credentials, Qwen, or existing transcripts:
+
+```sh
+cargo test --locked --manifest-path crates/herder/Cargo.toml --test rag_qdrant_auth --test rag_qwen_migration
+```
+
+The CLI fixture creates one synthetic session in a temporary directory,
+checks that missing/mismatched scope or disabled opt-in denies before
+opening an absent source, and mocks both embedding and vector-store HTTP.
+It verifies the model and 1024-dimensional vector, only new collection
+paths, and byte-identical legacy state after indexing. Full Linux CI runs
+these two offline tests.
+
+The previous live canary switch is not valid for the new collection. A
+separately provisioned, verified synthetic canary in the new collection
+requires explicit `HERDER_QDRANT_QWEN1024_CANARY=1` and
+`HERDER_QDRANT_CANARY_COLLECTION=agent_herder_sessions_v1_qwen1024_v1`
+with the new session ID `herder-qdrant-gateway-canary-qwen1024-v1`. Do
+not run that live canary merely because the mocked CLI smoke passes.

@@ -63,7 +63,7 @@ async fn qdrant_credential_is_sent_only_to_qdrant() {
         assert!(!request.contains("synthetic-qdrant-token"));
         let body = format!(
             "{{\"data\":[{{\"embedding\":[{}]}}]}}",
-            vec!["0"; 3840].join(",")
+            vec!["0"; 1024].join(",")
         );
         write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n{body}", body.len()).unwrap();
     });
