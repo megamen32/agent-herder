@@ -467,10 +467,11 @@ impl PassiveReader {
         Ok(rows.into_iter().last().filter(|row| row.role == super::Role::Assistant).map(|row| row.text))
     }
     pub async fn read_conversation(&mut self) -> Result<ConversationSnapshot, PassiveError> {
-        self.reader
-            .current_snapshot(&self.conversation)
-            .await
-            .map_err(|error| classify_read_error(&error))
+        self.read_conversation_or_cause().await.map_err(|(error, _)| error)
+    }
+    /// The read, and for a failed one the name of what failed; the names hold no chat text.
+    pub async fn read_conversation_or_cause(&mut self) -> Result<ConversationSnapshot, (PassiveError, String)> {
+        self.reader.current_snapshot(&self.conversation).await.map_err(|error| (classify_read_error(&error), format!("{error:?}")))
     }
     pub async fn close(self) {
         self.reader.close().await;

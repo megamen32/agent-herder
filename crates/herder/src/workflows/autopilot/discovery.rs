@@ -8,7 +8,7 @@ use super::working_reads::{self, After};
 use super::read_deadline::{LISTING_DEADLINE, READ_DEADLINE, timed_out_text};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Candidate { Read(String), Duplicate(String) }
@@ -72,7 +72,7 @@ pub struct Discovery {
     pub chats: Vec<(String, Result<Option<ConversationSnapshot>, PassiveError>)>,
     pub listed: Vec<String>,
     pub read: Vec<String>,
-    /// The detail of each chat read that ran out of its wait, by chat id.
+    /// The detail of each failed chat read, by chat id: what failed, or that its wait ran out.
     pub details: BTreeMap<String, String>,
     /// Chats the listing named that wait for a later tick: a sweep reads one idle chat, and an absent
     /// tab probed in this sweep is not waiting (its result is in `chats`).
@@ -82,15 +82,60 @@ pub struct Discovery {
 }
 
 
-/// Edge: one chat read. The chat's tab is observed, read and closed; a read that is dropped at its
-/// deadline leaves the tab to its lease.
+/// Pure: what went wrong in one browser call: a refusal of the bridge, or the first line of an error the page threw.
+fn call_failure(tool: &str, answer: &Result<Value, ParentSinkError>) -> Option<String> {
+    let thrown = |value: &Value| {
+        let details = [value, &value["result"]].into_iter().map(|part| &part["exceptionDetails"]).find(|part| !part.is_null())?;
+        let text = details["exception"]["description"].as_str().or_else(|| details["text"].as_str()).unwrap_or_default();
+        Some(format!("the page threw: {}", text.lines().next().unwrap_or_default()))
+    };
+    let failure = match answer {
+        Ok(value) => thrown(value)?,
+        Err(error) => listing_detail(error.code, &error.message),
+    };
+    Some(format!("{tool}: {failure}"))
+}
+
+/// The browser with a note of the last call that went wrong in this read, for the reason of a failed one.
+struct Noting {
+    inner: Arc<dyn BrowserMcp + Send + Sync>,
+    failure: Mutex<Option<String>>,
+}
+
+impl Noting {
+    fn take(&self) -> Option<String> {
+        self.failure.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+}
+
+impl BrowserMcp for Noting {
+    fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
+        let answer = self.inner.call(tool, args);
+        if let Some(failure) = call_failure(tool, &answer) {
+            *self.failure.lock().unwrap_or_else(PoisonError::into_inner) = Some(failure);
+        }
+        answer
+    }
+}
+
+/// Edge: one chat read, and for a failed one what failed. The chat's tab is observed, read and closed; a read that is
+/// dropped at its deadline leaves the tab to its lease.
 async fn read_chat(
     mcp: Arc<dyn BrowserMcp + Send + Sync>, identity: CdpTargetIdentity, browser: &str, id: &str, account: &str,
-) -> Result<Option<ConversationSnapshot>, PassiveError> {
-    match passive::observe(mcp, identity, browser, id, account).await {
-        Ok(Some(mut reader)) => { let result = reader.read_conversation().await; reader.close().await; result.map(Some) }
-        Ok(None) => Ok(None),
-        Err(error) => Err(error),
+) -> (Result<Option<ConversationSnapshot>, PassiveError>, Option<String>) {
+    let noting = Arc::new(Noting { inner: mcp, failure: Mutex::new(None) });
+    let mut reader = match passive::observe(noting.clone(), identity, browser, id, account).await {
+        Ok(Some(reader)) => reader,
+        Ok(None) => return (Ok(None), None),
+        Err(error) => return (Err(error), noting.take()),
+    };
+    let read = reader.read_conversation_or_cause().await;
+    // The release of the tab may be refused too; that is not why the read failed.
+    let failure = noting.take();
+    reader.close().await;
+    match read {
+        Ok(snapshot) => (Ok(Some(snapshot)), None),
+        Err((error, cause)) => (Err(error), failure.or(Some(cause))),
     }
 }
 
@@ -152,7 +197,12 @@ pub async fn discover<C: Fn() -> u64 + Sync>(
         };
         let Some(id) = picked else { break };
         let result = match within("read", READ_DEADLINE, read_chat(mcp.clone(), identity.clone(), &browser, &id, account)).await {
-            Ok(result) => result,
+            Ok((result, cause)) => {
+                if let Some(cause) = cause.filter(|_| is_failed_read(&result)) {
+                    discovery.details.insert(id.clone(), cause);
+                }
+                result
+            }
             Err(detail) => {
                 discovery.details.insert(id.clone(), detail);
                 Err(PassiveError::Transport)
