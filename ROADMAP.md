@@ -269,3 +269,10 @@ TS-адаптер `ZcodeAdapter` и раннер `src/ahap-zcode-runner.ts` уд
 # Живой ночной прогон через веб-интерфейс (2026-12-24)
 
 - [ ] По ночам никто не проверяет живой путь через веб-интерфейс на настоящих аккаунтах: создать чат, получить ответ, продолжить, увидеть в UI. Прежняя проверка «Installed Vibe functional smoke» удалена: она была привязана к стёртому TS-релизу и падала на подготовке каждую ночь с 07.12. Стенды в CI проверяют тот же путь с поддельным ChatGPT. Вернуться после трёх настоящих задач ChatGPT подряд до PR; новую проверку писать через MCP herder.
+
+# Free limit resets (2026-12-25, docs/limit-resets.md)
+
+- [ ] Spend a reset earlier when its limit is already exhausted and the natural reset comes after the card expires.
+- [ ] Banked Codex resets of the ChatGPT accounts that are signed in only in the browser (maha, pro100).
+- [ ] OpenCodex access tokens are read as stored; an expired one is reported as a dead sign-in although OpenCodex could renew it.
+- [ ] MiniMax: renew the MiniMax Code token without a person, and check the answers on a live card.

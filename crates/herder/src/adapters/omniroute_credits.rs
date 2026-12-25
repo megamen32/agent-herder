@@ -19,7 +19,7 @@ fn provider_keys(body: &Value) -> HashMap<String, String> {
         .collect()
 }
 
-fn settings(text: &str) -> Option<(u16, String)> {
+pub(super) fn settings(text: &str) -> Option<(u16, String)> {
     let mut port = None;
     let mut key = None;
     for line in text.lines().map(str::trim).filter(|s| !s.starts_with('#')) {

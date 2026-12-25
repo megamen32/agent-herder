@@ -1,0 +1,292 @@
+//! Finds the sign-ins this host already has. Nothing here signs in anew; the
+//! only renewal is the one the Claude CLI does itself.
+use super::{Provider, listed, omniroute::{self, Router}, send};
+use crate::{
+    adapters::quota_providers::credential_file,
+    application::{
+        limit_resets::Failure,
+        plan_credentials::{self, Entry},
+        router_quota::backend_id,
+    },
+};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+
+/// What a request is signed with.
+#[derive(Clone)]
+pub enum Access {
+    Claude { token: String, org: String },
+    Codex { token: String, account: String },
+    Zai { token: String },
+    MiniMax { token: String },
+    OmniCodex { router: Router, connection: String },
+}
+
+/// Where the access comes from. Files are read again right before use, because
+/// the program that owns them renews the token.
+#[derive(Clone)]
+pub enum Source {
+    Ready(Access),
+    ClaudeDir(PathBuf),
+    MiniMaxFile(PathBuf),
+}
+
+#[derive(Clone)]
+pub struct Login {
+    /// Stable while the account stays the same; carries no secret.
+    pub id: String,
+    pub provider: &'static str,
+    pub label: String,
+    pub source: Source,
+}
+
+impl Login {
+    fn ready(provider: &'static str, id: String, label: String, access: Access) -> Self {
+        Self { id, provider, label, source: Source::Ready(access) }
+    }
+
+    pub async fn open(&self, now: i64) -> Result<Access, Failure> {
+        match &self.source {
+            Source::Ready(access) => Ok(access.clone()),
+            Source::ClaudeDir(dir) => {
+                let cli = std::env::var_os("HERDER_CLAUDE_WEB_CLI").unwrap_or_else(|| "claude".into());
+                crate::adapters::claude::login::renew(Path::new(&cli), dir).await;
+                claude_access(&json_file(&dir.join(".credentials.json")).unwrap_or_default(), now)
+            }
+            Source::MiniMaxFile(path) => minimax_access(json_file(path).as_ref(), now),
+        }
+    }
+}
+
+fn json_file(path: &Path) -> Option<Value> {
+    serde_json::from_slice(&credential_file(path)?).ok()
+}
+
+/// Pure: the organization a Claude sign-in belongs to.
+fn claude_org(credentials: &Value) -> Option<&str> {
+    [&credentials["organizationUuid"], &credentials["claudeAiOauth"]["organizationUuid"]]
+        .into_iter()
+        .find_map(Value::as_str)
+        .filter(|org| !org.is_empty() && org.chars().all(|c| c.is_ascii_hexdigit() || c == '-'))
+}
+
+fn claude_access(credentials: &Value, now: i64) -> Result<Access, Failure> {
+    let login = &credentials["claudeAiOauth"];
+    let token = login["accessToken"].as_str().filter(|token| !token.is_empty());
+    let (Some(token), Some(org)) = (token, claude_org(credentials)) else {
+        return Err(Failure::new("login_required"));
+    };
+    if login["expiresAt"].as_i64().is_some_and(|at| at <= now) {
+        return Err(Failure::new("login_expired"));
+    }
+    Ok(Access::Claude { token: token.into(), org: org.into() })
+}
+
+fn minimax_access(auth: Option<&Value>, now: i64) -> Result<Access, Failure> {
+    let records = auth.and_then(|auth| auth["records"].as_object());
+    let newest = records
+        .into_iter()
+        .flat_map(|records| records.values())
+        .filter_map(|record| Some((record["expiresAtMs"].as_i64().unwrap_or(i64::MAX), record["accessToken"].as_str()?)))
+        .max_by_key(|(expires, _)| *expires);
+    match newest {
+        None => Err(Failure::new("login_required")),
+        Some((expires, _)) if expires <= now => Err(Failure::new("login_expired")),
+        Some((_, token)) => Ok(Access::MiniMax { token: token.into() }),
+    }
+}
+
+/// Pure: one login per organization, the one that stays valid longest.
+fn claude_logins(found: Vec<(PathBuf, Value)>) -> Vec<Login> {
+    let mut best: Vec<(String, i64, PathBuf)> = Vec::new();
+    for (dir, credentials) in found {
+        let Some(org) = claude_org(&credentials) else { continue };
+        let expires = credentials["claudeAiOauth"]["expiresAt"].as_i64().unwrap_or(0);
+        match best.iter_mut().find(|(known, ..)| known == org) {
+            Some(row) if row.1 < expires => *row = (org.into(), expires, dir),
+            Some(_) => {}
+            None => best.push((org.into(), expires, dir)),
+        }
+    }
+    best.into_iter()
+        .map(|(org, _, dir)| {
+            let name = dir.file_name().unwrap_or_default().to_string_lossy().trim_start_matches('.').to_owned();
+            Login {
+                id: backend_id("claude", &org),
+                provider: "claude",
+                label: format!("Claude ({name})"),
+                source: Source::ClaudeDir(dir),
+            }
+        })
+        .collect()
+}
+
+/// Pure: one login per ChatGPT account, the first source wins.
+fn codex_logins(cli: Option<Entry>, router: Vec<Entry>) -> Vec<Login> {
+    let mut seen = std::collections::HashSet::new();
+    let cli = cli.into_iter().map(|entry| (entry, "Codex CLI"));
+    cli.chain(router.into_iter().map(|entry| (entry, "OpenCodex")))
+        .filter_map(|(entry, place)| {
+            let token = entry.token?;
+            let account = entry.account.or_else(|| plan_credentials::chatgpt_account(&token))?;
+            let id = backend_id("codex", &account);
+            seen.insert(id.clone()).then(|| {
+                let label = format!("ChatGPT ({place}, {})", short(&id));
+                Login::ready("codex", id, label, Access::Codex { token, account })
+            })
+        })
+        .collect()
+}
+
+/// Pure: the end of an opaque id, enough to tell two accounts apart.
+fn short(id: &str) -> &str {
+    id.get(id.len().saturating_sub(6)..).unwrap_or(id)
+}
+
+/// Pure: active connections of one provider as (id, name for the owner, key).
+/// A name with an address in it is not repeated.
+fn connections(body: &Value) -> Vec<(String, String, Option<String>)> {
+    body["connections"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|row| row["isActive"] != false)
+        .filter_map(|row| {
+            let id = row["id"].as_str()?;
+            let name = row["name"].as_str().filter(|name| !name.trim().is_empty() && !name.contains('@'));
+            let name = name.unwrap_or_else(|| id.get(..8).unwrap_or(id));
+            let key = row["apiKey"].as_str().filter(|key| !key.contains('*') && !key.starts_with("enc:"));
+            Some((id.into(), name.into(), key.map(str::to_owned)))
+        })
+        .collect()
+}
+
+/// Pure: the first source of a key wins.
+fn zai_logins(own: Option<String>, routed: Vec<(String, String, Option<String>)>) -> Vec<Login> {
+    let own = own.map(|key| ("OpenCode".to_owned(), key));
+    let mut seen = std::collections::HashSet::new();
+    own.into_iter()
+        .chain(routed.into_iter().filter_map(|(_, name, key)| Some((format!("OmniRoute {name}"), key?))))
+        .filter_map(|(place, token)| {
+            let token = token.trim().to_owned();
+            let id = backend_id("zai", &token);
+            seen.insert(id.clone())
+                .then(|| Login::ready("zai", id, format!("Z.AI ({place})"), Access::Zai { token }))
+        })
+        .collect()
+}
+
+fn claude_dirs() -> Vec<PathBuf> {
+    let listed = std::env::var("HERDER_CLAUDE_WEB_CONFIG_DIRS").unwrap_or_default();
+    let mut dirs: Vec<PathBuf> = listed.split(':').filter(|dir| !dir.is_empty()).map(PathBuf::from).collect();
+    dirs.extend(std::env::var_os("HERDER_CLAUDE_WEB_CONFIG_DIR").map(PathBuf::from));
+    dirs.extend(std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".claude")));
+    dirs
+}
+
+fn minimax_login() -> Option<Login> {
+    let path = PathBuf::from(std::env::var_os("HOME")?).join(".minimax/auth/prod/en/mcode-public/auth.json");
+    let planned = || crate::adapters::opencode_auth::read("minimax", credential_file).is_some();
+    (path.is_file() || planned()).then(|| Login {
+        id: "minimax".into(),
+        provider: "minimax",
+        label: "MiniMax".into(),
+        source: Source::MiniMaxFile(path),
+    })
+}
+
+fn router() -> Option<Router> {
+    let file = crate::application::router_quota::path("OMNIROUTE_HOME", ".omniroute", ".env")?;
+    let text = crate::adapters::opencodex_live_quota::read_small(&file, 256 * 1024)?;
+    let (port, key) = crate::adapters::omniroute_credits::settings(&text)?;
+    Some(Router { base: format!("http://127.0.0.1:{port}"), key })
+}
+
+/// Every account of this host, each once. A store that cannot be read adds
+/// nothing; the accounts it had stay in the journal and are reported there.
+pub async fn logins(provider: &Provider) -> Vec<Login> {
+    let router = router();
+    let mut routed = Vec::new();
+    let mut omni = Vec::new();
+    if let Some(router) = router {
+        let ask = |name| listed_connections(provider, &router, name);
+        let (glm, codex) = tokio::join!(ask("glm"), ask("codex"));
+        routed = glm;
+        omni = codex
+            .into_iter()
+            .map(|(connection, name, _)| {
+                let access = Access::OmniCodex { router: router.clone(), connection: connection.clone() };
+                Login::ready("codex", backend_id("omni", &connection), format!("ChatGPT (OmniRoute {name})"), access)
+            })
+            .collect();
+    }
+    let found = claude_dirs().into_iter().filter_map(|dir| {
+        let credentials = json_file(&dir.join(".credentials.json"))?;
+        Some((dir, credentials))
+    });
+    let mut all = claude_logins(found.collect());
+    all.extend(codex_logins(plan_credentials::codex_cli_entry(None), plan_credentials::opencodex_entries().await));
+    all.extend(omni);
+    all.extend(zai_logins(plan_credentials::herder_glm_key(), routed));
+    all.extend(minimax_login());
+    all
+}
+
+async fn listed_connections(
+    provider: &Provider,
+    router: &Router,
+    name: &str,
+) -> Vec<(String, String, Option<String>)> {
+    let answer = send(omniroute::connections(&provider.http, router, name)).await;
+    listed(answer).map(|body| connections(&body)).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn each_account_is_found_once() {
+        let claude = |org: &str, at: i64| json!({"organizationUuid": org, "claudeAiOauth": {"accessToken": "t", "expiresAt": at}});
+        let found = vec![
+            ("/h/.claude-web2".into(), claude("e1-6c", 0)),
+            ("/h/.claude-web".into(), claude("e1-6c", 9)),
+            ("/h/.claude-rc2".into(), claude("9c-39", 9)),
+            ("/h/.claude".into(), json!({})),
+        ];
+        let labels: Vec<_> = claude_logins(found).into_iter().map(|login| login.label).collect();
+        assert_eq!(labels, ["Claude (claude-web)", "Claude (claude-rc2)"]);
+
+        let entry = |token: &str, account: &str| Entry {
+            id: "x".into(),
+            token: Some(token.into()),
+            account: Some(account.into()),
+        };
+        let codex = codex_logins(Some(entry("a", "one")), vec![entry("b", "one"), entry("c", "two")]);
+        assert_eq!(codex.len(), 2);
+        assert!(codex[0].label.contains("Codex CLI") && codex[1].label.contains("OpenCodex"));
+
+        let rows = connections(&json!({"connections": [
+            {"id": "92e0c5d1-x", "name": "me@example.com", "apiKey": "k1"},
+            {"id": "578511e3-x", "name": "second", "apiKey": "k2"},
+            {"id": "off", "isActive": false, "apiKey": "k3"},
+            {"id": "maskedXX", "apiKey": "k4****"},
+        ]}));
+        let labels: Vec<_> = zai_logins(Some("k2".into()), rows).into_iter().map(|login| login.label).collect();
+        assert_eq!(labels, ["Z.AI (OpenCode)", "Z.AI (OmniRoute 92e0c5d1)"]);
+    }
+
+    #[test]
+    fn a_dead_sign_in_is_named_before_any_request() {
+        let reason = |access: Result<Access, Failure>| access.err().map(|failure| failure.reason);
+        let claude = |at: i64| json!({"organizationUuid": "9c", "claudeAiOauth": {"accessToken": "t", "expiresAt": at}});
+        assert_eq!(reason(claude_access(&claude(5), 5)).as_deref(), Some("login_expired"));
+        assert_eq!(reason(claude_access(&claude(6), 5)), None);
+        assert_eq!(reason(claude_access(&Value::Null, 5)).as_deref(), Some("login_required"));
+        let minimax = |at: i64| json!({"records": {"a": {"accessToken": "t", "expiresAtMs": at}}});
+        assert_eq!(reason(minimax_access(None, 5)).as_deref(), Some("login_required"));
+        assert_eq!(reason(minimax_access(Some(&minimax(5)), 5)).as_deref(), Some("login_expired"));
+        assert_eq!(reason(minimax_access(Some(&minimax(6)), 5)), None);
+    }
+}

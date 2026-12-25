@@ -43,7 +43,7 @@ async fn stale(dir: &Path) -> bool {
 
 /// Lets the CLI renew an expired login. Failure is not reported here: the read
 /// that follows answers for the account.
-pub(super) async fn renew(cli: &Path, dir: &Path) {
+pub(crate) async fn renew(cli: &Path, dir: &Path) {
     if !stale(dir).await {
         return;
     }
