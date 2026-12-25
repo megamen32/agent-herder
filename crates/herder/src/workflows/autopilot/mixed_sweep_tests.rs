@@ -41,18 +41,18 @@ impl PaceStore for Store {
     }
 }
 
-/// Fake bezbrowser with tab 1 holding chat `a` and tab 2 holding chat `b`. The claim of `a` fails on
-/// the bridge; `b` is claimed and its page answers the account check. When `reads_b` is set, the read
-/// of `b` answers its conversation; otherwise the read is refused. Every claim is recorded in order.
+/// Fake bezbrowser with tab 1 holding chat `b` and tab 2 holding chat `a`. The claim of `b` fails on
+/// the bridge; `a` is claimed and its page answers the account check. When `reads_a` is set, the read
+/// of `a` answers its conversation; otherwise the read is refused. Every claim is recorded in order.
 struct Mixed {
-    reads_b: bool,
+    reads_a: bool,
     claimed: Mutex<String>,
     claims: Mutex<Vec<String>>,
 }
 
 impl Mixed {
-    fn new(reads_b: bool) -> Arc<Self> {
-        Arc::new(Self { reads_b, claimed: Mutex::new(String::new()), claims: Mutex::new(Vec::new()) })
+    fn new(reads_a: bool) -> Arc<Self> {
+        Arc::new(Self { reads_a, claimed: Mutex::new(String::new()), claims: Mutex::new(Vec::new()) })
     }
 
     fn claims(&self) -> Vec<String> {
@@ -64,14 +64,14 @@ impl BrowserMcp for Mixed {
     fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
         match tool {
             "browser_tabs" => Ok(json!({"tabs": [
-                {"tabId": 1, "url": "https://chatgpt.com/c/a"},
-                {"tabId": 2, "url": "https://chatgpt.com/c/b"},
+                {"tabId": 1, "url": "https://chatgpt.com/c/b"},
+                {"tabId": 2, "url": "https://chatgpt.com/c/a"},
             ]})),
             "browser_tab_claim" => {
-                let chat = if args["tabId"] == 1 { "a" } else { "b" };
+                let chat = if args["tabId"] == 1 { "b" } else { "a" };
                 self.claims.lock().unwrap().push(chat.to_owned());
                 *self.claimed.lock().unwrap() = chat.to_owned();
-                if chat == "a" {
+                if chat == "b" {
                     return Err(ParentSinkError::unknown("browser_chat_unreachable"));
                 }
                 Ok(json!({"tabId": args["tabId"], "leaseId": "lease", "sessionId": "session"}))
@@ -80,13 +80,13 @@ impl BrowserMcp for Mixed {
                 let chat = self.claimed.lock().unwrap().clone();
                 let expression = args["params"]["expression"].as_str().unwrap_or_default();
                 let page = json!({"origin": "https://chatgpt.com", "scope": "acct", "path": format!("/c/{chat}"), "href": format!("https://chatgpt.com/c/{chat}")});
-                if chat != "b" || !expression.contains("herder.chatgpt.read") {
+                if chat != "a" || !expression.contains("herder.chatgpt.read") {
                     return Ok(json!({"result": {"value": page}}));
                 }
                 // The read answer carries the origin and scope the reader validates (the account of these
                 // tests is `acct`) and the conversation as its `value`. A refused read names another account.
-                let answer = if self.reads_b {
-                    json!({"origin": "https://chatgpt.com", "scope": "acct", "value": {"id": "b", "messages": [], "omitted": false}})
+                let answer = if self.reads_a {
+                    json!({"origin": "https://chatgpt.com", "scope": "acct", "value": {"id": "a", "messages": [], "omitted": false}})
                 } else {
                     json!({"origin": "https://chatgpt.com", "scope": "other"})
                 };
@@ -114,13 +114,13 @@ fn sweep_at(store: &Store, bridge: &Arc<Mixed>, now_ms: u64) -> Outcome {
 fn autopilot_mixed_sweep_unprocessed_second_read_is_not_stamped_as_read() {
     let store = Store::default();
     let bridge = Mixed::new(false);
-    // "b" is claimed but its read is refused by the account check: its result is not a read to settle.
+    // "a" is claimed but its read is refused by the account check: its result is not a read to settle.
     let Outcome::Swept(sweep) = sweep_at(&store, &bridge, 0) else { panic!("the sweep runs") };
-    assert_eq!(bridge.claims(), vec!["a", "b"], "the failed chat is tried, then the next chat in the same tick");
-    assert!(cron::paused_after_sweep(&sweep), "the transport failure of a still pauses the account");
+    assert_eq!(bridge.claims(), vec!["b", "a"], "the failed chat is tried, then the next chat in the same tick");
+    assert!(cron::paused_after_sweep(&sweep), "the transport failure of b still pauses the account");
     let pace = store.pace();
     assert_eq!(pace.last_read_ms, BTreeMap::new(), "a chat whose result is not processed is not stamped as read");
-    assert!(pace.last_failed_ms.contains_key("a"), "the failed chat keeps its penalty stamp");
+    assert!(pace.last_failed_ms.contains_key("b"), "the failed chat keeps its penalty stamp");
 }
 
 #[test]
@@ -128,14 +128,14 @@ fn autopilot_mixed_sweep_successful_second_read_is_stamped_and_keeps_the_account
     let store = Store::default();
     let bridge = Mixed::new(true);
     let Outcome::Swept(sweep) = sweep_at(&store, &bridge, 0) else { panic!("the sweep runs") };
-    assert_eq!(bridge.claims(), vec!["a", "b"]);
+    assert_eq!(bridge.claims(), vec!["b", "a"]);
     assert!(!cron::paused_after_sweep(&sweep), "one unreadable chat must not stop the reads of the others");
-    let read_b = sweep.found.iter().find(|found| found.chat.as_deref() == Some("b")).expect("b is in the sweep");
-    assert!(matches!(read_b.result, Ok(Some(_))), "b is read successfully: {:?}", read_b.result);
-    assert!(cron::settles(true, &read_b.result), "the paused account still settles the successful read of b");
+    let read_a = sweep.found.iter().find(|found| found.chat.as_deref() == Some("a")).expect("a is in the sweep");
+    assert!(matches!(read_a.result, Ok(Some(_))), "a is read successfully: {:?}", read_a.result);
+    assert!(cron::settles(true, &read_a.result), "the paused account still settles the successful read of a");
     let pace = store.pace();
-    assert_eq!(pace.last_read_ms, BTreeMap::from([("b".to_owned(), 0)]), "the processed read is stamped");
-    assert!(pace.last_failed_ms.contains_key("a"), "the failed chat alone waits for its interval");
+    assert_eq!(pace.last_read_ms, BTreeMap::from([("a".to_owned(), 0)]), "the processed read is stamped");
+    assert!(pace.last_failed_ms.contains_key("b"), "the failed chat alone waits for its interval");
     assert_eq!(pace.backoff.until_ms, 0, "no pause is stored: {:?}", pace.backoff);
 }
 
@@ -146,9 +146,9 @@ fn autopilot_mixed_sweep_new_chat_whose_first_read_failed_is_read_again_on_the_n
     let store = Store::default();
     let bridge = Mixed::new(true);
     let Outcome::Swept(_) = sweep_at(&store, &bridge, 0) else { panic!("the sweep runs") };
-    assert_eq!(bridge.claims(), vec!["a", "b"]);
+    assert_eq!(bridge.claims(), vec!["b", "a"]);
     let Outcome::Swept(_) = sweep_at(&store, &bridge, 60_000) else { panic!("the sweep runs") };
-    assert_eq!(bridge.claims(), vec!["a", "b", "a"], "a was never read: the next minute tries it again");
+    assert_eq!(bridge.claims(), vec!["b", "a", "b"], "b was never read: the next minute tries it again");
 }
 
 #[test]
