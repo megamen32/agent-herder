@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """How reliably a release delivers callbacks, counted from herder's own records and written into its release page.
 
-Pure rules (callback_fact, wake_facts, summary, section, with_section) and a thin CLI. Described in
+Pure rules (callback_fact, wake_facts, offer_facts, summary, section, with_section) and a thin CLI. Described in
 docs/release-channels.md.
 
     release_reliability.py unmeasured <ci-run-url>   -> the section of a release that has not run anywhere yet
@@ -28,11 +28,15 @@ from release_channel import parse_version  # noqa: E402
 
 DAY_MS = 24 * 60 * 60 * 1000
 SETTLE_MS = 5 * 60 * 1000  # herder itself calls a callback late after five minutes
+OFFER_MS = 15 * 60 * 1000  # a freed resource is kept for the next in line this long
+QUEUE_TOPIC, QUEUE, PROBE = "resources", "herder-queue", "lease-probe-"
 START, END = "<!-- reliability:start -->", "<!-- reliability:end -->"
 ROWS = [
     ("callback", "A child session finished, its parent was told"),
     ("message", "A message sent to a claude.ai session"),
     ("wake", "A mailbox letter woke its reader"),
+    ("offer", "A shared resource became free, the next in line was told in time"),
+    ("offer test", "The same in live tests of the queue"),
 ]
 CI_TEXT = "Checked before the release: the full CI passed"
 # claude.ai answered "no": the message surely did not arrive, although herder kept such rows as unsettled until 25.12.2026.
@@ -92,7 +96,7 @@ def callback_fact(record, now):
 def wake_facts(entries):
     """The wake lines of one mailbox topic. The delay counts from the newest letter the wake covers.
     A letter's number is its place among the letters of the file, never a stored one."""
-    letters = [e.get("at") for e in entries if e.get("type", "post") == "post" and "from" in e and "text" in e]
+    letters = [e.get("at") for e in entries if is_letter(e)]
     facts = []
     for entry in entries:
         if entry.get("type") != "wake" or not entry.get("atMs"):
@@ -107,6 +111,41 @@ def wake_facts(entries):
             state, reason = "delivered", None
         seconds = max(0, entry["atMs"] - sent) / 1000 if sent is not None and state == "delivered" else None
         facts.append(Fact("wake", entry["atMs"], state, seconds, 1, reason))
+    return facts
+
+
+def is_letter(entry):
+    return entry.get("type", "post") == "post" and "from" in entry and "text" in entry
+
+
+def offer_outcome(at, wakes):
+    """(state, seconds, reason) of an offer made at `at`, from the wakes that covered it."""
+    sure = [w["atMs"] for w in wakes if not w.get("failed") and not w.get("unconfirmed")]
+    if any(told < at + OFFER_MS for told in sure):
+        return "delivered", max(0, min(sure) - at) / 1000, None
+    if sure:
+        return "not delivered", None, "after the offer had passed"
+    if not wakes:
+        return "not delivered", None, "no wake recorded"
+    failed = wakes[-1].get("failed")
+    if failed and failed != "outcome_unknown":
+        return "not delivered", None, error_code(failed)
+    return "not confirmed", None, "no receipt"
+
+
+def offer_facts(entries, now):
+    """Offers of the resource queue as Facts; one that still stands and has no answer yet is left out."""
+    facts = []
+    for number, letter in enumerate(filter(is_letter, entries), 1):
+        named, at = re.match(r"Your turn: (\S+)", str(letter["text"])), parse_time(letter.get("at"))
+        if letter["from"] != QUEUE or not named or at is None or not letter.get("to"):
+            continue
+        wakes = [w for w in entries if w.get("type") == "wake" and w.get("atMs") and w.get("from") == letter["to"][0]
+                 and (number in w["given"] if w.get("given") else w["atMs"] >= at and (w.get("upTo") or 0) >= number)]
+        state, seconds, reason = offer_outcome(at, wakes)
+        if state == "delivered" or now >= at + OFFER_MS:
+            what = "offer test" if named.group(1).startswith(PROBE) else "offer"
+            facts.append(Fact(what, at, state, seconds, 1, reason))
     return facts
 
 
@@ -248,10 +287,16 @@ def read_facts(db, topics, now):
     finally:
         connection.close()
     facts = [callback_fact(record, now) for (text,) in rows if (record := read_json(text))]
+    return [fact for fact in facts if fact] + topic_facts(topics, now)
+
+
+def topic_facts(topics, now):
+    facts = []
     for topic in sorted(topics.glob("*.jsonl")):
         with topic.open(errors="replace") as lines:
-            facts += wake_facts([entry for line in lines if (entry := read_json(line))])
-    return [fact for fact in facts if fact]
+            entries = [entry for line in lines if (entry := read_json(line))]
+        facts += offer_facts(entries, now) if topic.stem == QUEUE_TOPIC else wake_facts(entries)
+    return facts
 
 
 def read_rollouts(folder):
