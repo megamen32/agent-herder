@@ -18,7 +18,8 @@ use herder::{
             mailbox::Context,
             mailbox_cold,
             mailbox_page::{Page, Params, handle},
-            mailbox_wake::{self, Lookup, TopicWake, next_lookup},
+            mailbox_session::canonical,
+            mailbox_wake::{self, Lookup, TopicWake, Use, next_lookup},
         },
         fleet::meshd::fanout::unique,
         scoped_stop::mcp_task_server::ScopedTaskServer,
@@ -358,10 +359,10 @@ impl Owners {
     /// Herder's reference for an address in a topic: asks the owners in the
     /// order `next_lookup` decides. A session that herder has not met yet is
     /// registered, which its harness confirms or refuses.
-    async fn resolve(&self, address: &str) -> Result<String, String> {
+    async fn resolve(&self, address: &str, needed: Use) -> Result<String, String> {
         let all = self.all();
         let names = all.iter().flat_map(Owner::names);
-        let Some((name, native)) = mailbox_wake::native_address(address, names) else {
+        let Some((name, native)) = mailbox_wake::native_address(address, needed, names) else {
             return Ok(address.to_owned());
         };
         let owners: Vec<&Owner> =
@@ -393,8 +394,8 @@ const OBSERVE: Duration = Duration::from_secs(30);
 
 impl Owners {
     /// The server that a session answers to, and herder's reference for it.
-    async fn owner(self: Arc<Self>, address: &str) -> Result<(Arc<ScopedTaskServer>, String), String> {
-        let session = self.resolve(address).await?;
+    async fn owner(self: Arc<Self>, address: &str, needed: Use) -> Result<(Arc<ScopedTaskServer>, String), String> {
+        let session = self.resolve(address, needed).await?;
         let known = session.clone();
         let server = tokio::task::spawn_blocking(move || self.of(&known))
             .await
@@ -408,8 +409,8 @@ impl Owners {
     }
 
     /// What a reading tool says about one session.
-    pub(crate) async fn read(self: Arc<Self>, tool: &str, address: &str, mut args: Value) -> Option<Value> {
-        let (server, session) = self.owner(address).await.ok()?;
+    pub async fn read(self: Arc<Self>, tool: &str, address: &str, mut args: Value) -> Option<Value> {
+        let (server, session) = self.owner(&canonical(address), Use::Read).await.ok()?;
         args["session_ref"] = json!(session);
         let request = catalog::dispatch(tool, args).ok()?;
         let answer = server.panel_call(request).await?;
@@ -435,7 +436,7 @@ pub fn spawn_waker(store: ChannelStore, owners: Owners) {
         let owners = owners.clone();
         async move {
             let address = args["session_ref"].as_str().unwrap_or_default();
-            let (server, session) = owners.owner(address).await?;
+            let (server, session) = owners.owner(address, Use::Deliver).await?;
             args["session_ref"] = json!(session);
             let request = catalog::dispatch("deliver_message", args)
                 .map_err(|_| "invalid_arguments".to_owned())?;
