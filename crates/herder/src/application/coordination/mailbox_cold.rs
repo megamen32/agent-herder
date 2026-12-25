@@ -20,10 +20,9 @@ const MAX_WAIT_MINUTES: i64 = 6 * 60;
 /// A little under the time between two full scans, so that each may ask once.
 pub const RECHECK_MS: i64 = 9 * MINUTE_MS;
 
-/// Minutes a prompt cache lives after the last turn, by a part of the model id.
-/// Checked 25.12.2026: Claude subscriptions keep it for an hour, OpenAI promises
-/// 30 minutes, DeepSeek clears it after a few hours.
-const COOLING_MINUTES: [(&str, i64); 3] = [(ANY, 60), ("gpt", 30), ("deepseek", 180)];
+/// Minutes a prompt cache lives after the last turn, unless the settings name
+/// the model.
+const COOLING_MINUTES: i64 = 60;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cooling {
@@ -35,7 +34,7 @@ pub struct Cooling {
 impl Default for Cooling {
     fn default() -> Self {
         Self {
-            minutes: COOLING_MINUTES.map(|(name, minutes)| (name.to_owned(), minutes)).to_vec(),
+            minutes: vec![(ANY.to_owned(), COOLING_MINUTES)],
             max_wait_ms: MAX_WAIT_MINUTES * MINUTE_MS,
         }
     }
@@ -120,25 +119,25 @@ mod tests {
 
     #[test]
     fn each_model_cools_in_its_own_time() {
-        let holds = |model: &str, idle| Cooling::default().holds(&status(json!(model), idle), NOW, NOW);
+        let (cooling, _) = parse(&json!({"cooling_minutes": {"small": 30, "Small-Fast": 180}}));
         // (model, minutes, held)
         for (model, idle, held) in [
-            ("claude-opus-5-6[1m]", 59, false),
-            ("claude-opus-5-6[1m]", 60, true),
-            ("GPT-5.6-astra", 29, false),
-            ("gpt-5.6-astra", 30, true),
-            ("deepseek-v4", 179, false),
-            ("deepseek-v4", 180, true),
+            (json!("large-5[1m]"), 59, false),
+            (json!("large-5[1m]"), 60, true),
+            (Value::Null, 60, true),
+            (json!("SMALL-2"), 29, false),
+            (json!("small-2"), 30, true),
+            (json!("small-fast-2"), 179, false),
+            (json!("small-fast-2"), 180, true),
         ] {
-            assert_eq!(holds(model, idle), held, "{model} {idle}");
+            assert_eq!(cooling.holds(&status(model.clone(), idle), NOW, NOW), held, "{model} {idle}");
         }
-        assert!(Cooling::default().holds(&status(Value::Null, 60), NOW, NOW), "an unnamed model is like any other");
     }
 
     #[test]
     fn a_letter_never_waits_forever_or_on_a_guess() {
         let cooling = Cooling::default();
-        let cold = status(json!("claude"), 600);
+        let cold = status(json!("m"), 600);
         let written = |minutes| NOW - minutes * MINUTE_MS;
         assert!(cooling.holds(&cold, written(359), NOW));
         assert!(!cooling.holds(&cold, written(360), NOW), "the longest wait is over");
@@ -153,17 +152,16 @@ mod tests {
     #[test]
     fn settings_name_models_and_the_longest_wait() {
         let (cooling, warnings) = parse(&json!({
-            "cooling_minutes": {"*": 5, "GPT": 90, "gpt-instant": 0, "claude": "long"},
+            "cooling_minutes": {"*": 5, "free": 0, "large": "long"},
             "max_wait_minutes": 10,
         }));
-        assert_eq!(warnings, ["mail.cooling_minutes.claude must be a number of minutes; the default stays"]);
+        assert_eq!(warnings, ["mail.cooling_minutes.large must be a number of minutes; the default stays"]);
         let holds = |model: &str, idle, waited: i64| {
             cooling.holds(&status(json!(model), idle), NOW - waited * MINUTE_MS, NOW)
         };
-        assert!(holds("claude", 5, 0) && holds("gpt-5", 90, 0) && !holds("gpt-5", 89, 0));
-        assert!(!holds("gpt-instant", 100_000, 0), "0 never cools");
-        assert!(holds("deepseek", 180, 0), "defaults stay for models not named");
-        assert!(!holds("claude", 60, 10));
+        assert!(holds("large", 5, 0) && !holds("large", 4, 0));
+        assert!(!holds("free-2", 100_000, 0), "0 never cools");
+        assert!(!holds("large", 60, 10));
         assert_eq!(parse(&Value::Null), (Cooling::default(), vec![]));
         assert_eq!(parse(&json!("text")).0, Cooling::default());
     }
