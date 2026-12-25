@@ -2,6 +2,7 @@
 use futures_util::{future::join_all, FutureExt};
 use herder::{
     application::{
+        coordination::mailbox_home,
         fleet::meshd::{
             fanout::{self, Route},
             fit, service, wire,
@@ -151,7 +152,8 @@ fn panel(native: Arc<ScopedTaskServer>) -> service::Dispatch {
                 herder::mcp::catalog::dispatch(&tool, args).map_err(|_| "invalid_request")?;
             let result = native.panel_call(request).await.ok_or("unsupported")?;
             if result.is_error == Some(true) && tool != "session_create" {
-                return Err("fleet_owner_refused");
+                return mailbox_home::seal(&tool, result.structured_content.as_ref())
+                    .ok_or("fleet_owner_refused");
             }
             result.structured_content.ok_or("fleet_invalid_response")
         })
