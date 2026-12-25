@@ -18,7 +18,9 @@ async fn live(instance: &ZcodeInstance) -> Result<Value, &'static str> {
         .await
         .map(|response| response.payload)
         .map_err(|_| "Native ZCode registry read failed");
-    let _ = connection.close().await;
+    // Dropping this one read-only socket is sufficient; a delayed close handshake
+    // must not discard an already received registry or consume the fallback budget.
+    drop(connection);
     response
 }
 
@@ -109,5 +111,17 @@ mod tests {
                 .unwrap()
                 .contains("Synthetic registry unavailable")
         );
+    }
+    #[tokio::test(start_paused = true)]
+    async fn busy_registry_respects_the_read_budget_and_falls_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.json");
+        std::fs::write(&config, br#"{"model":{"main":"fallback/model$low"}}"#).unwrap();
+        let observation = read_with(&config, None, std::future::pending())
+            .await
+            .unwrap();
+        assert_eq!(observation.source, "config");
+        assert_eq!(observation.rows[0].id, "fallback/model$low");
+        assert!(observation.warning.unwrap().contains("timed out"));
     }
 }
