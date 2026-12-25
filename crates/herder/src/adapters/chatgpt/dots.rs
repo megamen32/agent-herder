@@ -11,6 +11,8 @@ use super::{NormalizedMessage, Role};
 use serde_json::Value;
 
 const SESSION: &str = "dot_";
+#[path = "dots/history.rs"]
+pub mod history;
 
 fn lower_hex(s: &str, n: usize) -> bool {
     s.len() == n && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
@@ -96,25 +98,26 @@ pub fn room_id(tbo: &Value) -> Option<&str> {
 /// rows and rows without text or id are skipped; unknown shapes never fail the read.
 pub fn messages(page: &Value, own: &str) -> Vec<NormalizedMessage> {
     let Some(items) = page["items"].as_array() else { return Vec::new() };
-    items
-        .iter()
-        .filter(|item| item["deleted_at"].is_null())
-        .filter_map(|item| {
-            let (id, text) = (item["id"].as_str()?, item["content"]["text"].as_str()?);
-            let role = if item["account_user_id"].as_str() == Some(own) { Role::User } else { Role::Assistant };
-            Some(NormalizedMessage {
-                id: id.to_owned(),
-                role,
-                text: text.to_owned(),
-                attachments: Vec::new(),
-                create_time: item["created_at"].as_str().and_then(seconds),
-                model: None,
-                phase: None,
-                completion_status: None,
-                end_turn: None,
-            })
-        })
-        .collect()
+    let mut seen = std::collections::HashSet::new();
+    items.iter().filter_map(|item| message_row(item, own))
+        .filter(|row| seen.insert(row.id.clone())).collect()
+}
+
+fn message_row(item: &Value, own: &str) -> Option<NormalizedMessage> {
+    if !item["deleted_at"].is_null() { return None; }
+    let (id, text) = (item["id"].as_str().filter(|id| !id.is_empty())?, item["content"]["text"].as_str()?);
+    let role = if item["account_user_id"].as_str() == Some(own) { Role::User } else { Role::Assistant };
+    Some(NormalizedMessage {
+        id: id.to_owned(),
+        role,
+        text: text.to_owned(),
+        attachments: Vec::new(),
+        create_time: item["created_at"].as_str().and_then(seconds),
+        model: None,
+        phase: None,
+        completion_status: None,
+        end_turn: None,
+    })
 }
 
 /// What the Dot composer (`{editors, text}` as the page reports it) needs before a send.
