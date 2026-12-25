@@ -70,6 +70,7 @@ The goal is kept: its run begins with the first answer in that session. A turn a
   without `@`: every new correction then starts with «Продолжай через @name.» (a pause notice does not, and a
   repeated delivery keeps the text it was created with). Users name their app differently, so there is no default, and
   without the setting nothing is added. The file is read on every sweep.
+- Every chat with an open run is read every minute, up to 5 chats a tick; of the other chats one is read a minute.
 - A work chat whose tab is closed is opened again, one chat a minute. Until then its run is
   kept by the stored record: a correction that is already decided is sent, and the time limit still counts. An answer of
   the summarizer or the leader waits for the tab, because a person may have written in the chat meanwhile.

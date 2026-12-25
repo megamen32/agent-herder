@@ -1,0 +1,126 @@
+//! Several runs side by side: one minute tick reads every chat the autopilot works through, and at most one other.
+use super::*;
+use crate::adapters::cdp::CdpTargetIdentity;
+use crate::application::browser_chat_parent::BrowserMcp;
+use crate::application::completion::ParentSinkError;
+use crate::workflows::autopilot::{cron::{self, Outcome}, cron_state::PaceStore};
+use serde_json::{Value, json};
+use std::{collections::BTreeMap, io, sync::{Arc, Mutex}};
+
+const CHATS: [&str; 6] = ["a", "b", "c", "d", "e", "f"];
+
+#[derive(Default)]
+struct Store(Mutex<Pace>);
+
+impl PaceStore for Store {
+    fn load(&self, _profile: &str) -> io::Result<Pace> {
+        Ok(self.0.lock().unwrap().clone())
+    }
+    fn save(&self, _profile: &str, pace: &Pace) -> io::Result<()> {
+        *self.0.lock().unwrap() = pace.clone();
+        Ok(())
+    }
+}
+
+/// Six open chats that answer their conversation; a claim of `limited` is refused with a retry.
+#[derive(Default)]
+struct Browser {
+    limited: Option<&'static str>,
+    claims: Mutex<Vec<String>>,
+}
+
+impl BrowserMcp for Browser {
+    fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
+        match tool {
+            "browser_tabs" => {
+                let tab = |(index, chat): (usize, &&str)| json!({"tabId": index + 1, "url": format!("https://chatgpt.com/c/{chat}")});
+                Ok(json!({"tabs": CHATS.iter().enumerate().map(tab).collect::<Vec<_>>()}))
+            }
+            "browser_tab_claim" => {
+                let chat = CHATS[args["tabId"].as_u64().unwrap() as usize - 1];
+                self.claims.lock().unwrap().push(chat.to_owned());
+                if self.limited == Some(chat) {
+                    return Err(ParentSinkError { code: "browser_chat_tool_error", retry_at: None, retry_after_ms: Some(240_000), message: "owner_read_cooling_down".into() });
+                }
+                Ok(json!({"tabId": args["tabId"], "leaseId": "lease", "sessionId": "session"}))
+            }
+            "browser_cdp" => {
+                let chat = self.claims.lock().unwrap().last().unwrap().clone();
+                let read = args["params"]["expression"].as_str().unwrap_or_default().contains("herder.chatgpt.read");
+                let value = if read {
+                    json!({"origin": "https://chatgpt.com", "scope": "acct", "value": {"id": chat, "messages": [], "omitted": false}})
+                } else {
+                    json!({"origin": "https://chatgpt.com", "scope": "acct", "path": format!("/c/{chat}"), "href": format!("https://chatgpt.com/c/{chat}")})
+                };
+                Ok(json!({"result": {"value": value}}))
+            }
+            _ => Ok(json!({})),
+        }
+    }
+}
+
+fn ids(names: &[&str]) -> Vec<String> {
+    names.iter().map(|name| (*name).to_owned()).collect()
+}
+
+/// The chats claimed in one tick at `now_ms`, in order.
+fn tick(store: &Store, browser: &Arc<Browser>, now_ms: u64, active: &[&str]) -> Vec<String> {
+    let identity = CdpTargetIdentity { node_id: "n".into(), instance_id: "i".into(), browser_context_id: "c".into(), target_id: "t".into() };
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let outcome = runtime
+        .block_on(cron::tick(true, store, move || now_ms, &tokio::sync::Mutex::new(()), browser.clone(), identity, "maha", "acct", &ids(active)))
+        .unwrap();
+    assert!(matches!(outcome, Outcome::Swept(_)));
+    std::mem::take(&mut *browser.claims.lock().unwrap())
+}
+
+/// Every chat was read once, long ago, so no chat is new.
+fn all_read_at(at_ms: u64) -> Store {
+    Store(Mutex::new(Pace { last_read_ms: CHATS.iter().map(|chat| ((*chat).to_owned(), at_ms)).collect(), ..Pace::default() }))
+}
+
+#[test]
+fn autopilot_working_reads_every_run_is_read_every_minute() {
+    let (store, browser) = (all_read_at(0), Arc::new(Browser::default()));
+    let start = 1_000_000;
+    for minute in 0..5 {
+        let claims = tick(&store, &browser, start + minute * 60_000, &["b", "d", "e"]);
+        let of = |chat: &str| claims.iter().filter(|claim| *claim == chat).count();
+        assert_eq!((of("b"), of("d"), of("e")), (1, 1, 1), "minute {minute}: {claims:?}");
+        assert!(claims.len() <= 4, "at most one idle chat in a tick: {claims:?}");
+    }
+}
+
+#[test]
+fn autopilot_working_reads_a_tick_without_runs_reads_one_chat() {
+    let (store, browser) = (all_read_at(0), Arc::new(Browser::default()));
+    assert_eq!(tick(&store, &browser, 1_000_000, &[]).len(), 1);
+    assert_eq!(tick(&store, &browser, 1_060_000, &[]).len(), 1);
+}
+
+#[test]
+fn autopilot_working_reads_a_rate_limit_ends_the_tick() {
+    let store = Store(Mutex::new(Pace { last_read_ms: BTreeMap::from([("a".into(), 1), ("b".into(), 2), ("c".into(), 3), ("d".into(), 900_000), ("e".into(), 900_000), ("f".into(), 900_000)]), ..Pace::default() }));
+    let browser = Arc::new(Browser { limited: Some("b"), ..Browser::default() });
+    assert_eq!(tick(&store, &browser, 1_000_000, &["a", "b", "c"]), ids(&["a", "b"]));
+}
+
+#[test]
+fn autopilot_working_reads_next_table() {
+    let state = Pace { last_read_ms: BTreeMap::from([("a".into(), 10), ("b".into(), 5), ("c".into(), 99_000)]), ..Pace::default() };
+    let listed = ids(&["a", "b", "c", "d"]);
+    let now = 100_000;
+    let cases: Vec<(&str, &[&str], &[&str], usize, u64, Option<&str>)> = vec![
+        ("the first read is not ours", &["a", "b"], &[], 0, now, None),
+        ("the stalest run", &["a", "b"], &["d"], 1, now, Some("b")),
+        ("touched in this tick", &["a", "b"], &["b"], 1, now, Some("a")),
+        ("read a second ago", &["c"], &["d"], 1, now, None),
+        ("no run", &[], &["d"], 1, now, None),
+        ("a run without a tab", &["x"], &["d"], 1, now, None),
+        ("enough for one tick", &["a", "b"], &["d"], PER_TICK, now, None),
+        ("the budget is over", &["a", "b"], &["d"], 1, now - BUDGET_MS, None),
+    ];
+    for (name, active, touched, read, started, expected) in cases {
+        assert_eq!(next(&listed, &state, now, &ids(active), &ids(touched), read, started).as_deref(), expected, "{name}");
+    }
+}
