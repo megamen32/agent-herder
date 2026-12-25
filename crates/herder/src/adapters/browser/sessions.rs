@@ -4,7 +4,7 @@ mod first_send;
 pub(in crate::adapters::browser) mod lease_wait;
 mod text_binding;
 mod bounded_read;
-mod read_gap; pub(in crate::adapters::browser) mod tasks;
+pub(in crate::adapters::browser) mod read_gap; pub(in crate::adapters::browser) mod tasks;
 mod read_step;
 mod anchor_pause;
 pub(super) mod reread;

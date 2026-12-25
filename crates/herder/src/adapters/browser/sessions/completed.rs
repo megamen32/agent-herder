@@ -367,6 +367,7 @@ pub(super) async fn with_opened_tab<T: Send + 'static>(
         // Our own spacing of reads, not an answer of the provider: it names itself.
         return Err(RpcError::Paused("local_read_pause", wait));
     }
+    diag_emit(&format!("chatgpt read-open asker={:?} chat={}", super::read_gap::asker(), remote.get(..8).unwrap_or(remote)));
     let remote = remote.to_owned();
     let (chat, shown) = (remote.clone(), remote.clone());
     // Where a tab created for this read enters (the chat itself), and the provider, for the closure that outlives `config`.
