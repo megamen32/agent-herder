@@ -45,6 +45,7 @@ lane_pages() {
   for name in draft hydrate gone_tabs closed_tab_read receipt markup lost_end old_tab cut_stream extensions; do
     smoke "chatgpt_${name}_smoke.py" "browser-tabs-${name//_/-}"
   done
+  smoke deepseek_smoke.py browser-tabs-deepseek
 }
 
 if [ $# -gt 0 ]; then "lane_$1"; exit; fi

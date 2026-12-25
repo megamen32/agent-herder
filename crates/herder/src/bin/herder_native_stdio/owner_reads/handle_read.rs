@@ -66,8 +66,17 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
                 return Ok(owner_status::snapshot(&policy.harness, &instance.instance_id, id, read));
             }
             let revision = observation_revision(identity, policy, &canonical).ok();
-            let mut raw = native("getRawTranscript", json!({"id":address.native_session_id}))
-                .map_err(|_| "source_unavailable")?;
+            let mut raw = match native("getRawTranscript", json!({"id":address.native_session_id})).map_err(Into::into) {
+                Ok(raw) => raw,
+                // An adapter that offers no transcript still knows whether its session is at work.
+                Err(ReadFailure::Unsupported) if options.observation_only => {
+                    let id = &address.native_session_id;
+                    let read = native("getSession", json!({"id":id})).map_err(Into::into);
+                    let seen = owner_status::session_snapshot(&policy.harness, &instance.instance_id, id, read);
+                    return Ok(callback_status::observe(policy, &canonical.0, seen));
+                }
+                Err(_) => return Err("source_unavailable"),
+            };
             validate_raw(&raw)?;
             raw["lineage"] = export_lineage(identity, policy, &canonical)?;
             let bytes = STANDARD

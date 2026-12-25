@@ -58,6 +58,43 @@ pub(super) fn snapshot(
     out
 }
 
+/// The status of a session whose adapter has no transcript to export: what `getSession` says.
+pub(super) fn session_snapshot(provider: &str, owner: &str, id: &str, read: Result<Value, ReadFailure>) -> Value {
+    let value = match read {
+        Ok(Value::Null) => return ReadFailure::Missing.diagnostic(owner),
+        Ok(value) if value["id"] == id => value,
+        Ok(_) => return ReadFailure::Identity.diagnostic(owner),
+        Err(reason) => return reason.diagnostic(owner),
+    };
+    let Some(status) = value["status"].as_str() else {
+        return ReadFailure::Protocol.diagnostic(owner);
+    };
+    json!({"status":status, "runtimeStatus":status, "provider":provider, "model":value["model"],
+        "lastActivityAt":value["lastActivity"], "source":"session", "complete":false,
+        "status_authoritative":status != "unknown",
+        "limitations":["Status only: this adapter exports no transcript. Read session_messages for the answer."]})
+}
+
+#[test]
+fn a_session_without_a_transcript_still_has_a_status() {
+    let of = |read| session_snapshot("web", "a", "x", read);
+    for (status, known) in [("running", true), ("idle", true), ("unknown", false)] {
+        let seen = of(Ok(json!({"id":"x","status":status})));
+        assert_eq!(seen["status"], status);
+        assert_eq!(seen["status_authoritative"], known);
+    }
+    for read in [
+        Ok(Value::Null),
+        Ok(json!({"id":"y","status":"idle"})),
+        Ok(json!({"id":"x"})),
+        Err(ReadFailure::RpcTimeout),
+    ] {
+        let seen = of(read);
+        assert_eq!(seen["owner"], "a");
+        assert!(seen.get("status").is_none());
+    }
+}
+
 #[test]
 fn a_cached_status_is_authoritative_only_with_the_pages_own_turn() {
     let idle = |extra: Value| {

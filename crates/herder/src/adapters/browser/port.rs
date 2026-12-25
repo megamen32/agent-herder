@@ -519,7 +519,7 @@ impl Page {
     pub(super) async fn cancel(&mut self, remote: &str, input: &str) -> Result<bool, RpcError> {
         match self {
             Self::ChatGpt(page) => Ok(page.cancel_turn(remote, input).await?),
-            Self::DeepSeek(_) => Ok(false),
+            Self::DeepSeek(page) => Ok(page.cancel_turn(remote, input).await?),
             Self::Zai(page) => Ok(page.cancel_turn(remote, input).await?),
         }
     }

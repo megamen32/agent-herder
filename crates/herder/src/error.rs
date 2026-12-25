@@ -60,6 +60,7 @@ pub(crate) fn safe_refusal_reason(reason: &str) -> Option<&'static str> {
         "browser_page_unavailable" => Some("browser_page_unavailable"),
         "browser_tab_capacity" => Some("browser_tab_capacity"),
         "browser_tab_identity" => Some("browser_tab_identity"),
+        "browser_site_refused" => Some("browser_site_refused"),
         "chatgpt_composer_preflight" => Some("chatgpt_composer_preflight"),
         "chatgpt_editor_unavailable" => Some("chatgpt_editor_unavailable"),
         "chatgpt_draft_present" => Some("chatgpt_draft_present"),
@@ -107,6 +108,7 @@ mod refusal_reason_tests {
             ("browser_before_send", Some("browser_before_send")),
             ("browser_tab_capacity", Some("browser_tab_capacity")),
             ("browser_tab_identity", Some("browser_tab_identity")),
+            ("browser_site_refused", Some("browser_site_refused")),
             ("chatgpt_composer_preflight", Some("chatgpt_composer_preflight")),
             ("chatgpt_composer_preflight: private text", None),
         ] {

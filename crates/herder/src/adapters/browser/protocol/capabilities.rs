@@ -19,7 +19,7 @@ pub(super) fn capabilities(config: &Config) -> Value {
         "capabilities":{"concurrentReads":true,"singleTurn":false,"liveEmptyValid":matches!(provider, Provider::ChatGpt | Provider::Zai),"liveCache":matches!(provider, Provider::ChatGpt | Provider::Zai),"noSessionConvert":matches!(provider, Provider::ChatGpt | Provider::Zai),"quotaFallback":true,"nativeProtocol":transport,"methods":&methods,"deliveryModes":["queue"],
         "registryArchive":methods::registry_archive(provider),
         "controlCapabilities":{"cancelTurn":true,"permissionReply":false,"steer":false},
-        "browserFeatures":{"projects":false,"modelSwitch":matches!(provider, Provider::ChatGpt),"attachments":true,
+        "browserFeatures":{"projects":false,"modelSwitch":matches!(provider, Provider::ChatGpt),"attachments":provider.supports_attachments(),
             "accountArchiveViaCdp":methods.contains(&"archiveSession"),
             "guardedRecovery":provider.supports_guarded_recovery(),
             "attachmentCaptionRequired":provider.requires_attachment_caption(),
@@ -43,5 +43,6 @@ fn chatgpt_archive_is_declared_as_a_registry_hide() {
         assert!(!native.contains(&"archiveSession"));
         assert_eq!(declared["browserFeatures"]["accountArchiveViaCdp"], false);
         assert!(native.contains(&"sendMessage"));
+        assert_eq!(declared["browserFeatures"]["attachments"], provider != Provider::DeepSeek);
     }
 }
