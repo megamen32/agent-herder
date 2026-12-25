@@ -36,8 +36,19 @@ pub enum HistoryError {
     IncompleteWithoutMessages,
 }
 
+// Retain the native identity until pages have been joined. The display
+// projection deliberately collapses all non-owner authors and rounds times;
+// neither loss is an authorization to equate different native observations.
+#[derive(Clone, PartialEq)]
+struct CheckedRow {
+    message: NormalizedMessage,
+    author: String,
+    raw_time: String,
+    time: chrono::DateTime<chrono::FixedOffset>,
+}
+
 struct Page {
-    rows: Vec<NormalizedMessage>,
+    rows: Vec<CheckedRow>,
     older: Option<String>,
     has_newer: bool,
 }
@@ -51,10 +62,36 @@ fn cursor(value: &Value, key: &str) -> Result<Option<String>, HistoryError> {
     }
 }
 
-fn ordered(rows: &[NormalizedMessage]) -> bool {
-    let mut known=rows.iter().filter_map(|row|row.create_time);
-    let Some(mut previous)=known.next() else { return true; };
-    known.all(|at| { let ordered=previous<=at; previous=at; ordered })
+fn ordered(rows: &[CheckedRow]) -> bool {
+    rows.windows(2).all(|pair| pair[0].time <= pair[1].time)
+}
+
+fn native_id(value: &Value) -> Option<&str> {
+    value.as_str().filter(|id| !id.is_empty() && id.len()<=4096 && !id.chars().any(char::is_control))
+}
+
+fn checked_row(item: &Value, own: &str) -> Result<Option<CheckedRow>,HistoryError> {
+    if !item.is_object() || native_id(&item["id"]).is_none() { return Err(HistoryError::MalformedPage); }
+    if let Some(deleted) = item.get("deleted_at").filter(|value| !value.is_null()) {
+        // An explicit, identified tombstone is not a displayed message.
+        let stamp=deleted.as_str().ok_or(HistoryError::MalformedPage)?;
+        chrono::DateTime::parse_from_rfc3339(stamp).map_err(|_|HistoryError::MalformedPage)?;
+        return Ok(None);
+    }
+    let author=native_id(&item["account_user_id"]).ok_or(HistoryError::MalformedPage)?;
+    let raw_time=item["created_at"].as_str().ok_or(HistoryError::MalformedPage)?;
+    let time=chrono::DateTime::parse_from_rfc3339(raw_time).map_err(|_|HistoryError::MalformedPage)?;
+    let content=item["content"].as_object().ok_or(HistoryError::MalformedPage)?;
+    match content.get("text") {
+        Some(Value::String(_)) => {}
+        // A real attachment-only row is not malformed or a text message.
+        // Its native identity/time and explicit attachment evidence are required.
+        None | Some(Value::Null) if content.get("attachments").and_then(Value::as_array)
+            .is_some_and(|files| !files.is_empty() && files.iter().all(Value::is_object)) => return Ok(None),
+        _ => return Err(HistoryError::MalformedPage),
+    }
+    let message=message_row(item,own).ok_or(HistoryError::MalformedPage)?;
+    Ok(Some(CheckedRow {message,author:author.into(),raw_time:raw_time.into(),time}))
 }
 
 fn parse(room: &RoomBinding, page: &Value) -> Result<Page, HistoryError> {
@@ -70,20 +107,14 @@ fn parse(room: &RoomBinding, page: &Value) -> Result<Page, HistoryError> {
     let items = page["items"].as_array().ok_or(HistoryError::MalformedPage)?;
     let older = cursor(page,"prev_cursor")?;
     let has_newer = cursor(page,"next_cursor")?.is_some();
-    let mut rows: Vec<NormalizedMessage> = Vec::new();
+    let mut rows: Vec<CheckedRow> = Vec::new();
     let mut ids: HashMap<String,usize> = HashMap::new();
     for item in items {
-        if !item.is_object() { return Err(HistoryError::MalformedPage); }
-        // Preserve existing semantics for deleted rows and non-text attachments.
-        if !item["deleted_at"].is_null() || item["content"]["text"].as_str().is_none() { continue; }
-        if item["account_user_id"].as_str().is_none_or(str::is_empty) {
-            return Err(HistoryError::MalformedPage);
-        }
-        let row=message_row(item,&room.owner).ok_or(HistoryError::MalformedPage)?;
-        if let Some(index)=ids.get(&row.id) {
+        let Some(row)=checked_row(item,&room.owner)? else { continue; };
+        if let Some(index)=ids.get(&row.message.id) {
             if rows[*index]!=row { return Err(HistoryError::ConflictingOverlap); }
         } else {
-            ids.insert(row.id.clone(),rows.len());
+            ids.insert(row.message.id.clone(),rows.len());
             rows.push(row);
         }
     }
@@ -93,13 +124,13 @@ fn parse(room: &RoomBinding, page: &Value) -> Result<Page, HistoryError> {
 
 /// Only an exact boundary overlap can be a repeated page edge. Never sort
 /// provider rows or interleave conflicting observations of a native ID.
-fn join(older: Vec<NormalizedMessage>, current: &[NormalizedMessage]) -> Result<Vec<NormalizedMessage>,HistoryError> {
-    let known: HashSet<&str> = current.iter().map(|row|row.id.as_str()).collect();
-    let overlap=older.iter().filter(|row|known.contains(row.id.as_str())).count();
+fn join(older: Vec<CheckedRow>, current: &[CheckedRow]) -> Result<Vec<CheckedRow>,HistoryError> {
+    let known: HashSet<&str> = current.iter().map(|row|row.message.id.as_str()).collect();
+    let overlap=older.iter().filter(|row|known.contains(row.message.id.as_str())).count();
     if overlap>current.len() || older[older.len()-overlap..]!=current[..overlap] {
         return Err(HistoryError::ConflictingOverlap);
     }
-    let joined: Vec<_>=older.into_iter().take_while(|row|!known.contains(row.id.as_str()))
+    let joined: Vec<_>=older.into_iter().take_while(|row|!known.contains(row.message.id.as_str()))
         .chain(current.iter().cloned()).collect();
     if !ordered(&joined) { return Err(HistoryError::ConflictingOverlap); }
     Ok(joined)
@@ -108,7 +139,7 @@ fn join(older: Vec<NormalizedMessage>, current: &[NormalizedMessage]) -> Result<
 pub struct RoomHistory {
     room: RoomBinding,
     limit: usize,
-    rows: Vec<NormalizedMessage>,
+    rows: Vec<CheckedRow>,
     next: Option<String>,
     requested: HashSet<String>,
     pages: usize,
@@ -175,7 +206,7 @@ impl RoomHistory {
         let omitted=self.stopped || self.next.is_some() || self.unseen_newer || self.rows.len()>self.limit;
         if omitted && self.rows.is_empty() { return Err(HistoryError::IncompleteWithoutMessages); }
         let skip=self.rows.len().saturating_sub(self.limit);
-        Ok(HistoryResult {messages:self.rows.into_iter().skip(skip).collect(),omitted,pages_read:self.pages})
+        Ok(HistoryResult {messages:self.rows.into_iter().skip(skip).map(|row|row.message).collect(),omitted,pages_read:self.pages})
     }
 }
 
@@ -266,6 +297,17 @@ mod tests {
         let result=history.finish().unwrap();
         assert_eq!(ids(&result),["m5","m6"]);
         assert!(result.omitted);
+
+        for invalid in [
+            json!({"id":"missing-attachment","account_user_id":"dot","created_at":"2026-12-20T10:03:00Z","content":{}}),
+            json!({"id":"empty-attachment","account_user_id":"dot","created_at":"2026-12-20T10:03:00Z","content":{"attachments":[]}}),
+            json!({"id":"invalid-time","account_user_id":"dot","created_at":"not-a-timestamp","content":{"text":"x"}}),
+            json!({"id":"invalid-tombstone","deleted_at":true}),
+            json!({"id":"wrong-content","account_user_id":"dot","created_at":"2026-12-20T10:03:00Z","content":{"text":5,"attachments":[{"id":"file"}]}}),
+        ] {
+            let malformed=json!({"room_id":ROOM,"items":[invalid],"prev_cursor":null,"next_cursor":null});
+            assert!(matches!(RoomHistory::start(room.clone(),&malformed,20),Err(HistoryError::MalformedPage)));
+        }
 
         let genuine_nontext=json!({"room_id":ROOM,"items":[
             {"id":"deleted","deleted_at":"2026-12-20T10:02:00Z","content":{}},
