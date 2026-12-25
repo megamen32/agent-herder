@@ -559,14 +559,16 @@ async fn ask_recovers_unique_post_baseline_wire_prompt_without_resending() {
     application.attach_reads(child.clone());
     let run = application.start_run(
         "ask-uncertain-message".into(),
-        format!("async function main() {{ return await ask('continue', {{session:'{SESSION}', harness:'chatgpt', schema:{}, maxMs:5000, retries:2}}); }}", schema()),
+        format!("export default async function main() {{ return await ask('continue', {{session:'{SESSION}', route:[{{harness:'chatgpt'}}], schema:{}, maxMs:5000, retries:2}}); }}", schema()),
         Value::Null,
     ).unwrap();
     let done = terminal_with_ticks(&application, &run.id).await;
-    assert_eq!(done.result, Some(json!({"ok":true})), "{done:?}");
     let state = child.state.lock().unwrap();
     assert_eq!(state.sent.len(), 1, "uncertain delivery is never replayed");
     assert_eq!(state.sent[0].1, wire_prompt(), "reconcile the actual transformed wire prompt");
+    assert_eq!(done.result, Some(json!({"ok":true})),
+        "{done:?}; sends={}, baseline_reads={}, later_reads={}",
+        state.sent.len(), state.baseline_reads, state.later_reads);
     assert_eq!(state.baseline_reads, 1, "one baseline before this delivery");
     assert!(state.later_reads > 0, "read the prompt and answer after the lost receipt");
 }

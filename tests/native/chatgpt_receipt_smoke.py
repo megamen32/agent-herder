@@ -13,7 +13,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE / "chatgpt_stand"))
 from ahap_opencode_stand import RpcProcess  # noqa: E402
-from bezbrowser_smoke import mutate  # noqa: E402
+from bezbrowser_smoke import mutate, owner_task  # noqa: E402
 from browser_adapter_smoke import exact  # noqa: E402
 from chatgpt_draft_smoke import main  # noqa: E402
 from stand import CHATGPT, World, base_env, bridge_config, owner_profiles, wait_for  # noqa: E402
@@ -41,7 +41,19 @@ def run(stack, bins, root):
     exact(own, [], "no request of ours after the click")
     diag = [line for found in home.rglob("native-diag.log") for line in found.read_text().splitlines()]
     exact([line for line in diag if "cooldown armed" in line], [], "no cooldown of the profile from our own reads")
+    refuse_too_long(rpc, world, created)
     return {"seconds": round(took, 1)}
+
+
+def refuse_too_long(rpc, world, created):
+    """A text longer than the browser takes is refused before any click, and the sender is told that reason and
+    what to do: `browser_before_send` read as a passing trouble of the page, worth one more try with the same text."""
+    sent = len(world.rows("event"))
+    answer, _ = owner_task(rpc, "deliver_message", {"session_ref": created["create"]["session_ref"], "request_key": "too-long",
+                                                    "message": "я" * 16_001, "mode": "start"})
+    refusal = answer["result"]["structuredContent"]
+    exact([refusal.get(key) for key in ("reason", "field", "effect")], ["message_too_long", "message", "none"], f"the refusal names its reason: {refusal}")
+    exact(len(world.rows("event")), sent, "nothing was sent")
 
 
 if __name__ == "__main__":
