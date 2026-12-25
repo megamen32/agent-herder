@@ -196,7 +196,7 @@ impl WorkflowApplication {
                 issued_rev: 0,
             },
         );
-        self.spawn_advance_from_poll(
+        let settled = self.spawn_advance_from_poll(
             id.to_owned(),
             source.to_owned(),
             completed,
@@ -204,6 +204,9 @@ impl WorkflowApplication {
             dispatch.clone(),
             Some(completion.message_id.clone()),
         );
+        if settled {
+            archive_child(id, call, dispatch, &host);
+        }
     }
 
     /// Park a child question: record it durably, route it to the leader (or
@@ -299,4 +302,20 @@ impl WorkflowApplication {
             self.poll_leader(id, call, dispatch);
         }
     }
+}
+
+/// Best effort beside the run: the answer is saved already, and a session that
+/// could not be archived only spends as before.
+fn archive_child(id: &str, call: &PendingCall, dispatch: &Value, host: &Arc<WorkflowHost>) {
+    let caps = manifest::caps(dispatch["harness"].as_str().unwrap_or_default());
+    let ask = format!("{id}:{}", call.key);
+    let Some(request) = ask_target::archive_answered(dispatch, caps, &ask) else { return };
+    let port = if dispatch["remote"] == true { FLEET.get() } else { host.reads.get() };
+    let (Some(port), identity) = (port.cloned(), host.identity.clone()) else { return };
+    tokio::spawn(async move {
+        let archived = port.call(&identity, request).await.is_some_and(|result| result.is_error != Some(true));
+        if !archived {
+            crate::application::log_queue::line(format!("[workflow {ask}] finished child was not archived"));
+        }
+    });
 }

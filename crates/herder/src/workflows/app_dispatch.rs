@@ -281,6 +281,7 @@ impl WorkflowApplication {
                         });
                     let dispatch = &mut result["dispatch"][&call.key];
                     dispatch["session_ref"] = json!(session_ref);
+                    dispatch["created_child"] = json!(given == ask_target::Target::Create);
                     dispatch["native_session_id"] = json!(native_session_id);
                     dispatch["child_instance"] = json!(instance);
                     dispatch["instance"] = json!(remote_instance);

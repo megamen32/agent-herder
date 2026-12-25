@@ -268,7 +268,11 @@ impl ApplicationPort for OwnerApp {
                 return Some(result);
             }
             let session = match &request {
-                catalog::Request::Session(catalog::Session::Messages { session_ref, .. })
+                catalog::Request::Session(
+                    catalog::Session::Messages { session_ref, .. }
+                    | catalog::Session::Archive { session_ref, .. }
+                    | catalog::Session::Unarchive { session_ref, .. },
+                )
                 | catalog::Request::Stop(catalog::Stop::Stop { session_ref, .. }) => {
                     SessionRef(session_ref.clone())
                 }
@@ -310,6 +314,12 @@ impl ApplicationPort for OwnerApp {
                 )
             };
             match &request {
+                catalog::Request::Session(catalog::Session::Archive { session_ref, request_key }) => {
+                    Some(self.set_archived(identity, &grants, session_ref, request_key, true))
+                }
+                catalog::Request::Session(catalog::Session::Unarchive { session_ref, request_key }) => {
+                    Some(self.set_archived(identity, &grants, session_ref, request_key, false))
+                }
                 catalog::Request::Session(_) => match authority() {
                     Ok(authority) => {
                         ScopedReadApplication::new(

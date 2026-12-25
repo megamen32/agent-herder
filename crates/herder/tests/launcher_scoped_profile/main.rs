@@ -29,6 +29,7 @@ mod codex_links;
 mod codex_primary_shared;
 mod fake_opencode;
 mod hand_out;
+mod opencode_archive;
 mod opencode_messages;
 mod opencode_wait;
 mod owner_exec_cwd;

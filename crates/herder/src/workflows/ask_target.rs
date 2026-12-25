@@ -1,6 +1,7 @@
 //! Pure choice of the session an `agent.ask` is delivered to. An ask that names a `session` (an
 //! autopilot ask to its role chat) is delivered to that session; every other ask creates a named
 //! child session, as before. The dispatch edge that acts on this is `app_dispatch.rs`.
+use crate::{domain::harness_caps::HarnessCaps, mcp::catalog};
 use serde_json::{Value, json};
 
 /// Refusal code of a role session that the delivery could not reach. Nothing was sent.
@@ -54,6 +55,18 @@ pub fn not_sent(refusal: Option<Value>) -> Value {
         }
         _ => json!({"code": UNRESOLVED, "effect": "none"}),
     }
+}
+
+/// Pure: how to put away the child of an answered ask. Only a session the ask created itself, and
+/// only where a finished session goes on spending. It can still be read, messaged and restored.
+pub fn archive_answered(dispatch: &Value, caps: &HarnessCaps, ask: &str) -> Option<catalog::Request> {
+    let session_ref = dispatch["session_ref"].as_str()?;
+    (caps.idle_session_costs && dispatch["created_child"] == true).then(|| {
+        catalog::Request::Session(catalog::Session::Archive {
+            session_ref: session_ref.to_owned(),
+            request_key: format!("{ask}:archive"),
+        })
+    })
 }
 
 #[cfg(test)]
@@ -114,6 +127,21 @@ mod tests {
         ];
         for (refusal, expected) in cases {
             assert_eq!(not_sent(refusal.clone()), expected, "{refusal:?}");
+        }
+    }
+
+    #[test]
+    fn only_an_own_child_that_goes_on_spending_is_archived() {
+        let spends = HarnessCaps { idle_session_costs: true, ..Default::default() };
+        let own = json!({"session_ref": "session:a", "created_child": true});
+        for (dispatch, caps, archived) in [
+            (own.clone(), &spends, true),
+            (own, &HarnessCaps::default(), false),
+            (json!({"session_ref": "session:a", "created_child": false}), &spends, false),
+            (json!({"session_ref": "session:a"}), &spends, false),
+            (json!({"created_child": true}), &spends, false),
+        ] {
+            assert_eq!(archive_answered(&dispatch, caps, "run:0").is_some(), archived, "{dispatch}");
         }
     }
 }
