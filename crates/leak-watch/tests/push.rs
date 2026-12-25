@@ -55,7 +55,7 @@ fn a_pushed_secret_is_found_once_even_when_the_next_commit_removes_it() {
     let (found, later) = checker.check(&account, &repo, &url, &tips).unwrap();
     assert_eq!(found.len(), 1);
     assert_eq!((found[0].what.as_str(), found[0].path.as_str(), found[0].commit.len()), ("bot", "a b.txt", 40));
-    assert!(!text(&found[0]).contains(SECRET));
+    assert!(!text(&found).contains(SECRET));
 
     let (found, _) = checker.check(&account, &repo, &url, &later).unwrap();
     assert!(found.is_empty());
