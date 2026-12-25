@@ -25,7 +25,7 @@ pub(super) fn overtakes(method: &str) -> bool {
     matches!(method, "listSessions" | "getSession" | "getSessionMessages" | "watchdogObserve")
 }
 
-type Writer = mpsc::Sender<(Vec<u8>, mpsc::SyncSender<Result<(), ()>>)>;
+use super::writer::Writer;
 
 pub(super) struct Side {
     writer: Writer,
