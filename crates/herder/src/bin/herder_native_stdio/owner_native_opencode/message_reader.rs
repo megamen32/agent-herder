@@ -48,12 +48,35 @@ impl ScopedMessageReader for MessageReader {
     fn read_messages(&mut self, target: &SessionAddress) -> Result<serde_json::Value, ()> {
         let reader = self.0.lock().map_err(|_| ())?.clone();
         let target = target.clone();
-        let messages =
-            thread_block_on(async move { reader.messages(&target).await }).map_err(|_| ())?;
-        Ok(json!({
-            "messages": messages.messages,
-            "next_cursor": messages.next,
-            "complete": messages.next.is_none(),
-        }))
+        thread_block_on(async move { reader.messages(&target).await }).map(page).map_err(|_| ())
+    }
+    fn read_turn_messages(&mut self, target: &SessionAddress) -> Result<serde_json::Value, ()> {
+        let reader = self.0.lock().map_err(|_| ())?.clone();
+        let target = target.clone();
+        thread_block_on(async move { reader.reader.workflow_turn_messages(&target).await })
+            .map(page)
+            .map_err(|_| ())
+    }
+}
+
+/// Pure: complete means that no older page is left.
+fn page(messages: OpenCodeSessionMessages) -> serde_json::Value {
+    json!({
+        "messages": messages.messages,
+        "next_cursor": messages.next,
+        "complete": messages.next.is_none(),
+    })
+}
+
+#[test]
+fn a_page_is_complete_without_a_next_one() {
+    for (next, complete) in [(None, true), (Some("older"), false)] {
+        let read = page(OpenCodeSessionMessages {
+            session_id: "ses_fixture".into(),
+            messages: Vec::new(),
+            previous: None,
+            next: next.map(str::to_owned),
+        });
+        assert_eq!(read, json!({"messages":[],"next_cursor":next,"complete":complete}));
     }
 }

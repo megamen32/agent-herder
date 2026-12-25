@@ -384,11 +384,6 @@ pub(super) fn start_opencode_fixture_with_id(
     f: &Fixture,
     native_session_id: &str,
 ) -> (FixtureChild, FixtureChild, serde_json::Value) {
-    use herder::{
-        domain::address::NodeRef,
-        ownership::manifest::{AuthorityRoute, StorageAuthority, StorageId, StorageMarker},
-    };
-    use serde_json::json;
     use std::io::{BufRead, BufReader};
 
     let mut server = FixtureChild(
@@ -407,10 +402,26 @@ pub(super) fn start_opencode_fixture_with_id(
     BufReader::new(server.0.stdout.take().unwrap())
         .read_line(&mut port)
         .unwrap();
+    let (owner, session) = start_opencode_owner(f, native_session_id, port.trim().parse().unwrap());
+    (server, owner, session)
+}
+
+/// The native OpenCode owner over a server that listens already.
+pub(super) fn start_opencode_owner(
+    f: &Fixture,
+    native_session_id: &str,
+    port: u16,
+) -> (FixtureChild, serde_json::Value) {
+    use herder::{
+        domain::address::NodeRef,
+        ownership::manifest::{AuthorityRoute, StorageAuthority, StorageId, StorageMarker},
+    };
+    use serde_json::json;
+
     fs::write(&f.profile, json!({"database":f.db,"gate":f.gate,"generation":"generation","owner":{
         "principal":"owner","node":"local","instance":"native-opencode","kind":"opencode",
         "executable":fs::canonicalize("/usr/bin/python3").unwrap(), "code_home":f.root, "cwd":f.root,
-        "ahap_base_url":format!("http://127.0.0.1:{}", port.trim()),
+        "ahap_base_url":format!("http://127.0.0.1:{port}"),
         "ahap_env":{"AHAP_OPENCODE_PASSWORD":"fixture-only"},
         "caller_session":{"hostId":"local","harness":"opencode","nativeSessionId":native_session_id}
     }}).to_string()).unwrap();
@@ -445,7 +456,7 @@ pub(super) fn start_opencode_fixture_with_id(
         "native_session_id":native_session_id,"request_key":"register-fixture"}),
     );
     assert!(session["session_ref"].is_string(), "{session}");
-    (server, owner, session["session_ref"].clone())
+    (owner, session["session_ref"].clone())
 }
 
 pub(super) fn stop_opencode_fixture_owner(mut owner: FixtureChild) {

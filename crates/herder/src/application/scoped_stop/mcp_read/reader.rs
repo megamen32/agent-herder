@@ -35,6 +35,11 @@ pub trait ScopedMessageReader: Send {
     ) -> Result<Option<Value>, crate::workflows::WorkflowReadError> {
         Ok(None)
     }
+    /// The newest messages back to the prompt of the running or last turn, for
+    /// a harness whose native page may be shorter than a turn.
+    fn read_turn_messages(&mut self, address: &SessionAddress) -> Result<Value, ()> {
+        self.read_messages(address)
+    }
     fn read_attachment(
         &mut self,
         _address: &SessionAddress,
