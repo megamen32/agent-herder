@@ -28,9 +28,17 @@ pub(super) async fn passive(config: &Config, params: &Value) -> Option<Value> {
     let remote = super::Sessions::cached_route(config, session).ok()?;
     let read = async {
         let mut page = super::super::sessions::completed::mounted_page(config, &remote).await.ok()??;
-        let rows = page.messages(&remote, session, size).await;
+        // The three-second read while a write is in flight keeps its former
+        // one-page Dot behavior. `before` pagination belongs only to a
+        // normal bounded read on the runner, never this busy path.
+        let rows = match &mut page {
+            super::super::port::Page::ChatGpt(reader) if crate::adapters::chatgpt::dots::is_session(&remote) => {
+                reader.read_conversation(&remote).await.ok().map(|rows| Value::Array(super::super::port::chatgpt_values(rows, session, size)))
+            }
+            _ => page.messages(&remote, session, size).await.ok(),
+        };
         page.release().await;
-        rows.ok()
+        rows
     };
     let rows = tokio::time::timeout(BUDGET, read).await.ok()??;
     super::methods::message_response(rows, observation).ok()
