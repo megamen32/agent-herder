@@ -11,7 +11,7 @@ pub struct Answer {
     pub text: String,
 }
 
-fn chat_of(event: &Value) -> Option<&str> {
+pub(super) fn chat_of(event: &Value) -> Option<&str> {
     event["data"]["conversationId"].as_str()
 }
 
@@ -202,40 +202,7 @@ fn ended(turn: &[&Value]) -> Option<Confirmed> {
 /// Pure: the id the page gave the prompt this tab just sent, when the stream names it: a `prompt` event of the chat, not
 /// older than the click (less the clocks' slack), whose whole text is the one sent. The newest such prompt wins.
 pub fn accepted_prompt(items: &[Value], chat: &str, text: &str, clicked_ms: u64) -> Option<String> {
-    struct Group {
-        at: u64,
-        parts: usize,
-        chunks: BTreeMap<usize, String>,
-    }
-    let mut groups: Vec<(String, Group)> = Vec::new();
-    // A prompt of a request that failed is no proof of delivery: the site may never have got it.
-    for event in items.iter().filter(|event| event["name"] == "prompt" && chat_of(event) == Some(chat) && event["data"]["unconfirmed"] != true) {
-        let data = &event["data"];
-        let (Some(id), Some(part), Some(parts), Some(piece)) =
-            (data["messageId"].as_str(), data["part"].as_u64(), data["parts"].as_u64(), data["text"].as_str())
-        else {
-            continue;
-        };
-        if part == 0 || parts == 0 || part > parts {
-            continue;
-        }
-        let at = event["ts"].as_u64().unwrap_or(0);
-        if part == 1 {
-            groups.retain(|(known, _)| known != id);
-            groups.push((id.to_owned(), Group { at, parts: parts as usize, chunks: BTreeMap::new() }));
-        }
-        if let Some((_, group)) = groups.iter_mut().find(|(known, _)| known == id) {
-            group.chunks.insert(part as usize, piece.to_owned());
-        }
-    }
-    let wanted = super::network_events::normalize(text);
-    groups
-        .into_iter()
-        .rev()
-        .filter(|(_, group)| group.at.saturating_add(super::network_events::SLACK_MS) >= clicked_ms)
-        .filter(|(_, group)| (1..=group.parts).all(|part| group.chunks.contains_key(&part)))
-        .find(|(_, group)| super::network_events::normalize(&(1..=group.parts).filter_map(|part| group.chunks.get(&part)).cloned().collect::<String>()) == wanted)
-        .map(|(id, _)| id)
+    super::fresh_prompts::fresh_prompts(items, chat, clicked_ms).into_iter().rev().find(|(_, said)| super::network_events::same_text(text, said)).map(|(id, _)| id)
 }
 
 /// Pure: where the rows of the turn of `prompt` end: at the next prompt, or at the end of the rows when they do not show it.
@@ -305,7 +272,11 @@ impl super::ChatGptReader {
     /// has not named it. A background tab whose DOM lags can prove delivery by this.
     pub(crate) async fn accepted_prompt_id(&mut self, chat: &str, text: &str, clicked_ms: u64) -> Option<String> {
         let items = self.cdp.ring_events(chat).await?;
-        accepted_prompt(&items, chat, text, clicked_ms)
+        accepted_prompt(&items, chat, text, clicked_ms).or_else(|| {
+            let id = super::fresh_prompts::only_fresh_prompt(&items, chat, clicked_ms)?;
+            super::diag_emit("chatgpt receipt accepted from the only prompt since the click: its text is not the text sent");
+            Some(id)
+        })
     }
 
     /// How many answer streams the page's script is reading now; `None` for a page without the script (an older version of it
