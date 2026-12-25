@@ -56,6 +56,33 @@ fn only_drawn(rows: &Value, prompt: &str) -> bool {
 /// The word of a turn whose stream the site cut and whose end nothing named.
 const CUT: &str = "ended_guess";
 
+/// A socket really ended this turn, but the stream was cut before its exact final answer arrived.
+#[derive(Debug, PartialEq)]
+struct SocketCut<'a> { started: u64, answer: &'a str }
+
+/// Pure: only an aborted stream of the latest turn, followed by its own sure socket end, needs this look.
+/// A whole answer in the ring is enough; a failed request without a stream uses the existing uncertain-end path.
+fn socket_cut<'a>(items: &'a [Value], chat: &str) -> Option<SocketCut<'a>> {
+    let mine = |event: &&Value| event["data"]["conversationId"] == chat;
+    let start = items.iter().rposition(|event| mine(&event) && event["name"] == "conversation")?;
+    let turn = &items[start..];
+    let end = turn.iter().rposition(|event| mine(&event) && event["name"] == "done")?;
+    let done = &turn[end]["data"];
+    if done["reason"] != "turn_complete" || done["uncertain"] == true
+        || !turn[..end].iter().any(|event| mine(&event) && event["name"] == "stream_end" && event["data"]["reason"] == "aborted")
+        || turn[end + 1..].iter().any(|event| mine(&event) && event["name"] == "prompt")
+        || crate::adapters::chatgpt::answer_events::confirmed(items, chat).is_some() { return None; }
+    Some(SocketCut { started: turn[0]["ts"].as_u64()?, answer: done["currentMessageId"].as_str().filter(|id| !id.is_empty())? })
+}
+
+/// Pure: a socket-named final answer belongs to the same prompt, not a newer turn or an older cached answer.
+fn socket_answer_shown(rows: &Value, prompt: &str, answer: &str) -> bool {
+    ended_by_rows(rows, prompt) && rows.as_array().is_some_and(|rows| {
+        let Some(at) = rows.iter().position(|row| row["id"] == prompt && row["role"] == "user") else { return false };
+        rows.last().is_some_and(|row| row["id"] == answer) && !rows[at + 1..].iter().any(|row| row["role"] == "user")
+    })
+}
+
 /// Pure: the page's rows hold the prompt, and after it the last row is a finished final answer.
 pub(super) fn ended_by_rows(rows: &Value, prompt: &str) -> bool {
     let Some(rows) = rows.as_array() else { return false };
@@ -130,37 +157,47 @@ pub(super) async fn settle(config: &Config, params: &Value, chat: Option<&str>, 
     let now = chrono::Utc::now().timestamp_millis().max(0) as u64;
     let (Ok(mut value), Some(sessions), Some(chat)) = (result.clone(), sessions, chat) else { return result };
     let (Some(browser), Some(mcp), Ok(session)) = (config.browser_id.as_deref(), config.bezbrowser.clone(), super::session_id(params)) else { return result };
-    if (value["turn"] != "running" && value["turn"] != CUT) || cooling.is_some() { return result; }
-    if value["turn_at_ms"].as_u64().is_some_and(|at| now.saturating_sub(at) < LOOK_AFTER_MS) { return result; }
+    let ended = value["turn"] == "ended";
+    if (!ended && value["turn"] != "running" && value["turn"] != CUT) || cooling.is_some() { return result; }
+    if !ended && value["turn_at_ms"].as_u64().is_some_and(|at| now.saturating_sub(at) < LOOK_AFTER_MS) { return result; }
     let Some(items) = super::super::page::ring_events(mcp, browser, chat).await else { return result };
     // A status read from the tab itself says `running` without a time: the events know when the turn started.
-    let Some((word @ ("running" | CUT), at)) = super::super::ring_turn::turn_at(&items, chat) else { return result };
-    let cut = word == CUT;
-    if cut && crate::adapters::chatgpt::answer_events::confirmed(&items, chat).is_some() { return result; }
+    let Some((word, at)) = super::super::ring_turn::turn_at(&items, chat) else { return result };
+    let socket = (word == "ended" && ended).then(|| socket_cut(&items, chat)).flatten();
+    if (ended || !matches!(word, "running" | CUT)) && socket.is_none() { return result; }
+    let cut = word == CUT || socket.is_some();
+    if word == CUT && crate::adapters::chatgpt::answer_events::confirmed(&items, chat).is_some() { return result; }
     value["turn_at_ms"] = json!(at);
-    let lost = now.saturating_sub(at) >= LOOK_AFTER_MS && (cut || dropped_since(&items, at));
+    // A sure socket end needs no stall timer: the answer (not the end) is what is missing.
+    let lost = socket.is_some() || (now.saturating_sub(at) >= LOOK_AFTER_MS && (cut || dropped_since(&items, at)));
     if !lost && !is_stuck(&value, now, cooling) { return result; }
     let Some(earlier) = book_look(chat, at, now) else { return result };
     if lost { crate::adapters::chatgpt::diag_emit(if cut { "chatgpt answer stream was cut before its end; the page is asked" } else { "chatgpt bridge dropped events of the page script during a running turn" }); }
     let Some(prompt) = prompt_id(&items, chat) else { return result };
     let read = super::super::page::settling(sessions.messages(config, session, 6)).await;
-    let rows = match after_read(read.ok(), &prompt, cut, lost || earlier > 0) {
+    let shown = |rows: &Value| socket.as_ref().is_none_or(|end| socket_answer_shown(rows, &prompt, end.answer));
+    let rows = match after_read(read.ok().filter(shown), &prompt, cut, lost || earlier > 0) {
         AfterRead::Judge(rows) => rows,
         // Dropped or cut events are looked at early on purpose; there the open-stream check of the page decides (reread).
         AfterRead::Reload if !lost && !calm_for_reload(&items, now) => return result,
-        AfterRead::Reload => match super::super::page::settling(super::super::sessions::reread::reread(config, chat, session, 6, |rows| has_prompt(rows, &prompt))).await {
+        AfterRead::Reload => match super::super::page::settling(super::super::sessions::reread::reread(config, chat, session, 6, |rows| has_prompt(rows, &prompt) && shown(rows))).await {
             Some(rows) => rows,
             None => return result,
         },
     };
     let last = rows.as_array().and_then(|rows| rows.last()).and_then(|row| row["id"].as_str()).unwrap_or_default();
     // Events the bridge dropped (`lost`) are looked at early on purpose: the half-minute of quiet is for a turn that only went silent.
-    if ended_by_rows(&rows, &prompt) && (lost || quiet(&rows, now)) && !answered_before(&items, chat, at, last) {
-        crate::adapters::chatgpt::diag_emit("chatgpt stuck turn settled by one page read: the answer was there, the end was lost");
-        let answer = rows.as_array().and_then(|rows| rows.last()).and_then(|row| row["id"].as_str()).unwrap_or_default();
-        super::super::page::settled::record(chat, at, now, answer);
-        value["turn"] = json!("ended");
+    let started = socket.as_ref().map_or(at, |end| end.started);
+    if ended_by_rows(&rows, &prompt) && shown(&rows) && (lost || quiet(&rows, now)) && !answered_before(&items, chat, started, last) {
+        if socket.is_some() {
+            crate::adapters::chatgpt::diag_emit("chatgpt cut answer settled by page read after the socket ended its turn");
+        } else {
+            crate::adapters::chatgpt::diag_emit("chatgpt stuck turn settled by one page read: the answer was there, the end was lost");
+            super::super::page::settled::record(chat, at, now, last);
+        }
+        // Like the old page-read path, the pre-read status sample must not be reused against the old ring time.
         value["turn_at_ms"] = json!(now);
+        value["turn"] = json!("ended");
         value["turn_settled"] = json!("page_read");
         return Ok(value);
     }
@@ -172,6 +209,44 @@ mod tests {
     use super::*;
 
     const CHAT: &str = "6b26ccc5-cc68-83ed-8328-7ccfd1d063c0";
+
+    #[test]
+    fn a_socket_end_needs_a_look_only_for_the_latest_cut_with_no_whole_answer() {
+        let ev = |name: &str, ts: u64, chat: &str, extra: Value| {
+            let mut data = json!({"conversationId": chat});
+            data.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            json!({"name": name, "ts": ts, "data": data})
+        };
+        let start = ev("conversation", 10, CHAT, json!({"startedAt": 10}));
+        let prompt = ev("prompt", 11, CHAT, json!({"messageId": "p1"}));
+        let answer = |complete| ev("answer", 12, CHAT, json!({"messageId": "a1", "part": 1, "parts": 1, "text": "reply", "complete": complete}));
+        let cut = ev("stream_end", 13, CHAT, json!({"reason": "aborted"}));
+        let done = ev("done", 14, CHAT, json!({"reason": "turn_complete", "currentMessageId": "a1"}));
+        let partial = vec![start.clone(), prompt.clone(), answer(false), cut.clone(), done.clone()];
+        assert_eq!(socket_cut(&partial, CHAT), Some(SocketCut { started: 10, answer: "a1" }));
+        assert!(!answered_before(&partial, CHAT, 10, "a1"), "the partial answer of this turn is not older");
+        assert_eq!(socket_cut(&partial, "other"), None);
+        let mut newer = partial.clone();
+        newer.push(ev("conversation", 15, CHAT, json!({"startedAt": 15})));
+        newer.push(ev("done", 16, CHAT, json!({"reason": "turn_complete", "currentMessageId": "a2"})));
+        assert_eq!(socket_cut(&newer, CHAT), None, "previous cut is not evidence of this turn");
+        let mut next_prompt = partial.clone();
+        next_prompt.push(ev("prompt", 15, CHAT, json!({"messageId": "p2"})));
+        assert_eq!(socket_cut(&next_prompt, CHAT), None, "a newer prompt makes the old cut stale");
+        assert_eq!(socket_cut(&[start.clone(), prompt.clone(), answer(true), cut.clone(), done.clone()], CHAT), None, "whole answer");
+        assert_eq!(socket_cut(&[start.clone(), prompt.clone(), done.clone()], CHAT), None, "no stream at all");
+        assert_eq!(socket_cut(&[start, prompt, answer(false), cut, ev("done", 14, CHAT, json!({"reason": "aborted", "uncertain": true}))], CHAT), None, "existing uncertain-end path");
+    }
+
+    #[test]
+    fn a_socket_named_answer_must_be_the_exact_final_row_of_the_same_prompt() {
+        let user = |id: &str| json!({"id": id, "role": "user"});
+        let final_row = |id: &str| json!({"id": id, "role": "assistant", "_herder_index": {"completionStatus": "finished_successfully", "endTurn": true, "phase": "final"}});
+        assert!(socket_answer_shown(&json!([user("p1"), final_row("a1")]), "p1", "a1"));
+        assert!(!socket_answer_shown(&json!([user("p1"), final_row("old")]), "p1", "a1"));
+        assert!(!socket_answer_shown(&json!([user("p1"), user("p2"), final_row("a1")]), "p1", "a1"));
+        assert!(!socket_answer_shown(&json!([user("p0"), final_row("a1")]), "p1", "a1"));
+    }
 
     #[test]
     fn table_a_running_turn_is_stuck_after_a_minute_without_cooldown() {
