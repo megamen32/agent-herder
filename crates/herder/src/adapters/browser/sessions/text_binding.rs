@@ -76,8 +76,9 @@ pub(super) async fn find<L: Listing>(page: &mut L, boundary: &[String], text: &s
     pick(&found, text)
 }
 
-/// The first accepted prompt of the chat a tab shows: `{id, text}` as a JSON string, or null.
-pub(super) const FIRST_PROMPT: &str = "/* herder.first-prompt */ (()=>{const n=document.querySelector('main [data-accepted-prompt-id]');return n?JSON.stringify({id:n.getAttribute('data-accepted-prompt-id'),text:(n.innerText||'').trim().slice(0,16000)}):null})()";
+/// The first accepted prompt of the chat a tab shows: `{id, text}` as a JSON string, or null. The text is compared whole, so
+/// the cut must stay well above the longest message (the page draws a link's address twice and adds the label of a button).
+pub(super) const FIRST_PROMPT: &str = "/* herder.first-prompt */ (()=>{const n=document.querySelector('main [data-accepted-prompt-id]');return n?JSON.stringify({id:n.getAttribute('data-accepted-prompt-id'),text:(n.innerText||'').trim().slice(0,65536)}):null})()";
 
 /// Pure: `(tab id, chat id)` of the chats the profile's tabs show, newest tab first, one tab per chat.
 pub(super) fn chat_tabs(listing: &serde_json::Value, browser: Option<&str>) -> Vec<(u64, String)> {
@@ -148,6 +149,12 @@ mod tests {
 
     fn s(items: &[&str]) -> Vec<String> {
         items.iter().map(|i| i.to_string()).collect()
+    }
+
+    #[test]
+    fn the_first_prompt_of_a_tab_is_read_whole_up_to_the_longest_message() {
+        let cut: usize = FIRST_PROMPT.split(".slice(0,").nth(1).unwrap().split(')').next().unwrap().parse().unwrap();
+        assert!(cut >= 2 * crate::domain::attachment::BROWSER_MESSAGE_UNITS, "{cut}");
     }
 
     #[test]

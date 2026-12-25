@@ -88,7 +88,7 @@ The goal is kept: its run begins with the first answer in that session. A turn a
   `wait`, and the run goes on by itself after 2, 5, 10, 20, 30 and 60 minutes in a row; nobody is asked before that. A message in
   the session goes on at once. After the last wait the run pauses and asks.
 - A long prompt or reason of the leader is cut, never refused.
-- A question to the leader or the summarizer always fits one message (15000 of the 16000 UTF-16 units a page takes). What is too long
+- A question to the leader or the summarizer always fits one message (15000 of the 24000 UTF-16 units a page takes). What is too long
   loses its oldest corrections first, then the middle of the result, and the middle of the goal last; a gap names its size.
 - The executor's words about the owner are not the owner. The leader can end the run as stopped by the owner only with the id of a
   message a person wrote in the session; otherwise it is asked once more, and then the thread that gave the task is.

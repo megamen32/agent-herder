@@ -73,9 +73,12 @@ def follow_up_drawn_otherwise(rpc, world, home, created):
 def refuse_too_long(rpc, world, created):
     """A text longer than the browser takes is refused before any click, and the sender is told that reason and
     what to do: `browser_before_send` read as a passing trouble of the page, worth one more try with the same text."""
+    fits = mutate(rpc, "deliver_message", {"session_ref": created["create"]["session_ref"], "request_key": "long",
+                                           "message": "я" * 23_990 + " ГОТОВ", "mode": "start"})
+    exact(fits.get("outcome"), "confirmed", f"a text of the longest length is sent: {fits}")
     sent = len(world.rows("event"))
     answer, _ = owner_task(rpc, "deliver_message", {"session_ref": created["create"]["session_ref"], "request_key": "too-long",
-                                                    "message": "я" * 16_001, "mode": "start"})
+                                                    "message": "я" * 24_001, "mode": "start"})
     refusal = answer["result"]["structuredContent"]
     exact([refusal.get(key) for key in ("reason", "field", "effect")], ["message_too_long", "message", "none"], f"the refusal names its reason: {refusal}")
     exact(len(world.rows("event")), sent, "nothing was sent")
