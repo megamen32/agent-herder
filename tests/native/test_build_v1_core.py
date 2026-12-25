@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import subprocess
 import tempfile
+import re
 from types import SimpleNamespace
 import unittest
 
@@ -12,6 +13,22 @@ ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location("build_v1_core", ROOT / "deploy/fleet/build-v1-core.py")
 builder = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(builder)
+
+
+# Only these fixed test-probe phase markers may be exposed after a timeout.
+# No arbitrary child output, filesystem paths, environment, or payloads.
+PHASE_MARKER = re.compile(
+    r"^initialize-check (?:[0-9]{1,6}\.[0-9]{3})s (?:hashes|duplicate|fixture|opencode|zcode|codex|chatgpt|zai|compat|shutdown|complete) (?:begin|end)$"
+)
+
+
+def timeout_evidence(failure):
+    stderr = failure.stderr or b""
+    stdout = failure.stdout or b""
+    if isinstance(stderr, bytes):
+        stderr = stderr.decode("utf-8", errors="replace")
+    phases = [line for line in stderr.splitlines() if PHASE_MARKER.fullmatch(line)]
+    return f"partial stdout={len(stdout)} bytes (redacted); phases:\n" + "\n".join(phases[-24:])
 
 
 class NativeBuildTest(unittest.TestCase):
@@ -61,6 +78,15 @@ class NativeBuildTest(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 builder.build(args)
 
+    def test_timeout_evidence_reports_only_bounded_fixture_phases(self):
+        phase = "initialize-check 0.123s opencode begin"
+        failure = subprocess.TimeoutExpired(["fixture"], 30, output=b"private output",
+                                            stderr=("private stderr\n" + "\n".join([phase] * 30)).encode())
+        evidence = timeout_evidence(failure)
+        self.assertIn("partial stdout=14 bytes (redacted)", evidence)
+        self.assertEqual(evidence.count(phase), 24)
+        self.assertNotIn("private", evidence)
+
     def test_initializer_uses_native_commands_and_bound_fixture_environment(self):
         with tempfile.TemporaryDirectory() as temporary:
             args, marker = self.fixture(Path(temporary).resolve())
@@ -88,11 +114,20 @@ print(json.dumps({"jsonrpc":"2.0","id":request["id"],"result":{"harness":harness
             for kind in builder.RUST_ADAPTERS:
                 getattr(args, kind + "_ahap").write_text(runner)
             result = builder.build(args)
-            probe = subprocess.run(
-                ["python3", str(ROOT / "deploy/fleet/test-build-v1-core.py"), result["manifest"]],
-                text=True, capture_output=True, timeout=30,
-            )
+            try:
+                probe = subprocess.run(
+                    ["python3", str(ROOT / "deploy/fleet/test-build-v1-core.py"), result["manifest"]],
+                    text=True, capture_output=True, timeout=30,
+                )
+            except subprocess.TimeoutExpired as failure:
+                raise self.failureException("initialize probe timed out: " + timeout_evidence(failure)) from None
             self.assertEqual(probe.returncode, 0, probe.stderr)
+            phases = [line.split(" ", 2)[2] for line in probe.stderr.splitlines()
+                      if PHASE_MARKER.fullmatch(line)]
+            self.assertEqual(phases, [f"{name} {edge}" for name in
+                                     ("hashes", "duplicate", "fixture", "opencode", "zcode",
+                                      "codex", "chatgpt", "zai", "shutdown", "complete")
+                                     for edge in (("begin",) if name == "complete" else ("begin", "end"))])
             evidence = json.loads(probe.stdout)
             self.assertEqual(evidence["result"], "PASS")
             self.assertEqual(set(evidence["capabilities"]), {"opencode", "zcode", "codex", "chatgpt", "zai"})
