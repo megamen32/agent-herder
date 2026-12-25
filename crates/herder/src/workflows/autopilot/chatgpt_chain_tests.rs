@@ -218,6 +218,10 @@ fn owner_row() -> Value {
 }
 
 impl Edges for World {
+    async fn open(&self, _: &str, _: &str) -> Result<(), String> {
+        unreachable!("no new chat in this test")
+    }
+
     async fn enqueue(&self, ask: &Ask) -> Result<(), String> {
         let role = match ask.role {
             AskRole::Summarizer => "Summarizer",

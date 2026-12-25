@@ -289,7 +289,7 @@ mod tests {
     #[test]
     fn session_source_halted_ends_only_a_working_run() {
         use crate::workflows::autopilot::{Active, Start};
-        let start = Start { command_id: "c".into(), manual_key: "k".into(), hint: None, goal: None, preceding: vec![], previous_answer: None, blocked_reason: None };
+        let start = Start { command_id: "c".into(), manual_key: "k".into(), hint: None, goal: None, preceding: vec![], previous_answer: None, blocked_reason: None, moves: 0 };
         let chat = |off: Option<bool>| ChatRecord {
             active: off.map(|off_requested| Active { start: start.clone(), off_requested, run_id: Some("run".into()) }),
             queue: vec![start.clone()],

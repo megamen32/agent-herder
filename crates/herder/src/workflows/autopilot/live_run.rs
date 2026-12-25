@@ -202,6 +202,10 @@ mod tests {
     struct Calls(RefCell<Vec<String>>);
 
     impl Edges for Calls {
+        async fn open(&self, _: &str, _: &str) -> Result<(), String> {
+            unreachable!("no new chat in this test")
+        }
+
         async fn enqueue(&self, ask: &Ask) -> Result<(), String> {
             self.0.borrow_mut().push(format!("enqueue:{}", ask.key));
             Ok(())
@@ -285,6 +289,7 @@ mod tests {
                 preceding: vec![],
                 previous_answer: None,
                 blocked_reason: None,
+                moves: 0,
             },
             off_requested: false,
             run_id: None,
@@ -313,6 +318,7 @@ mod tests {
                 preceding: vec![],
                 previous_answer: None,
                 blocked_reason: None,
+                moves: 0,
             },
             off_requested,
             run_id: run_id.map(str::to_owned),
@@ -354,6 +360,10 @@ mod tests {
     }
 
     impl Edges for FlakyStop {
+        async fn open(&self, _: &str, _: &str) -> Result<(), String> {
+            unreachable!("no new chat in this test")
+        }
+
         async fn enqueue(&self, _: &Ask) -> Result<(), String> { Ok(()) }
         async fn deliver(&self, _: &str, _: &str) -> Result<Option<String>, String> { Ok(None) }
         async fn notify(&self, _: &str, _: &str) -> Result<Option<String>, String> { Ok(None) }

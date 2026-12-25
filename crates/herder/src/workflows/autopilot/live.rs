@@ -5,7 +5,7 @@
 use super::{
     ask_queue::Ask,
     executor::{self, Step},
-    effect_receipt, live_admit, prompts, session_source, stop_receipt,
+    effect_receipt, live_admit, new_chat, prompts, session_source, stop_receipt,
     tick::{self, Effect, Intent, Observation},
     ChatRecord,
 };
@@ -60,9 +60,13 @@ pub fn plan_with(chat: ChatRecord, observation: Observation<'_>, now_ms: u64, re
     (next, steps)
 }
 
-/// Pure: the record without the callbacks that used up their attempts.
+/// Pure: the record without the callbacks that used up their attempts. A new chat that never opened leaves the
+/// report of its run in its place.
 fn drop_exhausted(mut chat: ChatRecord) -> ChatRecord {
-    chat.runtime.callbacks.retain(|intent| !session_source::callback_exhausted(intent.attempts));
+    let exhausted = |intent: &Intent| session_source::callback_exhausted(intent.attempts);
+    let reports: Vec<Intent> = chat.runtime.callbacks.iter().filter(|intent| exhausted(intent)).filter_map(new_chat::report).collect();
+    chat.runtime.callbacks.retain(|intent| !exhausted(intent));
+    chat.runtime.callbacks.extend(reports);
     chat
 }
 
@@ -74,7 +78,7 @@ pub fn exhausted_keys(callbacks: &[Intent]) -> Vec<String> {
 /// Pure: the key of a callback step, None for any other step.
 fn callback_key(step: &Step) -> Option<String> {
     match step {
-        Step::Callback { key, .. } => Some(key.clone()),
+        Step::Callback { key, .. } | Step::Open { key, .. } => Some(key.clone()),
         _ => None,
     }
 }
@@ -99,6 +103,8 @@ pub trait Edges {
     async fn notify(&self, key: &str, text: &str) -> Result<Option<String>, String>;
     async fn callback(&self, key: &str, thread: &str, text: &str) -> Result<(), String>;
     async fn stop(&self, run_key: &str, reason: &str) -> Result<(), String>;
+    /// Opens a new chat of the same account with `text` as its first message.
+    async fn open(&self, key: &str, text: &str) -> Result<(), String>;
 }
 
 /// Runs every step in order, one outcome per step: the message id of a delivery, or nothing.
@@ -112,6 +118,7 @@ pub async fn execute<E: Edges>(edges: &E, steps: &[Step]) -> Vec<Result<Option<S
             Step::Notify { key, text } => edges.notify(key, text).await,
             Step::Callback { key, thread, text } => edges.callback(key, thread, text).await.map(|()| None),
             Step::Stop { run_key, reason } => edges.stop(run_key, reason).await.map(|()| None),
+            Step::Open { key, text } => edges.open(key, text).await.map(|()| None),
             // Wait is a timer owned by the caller; Admit needs the workflow store and is run by
             // `live_run::run_once` after the save, so `execute` has nothing to do for either.
             Step::Wait { .. } | Step::Admit { .. } => Ok(None),
@@ -166,6 +173,7 @@ mod tests {
                 preceding: vec![],
                 previous_answer: None,
                 blocked_reason: None,
+                moves: 0,
             },
             off_requested: false,
             run_id: None,
@@ -206,6 +214,10 @@ mod tests {
     }
 
     impl Edges for Log {
+        async fn open(&self, _: &str, _: &str) -> Result<(), String> {
+            unreachable!("no new chat in this test")
+        }
+
         async fn enqueue(&self, ask: &Ask) -> Result<(), String> {
             self.calls.borrow_mut().push(format!("enqueue:{}:{:?}", ask.key, ask.role));
             Ok(())
@@ -288,6 +300,7 @@ mod tests {
                 preceding: vec![],
                 previous_answer: None,
                 blocked_reason: None,
+                moves: 0,
             },
             off_requested: true,
             run_id: None,
