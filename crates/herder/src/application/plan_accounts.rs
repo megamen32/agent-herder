@@ -119,7 +119,7 @@ pub fn summarize(
             let fresh = millis(&s.created_at)
                 .is_some_and(|t| (0..=FRESH_MS).contains(&now_ms.saturating_sub(t)));
             let reset = s.next_reset_at.as_deref().and_then(millis);
-            let Some(left) = s.remaining_percent.filter(|p| (0.0..=100.0).contains(p)) else {
+            let Some(left) = s.remaining_percent.filter(|p| p.is_finite() && *p <= 100.0) else {
                 continue;
             };
             if !fresh || reset.is_some_and(|r| r <= now_ms) {
@@ -176,7 +176,7 @@ pub fn summarize(
             // with the most left, never to an exhausted one.
             let remaining: Vec<_> = used
                 .iter()
-                .map(|(id, value)| (id.clone(), 100.0 - value))
+                .map(|(id, value)| (id.clone(), (100.0 - value).max(0.0)))
                 .collect();
             let left = remaining_sum(&remaining);
             let best = best_account(&remaining, &blocked);
