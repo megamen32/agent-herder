@@ -39,7 +39,20 @@ pub(crate) fn normalize_workflow_args(args: Value) -> Value {
 }
 
 pub(crate) fn poll_matches(job: &JobRecord, key: &str, expected: &Value) -> bool {
-    job.state == JobState::Waiting && questions::pending_matches(job, key, expected)
+    if job.state != JobState::Waiting || !questions::pending_matches(job, key, expected) {
+        return false;
+    }
+    let current = &job.result.as_ref().expect("pending poll has result")["dispatch"][key];
+    // A page observation names one delivery generation, not every ask using
+    // this session. Do not apply a stale native or observational read to it.
+    let observed = super::ask_accepted::reconcile::observation_present;
+    if observed(expected) || observed(current)
+        || expected["ask_delivery_baseline"].is_object() || current["ask_delivery_baseline"].is_object() {
+        return expected["delivery_key"] == current["delivery_key"]
+            && expected["observed_delivery"] == current["observed_delivery"]
+            && expected["ask_delivery_baseline"] == current["ask_delivery_baseline"];
+    }
+    true
 }
 
 pub(crate) fn child_title(workflow: &str, phase: Option<&str>, prompt: &str) -> String {
