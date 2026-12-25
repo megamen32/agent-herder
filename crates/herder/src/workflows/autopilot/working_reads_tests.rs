@@ -124,3 +124,20 @@ fn autopilot_working_reads_next_table() {
         assert_eq!(next(&listed, &state, now, &ids(active), &ids(touched), read, started).as_deref(), expected, "{name}");
     }
 }
+
+#[test]
+fn autopilot_working_reads_after_table() {
+    let read = ConversationSnapshot { messages: Vec::new(), omitted: None, contiguous_tail_start: None };
+    let cases = [
+        ("read", Ok(Some(read)), After::Read),
+        ("no tab", Ok(None), After::NotRead),
+        ("dead tab", Err(PassiveError::Transport), After::NotRead),
+        ("cooldown", Err(PassiveError::RateLimited(Some(1))), After::Stop),
+        ("rate limit", Err(PassiveError::RateLimited(None)), After::Stop),
+        ("other account", Err(PassiveError::AccountChanged), After::Stop),
+        ("two tabs", Err(PassiveError::Duplicate), After::Stop),
+    ];
+    for (name, result, expected) in cases {
+        assert_eq!(after(&result), expected, "{name}");
+    }
+}

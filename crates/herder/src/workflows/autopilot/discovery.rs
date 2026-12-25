@@ -4,7 +4,7 @@ use crate::adapters::chatgpt::passive::{self, ConversationSnapshot, PassiveError
 use crate::application::browser_chat_parent::BrowserMcp;
 use crate::application::completion::ParentSinkError;
 use super::pace::{self, Pace};
-use super::working_reads;
+use super::working_reads::{self, After};
 use super::read_deadline::{LISTING_DEADLINE, READ_DEADLINE, timed_out_text};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -158,16 +158,14 @@ pub async fn discover<C: Fn() -> u64 + Sync>(
                 Err(PassiveError::Transport)
             }
         };
-        let absent = is_absent(&result);
-        let failed = is_failed_read(&result);
-        let read = matches!(result, Ok(Some(_)));
+        let after = working_reads::after(&result);
         probed.push(id.clone());
         discovery.chats.push((id.clone(), result));
-        if !absent && !failed {
+        if after != After::NotRead {
             discovery.read.push(id);
             discovery.read_started_ms = first.or(Some(read_started_ms));
         }
-        if !absent && !failed && !read {
+        if after == After::Stop {
             break;
         }
     }
