@@ -208,7 +208,7 @@ pub(super) async fn send(peer: &OpenCodeConnection, addr: &SessionAddress, body:
     let id = &addr.native_session_id;
     let req = peer.request("prompt", Method::POST, &format!("/api/session/{id}/prompt")).map_err(|_| BAD)?;
     let result = tokio::time::timeout(Duration::from_secs(15), async {
-        match req.json(&body).send().await {
+        match req.json(&peer.api().prompt_body(&body)).send().await {
             Ok(r) => (r.status().as_u16(), r.json().await.unwrap_or(Value::Null)),
             Err(_) => (0, Value::Null),
         }
