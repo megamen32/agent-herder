@@ -95,6 +95,8 @@ export async function servePlugins(q, s, { account, user, log }) {
   if (p === "/backend-api/aip/connectors/mcp") {
     const asked = JSON.parse(await body(q)); log("create", { name: asked.name, url: asked.mcp_url });
     if (asked.mcp_url.startsWith(BAD)) return json({ detail: "The server is not safe" }, 400), true;
+    // As on the site on 25.12: a server with a login can take it longer than one look of herder at the page.
+    if (asked.mcp_url.startsWith(LOGIN)) await new Promise(r => setTimeout(r, 17000));
     return json({ connector: { id: add(asked.name, asked.mcp_url, asked.auth_request.supported_auth[0].type === "OAUTH", null), name: asked.name } }), true;
   }
   // Slower than herder's look at the page, and the button of the question stays enabled meanwhile.

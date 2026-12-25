@@ -26,6 +26,8 @@ const LOAD: Duration = Duration::from_secs(15);
 const WAIT_MS: u64 = 15_000;
 /// After "Connect": the page asks the server, then leaves for its login page.
 const CONNECT: Duration = Duration::from_secs(25);
+/// For a server with a login the site needs longer than one look at the page (more than 15 s on 25.12).
+const CREATE: Duration = Duration::from_secs(40);
 const LOOK: Duration = Duration::from_millis(700);
 
 pub(super) async fn dispatch(config: &Config, method: &str, params: &Value) -> Result<Value, RpcError> {
@@ -212,12 +214,18 @@ async fn apply(
         Submitted::Created { connect: false } => Ok(decide::receipt(ExtensionOutcome::NotConfirmed, true)),
         // After `force` the former app is gone, though the new one was refused.
         Submitted::Refused(text) => Ok(ExtensionReceipt { error: Some(text), ..decide::receipt(ExtensionOutcome::NotConnected, replaced) }),
-        Submitted::WithoutLogin | Submitted::Unanswered => Err(Stop::Said("chatgpt_create_not_answered")),
+        Submitted::WithoutLogin | Submitted::Waiting | Submitted::Unanswered => Err(Stop::Said("chatgpt_create_not_answered")),
     }
 }
 
+/// Submits the form once, then only looks for the answer.
 async fn submit(page: &mut ChatGptReader, auth: &str, touched: &mut bool) -> Result<Submitted, Stop> {
-    press(page, "extCreate", json!({"auth": auth}), touched).await.map(|answer| decide::submitted(&answer))
+    let end = Instant::now() + CREATE;
+    let mut outcome = decide::submitted(&press(page, "extCreate", json!({"auth": auth}), touched).await?);
+    while outcome == Submitted::Waiting && Instant::now() < end {
+        outcome = decide::submitted(&step(page, "extCreated", json!({})).await?);
+    }
+    Ok(outcome)
 }
 
 /// Presses "Connect" and follows the tab: to the end, or to the login page of the server.

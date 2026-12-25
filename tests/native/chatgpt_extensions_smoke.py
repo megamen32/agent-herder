@@ -32,7 +32,7 @@ def run(stack, bins, root):
         return {row["name"]: row["status"] for row in answer["extensions"]}
 
     def call(tool, args):
-        return rpc_tool(rpc, tool, {"instance_ref": CHATGPT, **args})["structuredContent"]
+        return rpc_tool(rpc, tool, {"instance_ref": CHATGPT, **args}, timeout=100)["structuredContent"]
 
     def change(name, action="add", url=None, **more):
         server = {"server": {"url": url}} if url else {}
