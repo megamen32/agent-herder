@@ -350,6 +350,10 @@ fn capacity_facts(pool: &Pool) -> Value {
     result
 }
 #[cfg(test)]
+#[path = "router_quota_http_tests.rs"]
+mod http_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]

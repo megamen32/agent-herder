@@ -114,12 +114,22 @@ pub(super) async fn read_key(key: &str, budget: Duration) -> Value {
     else {
         return unavailable("adapter_error");
     };
-    let (credits, key_info) = tokio::join!(
-        get(&client, "https://openrouter.ai/api/v1/credits", key),
-        get(&client, "https://openrouter.ai/api/v1/key", key)
-    );
+    read_key_at(&client, key, "https://openrouter.ai").await
+}
+
+// Keep the production origin fixed above; the private transport seam lets
+// loopback regression tests exercise the same independent requests.
+async fn read_key_at(client: &Client, key: &str, origin: &str) -> Value {
+    let credits_url = format!("{origin}/api/v1/credits");
+    let key_url = format!("{origin}/api/v1/key");
+    let (credits, key_info) =
+        tokio::join!(get(client, &credits_url, key), get(client, &key_url, key));
     combine(credits, key_info)
 }
+
+#[cfg(test)]
+#[path = "openrouter_credits_http_tests.rs"]
+mod http_tests;
 
 #[cfg(test)]
 mod tests {
