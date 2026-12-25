@@ -66,7 +66,7 @@ pub(super) fn admitted_turn_failed(method: &str, error: &Value) -> Option<super:
         || data.get("admitted").and_then(Value::as_bool) != Some(true)
         || data.get("nonRetryable").and_then(Value::as_bool) != Some(true)
         || !data.keys().all(|key| KEYS.contains(&key.as_str()))
-        || ["inputId","sessionId","harness"].iter().any(|key| data.get(*key).is_some_and(|v| !valid_id(v)))
+        || ["nativeInputMessageId","inputId","sessionId","harness"].iter().any(|key| data.get(*key).is_some_and(|v| !valid_id(v)))
     { return None; }
     let reason: String = data.get("reason")?.as_str()?.chars().filter(|c| !c.is_control()).take(NOT_SUBMITTED_REASON_MAX).collect();
     if reason.trim().is_empty() { return None; }
@@ -241,4 +241,15 @@ fn admitted_failed_turn_requires_exact_nonretryable_proof_and_send_method() {
     }
     let mut missing=base.clone();missing["data"].as_object_mut().unwrap().remove("nonRetryable");
     assert!(admitted_turn_failed("sendMessage",&missing).is_none());
+}
+
+#[test]
+fn supplied_invalid_terminal_receipt_never_proves_admission() {
+    use serde_json::json;
+    let base=json!({"code":-32000,"message":"synthetic","data":{"reason":"fixture failure","admitted":true,"nonRetryable":true}});
+    assert!(admitted_turn_failed("sendMessage",&base).is_some());
+    for bad in [Value::Null,json!(""),json!(17),json!("invalid\n"),json!("x".repeat(4097))] {
+        let mut reply=base.clone();reply["data"]["nativeInputMessageId"]=bad;
+        assert!(admitted_turn_failed("sendMessage",&reply).is_none(),"present invalid receipt: {reply}");
+    }
 }

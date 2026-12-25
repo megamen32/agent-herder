@@ -119,11 +119,21 @@ pub(super) fn turn_failure(error: AhapError, target: &SessionAddress, key: &Requ
     if !correlated {
         return SubmitError::OutcomeUnknown { receipt:None, reason:"native input receipt unavailable or invalid".into() };
     }
-    let receipt = data["nativeInputMessageId"].as_str().filter(|id| valid_native_id(id)
-        && recovery.is_none_or(|guard| *id != guard.input_item_id && *id != guard.turn_id))
-        .map(|id| ReceiptReference::Message(id.into()).encode())
-        .filter(|id| id.len() <= 4096)
-        .map(|native_id| NativeReceipt {target:target.clone(),native_id});
+    // Genuine absence is allowed. A provided but malformed/stale receipt is
+    // contradictory admission evidence and cannot be downgraded to absence.
+    let receipt = match data.get("nativeInputMessageId") {
+        None => None,
+        Some(value) => {
+            let Some(native_id) = value.as_str().filter(|id| valid_native_id(id)
+                && recovery.is_none_or(|guard| *id != guard.input_item_id && *id != guard.turn_id))
+                .map(|id| ReceiptReference::Message(id.into()).encode())
+                .filter(|id| id.len() <= 4096)
+            else {
+                return SubmitError::OutcomeUnknown {receipt:None,reason:"native input receipt unavailable or invalid".into()};
+            };
+            Some(NativeReceipt {target:target.clone(),native_id})
+        }
+    };
     SubmitError::TurnFailed {receipt,reason}
 }
 
@@ -161,4 +171,19 @@ fn local_non_submission_errors_keep_distinct_reasons() {
         assert!(matches!(transport_failure(error), SubmitError::DefinitelyNotSent { reason } if reason.contains(expected)));
     }
     assert!(matches!(transport_failure(AhapError::OutcomeUnknown), SubmitError::OutcomeUnknown { .. }));
+}
+
+#[test]
+fn stale_or_oversized_terminal_receipt_is_unknown_not_confirmed() {
+    let target=SessionAddress{instance:InstanceRef{node:crate::domain::address::NodeRef("fixture".into()),instance_id:"instance".into()},native_session_id:"session".into()};
+    let key=RequestKey("new-key".into());
+    let recovery=RecoveryInput{turn_id:"old-turn".into(),input_item_id:"old-input".into()};
+    let base=json!({"inputId":"new-key","sessionId":"session","harness":"fixture"});
+    for bad in [json!("old-turn"),json!("old-input"),Value::Null,json!(""),json!("x".repeat(4096))] {
+        let mut data=base.clone();data["nativeInputMessageId"]=bad;
+        let result=turn_failure(AhapError::TurnFailed {reason:"fixture".into(),data},&target,&key,"fixture",Some(&recovery));
+        assert!(matches!(result,SubmitError::OutcomeUnknown{receipt:None,..}),"{result:?}");
+    }
+    assert_eq!(turn_failure(AhapError::TurnFailed{reason:"fixture".into(),data:base},&target,&key,"fixture",Some(&recovery)),
+        SubmitError::TurnFailed{receipt:None,reason:"fixture".into()});
 }

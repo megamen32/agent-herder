@@ -15,6 +15,16 @@ impl WorkflowApplication {
                 if saved {
                     dispatch["delivery_key"]=json!(request_key);
                     dispatch["admission_issued_rev"]=json!(call.issued_rev);
+                    // Pin the host-authored evidence in the same store update.
+                    // A concurrent terminal snapshot must not erase the only
+                    // no-replay proof when its result becomes guest output.
+                    let evidence=dispatch.clone();
+                    if let Some(metadata)=job.metadata.get_or_insert_with(||json!({})).as_object_mut() {
+                        let pinned=metadata.entry("non_retryable_admissions").or_insert_with(||json!({}));
+                        if let Some(entries)=pinned.as_object_mut() {
+                            entries.entry(call.key.clone()).or_insert(evidence);
+                        }
+                    }
                 }
             }
         });

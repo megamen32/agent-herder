@@ -29,6 +29,12 @@ impl WorkflowApplication {
         {
             return Err("workflow_run_not_resumable");
         }
+        // A resume allocates new delivery generations. A terminal admitted
+        // failure explicitly forbids resubmission; a new request must be
+        // independently authorized instead of reopening this run.
+        if super::ask_accepted::resume_has_nonretryable_admission(&job) {
+            return Err("workflow_resume_non_retryable_admission");
+        }
         let snapshot = job.metadata.as_ref().ok_or("workflow_snapshot_missing")?;
         let old: Journal = serde_json::from_value(snapshot["journal"].clone())
             .map_err(|_| "workflow_snapshot_invalid")?;

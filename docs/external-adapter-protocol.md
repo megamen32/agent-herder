@@ -282,7 +282,10 @@ fields are not admission evidence. The owner preserves a bounded reason and
 only a genuine native receipt. It records the delivery effect as confirmed,
 but the task result is a terminal error `native_turn_failed` with
 `admitted:true,nonRetryable:true,retry:"forbidden"`, never a successful turn or
-permission to send again. Missing receipt is not a before-send refusal.
+permission to send again. Missing receipt is not a before-send refusal;
+a supplied malformed, stale or mismatched receipt is UNKNOWN instead.
+The workflow host retains terminal admission evidence through finalization
+and refuses same-run resume that could send the already admitted input again.
 
 ## What moves out of the TS heap
 

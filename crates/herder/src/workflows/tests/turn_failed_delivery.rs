@@ -106,3 +106,58 @@ async fn failed_turn_dispatch_and_receipt_poll_are_terminal_and_never_resend() {
         }
     }
 }
+
+#[tokio::test]
+async fn nonretryable_admitted_failure_cannot_resend_on_same_run_resume_after_reopen() {
+    for with_receipt in [false,true] {
+        let dir=tempfile::tempdir().unwrap();
+        let sends=Arc::new(AtomicUsize::new(0));
+        let receipts=Arc::new(AtomicUsize::new(0));
+        let child=Arc::new(FailedChild{sends:sends.clone(),receipts:receipts.clone(),with_receipt});
+        let app=hosted(dir.path(),child.clone());
+        let source="async function main() { return await ask('fixture', {route:[{harness:'opencode',model:'fixture'}]}); }";
+        let job=app.jobs.start("workflow","failed-turn-resume-fixture",None).unwrap();
+        app.jobs.update(&job.id,|job|{
+            job.state=JobState::Running;
+            job.metadata=Some(json!({"source":source,"journal":{},"dispatch":{},"args":null}));
+        }).unwrap();
+        app.advance(job.id.clone(),source.into(),Journal::new()).await;
+        let failed=terminal_with_ticks(&app,&job.id).await;
+        assert_eq!(failed.state,JobState::Failed,"{failed:?}");
+        assert_eq!(sends.load(Ordering::SeqCst),1);
+        assert!(failed.metadata.as_ref().unwrap()["dispatch"].as_object().unwrap().values().any(|entry|entry["non_retryable_admission"]==true));
+        assert!(failed.metadata.as_ref().unwrap()["non_retryable_admissions"].as_object().unwrap().values().any(|entry|
+            entry["non_retryable_admission"]==true && entry["refusal"]["reason"]=="exact synthetic turn reason"));
+        // Clear only the older dispatch snapshot in this synthetic fixture;
+        // the pinned host evidence is independent of it and survives reopen.
+        app.jobs.update(&job.id,|job|{
+            job.metadata.as_mut().unwrap()["dispatch"]=json!({});
+            job.result.as_mut().unwrap()["dispatch"]=json!({});
+        }).unwrap();
+        drop(app);
+        let reopened=hosted(dir.path(),child);
+        let resumed=reopened.resume_run(&job.id,catalog::WorkflowResumeSource::Same,&[]).await;
+        if resumed.is_ok() {
+            let _=terminal_with_ticks(&reopened,&job.id).await;
+        }
+        assert_eq!(sends.load(Ordering::SeqCst),1,"same run replayed admitted input");
+        assert_eq!(resumed.unwrap_err(),"workflow_resume_non_retryable_admission");
+    }
+}
+
+#[test]
+fn older_host_dispatch_is_guarded_but_arbitrary_completed_guest_output_is_not() {
+    let failure=FailedChild{sends:Arc::new(AtomicUsize::new(0)),receipts:Arc::new(AtomicUsize::new(0)),with_receipt:false}.failure();
+    let mut entry=json!({"delivery_key":"fixture-delivery"});
+    assert!(crate::workflows::ask_accepted::record_terminal_admission(&mut entry,&failure));
+    let host_snapshot=json!({"source":"fixture","journal":{},"pending":[],"dispatch":{"key":entry}});
+    let mut job=JobRecord{id:"fixture".into(),kind:"workflow".into(),request_key:"fixture".into(),state:JobState::Failed,
+        created_at_ms:1,updated_at_ms:2,owner_session_id:None,progress:0,status_message:None,result:Some(host_snapshot.clone()),metadata:Some(json!({"dispatch":{}})),error:None};
+    assert!(crate::workflows::ask_accepted::resume_has_nonretryable_admission(&job));
+    job.state=JobState::Cancelled;
+    assert!(crate::workflows::ask_accepted::resume_has_nonretryable_admission(&job));
+    job.state=JobState::Completed;
+    assert!(!crate::workflows::ask_accepted::resume_has_nonretryable_admission(&job),"guest output is not host evidence");
+    job.metadata=Some(json!({"dispatch":host_snapshot["dispatch"]}));
+    assert!(crate::workflows::ask_accepted::resume_has_nonretryable_admission(&job));
+}
