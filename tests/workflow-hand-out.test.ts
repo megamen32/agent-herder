@@ -8,10 +8,10 @@ async function run(ids: string[], answers: Array<Record<string, string> | Error>
   const sets: any[] = [];
   const asked: any[] = [];
   const start = ids.map((id) => ({ id, me: "herder-hands-1", prompt: `do ${id}`, route: [{ instance: "oc", model: "glm" }], folder: "/srv/p" }));
-  vi.stubGlobal("state", { get: async () => ({ enabled: true, target: "t", topics: ["p"] }) });
+  vi.stubGlobal("state", { get: async () => ({ enabled: true, topics: ["p"] }) });
   vi.stubGlobal("retry", (_: number, fn: (attempt: number) => unknown) => fn(1));
-  vi.stubGlobal("mcp", async (_: string, tool: string, args: any) => {
-    if (tool === "goal_list") return JSON.stringify({ start });
+  vi.stubGlobal("herder", async (tool: string, args: any) => {
+    if (tool === "goal_list") return { start };
     sets.push(args);
     return { heldBy: heldBy ?? null };
   });

@@ -107,10 +107,12 @@ fn with_models(mut value: Value, models: &WorkerModels, topic: &str, task: &Task
     value
 }
 
-/// The answer of a started worker, as a change of its item.
+/// The answer of a started worker, as a change of its item. Only while the
+/// worker holds it: a repeated answer must not raise the size twice.
 #[cfg(unix)]
 fn answered(channel: &Channel, line: TaskLine, answer: Option<&hand_out::Answer>) -> TaskLine {
-    let task = channel.tasks.get(&line.id.trim().to_lowercase());
+    let mine = |task: &&Task| task.assignee.as_deref() == Some(line.goal.from.as_str());
+    let task = channel.tasks.get(&line.id.trim().to_lowercase()).filter(mine);
     let Some(change) = task.zip(answer).map(|(task, answer)| hand_out::change(task, answer)) else {
         return line;
     };
