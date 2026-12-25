@@ -157,3 +157,15 @@ fn the_time_to_answer_starts_when_the_work_can_start() {
     assert_eq!(at("2026-12-25T12:59:00Z"), Standing::Asked);
     assert_eq!(at("2026-12-25T13:00:00Z"), Standing::Free);
 }
+
+/// The author plans once: a step that others build on does not wake them, the
+/// last one does.
+#[test]
+fn only_the_end_of_a_chain_asks_the_author_to_check() {
+    let file = item("schema", "") + &item("api", r#","after":["schema"]"#);
+    let letters = |file: &str| file.matches("closed the item").count();
+    let (file, _) = close(&file, "schema", GoalState::Done, "worker");
+    assert_eq!(letters(&file), 0, "{file}");
+    let (file, _) = close(&file, "api", GoalState::Done, "worker");
+    assert_eq!(letters(&file), 1, "{file}");
+}

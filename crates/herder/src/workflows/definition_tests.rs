@@ -12,7 +12,7 @@ fn trigger_option_round_trips_none_and_empty_separately() {
 #[test]
 fn builtins_keep_their_reserved_names() {
     let names = builtin_workflows().into_iter().map(|item| item.name).collect::<Vec<_>>();
-    for name in ["example.api", "example.lead-branch-debt", "example.lead-sessions-stalled", "example.bezbrowser-inbox"] {
+    for name in ["example.api", "example.lead-branch-debt", "example.lead-sessions-stalled", "example.bezbrowser-inbox", "example.hand-out"] {
         assert!(names.iter().any(|entry| entry == name));
     }
 }
