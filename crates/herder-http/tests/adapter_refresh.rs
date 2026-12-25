@@ -361,13 +361,21 @@ async fn the_only_adapter_comes_up_later_and_serves_every_route() {
     fs::copy(FIXTURE, root.join("runner-broken.py")).unwrap();
     write_list(&root, &[&d]);
     wait_for(&root, "d current", || is_current(&root, "d", &broken.0).then_some(()));
-    let fleet = client
-        .get(format!("{}/api/fleet/sessions", herder.base))
-        .header(reqwest::header::COOKIE, "owner=test")
-        .send()
-        .await
-        .unwrap();
-    let status = fleet.status();
-    let body = fleet.text().await.unwrap();
-    assert!(status.is_success() && body.contains("http-session"), "fleet listing still asks the old owner: {status} {body}");
+    // The first listing after the start may come before the sessions are read, so ask again.
+    let started = Instant::now();
+    loop {
+        let fleet = client
+            .get(format!("{}/api/fleet/sessions", herder.base))
+            .header(reqwest::header::COOKIE, "owner=test")
+            .send()
+            .await
+            .unwrap();
+        assert!(fleet.status().is_success(), "{}", fleet.status());
+        let body = fleet.text().await.unwrap();
+        if body.contains("http-session") {
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(20), "fleet listing still asks the old owner: {body}");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
 }
