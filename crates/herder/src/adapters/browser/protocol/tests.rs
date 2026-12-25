@@ -441,7 +441,7 @@ async fn chats_the_page_listed_are_in_the_inventory_without_a_tab() {
     let answers: Vec<Value> = String::from_utf8(output).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
     let listed: Vec<_> = answers[2]["result"].as_array().unwrap_or_else(|| panic!("{answers:?}")).iter().map(|row| (row["id"].as_str().unwrap(), row["title"].as_str().unwrap())).collect();
     let dot = format!("chatgpt::dot_{}_{}", "a".repeat(64), "b".repeat(32));
-    assert_eq!(listed, [(format!("chatgpt::{CHAT}").as_str(), "Разбор счетов"), (dot.as_str(), "Точка")]);
+    assert_eq!(listed, [(format!("chatgpt::{CHAT}").as_str(), "Разбор счетов"), (dot.as_str(), "Dot")]);
     let row = &answers[3]["result"];
     assert_eq!((row["title"].as_str(), row["status"].as_str(), row["lastActivity"].as_str()), (Some("Разбор счетов"), Some("unknown"), Some("2026-12-24T10:00:00.000Z")), "{answers:?}");
     assert_eq!(row["meta"]["noOpenTab"], true);

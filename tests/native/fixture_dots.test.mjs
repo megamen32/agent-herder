@@ -1,8 +1,10 @@
 // Unit tests of the fake Dot's pure room state and of the page operation on a stub page: node --test tests/native/fixture_dots.test.mjs
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { once } from "node:events";
 import test from "node:test";
-import { DOT_OWNER, DOT_ROOM, DOT_TASK, DOT_TBO, DOT_TOPIC, dotReply, said } from "./fixture_dots.mjs";
+import { DOT_OWNER, DOT_ROOM, DOT_TASK, DOT_TBO, DOT_TOPIC, createDots, dotReply, said } from "./fixture_dots.mjs";
 
 test("the Dot id has the pro100 shape: 64 hex, a tilde, 32 hex", () => {
   assert.match(DOT_TBO, /^[0-9a-f]{64}~[0-9a-f]{32}$/);
@@ -40,4 +42,89 @@ test("a list the site refused the page is a refusal, not an empty list", async (
   }
   assert.deepEqual((await page(Response.json({ data: [DOT_TASK] }))).tasks.map(task => task.id), [DOT_TOPIC]);
   assert.equal(open, false, "the panel is closed again");
+});
+
+test("Dot history uses the observed before query and preserves only validation evidence", async () => {
+  const rust = await readFile(new URL("../../crates/herder/src/adapters/chatgpt/native/dots_page.rs", import.meta.url), "utf8");
+  const operation = new Function("return " + rust.slice(rust.indexOf('r#"') + 3, rust.lastIndexOf('"#')))();
+  const anchor = DOT_ROOM + "~message +/=?%&";
+  const roomPath = "/backend-api/messaging/rooms/" + DOT_ROOM + "/messages";
+  const document = {id: DOT_TBO, messaging_room_id: DOT_ROOM, owner_account_user_id: DOT_OWNER};
+  const rows = [
+    {id: DOT_ROOM+"~attachment", account_user_id: DOT_OWNER, created_at:"2026-12-20T10:00:00Z", content:{attachments:[{id:"private"}]}},
+    {id: DOT_ROOM+"~deleted", account_user_id: DOT_OWNER, deleted_at:"2026-12-20T10:01:00Z", content:{text:"must not cross CDP"}},
+  ];
+  const calls = [];
+  const get = async path => {
+    calls.push(path);
+    if (path === "/backend-api/tbo/" + DOT_TBO) return document;
+    return {items:rows,prev_cursor:null,next_cursor:null,room_id:DOT_ROOM};
+  };
+  const context = {get, sameAccount:async () => true, fail:reason=>{throw Error(reason)}};
+  const scope = "fixture-before-history";
+  const first = await operation({op:"dotRead",tbo:DOT_TBO,scope,history:true,limit:20}, context);
+  assert.deepEqual(calls, ["/backend-api/tbo/"+DOT_TBO, roomPath+"?limit=20"]);
+  assert.deepEqual(first.tbo,document);
+  assert.deepEqual(first.page.items[0].content,{attachments:[{}]});
+  assert.equal(first.page.items[1].content, undefined);
+  assert.equal(first.page.room_id,DOT_ROOM);
+  const older = await operation({op:"dotRead",tbo:DOT_TBO,scope,history:true,limit:20,before:anchor},context);
+  assert.equal(calls.at(-1),roomPath+"?before="+encodeURIComponent(anchor)+"&limit=20");
+  assert.deepEqual(older.tbo,document);
+  await assert.rejects(operation({op:"dotRead",tbo:DOT_TBO,scope:"wrong-document",history:true,limit:20}, {
+    ...context,get:async()=>({...document,id:"different"})}), /identity|invalid/);
+});
+
+
+test("the fake HTTP room supplies two ascending pages with null cursor fields", async () => {
+  const dots = createDots(true, () => "synthetic-account");
+  const server = createServer(async (request,response) => {
+    const path = new URL(request.url,"http://127.0.0.1").pathname;
+    const json = (body,status=200) => response.writeHead(status,{"content-type":"application/json"}).end(JSON.stringify(body));
+    if (!await dots.route(request.method,path,request,json,response)) json({},404);
+  });
+  server.listen(0,"127.0.0.1");
+  await once(server,"listening");
+  try {
+    const origin = "http://127.0.0.1:" + server.address().port;
+    const rust = await readFile(new URL("../../crates/herder/src/adapters/chatgpt/native/dots_page.rs", import.meta.url), "utf8");
+    const operation = new Function("return " + rust.slice(rust.indexOf('r#"') + 3, rust.lastIndexOf('"#')))();
+    const opts = {op:"dotRead",tbo:DOT_TBO,scope:"loopback-history",history:true,limit:20};
+    const get = async path => {
+      const answer=await fetch(origin+path);
+      assert.equal(answer.status,200);
+      return answer.json();
+    };
+    const context={get,sameAccount:async()=>true,fail:reason=>{throw Error(reason)}};
+    const first=await operation(opts,context);
+    assert.equal(first.page.items.length,20);
+    assert.equal(first.page.prev_cursor,null);
+    assert.equal(first.page.next_cursor,null);
+    const before=first.page.items[0].id;
+    assert.equal(before,DOT_ROOM+"~m0021");
+    const older=await operation({...opts,before},context);
+    const ids=[...older.page.items,...first.page.items].slice(-30).map(row=>row.id);
+    assert.deepEqual(ids,Array.from({length:30},(_,i)=>DOT_ROOM+"~m"+String(i+11).padStart(4,"0")));
+    assert.deepEqual(dots.snapshot().historyReads,[{before:null,limit:20},{before,limit:20}]);
+    const empty=await operation({...opts,before:older.page.items[0].id},context);
+    assert.deepEqual(empty.page.items,[]);
+  } finally { server.closeAllConnections(); await new Promise(resolve=>server.close(resolve)); }
+});
+
+test("missing document id permits exactly the requested first room page, not an older read", async () => {
+  const rust = await readFile(new URL("../../crates/herder/src/adapters/chatgpt/native/dots_page.rs", import.meta.url), "utf8");
+  const operation = new Function("return " + rust.slice(rust.indexOf('r#"') + 3, rust.lastIndexOf('"#')))();
+  const doc = {messaging_room_id:DOT_ROOM,owner_account_user_id:DOT_OWNER};
+  const calls=[];
+  const opts={op:"dotRead",tbo:DOT_TBO,scope:"legacy-id-absent",history:true,limit:20};
+  const context={get:async path=>{
+    calls.push(path);
+    if(path==="/backend-api/tbo/"+DOT_TBO) return doc;
+    return {items:[],prev_cursor:null,next_cursor:null};
+  },sameAccount:async()=>true,fail:reason=>{throw Error(reason)}};
+  assert.deepEqual(JSON.parse(JSON.stringify((await operation(opts,context)).tbo)),doc);
+  assert.deepEqual(calls,["/backend-api/tbo/"+DOT_TBO,"/backend-api/messaging/rooms/"+DOT_ROOM+"/messages?limit=20"]);
+  await assert.rejects(operation({...opts,before:DOT_ROOM+"~older"},context),/identity|invalid/);
+  assert.equal(calls.filter(path=>path.includes("/messages")).length,1);
+  await assert.rejects(operation({...opts,scope:"explicit-null"}, {...context,get:async()=>({...doc,id:null})}),/identity|invalid/);
 });
