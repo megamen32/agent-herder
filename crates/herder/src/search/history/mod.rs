@@ -64,6 +64,8 @@ pub struct History {
     pub stopped_at_ms: Option<i64>,
     /// Sessions of the span whose record is gone or cannot be read.
     pub unread: usize,
+    /// Sessions herder has not read that lived at another time, by the list of their account.
+    pub elsewhere: usize,
 }
 
 /// Where a harness keeps its own history on this machine.

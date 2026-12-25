@@ -98,5 +98,8 @@ jobs:
           else
             echo "First published version." > notes.md
           fi
+          # The figures from real runs are added after the rollout, by the same script on the server.
+          printf '\n' >> notes.md
+          python3 scripts/release_reliability.py unmeasured "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" >> notes.md
           gh release create "$VERSION" out/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "$VERSION" --notes-file notes.md --prerelease="$PRERELEASE" --latest="$([ "$PRERELEASE" = true ] && echo false || echo true)"

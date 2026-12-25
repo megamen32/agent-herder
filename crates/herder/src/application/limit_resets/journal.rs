@@ -1,6 +1,6 @@
 //! What herder knows and has tried, kept in one private file so that a restart
 //! between the request and its answer never spends a second reset.
-use super::Reset;
+use super::{Reset, usage::Look};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -24,6 +24,8 @@ pub struct Account {
     pub failures: u32,
     pub failure: Option<String>,
     pub resets: Vec<Reset>,
+    /// How much of the limits is used; looked up only while there is a reset.
+    pub look: Look,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,7 +112,7 @@ pub fn view(journal: &Journal, enabled: bool, lead_ms: i64) -> Value {
             json!({
                 "provider": account.provider, "account": account.label,
                 "read_at": (account.read_at_ms > 0).then(|| stamp(account.read_at_ms)).flatten(),
-                "error": account.failure,
+                "error": account.failure, "usage": account.look.usage, "usage_error": account.look.failure,
                 "resets": units.iter().map(|unit| json!({
                     "window": unit.reset.window, "expires_at": stamp(unit.expires_ms),
                     "spend_at": enabled.then(|| stamp(unit.due_ms)).flatten(),

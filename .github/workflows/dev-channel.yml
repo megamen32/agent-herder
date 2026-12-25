@@ -66,7 +66,9 @@ jobs:
       - name: Publish
         if: steps.decide.outputs.publish == 'true'
         run: |
-          notes="Latest build of main that passed the full CI: commit $SHA. The tag and the source archives below stay at the first dev build; only the attached files are updated. Stable versions: https://github.com/$GH_REPO/releases/latest"
+          notes="Latest build of main that passed the full CI: commit $SHA. The tag and the source archives below stay at the first dev build; only the attached files are updated. Stable versions: https://github.com/$GH_REPO/releases/latest
+
+          $(python3 scripts/release_reliability.py unmeasured "${{ github.event.workflow_run.html_url }}")"
           if [ "${{ steps.decide.outputs.exists }}" != true ]; then
             gh release create dev --prerelease --latest=false --target "$SHA" --title "dev" --notes "$notes"
           fi

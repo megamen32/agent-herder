@@ -1,15 +1,17 @@
 //! History of a harness whose own store is out of reach: the messages that herder has read.
 use super::{Budget, ENTRY_TEXT, Entry, History, MAX_ENTRIES, Meta, READ_TIME, Window, clip};
 use rusqlite::{Connection, params};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// `sessions` maps the key of the index to the native id. `unread` counts the sessions of which
-/// nothing is known about the span: never read, or read without the time of the messages.
-pub fn indexed(db: &Connection, sessions: &BTreeMap<String, String>, window: Window) -> rusqlite::Result<History> {
+/// nothing is known about the span: never read, or read without the time of the messages. Those named
+/// in `elsewhere` lived at another time and are counted apart.
+pub fn indexed(db: &Connection, sessions: &BTreeMap<String, String>, elsewhere: &BTreeSet<String>, window: Window) -> rusqlite::Result<History> {
     let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if version != 5 {
         // An index of whole transcripts does not tell when a message was said.
-        return Ok(History { unread: sessions.len(), ..History::default() });
+        let ruled_out = sessions.values().filter(|native| elsewhere.contains(*native)).count();
+        return Ok(History { unread: sessions.len() - ruled_out, elsewhere: ruled_out, ..History::default() });
     }
     let mut history = History::default();
     let mut budget = Budget::new(READ_TIME);
@@ -21,7 +23,7 @@ pub fn indexed(db: &Connection, sessions: &BTreeMap<String, String>, window: Win
     )?;
     for (key, native) in sessions {
         if budget.spent() || dated.query_row([key], |row| row.get::<_, i64>(0))? == 0 {
-            history.unread += 1;
+            *if elsewhere.contains(native) { &mut history.elsewhere } else { &mut history.unread } += 1;
             continue;
         }
         let entries = read
@@ -59,9 +61,10 @@ mod tests {
             };
             upsert_complete_messages(&mut db, session, &[message]).unwrap();
         }
-        let sessions = ["inside", "outside", "untimed", "never-read"].map(|key| (key.to_owned(), format!("native-{key}"))).into();
-        let history = indexed(&db, &sessions, Window { from_ms: 0, to_ms: 10 }).unwrap();
+        let sessions = ["inside", "outside", "untimed", "never-read", "ended"].map(|key| (key.to_owned(), format!("native-{key}"))).into();
+        let history = indexed(&db, &sessions, &["native-ended", "native-inside"].map(str::to_owned).into(), Window { from_ms: 0, to_ms: 10 }).unwrap();
         assert_eq!(history.entries.iter().map(|entry| entry.session.as_str()).collect::<Vec<_>>(), ["native-inside"]);
         assert_eq!(history.unread, 2, "one never read, one without times");
+        assert_eq!(history.elsewhere, 1, "what was read counts whatever the list says");
     }
 }

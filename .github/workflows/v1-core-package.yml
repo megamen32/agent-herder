@@ -1,0 +1,52 @@
+name: V1 core native package
+
+on:
+  pull_request:
+    paths:
+      - 'deploy/fleet/build-v1-core.py'
+      - 'deploy/fleet/test-build-v1-core.py'
+      - 'tests/native/test_build_v1_core.py'
+      - '.github/workflows/v1-core-package.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: v1-core-native-package-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target-v1-core
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Synthetic package and native-command regressions
+        run: python3 -m unittest discover -s tests/native -p test_build_v1_core.py
+      - name: Compile the real native adapters
+        run: |
+          cargo build --locked --manifest-path crates/herder/Cargo.toml \
+            --bin herder_native_stdio --bin herder_ahap_opencode \
+            --bin herder_codex_cli_ahap --bin herder-browser --bin herder_zcode_ahap
+          cargo build --locked --manifest-path deploy/fleet/owner-bootstrap/Cargo.toml \
+            --bin ahap-owner-bootstrap
+      - name: Package exact build and initialize only against local fixtures
+        run: |
+          set -eu
+          bin="$CARGO_TARGET_DIR/debug"
+          candidate="$(realpath "$RUNNER_TEMP")/v1-core-candidate"
+          python3 deploy/fleet/build-v1-core.py --output "$candidate" --source-sha "$(git rev-parse HEAD)" \
+            --node "$(command -v node)" --core "$bin/herder_native_stdio" \
+            --bootstrap "$bin/ahap-owner-bootstrap" --opencode-ahap "$bin/herder_ahap_opencode" \
+            --codex-ahap "$bin/herder_codex_cli_ahap" --browser-ahap "$bin/herder-browser" \
+            --zcode-ahap "$bin/herder_zcode_ahap"
+          python3 deploy/fleet/test-build-v1-core.py "$candidate/manifest.json"

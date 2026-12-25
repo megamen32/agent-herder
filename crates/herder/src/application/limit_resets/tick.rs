@@ -2,12 +2,13 @@
 //! before a provider is asked to spend, so a crash in between is seen later as
 //! an attempt without an answer and repeated under the same request id.
 use super::{
+    Failure,
     journal::{self, Journal},
     letters, plan, reconcile,
     settings::{self, Settings},
 };
 use crate::{
-    adapters::limit_resets::{Endpoints, Login, Provider, logins},
+    adapters::limit_resets::{Access, Endpoints, Login, Provider, logins},
     application::coordination::{channel_store::ChannelStore, mailbox},
 };
 use serde_json::json;
@@ -83,24 +84,33 @@ async fn one(
     owners: &mut HashSet<String>,
 ) -> io::Result<()> {
     let id = &login.id;
-    let spending = reconcile::due(journal, id, settings.lead_ms, now).is_some();
+    let spending = reconcile::due(journal, id, settings, now).is_some();
+    let looking = reconcile::look_now(journal, id, settings, login.look_is_a_turn(), now);
     let reading = plan::read_now(journal.accounts.get(id), spending, now);
-    if !reading && !spending {
+    if !reading && !spending && !looking {
         reconcile::first_of_owner(journal, id, owners);
         return Ok(());
     }
     let access = login.open(now).await;
     if reading {
-        let answer = match &access {
-            Ok(access) => provider.read(access).await.map(|reading| (reading.resets, reading.owner)),
-            Err(failure) => Err(failure.clone()),
-        };
-        reconcile::learn(journal, id, (login.provider, &login.label), answer, settings.lead_ms, now);
+        read(provider, login, &access, settings, now, journal).await;
     }
     if !reconcile::first_of_owner(journal, id, owners) {
         return Ok(());
     }
-    let (Some(unit), Ok(access)) = (reconcile::due(journal, id, settings.lead_ms, now), access) else {
+    if reconcile::look_now(journal, id, settings, login.look_is_a_turn(), now) {
+        let answer = match &access {
+            Ok(access) => provider.usage(access, now).await,
+            Err(failure) => Err(failure.clone()),
+        };
+        reconcile::looked(journal, id, answer, now);
+        // The look may have made a reset due that was listed hours ago.
+        let spending = reconcile::due(journal, id, settings, now).is_some();
+        if spending && !reading && plan::read_now(journal.accounts.get(id), true, now) {
+            read(provider, login, &access, settings, now, journal).await;
+        }
+    }
+    let (Some(unit), Ok(access)) = (reconcile::due(journal, id, settings, now), access) else {
         return Ok(());
     };
     let request = reconcile::start(journal, &unit, now);
@@ -111,9 +121,24 @@ async fn one(
     journal::save(path, journal)
 }
 
+async fn read(
+    provider: &Provider,
+    login: &Login,
+    access: &Result<Access, Failure>,
+    settings: &Settings,
+    now: i64,
+    journal: &mut Journal,
+) {
+    let answer = match access {
+        Ok(access) => provider.read(access).await.map(|reading| (reading.resets, reading.owner)),
+        Err(failure) => Err(failure.clone()),
+    };
+    reconcile::learn(journal, &login.id, (login.provider, &login.label), answer, settings.lead_ms, now);
+}
+
 /// Everything new goes into one letter; what was not kept is tried again.
 fn report(journal: &mut Journal, settings: &Settings, now: i64, tell: impl Fn(String, bool) -> bool) {
-    let letters = letters::pending(journal, settings.lead_ms, now);
+    let letters = letters::pending(journal, settings, now);
     if letters.is_empty() {
         return;
     }
