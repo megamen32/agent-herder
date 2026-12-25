@@ -129,11 +129,22 @@ fn table_the_next_probe_halves_what_is_left() {
 }
 
 #[test]
-fn table_an_answer_keeps_whole_sessions_that_fit() {
-    let entry = |id: &str, size: usize| vec![json!({"id":id,"text":"x".repeat(size)})];
-    let done = [("a".to_owned(), Some(Arc::new(entry("a", 10)))), ("b".to_owned(), Some(Arc::new(entry("b", 500)))), ("c".to_owned(), None)];
-    let result = answer(&done, 200);
-    assert_eq!((&result["read"], &result["pending"]), (&json!(["a"]), &json!(["b", "c"])));
-    // One that never fits is still given alone, or it would be asked for forever.
-    assert_eq!(answer(&done[1..], 200)["read"], json!(["b"]));
+fn a_session_larger_than_a_frame_is_given_in_parts() {
+    let entries = |id: &str, count: usize| Some(Arc::new((0..count).map(|n| json!({"id":id,"text":format!("{n} \"{}", "x".repeat(50))})).collect::<Vec<_>>()));
+    let done = [("small".to_owned(), entries("small", 1)), ("huge".to_owned(), entries("huge", 9)), ("slow".to_owned(), None)];
+    let (mut after, mut got, mut rounds) = (BTreeMap::new(), vec![], 0);
+    loop {
+        let result = answer(&done, &after, 400);
+        assert!(result["entries"].to_string().len() <= 400 + 2, "{result}");
+        got.extend(result["entries"].as_array().unwrap().iter().filter(|row| row["id"] == "huge").cloned());
+        rounds += 1;
+        assert!(result["pending"].as_array().unwrap().contains(&json!("slow")));
+        if result["read"].as_array().unwrap().contains(&json!("huge")) {
+            break;
+        }
+        after = serde_json::from_value(result["next"].clone()).unwrap();
+        after.insert("small".into(), 1);
+    }
+    assert_eq!(json!(got), json!(*done[1].1.clone().unwrap()), "every entry once, in order");
+    assert!(rounds > 1);
 }

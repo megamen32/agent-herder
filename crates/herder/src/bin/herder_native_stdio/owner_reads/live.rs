@@ -4,7 +4,7 @@ use herder::search::history::{Entry, History, Window};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     time::{Duration, Instant},
 };
 
@@ -33,10 +33,52 @@ struct Reply {
     entries: Vec<Row>,
     read: BTreeSet<String>,
     pending: BTreeSet<String>,
+    #[serde(default)]
+    next: BTreeMap<String, u64>,
 }
 
-/// Puts what the `alive` sessions did in the span in place of what the index knows of them. An
-/// adapter that cannot tell leaves the answer to the index.
+/// What the account has said so far.
+#[derive(Default)]
+struct Told {
+    /// Whether it answered at all.
+    heard: bool,
+    rows: Vec<Row>,
+    read: BTreeSet<String>,
+    left: BTreeSet<String>,
+    after: BTreeMap<String, u64>,
+}
+
+/// Pure: one more answer, or none, and whether to ask again.
+fn heard(mut told: Told, reply: Option<Reply>, elapsed: Duration) -> (Told, bool) {
+    let Some(reply) = reply else { return (told, false) };
+    let news = !reply.read.is_empty() || !reply.next.is_empty();
+    told.heard = true;
+    told.rows.extend(reply.entries);
+    told.left = reply.pending;
+    told.read.extend(reply.read);
+    told.after.extend(reply.next);
+    let again = news && !told.left.is_empty() && elapsed < ROUNDS;
+    (told, again)
+}
+
+/// Pure: puts what was told in place of what the index knows of these sessions. One that could have
+/// worked then and was not read to the end stays unknown, whatever the index holds of it.
+fn settle(history: &mut History, alive: &BTreeSet<String>, told: Told) -> Source {
+    if !told.heard {
+        return Source::Index;
+    }
+    history.entries.retain(|entry| !told.read.contains(&entry.session) && !told.after.contains_key(&entry.session));
+    history.entries.extend(told.rows.into_iter().map(|row| Entry { session: row.id, at_ms: row.at_ms, role: row.role, text: row.text }));
+    history.entries.sort_by_key(|entry| entry.at_ms);
+    history.unknown.extend(alive.iter().cloned());
+    history.unknown.retain(|id| !told.read.contains(id));
+    history.unread = history.unknown.len();
+    history.reading = told.left.len();
+    Source::Account
+}
+
+/// Asks the account about the `alive` sessions. An adapter that cannot tell leaves the answer to the
+/// index.
 pub(super) fn read<E>(
     history: &mut History,
     alive: &BTreeSet<String>,
@@ -44,31 +86,14 @@ pub(super) fn read<E>(
     started: Instant,
     native: &impl Fn(&str, Value) -> Result<Value, E>,
 ) -> Source {
-    let (mut left, mut source) = (alive.clone(), Source::Index);
-    while !left.is_empty() && started.elapsed() < ROUNDS {
-        let ask = json!({"options":{"ids":left,"fromMs":window.from_ms,"toMs":window.to_ms}});
-        let Some(reply) = native("listHistory", ask).ok().and_then(|reply| serde_json::from_value::<Reply>(reply).ok()) else { break };
-        source = Source::Account;
-        let news = !reply.read.is_empty();
-        left.retain(|id| reply.pending.contains(id));
-        take(history, reply);
-        if !news {
-            break;
-        }
+    let mut told = Told { left: alive.clone(), ..Told::default() };
+    let mut again = !alive.is_empty() && started.elapsed() < ROUNDS;
+    while again {
+        let ask = json!({"options":{"ids":told.left,"fromMs":window.from_ms,"toMs":window.to_ms,"after":told.after}});
+        let reply = native("listHistory", ask).ok().and_then(|reply| serde_json::from_value(reply).ok());
+        (told, again) = heard(told, reply, started.elapsed());
     }
-    source
-}
-
-/// Pure: a reply put into the history.
-fn take(history: &mut History, reply: Reply) {
-    history.entries.retain(|entry| !reply.read.contains(&entry.session));
-    let news = reply.entries.into_iter().filter(|row| reply.read.contains(&row.id));
-    history.entries.extend(news.map(|row| Entry { session: row.id, at_ms: row.at_ms, role: row.role, text: row.text }));
-    history.entries.sort_by_key(|entry| entry.at_ms);
-    history.unknown.retain(|id| !reply.read.contains(id));
-    history.unknown.extend(reply.pending.iter().cloned());
-    history.unread = history.unknown.len();
-    history.reading = reply.pending.len();
+    settle(history, alive, told)
 }
 
 #[cfg(test)]
@@ -83,26 +108,50 @@ mod tests {
         }
     }
 
+    fn names(ids: &[&str]) -> BTreeSet<String> {
+        ids.iter().map(|id| (*id).to_owned()).collect()
+    }
+
+    fn row(id: &str, at_ms: i64, text: &str) -> Row {
+        Row { id: id.into(), at_ms, role: "user".into(), text: text.into() }
+    }
+
     #[test]
-    fn a_reply_replaces_what_the_index_knew() {
+    fn table_an_account_is_asked_again_while_it_has_news_and_there_is_time() {
+        let reply = |read: &[&str], pending: &[&str], next: &[(&str, u64)]| {
+            Some(Reply { entries: vec![], read: names(read), pending: names(pending), next: next.iter().map(|(id, n)| ((*id).to_owned(), *n)).collect() })
+        };
+        for (reply, elapsed, expected) in [
+            (reply(&["a"], &["b"], &[]), Duration::ZERO, true),
+            (reply(&[], &["b"], &[("b", 5)]), Duration::ZERO, true),
+            (reply(&["a"], &["b"], &[]), ROUNDS, false),
+            (reply(&["a", "b"], &[], &[]), Duration::ZERO, false),
+            (reply(&[], &["a", "b"], &[]), Duration::ZERO, false),
+            (None, Duration::ZERO, false),
+        ] {
+            assert_eq!(heard(Told::default(), reply, elapsed).1, expected);
+        }
+    }
+
+    #[test]
+    fn what_was_told_replaces_what_the_index_knew() {
         let entry = |id: &str, at_ms, text: &str| Entry { session: id.into(), at_ms, role: "user".into(), text: text.into() };
-        let mut history = History {
-            entries: vec![entry("read", 1, "a part"), entry("other", 2, "kept")],
-            unknown: ["read", "gone"].map(str::to_owned).into(),
+        let known = || History {
+            entries: vec![entry("read", 1, "a part"), entry("refused", 2, "a part too")],
+            unknown: names(&["read", "gone"]),
             unread: 2,
             ..History::default()
         };
-        let row = |id: &str, at_ms, text: &str| Row { id: id.into(), at_ms, role: "user".into(), text: text.into() };
-        take(
-            &mut history,
-            Reply {
-                entries: vec![row("read", 3, "second"), row("read", 1, "first"), row("stray", 1, "not claimed as read")],
-                read: ["read".to_owned()].into(),
-                pending: ["slow".to_owned()].into(),
-            },
-        );
-        assert_eq!(history.entries, [entry("read", 1, "first"), entry("other", 2, "kept"), entry("read", 3, "second")]);
-        assert_eq!(history.unknown, ["gone", "slow"].map(str::to_owned).into());
-        assert_eq!((history.unread, history.reading), (2, 1));
+        let alive = names(&["read", "slow", "refused"]);
+        let mut history = known();
+        let told = Told { heard: true, rows: vec![row("read", 3, "second"), row("read", 1, "first")], read: names(&["read"]), left: names(&["slow"]), ..Told::default() };
+        assert_eq!(settle(&mut history, &alive, told), Source::Account);
+        assert_eq!(history.entries, [entry("read", 1, "first"), entry("refused", 2, "a part too"), entry("read", 3, "second")]);
+        assert_eq!(history.unknown, names(&["gone", "slow", "refused"]), "the account could not read one that the index has a part of");
+        assert_eq!((history.unread, history.reading), (3, 1));
+
+        let mut history = known();
+        assert_eq!(settle(&mut history, &alive, Told::default()), Source::Index);
+        assert_eq!(history, known());
     }
 }

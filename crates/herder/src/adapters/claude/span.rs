@@ -7,11 +7,14 @@ use super::channels::{Address, address, messages, place};
 use super::native::{message, unspoken};
 use super::times::said_at;
 use super::web::{ERROR, Web, web_id};
-use crate::adapters::ahap_dispatch::{Call, Fault};
+use crate::adapters::{
+    ahap_contract::HistoryOptions,
+    ahap_dispatch::{Call, Fault},
+};
 use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     sync::{Arc, LazyLock, Mutex, PoisonError},
     time::Duration,
 };
@@ -27,7 +30,7 @@ const PAGES: usize = 200;
 const NEAR: i64 = 200;
 const TEXT: usize = 16 * 1024;
 const TOOL_TEXT: usize = 4 * 1024;
-/// Room for the text in one frame to the owner.
+/// Room in one frame to the owner, which takes 4 MiB.
 const FRAME: usize = 2 * 1024 * 1024;
 const KEPT: usize = 64 * 1024 * 1024;
 /// A failed read, or one of hours that still go on, is good for this long.
@@ -188,27 +191,37 @@ fn keep(key: Key, entries: Option<Entries>, until: Option<Instant>) {
     reads.insert(key, Read::Done { entries, until });
 }
 
-/// Pure: the sessions that fit in one answer, whole. What is left is asked for again.
-fn answer(done: &[(String, Option<Entries>)], room: usize) -> Value {
-    let (mut found, mut read, mut pending, mut used) = (vec![], vec![], vec![], 0);
+/// Pure: as much as fits in one frame, from where the last answer ended in each session. One that goes
+/// on is named in `next` with the number of its entries given so far.
+fn answer(done: &[(String, Option<Entries>)], after: &BTreeMap<String, u64>, room: usize) -> Value {
+    let (mut found, mut read, mut pending, mut next, mut used) = (vec![], vec![], vec![], json!({}), 0);
     for (id, entries) in done {
-        match entries {
-            Some(entries) if read.is_empty() || used + size(entries) <= room => {
-                used += size(entries);
-                found.extend(entries.iter().cloned());
-                read.push(id);
-            }
-            _ => pending.push(id),
+        let Some(entries) = entries else {
+            pending.push(id);
+            continue;
+        };
+        let start = after.get(id).map_or(0, |n| *n as usize).min(entries.len());
+        let fit = entries[start..].iter().take_while(|entry| {
+            used += entry.to_string().len() + 1;
+            used <= room
+        });
+        let before = found.len();
+        found.extend(fit.cloned());
+        let given = start + found.len() - before;
+        if given == entries.len() {
+            read.push(id);
+        } else {
+            pending.push(id);
+            next[id] = json!(given);
         }
     }
-    json!({"entries":found,"read":read,"pending":pending})
+    json!({"entries":found,"read":read,"pending":pending,"next":next})
 }
 
 /// Reads the named sessions, waiting for them no longer than `wait`.
 pub(super) async fn history(webs: &[Web], call: &Call, wait: Duration) -> Result<Value, Fault> {
     let options = call.params.options.clone().unwrap_or_default();
-    let ids: Vec<String> = serde_json::from_value(options["ids"].clone()).map_err(|_| ERROR)?;
-    let (Some(from), Some(to)) = (options["fromMs"].as_i64(), options["toMs"].as_i64()) else { return Err(ERROR) };
+    let HistoryOptions { ids, from_ms: from, to_ms: to, after } = serde_json::from_value(options).map_err(|_| ERROR)?;
     let span = Span { from, to };
     let api = webs.first().map(|web| web.api.clone()).ok_or(ERROR)?;
     let key = |id: &str| (api.clone(), id.to_owned(), from, to);
@@ -250,7 +263,7 @@ pub(super) async fn history(webs: &[Web], call: &Call, wait: Duration) -> Result
             _ => Some((id.clone(), None)),
         })
         .collect();
-    Ok(answer(&done, FRAME))
+    Ok(answer(&done, &after.unwrap_or_default(), FRAME))
 }
 
 #[cfg(test)]
