@@ -208,7 +208,7 @@ impl AhapOpenCode {
         &self.cwd
     }
 
-    pub fn capabilities(&self) -> &Value {
+    pub fn capabilities(&self) -> std::sync::Arc<Value> {
         self.client.capabilities()
     }
 
@@ -290,7 +290,7 @@ impl AhapOpenCode {
 
     /// A missing marker or an ordinary Queue mode is not positive proof.
     pub fn automatic_continuation_supported(&self) -> bool {
-        automatic_continuation_supported(&self.policy.harness, self.capabilities())
+        automatic_continuation_supported(&self.policy.harness, &self.capabilities())
     }
 
     pub(super) fn advertises_mode(&self, mode: &str) -> bool {
@@ -391,10 +391,8 @@ impl AhapOpenCode {
                 _ => SessionActivity::Unknown,
             }
         };
-        let modes = self
-            .capabilities()
-            .get("deliveryModes")
-            .and_then(Value::as_array);
+        let caps = self.capabilities();
+        let modes = caps.get("deliveryModes").and_then(Value::as_array);
         let capabilities = [
             ("start", "sync", "deliver.start"),
             ("queue", "queue", "deliver.queue"),

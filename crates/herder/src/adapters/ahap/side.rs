@@ -11,7 +11,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     time::{Duration, Instant},
@@ -28,15 +28,63 @@ pub(super) fn overtakes(method: &str) -> bool {
 type Writer = mpsc::Sender<(Vec<u8>, mpsc::SyncSender<Result<(), ()>>)>;
 
 pub(super) struct Side {
-    writer: Writer,
+    // Cleared by `close`: the runner then sees EOF once the connection's own writer is gone too.
+    writer: Mutex<Option<Writer>>,
     waiters: Mutex<HashMap<u64, mpsc::SyncSender<Value>>>,
     next: AtomicU64,
     instance: String,
+    // Side reads started and not yet finished; a runner swap waits for this to drain.
+    active: AtomicUsize,
+}
+
+/// Counts one side read in flight for as long as it lives.
+pub(super) struct InFlight(Arc<Side>);
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl Side {
     pub(super) fn new(writer: Writer, instance: &str) -> Arc<Self> {
-        Arc::new(Self { writer, waiters: Mutex::new(HashMap::new()), next: AtomicU64::new(BASE), instance: instance.to_owned() })
+        Arc::new(Self {
+            writer: Mutex::new(Some(writer)),
+            waiters: Mutex::new(HashMap::new()),
+            next: AtomicU64::new(BASE),
+            instance: instance.to_owned(),
+            active: AtomicUsize::new(0),
+        })
+    }
+
+    /// Registers a side read before the caller checks the swap flag, so a swap that starts
+    /// afterwards sees it and waits. None once the side is closed.
+    pub(super) fn begin(self: &Arc<Self>) -> Option<InFlight> {
+        self.active.fetch_add(1, Ordering::SeqCst);
+        let guard = InFlight(self.clone());
+        self.is_open().then_some(guard)
+    }
+
+    pub(super) fn in_flight(&self) -> usize {
+        self.active.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn is_open(&self) -> bool {
+        self.writer.lock().is_ok_and(|writer| writer.is_some())
+    }
+
+    pub(super) fn close(&self) {
+        if let Ok(mut writer) = self.writer.lock() {
+            *writer = None;
+        }
+    }
+
+    fn writer(&self) -> Result<Writer, AhapError> {
+        self.writer
+            .lock()
+            .ok()
+            .and_then(|writer| writer.clone())
+            .ok_or(AhapError::Read(ReadFailure::Unavailable))
     }
 
     /// Called by the frame pump: whether the frame answers a side read (then it is not the
@@ -71,7 +119,7 @@ impl Side {
     fn exchange(&self, data: Vec<u8>, answered: &mpsc::Receiver<Value>, deadline: Instant, method: &str, who: &str) -> Result<Value, AhapError> {
         let unavailable = || AhapError::Read(ReadFailure::Unavailable);
         let (ack, acked) = mpsc::sync_channel(1);
-        self.writer.send((data, ack)).map_err(|_| unavailable())?;
+        self.writer()?.send((data, ack)).map_err(|_| unavailable())?;
         match acked.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(Ok(())) => (),
             Err(mpsc::RecvTimeoutError::Timeout) => return Err(AhapError::Read(ReadFailure::RpcTimeout)),

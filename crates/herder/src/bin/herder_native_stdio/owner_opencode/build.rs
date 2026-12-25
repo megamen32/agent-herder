@@ -147,7 +147,7 @@ pub(crate) fn open_adapter(
         open_writes(claim, owner, &client);
     }
     let (delivery_mode, initial_delivery_mode) =
-        delivery_modes(local.http_binding, client.capabilities());
+        delivery_modes(local.http_binding, &client.capabilities());
     let adapter = Arc::new(
         AhapOpenCode::new_with_policy(
             Arc::new(client),

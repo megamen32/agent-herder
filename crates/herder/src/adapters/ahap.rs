@@ -1,21 +1,27 @@
 //! Instance-bound AHAP v0.1 JSON-RPC over stdio.
 //! Mutations are never retried: a write, timeout or disconnect can leave an
 //! unknown outcome. Transport errors are not evidence of native non-admission.
+mod call;
 mod env;
+mod live;
 mod read_failure;
+mod replace;
+mod replace_decide;
+#[cfg(test)]
+#[path = "ahap/replace_tests.rs"]
+mod replace_tests;
 mod shutdown;
 mod side;
 pub use read_failure::ReadFailure;
+pub use replace::{ReplaceError, RunnerLaunch};
+use live::Live;
 use read_failure::safe_read;
 use side::Side;
 #[path = "ahap_decide.rs"]
 mod decide;
 pub(crate) mod tab_limit;
 use crate::domain::adapter::BrowserSendDiagnostic;
-use decide::{
-    browser_send_unconfirmed, codex_create_quota_not_submitted, not_submitted_reason,
-    should_restart,
-};
+use decide::{browser_send_unconfirmed, codex_create_quota_not_submitted, not_submitted_reason};
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
@@ -23,7 +29,8 @@ use std::{
     path::PathBuf,
     process::{Child, ChildStdin, Command, Stdio},
     sync::{
-        Condvar, Mutex,
+        Arc, Condvar, Mutex, RwLock,
+        atomic::AtomicBool,
         mpsc::{self, Receiver},
     },
     thread,
@@ -81,19 +88,19 @@ struct State {
     instance: String,
 }
 pub struct AhapClient {
-    config: AhapConfig,
     instance_id: String,
     harness: String,
-    methods: HashSet<String>,
-    capabilities: Value,
+    timeout: Duration,
+    // Replaced as one unit by a runner swap; readers take a snapshot.
+    live: RwLock<Arc<Live>>,
     // The mutex protects a short checkout, never the subprocess RPC itself.
     // Waiters sleep on the condition variable within their own call deadline.
     state: Mutex<Option<State>>,
     available: Condvar,
-    timeout: Duration,
-    // Reads that overtake a call in flight (only for a runner that says it can answer them).
-    side: Mutex<std::sync::Arc<Side>>,
-    concurrent_reads: bool,
+    // One swap at a time; a second caller is Busy.
+    replace_gate: Mutex<()>,
+    // Set while a swap holds the checkout: overtaking reads wait for it instead.
+    swapping: AtomicBool,
 }
 struct StateLease<'a> {
     client: &'a AhapClient,
@@ -450,17 +457,23 @@ impl AhapClient {
             })?;
         }
         state.init_pending = lazy_init && methods.contains("init");
-        Ok(Self {
+        let live = Live {
+            concurrent_reads: init.pointer("/capabilities/concurrentReads")
+                == Some(&Value::Bool(true)),
+            capabilities: Arc::new(init["capabilities"].clone()),
+            methods,
+            side,
             config: config.clone(),
+        };
+        Ok(Self {
             instance_id: config.instance_id,
             harness: config.harness,
-            methods,
-            capabilities: init["capabilities"].clone(),
+            timeout: config.timeout,
+            live: RwLock::new(Arc::new(live)),
             state: Mutex::new(Some(state)),
             available: Condvar::new(),
-            timeout: config.timeout,
-            side: Mutex::new(side),
-            concurrent_reads: init.pointer("/capabilities/concurrentReads") == Some(&Value::Bool(true)),
+            replace_gate: Mutex::new(()),
+            swapping: AtomicBool::new(false),
         })
     }
     pub fn instance_id(&self) -> &str {
@@ -470,99 +483,13 @@ impl AhapClient {
     pub fn harness(&self) -> &str {
         &self.harness
     }
-    /// Adapter-advertised initialize capabilities, preserved without inference.
-    pub fn capabilities(&self) -> &Value {
-        &self.capabilities
+    /// Adapter-advertised initialize capabilities, preserved without inference. The snapshot is
+    /// the one of the runner in place now.
+    pub fn capabilities(&self) -> Arc<Value> {
+        self.live().capabilities.clone()
     }
     pub fn supports(&self, method: &str) -> bool {
-        self.methods.contains(method)
-    }
-    fn checkout(&self, deadline: Instant) -> Result<StateLease<'_>, AhapError> {
-        let slot = self.state.lock().map_err(|_| AhapError::Unavailable)?;
-        let (mut slot, _) = self
-            .available
-            .wait_timeout_while(
-                slot,
-                deadline.saturating_duration_since(Instant::now()),
-                |state| state.is_none(),
-            )
-            .map_err(|_| AhapError::Unavailable)?;
-        if slot.is_none() || Instant::now() >= deadline {
-            // This caller has not written anything. The in-flight caller keeps
-            // ownership of the runner and its outcome is left untouched.
-            return Err(AhapError::BeforeSend);
-        }
-        Ok(StateLease {
-            client: self,
-            state: slot.take(),
-        })
-    }
-
-    pub fn call(&self, method: &str, params: Value) -> Result<Value, AhapError> {
-        if !self.supports(method) {
-            return Err(AhapError::Unsupported);
-        }
-        if self.concurrent_reads && side::overtakes(method) && self.state.try_lock().is_ok_and(|slot| slot.is_none()) {
-            let side = self.side.lock().map_err(|_| AhapError::Unavailable)?.clone();
-            return side.read(method, params, self.timeout);
-        }
-        let deadline = Instant::now() + self.timeout;
-        let mut lease = self.checkout(deadline).map_err(|e| match e {
-            AhapError::BeforeSend if safe_read(method) => {
-                AhapError::Read(ReadFailure::QueueTimeout)
-            }
-            e => e,
-        })?;
-        let s = lease.state.as_mut().expect("checked out AHAP state");
-        if !s.usable {
-            if !should_restart(s.transport_closed, s.timeout_reaped, method) {
-                return Err(AhapError::Unavailable);
-            }
-            s.timeout_reaped = false;
-            let replacement = Self::open_bounded_startup(
-                self.config.clone(),
-                false,
-                deadline.saturating_duration_since(Instant::now()),
-            )?;
-            if replacement.capabilities != self.capabilities {
-                return Err(AhapError::Protocol);
-            }
-            *s = replacement
-                .state
-                .into_inner()
-                .map_err(|_| AhapError::Unavailable)?
-                .ok_or(AhapError::Unavailable)?;
-            if let Ok(mut side) = self.side.lock() {
-                *side = s.side.clone();
-            }
-        }
-        if s.init_pending {
-            let result = rpc(
-                s,
-                "init",
-                json!({}),
-                deadline.saturating_duration_since(Instant::now()),
-                &self.harness,
-            );
-            if let Err(cause) = result {
-                s.poison();
-                return Err(AhapError::Initialization {
-                    phase: "init",
-                    cause: Box::new(cause),
-                });
-            }
-            s.init_pending = false;
-            if method == "init" {
-                return result;
-            }
-        }
-        rpc(
-            s,
-            method,
-            params,
-            deadline.saturating_duration_since(Instant::now()),
-            &self.harness,
-        )
+        self.live().methods.contains(method)
     }
 }
 

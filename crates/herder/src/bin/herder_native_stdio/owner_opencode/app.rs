@@ -131,7 +131,7 @@ impl ApplicationPort for App {
                 identity,
                 &request,
                 &self.policy,
-                self.adapter.capabilities(),
+                &self.adapter.capabilities(),
                 super::super::owner_policy::extensions::Source::Ahap(&self.adapter),
             )
             .await
@@ -152,7 +152,7 @@ impl ApplicationPort for App {
             }
             if let Some(result) =
                 self.policy
-                    .discover_instance(identity, &request, Some(self.adapter.capabilities()))
+                    .discover_instance(identity, &request, Some(&self.adapter.capabilities()))
             {
                 return Some(result);
             }
@@ -396,7 +396,7 @@ impl ApplicationPort for App {
                     let effect: Box<
                         dyn FnOnce(&mut herder::store::Writer, &str) -> Result<serde_json::Value, ()>
                             + 'a,
-                    > = match registry_archive::route(self.adapter.capabilities(), !archived) {
+                    > = match registry_archive::route(&self.adapter.capabilities(), !archived) {
                         Route::Registry => Box::new(move |writer, id| {
                             registry_archive::store(
                                 writer,

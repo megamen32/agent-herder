@@ -57,6 +57,29 @@ but the protocol is general: any language can implement it.
 5. Reply to `shutdown({})` with null, release listeners and exit. Also handle
    EOF/termination: clients may close without a graceful shutdown RPC.
 
+### Replacing a runner
+
+A runner process can be replaced without restarting herder. The new process
+gets the same config with only the executable and args changed, and must
+answer `initialize` within 7 s (or the config timeout, if shorter). Then:
+
+1. The new runner must keep every method the old one advertised, and the
+   values herder reads once per owner must not change: `deliveryModes`,
+   `nativeProtocol`, `nativeStartAdmission`, `nativeAutomaticContinuation`,
+   `browserFeatures.guardedRecovery`. Other capabilities may be added or
+   changed. A mismatch keeps the old runner and reports the method or key.
+2. The swap waits up to the caller's patience for a call in flight, which
+   finishes on the old runner. Reads that may overtake a call wait during the
+   swap; reads already on the old side get 5 s to finish.
+3. The old runner is retired before the new one gets any other call: stdin is
+   closed (EOF), it has 10 s to exit, then its own process group is killed.
+4. If the old runner had completed `init`, the new one runs `init` now. If that
+   fails, the new runner is killed and the old config is started again.
+   Otherwise `init` stays pending on the new runner, as with lazy init.
+
+A runner that cannot be retired leaves the old state marked for restart: the
+next read starts the old config again. Mutations are refused until then.
+
 ## Version and capabilities
 
 `initialize` is the first and only handshake per connection. Require
