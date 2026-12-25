@@ -239,7 +239,7 @@ pub(super) fn decide_page(
 /// The transient native answer that the lookup retries before giving up.
 pub(super) fn is_transient_lookup_error(error: &RpcError) -> bool {
     match error {
-        RpcError::Remote { code: Some(-32601), message } => {
+        RpcError::Remote { code: Some(-32601), message, .. } => {
             message == "thread/items/list is not supported yet"
         }
         _ => false,
