@@ -310,13 +310,15 @@ pub fn decide_task(
     if same && !renews && let Some(answer) = unchanged(None) {
         return Ok(answer);
     }
+    // An edit may free an item whose assignee was not told of it yet.
+    let held = known.is_some_and(|task| standing(channel, task, clock.now_ms) == Standing::After);
     let asked = next
         .assignee
         .clone()
         .filter(|to| *to != from && next.goal.state.open())
         // Its letter comes when it is due, or when the items before it are closed.
         .filter(|_| !matches!(standing(channel, &next, clock.now_ms), Standing::Later | Standing::After))
-        .filter(|to| known.and_then(|task| task.assignee.as_ref()) != Some(to));
+        .filter(|to| held || known.and_then(|task| task.assignee.as_ref()) != Some(to));
     let closed = known.is_some() && next.goal.state == GoalState::Done && next.goal.from != from;
     let mail = match &asked {
         Some(to) => Some((to.clone(), letter(topic, &next, to))),

@@ -6,7 +6,7 @@
 use super::decide::{PostDecision, PostInput, decide_post};
 use super::goal::GoalState;
 use super::model::{Channel, Kind};
-use super::plan::{chains, unmet};
+use super::plan::{chains, closed_before, unmet};
 use super::tag::Tag;
 use super::task::{Clock, Task, member_for, start_of, task_key};
 use chrono::{DateTime, NaiveDate};
@@ -71,7 +71,9 @@ pub fn standing(channel: &Channel, task: &Task, now_ms: i64) -> Standing {
             Some(due) if due > now_ms => Standing::Later,
             _ if !unmet(channel, task).is_empty() => Standing::After,
             due => {
-                let asked_at = due.max(changed_ms(task));
+                // Nobody was asked while other items held it.
+                let freed = closed_before(channel, task).filter_map(changed_ms).max();
+                let asked_at = due.max(changed_ms(task)).max(freed);
                 let waiting = asked_at.is_some_and(|at| now_ms - at < ANSWER_MS);
                 if task.assignee.is_some() && waiting {
                     Standing::Asked

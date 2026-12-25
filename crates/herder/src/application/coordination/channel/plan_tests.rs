@@ -126,3 +126,34 @@ fn taken_or_reopened_work_keeps_its_state() {
     let freed = format!("{}{}", plan(), r#"{"type":"task","id":"api","from":"me","after":[]}"#);
     assert!(offered(&freed).contains(&"api".into()));
 }
+
+/// `ui` belongs to dot and waits for `api`, both filed at 08:00.
+fn waiting() -> String {
+    let at = r#","at":"2026-12-25T08:00:00Z""#;
+    [item("api", at), item("ui", &format!(r#","after":["api"],"assignee":"dot"{at}"#))].concat()
+}
+
+#[test]
+fn an_edit_that_frees_an_item_wakes_its_assignee() {
+    let edit = |by: &str, after: Vec<String>| {
+        let line = TaskLine {
+            id: "ui".into(),
+            after: Some(after),
+            goal: GoalLine { from: by.into(), ..GoalLine::default() },
+            ..TaskLine::default()
+        };
+        decide_task(&fold(&waiting()), "t", line, &Clock { now_ms: 5, at: "t5", new_id: "m" }).unwrap().asked
+    };
+    assert_eq!(edit("lead", vec![]).as_deref(), Some("dot"));
+    assert_eq!(edit("lead", vec!["api".into(), "typo".into()]), None, "it still waits");
+    assert_eq!(edit("dot", vec![]), None, "no letter to oneself");
+}
+
+#[test]
+fn the_time_to_answer_starts_when_the_work_can_start() {
+    let closed = r#"{"type":"task","id":"api","from":"me","state":"done","note":"n","at":"2026-12-25T12:00:00Z"}"#;
+    let channel = fold(&format!("{}{closed}\n", waiting()));
+    let at = |time: &str| standing(&channel, &channel.tasks["ui"], super::super::deferred::parse_due(time).unwrap());
+    assert_eq!(at("2026-12-25T12:59:00Z"), Standing::Asked);
+    assert_eq!(at("2026-12-25T13:00:00Z"), Standing::Free);
+}

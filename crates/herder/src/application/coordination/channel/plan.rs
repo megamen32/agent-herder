@@ -60,6 +60,12 @@ pub fn unmet<'a>(channel: &'a Channel, task: &Task) -> Vec<&'a Task> {
         .collect()
 }
 
+/// The items before `task` that no longer hold it.
+pub fn closed_before<'a>(channel: &'a Channel, task: &'a Task) -> impl Iterator<Item = &'a Task> {
+    let known = task.after.iter().filter_map(|id| channel.tasks.get(&task_key(id)));
+    known.filter(|before| !before.goal.state.open())
+}
+
 /// What is wrong with the `after` of an item, for whoever wrote it.
 pub fn plan_hint(channel: &Channel, task: &Task) -> Option<String> {
     let key = task_key(&task.id);
