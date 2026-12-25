@@ -141,6 +141,52 @@ struct Call {
     arrived: Instant,
 }
 
+/// The reads that may wait: a user's send, a create or any other write goes before them in the queue.
+fn background_read(method: &str) -> bool {
+    matches!(method, "getSessionMessages" | "watchdogObserve" | "listSessions" | "getSession")
+}
+
+/// Pure: the call to run next: the oldest write when any waits (a send is not stuck behind ten reads of the scan), else the
+/// oldest call.
+fn next_index(queue: &VecDeque<Call>) -> usize {
+    queue.iter().position(|call| !background_read(&call.method)).unwrap_or(0)
+}
+
+/// Pure: a read of a chat that another queued read of that chat and method already waits for is not queued twice.
+fn duplicate_read(queue: &VecDeque<Call>, call: &Call) -> bool {
+    background_read(&call.method)
+        && super::outcome_line::held_chat(&call.params) != ""
+        && queue.iter().any(|queued| queued.method == call.method && super::outcome_line::held_chat(&queued.params) == super::outcome_line::held_chat(&call.params))
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+
+    fn call(method: &str, chat: &str) -> Call {
+        Call { id: Value::Null, method: method.into(), params: json!({"id": chat}), arrived: Instant::now() }
+    }
+
+    #[test]
+    fn a_send_waiting_behind_ten_reads_runs_next_and_the_reads_keep_their_order() {
+        let mut queue: VecDeque<Call> = (0..10).map(|n| call("getSessionMessages", &format!("chatgpt::{n:08}"))).collect();
+        queue.push_back(call("sendMessage", "chatgpt::99999999"));
+        assert_eq!(next_index(&queue), 10, "the send goes before the reads");
+        queue.remove(10);
+        assert_eq!(next_index(&queue), 0, "then the oldest read");
+        assert_eq!(next_index(&VecDeque::new()), 0);
+    }
+
+    #[test]
+    fn a_second_read_of_the_same_chat_is_not_queued_and_a_write_always_is() {
+        let queue: VecDeque<Call> = VecDeque::from([call("getSessionMessages", "chatgpt::aaaaaaaa")]);
+        assert!(duplicate_read(&queue, &call("getSessionMessages", "chatgpt::aaaaaaaa")));
+        assert!(!duplicate_read(&queue, &call("getSessionMessages", "chatgpt::bbbbbbbb")));
+        assert!(!duplicate_read(&queue, &call("sendMessage", "chatgpt::aaaaaaaa")));
+        assert!(!duplicate_read(&queue, &call("watchdogObserve", "chatgpt::aaaaaaaa")));
+    }
+}
+
 /// Pure: the diag line of a call that stood in the queue for a second or more before it ran; `None` when it did not.
 fn queued_line(method: &str, queued_ms: u64, params: &Value) -> Option<String> {
     (queued_ms >= 1_000).then(|| super::outcome_line::tagged(format!("chatgpt queued method={} queued_ms={queued_ms}", method.chars().filter(|c| c.is_ascii_alphanumeric()).take(40).collect::<String>()), params))
@@ -247,6 +293,7 @@ async fn run_call<D: Dispatcher>(
                     Frame::Reply(reply) => write_response(output, &Value::Null, reply).await?,
                     Frame::Call(other) => match if late { answer_busy::<D>(&busy, &other).await } else { None } {
                         Some(answer) => respond_while(output, &other.id, answer, &call, &other, started).await?,
+                        None if duplicate_read(queue, &other) => respond_while(output, &other.id, Err(RpcError::Busy), &call, &other, started).await?,
                         None => queue.push_back(other),
                     },
                 },
@@ -282,7 +329,7 @@ pub(super) async fn serve_with<D: Dispatcher>(
     let mut eof = false;
     let transport = async {
         loop {
-            let call = match queue.pop_front() {
+            let call = match queue.remove(next_index(&queue)) {
                 Some(call) => call,
                 None if eof => break,
                 None => match next_frame(&mut input, &mut line).await? {
