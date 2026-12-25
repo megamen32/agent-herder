@@ -53,6 +53,14 @@ pub fn registry(
     })
 }
 
+/// Pure decision: a successful authoritative registry wins, even when it is
+/// empty; unavailable or malformed observations permit the warned config fallback.
+pub fn decide_registry(
+    view: Result<&Value, &'static str>,
+) -> Result<crate::application::models::CatalogObservation, &'static str> {
+    view.and_then(registry)
+}
+
 pub fn fallback(
     reason: &str,
     config: &Value,
@@ -77,9 +85,7 @@ mod tests {
         config: &Value,
         pinned: Option<&str>,
     ) -> Result<crate::application::models::CatalogObservation, String> {
-        Ok(view
-            .and_then(registry)
-            .unwrap_or_else(|reason| fallback(reason, config, pinned)))
+        Ok(decide_registry(view).unwrap_or_else(|reason| fallback(reason, config, pinned)))
     }
 
     #[test]

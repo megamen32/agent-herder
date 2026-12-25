@@ -52,14 +52,10 @@ async fn read_with(
     let view = tokio::time::timeout(REGISTRY_BUDGET, registry)
         .await
         .unwrap_or(Err("Native ZCode registry timed out"));
-    let reason = match view {
-        Ok(view) => match zcode::registry(&view) {
-            Ok(rows) => return Ok(rows),
-            Err(reason) => reason,
-        },
-        Err(reason) => reason,
-    };
-    fallback(path, pinned, reason).await
+    match zcode::decide_registry(view.as_ref().map_err(|&reason| reason)) {
+        Ok(rows) => Ok(rows),
+        Err(reason) => fallback(path, pinned, reason).await,
+    }
 }
 
 pub(super) async fn read(
