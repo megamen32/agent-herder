@@ -25,7 +25,8 @@ mod delivery_tests;
 mod tests;
 
 pub use decide::outbox_key;
-pub use recorded::recorded_keys;
+pub use recorded::{recorded_key,recorded_keys};
+use recorded::{decode_record,record_matches_key};
 pub use deliver::{OutboxStore, deliver_due, deliver_due_if, outbox_for_child, outbox_status};
 pub use stale::{
     STALE_REASON, StaleClose, StalePlan, StalePolicy, StaleReason, StaleRow, plan_stale,

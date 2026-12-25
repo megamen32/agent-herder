@@ -49,14 +49,20 @@ pub(super) enum ScanKind<'a> {
     Legacy,
 }
 
-pub(super) fn scan_includes(kind: ScanKind<'_>, owner: &BoundOwner, native_session_id: &str) -> bool {
+/// Pure event/timer routing from the owner's observed capabilities.
+pub(super) fn scan_includes(
+    kind: ScanKind<'_>,
+    instance: &InstanceRef,
+    event_feed: bool,
+    callback_inputs: bool,
+    native_session_id: &str,
+) -> bool {
     match kind {
         ScanKind::Full => true,
-        ScanKind::InputPolling => profiles::profile(&owner.harness).callback_inputs,
-        ScanKind::Legacy => owner.callback_events.is_none() && !profiles::profile(&owner.harness).callback_inputs,
-        ScanKind::Reactive(dirty) => dirty
-            .iter()
-            .any(|(instance, session)| instance == &owner.instance && session == native_session_id),
+        ScanKind::InputPolling => callback_inputs,
+        ScanKind::Legacy => !event_feed && !callback_inputs,
+        ScanKind::Reactive(dirty) => dirty.iter()
+            .any(|(owner, session)| owner == instance && session == native_session_id),
     }
 }
 

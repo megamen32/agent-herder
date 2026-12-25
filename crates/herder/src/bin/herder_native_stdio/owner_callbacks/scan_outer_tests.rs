@@ -94,6 +94,7 @@ fn register(owner: &BoundOwner, authority: &ScopedAuthority, count: usize) {
 
 #[test]
 fn first_outer_pass_finds_the_only_pending_callback_behind_630_registered_children() {
+    let _guard=stopping::test_guard();
     let temp = tempfile::tempdir().unwrap();
     let (owner, authority) = owner(temp.path());
     register(&owner, &authority, 630);
@@ -140,14 +141,15 @@ impl Drop for Release {
     fn drop(&mut self) { let _ = fs::write(&self.0, "release"); }
 }
 
-async fn until(mut ready: impl FnMut() -> bool) {
+async fn until(label:&str,mut ready: impl FnMut() -> bool) {
     tokio::time::timeout(Duration::from_secs(5),async {
         while !ready() { tokio::time::sleep(Duration::from_millis(10)).await; }
-    }).await.expect("synthetic observation did not reach its signalled boundary");
+    }).await.unwrap_or_else(|_|panic!("synthetic observation did not reach boundary: {label}"));
 }
 
 #[tokio::test]
 async fn blocked_native_read_does_not_hold_the_next_pass_or_another_owner() {
+    let _guard=stopping::test_guard();
     let slow_dir = tempfile::tempdir().unwrap();
     let fast_dir = tempfile::tempdir().unwrap();
     let (slow, slow_authority) = owner(slow_dir.path());
@@ -155,32 +157,84 @@ async fn blocked_native_read_does_not_hold_the_next_pass_or_another_owner() {
     register(&slow,&slow_authority,1);
     register(&fast,&fast_authority,1);
     let slow_ref = tracked_children(&slow).unwrap()[0].reference.clone();
-    let fast_ref = tracked_children(&fast).unwrap()[0].reference.clone();
+    let fast_children=tracked_children(&fast).unwrap();
+    let fast_ref=fast_children[0].reference.clone();
+    let fast_key=registration_key(&fast.policy.db,&fast.policy.generation,&fast.policy.principal.0,&fast_children[0]);
     fs::write(slow_dir.path().join("pause"),"pause").unwrap();
     let release = Release(slow_dir.path().join("release"));
     let owners = Arc::new(vec![slow,fast]);
     let state = Arc::new(std::sync::Mutex::new(ScanState::default()));
-    let plan = plan_scan(&owners,&mut state.lock().unwrap(),ScanKind::Full);
+    let plan = plan_scan_shared(&owners,&state,ScanKind::Full);
     assert_eq!(plan.scheduled_reads(),2);
     dispatch_plan(owners.clone(),state.clone(),plan);
     // Wait for actual fake runner receipt before examining concurrency.
-    until(||slow_dir.path().join("reads").exists()).await;
-    until(||read_store(&owners[1].policy).ok().is_some_and(|db| callback_recorded_in(&db,&fast_ref,"turn"))).await;
+    until("slow AHAP read entered",||slow_dir.path().join("reads").exists()).await;
+    // Do not poll a SQLite read transaction while the fast worker commits:
+    // the synthetic store uses the default journal and its writer timeout
+    // is the same five seconds as our failure guard.
+    until("fast owner slot released",||!state.lock().unwrap().owner_busy(1)).await;
+    assert!(state.lock().unwrap().owner_busy(0),"slow owner must still be in flight");
+    let mut fast_reads=1;
+    let recorded=callback_recorded_in(&read_store(&owners[1].policy).unwrap(),&fast_ref,"turn");
+    if !recorded {
+        // A retry is permitted here only when the worker's actual local
+        // admission-error result queued this exact key. A missing callback
+        // without this evidence or a stuck slot is a failure, not tolerated.
+        assert!(state.lock().unwrap().queued(&fast_key),"fast owner finished without receipt or local admission retry");
+        let retry=plan_scan_shared(&owners,&state,ScanKind::Full);
+        assert_eq!(retry.scheduled_reads(),1,"only the proved local admission retry may run");
+        dispatch_plan(owners.clone(),state.clone(),retry);
+        until("fast local retry slot released",||!state.lock().unwrap().owner_busy(1)).await;
+        fast_reads=2;
+    }
+    assert!(callback_recorded_in(&read_store(&owners[1].policy).unwrap(),&fast_ref,"turn"));
+    assert!(state.lock().unwrap().owner_busy(0));
     assert!(!callback_recorded_in(&read_store(&owners[0].policy).unwrap(),&slow_ref,"turn"));
     // The slow worker is still blocked; planning another pass completes
     // without waiting for it, and cannot enqueue another read for that owner.
     let next = tokio::time::timeout(Duration::from_secs(2), tokio::task::spawn_blocking({
         let owners=owners.clone();let state=state.clone();
-        move ||plan_scan(&owners,&mut state.lock().unwrap(),ScanKind::Full).scheduled_reads()
+        move ||plan_scan_shared(&owners,&state,ScanKind::Full).scheduled_reads()
     })).await.expect("scan waited for the blocked native read").unwrap();
     assert_eq!(next,0);
     drop(release);
-    until(||state.lock().unwrap().busy_count()==0).await;
+    until("slow owner slot released",||state.lock().unwrap().busy_count()==0).await;
     assert!(callback_recorded_in(&read_store(&owners[0].policy).unwrap(),&slow_ref,"turn"));
     for authority in [&slow_authority,&fast_authority] {
         assert_eq!(completion::deliver_due(authority,now,|_|Ok(Some(json!({"outcome":"delivered"}))),|_|{}),1);
         assert_eq!(completion::deliver_due(authority,now,|_|panic!("callback replay"),|_|{}),0);
     }
     assert_eq!(fs::read_to_string(slow_dir.path().join("reads")).unwrap().lines().count(),1);
-    assert_eq!(fs::read_to_string(fast_dir.path().join("reads")).unwrap().lines().count(),1);
+    assert_eq!(fs::read_to_string(fast_dir.path().join("reads")).unwrap().lines().count(),fast_reads);
+}
+
+#[test]
+fn mismatched_receipt_remains_unresolved_at_the_real_discovery_and_delivery_edge() {
+    let _guard=stopping::test_guard();
+    let temp=tempfile::tempdir().unwrap();
+    let (owner,authority)=owner(temp.path());
+    register(&owner,&authority,1);
+    let reference=tracked_children(&owner).unwrap()[0].reference.clone();
+    let key=completion::outbox_key(&reference,"turn");
+    // Syntactically valid record at the requested key, but the item proves
+    // another child and turn. It is neither admission nor permission to send.
+    let raw=json!({"item":{"child":"different-child","parent":"claude-web:session_fixture",
+        "event_id":"other-turn","request_key":key,"payload":{}},"created_at":0,
+        "attempts":1,"ready_at":0,"finished":false,"receipt":null}).to_string();
+    authority.callback_store(|mut w|w.put_setting_once("completion-outbox-v1",&key,&raw,"now")).unwrap().unwrap();
+    let owners=[owner];
+    let (_,reads)=scan(&owners,&mut HashMap::new(),&mut VecDeque::new(),ScanKind::Full);
+    assert_eq!(reads,1,"planner found missing exact evidence; the edge must not skip it based on a mismatched receipt");
+    {
+        let db=read_store(&owners[0].policy).unwrap();
+        assert!(!callback_recorded_in(&db,&reference,"turn"));
+        let status=completion::outbox_status(&db,&key).unwrap();
+        assert_eq!(status["state"],"unknown");
+        assert_eq!(status["last_error"],"callback_identity_mismatch");
+        assert_eq!(status["finished"],false);
+        assert!(status.get("child").is_none(),"do not attribute another child's receipt");
+        let unchanged:String=db.query_row("SELECT value_json FROM settings WHERE scope='completion-outbox-v1' AND setting_key=?1",[&key],|r|r.get(0)).unwrap();
+        assert_eq!(unchanged,raw,"unresolved evidence must not be overwritten");
+    }
+    assert_eq!(completion::deliver_due(&authority,now,|_|panic!("mismatched receipt must not send even an overdue notice"),|_|{}),0);
 }

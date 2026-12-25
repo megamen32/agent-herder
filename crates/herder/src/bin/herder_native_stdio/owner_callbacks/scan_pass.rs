@@ -60,7 +60,11 @@ pub(super) struct ScanState {
     streak: HashMap<usize, u8>,
 }
 #[cfg(test)]
-impl ScanState { pub(super) fn busy_count(&self) -> usize { self.busy.len() } }
+impl ScanState {
+    pub(super) fn busy_count(&self)->usize { self.busy.len() }
+    pub(super) fn owner_busy(&self,owner:usize)->bool { self.busy.contains(&owner) }
+    pub(super) fn queued(&self,key:&RegistrationKey)->bool { self.pending.contains(key) }
+}
 
 struct Work {
     owner: usize,
@@ -84,89 +88,148 @@ impl ScanPlan {
     }
 }
 
-pub(super) fn plan_scan(
-    bindings: &[BoundOwner],
-    state: &mut ScanState,
-    kind: ScanKind<'_>,
-) -> ScanPlan {
+struct ObservedChild {
+    key: RegistrationKey,
+    child: TrackedChild,
+    stamp: Option<i64>,
+    recorded: bool,
+    readiness: bool,
+    sent: Option<u64>,
+    backoff: Option<(u32,u64)>,
+}
+struct ObservedOwner {
+    index: usize,
+    instance: InstanceRef,
+    event_feed: bool,
+    callback_inputs: bool,
+    controlled: bool,
+    children: Vec<ObservedChild>,
+}
+
+/// Thin I/O boundary: collect receipts, registration, index and backoff
+/// observations. The entire queue/cycle/eligibility decision is below.
+fn observe_scan(bindings: &[BoundOwner], at: u64, kind: ScanKind<'_>, queued: &HashSet<RegistrationKey>) -> Vec<ObservedOwner> {
+    bindings.iter().enumerate().filter(|(_,b)| b.adapter_available)
+        .filter_map(|(index,b)| {
+            let children=tracked_children_at(b,at).ok()?;
+            let evidence=evidence::Evidence::load(b,&children).unwrap_or_default();
+            let keyed:Vec<_>=children.into_iter().map(|child| {
+                let key=registration_key(&b.policy.db,&b.policy.generation,&b.policy.principal.0,&child);
+                (key,child)
+            }).collect();
+            let event_feed=b.callback_events.is_some();
+            let callback_inputs=profiles::profile(&b.harness).callback_inputs;
+            // Scope the index observation to the same timer/event and queued
+            // registrations as before. Eligibility itself is decided below.
+            let stamp_ids=keyed.iter().filter(|(key,child)|queued.contains(key)
+                    ||scan_includes(kind,&b.instance,event_feed,callback_inputs,&child.target.native_session_id))
+                .map(|(_,child)|child.target.native_session_id.clone()).collect::<Vec<_>>();
+            let stamps=b.callback_stamps(&stamp_ids);
+            let keys=keyed.iter().map(|(key,_)|key.clone()).collect();
+            let backoff=read_backoff::entries(&keys);
+            let children=keyed.into_iter().map(|(key,child)| ObservedChild {
+                stamp:stamps.get(&child.target.native_session_id).copied(),
+                recorded:evidence.recorded(&child),
+                readiness:evidence.readiness(&child.reference),
+                sent:evidence.last_send(&child.reference),
+                backoff:backoff.get(&key).copied(),
+                key,child,
+            }).collect();
+            Some(ObservedOwner {
+                index,instance:b.instance.clone(),event_feed,callback_inputs,
+                controlled:b.callback_control.is_some(),children,
+            })
+        }).collect()
+}
+
+#[cfg(test)]
+fn plan_scan(bindings:&[BoundOwner],state:&mut ScanState,kind:ScanKind<'_>) -> ScanPlan {
     if stopping::requested() { return ScanPlan::default(); }
-    let queued: HashSet<_> = state.pending.iter().cloned().collect();
-    let groups: Vec<_> = bindings.iter().enumerate()
-        .filter(|(_, b)| b.adapter_available)
-        .filter_map(|(index, b)| {
-            let children = tracked_children(b).ok()?;
-            // If receipt evidence is temporarily unavailable, do not claim
-            // an old turn is settled; the bounded queue and fresh check at
-            // the actual read edge still keep the operation safe.
-            let evidence = evidence::Evidence::load(b, &children).unwrap_or_default();
-            let stamps = b.callback_stamps(&children.iter()
-                .filter(|child| scan_includes(kind, b, &child.target.native_session_id)
-                    || queued.contains(&registration_key(&b.policy.db,&b.policy.generation,&b.policy.principal.0,child)))
-                .map(|child| child.target.native_session_id.clone()).collect::<Vec<_>>());
-            Some((index,b,children,evidence,stamps))
-        }).collect();
-    let registered = groups.iter().map(|(_,_,children,_,_)| children.len()).sum();
-    let mut edges = HashMap::<_,HashMap<_,_>>::new();
-    let mut current = HashSet::new();
-    for (_,binding,children,_,_) in &groups {
-        let policy = &binding.policy;
-        let parents = edges.entry(policy.principal.0.clone()).or_default();
-        for child in children {
-            parents.insert(child.target.clone(), child.parent.clone());
-            current.insert(registration_key(&policy.db,&policy.generation,&policy.principal.0,child));
+    let at=now();
+    let queued=state.pending.iter().cloned().collect();
+    let observed=observe_scan(bindings,at,kind,&queued);
+    if stopping::requested() { return ScanPlan::default(); }
+    plan_observed(observed,state,kind,at)
+}
+
+/// Snapshot selection state briefly, then release it while the ledger/index
+/// observations run. Completion of an already-running worker can always
+/// update the queue; the pure plan then uses the latest selection state.
+fn plan_shared_with(
+    state:&std::sync::Mutex<ScanState>,kind:ScanKind<'_>,at:u64,
+    observe:impl FnOnce(&HashSet<RegistrationKey>)->Vec<ObservedOwner>,
+    stopped:impl Fn()->bool,
+)->ScanPlan {
+    if stopped() { return ScanPlan::default(); }
+    let queued=match state.lock() {
+        Ok(state)=>state.pending.iter().cloned().collect(),
+        Err(_)=>return ScanPlan::default(),
+    };
+    let observed=observe(&queued);
+    if stopped() { return ScanPlan::default(); }
+    state.lock().map(|mut state|plan_observed(observed,&mut state,kind,at)).unwrap_or_default()
+}
+
+pub(super) fn plan_scan_shared(bindings:&[BoundOwner],state:&std::sync::Mutex<ScanState>,kind:ScanKind<'_>)->ScanPlan {
+    let at=now();
+    plan_shared_with(state,kind,at,|queued|observe_scan(bindings,at,kind,queued),stopping::requested)
+}
+
+/// Pure scan transition: only observed values, queue state and an explicit
+/// clock sample. No authority, connection, process, or global backoff access.
+fn plan_observed(
+    groups: Vec<ObservedOwner>,state:&mut ScanState,kind:ScanKind<'_>,at:u64,
+) -> ScanPlan {
+    let queued:HashSet<_>=state.pending.iter().cloned().collect();
+    let registered=groups.iter().map(|owner|owner.children.len()).sum();
+    let mut edges=HashMap::<_,HashMap<_,_>>::new();
+    let mut current=HashSet::new();
+    for owner in &groups {
+        for row in &owner.children {
+            edges.entry(row.key.principal.clone()).or_default()
+                .insert(row.child.target.clone(),row.child.parent.clone());
+            current.insert(row.key.clone());
         }
     }
     if !matches!(kind,ScanKind::Reactive(_)) { reconcile_seen(&mut state.seen,&current); }
-    let mut rows = Vec::new();
-    let mut work = HashMap::new();
-    let at = now();
-    for (index,binding,children,evidence,stamps) in groups {
-        let policy = &binding.policy;
-        let controlled = binding.callback_control.is_some();
-        let polled = read_backoff::polled(binding);
-        let explicit = std::sync::Arc::new(children.iter().filter_map(|child| {
-            child.completion.as_ref().map(|callback|(child.reference.clone(),callback.turn_id.clone()))
+    let mut rows=Vec::new();
+    let mut work=HashMap::new();
+    for owner in groups {
+        let explicit=std::sync::Arc::new(owner.children.iter().filter_map(|row| {
+            row.child.completion.as_ref().map(|callback|(row.child.reference.clone(),callback.turn_id.clone()))
         }).collect::<HashSet<_>>());
-        for child in stopping::until_stopped(children,stopping::requested) {
-            let key = registration_key(&policy.db,&policy.generation,&policy.principal.0,&child);
-            if cyclic(&child.target,&edges[&policy.principal.0]) { continue; }
-            let stamp = controlled.then(|| stamps.get(&child.target.native_session_id).copied()).flatten();
-            let mut facts = schedule::Facts {
-                included: scan_includes(kind,binding,&child.target.native_session_id)
-                    && (!matches!(kind,ScanKind::InputPolling) || child.completion.is_some()),
-                queued: queued.contains(&key),
-                explicit: child.completion.is_some(),
-                recorded: evidence.recorded(&child),
-                controlled,
-                changed: !unchanged(&state.seen,&key,stamp.as_ref()),
-                due: true,
-                readiness: evidence.readiness(&child.reference),
-                new_send: false,
+        for row in owner.children {
+            let ObservedChild{key,child,stamp,recorded,readiness,sent,backoff}=row;
+            if cyclic(&child.target,&edges[&key.principal]) { continue; }
+            let stamp=stamp.filter(|_|owner.controlled);
+            let facts=schedule::Facts {
+                included:scan_includes(kind,&owner.instance,owner.event_feed,owner.callback_inputs,&child.target.native_session_id)
+                    && (!matches!(kind,ScanKind::InputPolling)||child.completion.is_some()),
+                queued:queued.contains(&key),
+                explicit:child.completion.is_some(),recorded,controlled:owner.controlled,
+                changed:!unchanged(&state.seen,&key,stamp.as_ref()),
+                // Non-polled owners normally have no entry; an invalid
+                // local receipt can put even them on a bounded rediscovery pause.
+                due:read_backoff::due_or_sent(backoff,at,||sent),
+                readiness,new_send:read_backoff::sent_after(backoff,sent),
             };
-            // Do not even consult the backoff book for a known settled
-            // one-shot enrollment. Legacy/recovery candidates stay bounded.
-            if polled && schedule::choose(facts).is_some_and(|choice| choice.native) {
-                let sent = evidence.last_send(&child.reference);
-                facts.due = read_backoff::is_due(&key,at,||sent);
-                facts.new_send = read_backoff::new_send(&key,sent);
-            }
-            let Some(choice) = schedule::choose(facts) else { continue; };
-            rows.push((key.clone(),index,choice.urgent));
+            let Some(choice)=schedule::choose(facts) else { continue; };
+            rows.push((key.clone(),owner.index,choice.urgent));
             work.insert(key.clone(),Work {
-                owner:index, previous:state.seen.get(&key).copied(),key,child,
+                owner:owner.index,previous:state.seen.get(&key).copied(),key,child,
                 native:choice.native,stamp,explicit:explicit.clone(),
             });
         }
     }
-    let pending = rows.len();
-    let free = read_backoff::PASS_BUDGET.saturating_sub(state.busy.len());
-    let selected = schedule::schedule(&rows,&mut state.pending,&state.busy,&mut state.streak,free);
-    let work = selected.into_iter().filter_map(|key| {
-        let job = work.remove(&key)?;
+    let pending=rows.len();
+    let free=read_backoff::PASS_BUDGET.saturating_sub(state.busy.len());
+    let selected=schedule::schedule(&rows,&mut state.pending,&state.busy,&mut state.streak,free);
+    let work=selected.into_iter().filter_map(|key| {
+        let job=work.remove(&key)?;
         state.busy.insert(job.owner);
         Some(job)
     }).collect();
-    ScanPlan { registered,pending,work }
+    ScanPlan{registered,pending,work}
 }
 
 #[derive(Default)]
@@ -179,7 +242,7 @@ struct WorkResult {
 fn admission_needs_retry(admission: &Result<Result<completion::Admission,completion::OutboxError>,&'static str>) -> bool {
     // Only a local store failure is retried at the discovery edge. A
     // duplicate/conflict/invalid admission is not another send attempt.
-    matches!(admission,Err(_) | Ok(Err(_)))
+    matches!(admission,Err(_) | Ok(Err(completion::OutboxError::StoreUnavailable|completion::OutboxError::InvalidRecord)))
 }
 
 /// One scheduled observation. The delivery worker still owns sending, receipt
@@ -277,6 +340,13 @@ fn execute_work(child_owner: &BoundOwner, work: Work) -> WorkResult {
                 }),
             )
         });
+        if matches!(&admission,Ok(Err(completion::OutboxError::InvalidRecord))) {
+            // The record is retained, explicitly unknown, and cannot be
+            // overwritten or leased. Re-observe after backoff in case an
+            // operator repairs the evidence, not in a hot loop.
+            herder::application::log_queue::line("parent callback discovery: unresolved outbox identity");
+            read_backoff::settle(&key,read_backoff::Read::Failed,now());
+        }
         result.retry |= admission_needs_retry(&admission);
     }
     if result.retry {
@@ -366,6 +436,10 @@ fn discovery_retries_only_local_outbox_store_failure() {
     for (admission,expected) in [
         (Ok(Ok(Admission::Accepted)),false),(Ok(Ok(Admission::Duplicate)),false),
         (Ok(Ok(Admission::Conflict)),false),(Ok(Ok(Admission::Invalid)),false),
-        (Ok(Err(OutboxError::StoreUnavailable)),true),(Err("callback_store_busy"),true),
+        (Ok(Err(OutboxError::StoreUnavailable)),true),(Ok(Err(OutboxError::InvalidRecord)),true),(Err("callback_store_busy"),true),
     ] { assert_eq!(admission_needs_retry(&admission),expected); }
 }
+
+#[cfg(test)]
+#[path = "scan_plan_tests.rs"]
+mod pure_plan_tests;

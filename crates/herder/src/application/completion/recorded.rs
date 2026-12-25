@@ -4,10 +4,25 @@
 use super::*;
 use std::collections::HashSet;
 
-fn recorded_identity(key: &str, raw: &str) -> bool {
-    serde_json::from_str::<Record>(raw).is_ok_and(|record| {
-        outbox_key(&record.item.child.0, &record.item.event_id) == key
-    })
+/// One identity predicate shared by discovery, admission, lease, status and
+/// delivery enumeration. A parseable row under somebody else's key is not
+/// proof, and must never be used to send or overwrite a callback.
+pub(super) fn record_matches_key(key: &str, record: &Record) -> bool {
+    outbox_key(&record.item.child.0,&record.item.event_id) == key && record.item.request_key == key
+}
+
+pub(super) fn decode_record(key: &str, raw: &str) -> Result<Record,&'static str> {
+    let record=serde_json::from_str::<Record>(raw).map_err(|_|"callback_record_invalid")?;
+    if !record_matches_key(key,&record) { return Err("callback_identity_mismatch"); }
+    Ok(record)
+}
+
+pub fn recorded_key(connection:&rusqlite::Connection,key:&str)->bool {
+    let raw:Option<String>=connection.query_row(
+        "SELECT value_json FROM settings WHERE scope=?1 AND setting_key=?2",
+        rusqlite::params![SCOPE,key], |row|row.get(0)
+    ).optional().ok().flatten();
+    raw.is_some_and(|raw|decode_record(key,&raw).is_ok())
 }
 
 /// Only the requested keys, using the existing (scope,setting_key) index.
@@ -29,7 +44,7 @@ pub fn recorded_keys(
         ).map_err(|_| OutboxError::StoreUnavailable)?;
         for row in rows {
             let (key, raw) = row.map_err(|_| OutboxError::StoreUnavailable)?;
-            if recorded_identity(&key, &raw) { recorded.insert(key); }
+            if decode_record(&key, &raw).is_ok() { recorded.insert(key); }
         }
     }
     Ok(recorded)
@@ -47,10 +62,13 @@ mod tests {
                 "item":{"child":"child","parent":"parent","event_id":"turn","request_key":key,"payload":{}},
                 "attempts":1,"ready_at":123,"finished":finished,"cloud_dispatch_unsettled":unsettled
             }).to_string();
-            assert!(recorded_identity(&key, &row));
-            assert!(!recorded_identity(&outbox_key("other","turn"), &row));
+            assert!(decode_record(&key, &row).is_ok());
+            assert_eq!(decode_record(&outbox_key("other","turn"), &row).unwrap_err(),"callback_identity_mismatch");
+            let mut wrong:Value=serde_json::from_str(&row).unwrap();
+            wrong["item"]["request_key"]=json!("wrong-key");
+            assert_eq!(decode_record(&key,&wrong.to_string()).unwrap_err(),"callback_identity_mismatch");
         }
-        assert!(!recorded_identity(&key, "{}"));
-        assert!(!recorded_identity(&key, "unparseable"));
+        assert_eq!(decode_record(&key,"{}").unwrap_err(),"callback_record_invalid");
+        assert_eq!(decode_record(&key,"unparseable").unwrap_err(),"callback_record_invalid");
     }
 }

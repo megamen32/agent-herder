@@ -109,18 +109,14 @@ pub(super) fn due_or_sent(entry: Option<(u32, u64)>, now: u64, sent_ms: impl FnO
     due(entry, now) || entry.is_some_and(|_| sent_after(entry, sent_ms()))
 }
 
-fn sent_after(entry: Option<(u32,u64)>, sent_ms: Option<u64>) -> bool {
+pub(super) fn sent_after(entry: Option<(u32,u64)>, sent_ms: Option<u64>) -> bool {
     entry.is_some_and(|(_, at)| sent_ms.is_some_and(|sent| sent > at))
 }
 
-pub(super) fn new_send(key: &RegistrationKey, sent_ms: Option<u64>) -> bool {
-    let entry = book().lock().ok().and_then(|book| book.get(key).copied());
-    sent_after(entry,sent_ms)
-}
-
-pub(super) fn is_due(key: &RegistrationKey, now: u64, sent_ms: impl FnOnce() -> Option<u64>) -> bool {
-    let entry = book().lock().ok().and_then(|book| book.get(key).copied());
-    due_or_sent(entry, now, sent_ms)
+/// One book observation for the registration keys in this owner's snapshot.
+pub(super) fn entries(keys: &std::collections::HashSet<RegistrationKey>) -> HashMap<RegistrationKey,(u32,u64)> {
+    book().lock().map(|book| keys.iter().filter_map(|key| book.get(key).copied().map(|entry|(key.clone(),entry))).collect())
+        .unwrap_or_default()
 }
 
 pub(super) fn settle(key: &RegistrationKey, read: Read, now: u64) {

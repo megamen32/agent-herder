@@ -119,7 +119,7 @@ fn callback_recorded(binding: &BoundOwner, child: &str, turn: &str) -> bool {
 
 pub(super) fn callback_recorded_in(db: &rusqlite::Connection, child: &str, turn: &str) -> bool {
     let key = completion::outbox_key(child, turn);
-    completion::outbox_status(db, &key).is_some()
+    completion::recorded_key(db,&key)
 }
 
 fn skip_recorded_before_native_read(native_opencode: bool, recorded: bool) -> bool {
@@ -204,7 +204,7 @@ pub(super) fn start(bindings: Weak<Vec<BoundOwner>>) {
                     Request::Full => ScanKind::Full,
                     Request::Reactive(dirty) => ScanKind::Reactive(dirty),
                 };
-                let plan = planner.lock().map(|mut state| plan_scan(&owners,&mut state,kind)).unwrap_or_default();
+                let plan = plan_scan_shared(&owners,&planner,kind);
                 (owners,plan,started.elapsed())
             }).await else { continue };
             let (registered,pending,scheduled)=(plan.registered,plan.pending,plan.scheduled_reads());

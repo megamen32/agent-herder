@@ -19,6 +19,23 @@ fn unrecorded_readiness(rows: &[(String, String)], recorded: &HashSet<String>) -
         .map(|(reference, _)| reference.clone()).collect()
 }
 
+/// Query only exact registered readiness scopes in index-sized batches. The
+/// owner's unrelated historical readiness rows are not fetched at all.
+fn readiness_rows(db:&rusqlite::Connection,references:&HashSet<&str>)->rusqlite::Result<Vec<(String,String)>> {
+    let scopes:Vec<_>=references.iter().map(|reference|json!(["stall-readiness",reference]).to_string()).collect();
+    let mut result=Vec::new();
+    for chunk in scopes.chunks(200) {
+        let marks=vec!["?";chunk.len()].join(",");
+        let mut statement=db.prepare(&format!("SELECT scope,setting_key FROM settings WHERE scope IN ({marks})"))?;
+        let rows=statement.query_map(rusqlite::params_from_iter(chunk.iter()),|row|Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?)))?;
+        for row in rows {
+            let (scope,turn)=row?;
+            if let Some(reference)=readiness_reference(&scope) { result.push((reference,turn)); }
+        }
+    }
+    Ok(result)
+}
+
 impl Evidence {
     pub(super) fn load(owner: &BoundOwner, children: &[TrackedChild]) -> Result<Self, &'static str> {
         let db = read_store(&owner.policy)?;
@@ -27,18 +44,8 @@ impl Evidence {
             child.completion.as_ref().map(|c| completion::outbox_key(&child.reference, &c.turn_id))
         }).collect();
         let unavailable = |_| "callback_store_unavailable";
-        let mut statement = db.prepare("SELECT scope,setting_key FROM settings WHERE scope LIKE '[\"stall-readiness\",%'")
-            .map_err(unavailable)?;
-        let rows = statement.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
-            .map_err(unavailable)?;
-        let mut readiness = Vec::new();
-        for row in rows {
-            let (scope, turn) = row.map_err(unavailable)?;
-            if let Some(reference) = readiness_reference(&scope).filter(|reference| references.contains(reference.as_str())) {
-                keys.insert(completion::outbox_key(&reference, &turn));
-                readiness.push((reference, turn));
-            }
-        }
+        let readiness=readiness_rows(&db,&references).map_err(unavailable)?;
+        for (reference,turn) in &readiness { keys.insert(completion::outbox_key(reference,turn)); }
         let recorded = completion::recorded_keys(&db, &keys).map_err(|_| "callback_store_unavailable")?;
         let ready = unrecorded_readiness(&readiness, &recorded);
 
@@ -76,6 +83,23 @@ impl Evidence {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_readiness_scope_query_does_not_fetch_unrelated_history() {
+        let mut db=rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE settings(scope TEXT,setting_key TEXT,value_json TEXT,PRIMARY KEY(scope,setting_key));").unwrap();
+        let tx=db.transaction().unwrap();
+        for i in 0..2000 {
+            tx.execute("INSERT INTO settings VALUES(?1,'old','{}')",[json!(["stall-readiness",format!("unrelated-{i}")]).to_string()]).unwrap();
+        }
+        for turn in ["first","second"] {
+            tx.execute("INSERT INTO settings VALUES(?1,?2,'{}')",rusqlite::params![json!(["stall-readiness","wanted"]).to_string(),turn]).unwrap();
+        }
+        tx.commit().unwrap();
+        let mut rows=readiness_rows(&db,&HashSet::from(["wanted","missing"])).unwrap();
+        rows.sort();
+        assert_eq!(rows,[("wanted".into(),"first".into()),("wanted".into(),"second".into())]);
+    }
 
     #[test]
     fn readiness_uses_exact_child_and_turn_not_any_old_receipt() {
