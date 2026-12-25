@@ -73,7 +73,7 @@ async fn failed_turn_dispatch_and_receipt_poll_are_terminal_and_never_resend() {
                 })
                 .unwrap();
             if lookup {
-                app.poll_delivery_receipt(&job.id, "", &Journal::new(), &call, &dispatch);
+                app.poll_delivery_receipt(&job.id, "", &Journal::new(), &call, &dispatch, 0);
             } else {
                 let host = Arc::clone(app.host.as_ref().unwrap());
                 app.dispatch_agent(
@@ -160,4 +160,95 @@ fn older_host_dispatch_is_guarded_but_arbitrary_completed_guest_output_is_not() 
     assert!(!crate::workflows::ask_accepted::resume_has_nonretryable_admission(&job),"guest output is not host evidence");
     job.metadata=Some(json!({"dispatch":host_snapshot["dispatch"]}));
     assert!(crate::workflows::ask_accepted::resume_has_nonretryable_admission(&job));
+}
+
+struct StopOnFailedAdmission {
+    binding: OnceLock<(Arc<JobRegistry>, String)>,
+    child: FailedChild,
+    drift: &'static str,
+    stops: AtomicUsize,
+}
+impl ApplicationPort for StopOnFailedAdmission {
+    fn call<'a>(&'a self, identity: &'a ConnectionIdentity, request: catalog::Request) -> ApplicationFuture<'a> {
+        Box::pin(async move {
+            match &request {
+                catalog::Request::Deliver(catalog::Deliver::Session { .. } | catalog::Deliver::Receipt { .. }) => {
+                    let (jobs,id)=self.binding.get().unwrap();
+                    jobs.cancel(id).unwrap();
+                    jobs.update(id,|job|{
+                        let result=job.result.as_mut().unwrap();
+                        match self.drift {
+                            "generation"=>result["generations"]["0:agent.ask"]=json!(2),
+                            "revision"=>result["pending"][0]["issued_rev"]=json!(2),
+                            "key"=>result["dispatch"]["0:agent.ask"]["delivery_key"]=json!("other-key"),
+                            _=>{},
+                        }
+                    }).unwrap();
+                    self.child.call(identity,request).await
+                }
+                catalog::Request::Stop(_) => {
+                    self.stops.fetch_add(1,Ordering::SeqCst);
+                    Some(CallToolResult::structured(json!({"outcome":"confirmed"})))
+                }
+                _=>self.child.call(identity,request).await,
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn cancelling_during_failed_turn_keeps_exact_admission_without_continuation() {
+    for (lookup,drift) in [(false,"none"),(true,"none"),(false,"generation"),(true,"generation"),
+        (false,"revision"),(true,"revision"),(true,"key")] {
+        let dir=tempfile::tempdir().unwrap();
+        let sends=Arc::new(AtomicUsize::new(0));
+        let receipts=Arc::new(AtomicUsize::new(0));
+        let child=Arc::new(StopOnFailedAdmission{binding:OnceLock::new(),
+            child:FailedChild{sends:sends.clone(),receipts:receipts.clone(),with_receipt:true},drift,stops:AtomicUsize::new(0)});
+        let app=hosted(dir.path(),child.clone());
+        let job=app.jobs.start("workflow","cancel-failed-turn",None).unwrap();
+        child.binding.set((app.jobs.clone(),job.id.clone())).ok().unwrap();
+        let call=PendingCall{key:"0:agent.ask".into(),kind:"agent.ask".into(),args:json!({"prompt":"fixture","mutating":false}),issued_rev:1};
+        let key=format!("{}:{}:g1",job.id,call.key);
+        let dispatch=json!({"session_ref":"fixture-worker","native_session_id":"fixture-native","delivery_key":key,"dispatched":lookup,"awaiting_receipt":lookup});
+        app.jobs.update(&job.id,|job|{
+            job.state=JobState::Waiting;
+            job.result=Some(json!({"pending":[&call],"dispatch":{(&call.key):dispatch.clone()},"generations":{(&call.key):1},"journal":{}}));
+        }).unwrap();
+        if lookup {
+            app.poll_delivery_receipt(&job.id,"",&Journal::new(),&call,&dispatch,1);
+            tokio::time::timeout(std::time::Duration::from_secs(3),async {
+                loop {
+                    if app.inflight.lock().unwrap().is_empty(){break;}
+                    tokio::task::yield_now().await;
+                }
+            }).await.unwrap();
+        } else {
+            app.dispatch_agent(job.id.clone(),String::new(),Journal::new(),call.clone(),Arc::clone(app.host.as_ref().unwrap())).await;
+        }
+        let stopped=app.jobs.get(&job.id).unwrap().unwrap();
+        assert_eq!(stopped.state,JobState::Cancelling);
+        assert_eq!(stopped.result.as_ref().unwrap()["journal"],json!({}));
+        let marker=&stopped.metadata.as_ref().unwrap_or(&Value::Null)["non_retryable_admissions"][&call.key];
+        if drift=="none" {
+            assert_eq!(marker["non_retryable_admission"],true,"lookup={lookup}");
+            assert_eq!(marker["refusal"]["reason"],"exact synthetic turn reason");
+            assert_eq!(marker["delivery_key"],key);
+            assert_eq!(marker["admission_issued_rev"],1);
+        } else {
+            assert!(marker.is_null(),"stale {drift} was attributed to current pending call");
+        }
+        app.cancel(&job.id);
+        let finished=terminal(&app,&job.id).await;
+        assert_eq!(finished.state,JobState::Cancelled);
+        assert_eq!(child.stops.load(Ordering::SeqCst),1);
+        if drift=="none" {
+            assert_eq!(finished.metadata.as_ref().unwrap()["non_retryable_admissions"][&call.key]["refusal"]["reason"],"exact synthetic turn reason");
+            drop(app);
+            let reopened=hosted(dir.path(),child.clone());
+            assert_eq!(reopened.resume_run(&job.id,catalog::WorkflowResumeSource::Same,&[]).await.unwrap_err(),"workflow_resume_non_retryable_admission");
+        }
+        assert_eq!(sends.load(Ordering::SeqCst),usize::from(!lookup));
+        assert_eq!(receipts.load(Ordering::SeqCst),usize::from(lookup));
+    }
 }

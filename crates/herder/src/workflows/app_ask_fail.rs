@@ -1,18 +1,21 @@
 use super::*;
 
 impl WorkflowApplication {
-    /// Persist the exact non-retryable admission before concluding the ask.
-    /// For readback, its key must still match the active dispatch or idle delivery.
-    pub(super) fn save_failed_admission(&self,id:&str,call:&PendingCall,request_key:&str,failure:&Value,readback:bool)->bool {
-        let mut saved=false;
+    /// Persist exact non-retryable admission even if STOP arrived mid-send.
+    /// Returns true only for a saved admission whose ask may still conclude;
+    /// during cancellation retain the evidence without scheduling continuation.
+    pub(super) fn save_failed_admission(&self,id:&str,call:&PendingCall,generation:u64,request_key:&str,failure:&Value,readback:bool)->bool {
+        let mut continue_ask=false;
         let result=self.jobs.update(id,|job|{
-            if job.state!=JobState::Waiting {return;}
+            let waiting=job.state==JobState::Waiting;
+            if !waiting && job.state!=JobState::Cancelling {return;}
             if let Some(result)=job.result.as_mut().filter(|v|v.is_object()) {
                 if !result["pending"].as_array().is_some_and(|pending| pending.iter().any(|entry| entry["key"]==call.key && entry["issued_rev"].as_u64().unwrap_or_default()==call.issued_rev)) {return;}
+                if result["generations"][&call.key].as_u64().unwrap_or_default()!=generation {return;}
                 let dispatch=&mut result["dispatch"][&call.key];
                 if readback && dispatch["delivery_key"]!=request_key && dispatch["idle_delivery_key"]!=request_key {return;}
-                saved=super::ask_accepted::record_terminal_admission(dispatch,failure);
-                if saved {
+                if super::ask_accepted::record_terminal_admission(dispatch,failure) {
+                    continue_ask=waiting;
                     dispatch["delivery_key"]=json!(request_key);
                     dispatch["admission_issued_rev"]=json!(call.issued_rev);
                     // Pin the host-authored evidence in the same store update.
@@ -28,7 +31,7 @@ impl WorkflowApplication {
                 }
             }
         });
-        result.is_ok() && saved
+        result.is_ok() && continue_ask
     }
 
     pub(super) fn fail_ask(&self, id: &str, source: &str, journal: &Journal, call: &PendingCall, error: &str) {
@@ -172,6 +175,7 @@ impl WorkflowApplication {
         journal: &Journal,
         call: &PendingCall,
         dispatch: &Value,
+        generation: u64,
     ) {
         let Some(host) = &self.host else {
             return;
@@ -243,7 +247,7 @@ impl WorkflowApplication {
             let mut rejected_original = false;
             if let Some(content) = response.and_then(|result| result.structured_content) {
                 if let Some(failure) = content.get("turn_failure").filter(|v| crate::error::admitted_turn_failure(v)) {
-                    if application.save_failed_admission(&id,&call,&receipt_key,failure,true) {
+                    if application.save_failed_admission(&id,&call,generation,&receipt_key,failure,true) {
                         application.fail_ask_with_retry(&id,&source,&journal,&call,&format!("deliver failed after admission: {}",failure["reason"]),false,None);
                     }
                     application.finish_host_operation(&inflight_key);

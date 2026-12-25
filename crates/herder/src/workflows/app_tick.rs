@@ -283,7 +283,8 @@ impl WorkflowApplication {
                     }
                 }
                 if dispatch["awaiting_receipt"] == true || idle_delivery_pending(dispatch) {
-                    self.poll_delivery_receipt(&job.id, source, &journal, call, dispatch);
+                    let generation = result["generations"][&call.key].as_u64().unwrap_or_default();
+                    self.poll_delivery_receipt(&job.id, source, &journal, call, dispatch, generation);
                 }
                 if dispatch["awaiting_receipt"] == true
                     || dispatch["read_retry_at"]
