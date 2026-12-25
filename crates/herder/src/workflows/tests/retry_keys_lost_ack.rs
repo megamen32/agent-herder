@@ -447,3 +447,154 @@ async fn workflow_missing_idle_receipt_cannot_hide_or_replace_original_answer() 
         );
     }
 }
+
+const SESSION: &str = "session:11111111111111111111111111111111";
+const LATEST: &str = "Показаны последние сообщения. Прежний API не предоставляет курсор для проверки полноты истории.";
+
+fn schema() -> Value {
+    json!({"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]})
+}
+
+fn wire_prompt() -> String {
+    format!("continue\n\nAnswer with ONLY one JSON object matching this schema: {}", schema())
+}
+
+#[derive(Default)]
+struct TranscriptState {
+    rows: Vec<Value>,
+    sent: Vec<(String,String)>,
+    baseline_reads: usize,
+    later_reads: usize,
+    stops: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum EvidenceCase { Unique, Duplicate, MissingAnchor, ReadError, WrongSchema, PendingAnswer }
+
+struct MissingReceiptChat {
+    state: Mutex<TranscriptState>,
+    case: EvidenceCase,
+}
+
+impl ApplicationPort for MissingReceiptChat {
+    fn call<'a>(
+        &'a self, _: &'a ConnectionIdentity, request: catalog::Request,
+    ) -> ApplicationFuture<'a> {
+        Box::pin(async move {
+            match request {
+                catalog::Request::Deliver(catalog::Deliver::Session {
+                    session_ref, message, request_key, ..
+                }) => {
+                    assert_eq!(session_ref, SESSION);
+                    let mut state = self.state.lock().unwrap();
+                    state.sent.push((request_key, message.clone()));
+                    // The provider accepted the actual transformed prompt, but the
+                    // owner's receipt is lost. Old identical prompt/answer remain.
+                    let sent = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
+                        unix_ms().saturating_add(1) as i64
+                    ).unwrap().to_rfc3339();
+                    let answered = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
+                        unix_ms().saturating_add(2) as i64
+                    ).unwrap().to_rfc3339();
+                    if matches!(self.case, EvidenceCase::MissingAnchor) { state.rows.clear(); }
+                    state.rows.push(json!({"role":"user","id":"new-prompt","text":message,"timestamp":sent}));
+                    if !matches!(self.case, EvidenceCase::PendingAnswer) {
+                        let answer = if matches!(self.case, EvidenceCase::WrongSchema) { "{\"ok\":\"bad\"}" } else { "{\"ok\":true}" };
+                        state.rows.push(json!({"role":"assistant","id":"new-answer","text":answer,
+                            "timestamp":answered,"endTurn":true,"completionStatus":"finished_successfully"}));
+                    }
+                    if matches!(self.case, EvidenceCase::Duplicate) {
+                        state.rows.push(json!({"role":"user","id":"another-prompt","text":message,"timestamp":answered}));
+                    }
+                    Some(CallToolResult::structured_error(json!({"code":"outcome_unknown","effect":"unknown"})))
+                }
+                catalog::Request::Deliver(catalog::Deliver::Receipt { session_ref, reconcile, .. }) => {
+                    assert_eq!(session_ref, SESSION);
+                    assert!(reconcile);
+                    Some(CallToolResult::structured(json!({"found":false})))
+                }
+                catalog::Request::Session(catalog::Session::Messages { session_ref, cursor }) => {
+                    assert_eq!(session_ref, SESSION);
+                    if cursor.is_some() {
+                        return Some(CallToolResult::structured_error(json!({"code":"unsupported_cursor","effect":"none"})));
+                    }
+                    let mut state = self.state.lock().unwrap();
+                    if state.sent.is_empty() {
+                        state.baseline_reads += 1;
+                    } else {
+                        state.later_reads += 1;
+                        if matches!(self.case, EvidenceCase::ReadError) {
+                            return Some(CallToolResult::structured_error(json!({"code":"provider_unreachable"})));
+                        }
+                    }
+                    let ended = if state.sent.is_empty() || matches!(self.case, EvidenceCase::PendingAnswer) { json!(["old-answer"]) } else { json!(["old-answer","new-answer"]) };
+                    // Actual legacy owner's latest-window shape, intentionally
+                    // complete=false (older history is not claimed complete).
+                    Some(CallToolResult::structured(json!({
+                        "session_ref": SESSION, "requested_reference": SESSION,
+                        "page":{"messages":state.rows,"ended_message_ids":ended,
+                            "next_cursor":null,"complete":false,"limitations":[LATEST]}
+                    })))
+                }
+                catalog::Request::Session(catalog::Session::Status { session_ref }) => {
+                    assert_eq!(session_ref, SESSION);
+                    Some(CallToolResult::structured(if matches!(self.case, EvidenceCase::PendingAnswer) {
+                        json!({"status":"running","turn":"running","status_authoritative":true})
+                    } else { json!({"status":"idle","turn":"ended","turn_at_ms":unix_ms(),"status_authoritative":true}) }))
+                }
+                catalog::Request::Stop(_) => {
+                    self.state.lock().unwrap().stops += 1;
+                    Some(CallToolResult::structured_error(json!({"code":"unexpected_stop"})))
+                }
+                other => panic!("unexpected fixture request: {other:?}"),
+            }
+        })
+    }
+}
+
+impl WorkflowCompletionReader for MissingReceiptChat {
+    fn harness(&self) -> &'static str { "chatgpt" }
+    fn completion(&self, _: &str, _: Option<&str>) -> Result<Option<WorkflowCompletion>, String> {
+        panic!("an observed message receipt must use its generic answer window, not a native receipt")
+    }
+}
+
+#[tokio::test]
+async fn ask_recovers_unique_post_baseline_wire_prompt_without_resending() {
+    let directory = tempfile::tempdir().unwrap();
+    let child = Arc::new(MissingReceiptChat {
+        case: EvidenceCase::Unique,
+        state: Mutex::new(TranscriptState {
+            rows: vec![
+                json!({"role":"user","id":"old-prompt","text":wire_prompt(),"timestamp":"2020-01-01T00:00:00Z"}),
+                json!({"role":"assistant","id":"old-answer","text":"{\"ok\":false}","timestamp":"2020-01-01T00:00:01Z",
+                    "endTurn":true,"completionStatus":"finished_successfully"}),
+            ],
+            ..Default::default()
+        }),
+    });
+    let mut application = hosted(directory.path(), child.clone());
+    Arc::get_mut(Arc::get_mut(&mut application).unwrap().host.as_mut().unwrap())
+        .unwrap().reader = child.clone();
+    application.attach_reads(child.clone());
+    let run = application.start_run(
+        "ask-uncertain-message".into(),
+        format!("export default async function main() {{ return await ask('continue', {{session:'{SESSION}', route:[{{harness:'chatgpt'}}], schema:{}, maxMs:5000, retries:2}}); }}", schema()),
+        Value::Null,
+    ).unwrap();
+    let done = terminal_with_ticks(&application, &run.id).await;
+    let state = child.state.lock().unwrap();
+    assert_eq!(state.sent.len(), 1, "uncertain delivery is never replayed");
+    assert_eq!(state.sent[0].1, wire_prompt(), "reconcile the actual transformed wire prompt");
+    assert_eq!(done.result, Some(json!({"ok":true})),
+        "{done:?}; sends={}, baseline_reads={}, later_reads={}",
+        state.sent.len(), state.baseline_reads, state.later_reads);
+    assert_eq!(state.baseline_reads, 1, "one baseline before this delivery");
+    assert!(state.later_reads > 0, "read the prompt and answer after the lost receipt");
+    let dispatch = &done.metadata.as_ref().unwrap()["dispatch"]["0:agent.ask"];
+    assert!(dispatch["turn_id"].is_null(), "never manufacture a native receipt");
+    assert_eq!(dispatch["observed_delivery"]["prompt_id"], "new-prompt");
+}
+
+#[path = "ask_uncertain_negative.rs"]
+mod ask_uncertain_negative;

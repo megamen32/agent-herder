@@ -292,7 +292,8 @@ impl WorkflowApplication {
                         .is_some_and(|next| next > unix_ms())
                 {
                     continue;
-                } else if dispatch["dispatched"] == true && dispatch["remote"] == true {
+                } else if dispatch["dispatched"] == true && (dispatch["remote"] == true
+                    || super::ask_accepted::reconcile::observation_present(dispatch)) {
                     self.poll_remote(&job.id, source, &journal, call, dispatch);
                 } else if dispatch["dispatched"] == true || reserved_worker.is_some() {
                     if self
