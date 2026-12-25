@@ -1,0 +1,34 @@
+name: Isolated Dot room page identity RED
+on:
+  push:
+    branches: [qa/dot-room-history-p2-red-20261225]
+permissions:
+  contents: read
+jobs:
+  history-core:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target-rust-core
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify exact test-only source
+        run: |
+          test "$(git rev-parse HEAD^)" = "93f114014f2d1a7be34517ee4e2a79bd863e8366"
+          test "$(git diff --name-only HEAD^ HEAD)" = ".github/workflows/dot-room-core-targeted.yml"
+          git rev-parse HEAD^
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            crates/herder -> ../../target-rust-core
+          shared-key: rust-core-tests
+          save-if: false
+      - name: Execute only Dot room history identity tests
+        run: |
+          umask 077
+          cargo test --locked --manifest-path crates/herder/Cargo.toml --lib adapters::chatgpt::dots::history::tests:: -- --nocapture
