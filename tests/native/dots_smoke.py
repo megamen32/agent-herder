@@ -68,6 +68,17 @@ def run(bins, output):
             # herder's home tab comes with its first draft (reads and listings only use an open one).
             rpc.call("createSession", {"options": {"name": "Dot smoke home", "cwd": str(home)}})
             session = "chatgpt::" + DOT_SESSION
+            rpc.call("listSessions", {"options": {"limit": 20}})  # names the Dot
+            record["phase"] = "list the Dot's task while no tab shows the Dot"
+            row = None
+            for _ in range(60):  # the look at the panel goes on behind the listing
+                listed = rpc.call("listSessions", {"options": {"inventory": True}})
+                row = next((row for row in listed if row["id"] == TASK_SESSION), None)
+                if row:
+                    break
+                time.sleep(0.5)
+            check(row, f"the task is not listed: {listed}")
+            exact((row["title"], row["parentThreadId"], row["status"]), ("Fixture task", session, "unknown"), "the task under its Dot")
             record["phase"] = "read the room"
             before = texts(rpc.call("getSessionMessages", {"id": session, "limit": 20}))
             exact(before, [("user", FIRST), ("assistant", "Dot heard: " + FIRST)], "room transcript by author")
@@ -97,16 +108,6 @@ def run(bins, output):
             check(sent["nativeInputMessageId"] in [row.get("id") for row in rows],
                   f"the receipt {sent['nativeInputMessageId']} is not a message of the room")
             exact(after[-2:], [("user", TEXT), ("assistant", "Dot heard: " + TEXT)], "the send and the Dot's reply")
-            record["phase"] = "list the Dot's task"
-            row = None
-            for _ in range(60):  # the look at the panel goes on behind the listing
-                listed = rpc.call("listSessions", {"options": {"inventory": True}})
-                row = next((row for row in listed if row["id"] == TASK_SESSION), None)
-                if row:
-                    break
-                time.sleep(0.5)
-            check(row, f"the task is not listed: {listed}")
-            exact((row["title"], row["parentThreadId"], row["status"]), ("Fixture task", session, "unknown"), "the task under its Dot")
             record["phase"] = "read the task"
             exact(texts(rpc.call("getSessionMessages", {"id": TASK_SESSION, "limit": 20})),
                   [("user", "Please fix it"), ("assistant", "On it")], "transcript of the task")

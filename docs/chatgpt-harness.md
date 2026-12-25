@@ -98,6 +98,7 @@ npx vitest run tests/chatgpt-adapter.test.ts
   отправка идут во вкладке её Dot; после них задача закрывается, иначе следующее сообщение в комнату ушло бы в задачу.
 - Своих запросов нет: herder открывает панель Summary, смотрит ответы, которые страница загрузила сама
   (`/backend-api/tbo/<dot>/activity/topics`, `/backend-api/messaging/rooms/<room>/activity/topics/<topic>/messages`), и
-  закрывает её. Список смотрится за ответом `listSessions {inventory:true}` раз в 30 минут и только в уже открытой вкладке Dot.
+  закрывает её. Список смотрится за ответом `listSessions {inventory:true}` раз в 30 минут: во вкладке
+  этого Dot, а если её нет, в общей вкладке для чтения.
 - Статус сайта (`in_progress`, `needs_attention`, `complete`) лежит в `meta.taskStatus`; `status` сессии остаётся `unknown`.
   Если задачу нельзя открыть, чтение отвечает одной карточкой из списка (название, статус, описание).
