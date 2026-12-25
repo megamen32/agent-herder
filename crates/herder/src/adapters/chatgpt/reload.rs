@@ -62,11 +62,21 @@ const observeEmptyReloadDraft = doc => {
 // open or malformed counter does not authorize a reload.
 const reloadStreamsClear = streams => streams === undefined || streams === null || streams === 0;
 
+// Like the native composer's visible controls: a Stop retained in the DOM but
+// positively hidden by layout does not mean an answer is running. Unknown layout
+// is not evidence that a Stop is hidden.
+const hiddenReloadStop = (doc, button) => {
+  if (button.getClientRects?.()?.length === 0) return true;
+  const visibility = doc.defaultView?.getComputedStyle?.(button)?.visibility;
+  return visibility === 'hidden' || visibility === 'collapse';
+};
 const reloadPageClear = (doc, streams) => {
   try {
     return reloadStreamsClear(streams) && observeEmptyReloadDraft(doc) &&
-      ![...doc.querySelectorAll('button')].some(button => button.getAttribute('data-testid') === 'stop-button' ||
-        /^(Stop generating|Stop response|Остановить)/i.test(button.getAttribute('aria-label') || ''));
+      ![...doc.querySelectorAll('button')].some(button =>
+        (button.getAttribute('data-testid') === 'stop-button' ||
+          /^(Stop generating|Stop response|Остановить)/i.test(button.getAttribute('aria-label') || '')) &&
+        !hiddenReloadStop(doc, button));
   } catch {
     return false;
   }

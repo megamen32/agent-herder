@@ -66,10 +66,16 @@ function fixture(state = {}) {
       };
     },
   };
-  return {querySelectorAll: selector => {
+  return {
+    defaultView: {getComputedStyle: button => ({visibility: state.stop === 'css-hidden' ? 'hidden' : 'visible'})},
+    querySelectorAll: selector => {
     if (state.unreadable) throw Error('unknown document');
     if (selector === 'input[type="file"]') return state.files ?? [{files:[]}];
-    if (selector === 'button') return state.stop ? [{getAttribute: name => name === 'data-testid' ? 'stop-button' : null}] : [];
+    if (selector === 'button') return state.stop ? [{
+      hidden: state.stop === 'hidden' || state.stop === 'overridden-hidden',
+      getAttribute: name => name === 'data-testid' ? 'stop-button' : null,
+      ...(state.stop === 'unknown-layout' ? {} : {getClientRects: () => state.stop === 'hidden' ? [] : [{}]}),
+    }] : [];
     assert.match(selector, /#prompt-textarea/);
     return Array(state.editors ?? 1).fill(editor);
   }};
@@ -192,4 +198,29 @@ test('exact composed Rust reload expressions preserve structural markup and late
   assert.equal(runInNewContext(emitted('reload_js'),context),true);
   timers[1]();
   assert.equal(loads,1);
+});
+
+test('actual emitted reload permits the idle repeat fixture hidden Stop, but not an active or uncertain Stop', () => {
+  // browser_adapter_fixture.mjs renderPage/installPage: one empty contenteditable,
+  // empty file picker, Stop remains in the form with hidden=true while no input runs.
+  const state={structure:[], files:[{files:[]}], stop:'hidden'};
+  const timers=[];
+  let loads=0;
+  const context={document:fixture(state),__bezbrowserChatgptNetworkStreams:0,
+    setTimeout:f=>timers.push(f),location:{reload:()=>loads++}};
+  assert.equal(runInNewContext(emitted('page_clear_js'),context),true);
+  assert.equal(runInNewContext(emitted('reload_js'),context),true);
+  timers[0]();
+  assert.equal(loads,1);
+  // A hidden attribute overridden by layout is not a safe observation.
+  for (const stop of [true,'overridden-hidden','unknown-layout']) {
+    state.stop=stop;
+    assert.equal(runInNewContext(emitted('page_clear_js'),context),false);
+    assert.equal(runInNewContext(emitted('reload_js'),context),false);
+  }
+  state.stop='css-hidden';
+  assert.equal(runInNewContext(emitted('reload_js'),context),true);
+  state.stop=true;
+  timers[1]();
+  assert.equal(loads,1,'a newly visible Stop cancels the scheduled effect');
 });
