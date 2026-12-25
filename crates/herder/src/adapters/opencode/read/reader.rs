@@ -173,7 +173,25 @@ impl OpenCodeSessionReader {
         )
         .await
     }
+    /// The whole history, oldest first. Like the newest page, it also tells of a
+    /// prompt that OpenCode dropped without a word.
     pub async fn snapshot_messages(
+        &self,
+        address: &SessionAddress,
+    ) -> Result<Vec<OpenCodeMessage>, ReadError> {
+        let messages = self.native_snapshot(address).await?;
+        if !self.may_be_dropped(address, &messages).await {
+            return Ok(messages);
+        }
+        // The answer may have come between the two reads above.
+        let mut messages = self.native_snapshot(address).await?;
+        if let Some(failed) = unanswered::waiting(&messages, now_ms()).map(unanswered::failed) {
+            messages.push(failed);
+        }
+        Ok(messages)
+    }
+
+    async fn native_snapshot(
         &self,
         address: &SessionAddress,
     ) -> Result<Vec<OpenCodeMessage>, ReadError> {
@@ -237,11 +255,7 @@ impl OpenCodeSessionReader {
     ) -> Result<OpenCodeSessionMessages, ReadError> {
         let request_id = request_id.into();
         let page = self.native_message_page(address, request_id.clone(), query).await?;
-        if query.contains("cursor=") || unanswered::waiting(&page.messages, now_ms()).is_none() {
-            return Ok(page);
-        }
-        let active = self.active_ids().await.ok();
-        if !unanswered::idle(active.as_ref(), &address.native_session_id) {
+        if query.contains("cursor=") || !self.may_be_dropped(address, &page.messages).await {
             return Ok(page);
         }
         // The answer may have come between the two reads above.
@@ -250,6 +264,13 @@ impl OpenCodeSessionReader {
             page.messages.insert(0, failed);
         }
         Ok(page)
+    }
+
+    /// Whether `messages` end with an old prompt that nothing works on. OpenCode is
+    /// asked for its activity only when such a prompt is there.
+    async fn may_be_dropped(&self, address: &SessionAddress, messages: &[OpenCodeMessage]) -> bool {
+        unanswered::waiting(messages, now_ms()).is_some()
+            && unanswered::idle(self.active_ids().await.ok().as_ref(), &address.native_session_id)
     }
 
     async fn native_message_page(
