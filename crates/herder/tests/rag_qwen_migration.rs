@@ -1,31 +1,328 @@
-//! Loopback-only smoke of the actual CLI; no native or live transcript data.
+//! Loopback-only test of the actual CLI and synthetic registered owner sources.
+#[path = "support/owner_state.rs"]
+mod owner_state;
+use herder::{
+    application::scoped_stop::registration::{BoundedSessionProbe, RegistrationRequest},
+    auth::identity::{
+        Action, Caller, ConnectionIdentity, Grant, PrincipalId, PrivateResource, VerifiedPrincipal,
+    },
+    domain::{
+        adapter::{SessionActivity, SessionSnapshot},
+        address::{InstanceRef, NodeRef, SessionAddress},
+    },
+    local_owner::scoped_profile,
+};
 use serde_json::{Value, json};
 use std::{
-    fs,
+    fs::{self, OpenOptions},
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
-    path::Path,
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, symlink},
+    path::{Path, PathBuf},
     process::{Command, Output},
     thread,
     time::Duration,
 };
-
 const COLLECTION: &str = "agent_herder_sessions_v1_qwen1024_v1";
 const MODEL: &str = "qwen3-embedding-fast-1024-v1";
 const DIMENSIONS: usize = 1024;
-const PROJECT: &str = "/synthetic/approved-project";
-const SESSION: &str = "synthetic-qwen-session";
+const NATIVE: &str = "synthetic-qwen-session";
 const TEXT: &str = "Synthetic fixture message, no real transcript content.";
+const PRINCIPAL: &str = "fixture-principal";
+const NODE: &str = "fixture-node";
+const INSTANCE: &str = "fixture-instance";
 
+fn private(path: &Path, value: &str) {
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .unwrap();
+    f.write_all(value.as_bytes()).unwrap();
+}
+struct Probe {
+    instance: InstanceRef,
+    harness: String,
+}
+impl BoundedSessionProbe for Probe {
+    fn instance(&self) -> &InstanceRef {
+        &self.instance
+    }
+    fn harness(&self) -> &str {
+        &self.harness
+    }
+    fn probe_session(&self, native: &str) -> Result<SessionSnapshot, ()> {
+        Ok(SessionSnapshot {
+            address: SessionAddress {
+                instance: self.instance.clone(),
+                native_session_id: native.into(),
+            },
+            human_stop: false,
+            activity: SessionActivity::Idle,
+            capabilities: vec![],
+        })
+    }
+}
+struct Fixture {
+    _dir: tempfile::TempDir,
+    home: PathBuf,
+    source: PathBuf,
+    project: PathBuf,
+    deny: PathBuf,
+    scope: PathBuf,
+    state: PathBuf,
+    profile: PathBuf,
+    session_ref: String,
+    harness: String,
+}
+impl Fixture {
+    fn new(harness: &str) -> Self {
+        // Trusted-launch profiles reject replaceable /tmp ancestors. This is a
+        // fresh test-owned directory under the current HOME, not native data.
+        let parent = fs::canonicalize(std::env::var_os("HOME").unwrap()).unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix("rag-synthetic-")
+            .tempdir_in(parent)
+            .unwrap();
+        let home = dir.path().to_path_buf();
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+        let project = home.join("approved");
+        let deny = home.join("excluded");
+        fs::create_dir(&project).unwrap();
+        fs::create_dir(&deny).unwrap();
+        let profile = home.join("owner.json");
+        let db = home.join("authority.db");
+        let gate = home.join("gate");
+        owner_state::create(&db, &gate);
+        let caps = herder::adapters::profiles::profile(harness);
+        let mut owner = json!({"kind":harness,"principal":PRINCIPAL,"node":NODE,"instance":INSTANCE,"executable":fs::canonicalize("/usr/bin/true").unwrap(),"code_home":home,"cwd":project});
+        if caps.http_binding {
+            owner["ahap_base_url"] = json!("http://127.0.0.1:1");
+        }
+        private(
+            &profile,
+            &json!({"database":db,"gate":gate,"generation":owner_state::GENERATION,"owner":owner})
+                .to_string(),
+        );
+        let opened = scoped_profile::open_owner(&profile).unwrap();
+        let principal = PrincipalId(PRINCIPAL.into());
+        let identity = ConnectionIdentity::new(
+            Caller::Principal(VerifiedPrincipal {
+                id: principal.clone(),
+            }),
+            None,
+        );
+        let instance = InstanceRef {
+            node: NodeRef(NODE.into()),
+            instance_id: INSTANCE.into(),
+        };
+        let grants = [Grant {
+            principal,
+            resource: PrivateResource::Resource(format!(
+                "instance:{}",
+                serde_json::to_string(&instance).unwrap()
+            )),
+            action: Action::Write,
+        }];
+        let result = opened
+            .authority
+            .register_existing(
+                &identity,
+                &grants,
+                &Probe {
+                    instance,
+                    harness: harness.into(),
+                },
+                RegistrationRequest {
+                    native_session_id: NATIVE,
+                    workspace: None,
+                    request_key: "synthetic-registration",
+                    now: "2026-01-01T00:00:00Z",
+                },
+            )
+            .unwrap();
+        let source = if caps.rollout {
+            home.join("sessions/fixture.jsonl")
+        } else {
+            home.join(caps.sqlite.unwrap().1)
+        };
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        if caps.rollout {
+            private(
+                &source,
+                &format!(
+                    "{}\n{}\n",
+                    json!({"type":"session_meta","payload":{"id":NATIVE,"title":"synthetic","cwd":project}}),
+                    json!({"type":"response_item","timestamp":"2026-01-01T00:00:00Z","payload":{"type":"message","role":"user","content":[{"text":TEXT}]}})
+                ),
+            );
+            let metadata = rusqlite::Connection::open(home.join("state_5.sqlite")).unwrap();
+            metadata
+                .execute_batch(
+                    "CREATE TABLE threads(id TEXT PRIMARY KEY,rollout_path TEXT,cwd TEXT)",
+                )
+                .unwrap();
+            metadata
+                .execute(
+                    "INSERT INTO threads VALUES(?1,?2,?3)",
+                    rusqlite::params![NATIVE, source.to_str().unwrap(), project.to_str().unwrap()],
+                )
+                .unwrap();
+        } else {
+            let conn = rusqlite::Connection::open(&source).unwrap();
+            conn.execute_batch("CREATE TABLE session(id TEXT,title TEXT,directory TEXT);CREATE TABLE message(id TEXT,session_id TEXT,data TEXT,time_created INT,time_updated INT);CREATE TABLE part(id TEXT,session_id TEXT,message_id TEXT,data TEXT,time_created INT);").unwrap();
+            conn.execute(
+                "INSERT INTO session VALUES(?1,'synthetic',?2)",
+                rusqlite::params![NATIVE, project.to_str().unwrap()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO session VALUES('other','excluded',?1)",
+                [deny.to_str().unwrap()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO message VALUES('m',?1,'{\"role\":\"user\"}',1,1)",
+                [NATIVE],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO part VALUES('p',?1,'m',?2,1)",
+                rusqlite::params![NATIVE, json!({"type":"text","text":TEXT}).to_string()],
+            )
+            .unwrap();
+        }
+        let state = home.join("legacy.json");
+        let scope = home.join("scope.json");
+        private(&state,&json!({"options":{"enabled":true,"harnesses":{(harness):true}},"checkpoints":{"legacy":123}}).to_string());
+        Self {
+            _dir: dir,
+            home,
+            source,
+            project,
+            deny,
+            scope,
+            state,
+            profile,
+            session_ref: result.session_ref,
+            harness: harness.into(),
+        }
+    }
+    fn source_arg(&self) -> String {
+        if herder::adapters::profiles::profile(&self.harness).rollout {
+            self.source.to_str().unwrap().into()
+        } else {
+            NATIVE.into()
+        }
+    }
+    fn manifest(&self) -> Value {
+        let meta = fs::symlink_metadata(&self.source).unwrap();
+        json!({"version":2,"denied_roots":[self.deny],"allowed":[{"harness":self.harness,"source":self.source_arg(),"project":self.project,"owner_profile":self.profile,"principal":PRINCIPAL,"address":{"instance":{"node":NODE,"instance_id":INSTANCE},"native_session_id":NATIVE},"session_ref":self.session_ref,"file":self.source,"device":meta.dev(),"inode":meta.ino()}]})
+    }
+    fn write_scope(&self, value: &Value) {
+        private(&self.scope, &value.to_string());
+    }
+    fn cli(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_herder_rag_index"));
+        command
+            .env_clear()
+            .env("HOME", &self.home)
+            .env("AGENT_HERDER_RAG_STATE", &self.state)
+            .env(
+                "AGENT_HERDER_INDEXING_SETTINGS",
+                self.home.join("indexing.json"),
+            )
+            .env("AGENT_HERDER_EMBEDDING_TOKEN", "synthetic-embedding-token")
+            .env("AGENT_HERDER_QDRANT_URL", "http://127.0.0.1:1")
+            .env(
+                "AGENT_HERDER_EMBEDDING_URL",
+                "http://127.0.0.1:1/v1/embeddings",
+            )
+            .env("AGENT_HERDER_RAG_SCOPE_FILE", &self.scope)
+            .args([&self.harness, &self.source_arg()]);
+        command
+    }
+}
+fn assert_failure(output: Output, reason: &str) {
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains(reason),
+        "expected {reason}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn invalid_owner_or_registered_session_denied_before_source_body() {
+    for (field, reason) in [
+        ("principal", "RAG owner identity mismatch"),
+        ("session_ref", "RAG session identity mismatch"),
+    ] {
+        let f = Fixture::new("codex");
+        let mut m = f.manifest();
+        m["allowed"][0][field] = json!("unverified");
+        f.write_scope(&m);
+        // Source is deliberately unreadable as JSON: expected authority error, not parser error.
+        fs::write(&f.source, b"not a transcript").unwrap();
+        assert_failure(f.cli().output().unwrap(), reason);
+    }
+}
+#[test]
+fn wrong_header_id_and_symlink_are_denied_before_body() {
+    let f = Fixture::new("codex");
+    f.write_scope(&f.manifest());
+    let mut bytes = format!(
+        "{}\n",
+        json!({"type":"session_meta","payload":{"id":"other-native","cwd":f.project}})
+    )
+    .into_bytes();
+    bytes.extend([0xff, 0xff, b'\n']);
+    fs::write(&f.source, bytes).unwrap();
+    assert_failure(f.cli().output().unwrap(), "RAG source identity mismatch");
+    let f = Fixture::new("codex");
+    fs::remove_file(&f.source).unwrap();
+    let denied = f.deny.join("blocked");
+    private(&denied, "unreadable synthetic fixture");
+    symlink(&denied, &f.source).unwrap();
+    f.write_scope(&f.manifest());
+    assert_failure(f.cli().output().unwrap(), "RAG path not verified");
+}
+#[test]
+fn exact_native_metadata_path_must_match_manifest_before_rollout_open() {
+    let f = Fixture::new("codex");
+    f.write_scope(&f.manifest());
+    let db = rusqlite::Connection::open(f.home.join("state_5.sqlite")).unwrap();
+    db.execute(
+        "UPDATE threads SET rollout_path=?1 WHERE id=?2",
+        rusqlite::params![f.home.join("sessions/other").to_str().unwrap(), NATIVE],
+    )
+    .unwrap();
+    fs::write(&f.source, b"not a transcript").unwrap();
+    assert_failure(f.cli().output().unwrap(), "RAG source identity mismatch");
+}
+
+#[test]
+fn absent_scope_disabled_optin_and_deny_root_block_loading() {
+    let f = Fixture::new("codex");
+    assert_failure(f.cli().output().unwrap(), "RAG scope unavailable");
+    f.write_scope(&f.manifest());
+    fs::write(&f.state, "{\"options\":{\"enabled\":false}}").unwrap();
+    assert_failure(f.cli().output().unwrap(), "indexing paused");
+    let f = Fixture::new("codex");
+    let mut m = f.manifest();
+    m["denied_roots"] = json!([f.project]);
+    f.write_scope(&m);
+    assert_failure(f.cli().output().unwrap(), "RAG scope denied");
+}
 fn request(stream: &mut TcpStream) -> (String, Value) {
-    // Timeout is only a failure bound; the socket and HTTP framing synchronize the fixture.
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader.read_line(&mut line).unwrap();
-    let first_line = line.trim_end().to_owned();
+    let first = line.trim_end().to_owned();
     let mut length = 0;
     loop {
         line.clear();
@@ -42,7 +339,7 @@ fn request(stream: &mut TcpStream) -> (String, Value) {
     let mut body = vec![0; length];
     reader.read_exact(&mut body).unwrap();
     (
-        first_line,
+        first,
         if body.is_empty() {
             Value::Null
         } else {
@@ -50,107 +347,44 @@ fn request(stream: &mut TcpStream) -> (String, Value) {
         },
     )
 }
-
 fn respond(stream: &mut TcpStream, status: &str, body: Value) {
     let body = body.to_string();
-    write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n{body}", body.len()).unwrap();
+    write!(stream,"HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n{body}",body.len()).unwrap();
 }
-
-fn legacy_state(enabled: bool) -> Value {
-    json!({"options":{"enabled":enabled,"harnesses":{"codex":true}},
-        "checkpoints":{"legacy-only":123},"run":{"status":"done","indexed":456}})
+#[derive(Clone, Copy)]
+enum ReplyCase {
+    Completed,
+    Unknown,
+    WrongCount,
+    WrongModel,
+    MissingIndex,
+    MissingModel,
+    ChangedSource,
 }
-
-fn write_scope(path: &Path, source: &Path) {
-    fs::write(
-        path,
-        format!(
-            "deny\t/synthetic/restricted-project\nallow\tcodex\t{}\t{PROJECT}\n",
-            source.display()
-        ),
-    )
-    .unwrap();
-}
-
-fn cli(home: &Path, source: &Path, state: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_herder_rag_index"));
-    command
-        .env_clear()
-        .env("HOME", home)
-        .env("AGENT_HERDER_RAG_STATE", state)
-        .env("AGENT_HERDER_INDEXING_SETTINGS", home.join("indexing.json"))
-        .env("AGENT_HERDER_EMBEDDING_TOKEN", "synthetic-embedding-token")
-        .env("AGENT_HERDER_QDRANT_URL", "http://127.0.0.1:1")
-        .env("AGENT_HERDER_EMBEDDING_URL", "http://127.0.0.1:1")
-        .args(["codex", source.to_str().unwrap()]);
-    command
-}
-
-fn assert_failure(output: Output, reason: &str) {
-    assert!(!output.status.success());
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains(reason),
-        "expected {reason}: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-#[test]
-fn scope_and_opt_in_deny_before_opening_missing_fixture() {
-    let temp = tempfile::tempdir().unwrap();
-    let home = temp.path();
-    let source = home.join("deliberately-absent.jsonl");
-    let state = home.join("legacy.json");
-    let scope = home.join("scope.tsv");
-    fs::write(&state, legacy_state(false).to_string()).unwrap();
-    assert_failure(
-        cli(home, &source, &state).output().unwrap(),
-        "RAG scope required",
-    );
-    write_scope(&scope, &home.join("different-session.jsonl"));
-    assert_failure(
-        cli(home, &source, &state)
-            .env("AGENT_HERDER_RAG_SCOPE_FILE", &scope)
-            .output()
-            .unwrap(),
-        "RAG scope denied",
-    );
-    write_scope(&scope, &source);
-    assert_failure(
-        cli(home, &source, &state)
-            .env("AGENT_HERDER_RAG_SCOPE_FILE", &scope)
-            .output()
-            .unwrap(),
-        "indexing paused",
-    );
-    assert!(!source.exists());
-}
-
-#[test]
-fn synthetic_cli_writes_only_new_1024_collection_and_preserves_legacy_state() {
-    assert_eq!(herder::rag::COLLECTION, COLLECTION);
-    let temp = tempfile::tempdir().unwrap();
-    let home = temp.path();
-    let source = home.join("fixture.jsonl");
-    let state = home.join("legacy.json");
-    let scope = home.join("scope.tsv");
-    let legacy = legacy_state(true).to_string();
-    fs::write(&state, &legacy).unwrap();
-    write_scope(&scope, &source);
-    fs::write(&source, format!("{}\n{}\n",
-        json!({"type":"session_meta","payload":{"id":SESSION,"title":"synthetic","cwd":PROJECT}}),
-        json!({"type":"response_item","timestamp":"2026-01-01T00:00:00Z", "payload":{"type":"message","role":"user","content":[{"text":TEXT}]}}))).unwrap();
-
+fn run(harness: &str, case: ReplyCase) {
+    let f = Fixture::new(harness);
+    f.write_scope(&f.manifest());
+    let legacy = fs::read(&f.state).unwrap();
     let qdrant = TcpListener::bind("127.0.0.1:0").unwrap();
     let embeddings = TcpListener::bind("127.0.0.1:0").unwrap();
     let qurl = format!("http://{}", qdrant.local_addr().unwrap());
-    let eurl = format!("http://{}", embeddings.local_addr().unwrap());
-    let qdrant_thread = thread::spawn(move || {
+    let eurl = format!("http://{}/v1/embeddings", embeddings.local_addr().unwrap());
+    let invalid = matches!(
+        case,
+        ReplyCase::WrongModel
+            | ReplyCase::MissingIndex
+            | ReplyCase::MissingModel
+            | ReplyCase::ChangedSource
+    );
+    let qthread = thread::spawn(move || {
         let mut stream = qdrant.accept().unwrap().0;
         let (line, _) = request(&mut stream);
         assert_eq!(line, format!("GET /collections/{COLLECTION} HTTP/1.1"));
         respond(&mut stream, "404 Not Found", json!({}));
         drop(stream);
+        if invalid {
+            return qdrant;
+        }
         let mut stream = qdrant.accept().unwrap().0;
         let (line, body) = request(&mut stream);
         assert_eq!(line, format!("PUT /collections/{COLLECTION} HTTP/1.1"));
@@ -164,19 +398,60 @@ fn synthetic_cli_writes_only_new_1024_collection_and_preserves_legacy_state() {
         let (line, body) = request(&mut stream);
         assert_eq!(
             line,
+            format!("POST /collections/{COLLECTION}/points/count HTTP/1.1")
+        );
+        assert_eq!(body["exact"], true);
+        respond(&mut stream, "200 OK", json!({"result":{"count":0}}));
+        drop(stream);
+        let mut stream = qdrant.accept().unwrap().0;
+        let (line, body) = request(&mut stream);
+        assert_eq!(
+            line,
             format!("PUT /collections/{COLLECTION}/points?wait=true HTTP/1.1")
         );
         let points = body["points"].as_array().unwrap();
         assert_eq!(points.len(), 1);
         assert_eq!(points[0]["vector"].as_array().unwrap().len(), DIMENSIONS);
-        assert_eq!(points[0]["payload"]["session_id"], SESSION);
+        assert_eq!(points[0]["payload"]["session_id"], NATIVE);
         assert_eq!(points[0]["payload"]["text"], TEXT);
+        assert_eq!(points[0]["payload"]["embedding_model"], MODEL);
+        for key in ["owner_scope", "source_scope", "source_fingerprint"] {
+            assert_eq!(points[0]["payload"][key].as_str().unwrap().len(), 64);
+        }
         respond(
             &mut stream,
             "200 OK",
-            json!({"result":{"status":"completed"}}),
+            json!({"result":{"status":if matches!(case,ReplyCase::Unknown){"acknowledged"}else{"completed"}}}),
         );
+        drop(stream);
+        if matches!(case, ReplyCase::Completed | ReplyCase::WrongCount) {
+            let rounds = if matches!(case, ReplyCase::WrongCount) {
+                1
+            } else {
+                2
+            };
+            for round in 0..rounds {
+                let mut stream = qdrant.accept().unwrap().0;
+                let (line, body) = request(&mut stream);
+                assert_eq!(
+                    line,
+                    format!("POST /collections/{COLLECTION}/points/count HTTP/1.1")
+                );
+                assert_eq!(body["exact"], true);
+                assert_eq!(
+                    body["filter"]["must"].as_array().unwrap().len(),
+                    if round == 0 { 2 } else { 4 }
+                );
+                respond(
+                    &mut stream,
+                    "200 OK",
+                    json!({"result":{"count":if matches!(case,ReplyCase::WrongCount){0}else{1}}}),
+                );
+            }
+        }
+        qdrant
     });
+    let source_for_embed = f.source.clone();
     let embed_thread = thread::spawn(move || {
         let mut stream = embeddings.accept().unwrap().0;
         let (line, body) = request(&mut stream);
@@ -185,32 +460,87 @@ fn synthetic_cli_writes_only_new_1024_collection_and_preserves_legacy_state() {
             body,
             json!({"model":MODEL,"dimensions":DIMENSIONS,"input":[TEXT]})
         );
-        respond(
-            &mut stream,
-            "200 OK",
-            json!({"data":[{"embedding":vec![0.25f32;DIMENSIONS]}]}),
-        );
+        let mut reply =
+            json!({"model":MODEL,"data":[{"index":0,"embedding":vec![0.25f32;DIMENSIONS]}]});
+        if matches!(case, ReplyCase::WrongModel) {
+            reply["model"] = json!("wrong-model");
+        }
+        if matches!(case, ReplyCase::MissingIndex) {
+            reply["data"][0].as_object_mut().unwrap().remove("index");
+        }
+        if matches!(case, ReplyCase::MissingModel) {
+            reply.as_object_mut().unwrap().remove("model");
+        }
+        if matches!(case, ReplyCase::ChangedSource) {
+            let mut file = OpenOptions::new()
+                .append(true)
+                .open(source_for_embed)
+                .unwrap();
+            file.write_all(b"\n").unwrap();
+        }
+        respond(&mut stream, "200 OK", reply);
     });
-    let output = cli(home, &source, &state)
-        .env("AGENT_HERDER_RAG_SCOPE_FILE", &scope)
+    let output = f
+        .cli()
         .env("AGENT_HERDER_QDRANT_URL", &qurl)
-        .env(
-            "AGENT_HERDER_EMBEDDING_URL",
-            format!("{eurl}/v1/embeddings"),
-        )
+        .env("AGENT_HERDER_EMBEDDING_URL", &eurl)
         .output()
         .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(
-        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
-        json!({"harness":"codex","session_id":SESSION,"indexed":1})
-    );
-    qdrant_thread.join().unwrap();
+    match case {
+        ReplyCase::Completed => {
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+                json!({"harness":harness,"session_id":NATIVE,"indexed":1})
+            );
+        }
+        ReplyCase::Unknown => assert_failure(output, "upsert outcome unknown"),
+        ReplyCase::WrongCount => assert_failure(output, "reconciliation required"),
+        ReplyCase::ChangedSource => assert_failure(output, "RAG source changed during read"),
+        _ => assert_failure(output, "embeddings unavailable"),
+    }
+    let qdrant = qthread.join().unwrap();
     embed_thread.join().unwrap();
-    assert_eq!(fs::read_to_string(&state).unwrap(), legacy);
-    assert!(!home.join("legacy.json.qwen1024-v1").exists());
+    qdrant.set_nonblocking(true).unwrap();
+    assert!(matches!(qdrant.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
+    assert_eq!(fs::read(&f.state).unwrap(), legacy);
+    assert!(!f.home.join("legacy.json.qwen1024-v1").exists());
+    if matches!(
+        case,
+        ReplyCase::Completed | ReplyCase::Unknown | ReplyCase::WrongCount
+    ) {
+        assert_failure(f.cli().output().unwrap(), "reconciliation required");
+    }
+}
+#[test]
+fn registered_rollout_writes_only_new_collection() {
+    run("codex", ReplyCase::Completed);
+}
+#[test]
+fn registered_sqlite_uses_only_bound_database_snapshot() {
+    run("opencode", ReplyCase::Completed);
+}
+#[test]
+fn unknown_upsert_is_not_replayed() {
+    run("codex", ReplyCase::Unknown);
+}
+#[test]
+fn wrong_model_and_missing_index_never_mutate() {
+    run("codex", ReplyCase::WrongModel);
+    run("codex", ReplyCase::MissingIndex);
+    run("codex", ReplyCase::MissingModel);
+}
+
+#[test]
+fn incomplete_count_after_acknowledgment_is_not_replayed() {
+    run("codex", ReplyCase::WrongCount);
+}
+
+#[test]
+fn rollout_changed_after_embedding_never_mutates() {
+    run("codex", ReplyCase::ChangedSource);
 }

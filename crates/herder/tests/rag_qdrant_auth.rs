@@ -11,7 +11,7 @@ async fn qdrant_credential_is_sent_only_to_qdrant() {
     let qaddr = qdrant.local_addr().unwrap();
     let eaddr = embeddings.local_addr().unwrap();
     let qurl = format!("http://{qaddr}");
-    let eurl = format!("http://{eaddr}");
+    let eurl = format!("http://{eaddr}/v1/embeddings");
     let dir = std::env::temp_dir().join(format!("herder-qdrant-auth-{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
     let token = dir.join("token");
@@ -62,7 +62,7 @@ async fn qdrant_credential_is_sent_only_to_qdrant() {
         let request = String::from_utf8_lossy(&buf[..count]);
         assert!(!request.contains("synthetic-qdrant-token"));
         let body = format!(
-            "{{\"data\":[{{\"embedding\":[{}]}}]}}",
+            "{{\"model\":\"qwen3-embedding-fast-1024-v1\",\"data\":[{{\"index\":0,\"embedding\":[{}]}}]}}",
             vec!["0"; 1024].join(",")
         );
         write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n{body}", body.len()).unwrap();

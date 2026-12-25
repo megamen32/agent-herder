@@ -1,164 +1,298 @@
-//! Explicit per-session RAG scope. The operator provides a dedicated manifest;
-//! broad automatic enrollment is intentionally not supported.
+//! Explicit owner-authorized, per-session RAG scope. No broad enrollment.
+mod authority;
+mod paths;
+
+use crate::{
+    adapters::profiles::profile,
+    domain::address::{InstanceRef, SessionAddress, SessionRef},
+};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
-    env, fs,
-    path::{Component, Path},
+    env,
+    fs::File,
+    io::Read,
+    path::{Path, PathBuf},
 };
 
-#[derive(Default)]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Manifest {
+    version: u8,
+    denied_roots: Vec<PathBuf>,
+    allowed: Vec<Record>,
+}
+
+/// The private operator manifest binds an exact already-registered source, not a
+/// name inferred from the transcript. Files must be independently verified by the operator.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Record {
+    harness: String,
+    source: String,
+    project: PathBuf,
+    owner_profile: PathBuf,
+    principal: String,
+    address: SessionAddress,
+    session_ref: SessionRef,
+    file: PathBuf,
+    device: u64,
+    inode: u64,
+}
+
 pub struct IndexScope {
-    allowed: BTreeMap<(String, String), String>,
-    denied: Vec<String>,
+    allowed: BTreeMap<(String, String), Record>,
+    denied: Vec<PathBuf>,
+    manifest: PathBuf,
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 4096 && !id.chars().any(char::is_control)
+}
+fn record_valid(record: &Record) -> bool {
+    let caps = profile(&record.harness);
+    let source_matches = if caps.rollout {
+        Path::new(&record.source).as_os_str() == record.file.as_os_str()
+    } else if caps.sqlite.is_some() {
+        record.source == record.address.native_session_id
+    } else {
+        false
+    };
+    source_matches
+        && [
+            record.harness.as_str(),
+            &record.source,
+            &record.principal,
+            &record.address.instance.node.0,
+            &record.address.instance.instance_id,
+            &record.address.native_session_id,
+            &record.session_ref.0,
+        ]
+        .into_iter()
+        .all(valid_id)
+        && [&record.project, &record.owner_profile, &record.file]
+            .into_iter()
+            .all(|p| paths::absolute(p))
+        && record.inode != 0
+}
+fn parse(raw: &str) -> Result<Manifest, &'static str> {
+    let document: Manifest = serde_json::from_str(raw).map_err(|_| "invalid RAG scope manifest")?;
+    if document.version != 2
+        || document.denied_roots.is_empty()
+        || document.allowed.is_empty()
+        || !document.denied_roots.iter().all(|p| paths::absolute(p))
+        || !document.allowed.iter().all(record_valid)
+    {
+        return Err("invalid RAG scope manifest");
+    }
+    Ok(document)
+}
+fn excluded(denied: &[PathBuf], file: &Path, project: &Path) -> bool {
+    denied
+        .iter()
+        .any(|root| file.starts_with(root) || project.starts_with(root))
 }
 
 impl IndexScope {
     pub fn configured() -> Result<Self, &'static str> {
         let path = env::var_os("AGENT_HERDER_RAG_SCOPE_FILE").ok_or("RAG scope required")?;
-        let manifest = fs::read_to_string(path).map_err(|_| "RAG scope unavailable")?;
-        Self::parse(&manifest)
+        Self::read(PathBuf::from(path))
     }
-    fn valid_absolute(value: &str) -> bool {
-        let path = Path::new(value);
-        path.is_absolute()
-            && path.components().any(|c| matches!(c, Component::Normal(_)))
-            && !path
-                .components()
-                .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
-    }
-    fn parse(manifest: &str) -> Result<Self, &'static str> {
-        let mut scope = Self::default();
-        for line in manifest.lines() {
-            if line.trim().is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let fields: Vec<_> = line.split('\t').collect();
-            match fields.as_slice() {
-                ["deny", project] if Self::valid_absolute(project) => {
-                    scope.denied.push((*project).into())
-                }
-                ["allow", harness, source, project]
-                    if matches!(*harness, "codex" | "zcode" | "opencode")
-                        && !source.is_empty()
-                        && (*harness != "codex" || Self::valid_absolute(source))
-                        && Self::valid_absolute(project) =>
-                {
-                    if scope
-                        .allowed
-                        .insert(((*harness).into(), (*source).into()), (*project).into())
-                        .is_some()
-                    {
-                        return Err("duplicate RAG scope source");
-                    }
-                }
-                _ => return Err("invalid RAG scope manifest"),
+    fn read(path: PathBuf) -> Result<Self, &'static str> {
+        let file = paths::private_manifest(&path).map_err(|_| "RAG scope unavailable")?;
+        let mut raw = String::new();
+        file.take(1_048_577)
+            .read_to_string(&mut raw)
+            .map_err(|_| "invalid RAG scope manifest")?;
+        if raw.len() > 1_048_576 {
+            return Err("invalid RAG scope manifest");
+        }
+        let doc = parse(&raw)?;
+        let mut allowed = BTreeMap::new();
+        for item in doc.allowed {
+            let key = (item.harness.clone(), item.source.clone());
+            if allowed.insert(key, item).is_some() {
+                return Err("duplicate RAG scope source");
             }
         }
-        if scope.denied.is_empty() || scope.allowed.is_empty() {
-            return Err("explicit RAG allowed sources and excluded roots required");
+        // Unverified/missing exclusion roots prevent indexing altogether. The
+        // operator must provide the complete host-specific set before live use.
+        for denied in &doc.denied_roots {
+            paths::canonical_dir(denied)?;
         }
-        Ok(scope)
+        Ok(Self {
+            allowed,
+            denied: doc.denied_roots,
+            manifest: path,
+        })
     }
-    fn project(&self, harness: &str, source: &str) -> Result<&str, &'static str> {
-        let expected = self
+
+    pub fn authorize(&self, harness: &str, source: &str) -> Result<SourcePermit, &'static str> {
+        let record = self
             .allowed
-            .get(&(harness.to_owned(), source.to_owned()))
+            .get(&(harness.into(), source.into()))
             .ok_or("RAG scope denied")?;
-        if self
-            .denied
-            .iter()
-            .any(|root| Path::new(expected).starts_with(root))
-        {
+        paths::canonical_dir(&record.project)?;
+        if excluded(&self.denied, &record.file, &record.project) {
             return Err("RAG scope denied");
         }
-        Ok(expected)
-    }
-    pub fn verify_project(expected: &str, actual: &str) -> Result<(), &'static str> {
-        if Self::valid_absolute(expected)
-            && Self::valid_absolute(actual)
-            && Path::new(expected) == Path::new(actual)
-        {
-            Ok(())
-        } else {
-            Err("RAG project scope mismatch")
-        }
-    }
-    pub fn require(&self, harness: &str, source: &str, actual: &str) -> Result<(), &'static str> {
-        Self::verify_project(self.project(harness, source)?, actual)
-    }
-    pub fn authorize_load<T, E: From<&'static str>>(
-        &self,
-        harness: &str,
-        source: &str,
-        load: impl FnOnce(&str) -> Result<T, E>,
-    ) -> Result<T, E> {
-        let project = self.project(harness, source).map_err(E::from)?;
-        load(project)
+        let generation = authority::verify(record)?;
+        // Only after verified owner/session membership, inspect the exact pinned file.
+        let pin = paths::open_source(&record.file, record.device, record.inode)?;
+        let rollout_stamp = profile(&record.harness)
+            .rollout
+            .then(|| paths::stamp(&pin))
+            .transpose()?;
+        Ok(SourcePermit {
+            record: record.clone(),
+            generation,
+            pin,
+            rollout_stamp,
+            receipts: record
+                .owner_profile
+                .parent()
+                .ok_or("RAG owner authority unavailable")?
+                .join("rag-qwen1024-v1.receipts"),
+            manifest: self.manifest.clone(),
+        })
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::cell::Cell;
-    const ALLOW: &str = "deny\t/synthetic/restricted\nallow\tcodex\t/synthetic/allowed.jsonl\t/synthetic/approved\nallow\topencode\tallowed-session\t/synthetic/approved\n";
-    #[test]
-    fn unknown_sources_never_open_content() {
-        let scope = IndexScope::parse(ALLOW).unwrap();
-        let invoked = Cell::new(false);
-        let result: Result<(), &'static str> =
-            scope.authorize_load("codex", "/synthetic/unknown.jsonl", |_| {
-                invoked.set(true);
-                Ok(())
-            });
-        assert!(result.is_err());
-        assert!(!invoked.get());
+/// Opaque proof: only a protected manifest entry plus current verified owner
+/// membership, source identity and exclusion roots can produce this value.
+pub struct SourcePermit {
+    record: Record,
+    generation: String,
+    pin: File,
+    rollout_stamp: Option<paths::Stamp>,
+    receipts: PathBuf,
+    manifest: PathBuf,
+}
+impl SourcePermit {
+    pub fn file(&self) -> &Path {
+        &self.record.file
     }
-    #[test]
-    fn explicit_source_and_project_can_open() {
-        let scope = IndexScope::parse(ALLOW).unwrap();
-        assert_eq!(
-            scope
-                .authorize_load(
-                    "codex",
-                    "/synthetic/allowed.jsonl",
-                    |p| Ok::<_, &'static str>(p.to_string())
-                )
-                .unwrap(),
-            "/synthetic/approved"
-        );
-        assert!(scope
-            .require("opencode", "allowed-session", "/synthetic/approved")
-            .is_ok());
+    pub fn native_id(&self) -> &str {
+        &self.record.address.native_session_id
     }
-    #[test]
-    fn project_mismatch_relative_and_traversal_fail_closed() {
-        let scope = IndexScope::parse(ALLOW).unwrap();
-        for path in [
-            "",
-            "/synthetic/restricted",
-            "/synthetic/approved/child",
-            "/synthetic/approved/../restricted",
-            "synthetic/approved",
-        ] {
-            assert!(scope.require("opencode", "allowed-session", path).is_err());
+    pub fn open_file(&self) -> Result<File, &'static str> {
+        self.recheck_file()?;
+        self.pin.try_clone().map_err(|_| "RAG source unavailable")
+    }
+    pub fn recheck_file(&self) -> Result<(), &'static str> {
+        paths::verify_source(
+            &self.record.file,
+            &self.pin,
+            self.record.device,
+            self.record.inode,
+        )?;
+        if let Some(expected) = self.rollout_stamp {
+            if paths::stamp(&self.pin)? != expected {
+                return Err("RAG source changed during read");
+            }
         }
+        Ok(())
     }
-    #[test]
-    fn deny_overrides_explicit_allow_and_prevents_loader() {
-        let scope = IndexScope::parse("deny\t/synthetic/restricted\nallow\topencode\tblocked\t/synthetic/restricted/subproject\n").unwrap();
-        let invoked = Cell::new(false);
-        let result: Result<(), &'static str> = scope.authorize_load("opencode", "blocked", |_| {
-            invoked.set(true);
-            Ok(())
-        });
-        assert!(result.is_err());
-        assert!(!invoked.get());
-    }
-    #[test]
-    fn invalid_duplicate_or_missing_deny_manifest_rejected() {
-        for input in ["", "allow\topencode\ta\t/synthetic/approved\n", "deny\t/synthetic/restricted\nallow\topencode\ta\t/synthetic/approved\nallow\topencode\ta\t/synthetic/other\n", "deny\t/synthetic/restricted\nallow\tcodex\t../secret\t/synthetic/approved\n", "deny\t/\n"] {
-            assert!(IndexScope::parse(input).is_err(), "accepted malformed scope");
+    pub fn verify_metadata(&self, native: &str, project: &str) -> Result<(), &'static str> {
+        if native != self.native_id() || Path::new(project) != self.record.project {
+            return Err("RAG source identity mismatch");
         }
+        paths::canonical_dir(Path::new(project))
+    }
+    pub(super) fn require(
+        &self,
+        harness: &str,
+        source: &str,
+        native: &str,
+        project: &str,
+    ) -> Result<(), &'static str> {
+        if harness != self.record.harness || source != self.record.source {
+            return Err("RAG source identity mismatch");
+        }
+        self.verify_metadata(native, project)?;
+        self.recheck()
+    }
+    pub(super) fn recheck(&self) -> Result<(), &'static str> {
+        self.recheck_file()?;
+        paths::canonical_dir(&self.record.project)?;
+        let scope = IndexScope::read(self.manifest.clone())?;
+        if scope
+            .allowed
+            .get(&(self.record.harness.clone(), self.record.source.clone()))
+            != Some(&self.record)
+            || excluded(&scope.denied, &self.record.file, &self.record.project)
+        {
+            return Err("RAG scope changed");
+        }
+        let generation = authority::verify(&self.record)?;
+        if generation != self.generation {
+            return Err("RAG authority changed");
+        }
+        Ok(())
+    }
+    pub(super) fn owner_scope(&self) -> String {
+        owner_scope(
+            &self.record.principal,
+            &self.record.address.instance,
+            &self.generation,
+            &self.record.harness,
+        )
+    }
+    pub(super) fn source_scope(&self) -> String {
+        digest(&[
+            self.owner_scope(),
+            self.record.session_ref.0.clone(),
+            self.native_id().into(),
+        ])
+    }
+    pub(super) fn attempt_scope(&self) -> String {
+        // Unlike the vector scope, this survives an authority generation change;
+        // a lost upsert receipt must not be bypassed by re-enrollment.
+        attempt_scope(
+            &self.record.principal,
+            &self.record.address,
+            &self.record.harness,
+        )
+    }
+    pub(super) fn receipts(&self) -> &Path {
+        &self.receipts
     }
 }
+
+fn digest(parts: &[String]) -> String {
+    let data = serde_json::to_vec(parts).expect("strings serialize");
+    Sha256::digest(data)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+pub fn owner_scope(
+    principal: &str,
+    instance: &InstanceRef,
+    generation: &str,
+    harness: &str,
+) -> String {
+    digest(&[
+        "rag-owner-v1".into(),
+        principal.into(),
+        instance.node.0.clone(),
+        instance.instance_id.clone(),
+        generation.into(),
+        harness.into(),
+    ])
+}
+
+fn attempt_scope(principal: &str, address: &SessionAddress, harness: &str) -> String {
+    digest(&[
+        "rag-attempt-v1".into(),
+        principal.into(),
+        address.instance.node.0.clone(),
+        address.instance.instance_id.clone(),
+        address.native_session_id.clone(),
+        harness.into(),
+    ])
+}
+
+#[cfg(test)]
+mod tests;

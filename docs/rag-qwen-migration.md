@@ -1,54 +1,108 @@
 # Versioned RAG embedding migration
 
 The new collection `agent_herder_sessions_v1_qwen1024_v1` uses
-`qwen3-embedding-fast-1024-v1` (1024 dimensions). Do not copy, truncate,
-or relabel old vectors. The versioned state is the configured legacy
-state path plus `.qwen1024-v1`. If absent, only legacy opt-in options are
-inherited; old checkpoints and run state are never reused.
+`qwen3-embedding-fast-1024-v1` (1024 dimensions). Never copy, truncate or
+relabel old vectors. The versioned state is the configured legacy state path
+plus `.qwen1024-v1`. If absent, only legacy opt-in options are inherited;
+legacy checkpoints and run state are never reused or modified.
 
-Indexing is opt-in and requires a private operator-maintained manifest
-at `AGENT_HERDER_RAG_SCOPE_FILE`. Every allowed source is an independently
-verified exact session/file identity and expected absolute project directory.
-The format is literal tab-separated records, for example (synthetic values):
+## Required authority and explicit source scope
 
-    deny    /synthetic/restricted-project
-    allow   codex   /synthetic/authorized.jsonl   /synthetic/approved-project
-    allow   opencode   approved-session-id   /synthetic/approved-project
+Do not enable historical reindex from inherited opt-in alone. The operator
+must independently verify each permitted source and all excluded roots for
+that host, then provision a private JSON manifest at
+`AGENT_HERDER_RAG_SCOPE_FILE`. It must be an owner-only file in an owner-only
+canonical directory, under ancestors that other users cannot replace. Old
+TSV manifests are intentionally invalid. There is no implicit source discovery
+or broad enrollment. Example format (synthetic placeholders, not runnable):
 
-Replace the displayed separators with tabs. Populate all operator exclusions
-as denied roots; never derive the allowlist by scanning unknown transcripts.
-An absent/invalid manifest, unknown source, excluded project or mismatched
-project fails closed. The CLI checks scope and opt-in before opening data,
-then checks the source project before reading messages; VectorIndex checks
-scope again before writing. Treat the manifest as trusted configuration,
-not request data. Keep it outside the public source tree and use verified
-source paths/IDs, not untrusted symlinks or aliases.
+```json
+{
+  "version": 2,
+  "denied_roots": ["/synthetic/restricted-project"],
+  "allowed": [{
+    "harness": "codex",
+    "source": "/synthetic/profile-home/sessions/authorized.jsonl",
+    "project": "/synthetic/approved-project",
+    "owner_profile": "/synthetic/private/profile.json",
+    "principal": "fixture-owner",
+    "address": {
+      "instance": {"node":"fixture-node","instance_id":"fixture-instance"},
+      "native_session_id":"fixture-native-id"
+    },
+    "session_ref": "fixture-registered-ref",
+    "file": "/synthetic/profile-home/sessions/authorized.jsonl",
+    "device": 1,
+    "inode": 2
+  }]
+}
+```
 
-Deploy only after the exact Qwen alias returns verified 1024-dimensional
-vectors, scoped indexer tests pass and the owner independently verifies
-the permitted sources. Rebuild only those sources. Preserve the legacy
-collection and state for rollback. Never activate a full historical reindex
-from inherited opt-in alone.
+The manifest is not a grant. The existing protected owner launcher must validate
+its current authority, and its read-only registry must prove the exact owning
+principal, node, instance, harness, registered session and native ID. The
+operator must verify the complete exclusion set; unknown or noncanonical
+excluded roots prevent indexing. The source path and project must not be in
+any excluded root. For rollout sources, the protected profile's native thread
+metadata must bind the native ID to exactly this rollout path/project; the
+pinned, no-follow file's first header must also match both before any message
+is read. For SQLite readers, `source` is the exact native session ID and `file`
+is the documented database under the protected profile's home; ambient
+`HOME` or database environment overrides never identify the source. The pinned
+file must match device/inode and project metadata and messages are read in one
+read-only snapshot. An unknown binding, missing metadata, symlink, file swap,
+unapproved owner/session or source change is a refusal, not an invitation to
+scan for an alternative. No new grants are created.
+
+The runtime receives an opaque permit and rechecks the owner, source,
+manifest and opt-in during indexing. Point IDs include the full scoped owner
+and source identity, not merely a native session ID; semantic lookup also
+filters on the same owner scope. Project roots are not inferred from names or
+untrusted aliases. Provisioning a correct manifest is an operator task using
+already authorized metadata, not transcript discovery.
+
+## Model and mutation receipts
+
+Use only the shared canonical HTTPS embedding endpoint (loopback HTTP is for
+synthetic fixtures). The gateway's label alone is insufficient if it rewrites
+upstream identities. Do not deploy/reindex until the guarded gateway has
+verified the exact raw upstream model and actual 1024-dimensional Qwen vectors.
+The client validates the returned canonical model, exact row count, unique
+explicit indices, finite values and 1024 dimensions; every batch is validated
+before any vector-store mutation. Missing/mismatched model or row identity
+fails closed. Store model/dimensions, owner/source scope and deterministic
+source fingerprint with each point.
+
+This CLI is a one-shot, empty-source migration, not a destructive reindexer.
+It checks exact empty-source count, reserves a private durable attempt marker
+under `rag-qwen1024-v1.receipts` beside the protected owner profile, and requires
+explicit completed Qdrant upsert receipts plus exact total/provenance point
+counts before reporting success. The marker is independent of manifest name and authority generation;
+both pending and completed attempts block replay and replacement. If any
+mutation is unconfirmed or counts are inconsistent, the attempt remains
+pending and requires a separately authorized read-only reconciliation. Do not
+remove its receipt or delete stale points to force a retry. There is no safe
+replacement/reconciliation command in this PR. Keep the legacy collection and
+state for rollback, and do not activate a broad migration or overwrite already
+indexed sources. Operators must verify source eligibility and exact gateway
+provenance before deployment; real migration is not proven by a mock.
 
 ## Synthetic preflight
 
-Run the loopback-only integration tests, which do not need production
+Run only the loopback fixtures, which provision a newly registered synthetic
+owner and native source in temporary private directories without production
 credentials, Qwen, or existing transcripts:
 
 ```sh
 cargo test --locked --manifest-path crates/herder/Cargo.toml --test rag_qdrant_auth --test rag_qwen_migration
 ```
 
-The CLI fixture creates one synthetic session in a temporary directory,
-checks that missing/mismatched scope or disabled opt-in denies before
-opening an absent source, and mocks both embedding and vector-store HTTP.
-It verifies the model and 1024-dimensional vector, only new collection
-paths, and byte-identical legacy state after indexing. Full Linux CI runs
-these two offline tests.
-
-The previous live canary switch is not valid for the new collection. A
-separately provisioned, verified synthetic canary in the new collection
-requires explicit `HERDER_QDRANT_QWEN1024_CANARY=1` and
-`HERDER_QDRANT_CANARY_COLLECTION=agent_herder_sessions_v1_qwen1024_v1`
-with the new session ID `herder-qdrant-gateway-canary-qwen1024-v1`. Do
-not run that live canary merely because the mocked CLI smoke passes.
+The fixture checks the protected owner/session and native metadata gate,
+header/symlink/exclusion refusal, exact SQLite source snapshot, returned model
+and row identity, completion and count receipts, replay refusal, and untouched
+legacy state. The prior live canary switch is not valid for the new collection.
+The separate canary requires explicitly provisioned synthetic owner scope and
+payload, `HERDER_QDRANT_QWEN1024_CANARY=1`,
+`HERDER_QDRANT_CANARY_COLLECTION=agent_herder_sessions_v1_qwen1024_v1`, and the
+new session ID `herder-qdrant-gateway-canary-qwen1024-v1`. Do not run any live
+canary merely because mocked CLI fixtures pass.

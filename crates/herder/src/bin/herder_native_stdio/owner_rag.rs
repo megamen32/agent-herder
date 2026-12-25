@@ -28,14 +28,17 @@ const NOT_INDEXED: &str = "no semantic index for this harness";
 impl Stages {
     pub(super) fn fetch(
         input: &IndexedSearch,
-        harness: &str,
+        policy: &super::owner_policy::OwnerPolicy,
         ids: Vec<&str>,
     ) -> Result<Self, &'static str> {
+        let harness = policy.harness.as_str();
+        let owner_scope = rag::scope::owner_scope(&policy.principal.0, &policy.instance, &policy.generation, harness);
         let limit = input.limit.unwrap_or(12);
         if !(1..=20).contains(&limit) || input.query.chars().count() > 1000 {
             return Err("invalid_query");
         }
         let mut must = vec![
+            json!({"key":"owner_scope","match":{"value":owner_scope}}),
             json!({"key":"harness","match":{"value":harness}}),
             json!({"key":"session_id","match":{"any":ids}}),
         ];

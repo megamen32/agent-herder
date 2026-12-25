@@ -126,7 +126,8 @@ impl QdrantConnection {
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(180))
             .no_proxy()
-            .redirect(reqwest::redirect::Policy::none());
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never());
         if let Some(path) = env::var_os("AGENT_HERDER_QDRANT_CA_FILE") {
             builder = builder
                 .add_root_certificate(reqwest::Certificate::from_pem(&fs::read(path).ok()?).ok()?);
@@ -208,6 +209,14 @@ mod qdrant_configuration_tests {
         }
     }
 }
+fn embedding_endpoint(raw: &str) -> Option<String> {
+    let url = reqwest::Url::parse(raw).ok()?;
+    if !url.username().is_empty() || url.password().is_some() || url.query().is_some() || url.fragment().is_some()
+        || url.path() != "/v1/embeddings" { return None; }
+    let expected = url.scheme() == "https" && url.host_str() == Some("embeddings.bezrabotnyi.com") && url.port().is_none();
+    let local = url.scheme() == "http" && url.host_str() == Some("127.0.0.1");
+    (expected || local).then(|| url.to_string())
+}
 impl VectorIndex {
     pub fn configured() -> Option<Self> {
         let connection = QdrantConnection::configured()?;
@@ -215,13 +224,16 @@ impl VectorIndex {
             client: Client::builder()
                 .connect_timeout(Duration::from_secs(5))
                 .timeout(Duration::from_secs(180))
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
                 .build()
                 .ok()?,
             qdrant_client: connection.client,
             collection: connection.collection,
             qdrant_token: connection.token,
-            embeddings: env::var("AGENT_HERDER_EMBEDDING_URL")
-                .unwrap_or_else(|_| "https://embeddings.bezrabotnyi.com/v1/embeddings".into()),
+            embeddings: embedding_endpoint(&env::var("AGENT_HERDER_EMBEDDING_URL")
+                .unwrap_or_else(|_| "https://embeddings.bezrabotnyi.com/v1/embeddings".into()))?,
             token: token()?,
         })
     }
@@ -232,15 +244,7 @@ impl VectorIndex {
         }
     }
     async fn embed(&self, input: &[String]) -> Result<Vec<Vec<f32>>, String> {
-        #[derive(Deserialize)]
-        struct Row {
-            embedding: Vec<f32>,
-        }
-        #[derive(Deserialize)]
-        struct Reply {
-            data: Vec<Row>,
-        }
-        let reply: Reply = self
+        let reply: embedding_reply::Reply = self
             .client
             .post(&self.embeddings)
             .bearer_auth(&self.token)
@@ -252,12 +256,7 @@ impl VectorIndex {
             .json()
             .await
             .map_err(|e| failure("embedding response", e))?;
-        if reply.data.len() != input.len()
-            || reply.data.iter().any(|r| r.embedding.len() != DIMENSIONS)
-        {
-            return Err("invalid embedding shape".into());
-        }
-        Ok(reply.data.into_iter().map(|row| row.embedding).collect())
+        reply.verified(input.len())
     }
     pub async fn search(
         &self,
@@ -329,6 +328,8 @@ pub fn scrub(text: &str) -> String {
     PATTERNS[2].replace_all(&t, "${1}[redacted]").into_owned()
 }
 
+mod embedding_reply;
+mod index_receipt;
 pub mod indexing;
 pub mod scope;
 

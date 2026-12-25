@@ -1,4 +1,4 @@
-//! Upsert compatible message chunks in the existing vector collection.
+//! Scoped, one-shot indexing into the versioned vector collection.
 use super::*;
 use sha2::{Digest, Sha256};
 
@@ -15,9 +15,10 @@ pub struct Message {
     pub text: String,
     pub timestamp_ms: i64,
 }
+const MAX_POINTS: usize = 10_000;
 
 fn point_id(parts: &[&str]) -> String {
-    let mut bytes = Sha256::digest(parts.join("\0").as_bytes());
+    let mut bytes = Sha256::digest(serde_json::to_vec(parts).expect("strings serialize"));
     bytes[6] = (bytes[6] & 15) | 0x50;
     bytes[8] = (bytes[8] & 63) | 0x80;
     let hex: String = bytes[..16].iter().map(|b| format!("{b:02x}")).collect();
@@ -30,6 +31,13 @@ fn point_id(parts: &[&str]) -> String {
         &hex[20..]
     )
 }
+fn fingerprint(points: &[Value]) -> String {
+    Sha256::digest(serde_json::to_vec(&(MODEL, DIMENSIONS, points)).expect("payloads serialize"))
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 pub fn enabled(harness: &str) -> bool {
     let config = settings();
     if config["options"]["enabled"] != true || config["options"]["harnesses"][harness] != true {
@@ -46,109 +54,237 @@ pub(super) fn background_enabled() -> bool {
         Err(e) => e.kind() == std::io::ErrorKind::NotFound,
     }
 }
+fn points(
+    doc: &Document<'_>,
+    owner: &str,
+    scope: &str,
+    messages: impl IntoIterator<Item = Message>,
+) -> Result<Vec<Value>, &'static str> {
+    let mut points = Vec::new();
+    let mut ids = std::collections::BTreeSet::new();
+    for message in messages {
+        if !matches!(message.role.as_str(), "user" | "assistant") {
+            continue;
+        }
+        let cleaned = scrub(&message.text).replace('\0', " ");
+        let units: Vec<_> = cleaned.trim().encode_utf16().collect();
+        let mut chunk = 0;
+        for start in (0..units.len()).step_by(1620) {
+            let s = String::from_utf16_lossy(&units[start..(start + 1800).min(units.len())]);
+            let part = s.trim();
+            if part.encode_utf16().count() < 20 {
+                continue;
+            }
+            let id = point_id(&[scope, &message.id, &chunk.to_string()]);
+            if !ids.insert(id.clone()) || points.len() >= MAX_POINTS {
+                return Err("RAG source too large or ambiguous");
+            }
+            points.push(json!({"id":id,"payload":{"owner_scope":owner,"source_scope":scope,
+                "embedding_model":MODEL,"embedding_dimensions":DIMENSIONS,"harness":doc.harness,"session_id":doc.id,"message_id":message.id,
+                "role":message.role,"title":doc.title,"directory":doc.directory,"project":doc.directory,"timestamp_ms":message.timestamp_ms,
+                "timestamp":chrono::DateTime::from_timestamp_millis(message.timestamp_ms).map(|d|d.to_rfc3339_opts(chrono::SecondsFormat::Millis,true)),
+                "text":part,"chunk_index":chunk}}));
+            chunk += 1;
+        }
+    }
+    Ok(points)
+}
+fn active(permit: &scope::SourcePermit, harness: &str) -> Result<(), &'static str> {
+    if !enabled(harness) {
+        return Err("indexing paused");
+    }
+    permit.recheck()
+}
 impl VectorIndex {
     pub async fn index(
         &self,
-        scope: &scope::IndexScope,
+        permit: &scope::SourcePermit,
         doc: &Document<'_>,
         messages: impl IntoIterator<Item = Message>,
     ) -> Result<usize, &'static str> {
-        scope.require(doc.harness, doc.source, doc.directory)?;
+        permit.require(doc.harness, doc.source, doc.id, doc.directory)?;
         if !enabled(doc.harness) {
             return Err("indexing paused");
+        }
+        let owner = permit.owner_scope();
+        let scope = permit.source_scope();
+        let attempt_scope = permit.attempt_scope();
+        index_receipt::Attempt::require_unattempted(permit.receipts(), &attempt_scope)?;
+        let mut rows = points(doc, &owner, &scope, messages)?;
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let fingerprint = fingerprint(&rows);
+        for row in &mut rows {
+            row["payload"]["source_fingerprint"] = json!(fingerprint);
         }
         let collection = self
             .qdrant(self.qdrant_client.get(&self.collection))
             .send()
             .await
             .map_err(|_| "Qdrant unavailable")?;
-        if collection.status() == reqwest::StatusCode::NOT_FOUND {
+        let absent = collection.status() == reqwest::StatusCode::NOT_FOUND;
+        if !absent {
+            if !collection.status().is_success() {
+                return Err("collection unavailable");
+            }
+            let info = collection
+                .json::<Value>()
+                .await
+                .map_err(|_| "invalid collection")?;
+            if info["result"]["config"]["params"]["vectors"]["size"] != DIMENSIONS
+                || info["result"]["config"]["params"]["vectors"]["distance"] != "Cosine"
+            {
+                return Err("incompatible collection");
+            }
+            // No destructive replacement or blind restart: even a partially
+            // written source (including unscoped old points) needs reconciliation.
+            self.require_source_count(doc, None, 0).await?;
+        }
+        // Validate ALL embedding batches before any mutation. A mismatched or
+        // missing model in a later batch must not partially index this source.
+        for batch in rows.chunks_mut(16) {
+            active(permit, doc.harness)?;
+            let inputs: Vec<_> = batch
+                .iter()
+                .map(|row| row["payload"]["text"].as_str().unwrap().to_owned())
+                .collect();
+            let vectors = self
+                .embed(&inputs)
+                .await
+                .map_err(|_| "embeddings unavailable")?;
+            for (point, vector) in batch.iter_mut().zip(vectors) {
+                point["vector"] = json!(vector);
+            }
+        }
+        active(permit, doc.harness)?;
+        let count = rows.len();
+        // Durable prior marker blocks restart/replacement even if a write reply
+        // is lost before the target shows points. The operator must reconcile it.
+        let attempt =
+            index_receipt::Attempt::begin(permit.receipts(), &attempt_scope, &fingerprint, count)?;
+        if absent {
             let response = self
                 .qdrant(self.qdrant_client.put(&self.collection))
                 .json(&json!({"vectors":{"size":DIMENSIONS,"distance":"Cosine"}}))
                 .send()
                 .await
-                .map_err(|_| "collection unavailable")?;
-            if !response.status().is_success() {
-                return Err("collection unavailable");
+                .map_err(|_| "collection creation outcome unknown; reconciliation required")?;
+            if !response.status().is_success()
+                || response
+                    .json::<Value>()
+                    .await
+                    .map_err(|_| "collection creation outcome unknown; reconciliation required")?["result"]
+                    != true
+            {
+                return Err("collection creation outcome unknown; reconciliation required");
             }
-        } else {
-            if !collection.status().is_success() {
-                return Err("collection unavailable");
-            }
-            let info = collection
-                .error_for_status()
-                .map_err(|_| "collection unavailable")?
-                .json::<Value>()
+        }
+        self.require_source_count(doc, None, 0).await?;
+        for batch in rows.chunks(16) {
+            active(permit, doc.harness)?;
+            let response = self
+                .qdrant(
+                    self.qdrant_client
+                        .put(format!("{}/points?wait=true", self.collection)),
+                )
+                .json(&json!({"points":batch}))
+                .send()
                 .await
-                .map_err(|_| "invalid collection")?;
-            if info["result"]["config"]["params"]["vectors"]["size"] != DIMENSIONS {
-                return Err("incompatible collection");
+                .map_err(|_| "upsert outcome unknown; reconciliation required")?;
+            if !response.status().is_success()
+                || !index_receipt::completed_response(
+                    &response
+                        .json::<Value>()
+                        .await
+                        .map_err(|_| "upsert outcome unknown; reconciliation required")?,
+                )
+            {
+                return Err("upsert outcome unknown; reconciliation required");
             }
         }
-        let mut batch = Vec::new();
-        let mut count = 0;
-        for message in messages {
-            if !matches!(message.role.as_str(), "user" | "assistant") {
-                continue;
-            }
-            let cleaned = scrub(&message.text).replace('\0', " ");
-            let units: Vec<_> = cleaned.trim().encode_utf16().collect();
-            let mut chunk = 0;
-            for start in (0..units.len()).step_by(1620) {
-                let s = String::from_utf16_lossy(&units[start..(start + 1800).min(units.len())]);
-                let part = s.trim();
-                if part.encode_utf16().count() < 20 {
-                    continue;
-                }
-                let id = point_id(&[doc.harness, doc.id, &message.id, &chunk.to_string()]);
-                batch.push(json!({"id":id,"payload":{"harness":doc.harness,"session_id":doc.id,"message_id":message.id,
-                    "role":message.role,"title":doc.title,"directory":doc.directory,"project":doc.directory,"timestamp_ms":message.timestamp_ms,
-                    "timestamp":chrono::DateTime::from_timestamp_millis(message.timestamp_ms).map(|d|d.to_rfc3339_opts(chrono::SecondsFormat::Millis,true)),
-                    "text":part,"chunk_index":chunk}}));
-                chunk += 1;
-                if batch.len() == 16 {
-                    count += self.flush(doc.harness, &mut batch).await?;
-                }
-            }
-        }
-        Ok(count + self.flush(doc.harness, &mut batch).await?)
+        self.require_source_count(doc, None, count).await?;
+        self.require_source_count(doc, Some((&scope, &fingerprint)), count)
+            .await?;
+        attempt.complete(count)?;
+        Ok(count)
     }
-    async fn flush(&self, harness: &str, batch: &mut Vec<Value>) -> Result<usize, &'static str> {
-        if batch.is_empty() {
-            return Ok(0);
-        }
-        if !enabled(harness) {
-            return Err("indexing paused");
-        }
-        let inputs: Vec<_> = batch
-            .iter()
-            .map(|row| row["payload"]["text"].as_str().unwrap().to_owned())
-            .collect();
-        let vectors = self
-            .embed(&inputs)
-            .await
-            .map_err(|_| "embeddings unavailable")?;
-        if !enabled(harness) {
-            return Err("indexing paused");
-        }
-        for (point, vector) in batch.iter_mut().zip(vectors) {
-            point["vector"] = json!(vector);
+    async fn require_source_count(
+        &self,
+        doc: &Document<'_>,
+        provenance: Option<(&str, &str)>,
+        expected: usize,
+    ) -> Result<(), &'static str> {
+        let mut must = vec![
+            json!({"key":"harness","match":{"value":doc.harness}}),
+            json!({"key":"session_id","match":{"value":doc.id}}),
+        ];
+        if let Some((scope, fingerprint)) = provenance {
+            must.push(json!({"key":"source_scope","match":{"value":scope}}));
+            must.push(json!({"key":"source_fingerprint","match":{"value":fingerprint}}));
         }
         let response = self
             .qdrant(
                 self.qdrant_client
-                    .put(format!("{}/points?wait=true", self.collection)),
+                    .post(format!("{}/points/count", self.collection)),
             )
-            .json(&json!({"points":batch}))
+            .json(&json!({"filter":{"must":must},"exact":true}))
             .send()
             .await
-            .map_err(|_| "upsert unavailable")?;
-        if !response.status().is_success() {
-            return Err("upsert unavailable");
+            .map_err(|_| "RAG source reconciliation required")?;
+        if !response.status().is_success()
+            || response
+                .json::<Value>()
+                .await
+                .map_err(|_| "RAG source reconciliation required")?["result"]["count"]
+                .as_u64()
+                != Some(expected as u64)
+        {
+            return Err("RAG source reconciliation required");
         }
-        let count = batch.len();
-        batch.clear();
-        Ok(count)
+        Ok(())
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn source_address_and_fingerprint_separate_equal_native_ids_and_changed_contents() {
+        let doc = Document {
+            harness: "fixture",
+            source: "fixture-source",
+            id: "same",
+            title: "fixture",
+            directory: "/fixture",
+        };
+        let message = |text: &str| Message {
+            id: "same-message".into(),
+            role: "user".into(),
+            text: text.into(),
+            timestamp_ms: 1,
+        };
+        let a = points(
+            &doc,
+            "owner-a",
+            "scope-a",
+            [message("Synthetic content long enough for a chunk")],
+        )
+        .unwrap();
+        let b = points(
+            &doc,
+            "owner-b",
+            "scope-b",
+            [message("Synthetic content long enough for a chunk")],
+        )
+        .unwrap();
+        let changed = points(
+            &doc,
+            "owner-a",
+            "scope-a",
+            [message("Different synthetic content for a chunk")],
+        )
+        .unwrap();
+        assert_ne!(a[0]["id"], b[0]["id"]);
+        assert_ne!(fingerprint(&a), fingerprint(&changed));
     }
 }
