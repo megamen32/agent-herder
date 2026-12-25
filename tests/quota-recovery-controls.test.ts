@@ -66,13 +66,13 @@ describe("quota recovery controls API client", () => {
     const url = new URL(path, "http://local.test");
     expect(url.pathname).toBe("/api/quota-recovery/waits");
     expect(Object.fromEntries(url.searchParams)).toEqual({ harness: session.harness, sessionId: session.id, cwd: session.cwd });
-    await expect(readQuotaWaitStatus(session)).resolves.toEqual({
+    await expect(readQuotaWaitStatus(session)).resolves.toEqual({ kind: "reported", partial: false, wait: {
       state: "waiting",
       reason: "Сброс квоты ожидается",
       resetAt: "2026-10-21T02:00:00.000Z",
       currentModel: "omniroute/test-provider/current",
       selectedModel: "omniroute/test-provider/next",
-    });
+    } });
   });
 
 
@@ -93,6 +93,7 @@ describe("quota recovery controls API client", () => {
     { available: true, waits: [], partial: true },
     { available: true, wait: null },
     { available: true, waits: "invalid" },
+    { available: true, reason: "not_ported", waits: [] },
     {},
   ])("incomplete or malformed evidence never renders confirmed empty (%j)", async body => {
     vi.stubGlobal("fetch", vi.fn(async () => jsonResponse(body)));
@@ -106,9 +107,38 @@ describe("quota recovery controls API client", () => {
     vi.stubGlobal("fetch", vi.fn(async () => jsonResponse({ available: true, wait: null, waits: [] })));
     expect(renderToStaticMarkup(statusLine(await readQuotaWaitStatus(session)))).toContain("Нет ожидающего восстановления");
   });
-  it("returns null only for an explicit empty queue response", async () => {
-    vi.stubGlobal("fetch", vi.fn(async () => jsonResponse({ waits: [] })));
-    await expect(readQuotaWaitStatus(session)).resolves.toBeNull();
+  it("renders loading and partial positive evidence without claiming an empty wait", async () => {
+    const loading = renderToStaticMarkup(statusLine({ kind: "loading" }));
+    expect(loading).toContain("Загружаем состояние ожидания");
+    expect(loading).not.toContain("Нет ожидающего восстановления");
+    vi.stubGlobal("fetch", vi.fn(async () => jsonResponse({ available: true, partial: true, waits: [] })));
+    const partialEmpty = renderToStaticMarkup(statusLine(await readQuotaWaitStatus(session)));
+    expect(partialEmpty).toContain("Состояние ожидания не подтверждено");
+    expect(partialEmpty).toContain("Получены неполные сведения");
+    expect(partialEmpty).not.toContain("Нет ожидающего восстановления");
+    vi.stubGlobal("fetch", vi.fn(async () => jsonResponse({ available: true, partial: true, waits: [{ state: "waiting", reason: "Synthetic evidence" }] })));
+    const markup = renderToStaticMarkup(statusLine(await readQuotaWaitStatus(session)));
+    expect(markup).toContain("Ожидает проверки квоты");
+    expect(markup).toContain("Получены неполные сведения");
+    expect(markup).not.toContain("Нет ожидающего восстановления");
+  });
+
+  it.each([
+    { available: true, waits: [null] },
+    { available: true, waits: [{ state: "" }] },
+    { available: true, waits: [{ state: "waiting" }, { state: "accepted" }] },
+    { available: true, wait: { state: "waiting" }, waits: [] },
+    { available: true, wait: { state: "waiting" }, waits: [{ state: "accepted" }] },
+    { available: "true", waits: [] },
+    null,
+  ])("inconsistent evidence is unknown (%j)", async body => {
+    vi.stubGlobal("fetch", vi.fn(async () => jsonResponse(body)));
+    await expect(readQuotaWaitStatus(session)).resolves.toEqual({ kind: "unknown" });
+  });
+
+  it("returns empty only for an explicit available empty queue response", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => jsonResponse({ available: true, waits: [] })));
+    await expect(readQuotaWaitStatus(session)).resolves.toEqual({ kind: "empty" });
   });
 
   it("aborts session A and ignores its late response after switching to session B", async () => {
@@ -132,7 +162,7 @@ describe("quota recovery controls API client", () => {
     const load = async (selected: QuotaRecoverySession) => {
       const request = gate.begin();
       const status = await readQuotaWaitStatus(selected, request.signal);
-      if (request.isCurrent()) visibleState = status?.state;
+      if (request.isCurrent()) visibleState = status.kind === "reported" ? status.wait.state : status.kind;
     };
 
     const requestA = load(sessionA);
@@ -174,5 +204,5 @@ it("writes both explicit mode flags without erasing unrelated options", async ()
 
 it("preserves the scheduled next attempt separately from the provider reset hint", async () => {
  vi.stubGlobal("fetch",vi.fn(async()=>jsonResponse({wait:{state:"waiting",resetAt:"2026-10-24T18:00:00Z",nextAttemptAt:"2026-10-23T01:00:00Z",reason:"Доступность квоты не подтверждена"}})));
- await expect(readQuotaWaitStatus(session)).resolves.toMatchObject({resetAt:"2026-10-24T18:00:00Z",nextAttemptAt:"2026-10-23T01:00:00Z"});
+ await expect(readQuotaWaitStatus(session)).resolves.toMatchObject({kind:"reported",wait:{resetAt:"2026-10-24T18:00:00Z",nextAttemptAt:"2026-10-23T01:00:00Z"}});
 });

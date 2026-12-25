@@ -107,24 +107,60 @@ export function quotaWaitStatusPath(session: QuotaRecoverySession): string {
   return `/api/quota-recovery/waits?${query.toString()}`;
 }
 
-export async function readQuotaWaitStatus(session: QuotaRecoverySession, signal?: AbortSignal): Promise<QuotaRecoveryWait | null> {
+/** Display evidence only: positive wait, confirmed empty, unsupported or unknown. */
+export type QuotaWaitStatus =
+  | { kind: "reported"; wait: QuotaRecoveryWait; partial: boolean }
+  | { kind: "empty" }
+  | { kind: "unavailable"; notPorted: boolean }
+  | { kind: "unknown"; partial?: boolean }
+  | { kind: "loading" }
+  | { kind: "error" };
+
+function record(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function projectWait(candidate: unknown): QuotaRecoveryWait | undefined {
+  if (!record(candidate) || typeof candidate.state !== "string" || !candidate.state.trim()) return undefined;
+  return {
+    state: candidate.state,
+    ...(typeof candidate.reason === "string" ? { reason: candidate.reason } : {}),
+    ...(typeof candidate.resetAt === "string" ? { resetAt: candidate.resetAt } : {}),
+    ...(typeof candidate.nextAttemptAt === "string" ? { nextAttemptAt: candidate.nextAttemptAt } : {}),
+    ...(typeof candidate.currentModel === "string" ? { currentModel: candidate.currentModel } : {}),
+    ...(typeof candidate.selectedModel === "string" ? { selectedModel: candidate.selectedModel } : {}),
+  };
+}
+
+/** A missing wait is not evidence that an unavailable or incomplete source is empty. */
+export function projectQuotaWaitStatus(body: unknown): QuotaWaitStatus {
+  const unknown = { kind: "unknown" } as const;
+  if (!record(body)) return unknown;
+  if (body.available === false) return { kind: "unavailable", notPorted: body.reason === "not_ported" };
+  if (body.reason === "not_ported") return unknown;
+  if ("available" in body && body.available !== true) return unknown;
+  // A completeness flag, when supplied, must be affirmative and well typed.
+  // The current Rust endpoint has no such flag; it explicitly says unavailable.
+  const partial = ("complete" in body && body.complete !== true) || ("partial" in body && body.partial !== false);
+  if ("waits" in body && (!Array.isArray(body.waits) || body.waits.length > 1)) return unknown;
+  const list = Array.isArray(body.waits) ? body.waits : undefined;
+  const direct = body.wait ?? undefined;
+  if (direct !== undefined && list?.length === 0) return unknown;
+  const candidate = direct ?? list?.[0] ?? (typeof body.state === "string" ? body : undefined);
+  if (candidate !== undefined) {
+    const wait = projectWait(candidate);
+    if (!wait) return unknown;
+    if (direct !== undefined && list?.length === 1 && JSON.stringify(projectWait(list[0])) !== JSON.stringify(wait)) return unknown;
+    return { kind: "reported", wait, partial };
+  }
+  if (body.available === true && !partial && list?.length === 0) return { kind: "empty" };
+  return partial ? { kind: "unknown", partial: true } : unknown;
+}
+
+export async function readQuotaWaitStatus(session: QuotaRecoverySession, signal?: AbortSignal): Promise<QuotaWaitStatus> {
   const response = await fetch(quotaWaitStatusPath(session), { headers: { accept: "application/json" }, cache: "no-store", signal });
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
-  const body = await response.json() as { wait?: unknown; waits?: unknown };
-  const candidate = body.wait ?? (Array.isArray(body.waits) ? body.waits[0] : undefined)
-    ?? (typeof (body as Record<string, unknown>).state === "string" ? body : undefined);
-  if (candidate === undefined || candidate === null) return null;
-  if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) throw new Error("Invalid quota wait response");
-  const wait = candidate as Record<string, unknown>;
-  if (typeof wait.state !== "string") throw new Error("Invalid quota wait state");
-  return {
-    state: wait.state,
-    ...(typeof wait.reason === "string" ? { reason: wait.reason } : {}),
-    ...(typeof wait.resetAt === "string" ? { resetAt: wait.resetAt } : {}),
-    ...(typeof wait.nextAttemptAt === "string" ? { nextAttemptAt: wait.nextAttemptAt } : {}),
-    ...(typeof wait.currentModel === "string" ? { currentModel: wait.currentModel } : {}),
-    ...(typeof wait.selectedModel === "string" ? { selectedModel: wait.selectedModel } : {}),
-  };
+  return projectQuotaWaitStatus(await response.json());
 }
 
 const UNKNOWN_QUOTA_HELP = "Если квоту проверить нельзя, включённый режим разрешает одну ограниченную попытку для каждой модели с интервалом между проверками. Подтверждённое исчерпание квоты откладывает попытку. Принятый или неизвестный результат отправки останавливает повторы до проверки квитанции.";
@@ -180,10 +216,16 @@ function describeTime(value: string): string {
   return Number.isNaN(date.getTime()) ? value : date.toLocaleString("ru-RU", { dateStyle: "medium", timeStyle: "short" });
 }
 
-export function statusLine(wait: QuotaRecoveryWait | null) {
-  if (!wait) return <p className="settings-help" role="status">Нет ожидающего восстановления по квоте.</p>;
+export function statusLine(status: QuotaWaitStatus) {
+  if (status.kind === "loading") return <p className="settings-help" role="status">Загружаем состояние ожидания…</p>;
+  if (status.kind === "error") return <p className="autopilot-error" role="alert">Не удалось прочитать состояние ожидания для этой сессии.</p>;
+  if (status.kind === "unavailable") return <p className="settings-help" role="status">Состояние ожидания недоступно.{status.notPorted && " Этот сервер пока не предоставляет сведения об ожидании квоты."}</p>;
+  if (status.kind === "unknown") return <p className="settings-help" role="status">Состояние ожидания не подтверждено.{status.partial && " Получены неполные сведения."}</p>;
+  if (status.kind === "empty") return <p className="settings-help" role="status">Нет ожидающего восстановления по квоте.</p>;
+  const { wait } = status;
   return <div className="quota-recovery-wait" role="status">
     <strong>{quotaWaitStateLabel(wait.state) ?? "Состояние ожидания обновлено"}</strong>
+    {status.partial && <p>Получены неполные сведения о состоянии ожидания.</p>}
     {wait.reason && <p>{wait.reason}</p>}
     {wait.nextAttemptAt && <p>Следующая проверка или попытка: {describeTime(wait.nextAttemptAt)}</p>}
     {wait.resetAt && <p>Ориентир сброса квоты: {describeTime(wait.resetAt)}. Это не подтверждение её восстановления.</p>}
@@ -202,12 +244,15 @@ export function QuotaRecoveryControls({ session }: { session?: QuotaRecoverySess
   const [globalSetting, setGlobalSetting] = React.useState<WaitForQuotaSettings>();
   const [harnessSettings, setHarnessSettings] = React.useState<Partial<Record<string, WaitForQuotaSettings>>>({});
   const [sessionSetting, setSessionSetting] = React.useState<WaitForQuotaSettings>();
-  const [waitStatus, setWaitStatus] = React.useState<QuotaRecoveryWait | null>(null);
-  const [statusError, setStatusError] = React.useState(false);
+  const sessionKey = session ? JSON.stringify([session.harness, session.id, session.cwd]) : "";
+  const [waitStatus, setWaitStatus] = React.useState<{ sessionKey: string; status: QuotaWaitStatus }>();
+  const visibleStatus: QuotaWaitStatus = waitStatus?.sessionKey === sessionKey ? waitStatus.status : { kind: "loading" };
   const [loading, setLoading] = React.useState(true);
-  const [statusLoading, setStatusLoading] = React.useState(false);
+  const statusLoading = visibleStatus.kind === "loading";
   const [saving, setSaving] = React.useState<string>();
   const [error, setError] = React.useState<string>();
+  const selectedStatusKey = React.useRef(sessionKey);
+  selectedStatusKey.current = sessionKey;
   const statusRequest = React.useRef<LatestQuotaStatusRequest | null>(null);
   if (statusRequest.current === null) statusRequest.current = new LatestQuotaStatusRequest();
 
@@ -233,21 +278,14 @@ export function QuotaRecoveryControls({ session }: { session?: QuotaRecoverySess
   }, [session?.harness, session?.id, session?.cwd]);
 
   const refreshStatus = React.useCallback(async () => {
-    if (!session) return;
+    if (!session || selectedStatusKey.current !== sessionKey) return;
     const request = statusRequest.current!.begin();
-    setStatusLoading(true);
-    setStatusError(false);
-    setWaitStatus(null);
+    setWaitStatus({ sessionKey, status: { kind: "loading" } });
     try {
       const result = await readQuotaWaitStatus(session, request.signal);
-      if (request.isCurrent()) setWaitStatus(result);
+      if (request.isCurrent()) setWaitStatus({ sessionKey, status: result });
     } catch {
-      if (request.isCurrent()) {
-        setWaitStatus(null);
-        setStatusError(true);
-      }
-    } finally {
-      if (request.isCurrent()) setStatusLoading(false);
+      if (request.isCurrent()) setWaitStatus({ sessionKey, status: { kind: "error" } });
     }
   }, [session?.harness, session?.id, session?.cwd]);
 
@@ -305,7 +343,7 @@ export function QuotaRecoveryControls({ session }: { session?: QuotaRecoverySess
       <div className="settings-save-row"><strong>Состояние ожидания</strong>
         <button type="button" className="quiet-button" disabled={statusLoading} onClick={() => void refreshStatus()}>{statusLoading ? "Обновляем…" : "Обновить"}</button>
       </div>
-      {statusError ? <p className="autopilot-error" role="alert">Не удалось прочитать состояние ожидания для этой сессии.</p> : statusLine(waitStatus)}
+      {statusLine(visibleStatus)}
     </fieldset>;
   }
 
