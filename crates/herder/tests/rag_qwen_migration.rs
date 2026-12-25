@@ -379,20 +379,17 @@ fn run(harness: &str, case: ReplyCase) {
         let mut stream = qdrant.accept().unwrap().0;
         let (line, _) = request(&mut stream);
         assert_eq!(line, format!("GET /collections/{COLLECTION} HTTP/1.1"));
-        respond(&mut stream, "404 Not Found", json!({}));
+        respond(&mut stream, "200 OK", json!({"status":"ok","result":{"config":{"params":{"vectors":{"size":DIMENSIONS,"distance":"Cosine"}}}}}));
+        drop(stream);
+        let mut stream = qdrant.accept().unwrap().0;
+        let (line, body) = request(&mut stream);
+        assert_eq!(line, format!("POST /collections/{COLLECTION}/points/count HTTP/1.1"));
+        assert_eq!(body["exact"], true);
+        respond(&mut stream, "200 OK", json!({"status":"ok","result":{"count":0}}));
         drop(stream);
         if invalid {
             return qdrant;
         }
-        let mut stream = qdrant.accept().unwrap().0;
-        let (line, body) = request(&mut stream);
-        assert_eq!(line, format!("PUT /collections/{COLLECTION} HTTP/1.1"));
-        assert_eq!(
-            body,
-            json!({"vectors":{"size":DIMENSIONS,"distance":"Cosine"}})
-        );
-        respond(&mut stream, "200 OK", json!({"status":"ok","result":true}));
-        drop(stream);
         let mut stream = qdrant.accept().unwrap().0;
         let (line, body) = request(&mut stream);
         assert_eq!(

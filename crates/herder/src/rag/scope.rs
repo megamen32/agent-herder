@@ -97,6 +97,17 @@ fn excluded(denied: &[PathBuf], file: &Path, project: &Path) -> bool {
         .any(|root| file.starts_with(root) || project.starts_with(root))
 }
 
+/// Activation state uses exactly the protected manifest's local-file boundary.
+pub(super) fn read_private_activation(path: &Path) -> Result<Vec<u8>, &'static str> {
+    let file = paths::private_manifest(path)?;
+    let mut bytes = Vec::new();
+    file.take(1_048_577).read_to_end(&mut bytes).map_err(|_| "RAG activation unavailable")?;
+    if bytes.len() > 1_048_576 {
+        return Err("RAG activation unavailable");
+    }
+    Ok(bytes)
+}
+
 impl IndexScope {
     pub fn configured() -> Result<Self, &'static str> {
         let path = env::var_os("AGENT_HERDER_RAG_SCOPE_FILE").ok_or("RAG scope required")?;

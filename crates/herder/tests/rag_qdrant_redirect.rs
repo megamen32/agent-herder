@@ -1,15 +1,19 @@
 use std::{
     io::{Read, Write},
     net::TcpListener,
+    os::unix::fs::PermissionsExt,
     thread,
 };
 
 #[tokio::test]
 async fn qdrant_redirect_is_not_treated_as_success() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let directory = tempfile::tempdir().unwrap();
+    let home = std::fs::canonicalize(std::env::var_os("HOME").unwrap()).unwrap();
+    let directory = tempfile::Builder::new().prefix("rag-redirect-synthetic-").tempdir_in(home).unwrap();
+    std::fs::set_permissions(directory.path(),std::fs::Permissions::from_mode(0o700)).unwrap();
     let state = directory.path().join("rag.json");
     std::fs::write(directory.path().join("rag.json.qwen1024-v1"), r#"{"qwen_activation":{"collection":"agent_herder_sessions_v1_qwen1024_v1","model":"qwen3-embedding-fast-1024-v1","dimensions":1024,"verified":true}}"#).unwrap();
+    std::fs::set_permissions(directory.path().join("rag.json.qwen1024-v1"),std::fs::Permissions::from_mode(0o600)).unwrap();
     unsafe {
         std::env::set_var("AGENT_HERDER_RAG_STATE", state);
         std::env::set_var(

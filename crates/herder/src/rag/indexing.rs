@@ -123,22 +123,19 @@ impl VectorIndex {
             .send()
             .await
             .map_err(|_| "Qdrant unavailable")?;
-        let absent = collection.status() == reqwest::StatusCode::NOT_FOUND;
-        if !absent {
-            if collection.status() != reqwest::StatusCode::OK {
-                return Err("collection unavailable");
-            }
-            let info = collection
-                .json::<Value>()
-                .await
-                .map_err(|_| "invalid collection")?;
-            if !collection_contract::collection_compatible(200, &info) {
-                return Err("incompatible collection");
-            }
-            // No destructive replacement or blind restart: even a partially
-            // written source (including unscoped old points) needs reconciliation.
-            self.require_source_count(doc, None, 0).await?;
+        if collection.status() != reqwest::StatusCode::OK {
+            return Err("collection unavailable");
         }
+        let info = collection
+            .json::<Value>()
+            .await
+            .map_err(|_| "invalid collection")?;
+        if !collection_contract::collection_compatible(200, &info) {
+            return Err("incompatible collection");
+        }
+        // No collection creation, destructive replacement or blind restart:
+        // the owner must provision the verified collection before activation.
+        self.require_source_count(doc, None, 0).await?;
         // Validate ALL embedding batches before any mutation. A mismatched or
         // missing model in a later batch must not partially index this source.
         for batch in rows.chunks_mut(16) {
@@ -161,25 +158,6 @@ impl VectorIndex {
         // is lost before the target shows points. The operator must reconcile it.
         let attempt =
             index_receipt::Attempt::begin(permit.receipts(), &attempt_scope, &fingerprint, count)?;
-        if absent {
-            let response = self
-                .qdrant(self.qdrant_client.put(&self.collection))
-                .json(&json!({"vectors":{"size":DIMENSIONS,"distance":"Cosine"}}))
-                .send()
-                .await
-                .map_err(|_| "collection creation outcome unknown; reconciliation required")?;
-            let status = response.status().as_u16();
-            let body = response
-                .json::<Value>()
-                .await
-                .map_err(|_| "collection creation outcome unknown; reconciliation required")?;
-            if !index_receipt::write_status(status)
-                || body["status"] != "ok"
-                || body["result"] != true
-            {
-                return Err("collection creation outcome unknown; reconciliation required");
-            }
-        }
         self.require_source_count(doc, None, 0).await?;
         for batch in rows.chunks(16) {
             active(permit, doc.harness)?;

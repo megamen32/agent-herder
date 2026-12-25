@@ -39,6 +39,8 @@ fn scoped_filter(
         json!({"key":"owner_scope","match":{"value":owner_scope}}),
         json!({"key":"harness","match":{"value":harness}}),
         json!({"key":"session_id","match":{"any":ids}}),
+        json!({"key":"embedding_model","match":{"value":rag::MODEL}}),
+        json!({"key":"embedding_dimensions","match":{"value":rag::DIMENSIONS}}),
     ];
     if let Some(project) = project {
         must.push(json!({"key":"project","match":{"value":project}}));
@@ -51,7 +53,8 @@ fn scoped_filter(
 
 fn matching_owner(hits: Vec<rag::Hit>, owner_scope: &str) -> Vec<rag::Hit> {
     hits.into_iter()
-        .filter(|hit| hit.payload["owner_scope"].as_str() == Some(owner_scope))
+        .filter(|hit| hit.payload["owner_scope"].as_str() == Some(owner_scope)
+            && rag::payload_matches_embedding(&hit.payload))
         .collect()
 }
 
@@ -162,7 +165,8 @@ impl Stages {
             let Some(reference) = allowed.get(id.as_str()) else {
                 continue;
             };
-            if row["harness"] != harness || seen.contains(&id) || !verify(&id, &mut row) {
+            if row["harness"] != harness || !rag::payload_matches_embedding(&row)
+                || seen.contains(&id) || !verify(&id, &mut row) {
                 continue;
             }
             seen.insert(id);
@@ -271,13 +275,19 @@ mod tests {
                 json!({"key":"owner_scope","match":{"value":"owner-a"}}),
                 json!({"key":"harness","match":{"value":"fixture"}}),
                 json!({"key":"session_id","match":{"any":["native"]}}),
+                json!({"key":"embedding_model","match":{"value":"qwen3-embedding-fast-1024-v1"}}),
+                json!({"key":"embedding_dimensions","match":{"value":1024}}),
                 json!({"key":"project","match":{"value":"project"}}),
                 json!({"key":"timestamp_ms","range":{"gte":10,"lt":20}}),
             ]
         );
         let hits = [
-            json!({"owner_scope":"owner-a"}),
-            json!({"owner_scope":"owner-b"}),
+            json!({"owner_scope":"owner-a","embedding_model":"qwen3-embedding-fast-1024-v1","embedding_dimensions":1024}),
+            json!({"owner_scope":"owner-b","embedding_model":"qwen3-embedding-fast-1024-v1","embedding_dimensions":1024}),
+            json!({"owner_scope":"owner-a","embedding_model":"different-1024","embedding_dimensions":1024}),
+            json!({"owner_scope":"owner-a","embedding_dimensions":1024}),
+            json!({"owner_scope":"owner-a","embedding_model":"qwen3-embedding-fast-1024-v1"}),
+            json!({"owner_scope":"owner-a","embedding_model":"qwen3-embedding-fast-1024-v1","embedding_dimensions":3840}),
             json!({}),
         ]
         .into_iter()
@@ -303,10 +313,13 @@ mod tests {
         .combine(&mut exact, allowed.clone(), "codex", 1, 2, |_, _| true);
         assert_eq!(exact["semantic"], "unavailable");
         assert_eq!(exact["hits"], base["hits"]);
-        let hits = ["revoked", "local", "local"].map(|id| rag::Hit {
-            score: 0.9,
-            payload: json!({"harness":"codex","session_id":id,"text":"chunk"}),
-        });
+        let hits = [
+            json!({"harness":"codex","session_id":"local","text":"wrong model","embedding_model":"different-1024","embedding_dimensions":1024}),
+            json!({"harness":"codex","session_id":"local","text":"missing model","embedding_dimensions":1024}),
+            json!({"harness":"codex","session_id":"revoked","text":"chunk","embedding_model":"qwen3-embedding-fast-1024-v1","embedding_dimensions":1024}),
+            json!({"harness":"codex","session_id":"local","text":"chunk","embedding_model":"qwen3-embedding-fast-1024-v1","embedding_dimensions":1024}),
+            json!({"harness":"codex","session_id":"local","text":"chunk","embedding_model":"qwen3-embedding-fast-1024-v1","embedding_dimensions":1024}),
+        ].map(|payload|rag::Hit {score:0.9,payload});
         let mut semantic = base;
         Stages {
             mode: SearchMode::Semantic,
@@ -317,6 +330,7 @@ mod tests {
         assert_eq!(semantic["results"].as_array().unwrap().len(), 1);
         assert_eq!(semantic["results"][0]["session_id"], "local");
         assert_eq!(semantic["results"][0]["source"], "semantic");
+        assert_eq!(semantic["results"][0]["text"], "chunk");
     }
 
     #[test]

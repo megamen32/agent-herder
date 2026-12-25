@@ -7,8 +7,8 @@ use std::{env, fs, path::PathBuf, time::Duration};
 /// The TS backend allows three minutes for an embedding request.
 pub const SEARCH_TIMEOUT: Duration = Duration::from_secs(180);
 pub const COLLECTION: &str = "agent_herder_sessions_v1_qwen1024_v1";
-const MODEL: &str = "qwen3-embedding-fast-1024-v1";
-const DIMENSIONS: usize = 1024;
+pub const MODEL: &str = "qwen3-embedding-fast-1024-v1";
+pub const DIMENSIONS: usize = 1024;
 
 fn path(variable: &str, default: &str) -> PathBuf {
     env::var_os(variable)
@@ -30,14 +30,21 @@ fn read_json_state(bytes: &[u8]) -> Value {
     serde_json::from_slice(bytes).unwrap_or(Value::Null)
 }
 fn settings_for_path(legacy: &std::path::Path) -> Value {
-    match fs::read(qwen_state_path(legacy)) {
-        Ok(bytes) => read_json_state(&bytes),
+    let versioned = qwen_state_path(legacy);
+    match fs::symlink_metadata(&versioned) {
+        Ok(_) => scope::read_private_activation(&versioned)
+            .map(|bytes| read_json_state(&bytes))
+            .unwrap_or(Value::Null),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => fs::read(legacy)
             .ok()
             .map(|bytes| legacy_options_only(&read_json_state(&bytes)))
             .unwrap_or(Value::Null),
         Err(_) => Value::Null,
     }
+}
+pub fn payload_matches_embedding(payload: &Value) -> bool {
+    payload["embedding_model"] == MODEL
+        && payload["embedding_dimensions"].as_u64() == Some(DIMENSIONS as u64)
 }
 pub fn migration_active(state: &Value) -> bool {
     collection_contract::activated(state)
@@ -286,6 +293,9 @@ impl VectorIndex {
             .await?
             .pop()
             .ok_or("empty embedding")?;
+        if !migration_active(&settings()) {
+            return Err("Qwen migration not activated".into());
+        }
         let response = self.qdrant(self.qdrant_client.post(format!("{}/points/search",self.collection)))
             .json(&json!({"vector":vector,"filter":{"must":must},"with_payload":true,"limit":(limit*10).min(100)}))
             .send().await.map_err(|e|failure("Qdrant search",e))?;
