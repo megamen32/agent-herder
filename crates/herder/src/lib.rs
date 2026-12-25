@@ -78,6 +78,7 @@ pub mod adapters {
     pub mod deepseek;
     pub mod external_registry;
     pub mod legacy_launcher;
+    pub(crate) mod limit_resets;
     pub mod caller_meta;
     pub mod unfinished;
     pub mod zai;
@@ -157,6 +158,7 @@ pub mod application {
     pub mod launcher_observation;
     pub mod launcher_plan;
     pub mod launcher_quota;
+    pub mod limit_resets;
     pub mod launcher_read;
     pub mod launcher_registry;
     pub mod launcher_settings;

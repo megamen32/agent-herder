@@ -3,7 +3,7 @@
 
 mod channels;
 pub mod inventory;
-mod login;
+pub(crate) mod login;
 pub(super) mod native;
 mod web;
 pub(crate) use web::web_dirs;
