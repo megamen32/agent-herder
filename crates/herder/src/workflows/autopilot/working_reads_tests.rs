@@ -1,4 +1,4 @@
-//! Several runs side by side: one minute tick reads every chat the autopilot works through, and at most one other.
+//! Several chats in one minute tick: every chat the autopilot works through first, then the others.
 use super::*;
 use crate::adapters::cdp::CdpTargetIdentity;
 use crate::application::browser_chat_parent::BrowserMcp;
@@ -87,15 +87,27 @@ fn autopilot_working_reads_every_run_is_read_every_minute() {
         let claims = tick(&store, &browser, start + minute * 60_000, &["b", "d", "e"]);
         let of = |chat: &str| claims.iter().filter(|claim| *claim == chat).count();
         assert_eq!((of("b"), of("d"), of("e")), (1, 1, 1), "minute {minute}: {claims:?}");
-        assert!(claims.len() <= 4, "at most one idle chat in a tick: {claims:?}");
+        assert!(claims.len() <= PER_TICK, "a tick stays bounded: {claims:?}");
     }
 }
 
+/// Live 25.12: `/autopilot` sent in a chat herder had already read once waited behind the other idle chats, one
+/// of them per five minutes while runs were open, and the chat's tab was closed before its turn came.
 #[test]
-fn autopilot_working_reads_a_tick_without_runs_reads_one_chat() {
+fn autopilot_working_reads_a_command_in_a_known_chat_is_seen_within_minutes_beside_open_runs() {
     let (store, browser) = (all_read_at(0), Arc::new(Browser::default()));
-    assert_eq!(tick(&store, &browser, 1_000_000, &[]).len(), 1);
-    assert_eq!(tick(&store, &browser, 1_060_000, &[]).len(), 1);
+    let mut seen = std::collections::BTreeSet::new();
+    for minute in 0..2 {
+        seen.extend(tick(&store, &browser, 1_000_000 + minute * 60_000, &["b", "d"]));
+    }
+    assert_eq!(seen.into_iter().collect::<Vec<_>>(), ids(&CHATS), "every open chat was read in two minutes");
+}
+
+#[test]
+fn autopilot_working_reads_a_tick_without_runs_reads_the_idle_chats_once_per_interval() {
+    let (store, browser) = (all_read_at(0), Arc::new(Browser::default()));
+    assert_eq!(tick(&store, &browser, 1_000_000, &[]).len(), PER_TICK);
+    assert_eq!(tick(&store, &browser, 1_060_000, &[]), ids(&["f"]), "the chats read a minute ago wait their interval");
 }
 
 #[test]
@@ -108,7 +120,7 @@ fn autopilot_working_reads_a_rate_limit_ends_the_tick() {
 #[test]
 fn autopilot_working_reads_next_table() {
     let state = Pace { last_read_ms: BTreeMap::from([("a".into(), 10), ("b".into(), 5), ("c".into(), 99_000)]), ..Pace::default() };
-    let listed = ids(&["a", "b", "c", "d"]);
+    let listed = ids(&["a", "b", "c"]);
     let now = 100_000;
     let cases: Vec<(&str, &[&str], &[&str], usize, u64, Option<&str>)> = vec![
         ("the first read is not ours", &["a", "b"], &[], 0, now, None),
@@ -117,11 +129,25 @@ fn autopilot_working_reads_next_table() {
         ("read a second ago", &["c"], &["d"], 1, now, None),
         ("no run", &[], &["d"], 1, now, None),
         ("a run without a tab", &["x"], &["d"], 1, now, None),
+        ("a run goes before a staler idle chat", &["a"], &["d"], 1, now, Some("a")),
         ("enough for one tick", &["a", "b"], &["d"], PER_TICK, now, None),
         ("the budget is over", &["a", "b"], &["d"], 1, now - BUDGET_MS, None),
     ];
     for (name, active, touched, read, started, expected) in cases {
         assert_eq!(next(&listed, &state, now, &ids(active), &ids(touched), read, started).as_deref(), expected, "{name}");
+    }
+    // Idle chats follow the runs, the stalest first, each at its own longer interval; a chat whose every read
+    // failed is not tried a second time in the tick.
+    let later = 400_000;
+    let idle: Vec<(&str, &[&str], Pace, Option<&str>)> = vec![
+        ("the stalest idle chat", &[], state.clone(), Some("b")),
+        ("then the next", &["b"], state.clone(), Some("a")),
+        ("a dead chat waits for another tick", &["a", "b", "c"], Pace { last_failed_ms: BTreeMap::from([("dead".into(), 1)]), ..state }, None),
+    ];
+    let listed = ids(&["a", "b", "c", "dead"]);
+    for (name, touched, state, expected) in idle {
+        let listed: Vec<String> = listed.iter().filter(|chat| *chat != "dead" || !state.last_failed_ms.is_empty()).cloned().collect();
+        assert_eq!(next(&listed, &state, later, &[], &ids(touched), 1, later).as_deref(), expected, "{name}");
     }
 }
 

@@ -171,7 +171,6 @@
 
 - [ ] `docs/rust-quota.md`: уточнить гарантию частичной инвентаризации OpenCodex (`inventory_too_large` без `inventory_partial`).
 - [ ] OpenCodex остаётся `stale` из-за `hub_relay_credential_unavailable` (herder не получает relay-доступ); неактуально, пока лимиты opencodex недоступны.
-- [ ] Автопилот: роли аккаунта (`session:…` у summarizer и leader) не переводятся в id чатов в `tick_edge.rs` (у `WorkflowApplication` нет доступа к `SessionRegistry`), поэтому защита «чат — служебная роль» неактивна; сейчас это видно предупреждением `role session(s) not resolved` в каждом ответе тика. Нужно передать путь к хранилищу сессий в `WorkflowApplication` и подставить `resolve` вместо `[None, None]`.
 
 # ZCode AHAP: остатки PR-F (Writer в бинаре `herder_zcode_ahap`)
 
@@ -236,7 +235,6 @@ TS-адаптер `ZcodeAdapter` и раннер `src/ahap-zcode-runner.ts` уд
 - [ ] `renameSession` есть в интерфейсе `HarnessAdapter` (`src/types/common.ts`), но в классе `ZcodeAdapter` не реализован. Для ZCode в AHAP его нет.
 - [ ] Rust уже отдаёт сверх TS: `cancelTurn`, `getMessageAdmission`, `listActiveSessions`, `getPermissionState`, `respondPermission`, `setPermissions`, `subscribeEvents`, `pollEvents`. Из перечня выше они не нужны.
 - [x] Паритет по объявленному TS-раннеру (`crates/herder/tests/zcode_ts_parity.rs`): режимы доставки `queue, sync, steer`, `quotaWait`, ответы `-32602` на неверную форму отправки и создания. Закрыто в #1000. `quotaWait` вживую не проверен.
-- [ ] Предел размера кадра (`MAX_FRAME_BYTES` в TS) в Rust-раннере не перенесён.
 - [ ] `deliver_message` теряет причину доказанного отказа (`safe_refusal_reason` пропускает только список известных строк); для создания причина уже видна (#997).
 - [ ] Общий AHAP-клиент превращает принятый, но упавший ход (`TurnFailed`) в неизвестный исход: признак приёма и причина теряются.
 - [ ] `AHAP_ZCODE_TRANSPORT=custom-stdio` в Rust не портирован (`ahap_config.rs` отвергает); TS поддерживал его через `AHAP_ZCODE_SERVER_NODE/ENTRY`. Проверить, что прод на `official-server`.
@@ -248,9 +246,6 @@ TS-адаптер `ZcodeAdapter` и раннер `src/ahap-zcode-runner.ts` уд
 - «Страница спокойна» (`page/network.rs::calm`) смотрит на текст в поле ввода, но не на выбранный файл без текста:
   перезагрузка вкладки его сбросит. Проверки вложений уже есть в `chatgpt/foreign-draft.js` (CodeRabbit к #1037).
 - Если сокет страницы назвал конец хода (`turn_complete`), а поток оборван посередине, herder считает ход законченным и не перечитывает страницу (`stuck_turn::settle` смотрит только `running` и `ended_guess`). Для запроса, упавшего целиком, это уже закрыто пометкой `uncertain`.
-
-# Автопилот: команда в чате, который herder уже читал (2026-12-24)
-- Чаты без автопилота читаются по одному в минуту, самый давно читанный первым (рабочие чаты все каждую минуту). Новый чат идёт вне очереди, а `/autopilot`, написанный в старом чате среди 18 открытых, ждёт до 18 минут. Чтение берёт только загруженное страницей, поэтому можно читать несколько чатов за обход (`pace::READ_GAP_MS`) или замечать сам ход по событиям страницы.
 
 # Каналы обновления (2026-12-24)
 - `scripts/install.sh` написан на shell, хотя новый код по правилу 1 пишется на Rust: первую установку запускают там, где бинарника ещё нет. Обновление, смену канала и откат уже установленной версии можно перенести в Rust, оставив в shell только скачивание и проверку.
