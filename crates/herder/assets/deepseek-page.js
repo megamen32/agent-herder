@@ -32,10 +32,10 @@
     // Any request of the page that is answered with the stream of a message: a question, another try, a stream taken up again.
     if (!/^\/api\/v0\/chat\/(completion|regenerate|edit_message|continue|resume_stream)$/.test(path)) return;
     const turn = { n: ++state.turn, prompt: request.prompt ?? null, parent: request.parent_message_id ?? null, text: "", status: 0, open: true, stopped: false, at: Date.now() };
-    chatOf(id).turns.push(turn);
+    chatOf(id).turns.push(turn); if (state.tools) state.tools.chat ??= id;
     const hear = () => { try { turn.text = xhr.responseText ?? ""; turn.at = Date.now(); } catch { /* not text */ } };
     xhr.addEventListener("progress", hear);
-    xhr.addEventListener("loadend", () => { if (xhr.status) hear(); turn.status = xhr.status; turn.open = false; });
+    xhr.addEventListener("loadend", () => { if (xhr.status) hear(); turn.status = xhr.status; turn.open = false; void toolStep(id); });
   };
   if (!state.hooked) {
     state.hooked = true;
@@ -79,11 +79,29 @@
     const fiber = element[Object.keys(element).find(key => key.startsWith("__reactFiber$"))], role = answer ? "assistant" : "user";
     return { id: `${role}-${fiber?.return?.memoizedProps?.messageId ?? index + 1}`, role, text: copy.textContent.trim() };
   }).filter(row => row.text);
+  /** One round of the tools: the BezHands bridge, a userscript of this browser, puts a button on a call it finds in an
+   *  answer. A press runs the call; the bridge writes the result into the box and sends it, which starts the next answer.
+   *  Runs only in a chat that herder's own message gave the tools, until an answer has no call. */
+  const toolStep = async id => {
+    const tools = state.tools;
+    if (!tools || tools.chat !== id) return;
+    const over = () => { if (state.tools === tools) state.tools = null; };
+    const button = () => [...document.querySelectorAll(".ds-message")].at(-1)?.querySelector(".ds-markdown .mcp-inline-play");
+    if (openChat() !== id || chatOf(id).turns.at(-1)?.stopped || tools.left-- <= 0 || !await until(button, 5_000) || state.tools !== tools) return over();
+    const turn = state.turn;
+    button().click();
+    // The bridge sends with the Enter key, which a site may not take: then the result still stands in the box.
+    const written = () => composer()?.box.value.startsWith("[MCP ");
+    if (!await until(() => state.turn > turn || written() || state.tools !== tools, 120_000) || state.tools !== tools) return over();
+    if (await until(() => state.turn > turn || state.tools !== tools, 6_000)) return;
+    if (written() && enabled(composer().button)) composer().button.click();
+    if (!await until(() => state.turn > turn, 10_000)) over();
+  };
   const snapshot = async () => {
     const id = openChat(), chat = id ? chatOf(id) : null, base = { origin: location.origin, path: location.pathname, now: Date.now() };
     if (!chat) return base;
     if (!chat.known && !chat.history) { try { const data = await cached(id); if (data) chat.history ??= historyOf(data, false); } catch { /* no cache */ } }
-    return { ...base, ...chat, drawn: chat.known || chat.history ? null : drawn() };
+    return { ...base, ...chat, tools: state.tools?.chat === id, drawn: chat.known || chat.history ? null : drawn() };
   };
 
   globalThis.__herderDeepSeek = {
@@ -98,18 +116,22 @@
       state.text = text; put(found.box, text);
       return "ready";
     },
-    async click() {
+    /** `rounds`: how many calls the model may make before it must answer; 0 gives it no tools. */
+    async click(rounds) {
       const text = state.text; state.text = null;
       if (typeof text !== "string") return false;
       const ready = await until(() => { const found = composer(); return found?.box.value === text && enabled(found.button); }, 5_000);
       if (!ready) { const box = composer()?.box; if (box?.value === text) put(box, state.draft); return false; }
+      state.tools = rounds > 0 ? { chat: null, left: rounds } : null; // the chat is known when the page sends
       composer().button.click();
       if (state.draft && await until(() => composer()?.box.value === "", 5_000)) put(composer().box, state.draft);
       return true;
     },
     /** The send button is the stop button while an answer runs; only then may this be called. */
     stop() {
-      const found = composer(), turn = chatOf(openChat()).turns.at(-1);
+      const found = composer(), turn = chatOf(openChat()).turns.at(-1), tools = state.tools;
+      state.tools = null;
+      if (tools && !turn?.open) return true; // between two answers there is only the next call to stop
       if (!found || !turn?.open) return false;
       turn.stopped = true; found.button.click();
       return true;

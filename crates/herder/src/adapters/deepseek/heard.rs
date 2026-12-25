@@ -24,6 +24,9 @@ pub(super) struct Heard {
     history: Option<History>,
     #[serde(default)]
     turns: Vec<Turn>,
+    /// The model works with tools: another answer follows this one.
+    #[serde(default)]
+    tools: bool,
     /// Read off the screen, when neither the page's requests nor its cache tell the chat.
     #[serde(default)]
     drawn: Option<Vec<Message>>,
@@ -152,7 +155,7 @@ impl Heard {
     }
     /// Does an answer run? `None`: nothing was heard of the chat, and what is drawn does not tell.
     pub fn busy(&self, chat: &Chat) -> Option<bool> {
-        if self.turns.iter().any(|turn| turn.open) {
+        if self.tools || self.turns.iter().any(|turn| turn.open) {
             return Some(true);
         }
         let waits = !chat.stopped && self.now.saturating_sub(chat.at) < CUT_MS;
@@ -324,6 +327,7 @@ mod tests {
         ] {
             let heard = heard(now, json!([turn]));
             assert_eq!(heard.busy(&heard.chat()), expected, "{now} {turn}");
+            assert_eq!(Heard { tools: true, ..heard.clone() }.busy(&heard.chat()), Some(true));
         }
     }
 

@@ -74,6 +74,17 @@ def run(stack, bins, root):
     refused, _ = owner_task(rpc, "session_create", {"instance_ref": INSTANCE, "request_key": "over", "prompt": "Лишний вопрос."})
     check("browser_site_refused" in json.dumps(refused), f"the site's own refusal is named: {refused}")
     world.flag("refuse", on=False)
+
+    # A call in an answer is run only when the message gave the model the tools.
+    mutate(rpc, "session_create", {"instance_ref": INSTANCE, "request_key": "quote", "prompt": "Процитируй вызов."})
+    helper = mutate(rpc, "session_create", {"instance_ref": INSTANCE, "request_key": "tools",
+                                            "prompt": "@mcp Какие есть серверы?"})["create"]["session_ref"]
+    exact(wait_for(lambda: status(rpc, helper) == "idle", 40), True, "the chat with tools ends")
+    rows = texts(rpc, helper)
+    check(rows[0].startswith("@mcp") and rows[0].endswith("Какие есть серверы?"), f"the task is asked: {rows}")
+    exact([rows[2][:26], rows[3]], ["[MCP Result: hub/discover]", "Нашёл: server-100."], "the call's result is answered")
+    exact(len(world.rows("call")), 1, "one call is made, the quoted one is not")
+
     # A runner that knows nothing of the chat reads it from the page again.
     rpc.close()
     again = RpcProcess(bins["herder_native_stdio"], profile, env)

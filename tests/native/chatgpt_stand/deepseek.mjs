@@ -7,7 +7,10 @@ export const HOST = "chat.deepseek.com";
 export const ACCOUNT = '{"value":"fixture-user","__version":"0"}';
 const chats = new Map(); // id -> messages as the site's history has them
 
+const CALL = '```mcp\n{"target":"hub","tool":"discover","args":{"query":"shell"}}\n```';
 function reply(text) {
+  if (text.startsWith("[MCP Result: hub/discover]")) return "Нашёл: server-100.";
+  if (text.startsWith("@mcp") || text.includes("Процитируй")) return CALL;
   if (text.includes("Оцени")) return '```json\n{"score":5,"why":"Смысл ясен."}\n```';
   return "Ответ: " + text.slice(0, 40);
 }
@@ -46,6 +49,7 @@ function pageMain(account) {
     db.transaction("history-message", "readwrite").objectStore("history-message").put({ key: id, data }, id); db.close();
   };
   box.oninput = draw;
+  box.onkeydown = event => { if (event.key === "Enter" && !event.shiftKey && !running) send.onclick(); };
   send.onclick = async () => {
     if (running) return running.abort();
     if (send.classList.contains("ds-button--disabled")) return;
@@ -58,7 +62,7 @@ function pageMain(account) {
     const parent = rows.at(-1)?.message_id ?? null;
     const ask = { message_id: (parent ?? 0) + 1, role: "USER", fragments: [{ type: "REQUEST", content: prompt }] }, answer = { message_id: ask.message_id + 1, role: "ASSISTANT", fragments: [{ type: "RESPONSE", content: "" }] };
     rows.push(ask, answer); const sending = request("POST", "/api/v0/chat/completion", { chat_session_id: id, parent_message_id: parent, model_type: "default", prompt, ref_file_ids: [], thinking_enabled: true, search_enabled: false }, text => {
-      answer.fragments[0].content = text.split("\n").filter(line => line.startsWith("data: ")).map(line => JSON.parse(line.slice(6))).filter(data => typeof data.v === "string" && !/status/.test(data.p ?? "")).map(data => data.v).join(""); draw();
+      answer.fragments[0].content = text.split("\n").filter(line => line.startsWith("data: ")).map(line => JSON.parse(line.slice(6))).filter(data => !/status/.test(data.p ?? "")).map(data => typeof data.v === "string" ? data.v : data.p === "response/fragments" ? data.v[0].content : "").join(""); draw();
     });
     draw(); try { await sending; } catch { /* stopped or cut */ } running = null; draw();
   };
@@ -67,18 +71,37 @@ function pageMain(account) {
   });
   draw();
 }
+// What the BezHands bridge (public/mcp-bridge.user.js) does on this page: a button on every call it finds; a press runs
+// the call, writes the result into the box and presses Enter.
+function bridgeMain() {
+  const seen = new WeakSet(), box = document.querySelector("textarea");
+  setInterval(() => document.querySelectorAll(".md-code-block").forEach(block => {
+    let call; try { call = JSON.parse(block.querySelector("pre").textContent); } catch { return; }
+    if (seen.has(block) || !call.target || !call.tool) return;
+    seen.add(block);
+    const button = document.createElement("button"); button.className = "mcp-inline-play"; button.textContent = "▶";
+    button.onclick = async () => {
+      await fetch("/bridge-call", { method: "POST", body: JSON.stringify(call) });
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(box, `[MCP Result: ${call.target}/${call.tool}]\n{"targets":["server-100"]}`);
+      box.dispatchEvent(new Event("input", { bubbles: true }));
+      setTimeout(() => box.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })), 300);
+    };
+    block.append(button);
+  }), 200);
+}
 const render = () => `<!doctype html><meta charset="utf-8"><title>DeepSeek - В неизвестность</title>
   <nav>${[...chats.keys()].map(id => `<a href="/a/chat/s/${id}">Чат</a>`).join("")}</nav><main></main>
   <div class="_77cefa5"><div><textarea placeholder="Сообщение для DeepSeek" rows="2" name="search"></textarea></div>
   <div><div tabindex="0" aria-pressed="false" class="ds-toggle-button">Глубокое мышление</div>
   <div role="button" class="ds-button ds-button--icon">+</div><input type="file" multiple style="display:none"><div role="button" id="send" class="ds-button ds-button--primary ds-button--circle">^</div></div></div>
   <div id="mcp-toolbar"><input type="text" value="https://mcp.bezrabotnyi.com" hidden><button class="mcp-btn">MCP All</button><button class="mcp-btn">MCP Tools</button></div>
-  <script>(${pageMain})(${JSON.stringify(ACCOUNT)})</script>`;
+  <script>(${pageMain})(${JSON.stringify(ACCOUNT)});(${bridgeMain})()</script>`;
 
 export async function serve(q, s, { flag, log }) {
   const url = new URL(q.url, `https://${HOST}`), p = url.pathname;
   const json = body => s.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" }).end(JSON.stringify(body));
   if (q.method === "GET" && (p === "/" || p.startsWith("/a/chat/s/"))) { log("document", { p }); return s.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" }).end(render()); }
+  if (p === "/bridge-call") { const chunks = []; for await (const chunk of q) chunks.push(chunk); log("call", JSON.parse(Buffer.concat(chunks))); return json({}); }
   if (p === "/favicon.ico") return s.writeHead(204).end();
   if (p === "/api/v0/chat_session/create") { const id = randomUUID(); chats.set(id, []); return json(envelope({ chat_session: { id } })); }
   if (p === "/api/v0/chat/history_messages") {

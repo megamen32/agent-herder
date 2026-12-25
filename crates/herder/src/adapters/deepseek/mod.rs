@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use tokio::time::{Duration, sleep};
 
 mod heard;
+mod tools;
 
 use heard::Heard;
 
@@ -83,6 +84,10 @@ impl Snapshot {
     }
     fn last_user(&self) -> Option<&Message> {
         self.messages.iter().rev().find(|m| m.role == Role::User)
+    }
+    /// The last message somebody asked: the results of tools are user messages of the site too.
+    fn last_asked(&self) -> Option<&Message> {
+        self.messages.iter().rev().find(|m| m.role == Role::User && !tools::is_result(&m.text))
     }
     fn chat(&self) -> Option<&str> {
         self.path.strip_prefix("/a/chat/s/").filter(|id| valid_id(id))
@@ -355,7 +360,7 @@ impl DeepSeekReader {
             return Ok(false);
         }
         let now = self.snapshot().await?;
-        if now.busy != Some(true) || now.last_user().is_none_or(|asked| asked.id != input) {
+        if now.busy != Some(true) || now.last_asked().is_none_or(|asked| asked.id != input) {
             return Ok(false);
         }
         if self.cdp.evaluate(&operation("stop()")).await.map_err(DeepSeekReadError::Cdp)?.as_bool() != Some(true) {
@@ -374,6 +379,7 @@ impl DeepSeekReader {
         remote: Option<&str>,
         text: &str,
     ) -> Result<(String, String), BrowserSubmitError> {
+        let (text, rounds) = (&*tools::with_instructions(text), tools::rounds(text));
         if text.trim().is_empty() || !crate::domain::attachment::browser_message_fits(text) {
             return Err(BrowserSubmitError::BeforeSend);
         }
@@ -390,7 +396,7 @@ impl DeepSeekReader {
             None => return Err(BrowserSubmitError::BeforeSend),
         };
         self.fill(text).await?;
-        let clicked = self.cdp.site("click", Value::Null, || operation("click()")).await.map_err(|_| BrowserSubmitError::Unknown)?;
+        let clicked = self.cdp.site("click", Value::Null, || operation(&format!("click({rounds})"))).await.map_err(|_| BrowserSubmitError::Unknown)?;
         if clicked.as_bool() != Some(true) {
             return Err(BrowserSubmitError::Refused(Refusal::Click));
         }
