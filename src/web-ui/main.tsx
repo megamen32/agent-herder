@@ -21,7 +21,7 @@ import { FallbackModelsSettings } from "./fallback-models-controls.js";
 import { SettingsScreen } from "./settings/settings-screen.js";
 import { SessionMetadata, AppErrorBoundary, hasModelSource, detailsHostId, nextListSettings } from "./session-metadata.js";
 import { ServiceTierControl, ServiceTierPanel, useServiceTierControl } from "./service-tier-control.js";
-import { AutopilotGoalPanel, UnfinishedGoalLink, parseComposerGoal } from "./autopilot-goal-panel.js";
+import { AutopilotGoalPanel, UnfinishedGoalLink, parseComposerGoal, supportsComposerGoal, composerGoalDecision, prefillComposerGoal } from "./autopilot-goal-panel.js";
 import { NativePermissionStrip, decodeReadonlyPermissionMode, ReadonlyPermissionModeFacts } from "./native-permission.js";
 import { ComposerQueue, canEditQueuedEntry, continuationEntries, deliveryHost, draftKey, hostOutbox, UnaddressedQueue, useHostDraft, pinnedHost, type DetailPin } from "./composer-queue.js";
 import {useHistoryUpdates,useHistoryScroll} from "./use-history-scroll.js";
@@ -2103,7 +2103,7 @@ function App() {
     void sendMessage(mode);
   };
   const clickSendButton = (mode?: DeliveryMode) => {
-    if (submitComposerGoal()) return;
+    if (submitComposerGoal(mode)) return;
     if (isResumeMode && !queueEdit) void runAction("resume");
     else if (mode) chooseSendMode(mode);
     else void sendMessage();
@@ -2385,12 +2385,26 @@ function App() {
   }, [goalScope]);
   const goalAllowed = !!goalScope && !showCreateSession && !readOnlySession && !archivedSession && !remoteSelection
     && (!activeSession?.hostId || activeSession.hostId === directory.localHostId);
-  const submitComposerGoal = () => {
-    if (queueEdit || parseComposerGoal(composer) === null) return false;
-    // The Rust goal-control API is unavailable. Keep the draft and consume
-    // the command locally instead of sending it as ordinary chat input.
-    setGoalCommandIssue(goalScope ?? activeKey);
+  const nativeGoalAllowed = goalAllowed && supportsComposerGoal(activeSession?.harness);
+  const submitComposerGoal = (mode?: DeliveryMode) => {
+    if (queueEdit) return false;
+    const decision = composerGoalDecision(composer, activeSession?.harness, goalAllowed);
+    if (decision === "ordinary") return false;
+    if (decision === "send") {
+      setGoalCommandIssue(undefined);
+      if (mode) chooseSendMode(mode);
+      else void sendMessage();
+    } else setGoalCommandIssue(goalScope ?? activeKey);
     return true;
+  };
+  const openNativeGoal = () => {
+    if (!nativeGoalAllowed || queueEdit) return;
+    setAttachmentMenuOpen(false);
+    setComposer(prefillComposerGoal);
+    window.requestAnimationFrame(() => {
+      const input = composerTextareaRef.current;
+      if (input) { input.focus(); input.setSelectionRange(input.value.length, input.value.length); }
+    });
   };
   const goalCommandUnavailable = !!goalCommandIssue && goalCommandIssue === (goalScope ?? activeKey) && parseComposerGoal(composer) !== null;
 
@@ -2523,6 +2537,7 @@ function App() {
           <button type="button" className="composer-plus" aria-label="Добавить" title="Незавершённая работа и вложения" aria-haspopup="menu" aria-expanded={attachmentMenuOpen}
             disabled={imageUploading || !activeKey || Boolean(queueEdit)} onClick={() => setAttachmentMenuOpen(current => !current)}>+</button>
           {attachmentMenuOpen && <div className="composer-attachment-menu" role="menu" aria-label="Действия с сообщением">
+            {nativeGoalAllowed && <button type="button" role="menuitem" onClick={openNativeGoal}>Цель <small>/goal</small></button>}
             {goalAllowed && <UnfinishedGoalLink menuItem onClick={() => setAttachmentMenuOpen(false)} />}
             {supportsImages && <button type="button" role="menuitem" onClick={() => { setAttachmentMenuOpen(false); imageInputRef.current?.click(); }}>Изображение <small>до 5 МБ</small></button>}
             {supportsFiles && <button type="button" role="menuitem" onClick={() => { setAttachmentMenuOpen(false); fileInputRef.current?.click(); }}>Файл <small>до 16 МБ</small></button>}

@@ -67,18 +67,44 @@ for (const [width,harness] of [[1363,'chatgpt'],[390,'opencode'],[1363,'codex']]
     assert.equal(unfinishedReads,1);
     await unfinished.close();
     assert.equal(await message.inputValue(),'Несохранённое сообщение');
+    if (supported) {
+      await page.getByRole('button',{name:'Добавить',exact:true}).click();
+      await page.getByRole('menuitem',{name:/^Цель/}).click();
+      assert.equal(await message.inputValue(),'/goal Несохранённое сообщение');
+    }
     const seed='/goal Починить синтетические тесты';
     await message.fill(seed);
+    const firstSend=supported?page.waitForRequest(r=>r.method()==='POST'&&r.url().endsWith('/message')):null;
     await message.press('Enter');
     if(supported){
+      await firstSend;
       await page.waitForFunction(()=>document.querySelector('form.composer textarea')?.value==='');
       assert.equal(mutations.length,1); assert.equal(mutations[0].message,seed); assert.equal(mutations[0].hostId,hostId);
       await message.fill('/goal off');
+      const offSend=page.waitForRequest(r=>r.method()==='POST'&&r.url().endsWith('/message'));
       await page.getByRole('button',{name:'Отправить сообщение',exact:true}).click();
+      await offSend;
       await page.waitForFunction(()=>document.querySelector('form.composer textarea')?.value==='');
       assert.equal(mutations.length,2); assert.equal(mutations[1].message,'/goal off');
+      await message.fill('/goal form fixture');
+      const formSend=page.waitForResponse(r=>r.request().method()==='POST'&&r.url().endsWith('/message'));
+      await page.locator('form.composer').evaluate(form=>form.requestSubmit());
+      await formSend;
+      assert.equal(mutations.length,3); assert.equal(mutations[2].message,'/goal form fixture');
+      await message.fill('/goal queue fixture');
+      const sendButton=page.getByRole('button',{name:'Отправить сообщение',exact:true});
+      const bounds=await sendButton.boundingBox();
+      await page.mouse.move(bounds.x+bounds.width/2,bounds.y+bounds.height/2);
+      await page.mouse.down();
+      const chooser=page.getByRole('dialog',{name:'Выберите режим отправки'});
+      await chooser.waitFor();
+      await page.mouse.up();
+      const modeSend=page.waitForResponse(r=>r.request().method()==='POST'&&r.url().endsWith('/message'));
+      await chooser.getByRole('button',{name:/Queue/}).click();
+      await modeSend;
+      assert.equal(mutations.length,4); assert.equal(mutations[3].message,'/goal queue fixture'); assert.equal(mutations[3].mode,'queue');
     } else {
-      await page.getByText(/Команда \/goal недоступна; сообщение не отправлено/).waitFor();
+      await page.getByText(/Команда \/goal требует текст и поддерживаемую сессию; сообщение не отправлено/).waitFor();
       assert.equal(await message.inputValue(),seed); assert.deepEqual(mutations,[]);
       
     }
@@ -86,12 +112,12 @@ for (const [width,harness] of [[1363,'chatgpt'],[390,'opencode'],[1363,'codex']]
     await message.press('Enter');
     await page.getByText(/сообщение не отправлено/).waitFor();
     assert.equal(await message.inputValue(),'/goal');
-    assert.equal(mutations.length,supported?2:0);
+    assert.equal(mutations.length,supported?4:0);
     assert.equal(await page.getByRole('button',{name:'Поставить цель'}).count(),0);
     assert.equal(await page.getByRole('button',{name:'Снять активную цель'}).count(),0);
     assert.ok(activeReads>0);
     assert.deepEqual(obsoleteReads,[]);
-    console.log(width+'px: real unfinished link, draft retained, /goal local refusal, zero obsolete reads or mutations');
+    console.log(width+'px '+harness+': unfinished link; native command fixtures '+mutations.length+'; unsupported/empty local refusal; zero obsolete reads');
   } catch(error) { console.error((await page.locator('body').innerText()).slice(-900)); throw error; } finally { await page.context().close(); }
 }
 await browser.close();
