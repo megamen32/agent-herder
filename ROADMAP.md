@@ -4,7 +4,7 @@
 
 Порядок по пользовательскому эффекту и безопасности; подробные пункты ниже остаются источником требований. Активные исполнители продолжают свою работу; эта очередь не назначает дублирующих задач.
 
-1. **Безопасность ввода и восстановления:** неизвестный receipt принятого ask — сверять свой промпт в новом окне сообщений, не повторять неизвестный эффект; не считать оборванный поток завершённым только по событию сокета.
+1. **Живая проверка восстановления:** после выката убедиться на настоящих чатах, что ask с неизвестным receipt находит свой промпт без повторной отправки (#1191), а ответ с оборванным потоком дочитывается один раз (#1199).
 2. **Доступность интерфейса и доставки:** разбивать реальные `unavailable` операции веб-UI на отдельные проверяемые вертикальные срезы; проверять, что доказанный отказ до отправки не становится `outcome_unknown`; исправить несовместимый paired-выкат ChatGPT runner.
 3. **Задержки и ресурсы:** остаток watchdog/read census и парковки старых чатов; чтение холодных вкладок и очистка сирот; наблюдаемость ожидания общего ресурса.
 4. **Паритет и целостность:** старые unknown-черновики без текста — безопасное закрытие; оставшиеся ZCode/Hermes/Qoder AHAP-границы, разрешённые живые приёмки, внешние источники unfinished work; документированный остаток legacy TS.
@@ -109,7 +109,7 @@
 - [ ] `resume_intent` очищать только при сохранении следующего снапшота, а не на Running; reopen возвращает acceptance ЭТОГО плана (`workflow_run_changed` — проигравшему).
 - [ ] `step()`: различать `undefined` и `null`; большой артефакт писать в новый файл, затем переключать дескриптор; список артефактов брать только из метаданных движка.
 - [ ] Тесты: регрессия на limits после `globalThis.`; rerun нисходящего шага при ненулевых revisions.
-- [ ] CI-флейки: recovery e2e «Codex did not reconcile the crash turn with the same owner»; ETXTBSY в тестах codex fake-binary.
+- [ ] CI-флейки: recovery e2e «Codex did not reconcile the crash turn with the same owner».
 
 Из плана [`docs/plans/workflow-step-resume-leader.md`](docs/plans/workflow-step-resume-leader.md) ещё не сделаны: PR C (leader) и PR D (`ask<T>`, named agents, `run()`, example, deploy).
 
@@ -215,11 +215,7 @@
 - [ ] Цели Claude Code снаружи не видны, Hermes, Qoder и MiniMax не подключены. Дела проекта из OpenChamber (`context.json`) на экран не выводятся.
 - [ ] Экран видит хранилища только той машины, где работает herder-http.
 
-### Ask: промпт с неизвестным исходом (23.12)
-- Сейчас при неизвестном исходе отправки (receipt не пришёл) ask по idle timeout завершается ошибкой «not sent again». Следующий шаг: перечитать чат и найти свой промпт по тексту только среди сообщений ПОСЛЕ baseline этого ask (одинаковые «продолжай» в чате есть); нашли → дочитать ответ; не удалось прочитать → ждать или ошибка; повторная отправка только при доказанном отсутствии промпта.
-
-
-
+### Вкладки раннера и отказ до отправки (23.12)
 - Tab labels and the lanes of a runner (found 2026-12-23 on pro100): read tabs (`with_opened_tab`) and tabs opened to send into a chat nobody has open (`open_chat_tab`) are created without a route label, so a runner that dies between "open" and "close" leaves them for good; they count only toward the ceiling now. Give them a label (kind read) at creation, make the label principal the same for the main and the `-quick` lane of one profile, and let a restarted runner close its own unleased orphans. Nothing unlabeled is closed automatically.
 - A create that fails before the message is sent must answer `not_submitted` with a reason, never `outcome_unknown` (pro100 at the tab limit answered `outcome_unknown` in 4-6 s). The `chatgpt rpc method=… error=…` line in native-diag shows which step it is; add a stand test at that step.
 
@@ -239,9 +235,6 @@ TS-адаптер `ZcodeAdapter` и раннер `src/ahap-zcode-runner.ts` уд
 - [x] Паритет по объявленному TS-раннеру (`crates/herder/tests/zcode_ts_parity.rs`): режимы доставки `queue, sync, steer`, `quotaWait`, ответы `-32602` на неверную форму отправки и создания. Закрыто в #1000. `quotaWait` вживую не проверен.
 - [ ] `AHAP_ZCODE_TRANSPORT=custom-stdio` в Rust не портирован (`ahap_config.rs` отвергает); TS поддерживал его через `AHAP_ZCODE_SERVER_NODE/ENTRY`. Проверить, что прод на `official-server`.
 - [ ] `tests/native/zcode_candidate_local.py` (через `candidate_release_gate`) поднимает старый TS-сервер `dist/index.js`, исходника которого (`src/index.ts`) на main уже нет: перевести гейт на Rust-кандидат или удалить вместе с `build-release-candidate.py`. `process_lease_canary.py` ждёт от профиля zcode `ahap_script`, а Rust-профиль запускает адаптер напрямую. Проба проекта (`saveProject`) уже на Python: `zcode_host_client.py`.
-
-# ChatGPT: конец хода без текста ответа (2026-12-24)
-- Если сокет страницы назвал конец хода (`turn_complete`), а поток оборван посередине, herder считает ход законченным и не перечитывает страницу (`stuck_turn::settle` смотрит только `running` и `ended_guess`). Для запроса, упавшего целиком, это уже закрыто пометкой `uncertain`.
 
 # Каналы обновления (2026-12-24)
 - `scripts/install.sh` написан на shell, хотя новый код по правилу 1 пишется на Rust: первую установку запускают там, где бинарника ещё нет. Обновление, смену канала и откат уже установленной версии можно перенести в Rust, оставив в shell только скачивание и проверку.

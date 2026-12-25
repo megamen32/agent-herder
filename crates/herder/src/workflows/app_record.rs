@@ -12,6 +12,8 @@ impl WorkflowApplication {
         suspended: Option<(&[PendingCall], Option<u64>)>,
         completion_cursor: Option<(&str, &str)>,
     ) -> (Value, Value) {
+        let generations = self.jobs.get(id).ok().flatten()
+            .and_then(|job| generation_metadata::current(&job).ok());
         let mut dispatch = self
             .jobs
             .get(id)
@@ -63,7 +65,10 @@ impl WorkflowApplication {
             .flatten()
             .and_then(|job| job.metadata)
             .is_some_and(|metadata| metadata["stable_exec_order"] == true);
-        let result = match suspended {
+        if let Some(generations) = &generations {
+            generation_metadata::preserve(&mut metadata, generations);
+        }
+        let mut result = match suspended {
             Some((pending, due_at)) => {
                 let previous_pending: BTreeMap<String, u64> = self
                     .jobs
@@ -138,6 +143,9 @@ impl WorkflowApplication {
             }
             None => Value::Null,
         };
+        if result.is_object() && let Some(generations) = &generations {
+            generation_metadata::preserve(&mut result, generations);
+        }
         (result, metadata)
     }
 
@@ -175,6 +183,12 @@ impl WorkflowApplication {
             if matches!(job.state, JobState::Cancelling | JobState::Cancelled) {
                 return;
             }
+            // A delayed snapshot cannot lower or manufacture a generation.
+            // Refuse corrupt current host counters instead of resetting them.
+            let Ok(generations) = generation_metadata::current(job) else {
+                return;
+            };
+            generation_metadata::preserve(&mut metadata, &generations);
             metadata["events"] = json!(event_merge::merge_events(job.metadata.as_ref().and_then(|old| old["events"].as_array()).map_or(&[], Vec::as_slice), metadata["events"].as_array().map_or(&[], Vec::as_slice)));
             let immediate_intents = immediate_effect_intents(job);
             if !immediate_intents.is_empty() {
@@ -262,6 +276,9 @@ impl WorkflowApplication {
             }
             if let Some(result) = result {
                 let mut result = result;
+                if !terminal && result.is_object() {
+                    generation_metadata::preserve(&mut result, &generations);
+                }
                 if !terminal
                     && let Some(dispatch) =
                         job.result.as_ref().and_then(|value| value.get("dispatch"))
