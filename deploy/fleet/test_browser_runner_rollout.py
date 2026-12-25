@@ -42,9 +42,9 @@ class RunnerPlan(unittest.TestCase):
         }).encode() for name in (*runners.NAMES, 'chatgpt-diagnostic')}
         self.new = Path('/new/herder_native_stdio')
 
-    def test_select_exactly_four_and_preserve_every_other_field(self):
+    def test_select_exactly_the_named_and_preserve_every_other_field(self):
         plan = runners.plan(self.docs, self.new)
-        self.assertEqual(len(plan), 4)
+        self.assertEqual(len(plan), len(runners.NAMES))
         for path, data in plan.items():
             self.assertIn(path.name, runners.NAMES)
             original = json.loads(self.docs[path])
