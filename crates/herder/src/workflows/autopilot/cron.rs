@@ -59,7 +59,7 @@ pub fn error_reading(error: &PassiveError) -> Reading {
         PassiveError::RateLimited(None) => Reading::Pressure,
         PassiveError::Transport => Reading::Unread,
         PassiveError::Duplicate => Reading::Neutral,
-        PassiveError::AccountChanged => Reading::Failed,
+        PassiveError::AccountChanged | PassiveError::NoData => Reading::Failed,
     }
 }
 

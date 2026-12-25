@@ -297,7 +297,7 @@ fn autopilot_cron_sweep_is_stamped_with_the_last_clock_read_of_the_tick() {
 #[test]
 fn autopilot_cron_reading_table() {
     let snapshot = ConversationSnapshot { messages: Vec::new(), omitted: None, contiguous_tail_start: None };
-    let cases: [(Result<Option<ConversationSnapshot>, PassiveError>, Reading); 8] = [
+    let cases: [(Result<Option<ConversationSnapshot>, PassiveError>, Reading); 9] = [
         (Ok(Some(snapshot)), Reading::Read),
         (Ok(None), Reading::Absent),
         (Err(PassiveError::RateLimited(None)), Reading::Pressure),
@@ -305,6 +305,7 @@ fn autopilot_cron_reading_table() {
         (Err(PassiveError::Transport), Reading::Unread),
         (Err(PassiveError::Duplicate), Reading::Neutral),
         (Err(PassiveError::AccountChanged), Reading::Failed),
+        (Err(PassiveError::NoData), Reading::Failed),
         (Err(PassiveError::Duplicate), Reading::Neutral),
     ];
     for (result, expected) in cases {

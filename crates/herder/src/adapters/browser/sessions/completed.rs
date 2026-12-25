@@ -213,8 +213,8 @@ pub(in crate::adapters::browser) async fn mounted_page(config: &Config, remote: 
         &config.scope,
     ).await.map(|page| page.map(|reader| Page::ChatGpt(reader.into_reader())))
         .map_err(|error| match error {
-            PassiveError::Transport | PassiveError::RateLimited(_) => {
-                crate::adapters::chatgpt::diag_emit(&format!("chatgpt read refused: the passive read of the mounted tab failed ({})", if matches!(error, PassiveError::Transport) { "transport" } else { "rate limited" }));
+            PassiveError::Transport | PassiveError::NoData | PassiveError::RateLimited(_) => {
+                crate::adapters::chatgpt::diag_emit(&format!("chatgpt read refused: the passive read of the mounted tab failed ({})", match error { PassiveError::Transport => "transport", PassiveError::NoData => "no data on the page", _ => "rate limited" }));
                 RpcError::Unavailable
             }
             PassiveError::AccountChanged | PassiveError::Duplicate => RpcError::Identity,
