@@ -145,11 +145,9 @@ fn not_submitted_carries_the_proof_fields_on_the_precondition_fault() {
 }
 
 #[test]
-fn before_send_allows_draft_eviction_but_refuses_pending_journal() {
-    for count in [0, 31, 32, 33] {
-        assert_eq!(before_send(count, false), None, "count={count}");
-        assert_eq!(before_send(count, true), Some("ZCode журнал ждёт исхода прошлой отправки."));
-    }
+fn before_send_refuses_a_pending_send_only() {
+    assert_eq!(before_send(false), None);
+    assert!(before_send(true).is_some_and(|r| r.contains("исхода")));
 }
 
 #[test]
@@ -186,22 +184,11 @@ fn settlement_binds_only_a_recorded_created_send() {
 }
 
 #[test]
-fn oldest_available_drafts_table() {
-    for (count, protected, returned, expected) in [
-        (31, None, false, vec![]),
-        (32, None, false, vec![0]),
-        (33, None, false, vec![0, 1]),
-        (32, Some(0), false, vec![1]),
-        (33, Some(0), true, vec![1, 2]),
-        (32, None, true, vec![0]),
-    ] {
-        let mut entries: Vec<_> = (0..count).rev().map(|n| (format!("s{n:02}"), n as u64)).collect();
-        if returned {
-            let oldest = entries.pop().unwrap();
-            entries.insert(0, oldest);
-        }
-        let protected = protected.map(|n| format!("s{n:02}"));
-        let actual = oldest_available(entries.iter().map(|(id, age)| (id.as_str(), *age)), protected.as_deref());
-        assert_eq!(actual, expected.into_iter().map(|n| format!("s{n:02}")).collect::<Vec<_>>());
+fn the_oldest_drafts_give_their_place_to_a_new_one() {
+    for (count, expected) in [(0, vec![]), (31, vec![]), (32, vec!["s00"]), (33, vec!["s00", "s01"])] {
+        let drafts: Vec<_> = (0..count).rev().map(|n| (format!("s{n:02}"), n)).collect();
+        assert_eq!(oldest(drafts.iter().map(|(id, age)| (id.as_str(), *age))), expected, "{count}");
     }
+    let same_age = (0..32).map(|n| format!("s{n:02}")).collect::<Vec<_>>();
+    assert_eq!(oldest(same_age.iter().rev().map(|id| (id.as_str(), 5))), ["s00"], "the id breaks a tie");
 }
