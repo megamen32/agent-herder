@@ -89,6 +89,41 @@ impl Snapshot {
     }
 }
 
+/// A message whose send button was pressed, and how the chat stood before.
+struct Sent<'a> {
+    remote: Option<&'a str>,
+    before: Option<&'a str>,
+    turn: u64,
+    text: &'a str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Outcome {
+    /// The chat and the message's id.
+    Taken(String, String),
+    /// What the site said.
+    Refused(String),
+    Unknown,
+    Wait,
+}
+
+impl Sent<'_> {
+    fn outcome(&self, now: &Snapshot) -> Outcome {
+        let Some(chat) = now.chat().filter(|id| self.remote.is_none_or(|remote| remote == *id)) else {
+            return Outcome::Wait;
+        };
+        if let Some(message) = now.receipt(self.before, self.text) {
+            return Outcome::Taken(chat.to_owned(), message.id.clone());
+        }
+        // An error of an earlier turn says nothing of this message.
+        match now.error.as_ref().filter(|_| now.turn > self.turn) {
+            Some(error) if now.refused => Outcome::Refused(error.chars().take(160).collect()),
+            Some(_) => Outcome::Unknown,
+            None => Outcome::Wait,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeepSeekReadError {
     Cdp(CdpError),
@@ -359,18 +394,20 @@ impl DeepSeekReader {
         if clicked.as_bool() != Some(true) {
             return Err(BrowserSubmitError::Refused(Refusal::Click));
         }
+        let sent = Sent { remote, before: before.as_deref(), turn, text };
         for _ in 0..RECEIPT_POLLS {
-            if let Ok(snapshot) = self.snapshot().await
-                && let Some(id) = snapshot.chat()
-                && remote.is_none_or(|remote| remote == id)
-            {
-                if let Some(message) = snapshot.receipt(before.as_deref(), text) {
-                    self.fresh_blank = false;
-                    return Ok((id.to_owned(), message.id.clone()));
-                }
-                if let Some(error) = snapshot.error.as_ref().filter(|_| snapshot.turn > turn) {
-                    crate::adapters::chatgpt::diag_emit(&format!("deepseek refused the message: {}", error.chars().take(160).collect::<String>()));
-                    return Err(if snapshot.refused { BrowserSubmitError::Refused(Refusal::Site) } else { BrowserSubmitError::Unknown });
+            if let Ok(snapshot) = self.snapshot().await {
+                match sent.outcome(&snapshot) {
+                    Outcome::Taken(chat, message) => {
+                        self.fresh_blank = false;
+                        return Ok((chat, message));
+                    }
+                    Outcome::Refused(said) => {
+                        crate::adapters::chatgpt::diag_emit(&format!("deepseek refused the message: {said}"));
+                        return Err(BrowserSubmitError::Refused(Refusal::Site));
+                    }
+                    Outcome::Unknown => return Err(BrowserSubmitError::Unknown),
+                    Outcome::Wait => {}
                 }
             }
             sleep(Duration::from_millis(250)).await;
@@ -443,6 +480,25 @@ mod tests {
         }
         let drawn = Snapshot { source: Source::Drawn, ..snapshot("/", None, &rows) };
         assert_eq!(drawn.receipt(Some("user-1"), "да"), None);
+    }
+
+    #[test]
+    fn table_what_the_page_tells_after_a_send() {
+        let id = "25b4f23d-5639-4319-8897-638fa4ef495c";
+        let path = format!("/a/chat/s/{id}");
+        let sent = Sent { remote: Some(id), before: Some("user-1"), turn: 1, text: "да" };
+        let old = snapshot(&path, None, &[("user-1", "да")]);
+        let failed = |turn, refused| Snapshot { turn, refused, error: Some("Лимит".into()), ..old.clone() };
+        for (now, expected) in [
+            (snapshot(&path, None, &[("user-1", "да"), ("user-3", "да")]), Outcome::Taken(id.into(), "user-3".into())),
+            (old.clone(), Outcome::Wait),
+            (snapshot("/", None, &[("user-3", "да")]), Outcome::Wait),
+            (failed(2, true), Outcome::Refused("Лимит".into())),
+            (failed(2, false), Outcome::Unknown),
+            (failed(1, true), Outcome::Wait),
+        ] {
+            assert_eq!(sent.outcome(&now), expected, "{now:?}");
+        }
     }
 
     #[test]

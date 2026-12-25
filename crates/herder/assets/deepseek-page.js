@@ -14,12 +14,13 @@
   const watch = (xhr, url, body) => {
     const path = new URL(url, location.href).pathname;
     if (path === "/api/v0/chat/history_messages") {
-      const asked = state.turn;
+      const over = new Set(Object.values(state.chats).flatMap(chat => [chat.known?.turn, ...chat.turns.filter(turn => !turn.open).map(turn => turn.n)]));
       xhr.addEventListener("load", () => {
         try {
           const data = JSON.parse(xhr.responseText).data.biz_data, id = data?.chat_session?.id;
-          // The turns that were over when the page asked are in the history.
-          if (id) state.chats[id] = { known: null, history: historyOf(data, true), turns: chatOf(id).turns.filter(turn => turn.open || turn.n > asked) };
+          if (!id || (chatOf(id).known && !over.has(chatOf(id).known.turn))) return; // read since the page asked: newer than this history
+          // The turns that were over when the page asked are in the history, the others go on top of it.
+          state.chats[id] = { known: null, history: historyOf(data, true), turns: chatOf(id).turns.filter(turn => !over.has(turn.n)) };
         } catch { /* not a history */ }
       });
       return;
