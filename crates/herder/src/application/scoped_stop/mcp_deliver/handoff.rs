@@ -17,6 +17,7 @@ impl<C: BoundedNativeHandoff> BoundedNativeHandoff for KeyBoundHandoff<'_, C> {
     }
     fn codex_turn_settings(&self) -> bool { self.inner.codex_turn_settings() }
     fn model_switch(&self) -> bool { self.inner.model_switch() }
+    fn accepts_model_request(&self) -> bool { self.inner.accepts_model_request() }
     fn preferred_delivery_mode(&self) -> Option<SendMode> {
         self.inner.preferred_delivery_mode()
     }
