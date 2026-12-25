@@ -98,7 +98,7 @@ pub enum CreatePromptOutcome {
     },
     DeliveryDefinitelyNotSent {
         session: SessionRef,
-        reason: Option<&'static str>,
+        reason: Option<String>,
     },
     DeliveryNotSent {
         session: SessionRef,
@@ -435,11 +435,7 @@ where
             {
                 return Ok(Some(CreatePromptOutcome::DeliveryDefinitelyNotSent {
                     session: session.clone(),
-                    reason: value
-                        .get("reason")
-                        .or_else(|| value.pointer("/structuredContent/reason"))
-                        .and_then(|v| v.as_str())
-                        .and_then(crate::error::safe_refusal_reason),
+                    reason: crate::error::recovered_delivery_reason(&value),
                 }));
             }
         }

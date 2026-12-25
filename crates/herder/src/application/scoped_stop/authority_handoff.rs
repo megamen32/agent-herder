@@ -288,7 +288,8 @@ impl ScopedAuthority {
             return super::turn_failed::settle(&mut writer, b, generation, &self.generation, receipt.as_ref(), reason, now, sender);
         }
         if let Err(SubmitError::DefinitelyNotSent { reason }) = &outcome {
-            let diagnostic = serde_json::json!({"outcome": "rejected", "native_submit": "definitely_not_sent", "reason": reason}).to_string();
+            let reason = crate::error::delivery_refusal_reason(reason, message.text);
+            let diagnostic = serde_json::json!({"outcome": "rejected", "native_submit": "definitely_not_sent", "reason": reason, "reason_sanitized": true}).to_string();
             let tx = writer
                 .connection_mut()
                 .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -301,7 +302,7 @@ impl ScopedAuthority {
             }
             tx.commit().map_err(|_| GateError::Store)?;
             return Ok(DurableDispatch::DefinitelyNotSent(
-                crate::error::safe_refusal_reason(reason),
+                reason,
             ));
         }
         if let Err(SubmitError::BrowserOutcomeUnknown(diagnostic)) = &outcome {

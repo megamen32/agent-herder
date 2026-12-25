@@ -41,7 +41,7 @@ pub struct Diagnostic {
     pub receipt_ref: Option<String>,
     pub diagnostic_ref: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub reason: Option<&'static str>,
+    pub reason: Option<String>,
 }
 
 /// Explicit admission and terminal turn failure; this is never a before-send refusal.
@@ -58,6 +58,53 @@ fn mode_name(mode: SendMode) -> &'static str {
         SendMode::Queue => "queue",
         SendMode::Start => "start",
     }
+}
+
+/// Legacy records may contain unredacted adapter text. Only new, sanitized records
+/// may expose a dynamic reason.
+pub(crate) fn recovered_delivery_reason(value: &serde_json::Value) -> Option<String> {
+    let diagnostic = value.get("structuredContent").unwrap_or(value);
+    let reason = diagnostic.get("reason")?.as_str()?;
+    if diagnostic["reason_sanitized"] == true {
+        delivery_refusal_reason(reason, "")
+    } else {
+        safe_refusal_reason(reason).map(str::to_owned)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn recovered_delivery_reason_rejects_legacy_prompt_echoes() {
+    use serde_json::json;
+    for value in [json!({"reason":"private\nmessage"}), json!({"structuredContent":{"reason":"private message"}})] {
+        assert_eq!(recovered_delivery_reason(&value), None);
+    }
+    for value in [json!({"reason":"fixture hidden","reason_sanitized":true}), json!({"structuredContent":{"reason":"fixture hidden","reason_sanitized":true}})] {
+        assert_eq!(recovered_delivery_reason(&value).as_deref(), Some("fixture hidden"));
+    }
+    assert_eq!(recovered_delivery_reason(&json!({"reason":"browser_before_send"})).as_deref(), Some("browser_before_send"));
+}
+
+/// Bound caller-facing refusal text after removing any echoed prompt.
+pub(crate) fn delivery_refusal_reason(reason: &str, message: &str) -> Option<String> {
+    if let Some(code) = safe_refusal_reason(reason) {
+        return Some(code.to_owned());
+    }
+    let clean = |text: &str| text.chars().map(|c| if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') { ' ' } else { c }).collect::<String>();
+    let reason = clean(reason);
+    let message = clean(message);
+    let reason = if message.is_empty() { reason } else { reason.replace(&message, "[redacted]") };
+    let bounded: String = reason.trim().chars().take(200).collect();
+    (!bounded.is_empty()).then_some(bounded)
+}
+
+#[cfg(test)]
+#[test]
+fn delivery_refusal_reason_is_bounded_and_redacted() {
+    assert_eq!(delivery_refusal_reason("browser_before_send", "prompt").as_deref(), Some("browser_before_send"));
+    assert_eq!(delivery_refusal_reason("bad\nprivate prompt", "private prompt").as_deref(), Some("bad [redacted]"));
+    assert_eq!(delivery_refusal_reason(&"я".repeat(201), "prompt").unwrap().chars().count(), 200);
+    assert_eq!(delivery_refusal_reason(" ", "prompt"), None);
 }
 
 pub(crate) fn safe_refusal_reason(reason: &str) -> Option<&'static str> {
@@ -158,7 +205,7 @@ impl Diagnostic {
     pub(crate) fn invalid_attachments(reason: &'static str) -> Self {
         Self {
             code: "invalid_attachments",
-            reason: Some(reason),
+            reason: Some(reason.into()),
             field: Some("attachments"),
             received: Some(reason),
             expected: None,
@@ -173,7 +220,7 @@ impl Diagnostic {
     pub(crate) fn attachments_unsupported(reason: &'static str) -> Self {
         Self {
             code: "attachments_unsupported",
-            reason: Some(reason),
+            reason: Some(reason.into()),
             field: Some("attachments"),
             received: None,
             expected: Some(vec!["a native browser adapter with attachment support"]),

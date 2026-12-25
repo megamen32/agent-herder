@@ -261,7 +261,7 @@ async fn scoped_task_wire_returns_durable_terminal_states_and_messages() {
                 resumed["result"]["structuredContent"]["code"],
                 "adapter_refused"
             );
-            assert!(!resumed.to_string().contains("fixture refused before write"));
+            assert_eq!(resumed["result"]["structuredContent"]["reason"], "fixture refused before write");
         }
         let db = Connection::open(&f.db).unwrap();
         assert_eq!(
@@ -311,7 +311,7 @@ async fn scoped_delivery_application_wire_dedup_tasks_and_readback() {
             self.calls.fetch_add(1, Ordering::SeqCst);
             match self.outcome {
                 "not_sent" => Err(SubmitError::DefinitelyNotSent {
-                    reason: "fixture hidden".into(),
+                    reason: "fixture hidden\nmessage".into(),
                 }),
                 "unknown" => Err(SubmitError::OutcomeUnknown {
                     receipt: None,
@@ -423,7 +423,10 @@ async fn scoped_delivery_application_wire_dedup_tasks_and_readback() {
         assert!(unsupported["result"]["taskId"].is_null(), "{unsupported}");
         let ordinary = &unsupported["result"]["structuredContent"];
         match outcome {
-            "not_sent" => assert_eq!(ordinary["code"], "adapter_refused"),
+            "not_sent" => {
+                assert_eq!(ordinary["code"], "adapter_refused");
+                assert_eq!(ordinary["reason"], "fixture hidden [redacted]");
+            },
             "unknown" => assert_eq!(ordinary["effect"], "unknown"),
             _ => assert_eq!(ordinary["outcome"], "confirmed"),
         }
@@ -439,7 +442,10 @@ async fn scoped_delivery_application_wire_dedup_tasks_and_readback() {
         assert_eq!(poll["result"]["status"], "completed", "{poll}");
         let data = &poll["result"]["result"]["structuredContent"];
         match outcome {
-            "not_sent" => assert_eq!(data["code"], "adapter_refused"),
+            "not_sent" => {
+                assert_eq!(data["code"], "adapter_refused");
+                assert_eq!(data["reason"], "fixture hidden [redacted]");
+            },
             "unknown" => assert_eq!(data["effect"], "unknown"),
             _ => assert_eq!(data["outcome"], "confirmed"),
         };
