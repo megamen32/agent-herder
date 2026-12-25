@@ -506,3 +506,53 @@ fn idle_runner_exit_recovers_on_first_write_without_read() {
     assert_eq!(client.call("createSession", json!({})).unwrap(), json!({"id":"ses_fixture"}));
     assert_eq!(fs::read_to_string(f.0.join("trace")).unwrap(), "initialize\ninit\ninitialize\ninit\ncreateSession\n");
 }
+
+#[test]
+fn a_runner_that_exits_after_receiving_mutation_is_not_restarted() {
+    let script = SCRIPT.replace("elif m=='createSession':v={'id':'ses_fixture'}", "elif m=='createSession':sys.exit(0)");
+    let (f, client) = fixture(&script, Duration::from_secs(2));
+    assert!(matches!(client.call("createSession", json!({})), Err(AhapError::OutcomeUnknown)));
+    assert!(matches!(client.call("createSession", json!({})), Err(AhapError::Unavailable)));
+    assert_eq!(fs::read_to_string(f.0.join("trace")).unwrap(), "initialize\ninit\ncreateSession\n");
+}
+
+#[test]
+fn two_runners_that_close_stdin_before_a_mutation_are_not_restarted_forever() {
+    // The fake runner closes stdin before replying to init, which proves the
+    // very first write syscall cannot accept any bytes, even if EOF races.
+    let script = SCRIPT.replace("elif m=='init':v=None", "elif m=='init':os.close(0);v=None");
+    let (f, client) = fixture(&script, Duration::from_secs(2));
+    let result = client.call("createSession", json!({}));
+    assert!(matches!(result, Err(AhapError::NotSubmitted(ref reason)) if reason.contains("replacement runner closed") || reason.contains("restart failed")), "{result:?}");
+    assert_eq!(fs::read_to_string(f.0.join("trace")).unwrap(), "initialize\ninit\ninitialize\ninit\n");
+}
+
+#[test]
+fn owner_managed_runner_requires_a_fresh_owner_claim() {
+    let script = format!("{SCRIPT} if m=='init': sys.exit(0)\n");
+    let (f, initial) = fixture(&script, Duration::from_secs(2));
+    let config = initial.config.clone();
+    drop(initial);
+    fs::write(f.0.join("trace"), "").unwrap();
+    let held = fs::File::create(f.0.join("owner-lock")).unwrap();
+    let client = AhapClient::open_bounded_startup_holding(config, false, Duration::from_secs(2), Some(held)).unwrap();
+    let lease = client.checkout(Instant::now() + Duration::from_secs(2)).unwrap();
+    assert!(matches!(lease.state.as_ref().unwrap().rx.recv_timeout(Duration::from_secs(2)), Err(RecvTimeoutError::Disconnected)));
+    drop(lease);
+    let result = client.call("createSession", json!({}));
+    assert!(matches!(result, Err(AhapError::NotSubmitted(ref reason)) if reason.contains("reacquire writer lease")), "{result:?}");
+    assert_eq!(fs::read_to_string(f.0.join("trace")).unwrap(), "initialize\ninit\n");
+}
+
+#[test]
+fn replacement_capability_change_reports_reason_and_never_writes() {
+    let script = SCRIPT.replace(" elif m=='init':", "  if os.path.exists('exited'):v['capabilities']['changed']=True\n elif m=='init':");
+    let script = format!("{script} if m=='init' and not os.path.exists('exited'):\n  open('exited','w').close(); sys.exit(0)\n");
+    let (f, client) = fixture(&script, Duration::from_secs(2));
+    let lease = client.checkout(Instant::now() + Duration::from_secs(2)).unwrap();
+    assert!(matches!(lease.state.as_ref().unwrap().rx.recv_timeout(Duration::from_secs(2)), Err(RecvTimeoutError::Disconnected)));
+    drop(lease);
+    let result = client.call("createSession", json!({}));
+    assert!(matches!(result, Err(AhapError::NotSubmitted(ref reason)) if reason.contains("capabilities")), "{result:?}");
+    assert_eq!(fs::read_to_string(f.0.join("trace")).unwrap(), "initialize\ninit\ninitialize\ninit\n");
+}
