@@ -20,6 +20,8 @@ use super::mailbox::Context;
 use super::offers::missing_context;
 #[cfg(unix)]
 use super::worker_models::{self, WorkerModels};
+#[cfg(unix)]
+use super::hand_out;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -46,6 +48,7 @@ struct SetArgs {
     due: Option<String>,
     after: Option<Vec<String>>,
     size: Option<Size>,
+    answer: Option<hand_out::Answer>,
 }
 
 #[cfg(unix)]
@@ -56,6 +59,7 @@ struct ListArgs {
     cwd: Option<String>,
     #[serde(default)]
     all: bool,
+    start: Option<usize>,
 }
 
 /// The named topic, else the one of the working folder.
@@ -90,13 +94,28 @@ fn task_json(channel: &Channel, topic: &str, task: &Task, now_ms: i64) -> Value 
     value
 }
 
-/// An open item with its size also says which models to give it to.
+/// An open item with its size also says which models to give it to, where they
+/// can be started and in which folder.
 #[cfg(unix)]
 fn with_models(mut value: Value, models: &WorkerModels, topic: &str, task: &Task) -> Value {
     if let Some(size) = task.size.filter(|_| task.goal.state.open()) {
-        value["models"] = json!(worker_models::for_item(models, topic, size));
+        let names = worker_models::for_item(models, topic, size);
+        value["route"] = json!(worker_models::route(models, &names));
+        value["models"] = json!(names);
+        value["folder"] = json!(models.projects.get(topic).and_then(|project| project.folder.as_deref()));
     }
     value
+}
+
+/// The answer of a started worker, as a change of its item.
+#[cfg(unix)]
+fn answered(channel: &Channel, line: TaskLine, answer: Option<&hand_out::Answer>) -> TaskLine {
+    let task = channel.tasks.get(&line.id.trim().to_lowercase());
+    let Some(change) = task.zip(answer).map(|(task, answer)| hand_out::change(task, answer)) else {
+        return line;
+    };
+    let goal = GoalLine { state: Some(change.state), note: Some(change.note), ..line.goal };
+    TaskLine { size: change.size, assignee: change.assignee, goal, ..line }
 }
 
 /// Shared items: what waits for the owner, then what nobody works on, then the
@@ -288,7 +307,8 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
                 };
                 let (task, plan, decided) = store
                     .transact(&path, |channel| {
-                        match decide_task(channel, &topic, line.clone(), &clock) {
+                        let line = answered(channel, line.clone(), args.answer.as_ref());
+                        match decide_task(channel, &topic, line, &clock) {
                             Ok(decision) => Outcome {
                                 line: decision.line.clone(),
                                 result: Ok((task_json(channel, &topic, &decision.task, ctx.now_ms), plan_hint(channel, &decision.task), decision)),
@@ -310,7 +330,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
                     "file": path,
                 }));
             }
-            if args.area.is_some() || args.assignee.is_some() || args.needs_owner.is_some() || args.due.is_some() || args.after.is_some() || args.size.is_some() {
+            if args.answer.is_some() || args.area.is_some() || args.assignee.is_some() || args.needs_owner.is_some() || args.due.is_some() || args.after.is_some() || args.size.is_some() {
                 return Err("id_required");
             }
             let (goal, changed) = store
@@ -330,6 +350,12 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
         "goal_list" => {
             let args: ListArgs = decode(args)?;
             let picked = pick_topic(args.topic.as_deref(), args.cwd.as_deref())?;
+            if let (Some(parallel), Some(topic)) = (args.start, &picked) {
+                let channel = store.read(&store.topic_path(topic).ok_or("invalid_topic")?).map_err(io)?;
+                let (models, _) = worker_models::file::read(store);
+                let start = hand_out::startable(&channel, topic, &models, parallel, ctx.now_ms, &ctx.new_id);
+                return Ok(json!({"start": start}));
+            }
             let harnesses = lists_json(&(ctx.harnesses)(), picked.as_deref());
             let topics = match picked {
                 Some(topic) => vec![topic],

@@ -88,6 +88,14 @@ pub(super) fn builtin_workflows() -> Vec<WorkflowDefinition> {
             updated_at_ms: 0,
             builtin: true,
         },
+        WorkflowDefinition {
+            name: format!("{BUILTIN_PREFIX}hand-out"),
+            source: include_str!("../../workflows/hand-out.ts").into(),
+            triggers: None,
+            revision: 1,
+            updated_at_ms: 0,
+            builtin: true,
+        },
     ]
 }
 

@@ -372,6 +372,25 @@ pub(super) struct GoalSet {
     after: Option<Vec<String>>,
     /// Shared item: S routine, M clear but real work, L hard or unclear.
     size: Option<GoalSize>,
+    /// Shared item started from `goal_list {start}`: what the worker answered.
+    /// herder closes it, gives it to stronger models or returns it to its author.
+    answer: Option<GoalAnswer>,
+}
+#[derive(JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+pub(super) struct GoalAnswer {
+    outcome: GoalOutcome,
+    result: String,
+}
+#[derive(JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[allow(dead_code)]
+pub(super) enum GoalOutcome {
+    Done,
+    NotDone,
+    /// No answer came.
+    Lost,
 }
 #[derive(JsonSchema)]
 #[allow(dead_code)]
@@ -416,6 +435,9 @@ pub(super) struct GoalList {
     cwd: Option<String>,
     /// Also done and cancelled goals.
     all: Option<bool>,
+    /// For the program that hands out a plan: only the items of the topic to
+    /// start now, with at most this many in work.
+    start: Option<u32>,
 }
 
 pub(super) fn coordination_schema(name: &str) -> Option<serde_json::Value> {

@@ -8,7 +8,7 @@ use super::decide::{Code, PostDecision, PostInput, decide_post, validate_member}
 use super::goal::{Goal, GoalLine, GoalState, check_goal_line, next_goal};
 use super::model::{Channel, Entry, Kind};
 use super::parse::{line_id, render_entry};
-use super::plan::{Size, released, results, starter};
+use super::plan::{Size, released, results, starter, waited_for};
 use super::tag::Tag;
 use serde::{Deserialize, Serialize};
 
@@ -320,6 +320,9 @@ pub fn decide_task(
         .filter(|_| !matches!(standing(channel, &next, clock.now_ms), Standing::Later | Standing::After))
         .filter(|to| held || known.and_then(|task| task.assignee.as_ref()) != Some(to));
     let closed = known.is_some() && next.goal.state == GoalState::Done && next.goal.from != from;
+    // Whoever builds on it will see whether it holds; the author hears of the
+    // end of the chain, not of every step.
+    let closed = closed && !waited_for(channel, &next.id);
     let mail = match &asked {
         Some(to) => Some((to.clone(), letter(topic, &next, to))),
         None => closed.then(|| (next.goal.from.clone(), check_letter(topic, &next, &from))),

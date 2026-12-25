@@ -17,6 +17,19 @@ pub struct WorkerModels {
     pub sizes: Lists,
     #[serde(default)]
     pub projects: BTreeMap<String, Project>,
+    /// Where each name of the lists runs. A name without a place is only
+    /// advice: herder cannot start it.
+    #[serde(default)]
+    pub places: BTreeMap<String, Place>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Place {
+    pub instance: String,
+    /// A model id of that instance; without it the instance picks its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,6 +41,9 @@ pub struct Project {
     /// Parts of model names this project does not use, e.g. `GPT`.
     #[serde(default)]
     pub without: Vec<String>,
+    /// The folder its workers start in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
 }
 
 impl Default for WorkerModels {
@@ -40,14 +56,22 @@ impl Default for WorkerModels {
             (Size::M, list(&["ChatGPT Dot", "ChatGPT Instant", "GPT Terra", "GLM 5.4"])),
             (Size::L, list(&["MiniMax M4", "Claude Sonnet", "GPT Astra"])),
         ];
-        Self { sizes: sizes.into(), projects: BTreeMap::new() }
+        Self { sizes: sizes.into(), projects: BTreeMap::new(), places: BTreeMap::new() }
     }
+}
+
+fn one_line(name: &str) -> String {
+    name.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn filled(text: Option<String>) -> Option<String> {
+    text.map(|text| text.trim().to_owned()).filter(|text| !text.is_empty())
 }
 
 fn names(list: Vec<String>) -> Vec<String> {
     let mut kept: Vec<String> = Vec::new();
     for name in list {
-        let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+        let name = one_line(&name);
         if !name.is_empty() && !kept.contains(&name) {
             kept.push(name);
         }
@@ -66,10 +90,19 @@ pub fn tidy(models: WorkerModels) -> WorkerModels {
     let mut sizes = WorkerModels::default().sizes;
     sizes.extend(lists(models.sizes));
     let projects = models.projects.into_iter().filter_map(|(name, project)| {
-        let project = Project { sizes: lists(project.sizes), without: names(project.without) };
+        let project = Project { sizes: lists(project.sizes), without: names(project.without), folder: filled(project.folder) };
         (project != Project::default()).then_some((topic_for_workspace(&name)?, project))
     });
-    WorkerModels { sizes, projects: projects.collect() }
+    let places = models.places.into_iter().filter_map(|(name, place)| {
+        let place = Place { instance: filled(Some(place.instance))?, model: filled(place.model) };
+        Some((one_line(&name), place)).filter(|(name, _)| !name.is_empty())
+    });
+    WorkerModels { sizes, projects: projects.collect(), places: places.collect() }
+}
+
+/// Where herder can start an item given to these models, in their order.
+pub fn route<'a>(models: &'a WorkerModels, names: &[String]) -> Vec<&'a Place> {
+    names.iter().filter_map(|name| models.places.get(name)).collect()
 }
 
 /// Who may do an item of this size in the project, the first choice first.
@@ -159,6 +192,19 @@ mod tests {
         ] {
             assert_eq!(for_item(&set, topic, size), expected, "{topic} {size:?}");
         }
+    }
+
+    #[test]
+    fn a_route_keeps_the_order_and_leaves_out_names_without_a_place() {
+        let set = models(json!({
+            "sizes": {"S": ["Dot", "Advice only", "GLM"]},
+            "projects": {"p": {"folder": " /srv/p "}, "q": {"folder": " "}},
+            "places": {" GLM ": {"instance": "oc", "model": "zai/glm"}, "Dot": {"instance": "pro100", "model": ""}, "X": {"instance": ""}}
+        }));
+        let route = route(&set, &for_item(&set, "p", Size::S));
+        assert_eq!(json!(route), json!([{"instance": "pro100"}, {"instance": "oc", "model": "zai/glm"}]));
+        assert_eq!(set.projects["p"].folder.as_deref(), Some("/srv/p"));
+        assert!(!set.projects.contains_key("q") && !set.places.contains_key("X"));
     }
 
     #[test]

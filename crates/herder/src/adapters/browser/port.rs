@@ -516,6 +516,17 @@ impl Page {
         }
     }
 
+    /// The model in this tab may still ask for a call that herder has to press.
+    pub(super) fn tools_run(&self) -> bool {
+        matches!(self, Self::DeepSeek(page) if page.tools_run())
+    }
+
+    pub(super) async fn press_tool(&mut self) {
+        if let Self::DeepSeek(page) = self {
+            page.press_tool().await;
+        }
+    }
+
     pub(super) async fn cancel(&mut self, remote: &str, input: &str) -> Result<bool, RpcError> {
         match self {
             Self::ChatGpt(page) => Ok(page.cancel_turn(remote, input).await?),
