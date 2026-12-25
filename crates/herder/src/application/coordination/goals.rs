@@ -429,6 +429,17 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_counts_only_from_the_worker_that_holds_the_item() {
+        let answer = hand_out::Answer { outcome: hand_out::Ended::NotDone, result: "why".into() };
+        for (assignee, raised) in [(r#","assignee":"w1""#, true), (r#","assignee":"w2""#, false), ("", false)] {
+            let channel = fold(&format!(r#"{{"type":"task","id":"a","from":"lead","text":"do","size":"S"{assignee}}}"#));
+            let line: TaskLine = serde_json::from_value(json!({"id":"a","from":"w1"})).unwrap();
+            let got = answered(&channel, line, Some(&answer));
+            assert_eq!((got.size, got.goal.state.is_some()), (raised.then_some(Size::M), raised), "{assignee}");
+        }
+    }
+
+    #[test]
     fn items_that_need_somebody_come_first() {
         let channel = fold(concat!(
             r#"{"type":"join","from":"dot","areas":["*"]}"#,
