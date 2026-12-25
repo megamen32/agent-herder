@@ -85,7 +85,16 @@ fn a_refused_letter_goes_again_with_the_next_one() {
     let unsure = r#"{"type":"wake","from":"b","upTo":1,"atMs":900,"unconfirmed":true,"given":[1]}"#;
     let second = r#"{"type":"wake","from":"b","upTo":2,"atMs":1000,"failed":"cloud_session_archived"}"#;
     let lines = [JOIN, TO_B, unsure, TO_B, second, TO_B];
-    assert_eq!(wakes(&lines, 2000), vec![("b".to_owned(), 3, both)]);
+    assert_eq!(wakes(&lines, 2000), vec![("b".to_owned(), 3, both.clone())]);
+    // A notice that only named the first letter was not refused either.
+    let second_again = second.replace("1000", "1100");
+    for named in [
+        r#"{"type":"wake","from":"b","upTo":1,"atMs":900}"#,
+        r#"{"type":"wake","from":"b","upTo":1,"atMs":900,"unconfirmed":true}"#,
+    ] {
+        let lines = [JOIN, TO_B, named, TO_B, second, &second_again, TO_B];
+        assert_eq!(wakes(&lines, 2000), vec![("b".to_owned(), 3, both.clone())], "{named}");
+    }
 }
 
 #[test]

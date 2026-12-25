@@ -2,7 +2,7 @@ use super::address::{fold_address, fold_post, fold_read, fold_wake, valid_line};
 use super::goal::{check_goal_line, next_goal};
 use super::memory::{check_memory_line, next_memory};
 use super::task::{check_areas, check_task_line, next_task, task_key};
-use super::model::{Channel, Entry, Kind, MAX_TEXT_BYTES, Member, Post, Question};
+use super::model::{Channel, Entry, Kind, MAX_TEXT_BYTES, Member, Post, Question, Refusal};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -248,7 +248,11 @@ fn apply(channel: &mut Channel, entry: Entry) -> bool {
             let up_to = up_to.min(channel.last_seq);
             fold_wake(channel, &from, up_to, at_ms, &given, failed.is_none() && !unconfirmed);
             match failed {
-                Some(why) => channel.refused.insert(from.clone(), why),
+                Some(why) => {
+                    let before = channel.woken.get(&from).map_or(0, |(seq, _)| *seq);
+                    let after = channel.refused.get(&from).map_or(before, |earlier| earlier.after);
+                    channel.refused.insert(from.clone(), Refusal { why, after })
+                }
                 None => channel.refused.remove(&from),
             };
             let sure = given.into_iter().map(|seq| (seq, !unconfirmed));
