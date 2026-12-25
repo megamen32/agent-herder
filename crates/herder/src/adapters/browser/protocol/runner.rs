@@ -25,6 +25,24 @@ fn may_come_back(error: &RpcError) -> bool {
     matches!(error, RpcError::Unavailable | RpcError::Missing)
 }
 
+/// What a call answers when the runner has no tab for it.
+#[derive(Debug, PartialEq, Eq)]
+enum NoAnchor {
+    /// Nothing was sent, whatever the reason: said so, or the owner holds the send as an unknown outcome.
+    NotSent,
+    /// The list has a form without a browser: the chats that herder itself keeps.
+    ListKept,
+    Fail,
+}
+
+fn without_anchor(method: &str, error: &RpcError) -> NoAnchor {
+    match method {
+        "sendMessage" => NoAnchor::NotSent,
+        "listSessions" if may_come_back(error) => NoAnchor::ListKept,
+        _ => NoAnchor::Fail,
+    }
+}
+
 impl Runner {
     /// Opens the runner's tab, or a new one when Chrome was restarted or somebody closed it.
     async fn hold_anchor(&mut self) -> Result<(), RpcError> {
@@ -92,13 +110,12 @@ impl Runner {
             return watchdog::observe(config, params, self.sessions.as_mut()).await;
         }
         if keeps_own_anchor(config.provider, config.bezbrowser.is_some()) {
-            match self.hold_anchor().await {
-                Err(error) if method == "sendMessage" && may_come_back(&error) => {
-                    return methods::cold_refusal(self.config.provider, params);
+            if let Err(error) = self.hold_anchor().await {
+                match without_anchor(method, &error) {
+                    NoAnchor::NotSent => return methods::cold_refusal(self.config.provider, params),
+                    NoAnchor::ListKept => (),
+                    NoAnchor::Fail => return Err(error),
                 }
-                // The list has a form without a browser: the chats that herder itself keeps.
-                Err(error) if method == "listSessions" && may_come_back(&error) => (),
-                held => held?,
             }
         }
         let config = &self.config;
@@ -324,6 +341,20 @@ mod tests {
             (Provider::DeepSeek, false, false),
         ] {
             assert_eq!(keeps_own_anchor(provider, bezbrowser), holds);
+        }
+    }
+
+    #[test]
+    fn table_what_a_call_answers_without_a_tab() {
+        for (method, error, answer) in [
+            ("sendMessage", RpcError::Unavailable, NoAnchor::NotSent),
+            ("sendMessage", RpcError::Identity, NoAnchor::NotSent),
+            ("listSessions", RpcError::Missing, NoAnchor::ListKept),
+            ("listSessions", RpcError::Identity, NoAnchor::Fail),
+            ("getSessionMessages", RpcError::Unavailable, NoAnchor::Fail),
+            ("createSession", RpcError::Unavailable, NoAnchor::Fail),
+        ] {
+            assert_eq!(without_anchor(method, &error), answer, "{method} {error:?}");
         }
     }
 
