@@ -1,7 +1,8 @@
 //! What the neighbouring herders of this machine look like: their instances and
 //! registered sessions, read over meshd in the background. A caller never waits
 //! for a neighbour that has been tried before, so a dead one costs nothing.
-use super::{service::Reply, wire};
+use super::{fanout, service::Reply, wire};
+use futures_util::future::join_all;
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
@@ -13,7 +14,7 @@ pub type Call = Arc<dyn Fn(String, &'static str, Value) -> Reply + Send + Sync>;
 
 /// How long rows of a silent neighbour stay visible, marked with its error.
 const MAX_STALE: Duration = Duration::from_secs(15 * 60);
-/// One session listing is at most this many 128 KiB replies.
+/// The listing of one instance is at most this many pages, the newest chats first.
 const MAX_PAGES: usize = 4;
 const FIRST_ANSWER: Duration = Duration::from_secs(2);
 
@@ -27,6 +28,8 @@ pub struct Neighbour {
     pub sessions: Vec<Value>,
     /// Some sessions of the reachable machine are missing from `sessions`.
     pub partial: bool,
+    /// Instances whose chats could not be read the last time.
+    pub silent: Vec<String>,
     /// Why the machine did not answer the last time.
     pub error: Option<&'static str>,
 }
@@ -35,8 +38,25 @@ pub struct Neighbour {
 struct Entry {
     seen: Neighbour,
     answered: Option<Instant>,
+    /// When each instance listed its chats.
+    heard: BTreeMap<String, Instant>,
     tried: Option<Instant>,
     running: bool,
+}
+
+impl Entry {
+    /// The entry once a read has ended: an instance that listed its chats was heard now.
+    fn after(mut self, read: Result<Neighbour, &'static str>, now: Instant) -> Self {
+        if let Ok(seen) = &read {
+            self.answered = Some(now);
+            let ids = seen.instances.iter().filter_map(|row| row["instance_ref"].as_str());
+            let spoke = ids.filter(|id| !seen.silent.iter().any(|silent| silent == id));
+            self.heard.extend(spoke.map(|id| (id.to_owned(), now)));
+        }
+        let age = self.answered.map_or(Duration::MAX, |at| now - at);
+        let heard = self.heard.iter().map(|(id, at)| (id.clone(), now - *at)).collect();
+        Self { seen: observed(self.seen, age, &heard, read), tried: Some(now), running: false, ..self }
+    }
 }
 
 /// Read again only on demand: often while it answers, rarely while it does not.
@@ -54,17 +74,38 @@ fn instances(reply: &Value, local: &str) -> Option<(String, Vec<Value>)> {
     Some((host, own))
 }
 
-fn failed_source(page: &Value) -> bool {
-    page["sources"].as_array().is_some_and(|all| all.iter().any(|source| source["ok"] == false))
+/// Puts together what each instance answered: its rows and whether they are all.
+fn gathered(host: &str, parts: Vec<(String, Option<(Vec<Value>, bool)>)>) -> (Vec<Value>, bool, Vec<String>) {
+    let (mut sessions, mut partial, mut silent) = (Vec::new(), false, Vec::new());
+    for (instance, part) in parts {
+        let Some((rows, complete)) = part else {
+            silent.push(instance);
+            continue;
+        };
+        partial |= !complete;
+        if let Value::Array(rows) = fanout::named(json!({"sessions":rows}), &instance, host)["sessions"].take() {
+            sessions.extend(rows);
+        }
+    }
+    (sessions, partial || !silent.is_empty(), silent)
 }
 
-/// A failed read keeps what was known; a silent neighbour loses its rows after a while.
-fn observed(before: Neighbour, age: Duration, read: Result<Neighbour, &'static str>) -> Neighbour {
+/// A failed read keeps what was known, of the machine or of one instance; whoever
+/// stays silent loses its rows after a while.
+fn observed(
+    before: Neighbour,
+    age: Duration,
+    heard: &BTreeMap<String, Duration>,
+    read: Result<Neighbour, &'static str>,
+) -> Neighbour {
     match read {
-        Ok(seen) if seen.partial && seen.sessions.is_empty() && age <= MAX_STALE => {
-            Neighbour { sessions: before.sessions, ..seen }
+        Ok(mut seen) => {
+            let recent = |id: &str| heard.get(id).is_some_and(|age| *age <= MAX_STALE);
+            let kept = |row: &&Value| before.instance(row).is_some_and(|id| seen.silent.iter().any(|s| s == id) && recent(id));
+            let kept: Vec<_> = before.sessions.iter().filter(kept).cloned().collect();
+            seen.sessions.extend(kept);
+            seen
         }
-        Ok(seen) => seen,
         Err(error) if age <= MAX_STALE => Neighbour { error: Some(error), ..before },
         Err(error) => Neighbour { error: Some(error), sessions: vec![], ..before },
     }
@@ -117,28 +158,29 @@ impl Neighbours {
     async fn read(&self, key: &str) -> Result<Neighbour, &'static str> {
         let reply = self.call(key, "discover_instances", json!({})).await?;
         let (host, instances) = instances(&reply, &self.local).ok_or("fleet_invalid_metadata")?;
-        let (rows, partial) = self.sessions(key).await;
-        Ok(Neighbour { key: key.into(), host: Some(host), instances, sessions: rows, partial, error: None })
+        let ids = instances.iter().filter_map(|row| row["instance_ref"].as_str());
+        let parts = join_all(ids.map(|id| async move { (id.to_owned(), self.sessions(key, id).await) })).await;
+        let (sessions, partial, silent) = gathered(&host, parts);
+        Ok(Neighbour { key: key.into(), host: Some(host), instances, sessions, partial, silent, error: None })
     }
 
-    /// The listed sessions and whether some may be missing. The machine is
-    /// reachable, so a failed listing is a gap and not silence.
-    async fn sessions(&self, key: &str) -> (Vec<Value>, bool) {
+    /// The chats of one instance and whether these are all; nothing when it did not answer.
+    async fn sessions(&self, key: &str, instance: &str) -> Option<(Vec<Value>, bool)> {
         let mut sessions = Vec::new();
-        let mut args = json!({"scope":"all"});
-        let mut partial = false;
-        for _ in 0..MAX_PAGES {
-            let Ok(page) = self.call(key, "session_list", args.clone()).await else { return (sessions, true) };
-            let Some(rows) = page["sessions"].as_array() else { return (sessions, true) };
+        let mut args = json!({"scope":"all","instance_ref":instance});
+        for page in 0..MAX_PAGES {
+            let reply = self.call(key, "session_list", args.clone()).await.ok();
+            let Some(rows) = reply.as_ref().and_then(|reply| reply["sessions"].as_array()) else {
+                return (page > 0).then_some((sessions, false));
+            };
             sessions.extend(rows.iter().cloned());
-            match page["next_cursor"].as_str() {
+            let reply = reply.as_ref()?;
+            match reply["next_cursor"].as_str() {
                 Some(cursor) => args["cursor"] = json!(cursor),
-                None => return (sessions, partial || page["complete"] == false),
+                None => return Some((sessions, reply["complete"] != false)),
             }
-            // A page with a cursor is incomplete by definition; a failed source is not.
-            partial |= failed_source(&page);
         }
-        (sessions, true)
+        Some((sessions, false))
     }
 
     fn refresh(self: &Arc<Self>) {
@@ -158,13 +200,7 @@ impl Neighbours {
                 let read = read.await.unwrap_or(Err("fleet_reader_failed"));
                 let mut state = this.state();
                 let Some(entry) = state.get_mut(&key) else { return };
-                let now = Instant::now();
-                if read.as_ref().is_ok_and(|seen| !seen.partial || !seen.sessions.is_empty()) {
-                    entry.answered = Some(now);
-                }
-                let age = entry.answered.map_or(Duration::MAX, |at| now - at);
-                entry.seen = observed(std::mem::take(&mut entry.seen), age, read);
-                (entry.tried, entry.running) = (Some(now), false);
+                *entry = std::mem::take(entry).after(read, Instant::now());
             });
         }
     }
@@ -241,13 +277,49 @@ mod tests {
     #[test]
     fn a_failure_keeps_the_known_machine_and_drops_only_old_rows() {
         let known = Neighbour { host: Some("b".into()), sessions: vec![json!(1)], ..Default::default() };
-        let recent = observed(known.clone(), S(60), Err("meshd_send_failed"));
+        let none = BTreeMap::new();
+        let recent = observed(known.clone(), S(60), &none, Err("meshd_send_failed"));
         assert_eq!((recent.sessions.len(), recent.error), (1, Some("meshd_send_failed")));
-        let old = observed(known.clone(), MAX_STALE + S(1), Err("meshd_send_failed"));
+        let old = observed(known.clone(), MAX_STALE + S(1), &none, Err("meshd_send_failed"));
         assert_eq!((old.host.as_deref(), old.sessions.len()), (Some("b"), 0));
-        assert_eq!(observed(recent, S(60), Ok(known.clone())), known);
-        let gap = Neighbour { host: Some("b".into()), partial: true, ..Default::default() };
-        assert_eq!(observed(known, S(60), Ok(gap)).sessions.len(), 1);
+        assert_eq!(observed(recent, S(60), &none, Ok(known.clone())), known);
+    }
+
+    #[test]
+    fn a_silent_instance_keeps_its_rows_for_a_while() {
+        let row = |id: &str| json!({"instance_ref":id,"id":id});
+        let before = Neighbour { sessions: vec![row("well"), row("late"), row("dead"), row("gone")], ..Default::default() };
+        let read = Neighbour { sessions: vec![row("well")], silent: vec!["late".into(), "dead".into()], ..Default::default() };
+        let heard = BTreeMap::from([("late".to_owned(), S(60)), ("dead".to_owned(), MAX_STALE + S(1)), ("gone".to_owned(), S(60))]);
+        assert_eq!(observed(before, S(0), &heard, Ok(read)).sessions, [row("well"), row("late")]);
+    }
+
+    #[test]
+    fn only_an_instance_that_answered_is_heard_again() {
+        let start = Instant::now();
+        let read = |silent: &[&str]| {
+            let instances = ["a", "b"].map(|id| json!({"instance_ref":id})).to_vec();
+            let sessions = ["a", "b"].iter().filter(|id| !silent.contains(id)).map(|id| json!({"instance_ref":id})).collect();
+            Ok(Neighbour { instances, sessions, silent: silent.iter().map(|s| s.to_string()).collect(), ..Default::default() })
+        };
+        let first = Entry { running: true, ..Default::default() }.after(read(&[]), start);
+        assert_eq!((first.running, first.tried, first.answered), (false, Some(start), Some(start)));
+        let late = first.clone().after(read(&["b"]), start + S(60));
+        assert_eq!(late.heard, BTreeMap::from([("a".to_owned(), start + S(60)), ("b".to_owned(), start)]));
+        assert_eq!(late.seen.sessions.len(), 2);
+        let old = late.after(read(&["b"]), start + MAX_STALE + S(1));
+        assert_eq!(old.seen.sessions, [json!({"instance_ref":"a"})]);
+        let failed = first.after(Err("meshd_send_failed"), start + S(9));
+        assert_eq!((failed.answered, failed.tried, failed.seen.sessions.len()), (Some(start), Some(start + S(9)), 2));
+    }
+
+    #[test]
+    fn rows_are_gathered_under_the_name_of_their_instance() {
+        let parts = vec![("a".into(), Some((vec![json!({"id":1})], true))), ("b".into(), None)];
+        let row = json!({"id":1,"instance_ref":"a","node_ref":"host"});
+        assert_eq!(gathered("host", parts), (vec![row], true, vec!["b".into()]));
+        assert_eq!(gathered("host", vec![("a".into(), Some((vec![], true)))]), (vec![], false, vec![]));
+        assert_eq!(gathered("host", vec![("a".into(), Some((vec![], false)))]), (vec![], true, vec![]));
     }
 
     #[test]
@@ -300,5 +372,27 @@ mod tests {
         let all = Neighbours::new("me", ["endless", "gap", "slow"].map(str::to_owned), call);
         let seen: Vec<_> = all.snapshot().await.into_iter().map(|n| (n.sessions.len(), n.partial, n.error)).collect();
         assert_eq!(seen, [(4, true, None), (1, true, None), (0, true, None)]);
+    }
+
+    /// Live on server-100: Codex has hundreds of chats and filled every page of the
+    /// merged listing, and an instance that failed once lost its chats.
+    #[tokio::test]
+    async fn no_instance_takes_the_place_of_another() {
+        let call: Call = Arc::new(|_, tool, args| {
+            Box::pin(async move {
+                let row = |id: &str| json!({"instance_ref":id,"node_ref":"b","harness":"h"});
+                let chat = |id: &str| json!({"session_ref":format!("s-{id}"),"id":id});
+                match (tool, args["instance_ref"].as_str()) {
+                    ("discover_instances", _) => Ok(json!({"instances":[row("endless"),row("refuses"),row("last")]})),
+                    (_, None | Some("endless")) => Ok(json!({"sessions":[chat("endless")],"next_cursor":"more"})),
+                    (_, Some("last")) => Ok(json!({"sessions":[chat("last")],"complete":true})),
+                    _ => Err("fleet_owner_refused"),
+                }
+            })
+        });
+        let seen = Neighbours::new("me", ["b".to_owned()], call).snapshot().await.remove(0);
+        let owners: Vec<_> = seen.sessions.iter().map(|row| (row["id"].as_str().unwrap(), seen.instance(row))).collect();
+        assert_eq!(owners.last(), Some(&("last", Some("last"))), "{owners:?}");
+        assert_eq!((owners.len(), seen.partial), (MAX_PAGES + 1, true));
     }
 }

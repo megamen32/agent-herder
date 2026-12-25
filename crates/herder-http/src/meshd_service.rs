@@ -44,6 +44,21 @@ async fn listing(
         .unwrap_or(Err("owner_deadline"))
 }
 
+/// One page of a listing of these owners that fits a meshd reply.
+async fn gather(owners: &[&Owner], tool: &str, args: &serde_json::Value) -> Result<serde_json::Value, &'static str> {
+    let targets = fanout::plan(tool, args, owners.iter().map(|o| o.instance.as_str()))?;
+    let replies = join_all(targets.into_iter().map(|(index, position)| {
+        let owner = owners[index];
+        let args = fanout::owner_args(tool, position.request(args.clone()), &owner.instance, &owner.node);
+        async move {
+            let reply = listing(&owner.call, tool, args).await.map(|reply| fanout::named(reply, &owner.instance, &owner.node));
+            (owner.instance.as_str(), position, reply)
+        }
+    }))
+    .await;
+    fanout::bounded(tool, replies)
+}
+
 /// The owners as they are now, read for each call so an owner added at runtime takes part at once.
 fn owners_of(readers: &[crate::preflight::Reader]) -> Vec<Owner> {
     readers
@@ -83,28 +98,14 @@ fn compose(
             }
             let owners = owners_now();
             let index = match fanout::route(&tool, &args) {
-                Route::All if !owners.is_empty() => {
-                    let targets =
-                        fanout::plan(&tool, &args, owners.iter().map(|o| o.instance.as_str()))?;
-                    let replies = join_all(targets.into_iter().map(|(index, position)| {
-                        let owner = &owners[index];
-                        let args = fanout::owner_args(
-                            &tool,
-                            position.request(args.clone()),
-                            &owner.instance,
-                            &owner.node,
-                        );
-                        let tool = &tool;
-                        async move {
-                            let reply = listing(&owner.call, tool, args).await.map(|reply| fanout::named(reply, &owner.instance, &owner.node));
-                            (owner.instance.as_str(), position, reply)
-                        }
-                    }))
-                    .await;
-                    return fanout::bounded(&tool, replies);
-                }
+                Route::All if !owners.is_empty() => return gather(&owners.iter().collect::<Vec<_>>(), &tool, &args).await,
                 Route::Instance(id) => {
-                    fanout::unique(owners.iter().map(|o| Some(o.instance == id)))
+                    let index = fanout::unique(owners.iter().map(|o| Some(o.instance == id)));
+                    // A native page may not fit one reply, so it is cut like a merged one.
+                    if let Some(index) = index.filter(|_| tool == "session_list") {
+                        return gather(&[&owners[index]], &tool, &args).await;
+                    }
+                    index
                 }
                 Route::Session(id) => {
                     let readers = owners.clone();
