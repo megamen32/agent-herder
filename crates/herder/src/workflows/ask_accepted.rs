@@ -113,7 +113,7 @@ pub(super) fn delivery_uncertain(dispatch: &Value) -> bool {
 /// no dispatch at all keep the retry).
 pub(super) fn may_resend(dispatch: Option<&Value>) -> bool {
     dispatch.is_none_or(|dispatch| dispatch["non_retryable_admission"] != true
-        && !reconcile::observation_present(dispatch)
+        && !reconcile::observation_present(dispatch) && !reconcile::armed(dispatch)
         && !prompt_accepted(dispatch) && !delivery_uncertain(dispatch))
 }
 

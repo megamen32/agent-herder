@@ -333,8 +333,12 @@ impl WorkflowApplication {
         if let Some(port) = baseline_port {
             if !self.prepare_ask_baseline(&id, &call, &session_ref, generation, &request_key,
                 &prompt, started_at, port, &host.identity).await {
-                self.fail_ask_with_retry(&id, &source, &journal, &call,
-                    "ask delivery baseline is no longer current; not sent again", false, None);
+                // A stale dispatch must not overwrite an already armed one.
+                if !self.jobs.get(&id).ok().flatten().and_then(|job| job.result)
+                    .is_some_and(|v| super::ask_accepted::reconcile::armed(&v["dispatch"][&call.key])) {
+                    self.fail_ask_with_retry(&id, &source, &journal, &call,
+                        "ask delivery baseline is no longer current; not sent again", false, None);
+                }
                 return;
             }
             if let Some(error) = wall_timeout(&call, &json!({"started_at": started_at})) {
@@ -342,6 +346,13 @@ impl WorkflowApplication {
                 return;
             }
         }
+        let armed = baseline_port.is_some();
+        let now = unix_ms();
+        let fields = json!({"dispatched":true,"dispatched_at":now,"last_activity_at":now,
+            "delivery_key":request_key,"awaiting_receipt":true,"turn_id":null,
+            "last_message_id":inherited["last_message_id"],"effort":effort,"is_codex":is_codex,
+            "schema_attempts":0,"schema_retries":schema_retries,"schema":schema,"questions":questions});
+        let prompt_digest = digest(prompt.as_bytes());
         let deliver = catalog::Request::Deliver(catalog::Deliver::Session {
             settings,
             session_ref: session_ref.clone(),
@@ -363,14 +374,23 @@ impl WorkflowApplication {
         if !self.reserve_agent_delivery(&id, &call, &native_session_id) {
             return;
         }
+        if armed && !self.arm_ask_delivery(&id, &call, &session_ref, generation, &request_key, &prompt_digest, &fields) {
+            return;
+        }
         let Some(result) = deliver_port.call(&host.identity, deliver).await else {
+            if armed && !self.release_ask_arm(&id, &call, &session_ref, generation, &request_key) { return; }
             if role_session {
                 self.record_refusal(&id, &call.key, Some(ask_target::not_sent(None)));
             }
             fail("deliver unsupported");
             return;
         };
+        let no_effect = super::ask_accepted::reconcile::direct_refusal(&result) && !delivery_may_have_landed(&result);
+        if armed && no_effect && !self.release_ask_arm(&id, &call, &session_ref, generation, &request_key) {
+            return;
+        }
         if !mutating
+            && (!armed || no_effect)
             && result.is_error == Some(true)
             && result.structured_content.as_ref().is_some_and(|content| {
                 content["code"] == "scope_busy" && content["effect"] == "none"
@@ -398,7 +418,7 @@ impl WorkflowApplication {
             }
             return;
         }
-        if result.is_error == Some(true) && !delivery_may_have_landed(&result) {
+        if result.is_error == Some(true) && (!armed || no_effect) && !delivery_may_have_landed(&result) {
             let refusal = result.structured_content.clone();
             let refusal = if role_session {
                 Some(ask_target::not_sent(refusal))
@@ -420,16 +440,23 @@ impl WorkflowApplication {
             ));
             return;
         }
-        let needs_receipt = delivery_requires_receipt(&result);
         let turn_id = native_delivery_id(&result);
+        let needs_receipt = delivery_requires_receipt(&result) || armed && result.is_error == Some(true) && !no_effect;
         let _ = self.jobs.update(&id, |job| {
+            if armed && !super::ask_accepted::reconcile::exact_pending(job, &call, &session_ref, generation) {
+                return;
+            }
             if job.state == JobState::Waiting
                 && let Some(result) = job.result.as_mut().filter(|result| result.is_object())
             {
                 let dispatch = &mut result["dispatch"][&call.key];
+                if armed && !super::ask_accepted::reconcile::arm_matches(dispatch, &request_key, generation) {
+                    return;
+                }
+                if !needs_receipt { dispatch["ask_delivery_armed"] = Value::Null; }
                 let now = unix_ms();
                 dispatch["dispatched"] = json!(true);
-                dispatch["dispatched_at"] = json!(now);
+                if !armed { dispatch["dispatched_at"] = json!(now); }
                 dispatch["last_activity_at"] = json!(now);
                 dispatch["delivery_key"] = json!(request_key);
                 dispatch["awaiting_receipt"] = json!(needs_receipt);

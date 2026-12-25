@@ -59,6 +59,7 @@ pub(super) fn dispatch_requires_reconciliation(
                     return super::ask_accepted::reconcile::observed_prompt(slot).is_none()
                         || !settled_accepted(snapshot, live_result, key, slot, &kept_success);
                 }
+                if super::ask_accepted::reconcile::armed(slot) { return true; }
                 if slot["ask_delivery_baseline"].is_object()
                     && (slot["awaiting_receipt"] == true
                         || slot["turn_id"].as_str().is_none_or(str::is_empty)

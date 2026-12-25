@@ -122,7 +122,19 @@ async fn persisted_host_reopen_after_accepted_ask_without_result_never_redeliver
     // remains permanently suspended at the provider response (no post-call save).
     drop(original);
     let reopened = reopen_ask_host(directory.path(), provider, child.clone());
-    let done = terminal_with_ticks(&reopened, &run.id).await;
+    assert!(reopened.inflight.lock().unwrap().is_empty(), "fresh host has no original task");
+    assert_eq!(before["dispatched"], true, "potential admission persisted before effect");
+    assert_eq!(before["awaiting_receipt"], true);
+    assert!(before["ask_delivery_armed"].is_object());
+    let done = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            reopened.tick();
+            assert_eq!(child.state.lock().unwrap().sent.len(), 1, "duplicate delivery before terminal result");
+            if let Some(job) = reopened.jobs.get(&run.id).unwrap() && job.state.terminal() { break job; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap_or_else(|_| panic!("reopened run stalled; sends={}, state={:?}",
+        child.state.lock().unwrap().sent.len(), reopened.jobs.get(&run.id).unwrap()));
     let state = child.state.lock().unwrap();
     assert_eq!(state.sent.len(), 1, "reopened ask re-delivered; pre-crash dispatched={}, awaiting={}",
         before["dispatched"], before["awaiting_receipt"]);

@@ -183,13 +183,49 @@ pub(in crate::workflows) fn observed_prompt(dispatch: &Value) -> Option<&str> {
 /// Pure: only explicit, noncontradictory non-submission evidence can release
 /// an original receipt wait for a retry. A generic failure or missing receipt cannot.
 pub(in crate::workflows) fn proves_no_send(content: &Value) -> bool {
+    if content["found"] != true || !no_effect_fields(content) { return false; }
     let state = content["state"].as_str();
     let absence = if state == Some("definitely_not_sent") {
         content["effect"].is_null() || content["effect"] == "none"
     } else {
         matches!(state, Some("refused" | "failed" | "rejected")) && content["effect"] == "none"
     };
-    absence && content["native_receipt"].is_null() && content["turn_failure"].is_null()
+    let task = &content["task_result"];
+    let nested = matches!(state, Some("refused" | "failed" | "rejected"))
+        && content["effect"].is_null() && content["task_status"] == "completed"
+        && task["isError"] == true && task["structuredContent"]["effect"] == "none"
+        && no_effect_fields(&task["structuredContent"]);
+    (absence || nested) && (task.is_null() || task["isError"] == true
+        && task["structuredContent"]["effect"] == "none" && no_effect_fields(&task["structuredContent"]))
+}
+
+fn no_effect_fields(content: &Value) -> bool {
+    content.is_object() && content.get("admitted").is_none_or(|v| v == false)
+        && content["native_receipt"].is_null() && content["native_receipt_id"].is_null()
+        && content["turn_failure"].is_null()
+        && content.get("outcome").is_none_or(|v| v == "none" || v == "not_sent")
+}
+
+pub(in crate::workflows) fn direct_refusal(result: &CallToolResult) -> bool {
+    result.is_error == Some(true) && result.structured_content.as_ref().is_some_and(|content|
+        content["effect"] == "none" && no_effect_fields(content))
+}
+
+pub(in crate::workflows) fn armed(dispatch: &Value) -> bool {
+    !dispatch["ask_delivery_armed"].is_null()
+}
+
+pub(in crate::workflows) fn coherent_receipt(content: &Value, session: &str, key: &str) -> bool {
+    content["found"] == true
+        && content.get("session_ref").is_none_or(|v| v == session)
+        && content.get("request_key").is_none_or(|v| v == key)
+        && content.get("delivery_key").is_none_or(|v| v == key)
+}
+
+pub(in crate::workflows) fn admitted_receipt(content: &Value) -> bool {
+    content.get("admitted").is_none_or(|v| v == true)
+        && content["effect"] != "none"
+        && !matches!(content["state"].as_str(), Some("refused" | "rejected" | "definitely_not_sent"))
 }
 
 /// A persisted observation (even malformed) is not authorization to resend.
@@ -197,9 +233,19 @@ pub(in crate::workflows) fn observation_present(dispatch: &Value) -> bool {
     dispatch.get("observed_delivery").is_some_and(|value| !value.is_null())
 }
 
-fn exact_pending(job: &JobRecord, call: &PendingCall, session: &str, generation: u64) -> bool {
+pub(in crate::workflows) fn arm_matches(dispatch: &Value, key: &str, generation: u64) -> bool {
+    let arm = &dispatch["ask_delivery_armed"];
+    arm["delivery_key"] == key && dispatch["delivery_key"] == key
+        && arm["generation"].as_u64() == Some(generation)
+        && arm["session_ref"] == dispatch["session_ref"]
+        && arm["baseline_digest"] == digest(dispatch["ask_delivery_baseline"].to_string().as_bytes())
+        && dispatch["awaiting_receipt"] == true && dispatch["turn_id"].is_null()
+}
+
+pub(in crate::workflows) fn exact_pending(job: &JobRecord, call: &PendingCall, session: &str, generation: u64) -> bool {
     job.state == JobState::Waiting && job.result.as_ref().is_some_and(|result| {
-        result["pending"].as_array().is_some_and(|pending| pending.iter().any(|row| row["key"] == call.key))
+        result["pending"].as_array().is_some_and(|pending| pending.iter().any(|row| row["key"] == call.key
+            && row["issued_rev"].as_u64().unwrap_or_default() == call.issued_rev))
             && result["journal"].get(call.key.as_str()).is_none()
             && result["generations"][&call.key].as_u64().unwrap_or_default() == generation
             && result["dispatch"][&call.key]["session_ref"] == session
@@ -233,7 +279,7 @@ impl WorkflowApplication {
         let Some(job) = existing else { return false; };
         let result = job.result.as_ref().expect("active ask has result");
         let dispatch = &result["dispatch"][&call.key];
-        if observation_present(dispatch) || dispatch["dispatched"] == true || dispatch["awaiting_receipt"] == true {
+        if armed(dispatch) || observation_present(dispatch) || dispatch["dispatched"] == true || dispatch["awaiting_receipt"] == true {
             return false;
         }
         let saved = &dispatch["ask_delivery_baseline"];
@@ -246,7 +292,7 @@ impl WorkflowApplication {
         let saved = self.jobs.update(id, |job| {
             if !exact_pending(job, call, session, generation) { return; }
             let dispatch = &mut job.result.as_mut().expect("active ask has result")["dispatch"][&call.key];
-            if observation_present(dispatch) || dispatch["dispatched"] == true || dispatch["awaiting_receipt"] == true { return; }
+            if armed(dispatch) || observation_present(dispatch) || dispatch["dispatched"] == true || dispatch["awaiting_receipt"] == true { return; }
             if dispatch["ask_delivery_baseline"]["delivery_key"] == key {
                 admitted = baseline_matches(&dispatch["ask_delivery_baseline"], session, key, generation, &prompt_digest);
                 return;
@@ -256,6 +302,50 @@ impl WorkflowApplication {
             admitted = true;
         });
         saved.is_ok() && admitted
+    }
+
+    /// Persist potential admission before crossing the provider boundary. The
+    /// exact baseline binds this arm to the immutable wire prompt and generation.
+    pub(in crate::workflows) fn arm_ask_delivery(
+        &self, id: &str, call: &PendingCall, session: &str, generation: u64,
+        key: &str, prompt_digest: &str, fields: &Value,
+    ) -> bool {
+        let mut armed_now = false;
+        let saved = self.jobs.update(id, |job| {
+            if !exact_pending(job, call, session, generation) { return; }
+            let dispatch = &mut job.result.as_mut().expect("pending ask result")["dispatch"][&call.key];
+            let saved = &dispatch["ask_delivery_baseline"];
+            if armed(dispatch) || observation_present(dispatch) || dispatch["dispatched"] == true
+                || dispatch["awaiting_receipt"] == true
+                || !baseline_matches(saved, session, key, generation, prompt_digest) { return; }
+            let arm = json!({"delivery_key":key,"session_ref":session,"generation":generation,
+                "baseline_digest":digest(saved.to_string().as_bytes())});
+            let object = dispatch.as_object_mut().expect("pending dispatch");
+            object.extend(fields.as_object().expect("dispatch fields").clone());
+            object.insert("ask_delivery_armed".into(), arm);
+            armed_now = true;
+        });
+        saved.is_ok() && armed_now
+    }
+
+    /// Only a direct proven no-effect result can release this exact arm.
+    pub(in crate::workflows) fn release_ask_arm(
+        &self, id: &str, call: &PendingCall, session: &str, generation: u64, key: &str,
+    ) -> bool {
+        let mut released = false;
+        let saved = self.jobs.update(id, |job| {
+            if !exact_pending(job, call, session, generation) { return; }
+            let dispatch = &mut job.result.as_mut().expect("pending ask result")["dispatch"][&call.key];
+            if !arm_matches(dispatch, key, generation) || observation_present(dispatch) { return; }
+            dispatch["ask_delivery_armed"] = Value::Null;
+            dispatch["dispatched"] = json!(false);
+            dispatch["awaiting_receipt"] = json!(false);
+            dispatch["ask_delivery_baseline"] = Value::Null;
+            dispatch["ask_observation_retry_at"] = Value::Null;
+            dispatch["refusal"] = json!({"effect":"none"});
+            released = true;
+        });
+        saved.is_ok() && released
     }
 
     /// Read-only fallback during original receipt polling. Exact pending identity,
@@ -424,12 +514,18 @@ mod tests {
     }
     #[test]
     fn only_noncontradictory_pre_submission_proof_allows_retry() {
+        assert!(direct_refusal(&CallToolResult::structured_error(json!({"effect":"none","code":"scope_busy"}))));
+        assert!(!direct_refusal(&CallToolResult::structured_error(json!({"effect":"none","admitted":true}))));
+        assert!(!direct_refusal(&CallToolResult::structured_error(json!({"effect":"unknown"}))));
         for (receipt, expected) in [
             (json!({"found":false}), false),
             (json!({"state":"failed"}), false),
             (json!({"state":"rejected","effect":"unknown"}), false),
             (json!({"found":true,"state":"definitely_not_sent"}), true),
             (json!({"found":true,"state":"refused","effect":"none","admitted":false}), true),
+            (json!({"found":true,"state":"rejected","task_status":"completed","task_result":{"isError":true,"structuredContent":{"effect":"none"}}}), true),
+            (json!({"found":true,"state":"rejected","task_status":"completed","task_result":{"isError":true,"structuredContent":{"effect":"none","admitted":true}}}), false),
+            (json!({"found":true,"state":"rejected","effect":"none","native_receipt_id":"native"}), false),
             (json!({"state":"definitely_not_sent"}), false),
             (json!({"found":false,"state":"definitely_not_sent"}), false),
             (json!({"found":false,"state":"rejected","effect":"none"}), false),
