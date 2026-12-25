@@ -71,6 +71,16 @@ fn a_letter_given_in_full_holds_nothing_back() {
     assert_eq!(unread, [2]);
 }
 
+/// A session that took nothing is asked again with the next letter, at once and
+/// with the letters it did not take: it may have opened in the meantime.
+#[test]
+fn a_refused_letter_goes_again_with_the_next_one() {
+    let refused = r#"{"type":"wake","from":"b","upTo":1,"atMs":1000,"failed":"cloud_session_archived"}"#;
+    let both = vec!["a".to_owned(), "a".to_owned()];
+    assert_eq!(wakes(&[JOIN, TO_B, refused], 2000), vec![], "no new letter, no new knock");
+    assert_eq!(wakes(&[JOIN, TO_B, refused, TO_B], 2000), vec![("b".to_owned(), 2, both)]);
+}
+
 #[test]
 fn delivery_outcomes_decide_the_next_step() {
     let after = |failures| {

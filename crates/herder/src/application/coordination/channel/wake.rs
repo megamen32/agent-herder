@@ -67,11 +67,14 @@ pub fn due_wakes(channel: &Channel, now_ms: i64) -> Vec<Wake> {
                 .filter(|post| calls_for(channel, post, me))
                 .filter(|post| is_first(channel, sharing, post, me))
                 .partition(|post| role_wait(channel, me, post.seq).unwrap_or(post.seq <= woken));
-            let waits = told.iter().any(|post| !given.is_some_and(|given| given.contains_key(&post.seq)));
+            // Nothing arrived, so the reader holds nothing back and still needs those letters.
+            let refused = channel.refused.contains_key(me);
+            let waits = !refused && told.iter().any(|post| !given.is_some_and(|given| given.contains_key(&post.seq)));
             if waits && now_ms < woken_at.saturating_add(REWAKE_MS) {
                 return None;
             }
             let up_to = letters.last()?.seq;
+            let letters: Vec<&Post> = if refused { told.into_iter().chain(letters).collect() } else { letters };
             let addressed = addressed_roles(channel, &letters);
             let lapsed = addressed
                 .iter()
