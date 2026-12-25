@@ -69,12 +69,17 @@ fn millis(stamp: &str) -> Option<i64> {
         .map(|t| t.timestamp_millis())
 }
 
+/// The two explicit balance-blocking statuses are the same eligibility fact.
+pub(crate) fn is_insufficient_balance(status: Option<&str>) -> bool {
+    matches!(status, Some("credits_exhausted" | "insufficient_balance"))
+}
+
 /// What the router's own connection test says about an account that has no
 /// fresh window.
 fn status_class(status: Option<&str>) -> &'static str {
     match status.unwrap_or_default() {
         "expired" | "banned" | "unauthorized" | "invalid" => "auth",
-        "credits_exhausted" => "insufficient_balance",
+        status if is_insufficient_balance(Some(status)) => "insufficient_balance",
         "error" | "unavailable" => "provider_error",
         _ => "no_fresh_account_snapshot",
     }
