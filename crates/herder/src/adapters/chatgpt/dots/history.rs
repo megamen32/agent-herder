@@ -348,6 +348,85 @@ mod tests {
         assert!(result.omitted);
     }
 
+    fn skipped_row(id:&str, deleted:bool) -> Value {
+        if deleted { json!({"id":id,"deleted_at":"2026-12-20T10:09:00Z","content":{}}) }
+        else { json!({"id":id,"account_user_id":"person","created_at":"2026-12-20T10:05:00Z",
+            "content":{"attachments":[{"id":"fixture-file"}]}}) }
+    }
+
+    fn assert_newest_skipped_conflict(deleted:bool) {
+        let room=binding();
+        {
+            let mut newest=page(&[5,6],Some("a"));
+            newest["items"][0]=skipped_row("m5",deleted);
+            let mut h=RoomHistory::start(room.clone(),&newest,20).unwrap();
+            assert_eq!(h.accept_older("a",&room,&page(&[3,4,5],None)),Err(HistoryError::ConflictingOverlap),
+                "skipped newest identity {deleted} must not become an older text row");
+            let result=h.finish().unwrap();
+            assert_eq!(ids(&result),["m6"]);
+            assert!(result.omitted);
+        }
+    }
+
+    #[test]
+    fn deleted_newest_identity_cannot_be_resurrected() { assert_newest_skipped_conflict(true); }
+
+    #[test]
+    fn attachment_only_newest_identity_cannot_become_older_text() { assert_newest_skipped_conflict(false); }
+
+    fn assert_older_skipped_conflict(deleted:bool) {
+        let room=binding();
+        {
+            let mut older=page(&[3,4,5],None);
+            older["items"][2]=skipped_row("m5",deleted);
+            let mut h=RoomHistory::start(room.clone(),&page(&[5,6],Some("a")),20).unwrap();
+            assert_eq!(h.accept_older("a",&room,&older),Err(HistoryError::ConflictingOverlap));
+            let result=h.finish().unwrap();
+            assert_eq!(ids(&result),["m5","m6"],"preserve only the newer validated suffix");
+            assert!(result.omitted);
+        }
+    }
+
+    #[test]
+    fn older_deleted_identity_conflicts_with_validated_live_text() { assert_older_skipped_conflict(true); }
+
+    #[test]
+    fn older_attachment_only_identity_conflicts_with_validated_live_text() { assert_older_skipped_conflict(false); }
+
+    fn assert_within_page_conflict(deleted:bool) {
+        let room=binding();
+        {
+            for reverse in [true,false] {
+                let mut mixed=page(&[5,5,6],None);
+                mixed["items"][if reverse {1} else {0}]=skipped_row("m5",deleted);
+                assert!(matches!(RoomHistory::start(room.clone(),&mixed,20),Err(HistoryError::ConflictingOverlap)));
+            }
+        }
+    }
+
+    #[test]
+    fn deleted_and_visible_identity_within_one_page_is_invalid() { assert_within_page_conflict(true); }
+
+    #[test]
+    fn attachment_only_and_visible_identity_within_one_page_is_invalid() { assert_within_page_conflict(false); }
+
+    #[test]
+    fn repeated_valid_skipped_boundary_does_not_leak_or_consume_message_limit() {
+        let room=binding();
+        for deleted in [true,false] {
+            let mut newest=page(&[5,6],Some("a"));
+            newest["items"][0]=skipped_row("m5",deleted);
+            let mut older=page(&[3,4,5],None);
+            older["items"][2]=skipped_row("m5",deleted);
+            let mut h=RoomHistory::start(room.clone(),&newest,3).unwrap();
+            assert_eq!(h.older_cursor(),Some("a"),"one displayed row is not a full limit");
+            h.accept_older("a",&room,&older).unwrap();
+            let result=h.finish().unwrap();
+            assert_eq!(ids(&result),["m3","m4","m6"]);
+            assert!(!result.omitted);
+        }
+    }
+
     #[test]
     fn malformed_foreign_and_conflicting_older_pages_do_not_replace_the_suffix() {
         let room=binding();
