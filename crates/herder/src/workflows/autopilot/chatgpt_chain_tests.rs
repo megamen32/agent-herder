@@ -303,11 +303,15 @@ fn tick_among(store: &Store, world: &World, leader_rounds: &Cell<usize>, now_ms:
 
 /// A chat whose first row is the owner's `/autopilot` command and whose first answer is in place.
 fn started() -> (Store, World) {
+    started_with(COMMAND)
+}
+
+fn started_with(command: &str) -> (Store, World) {
     let mut record = ChatRecord::new(PROFILE, CHAT);
     record.cursor = Some(String::new());
     let store = Store { stored: RefCell::new(record) };
     let world = World::default();
-    world.rows.borrow_mut().push(work_row(&owner_row(), COMMAND_ID, Some(COMMAND), T0));
+    world.rows.borrow_mut().push(work_row(&owner_row(), COMMAND_ID, Some(command), T0));
     world.rows.borrow_mut().push(work_row(&executor_row(), "r1", None, T0 + 1_000));
     (store, world)
 }
@@ -377,4 +381,21 @@ fn a_second_chat_of_the_account_starts_while_the_first_runs() {
     tick_among(&store, &world, &Cell::new(0), 1_000, &account.chat_reservation(CHAT), &[first]);
     assert!(store.stored.borrow().active.is_some(), "the second chat runs too");
     assert_eq!(world.log.borrow().as_slice(), ["enqueue:Summarizer"]);
+}
+
+/// 25.12, chat 6b2df375: the task began on the command line and went on below it. The herder read the chat and
+/// started nothing, without a word. The whole text is the task, and the summarizer reads it once.
+#[test]
+fn a_task_of_several_lines_that_begins_on_the_command_line_starts_the_run() {
+    let (store, world) = started_with("/autopilot Task: keep the creator session.\n\nSteps:\n1. a red test");
+    tick(&store, &world, &Cell::new(0), 1_000);
+    assert_eq!(world.log.borrow().as_slice(), ["enqueue:Summarizer"]);
+    let stored = store.stored.borrow();
+    let asked = stored.runtime.pending.iter().find_map(|intent| match &intent.effect {
+        Effect::AskSummarizer { prompt, .. } => Some(prompt.clone()),
+        _ => None,
+    }).expect("the summarizer is asked");
+    for line in ["Task: keep the creator session.", "1. a red test"] {
+        assert_eq!(asked.matches(line).count(), 1, "{line:?} in {asked}");
+    }
 }
