@@ -1,4 +1,6 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "../support/fixture_root.rs"]
+mod fixture_root;
 use herder::process::UnlaunchedCancellation;
 use herder::process::{
     AttachRequest, CompletionReason, ExecutionSnapshot, ExecutionState, ExecutionStore,
@@ -13,7 +15,7 @@ use std::{
     process::Command,
     sync::Arc,
     thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 mod attach_recovery;

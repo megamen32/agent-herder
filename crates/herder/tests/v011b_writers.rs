@@ -1,22 +1,16 @@
+#[path = "support/fixture_root.rs"]
+mod fixture_root;
 use std::{
     io::{BufRead, BufReader, Write},
     path::PathBuf,
     process::{Command, Stdio},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 #[test]
 fn compiled_old_writer_is_fenced_and_failed_intent_rolls_back() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let fixture = root.join("tests/v011b/Cargo.toml");
-    let tmp = std::env::temp_dir().join(format!(
-        "herder-v011b-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let tmp = std::env::temp_dir().join(fixture_root::unique("herder-v011b"));
     std::fs::create_dir(&tmp).unwrap();
     let target = tmp.join("target");
     let status = Command::new(env!("CARGO"))

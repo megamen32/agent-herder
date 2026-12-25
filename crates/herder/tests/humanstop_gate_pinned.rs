@@ -1,12 +1,13 @@
 #![allow(dead_code)]
 #![cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "support/fixture_root.rs"]
+mod fixture_root;
 #[path = "../src/application/target_gate.rs"]
 mod target_gate;
 use std::{
     fs::{self, OpenOptions},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, symlink},
     path::PathBuf,
-    time::{SystemTime, UNIX_EPOCH},
 };
 struct Dir(PathBuf);
 impl Drop for Dir {
@@ -16,14 +17,7 @@ impl Drop for Dir {
 }
 #[test]
 fn pinned_gate_rejects_replaced_linked_or_public_inode_and_serializes() {
-    let path = std::env::temp_dir().canonicalize().unwrap().join(format!(
-        "herder-pinned-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let path = std::env::temp_dir().canonicalize().unwrap().join(fixture_root::unique("herder-pinned"));
     fs::create_dir(&path).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
     let _dir = Dir(path.clone());
@@ -59,14 +53,7 @@ fn pinned_gate_rejects_replaced_linked_or_public_inode_and_serializes() {
 
 #[test]
 fn guard_drop_unlocks_even_when_descriptor_was_inherited() {
-    let path = std::env::temp_dir().canonicalize().unwrap().join(format!(
-        "herder-gate-dup-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let path = std::env::temp_dir().canonicalize().unwrap().join(fixture_root::unique("herder-gate-dup"));
     fs::create_dir(&path).unwrap();
     let _dir = Dir(path.clone());
     let gate = path.join("gate");

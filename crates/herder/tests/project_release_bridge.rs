@@ -53,7 +53,7 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
-        let root = fixture_root::fresh();
+        let root = fixture_root::fresh("herder-release-bridge");
         fs::create_dir(&root).unwrap();
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
         let executable = root.join("herder_resource_bridge");

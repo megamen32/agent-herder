@@ -1,4 +1,6 @@
 #![cfg(target_os = "linux")]
+#[path = "../support/fixture_root.rs"]
+mod fixture_root;
 use herder::{
     application::{
         reconcile::{DurableDispatch, ReceiptBinding, dispatch_payload_binding},
@@ -29,7 +31,6 @@ use std::{
         atomic::{AtomicUsize, Ordering},
         mpsc,
     },
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 mod archive_migration;
