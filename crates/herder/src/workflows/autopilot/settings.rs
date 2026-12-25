@@ -147,22 +147,22 @@ pub fn document_path() -> Option<PathBuf> {
     Some(dir.join(FILE_NAME))
 }
 
-/// Edge: the section from the file. A missing file means no section; a corrupt file is an error
+/// Edge: a section of the file. A missing file means no section; a corrupt file is an error
 /// so the tick reports it instead of silently changing what is watched.
-pub fn read_section(path: &std::path::Path) -> io::Result<Value> {
+pub fn read_section(path: &std::path::Path, section: &str) -> io::Result<Value> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Value::Null),
         Err(error) => return Err(error),
     };
     let document: Value = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
-    Ok(document.get(SECTION).cloned().unwrap_or(Value::Null))
+    Ok(document.get(section).cloned().unwrap_or(Value::Null))
 }
 
 /// Edge: parsed settings from the current document. No document path means autopilot is off.
 pub fn load() -> Result<Settings, String> {
     let Some(path) = document_path() else { return Ok(Settings::default()) };
-    read_section(&path).map(|section| parse(&section)).map_err(|error| error.to_string())
+    read_section(&path, SECTION).map(|section| parse(&section)).map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
@@ -257,10 +257,10 @@ mod tests {
     fn autopilot_settings_read_section_absent_and_present() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join(FILE_NAME);
-        assert_eq!(read_section(&path).unwrap(), Value::Null);
+        assert_eq!(read_section(&path, SECTION).unwrap(), Value::Null);
         std::fs::write(&path, r#"{"version":1,"pollingEnabled":true,"autopilot":{"enabled":true}}"#).unwrap();
-        assert_eq!(read_section(&path).unwrap(), json!({"enabled": true}));
+        assert_eq!(read_section(&path, SECTION).unwrap(), json!({"enabled": true}));
         std::fs::write(&path, "not json").unwrap();
-        assert!(read_section(&path).is_err());
+        assert!(read_section(&path, SECTION).is_err());
     }
 }
