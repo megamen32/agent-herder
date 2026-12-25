@@ -1,8 +1,12 @@
 //! Who should be woken about new letters. Pure: the folded channel and the
 //! clock in, the wakes to deliver out.
 
+use super::address::{Standing, holder_of, role_of, role_wait, standing};
 use super::decide::unread_for;
-use super::model::{Channel, Post};
+use super::model::{Channel, Member, Post};
+use super::session::canonical;
+use crate::application::claude_web_parent::session_refused;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A member that was told of a letter but has not read it is woken again only
 /// for a newer letter and not sooner than this. A letter sent in full holds
@@ -23,6 +27,10 @@ pub struct Wake {
     pub up_to: u64,
     /// The letters themselves, oldest first.
     pub letters: Vec<Post>,
+    /// Roles whose term is over and that a letter in this wake addresses.
+    pub lapsed: Vec<String>,
+    /// Every role a letter in this wake addresses.
+    pub roles: Vec<String>,
 }
 
 /// A letter calls for `me` when it names `me`, or answers `me` without naming
@@ -30,7 +38,10 @@ pub struct Wake {
 /// turn in every session that joined it.
 pub fn calls_for(channel: &Channel, post: &Post, me: &str) -> bool {
     if !post.to.is_empty() {
-        return post.to.iter().any(|to| to == me);
+        return post
+            .to
+            .iter()
+            .any(|to| to == me || holder_of(channel, to).as_deref() == Some(me));
     }
     post.reply_to.is_some_and(|seq| {
         channel
@@ -41,31 +52,89 @@ pub fn calls_for(channel: &Channel, post: &Post, me: &str) -> bool {
 }
 
 pub fn due_wakes(channel: &Channel, now_ms: i64) -> Vec<Wake> {
+    let sessions = by_session(channel);
     channel
         .members
         .values()
         .filter_map(|member| {
             let session = member.session.as_deref().filter(|s| !s.is_empty())?;
             let me = member.from.as_str();
+            let sharing = sessions.get(&canonical(session)).map_or(&[][..], Vec::as_slice);
             let (woken, woken_at) = channel.woken.get(me).copied().unwrap_or((0, 0));
             let given = channel.given.get(me);
             let (told, letters): (Vec<&Post>, Vec<&Post>) = unread_for(channel, me, now_ms)
                 .into_iter()
                 .filter(|post| calls_for(channel, post, me))
-                .partition(|post| post.seq <= woken);
+                .filter(|post| is_first(channel, sharing, post, me))
+                .partition(|post| role_wait(channel, me, post.seq).unwrap_or(post.seq <= woken));
             let waits = told.iter().any(|post| !given.is_some_and(|given| given.contains_key(&post.seq)));
             if waits && now_ms < woken_at.saturating_add(REWAKE_MS) {
                 return None;
             }
             let up_to = letters.last()?.seq;
+            let addressed = addressed_roles(channel, &letters);
+            let lapsed = addressed
+                .iter()
+                .filter(|role| {
+                    channel
+                        .addresses
+                        .get(*role)
+                        .is_some_and(|a| a.holder.as_deref() == Some(me) && standing(a, now_ms) == Standing::Lapsed)
+                })
+                .cloned()
+                .collect();
             Some(Wake {
                 member: me.into(),
                 session: session.into(),
                 up_to,
                 letters: letters.into_iter().cloned().collect(),
+                lapsed,
+                roles: addressed,
             })
         })
         .collect()
+}
+
+/// Roles that the letters address, sorted and without repeats.
+fn addressed_roles(channel: &Channel, letters: &[&Post]) -> Vec<String> {
+    let roles: BTreeSet<String> = letters
+        .iter()
+        .flat_map(|post| post.to.iter())
+        .filter_map(|to| role_of(channel, to).map(str::to_owned))
+        .collect();
+    roles.into_iter().collect()
+}
+
+/// Whether a letter names a role that `member` holds.
+fn holds_addressed(channel: &Channel, member: &Member, post: &Post) -> bool {
+    post.to
+        .iter()
+        .any(|to| role_of(channel, to).is_some() && holder_of(channel, to).as_deref() == Some(member.from.as_str()))
+}
+
+/// Of the members that share a session, the one that is woken for a letter: the
+/// holder of a role it addresses, else the first. One letter, one session, once.
+fn is_first(channel: &Channel, sharing: &[&Member], post: &Post, me: &str) -> bool {
+    if sharing.len() < 2 {
+        return true;
+    }
+    let called = || {
+        let members = sharing.iter().filter(|member| member.from != post.from);
+        members.filter(|member| calls_for(channel, post, &member.from))
+    };
+    let first = called().find(|member| holds_addressed(channel, member, post)).or_else(|| called().next());
+    first.is_none_or(|member| member.from == me)
+}
+
+/// Members by the session that a letter to them wakes.
+fn by_session(channel: &Channel) -> BTreeMap<String, Vec<&Member>> {
+    let mut sessions: BTreeMap<String, Vec<&Member>> = BTreeMap::new();
+    for member in channel.members.values() {
+        if let Some(session) = member.session.as_deref().filter(|s| !s.is_empty()) {
+            sessions.entry(canonical(session)).or_default().push(member);
+        }
+    }
+    sessions
 }
 
 /// Failed deliveries of one member's wake so far, and when to try again.
@@ -88,7 +157,7 @@ pub fn may_try(pending: Option<Pending>, now_ms: i64) -> bool {
 
 /// What to do after a delivery attempt. An unknown outcome may have arrived,
 /// so it is recorded and never sent again; a refusal is retried with growing
-/// pauses and then given up.
+/// pauses and then given up, at once when the session itself is closed.
 pub fn after_delivery(pending: Option<Pending>, outcome: Result<(), &str>, now_ms: i64) -> Step {
     let reason = match outcome {
         Ok(()) => return Step::Record(None),
@@ -96,7 +165,7 @@ pub fn after_delivery(pending: Option<Pending>, outcome: Result<(), &str>, now_m
     };
     let failures = pending.unwrap_or_default().failures;
     match RETRY_MS.get(failures) {
-        Some(delay) if reason != OUTCOME_UNKNOWN => Step::Retry(Pending {
+        Some(delay) if reason != OUTCOME_UNKNOWN && !session_refused(reason) => Step::Retry(Pending {
             failures: failures + 1,
             retry_at_ms: now_ms.saturating_add(*delay),
         }),

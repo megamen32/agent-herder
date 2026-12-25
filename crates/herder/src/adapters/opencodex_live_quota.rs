@@ -1,4 +1,5 @@
 //! Read the existing OpenCodex management API, without exposing its credential.
+use crate::application::plan_accounts::is_insufficient_balance;
 use chrono::DateTime;
 use reqwest::{Client, redirect::Policy};
 use serde_json::{Value, json};
@@ -45,6 +46,7 @@ fn account_failure(state: &str) -> Option<&'static str> {
         "reauth" => Some("auth"),
         "paused" => Some("account_paused"),
         "exhausted" => Some("quota_exhausted"),
+        status if is_insufficient_balance(Some(status)) => Some("insufficient_balance"),
         _ => Some("account_unavailable"),
     }
 }
@@ -114,8 +116,14 @@ fn parse_pool(body: &Value, now: i64) -> Option<Value> {
         .filter(|r| r["eligible"] != true)
         .filter_map(|r| r["backend_id"].as_str().map(str::to_owned))
         .collect();
+    // Balance-blocked accounts retain their fresh window observations, but
+    // none of them represents usable pool stock or a headline observation.
+    let summary_rows: Vec<_> = rows
+        .iter()
+        .filter(|row| !is_insufficient_balance(row["error_class"].as_str()))
+        .collect();
     let mut groups: BTreeMap<(String, String), Vec<(String, f64)>> = BTreeMap::new();
-    for row in &rows {
+    for row in &summary_rows {
         let Some(id) = row["backend_id"].as_str() else {
             continue;
         };
@@ -146,14 +154,14 @@ fn parse_pool(body: &Value, now: i64) -> Option<Value> {
         "best_backend_id":crate::application::plan_accounts::best_account(used, &blocked)})
         })
         .collect();
-    let state = if rows.iter().any(|r| r["state"] == "reported") {
+    let state = if summary_rows.iter().any(|r| r["state"] == "reported") {
         "reported"
-    } else if rows.iter().any(|r| r["state"] == "stale") {
+    } else if summary_rows.iter().any(|r| r["state"] == "stale") {
         "stale"
     } else {
         "unknown"
     };
-    let headline = rows
+    let headline = summary_rows
         .iter()
         .flat_map(|r| r["windows"].as_array().into_iter().flatten())
         .filter(|window| window["state"] == "reported")
@@ -163,12 +171,19 @@ fn parse_pool(body: &Value, now: i64) -> Option<Value> {
                 .map(|p| (p, window["reset_at"].as_i64()))
         })
         .max_by(|a, b| a.0.total_cmp(&b.0));
+    let error_class = if state != "unknown" {
+        None
+    } else if !partial && !rows.is_empty() && summary_rows.is_empty() {
+        Some("insufficient_balance")
+    } else {
+        Some("no_fresh_account_snapshot")
+    };
     Some(
         json!({"provider":"opencodex","source":"opencodex_api","state":state,"accounts":rows,
         "model_membership":"unreported","model_windows":"unavailable","windows":windows,
         "inventory_partial":partial,
         "used_percent":headline.map(|h| h.0),"reset_at":headline.and_then(|h| h.1),"limit_reached":null,"allowed":null,
-        "error_class":if state == "unknown" {Some("no_fresh_account_snapshot")} else {None}}),
+        "error_class":error_class}),
     )
 }
 

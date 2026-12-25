@@ -41,6 +41,37 @@ fn cli_receipt_classification_table() {
 }
 
 #[test]
+fn only_the_two_known_refusals_are_read_from_the_cli_text() {
+    let said = |why: &str| format!("Error: failed to send message to cloud session session_1: {why}\n");
+    for (stderr, expected) in [
+        (said("elevated session requires a trusted device (HTTP 403)"), Some(CLOUD_SESSION_LOCKED)),
+        (
+            said("cloud session session_1 is archived and cannot accept new messages"),
+            Some(CLOUD_SESSION_ARCHIVED),
+        ),
+        (said("forbidden (HTTP 403)"), None),
+        (said("socket hang up"), None),
+        (String::new(), None),
+    ] {
+        assert_eq!(cli_refusal(&stderr), expected, "{stderr}");
+    }
+}
+
+#[test]
+fn a_refused_session_is_told_from_an_unknown_outcome() {
+    for (code, refused) in [
+        (CLOUD_SESSION_NOT_FOUND, true),
+        (CLOUD_SESSION_ARCHIVED, true),
+        (CLOUD_SESSION_LOCKED, true),
+        (CLOUD_PROFILE_UNAUTHENTICATED, false),
+        ("cloud_send_failed", false),
+        ("outcome_unknown", false),
+    ] {
+        assert_eq!(session_refused(code), refused, "{code}");
+    }
+}
+
+#[test]
 fn usage_limit_reset_is_scheduled_once_and_unknown_limit_is_not() {
     let reset = parse_usage_reset("429 usage limit; Retry-After: 120").unwrap();
     assert!(reset > now_ms() + 119_000);

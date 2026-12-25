@@ -46,6 +46,9 @@ class Rules(unittest.TestCase):
                 (0, 1500, "failed", "cloud_send_failed: Error: failed to send message to cloud session session_1: "
                  "elevated session requires a trusted device (HTTP 403)\n"),)),
              ("callback", "not delivered", None, 1, "claude.ai refused: trusted device required")),
+            ("refused, row closed by herder", row(outcome="cloud_session_needs_trusted_device", log=(
+                (0, 1500, "failed", "cloud_session_needs_trusted_device"),)),
+             ("callback", "not delivered", None, 1, "claude.ai refused: trusted device required")),
             ("no attempt yet, long ago", row(finished=False, log=()), ("callback", "not confirmed", None, 0, "waiting")),
             ("still on its way", row(created=now - MIN, finished=False), None),
             ("a warning about a callback", row(kind="callback_delivery_failure"), None),
@@ -103,6 +106,18 @@ class Rules(unittest.TestCase):
         first = m.with_section("Notes.\n", m.wrap("one"))
         self.assertEqual(m.with_section(first, m.wrap("two")), m.with_section("Notes.\n", m.wrap("two")))
         self.assertTrue(first.startswith("Notes.\n"))
+
+    def test_a_letter_with_a_handwritten_date_costs_only_its_delay(self):
+        entries = [{"from": "a", "text": "x", "at": "this morning"}, {"type": "wake", "from": "b", "upTo": 1, "atMs": 5, "unconfirmed": True}]
+        fact, = m.wake_facts(entries)
+        self.assertEqual((fact.state, fact.seconds), ("not confirmed", None))
+        fact, = m.wake_facts([entries[0], {**entries[1], "unconfirmed": False}])
+        self.assertEqual((fact.state, fact.seconds), ("delivered", None))
+
+    def test_a_new_build_is_news_and_a_new_count_time_is_not(self):
+        line = "Counted 2026-12-25 04:17 UTC, live since 2026-12-25 04:16 UTC, builds since then: {}."
+        self.assertEqual(m.without_stamp(line.format(1)), m.without_stamp(line.format(1).replace("04:17", "05:17")))
+        self.assertNotEqual(m.without_stamp(line.format(1)), m.without_stamp(line.format(2)))
 
     def test_dev_is_dated_by_its_files(self):
         # The release `dev` keeps its first publication date for ever; only its files are new.

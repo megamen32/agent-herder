@@ -2,8 +2,9 @@
 """Validate an already packaged candidate without native harness init or sends.
 
 Usage: python3 deploy/fleet/test-build-v1-core.py /absolute/candidate/manifest.json
-Only AHAP initialize is sent. OpenCode's startup GET /api/config uses a local
-fixture; configured native executables are tripwires and browser uses a fake pin.
+Only AHAP initialize is sent. OpenCode's startup API-description request uses
+a local fixture; delegated provider executables are tripwires and browser uses a fake pin.
+Historical TS artifacts retain their own initialize path.
 """
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -43,6 +44,9 @@ def main():
     assert duplicate.returncode != 0 and "already exists" in duplicate.stderr, duplicate.stderr
     assert before == {str(p): (digest(p), p.stat().st_mtime_ns) for p in artifact.rglob("*") if p.is_file()}
 
+    native = manifest.get("adapter_runtime") == "native-ahap"
+    if manifest.get("adapter_runtime") not in (None, "native-ahap"):
+        raise ValueError("unknown adapter runtime")
     requests = []
 
     class Fixture(BaseHTTPRequestHandler):
@@ -51,10 +55,13 @@ def main():
 
         def do_GET(self):
             requests.append(("GET", self.path))
-            self.send_response(200 if self.path == "/api/config" else 500)
+            expected = "/openapi.json" if native else "/api/config"
+            self.send_response(200 if self.path == expected else 500)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
-            self.wfile.write(b"{}")
+            description = {"openapi": "3.1.0", "paths": {
+                "/api/session": {"get": {}, "post": {}}, "/api/event": {"get": {}}}}
+            self.wfile.write(json.dumps(description if native else {}).encode())
 
         def do_POST(self):
             requests.append(("POST", self.path))
@@ -88,9 +95,22 @@ def main():
                        "AHAP_BROWSER_CDP_CONTEXT_ID": "fixture-context", "AHAP_BROWSER_CDP_TARGET_ID": "fixture-target"}
                 request = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
                            "params": {"harness": harness, "ahapVersion": "0.1"}}
-                # The ZCode adapter is the Rust binary itself; every other one is a bundled JS file under node.
-                command = ([manifest["adapters"][harness]] if harness == "zcode"
-                           else [manifest["node"], manifest["adapters"][harness]])
+                if native:
+                    # These are the current Rust adapters' explicit, isolated bindings.
+                    env.update(AHAP_HOST_ID="fixture-node", AHAP_INSTANCE_ID="fixture-" + harness,
+                               OPENCODE_URL=env["AHAP_OPENCODE_BASE_URL"],
+                               CODEX_BIN=str(tripwire), CODEX_HOME=str(home),
+                               AGENT_HERDER_HUMAN_STOP_STORE=str(home / "human-stops.json"),
+                               CODEX_QUOTA_POLICY=str(home / "quota.json"),
+                               AHAP_BROWSER_CDP_WS_URL=f"ws://127.0.0.1:{server.server_port}/devtools/browser/forbidden-browser")
+                    command = [manifest["adapters"][harness]]
+                    if harness in ("chatgpt", "zai"):
+                        command += ["--harness", harness, "--node", "fixture-node",
+                                    "--instance", "fixture-" + harness]
+                else:
+                    # Historical artifact: only ZCode was native.
+                    command = ([manifest["adapters"][harness]] if harness == "zcode"
+                               else [manifest["node"], manifest["adapters"][harness]])
                 result = subprocess.run(command,
                                         input=json.dumps(request) + "\n", text=True,
                                         capture_output=True, cwd=home, env=env, timeout=20)
@@ -102,7 +122,7 @@ def main():
                 assert "sendMessage" in reply["result"]["capabilities"]["methods"], reply
                 initialized[harness] = reply["result"]["capabilities"]
                 assert not marker.exists(), "initialize launched a native executable"
-            assert requests == [("GET", "/api/config")], requests
+            assert requests == [("GET", "/openapi.json" if native else "/api/config")], requests
             if manifest.get("compat"):
                 launch = manifest.get("launch_compat") or {}
                 assert launch.get("env", {}).get("HERDER_NATIVE_COMMAND") == manifest["core"], launch

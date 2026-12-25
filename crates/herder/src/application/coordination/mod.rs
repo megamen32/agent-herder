@@ -15,9 +15,11 @@ pub mod goals;
 pub mod harness_lists;
 pub mod mailbox;
 #[cfg(unix)]
+pub mod mailbox_address;
+#[cfg(unix)]
 pub mod mailbox_page;
 #[cfg(unix)]
-mod mailbox_marks;
+pub(crate) mod mailbox_marks;
 #[cfg(unix)]
 mod mailbox_notice;
 pub mod mailbox_session;
@@ -25,7 +27,7 @@ pub mod mailbox_view;
 #[cfg(unix)]
 pub mod mailbox_wake;
 #[cfg(unix)]
-mod newcomers;
+pub(crate) mod newcomers;
 pub mod offers;
 pub mod memory_check;
 pub mod notes;
