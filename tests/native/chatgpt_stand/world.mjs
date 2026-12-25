@@ -62,7 +62,7 @@ function conversation(id) {
 const inventory = () => ({ offset: 0, total: chats.size, items: [...chats].map(([id, rows]) => ({ id, title: "Fixture " + id.slice(0, 4), create_time: rows[0].time, update_time: rows.at(-1).time, async_status: 0 })).reverse() });
 
 // ---- the page (runs in Chrome)
-function pageMain(initial, sidebar, account, hydrate, newMarkup) {
+function pageMain(initial, sidebar, account, hydrate, newMarkup, rendered) {
   const form = document.querySelector("form"), main = document.querySelector("main");
   let box = document.querySelector("#prompt-textarea");
   const send = form.querySelector("[data-testid=send-button]"), stop = form.querySelector("[data-stop]");
@@ -80,8 +80,9 @@ function pageMain(initial, sidebar, account, hydrate, newMarkup) {
     if (!newMarkup) { el.dataset.messageAuthorRole = role; el.dataset.messageId = id; }
     else if (role === "user") el.dataset.messageId = id; else el.dataset.chatgptAssistantResponse = "";
     if (role === "user") {
+      // With `rendered-prompt` the bubble shows the prompt as markup: a word in angle brackets is taken for a tag and is gone.
       // Like the site: a long prompt is folded under a button, whose label is part of the bubble's text.
-      const bubble = document.createElement("div"); bubble.dataset.userMessageBubble = ""; bubble.style.whiteSpace = "pre-wrap"; bubble.append(text);
+      const bubble = document.createElement("div"); bubble.dataset.userMessageBubble = ""; bubble.style.whiteSpace = "pre-wrap"; bubble.append(rendered ? text.replace(/<[^<>]+>/g, "") : text);
       if (text.length > 300) { const more = document.createElement("button"); more.type = "button"; more.style.display = "block"; more.textContent = "Показать ещё"; bubble.append(more); }
       el.append(bubble);
     } else {
@@ -142,7 +143,7 @@ function pageMain(initial, sidebar, account, hydrate, newMarkup) {
   };
 }
 function render(id) {
-  const args = JSON.stringify([id && chats.has(id) ? conversation(id) : null, inventory(), account, flag("hydrate") ? Number(readFileSync(join(dir, "hydrate"), "utf8")) || 3000 : 0, flag("new-markup")]).replaceAll("<", "\\u003c");
+  const args = JSON.stringify([id && chats.has(id) ? conversation(id) : null, inventory(), account, flag("hydrate") ? Number(readFileSync(join(dir, "hydrate"), "utf8")) || 3000 : 0, flag("new-markup"), flag("rendered-prompt")]).replaceAll("<", "\\u003c");
   return `<!doctype html><html data-theme-account-id="${account}" data-theme-user-id="${user}"><meta charset="utf-8"><title>Fixture</title><main></main>
   <form><div id="prompt-textarea" contenteditable="true" role="textbox" data-composer-markdown style="min-height:20px;white-space:pre-wrap"></div>
   <input id="upload-files" type="file" multiple hidden><button id="composer-submit-button" data-testid="send-button" aria-label="Send message" type="submit">Send</button>
@@ -268,6 +269,8 @@ function claim(t, a, client) {
   return ok({ lease: { leaseId: t.lease.leaseId, owner: t.lease.owner, tabId: t.id, fence: t.fence }, sessionId: "s-" + client, tab: row(t) });
 }
 async function call(name, a, client) {
+  // `slow-offline` (seconds): a loaded machine, where even the refusal of the browser takes its time.
+  if (flag("slow-offline")) { log("slow-call", { name }); await new Promise(r => setTimeout(r, Number(readFileSync(join(dir, "slow-offline"), "utf8")) * 1000)); return bad("BROWSER_OFFLINE", "The requested browser is not connected.", { browserId: BROWSER_ID }); }
   if (flag("offline")) return bad("BROWSER_OFFLINE", "The requested browser is not connected.", { browserId: BROWSER_ID });
   if (a.browserId !== undefined && a.browserId !== BROWSER_ID) return bad("BROWSER_OFFLINE", "The requested browser is not connected.", { browserId: a.browserId });
   if (name === "browser_status") return ok({ browsers: [{ browserId: BROWSER_ID, connected: true, userScripts: "available" }] });
