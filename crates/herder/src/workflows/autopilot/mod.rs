@@ -331,6 +331,8 @@ mod tests;
 #[cfg(test)]
 mod sequential_read_tests;
 #[cfg(test)]
+mod read_cause_tests;
+#[cfg(test)]
 mod last_stop_tests;
 #[cfg(test)]
 mod e2e_chain_tests;
