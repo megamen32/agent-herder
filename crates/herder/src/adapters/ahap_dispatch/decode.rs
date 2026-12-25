@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    adapters::ahap_contract::{Extension, ExtensionReceipt, ListExtensionsOptions},
+    adapters::ahap_contract::{Extension, ExtensionReceipt, HistoryOptions, HistorySpan, ListExtensionsOptions},
     domain::{extension_change::ExtensionChange, extensions::valid_project},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -41,7 +41,7 @@ pub(super) fn params(method: &str, mut v: Value, browser: bool) -> Result<Params
         "getCodexHistoryPage" => ("id limit", "cursor"),
         "getSessionMessages" | "getSessionMessagesPage" => ("id", "limit"),
         "readModelCatalog" => ("", "forceRefresh"),
-        "createSession" | "createSessionWithOptions" | "applyExtension" => ("options", ""),
+        "createSession" | "createSessionWithOptions" | "applyExtension" | "listHistory" => ("options", ""),
         "renameSession" | "sendMessage" | "sendActiveMessage" | "compactSession"
         | "setPermissions" => ("id options", ""),
         "stopSession" | "cancelTurn" => ("id", "inputId"),
@@ -79,6 +79,7 @@ pub(super) fn params(method: &str, mut v: Value, browser: bool) -> Result<Params
                     .is_none_or(|x| x.as_str().is_some_and(valid_project))
         }
         "applyExtension" => typed::<ExtensionChange>(o),
+        "listHistory" => typed::<HistoryOptions>(o),
         "createSession" | "createSessionWithOptions" => {
             exact(&o["name"]) && o["cwd"].as_str().is_some_and(|s| s.starts_with('/'))
         }
@@ -144,6 +145,7 @@ pub(super) fn result(call: &Call, mut v: Value) -> Result<Value, Fault> {
         "createSession" | "createSessionWithOptions" => exact(&v["id"]),
         "listChildren" => rows(&v),
         "getSessionMessages" => v.is_null() || rows(&v),
+        "listHistory" => typed::<HistorySpan>(&v),
         "getSessionMessagesPage" => {
             v.is_null()
                 || (v["sessionId"].as_str() == id
