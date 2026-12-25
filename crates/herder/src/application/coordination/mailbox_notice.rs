@@ -2,13 +2,10 @@
 //! session needs no call to read it; a longer one is only named.
 
 use super::{
-    channel::{Post, Tag, Wake},
+    channel::{FULL_CHARS, Post, Tag, Wake},
     mailbox::encode,
 };
 use serde_json::json;
-
-/// Letter text in one notice, in characters.
-const FULL_CHARS: usize = 4096;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Notice {
