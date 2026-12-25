@@ -46,12 +46,14 @@ impl Dispatcher for Runner {
         busy_read(config, method, params)
     }
     async fn dispatch(&mut self, method: &str, params: &Value) -> Result<Value, RpcError> {
+        let started = Instant::now();
         let result = Runner::dispatch(self, method, params).await;
         if matches!(method, "getSessionMessages" | "watchdogObserve" | "listSessions") {
             super::super::tab_room::sweep_idle_if_due(&self.config).await;
         }
         if let Some(line) = super::outcome_line::of(method, &result) {
             let line = match super::super::cause::current() { Some(cause) => format!("{line} cause={cause}"), None => line };
+            let line = format!("{line} ms={}", started.elapsed().as_millis()); // how long the call held the runner
             crate::adapters::chatgpt::diag_emit(&super::outcome_line::tagged(line, params));
         }
         result
@@ -96,14 +98,14 @@ async fn respond_while(output: &mut (impl AsyncWrite + Unpin), id: &Value, answe
     match answer {
         Err(RpcError::Busy) => {
             let age = since.elapsed().as_millis() as u64;
-            note_busy(&call.method, &refused.method, &refused.params, age);
+            note_busy(&call.method, &call.params, &refused.method, &refused.params, age);
             write_response(output, id, super::error::busy_frame(id, &call.method, age)).await
         }
         other => respond(output, id, other).await,
     }
 }
 
-fn note_busy(held: &str, refused: &str, params: &Value, age_ms: u64) {
+fn note_busy(held: &str, held_params: &Value, refused: &str, params: &Value, age_ms: u64) {
     use std::sync::{Mutex, OnceLock};
     static LOG: OnceLock<Mutex<(std::time::Instant, u32)>> = OnceLock::new();
     let log = LOG.get_or_init(|| Mutex::new((std::time::Instant::now() - Duration::from_secs(60), 0)));
@@ -114,7 +116,7 @@ fn note_busy(held: &str, refused: &str, params: &Value, age_ms: u64) {
     state.0 = std::time::Instant::now();
     let held: String = held.chars().filter(|c| c.is_ascii_alphanumeric()).take(40).collect();
     let refused: String = refused.chars().filter(|c| c.is_ascii_alphanumeric()).take(40).collect();
-    let line = format!("chatgpt busy refused {count} read(s): last method={refused} held_by={held} held_ms={age_ms}");
+    let line = format!("chatgpt busy refused {count} read(s): last method={refused} held_by={held}{} held_ms={age_ms}", super::outcome_line::held_chat(held_params));
     crate::adapters::chatgpt::diag_emit(&super::outcome_line::tagged(line, params));
 }
 
