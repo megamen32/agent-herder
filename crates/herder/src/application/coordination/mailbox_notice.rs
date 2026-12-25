@@ -99,13 +99,13 @@ mod tests {
 
     fn shown(letters: Vec<Post>) -> Notice {
         let up_to = letters.last().unwrap().seq;
-        let wake = Wake { member: "b+1".into(), session: "s".into(), up_to, letters, lapsed: vec![], roles: vec![], waits_since: None };
+        let wake = Wake { member: "b+1".into(), session: "s".into(), up_to, letters, lapsed: vec![], roles: vec![], waits_since: None, asks: vec![] };
         notice("k3s", &wake, "https://h/t", "c0de")
     }
 
     #[test]
     fn a_role_says_whose_place_the_letter_is_and_a_lapsed_one_says_so() {
-        let mut wake = Wake { member: "b".into(), session: "s".into(), up_to: 1, letters: vec![letter(1, None, "hi".into())], lapsed: vec![], roles: vec![], waits_since: None };
+        let mut wake = Wake { member: "b".into(), session: "s".into(), up_to: 1, letters: vec![letter(1, None, "hi".into())], lapsed: vec![], roles: vec![], waits_since: None, asks: vec![] };
         let plain = notice("bezhands", &wake, "https://h/t", "c0de").text;
         assert!(!plain.contains("You get this as"));
         wake.roles = vec!["coordinator".into()];

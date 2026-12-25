@@ -210,7 +210,7 @@ mod tests {
     fn the_longest_waiting_letter_goes_first_and_busy_sessions_wait() {
         let due = |topic: &str, session: &str, at: &str| {
             let letter = Post { at: Some(at.into()), ..Post::default() };
-            let wake = Wake { member: "m".into(), session: session.into(), up_to: 1, letters: vec![letter], lapsed: vec![], roles: vec![], waits_since: None };
+            let wake = Wake { member: "m".into(), session: session.into(), up_to: 1, letters: vec![letter], lapsed: vec![], roles: vec![], waits_since: None, asks: vec![] };
             TopicWake { topic: topic.into(), wake }
         };
         let all = vec![due("a", "1", "T3"), due("b", "1", "T1"), due("c", "2", "T0"), due("later", "3", "T0")];
@@ -247,7 +247,7 @@ mod tests {
     fn the_key_depends_only_on_the_letters() {
         let due = TopicWake {
             topic: "k3s".into(),
-            wake: Wake { member: "b".into(), session: "s".into(), up_to: 4, letters: vec![], lapsed: vec![], roles: vec![], waits_since: None },
+            wake: Wake { member: "b".into(), session: "s".into(), up_to: 4, letters: vec![], lapsed: vec![], roles: vec![], waits_since: None, asks: vec![] },
         };
         let mut other = due.clone();
         assert_eq!(request_key(&due, 0), request_key(&other, 0));

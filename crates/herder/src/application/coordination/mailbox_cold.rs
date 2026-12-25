@@ -103,12 +103,19 @@ pub fn load() -> Option<Cooling> {
 }
 
 fn read(path: &std::path::Path) -> Option<Cooling> {
-    let say = crate::application::log_queue::line;
-    let section = document::read_section(path, SECTION);
-    let section = section.inspect_err(|error| say(format!("mail settings unreadable: {error}"))).ok()?;
-    let (cooling, warnings) = parse(&section);
-    warnings.into_iter().for_each(say);
+    let (cooling, warnings) = parse(&section(path)?);
+    warnings.into_iter().for_each(crate::application::log_queue::line);
     Some(cooling)
+}
+
+fn section(path: &std::path::Path) -> Option<Value> {
+    let say = |error: &std::io::Error| crate::application::log_queue::line(format!("mail settings unreadable: {error}"));
+    document::read_section(path, SECTION).inspect_err(say).ok()
+}
+
+/// The whole section, for the settings that others own.
+pub(super) fn settings() -> Option<Value> {
+    section(&document::document_path()?)
 }
 
 #[cfg(test)]
