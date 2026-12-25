@@ -249,6 +249,27 @@ fn fanout_field_and_paging_follow_the_listing() {
 }
 
 #[test]
+fn a_transcript_search_asks_only_the_named_harnesses() {
+    let mut views = two_owners();
+    for view in &mut views {
+        view.indexed_search = true;
+    }
+    let targets = |harnesses: Value| match branch("search_transcripts", &args(json!({"query":"x","harnesses":harnesses})), &views) {
+        Branch::Fanout(plan) => plan.targets,
+        other => panic!("{other:?}"),
+    };
+    let named = views[1].harness.clone();
+    let expected: Vec<usize> = (0..views.len()).filter(|&n| views[n].harness == named).collect();
+    assert_eq!(targets(json!([named])), expected);
+    assert_eq!(targets(json!([])), [0, 1]);
+    assert_eq!(targets(json!(null)), [0, 1]);
+    assert_eq!(
+        branch("search_transcripts", &args(json!({"query":"x","harnesses":["nobody"]})), &views),
+        Branch::Denied("harness_not_found")
+    );
+}
+
+#[test]
 fn read_targets_filter_by_node_and_indexed_capability() {
     let views = vec![
         view("codex-a", "node-a", "codex", true, true),

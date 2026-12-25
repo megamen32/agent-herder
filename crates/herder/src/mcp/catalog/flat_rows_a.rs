@@ -187,7 +187,7 @@ pub(super) const FLAT_ROWS_A: &[Flat] = &[
         name: "search_transcripts",
         tool: "search",
         action: Some("indexed"),
-        description: "Search what was said in sessions: all indexed transcripts, or one session when session_ref is given (then only query, limit up to 20 and around, the number of neighbouring messages, apply).",
+        description: "Search what was said in sessions: all indexed transcripts, or one session when session_ref is given (then only query, limit up to 20 and around, the number of neighbouring messages, apply). from and to take a day or a time with zone (2026-12-13T09:09:00+03:00) and read the hours from the history of the harness itself, sessions never opened in herder included; with an empty query they list who worked then (limit up to 200).",
         read_only: true,
     },
     Flat {

@@ -85,7 +85,7 @@ pub(super) fn global_parse_error(error: query::ParseError) -> rusqlite::Error {
     }
 }
 
-pub(super) fn global_plan(query: &str) -> rusqlite::Result<query::Plan> {
+pub(crate) fn global_plan(query: &str) -> rusqlite::Result<query::Plan> {
     if query.chars().count() > 1024 {
         return Err(rusqlite::Error::InvalidParameterName(QUERY_LIMIT_CODE.into()));
     }

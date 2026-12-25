@@ -181,3 +181,24 @@ fn plain_listing_totals_only_for_hits_and_indexed() {
     assert_eq!(hits["has_more"], json!(true));
     assert_eq!(hits["coverage"], json!("partial"));
 }
+
+#[test]
+fn a_dated_answer_joins_the_owners_in_order_and_says_where_it_was_cut() {
+    let row = |id: &str, at: &str| json!({"session_id":id,"source":"exact","first_at":at});
+    let rows = [row("late", "2026-12-13T12:00:00Z"), row("early", "2026-12-13T07:00:00Z"), row("noon", "2026-12-13T09:00:00Z")];
+    let answer = |limit: usize, sources: &[Value]| {
+        let args = json!({"query":"","from":"2026-12-13","limit":limit});
+        finish_listing("results", true, args.as_object().unwrap(), &rows, sources, true, false, 3)
+    };
+    let ids = |value: &Value| value["results"].as_array().unwrap().iter().map(|row| row["session_id"].clone()).collect::<Vec<_>>();
+
+    let whole = answer(3, &[]);
+    assert_eq!((ids(&whole), &whole["complete"], &whole["hits"]), (vec![json!("early"), json!("noon"), json!("late")], &json!(true), &json!([])));
+    assert!(whole.get("continue_from").is_none());
+
+    let cut = answer(2, &[]);
+    assert_eq!((ids(&cut).len(), &cut["has_more"], &cut["continue_from"]), (2, &json!(true), &json!("2026-12-13T12:00:00Z")));
+
+    let cut_by_owner = answer(3, &[json!({"result":{"continue_from":"2026-12-13T13:00:00Z"}})]);
+    assert_eq!(cut_by_owner["continue_from"], "2026-12-13T13:00:00Z");
+}

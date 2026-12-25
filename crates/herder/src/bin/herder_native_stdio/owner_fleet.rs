@@ -33,6 +33,7 @@ fn partial_reads_keep_healthy_owners_but_never_mask_access_denial() {
         ("a_code_only_a_new_adapter_knows", true),
         ("unauthorized", false),
         ("invalid_cursor", false),
+        ("invalid_time", false),
         ("unsupported_scope", false),
     ] {
         assert_eq!(optional_read_error(Some(code)), partial, "{code}");
@@ -124,6 +125,7 @@ pub(super) fn optional_read_error(code: Option<&str>) -> bool {
                 | "invalid_instance"
                 | "invalid_query"
                 | "invalid_limit"
+                | "invalid_time"
                 | "invalid_inventory_filter"
                 | "unsupported_cursor"
                 | "unsupported_scope"
