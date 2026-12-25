@@ -64,7 +64,7 @@ fn compose(owners: Vec<Owner>, primary: service::Dispatch) -> service::Dispatch 
                         );
                         let tool = &tool;
                         async move {
-                            let reply = listing(&owner.call, tool, args).await;
+                            let reply = listing(&owner.call, tool, args).await.map(|reply| fanout::named(reply, &owner.instance, &owner.node));
                             (owner.instance.as_str(), position, reply)
                         }
                     }))

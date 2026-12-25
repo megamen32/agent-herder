@@ -14,7 +14,7 @@ fn known(tool: &str, neighbour: &Neighbour, instance: &str) -> Option<Result<Val
     Some(Ok(if tool == "discover_instances" {
         json!({"instances":neighbour.instances})
     } else {
-        let own = |row: &&Value| row.pointer("/address/instance/instance_id").is_none_or(|id| id == instance);
+        let own = |row: &&Value| neighbour.instance(row).is_none_or(|id| id == instance);
         let rows: Vec<_> = neighbour.sessions.iter().filter(own).collect();
         json!({"sessions":rows,"complete":!neighbour.partial})
     }))
