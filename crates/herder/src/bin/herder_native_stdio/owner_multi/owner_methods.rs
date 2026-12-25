@@ -46,6 +46,7 @@ impl MultiOwner {
         self.bindings
             .iter()
             .find(|binding| binding.instance.instance_id == instance)
+            .map(AsRef::as_ref)
             .ok_or_else(unavailable)
     }
     pub(super) fn by_session(&self, session: &str) -> Result<&BoundOwner, ErrorData> {
@@ -67,7 +68,7 @@ impl MultiOwner {
                 found = Some(binding);
             }
         }
-        found.ok_or_else(unavailable)
+        found.map(AsRef::as_ref).ok_or_else(unavailable)
     }
 
     pub(super) async fn route_native_reference(

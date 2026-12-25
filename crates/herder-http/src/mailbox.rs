@@ -223,6 +223,23 @@ struct Owner {
     server: Arc<ScopedTaskServer>,
 }
 
+/// The owners of this process as they are now: (node, instance, harness, server).
+/// Read again on each request or wake-up pass, so an owner added at runtime is seen.
+pub type Readers = Arc<
+    dyn Fn() -> Vec<(String, String, String, ScopedTaskServer)> + Send + Sync,
+>;
+
+fn reader_owner((node, id, harness, server): &(String, String, String, ScopedTaskServer)) -> Owner {
+    Owner {
+        instance: InstanceRef {
+            node: NodeRef(node.clone()),
+            instance_id: id.clone(),
+        },
+        harness: harness.clone(),
+        server: Arc::new(server.clone()),
+    }
+}
+
 impl Owner {
     /// What an address may call it by.
     fn names(&self) -> [&str; 2] {
@@ -241,41 +258,43 @@ impl Owner {
 /// The servers a wake-up can go through: a session answers only to its owner.
 pub struct Owners {
     primary: Arc<ScopedTaskServer>,
-    all: Vec<Owner>,
+    /// (node, instance, harness) of this process's own owner.
+    own: (String, String, String),
+    readers: Readers,
 }
 
 impl Owners {
-    /// `readers` are (node, instance, harness, server) of every owner; the only
-    /// owner of a single profile comes as `primary` alone.
+    /// `readers` gives (node, instance, harness, server) of every owner as it is
+    /// now; the only owner of a single profile is `primary` alone.
     pub fn new(
         (node, id, harness, primary): (&str, &str, &str, Arc<ScopedTaskServer>),
-        readers: &[(String, String, String, ScopedTaskServer)],
+        readers: Readers,
     ) -> Self {
-        let owner = |(node, id, harness, server): &(String, String, String, ScopedTaskServer)| {
-            let instance = InstanceRef {
-                node: NodeRef(node.clone()),
-                instance_id: id.clone(),
-            };
-            Owner {
-                instance,
-                harness: harness.clone(),
-                server: Arc::new(server.clone()),
-            }
-        };
-        let mut all: Vec<Owner> = readers.iter().map(owner).collect();
-        if all.is_empty() {
-            let single = (node.into(), id.into(), harness.into(), (*primary).clone());
-            all.push(owner(&single));
+        Self {
+            primary,
+            own: (node.into(), id.into(), harness.into()),
+            readers,
         }
-        Self { primary, all }
+    }
+
+    /// The owners as they are at this call.
+    fn all(&self) -> Vec<Owner> {
+        let mut all: Vec<Owner> = (self.readers)().iter().map(reader_owner).collect();
+        if all.is_empty() {
+            let (node, id, harness) = &self.own;
+            let single = (node.clone(), id.clone(), harness.clone(), (*self.primary).clone());
+            all.push(reader_owner(&single));
+        }
+        all
     }
 
     /// The one owner that knows the session. Without a clear answer the primary
     /// is asked, and its refusal is retried and recorded like any other.
     fn of(&self, session: &str) -> Arc<ScopedTaskServer> {
-        let known = self.all.iter().map(|o| o.server.knows_session(&o.instance, session));
+        let all = self.all();
+        let known = all.iter().map(|o| o.server.knows_session(&o.instance, session));
         unique(known)
-            .map_or(&self.primary, |i| &self.all[i].server)
+            .map_or(&self.primary, |i| &all[i].server)
             .clone()
     }
 
@@ -283,12 +302,13 @@ impl Owners {
     /// order `next_lookup` decides. A session that herder has not met yet is
     /// registered, which its harness confirms or refuses.
     async fn resolve(&self, address: &str) -> Result<String, String> {
-        let names = self.all.iter().flat_map(Owner::names);
+        let all = self.all();
+        let names = all.iter().flat_map(Owner::names);
         let Some((name, native)) = mailbox_wake::native_address(address, names) else {
             return Ok(address.to_owned());
         };
         let owners: Vec<&Owner> =
-            self.all.iter().filter(|owner| owner.names().contains(&name)).collect();
+            all.iter().filter(|owner| owner.names().contains(&name)).collect();
         let mut answers = Vec::new();
         loop {
             let answer = match next_lookup(owners.len(), &answers) {
