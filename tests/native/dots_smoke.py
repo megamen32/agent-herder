@@ -80,12 +80,24 @@ def run(bins, output):
             check(row, f"the task is not listed: {listed}")
             exact((row["title"], row["parentThreadId"], row["status"]), ("Fixture task", session, "unknown"), "the task under its Dot")
             record["phase"] = "read the room"
-            before = texts(rpc.call("getSessionMessages", {"id": session, "limit": 20}))
-            exact(before, [("user", FIRST), ("assistant", "Dot heard: " + FIRST)], "room transcript by author")
+            rows = rpc.call("getSessionMessages", {"id": session, "limit": 30})
+            before = texts(rows)
+            history = [f"Fixture history {n}" for n in range(6, 20)] + [FIRST]
+            exact(before, [(role, body) for text in history for role, body in [("user", text), ("assistant", "Dot heard: " + text)]], "30 room messages ascending by author")
+            room = "0a1b2c3d4e5f60718293a4b5c6d7e8f9"
+            exact([r["id"] for r in rows], [f"{room}~m{n:04d}" for n in range(11, 41)], "unique native room ids in ascending order")
+            reads = fixture.call("snapshot")["dots"]["historyReads"]
+            exact(reads[-2:], [{"before": None, "limit": 20}, {"before": room + "~m0021", "limit": 20}], "exact older GET despite null cursor fields")
+            count = sum(r["before"] is not None for r in reads)
+            exact(texts(rpc.call("getSessionMessages", {"id": session, "limit": 5})), before[-5:], "a sufficient first page is trimmed")
+            exact(sum(r["before"] is not None for r in fixture.call("snapshot")["dots"]["historyReads"]), count, "no extra older GET for a sufficient first page")
+            exact(rpc.call("getSession", {"id": session})["title"], "Dot", "room title")
             record["phase"] = "list the Dot"
-            ids = [row["id"] for row in rpc.call("listSessions", {"options": {"limit": 20}})]
+            listed = rpc.call("listSessions", {"options": {"limit": 20}})
+            ids = [row["id"] for row in listed]
             record["sessions"] = ids
             check(session in ids, f"the Dot is not listed: {ids}")
+            exact(next(row["title"] for row in listed if row["id"] == session), "Dot", "listed room title")
             record["phase"] = "send into the Dot page past somebody's draft"
             fixture.call("dotDraft", {"text": DRAFT})
             sent = rpc.call("sendMessage", {"id": session, "options": {"queue": True, "activeTurnOnly": False,

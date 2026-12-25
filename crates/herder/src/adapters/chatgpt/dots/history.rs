@@ -1,5 +1,5 @@
 //! Pure decisions for an already authorized Dot room history. Transport owns the
-//! opaque cursor, account pin, cooldown, and exact provider request. This module
+//! older-page anchor, account pin, cooldown, and exact provider request. This module
 //! neither chooses a provider URL nor turns a missing first read into success.
 use super::{NormalizedMessage, message_row, owner, room_id, tbo_parts};
 use serde_json::Value;
@@ -79,10 +79,34 @@ impl CheckedRow {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Paging { Cursor, Before }
+
 struct Page {
     rows: Vec<CheckedRow>,
     older: Option<String>,
     has_newer: bool,
+}
+
+impl Page {
+    fn next(&self, paging: Paging) -> Result<Option<String>, HistoryError> {
+        if paging == Paging::Cursor { return Ok(self.older.clone()); }
+        // The observed room wire uses the full raw ID (including the prefix),
+        // not prev_cursor, which is null even on a full page. Use the oldest
+        // *native* row, including a tombstone or an attachment-only row.
+        match self.rows.first() {
+            Some(row) if before_id(&row.id) => Ok(Some(row.id.clone())),
+            Some(_) => Err(HistoryError::MalformedPage),
+            // No beginning-of-history signal was observed for a short page.
+            // A successful genuinely empty page is the terminal observation.
+            None if self.older.is_some() => Err(HistoryError::MalformedPage),
+            None => Ok(None),
+        }
+    }
+}
+
+fn before_id(id: &str) -> bool {
+    id.split_once('~').is_some_and(|(prefix, suffix)| super::lower_hex(prefix, 32) && !suffix.is_empty())
 }
 
 fn cursor(value: &Value, key: &str) -> Result<Option<String>, HistoryError> {
@@ -177,6 +201,7 @@ fn join(older: Vec<CheckedRow>, current: &[CheckedRow]) -> Result<Vec<CheckedRow
 }
 
 pub struct RoomHistory {
+    paging: Paging,
     room: RoomBinding,
     limit: usize,
     rows: Vec<CheckedRow>,
@@ -198,13 +223,24 @@ impl RoomHistory {
     /// Call only after the first native request has returned successfully; a
     /// first provider error stays the original error at the I/O boundary.
     pub fn start(room: RoomBinding, first: &Value, limit: usize) -> Result<Self,HistoryError> {
+        Self::start_with(room, first, limit, Paging::Cursor)
+    }
+
+    /// Start a read using the observed `before` wire contract, even when both
+    /// cursor fields are null. A short page alone does not prove exhaustion.
+    pub fn start_before(room: RoomBinding, first: &Value, limit: usize) -> Result<Self,HistoryError> {
+        Self::start_with(room, first, limit, Paging::Before)
+    }
+
+    fn start_with(room: RoomBinding, first: &Value, limit: usize, paging: Paging) -> Result<Self,HistoryError> {
         if limit==0 { return Err(HistoryError::MalformedPage); }
         let page=parse(&room,first)?;
-        Ok(Self {room,limit,rows:page.rows,next:page.older,requested:HashSet::new(),
+        let next=page.next(paging)?;
+        Ok(Self {paging,room,limit,rows:page.rows,next,requested:HashSet::new(),
             pages:1,unseen_newer:page.has_newer,stopped:false})
     }
 
-    /// A driver requests only this opaque cursor, and never a next/newer
+    /// A driver requests only this older-page anchor, and never a next/newer
     /// cursor, a repeated cursor, or another page after it has enough rows.
     pub fn older_cursor(&self) -> Option<&str> {
         if self.stopped || self.visible_count()>=self.limit || self.pages>=MAX_PAGES { return None; }
@@ -220,8 +256,12 @@ impl RoomHistory {
         let accepted = (|| {
             if observed!=&self.room { return Err(HistoryError::ForeignRoom); }
             let page=parse(&self.room,page)?;
+            let next=page.next(self.paging)?;
             let rows=join(page.rows,&self.rows)?;
-            Ok((rows,page.older))
+            if self.paging==Paging::Before && next.is_some() && rows.len()==self.rows.len() {
+                return Err(HistoryError::UnexpectedCursor);
+            }
+            Ok((rows,next))
         })();
         match accepted {
             Ok((rows,next)) => {

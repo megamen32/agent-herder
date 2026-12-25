@@ -1,8 +1,10 @@
 // Unit tests of the fake Dot's pure room state and of the page operation on a stub page: node --test tests/native/fixture_dots.test.mjs
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { once } from "node:events";
 import test from "node:test";
-import { DOT_OWNER, DOT_ROOM, DOT_TASK, DOT_TBO, DOT_TOPIC, dotReply, said } from "./fixture_dots.mjs";
+import { DOT_OWNER, DOT_ROOM, DOT_TASK, DOT_TBO, DOT_TOPIC, createDots, dotReply, said } from "./fixture_dots.mjs";
 
 test("the Dot id has the pro100 shape: 64 hex, a tilde, 32 hex", () => {
   assert.match(DOT_TBO, /^[0-9a-f]{64}~[0-9a-f]{32}$/);
@@ -71,4 +73,40 @@ test("Dot history uses the observed before query and preserves only validation e
   assert.deepEqual(older.tbo,document);
   await assert.rejects(operation({op:"dotRead",tbo:DOT_TBO,scope:"wrong-document",history:true,limit:20}, {
     ...context,get:async()=>({...document,id:"different"})}), /identity|invalid/);
+});
+
+
+test("the fake HTTP room supplies two ascending pages with null cursor fields", async () => {
+  const dots = createDots(true, () => "synthetic-account");
+  const server = createServer(async (request,response) => {
+    const path = new URL(request.url,"http://127.0.0.1").pathname;
+    const json = (body,status=200) => response.writeHead(status,{"content-type":"application/json"}).end(JSON.stringify(body));
+    if (!await dots.route(request.method,path,request,json,response)) json({},404);
+  });
+  server.listen(0,"127.0.0.1");
+  await once(server,"listening");
+  try {
+    const origin = "http://127.0.0.1:" + server.address().port;
+    const rust = await readFile(new URL("../../crates/herder/src/adapters/chatgpt/native/dots_page.rs", import.meta.url), "utf8");
+    const operation = new Function("return " + rust.slice(rust.indexOf('r#"') + 3, rust.lastIndexOf('"#')))();
+    const opts = {op:"dotRead",tbo:DOT_TBO,scope:"loopback-history",history:true,limit:20};
+    const get = async path => {
+      const answer=await fetch(origin+path);
+      assert.equal(answer.status,200);
+      return answer.json();
+    };
+    const context={get,sameAccount:async()=>true,fail:reason=>{throw Error(reason)}};
+    const first=await operation(opts,context);
+    assert.equal(first.page.items.length,20);
+    assert.equal(first.page.prev_cursor,null);
+    assert.equal(first.page.next_cursor,null);
+    const before=first.page.items[0].id;
+    assert.equal(before,DOT_ROOM+"~m0021");
+    const older=await operation({...opts,before},context);
+    const ids=[...older.page.items,...first.page.items].slice(-30).map(row=>row.id);
+    assert.deepEqual(ids,Array.from({length:30},(_,i)=>DOT_ROOM+"~m"+String(i+11).padStart(4,"0")));
+    assert.deepEqual(dots.snapshot().historyReads,[{before:null,limit:20},{before,limit:20}]);
+    const empty=await operation({...opts,before:older.page.items[0].id},context);
+    assert.deepEqual(empty.page.items,[]);
+  } finally { server.closeAllConnections(); await new Promise(resolve=>server.close(resolve)); }
 });

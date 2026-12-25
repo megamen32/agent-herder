@@ -23,19 +23,58 @@ async function chatGptDots(request, {get, fail, sameAccount, visible}) {
   if (!validTbo(request.tbo)) fail('invalid');
   if (request.op === 'dotRead') {
     let doc = memo.docs.get(request.tbo);
-    if (!doc) {
+    // Older page-script memos did not keep the document's own native id.
+    if (!doc || (request.history && doc.id !== request.tbo)) {
       const data = await get('/backend-api/tbo/' + request.tbo);
-      doc = {messaging_room_id: data?.messaging_room_id, owner_account_user_id: data?.owner_account_user_id};
+      doc = {id: data?.id, messaging_room_id: data?.messaging_room_id, owner_account_user_id: data?.owner_account_user_id};
       if (typeof doc.messaging_room_id !== 'string' || !/^[0-9a-f]{32}$/.test(doc.messaging_room_id)) fail('invalid');
+      if (request.history && doc.id !== request.tbo) fail('identity');
       memo.docs.set(request.tbo, doc);
     }
-    const page = await get('/backend-api/messaging/rooms/' + doc.messaging_room_id + '/messages');
+    const path = '/backend-api/messaging/rooms/' + doc.messaging_room_id + '/messages';
+    if (!request.history) {
+      const page = await get(path);
+      if (!await sameAccount()) fail('account');
+      const items = Array.isArray(page?.items) ? page.items.map(item => ({
+        id: item?.id, account_user_id: item?.account_user_id, content: {text: item?.content?.text},
+        created_at: item?.created_at, deleted_at: item?.deleted_at ?? null,
+      })) : null;
+      return {tbo: doc, page: {items, prev_cursor: page?.prev_cursor ?? null, next_cursor: page?.next_cursor ?? null}};
+    }
+    // Observed own-room scroll: `before` is a full native message id, not
+    // prev_cursor (the response's cursors can both be null). Rust owns the
+    // page/anchor/limit decision; this operation only issues that exact GET.
+    if (request.limit !== 20) fail('invalid');
+    if (request.before !== undefined && (typeof request.before !== 'string' ||
+        request.before.length > 4096 || !/^[0-9a-f]{32}~.+$/.test(request.before))) fail('invalid');
+    const query = request.before === undefined ? '?limit=20' : '?before=' + encodeURIComponent(request.before) + '&limit=20';
+    const page = await get(path + query);
     if (!await sameAccount()) fail('account');
-    const items = Array.isArray(page?.items) ? page.items.map(item => ({
-      id: item?.id, account_user_id: item?.account_user_id, content: {text: item?.content?.text},
-      created_at: item?.created_at, deleted_at: item?.deleted_at ?? null,
-    })) : null;
-    return {tbo: doc, page: {items, prev_cursor: page?.prev_cursor ?? null, next_cursor: page?.next_cursor ?? null}};
+    const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+    // Keep only the relevant scalar or an explicit invalid-type marker.
+    const scalar = value => value === undefined || value === null || typeof value === 'string' ? value : false;
+    const items = Array.isArray(page?.items) && page.items.length <= 1000 ? page.items.map(item => {
+      if (!object(item)) return null;
+      const row = {id: scalar(item.id), deleted_at: scalar(item.deleted_at ?? null)};
+      if (row.deleted_at !== null) return row; // never export deleted content
+      row.account_user_id = scalar(item.account_user_id);
+      row.created_at = scalar(item.created_at);
+      row.content = null;
+      if (object(item.content)) {
+        row.content = {};
+        if (Object.hasOwn(item.content, 'text')) row.content.text = scalar(item.content.text);
+        if (Object.hasOwn(item.content, 'attachments')) {
+          // Only count/type evidence crosses CDP; no attachment fields/contents.
+          row.content.attachments = Array.isArray(item.content.attachments) ? item.content.attachments.map(file => object(file) ? {} : null) : null;
+        }
+      }
+      return row;
+    }) : null;
+    const projection = {items, prev_cursor: scalar(page?.prev_cursor), next_cursor: scalar(page?.next_cursor)};
+    for (const key of ['room_id','messaging_room_id','tbo_id','owner_account_user_id']) {
+      if (object(page) && Object.hasOwn(page, key)) projection[key] = typeof page[key] === 'string' ? page[key] : null;
+    }
+    return {tbo: doc, page: projection};
   }
   const onPage = location.pathname === '/dots/' + request.tbo && !location.search && !location.hash;
   if (!onPage) fail('identity');

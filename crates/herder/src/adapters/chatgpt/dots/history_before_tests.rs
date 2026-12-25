@@ -10,11 +10,79 @@ fn page(numbers: impl IntoIterator<Item=u32>) -> Value {
 }
 #[test]
 fn null_wire_cursors_do_not_hide_older_messages() {
-    let mut history = RoomHistory::start(room(), &page(21..=40), 30).unwrap();
+    let mut history = RoomHistory::start_before(room(), &page(21..=40), 30).unwrap();
     assert_eq!(history.older_cursor(), Some(id(21).as_str()));
     history.accept_older(&id(21), &room(), &page(1..=20)).unwrap();
     assert_eq!(history.older_cursor(),None);
     let result=history.finish().unwrap();
     assert_eq!(result.messages.into_iter().map(|message|message.id).collect::<Vec<_>>(), (11..=40).map(id).collect::<Vec<_>>());
+    assert!(result.omitted);
+}
+
+#[test]
+fn short_pages_are_not_an_end_marker_but_an_empty_page_is() {
+    let mut history=RoomHistory::start_before(room(), &page([5,6]), 10).unwrap();
+    history.accept_older(&id(5), &room(), &page([3,4,5])).unwrap();
+    assert_eq!(history.older_cursor(),Some(id(3).as_str()));
+    history.accept_older(&id(3), &room(), &page([])).unwrap();
+    assert_eq!(history.older_cursor(),None);
+    let result=history.finish().unwrap();
+    assert_eq!(result.messages.into_iter().map(|message|message.id).collect::<Vec<_>>(),(3..=6).map(id).collect::<Vec<_>>());
+    assert!(!result.omitted);
+    assert!(RoomHistory::start_before(room(),&page([]),10).unwrap().finish().unwrap().messages.is_empty());
+}
+
+#[test]
+fn enough_visible_rows_do_not_trigger_an_extra_page() {
+    let history=RoomHistory::start_before(room(),&page(21..=40),10).unwrap();
+    assert_eq!(history.older_cursor(),None);
+    let result=history.finish().unwrap();
+    assert_eq!(result.pages_read,1);
+    assert_eq!(result.messages.into_iter().map(|message|message.id).collect::<Vec<_>>(),(31..=40).map(id).collect::<Vec<_>>());
+    assert!(result.omitted);
+}
+
+#[test]
+fn skipped_native_oldest_row_is_the_anchor_and_does_not_consume_limit() {
+    for deleted in [false,true] {
+        let mut first=page([5,6]);
+        if deleted { first["items"][0]["deleted_at"]=json!("2026-12-20T10:09:00Z"); }
+        else { first["items"][0]["content"]=json!({"attachments":[{}]}); }
+        let mut history=RoomHistory::start_before(room(),&first,2).unwrap();
+        assert_eq!(history.older_cursor(),Some(id(5).as_str()));
+        let mut older=page([4,5]);older["items"][1]=first["items"][0].clone();
+        history.accept_older(&id(5),&room(),&older).unwrap();
+        assert_eq!(history.older_cursor(),None);
+        assert_eq!(history.finish().unwrap().messages.into_iter().map(|m|m.id).collect::<Vec<_>>(),[id(4),id(6)]);
+    }
+}
+
+#[test]
+fn invalid_or_repeating_boundary_and_later_error_preserve_only_known_suffix() {
+    let first=page([5,6]);
+    let mut malformed=page([3,4]);malformed["items"][0]["id"]=json!("missing-prefix");
+    let mut foreign=page([3,4]);foreign["room_id"]=json!("different");
+    for (older,expected) in [(page([5,6]),HistoryError::UnexpectedCursor),(malformed,HistoryError::MalformedPage),(foreign,HistoryError::ForeignRoom),(page([7,8]),HistoryError::ConflictingOverlap)] {
+        let mut history=RoomHistory::start_before(room(),&first,10).unwrap();
+        assert_eq!(history.accept_older(&id(5),&room(),&older),Err(expected));
+        assert_eq!(history.older_cursor(),None);
+        let result=history.finish().unwrap();
+        assert_eq!(result.messages.into_iter().map(|m|m.id).collect::<Vec<_>>(),[id(5),id(6)]);
+        assert!(result.omitted);
+    }
+    let mut history=RoomHistory::start_before(room(),&first,10).unwrap();
+    history.older_failed(&id(5)).unwrap();
+    assert_eq!(history.finish().unwrap().messages.into_iter().map(|m|m.id).collect::<Vec<_>>(),[id(5),id(6)]);
+}
+
+#[test]
+fn before_mode_is_capped_even_when_every_short_page_progresses() {
+    let mut history=RoomHistory::start_before(room(),&page([11]),20).unwrap();
+    for n in (2..=10).rev() {
+        history.accept_older(&id(n+1),&room(),&page([n])).unwrap();
+    }
+    assert_eq!(history.older_cursor(),None);
+    let result=history.finish().unwrap();
+    assert_eq!(result.pages_read,MAX_PAGES);
     assert!(result.omitted);
 }

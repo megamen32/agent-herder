@@ -131,6 +131,49 @@ impl ChatGptReader {
         })
     }
 
+    /// The caller's bounded display read: only a room history is paged; task
+    /// transcripts and ordinary conversations keep their existing read path.
+    pub(crate) async fn read_conversation_limited(&mut self, remote: &str, limit: usize) -> Result<Vec<NormalizedMessage>, ChatGptReadError> {
+        if !dots::is_session(remote) { return self.read_conversation(remote).await; }
+        Ok(self.dot_history_snapshot(remote, limit).await?.messages)
+    }
+
+    async fn dot_history_snapshot(&mut self, remote: &str, limit: usize) -> Result<ConversationSnapshot, ChatGptReadError> {
+        use dots::history::{RoomBinding, RoomHistory};
+        let tbo=dots::tbo_id(remote).ok_or(ChatGptReadError::InvalidResponse)?;
+        // Keep the existing cooldown/display fallback on the first read; a
+        // later refusal stops at the last verified suffix and never retries.
+        let file=match gate(self).await {
+            Ok(file)=>file,
+            Err(error)=>{
+                let rows=self.dots_op("dotRows",json!({"tbo":tbo}),None).await.map_err(|_| error)?;
+                return Ok(ConversationSnapshot { messages:dots::rendered(&rows["rows"]), omitted:Some(true), contiguous_tail_start:None });
+            }
+        };
+        let base=json!({"tbo":tbo,"history":true,"limit":20});
+        let first=self.dots_op("dotRead", base.clone(), file).await?;
+        let room=RoomBinding::from_tbo(&tbo,&first["tbo"]).ok_or(ChatGptReadError::InvalidResponse)?;
+        let mut history=RoomHistory::start_before(room,&first["page"],limit).map_err(|_|ChatGptReadError::InvalidResponse)?;
+        while let Some(before)=history.older_cursor().map(str::to_owned) {
+            let file=match gate(self).await {
+                Ok(file)=>file,
+                Err(_)=>{ let _=history.older_failed(&before); break; }
+            };
+            let mut args=base.clone(); args["before"]=json!(before);
+            let page=match self.dots_op("dotRead",args,file).await {
+                Ok(page)=>page,
+                Err(error @ (ChatGptReadError::AccountMismatch | ChatGptReadError::WrongOrigin))=>return Err(error),
+                Err(_)=>{ let _=history.older_failed(&before); break; }
+            };
+            let Some(observed)=RoomBinding::from_tbo(&tbo,&page["tbo"]) else {
+                let _=history.older_failed(&before); break;
+            };
+            if history.accept_older(&before,&observed,&page["page"]).is_err() { break; }
+        }
+        let result=history.finish().map_err(|_|ChatGptReadError::InvalidResponse)?;
+        Ok(ConversationSnapshot { messages:result.messages, omitted:Some(result.omitted), contiguous_tail_start:None })
+    }
+
     /// What the Dot page open in this tab says about its tasks: it opens the panel (and the task `topic`), looks at what the
     /// page loads for itself, and closes them again. `keep`: the opened task stays open for a send into it.
     async fn dot_tasks(&mut self, tbo: &str, topic: Option<&str>, keep: bool) -> Result<Value, ChatGptReadError> {
@@ -265,3 +308,7 @@ impl ChatGptReader {
         dots::composer_plan(&state) == dots::ComposerPlan::Ready && self.type_dot(room, draft, "dot-draft").await.is_ok()
     }
 }
+
+#[cfg(test)]
+#[path = "dots_history_test.rs"]
+mod history_tests;
