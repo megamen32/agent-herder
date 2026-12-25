@@ -10,12 +10,13 @@ const legacyTargetKey=(target:NativePermissionTarget)=>JSON.stringify([target.ha
 
 export type NativePermissionActionability='actionable'|'unsupported'|'stale'|'unavailable';
 type NativePermissionActionTarget=Omit<NativePermissionTarget,'hostId'>&{hostId?:string};
-export type ReadonlyPermissionModeRead={available:boolean;permissionState?:HarnessPermissionState&{pendingCount:number};reason?:string};
-export function decodeReadonlyPermissionMode(raw:unknown,target:HarnessPermissionState['target']):ReadonlyPermissionModeRead{
+type ReadonlyPermissionTarget={hostId:string;harness:string;sessionId:string};
+export type ReadonlyPermissionModeRead={available:boolean;permissionState?:Omit<HarnessPermissionState,'target'>&{target:ReadonlyPermissionTarget;pendingCount:number};reason?:string};
+export function decodeReadonlyPermissionMode(raw:unknown,target:ReadonlyPermissionTarget):ReadonlyPermissionModeRead{
  const value=raw as {available?:unknown;permissionState?:unknown;reason?:unknown}|undefined;
  const unavailable=():ReadonlyPermissionModeRead=>({available:false,reason:typeof value?.reason==='string'?value.reason:'Нативное состояние разрешений недоступно.'});
  if(value?.available!==true||!value.permissionState||typeof value.permissionState!=='object'||Array.isArray(value.permissionState))return unavailable();
- const state=value.permissionState as {target?:HarnessPermissionState['target'];scope?:unknown;currentMode?:unknown;canSetMode?:unknown;pendingCount?:unknown;observedAt?:unknown;pendingRequests?:unknown;supportedModes?:unknown};
+ const state=value.permissionState as {target?:ReadonlyPermissionTarget;scope?:unknown;currentMode?:unknown;canSetMode?:unknown;pendingCount?:unknown;observedAt?:unknown;pendingRequests?:unknown;supportedModes?:unknown};
  if(state.target?.hostId!==target.hostId||state.target?.harness!==target.harness||state.target?.sessionId!==target.sessionId
   ||state.scope!=='session'||state.canSetMode!==false||typeof state.pendingCount!=='number'||!Number.isSafeInteger(state.pendingCount)||state.pendingCount<0
   ||typeof state.observedAt!=='string'||!Number.isFinite(Date.parse(state.observedAt))
