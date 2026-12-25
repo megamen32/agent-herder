@@ -227,7 +227,32 @@ impl OpenCodeSessionReader {
         Ok(history)
     }
 
+    /// A page of the history. The newest one also tells of a prompt that OpenCode
+    /// dropped without a word, which is a failed turn like any other.
     async fn message_page(
+        &self,
+        address: &SessionAddress,
+        request_id: impl Into<String>,
+        query: &str,
+    ) -> Result<OpenCodeSessionMessages, ReadError> {
+        let request_id = request_id.into();
+        let page = self.native_message_page(address, request_id.clone(), query).await?;
+        if query.contains("cursor=") || unanswered::waiting(&page.messages, now_ms()).is_none() {
+            return Ok(page);
+        }
+        let active = self.active_ids().await.ok();
+        if !unanswered::idle(active.as_ref(), &address.native_session_id) {
+            return Ok(page);
+        }
+        // The answer may have come between the two reads above.
+        let mut page = self.native_message_page(address, request_id, query).await?;
+        if let Some(failed) = unanswered::waiting(&page.messages, now_ms()).map(unanswered::failed) {
+            page.messages.insert(0, failed);
+        }
+        Ok(page)
+    }
+
+    async fn native_message_page(
         &self,
         address: &SessionAddress,
         request_id: impl Into<String>,
