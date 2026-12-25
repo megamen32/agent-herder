@@ -305,3 +305,35 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod step_undefined_compat_probe {
+    use super::*;
+
+    #[test]
+    fn legacy_reader_would_erase_an_outer_marker_if_value_is_null() {
+        let old = r#"{"ok":true,"value":null,"rev":3,"issued_rev":2}"#;
+        let legacy: JournalValue = serde_json::from_str(old).unwrap();
+        assert_eq!(serde_json::to_string(&legacy).unwrap(), old);
+        let proposed = json!({"ok":true,"value":null,"step_outcome":"undefined-v1","rev":3,"issued_rev":2});
+        let decoded: JournalValue = serde_json::from_value(proposed).unwrap();
+        assert_eq!(decoded, legacy);
+        assert_eq!(journal_response(&decoded, &Value::Null, None)["value"], Value::Null);
+    }
+
+    #[test]
+    fn legacy_claim_refuses_unknown_step_outcome_without_json_value() {
+        let future = json!({"ok":true,"step_outcome":"undefined-v1","rev":3,"issued_rev":2});
+        let sequenced = json!({"settlement":{"order":4,"result":future.clone()}});
+        for entry in [future, sequenced] {
+            assert!(serde_json::from_value::<JournalValue>(entry.clone()).is_err());
+            let snapshot = json!({"journal":{
+                "step:old":{"ok":true,"value":null,"rev":1,"issued_rev":0},
+                "step:future":entry},"pending":[]});
+            let before = snapshot.clone();
+            assert!(serde_json::from_value::<Journal>(snapshot["journal"].clone()).is_err());
+            assert_eq!(prepare_claimed_journal(Some(&snapshot), Journal::new()), Err("workflow_journal_invalid"));
+            assert_eq!(snapshot, before);
+        }
+    }
+}
