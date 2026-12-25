@@ -53,13 +53,16 @@ def follow_up_drawn_otherwise(rpc, world, home, created):
     one runner was held all that time and every other chat waited. The one prompt drawn after the last known one is ours."""
     for name in ("drop-start", "stale"):
         world.flag(name)
-    started = time.monotonic()
-    answer, _ = owner_task(rpc, "deliver_message", {"session_ref": created["create"]["session_ref"], "request_key": "drawn-otherwise",
-                                                    "message": "Прочитай <run id> и ответь: ГОТОВ", "mode": "start"})
-    took = time.monotonic() - started
-    sent = answer["result"]["structuredContent"]
-    exact(sent.get("outcome"), "confirmed", f"the drawn prompt is the receipt: {sent}")
-    exact(took < 30, True, f"confirmed in seconds ({took:.0f} s)")
+    # Twice: at the second one the page's data lack the first, which the tab draws, and it must not pass for the new one.
+    for turn in ("first", "second"):
+        started = time.monotonic()
+        answer, _ = owner_task(rpc, "deliver_message", {"session_ref": created["create"]["session_ref"], "request_key": f"drawn-{turn}",
+                                                        "message": f"Прочитай <run id> {turn} и ответь: ГОТОВ", "mode": "start"})
+        took = time.monotonic() - started
+        sent = answer["result"]["structuredContent"]
+        exact(sent.get("outcome"), "confirmed", f"the drawn prompt is the receipt ({turn}): {sent}")
+        exact(took < 30, True, f"confirmed in seconds ({took:.0f} s)")
+        wait_for(lambda: len(world.rows("send")) == len([row for row in world.rows("event") if row["name"] == "done"]), 30)
     diag = "\n".join(found.read_text() for found in home.rglob("native-diag.log"))
     exact("receipt accepted from the only new prompt the tab draws" in diag, True, f"the receipt came from the page, not from the text: {diag[-1500:]}")
     for name in ("drop-start", "stale"):
