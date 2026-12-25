@@ -282,6 +282,10 @@ impl WorkflowApplication {
                         continue;
                     }
                     if abandoned(dispatch, unix_ms()) {
+                        // A read that hung over the whole grace kept the stop away: send it once now.
+                        if dispatch["awaiting_receipt"] != true && !dispatch["stop_retry_at"].is_u64() {
+                            self.stop_expired_ask(&job.id, source, &journal, call, dispatch, error.clone());
+                        }
                         let error = format!("{error}; outcome unknown, its turn gave no proof of stopping");
                         self.fail_ask_with_retry(&job.id, source, &journal, call, &error, false, Some(dispatch));
                         continue;

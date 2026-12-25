@@ -77,15 +77,36 @@ async fn a_delivery_without_a_receipt_ends_too() {
     let (application, first, second) = expired_and_queued(directory.path(), &child).await;
     set(&application, &first, "schema_attempts", json!(1)); // a correction has no receipt deadline of its own
     set(&application, &first, "awaiting_receipt", json!(true));
-    for _ in 0..20 {
-        application.tick();
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    application.tick();
+    let waiting = first_dispatch(&application, &first);
+    assert!(waiting["expiry_seen_at"].is_u64() && waiting["slot"].is_array(), "{waiting}");
     assert!(!application.jobs.get(&first).unwrap().unwrap().state.terminal(), "the grace is kept");
 
     set(&application, &first, "expiry_seen_at", json!(1));
     let done = terminal_with_ticks(&application, &first).await;
     assert!(done.error.unwrap().contains("outcome unknown"));
     wait_for_dispatch(&application, &second, "dispatched").await;
+    assert_eq!(count(&child, "deliver"), 2);
+}
+
+#[tokio::test]
+async fn an_ask_with_a_hung_read_gets_its_stop_before_the_slot_is_freed() {
+    let directory = tempfile::tempdir().unwrap();
+    let child = Arc::new(DeadChat::default());
+    let (application, first, second) = expired_and_queued(directory.path(), &child).await;
+    let read = format!("poll:{first}:{FIRST}");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !application.claim_ask_task(&read, &first) {
+            tokio::task::yield_now().await;
+        }
+    }).await.expect("the last read ends");
+
+    application.tick();
+    assert_eq!(count(&child, "stop"), 0, "a read in flight may still bring the answer");
+    set(&application, &first, "expiry_seen_at", json!(1));
+    let done = terminal_with_ticks(&application, &first).await;
+    assert!(done.error.unwrap().contains("outcome unknown"));
+    wait_for_dispatch(&application, &second, "dispatched").await;
+    assert_eq!(count(&child, "stop"), 1);
     assert_eq!(count(&child, "deliver"), 2);
 }
