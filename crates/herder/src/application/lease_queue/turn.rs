@@ -56,6 +56,7 @@ pub fn turn_letter(resource: &str, holder: &Value) -> Option<Value> {
     let name = holder["session_id"].as_str()?;
     let queue_id = holder["queue_id"].as_str()?;
     let args = json!({"resource_ref": resource, "holder": name});
+    let take = json!({"resource_ref": resource, "holder": name, "ttl": holder["ttl"]});
     Some(json!({
         "topic": TURNS,
         "me": HERDER,
@@ -63,9 +64,9 @@ pub fn turn_letter(resource: &str, holder: &Value) -> Option<Value> {
         "to": [member(name)],
         "nonce": key_hash(&format!("turn|{resource}|{queue_id}")),
         "text": format!(
-            "Your turn: {resource} is yours until {}. If you are busy with something else, finish that step first. \
-Keep it longer: resource_heartbeat {args}. Done, or no longer needed: resource_lease_release {args}, the next in the queue \
-is told at once. If that time has already passed, call resource_acquire again.",
+            "Your turn: {resource} is kept for you until {}. Take it by then: resource_acquire {take} (ttl: seconds you need). \
+If you are busy with something else, finish that step first. Done, or no longer needed: resource_lease_release {args}, \
+the next in the queue is told at once. If that time has already passed, resource_acquire puts you in the queue again.",
             until(holder),
         ),
     }))
@@ -121,7 +122,7 @@ mod tests {
     #[test]
     fn the_letter_says_what_to_do_with_the_turn() {
         // 2026-12-24T13:10:00Z
-        let holder = json!({"session_id": "claude deploy", "queue_id": "q-1", "expires_at": 1_798_117_800});
+        let holder = json!({"session_id": "claude deploy", "queue_id": "q-1", "ttl": 60, "expires_at": 1_798_117_800});
         let letter = turn_letter("chrome-maha", &holder).unwrap();
         assert_eq!(letter["to"], json!(["claude-deploy"]));
         assert_eq!(letter["nonce"], turn_letter("chrome-maha", &holder).unwrap()["nonce"]);
@@ -131,9 +132,9 @@ mod tests {
         assert!(long["nonce"].as_str().unwrap().len() <= 128, "the mailbox takes no longer one");
         let text = letter["text"].as_str().unwrap();
         for part in [
-            "chrome-maha is yours until 16:10 МСК 24.12",
+            "chrome-maha is kept for you until 16:10 МСК 24.12",
             r#"resource_lease_release {"holder":"claude deploy","resource_ref":"chrome-maha"}"#,
-            "resource_acquire again",
+            r#"resource_acquire {"holder":"claude deploy","resource_ref":"chrome-maha","ttl":60}"#,
         ] {
             assert!(text.contains(part), "{part}: {text}");
         }
