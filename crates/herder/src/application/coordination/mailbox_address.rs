@@ -153,7 +153,7 @@ pub struct Forward {
     pub tag: Option<Tag>,
     pub to: Vec<String>,
     pub nonce: String,
-    /// The live holder, when the letter names it directly: it has the letter.
+    /// The live holder, when the letter names it directly and it surely has the letter.
     pub given_to: Option<String>,
 }
 
@@ -165,6 +165,27 @@ fn live_holder_named(target: &Channel, role: &str, post: &Post, now_ms: i64) -> 
         .filter(|address| standing(address, now_ms) == Standing::Live)
         .and_then(|address| address.holder.clone())
         .filter(|holder| post.to.contains(holder))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Handed {
+    Yes,
+    /// Its delivery in the source topic has no outcome yet.
+    Pending,
+    No,
+}
+
+/// Whether `me` got a letter that names it, by the receipts of its own topic.
+fn handed(source: &Channel, me: &str, seq: u64) -> Handed {
+    let read = source.read.get(me).is_some_and(|read| *read >= seq);
+    let given = source.given.get(me).and_then(|given| given.get(&seq)) == Some(&true);
+    let wakes = source.members.get(me).is_some_and(|member| member.session.as_deref().is_some_and(|s| !s.is_empty()));
+    let tried = source.woken.get(me).is_some_and(|(up_to, _)| *up_to >= seq);
+    match (read || given, wakes && !tried) {
+        (true, _) => Handed::Yes,
+        (false, true) => Handed::Pending,
+        (false, false) => Handed::No,
+    }
 }
 
 /// The text of a copy: where it came from, and no longer than a letter may be.
@@ -194,14 +215,21 @@ pub fn forwards(source: &str, channel: &Channel, topics: &[(String, Channel)], n
         }
         for (target, roles) in by_target {
             let there = topics.iter().find(|(topic, _)| *topic == target).map(|(_, channel)| channel);
-            let given = |role: &String| there.and_then(|there| live_holder_named(there, role, post, now_ms));
+            let named = |role: &String| there.and_then(|there| live_holder_named(there, role, post, now_ms));
+            let holder = roles.iter().find_map(named);
+            let given_to = match holder.as_deref().map(|holder| handed(channel, holder, post.seq)) {
+                // The wake line changes the file, so the outcome is looked at again.
+                Some(Handed::Pending) => continue,
+                Some(Handed::Yes) => holder,
+                Some(Handed::No) | None => None,
+            };
             out.push(Forward {
                 target,
                 // An address has no spaces, a hand-written name may.
                 author: post.from.split_whitespace().collect::<Vec<_>>().join("-"),
                 text: copy_text(source, post),
                 tag: post.tag,
-                given_to: roles.iter().find_map(given),
+                given_to,
                 to: roles.into_iter().collect(),
                 nonce: format!("fwd:{}", &key_hash(&format!("{source}|{}", post.id))[..32]),
             });

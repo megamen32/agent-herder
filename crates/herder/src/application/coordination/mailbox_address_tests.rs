@@ -44,11 +44,34 @@ fn a_forward_goes_to_the_project_topic_with_its_letter_number() {
     assert_eq!(f.tag, Some(Tag::Important));
 }
 
+const NAMED: &str = r#"{"from":"x","text":"fix","to":["coordinator@bezhands","a"]}"#;
+const GIVEN: &str = r#"{"type":"wake","from":"a","upTo":1,"atMs":5,"given":[1]}"#;
+
+/// Naming the holder is not a delivery: only a receipt in the source topic is.
+#[test]
+fn a_copy_counts_as_given_only_with_a_receipt() {
+    let bez = channel(&[&holder_line("a", NOW + TERM)]);
+    let topics = vec![("bezhands".to_owned(), bez)];
+    let given = |lines: &[&str]| forwards("agents", &channel(lines), &topics, NOW).first().map(|found| found.given_to.clone());
+    let on = r#"{"type":"join","from":"a","session":"s"}"#;
+    let off = r#"{"type":"join","from":"a","session":""}"#;
+    let read = r#"{"type":"read","from":"a","upTo":1}"#;
+    let failed = r#"{"type":"wake","from":"a","upTo":1,"atMs":5,"failed":"adapter_refused"}"#;
+    let unsure = r#"{"type":"wake","from":"a","upTo":1,"atMs":5,"given":[1],"unconfirmed":true}"#;
+    let had = Some(Some("a".to_owned()));
+    assert_eq!(given(&[NAMED, on, GIVEN]), had);
+    assert_eq!(given(&[NAMED, off, read]), had, "it read the letter itself");
+    assert_eq!(given(&[NAMED, on]), None, "its own delivery comes first, then the copy");
+    for lost in [&[NAMED][..], &[NAMED, off], &[NAMED, on, failed], &[NAMED, on, unsure]] {
+        assert_eq!(given(lost), Some(None), "the copy waits for the role: {lost:?}");
+    }
+}
+
 #[test]
 fn a_named_live_holder_has_the_letter_and_an_unknown_project_gets_none() {
     let bez = channel(&[&holder_line("a", NOW + TERM)]);
     let topics = vec![("bezhands".to_owned(), bez)];
-    let named = channel(&[r#"{"from":"x","text":"fix","to":["coordinator@bezhands","a"]}"#]);
+    let named = channel(&[NAMED, GIVEN]);
     let found = forwards("agents", &named, &topics, NOW);
     assert_eq!(found[0].given_to.as_deref(), Some("a"), "the holder is named: it has the letter already");
     let lapsed_named = channel(&[r#"{"from":"x","text":"fix","to":["coordinator@bezhands","a"]}"#]);
@@ -76,7 +99,7 @@ fn a_forward_is_written_once_however_often_it_is_tried() {
 fn a_copy_the_holder_already_has_wakes_nobody() {
     let base = [holder_line("a", NOW + TERM), r#"{"type":"join","from":"a","session":"s"}"#.into(), r#"{"type":"join","from":"b","session":"t"}"#.into(), r#"{"from":"x","text":"early","to":["a"]}"#.into()];
     let bez = channel(&base.iter().map(String::as_str).collect::<Vec<_>>());
-    let source = channel(&[r#"{"from":"x","text":"fix","to":["coordinator@bezhands","a"]}"#]);
+    let source = channel(&[NAMED, GIVEN]);
     let forward = forwards("agents", &source, &[("bezhands".to_owned(), bez.clone())], NOW).remove(0);
     let line = forward_outcome(&bez, &forward, NOW, "at", "fwd-1").line.unwrap();
     let mut after: Vec<&str> = base.iter().map(String::as_str).collect();
