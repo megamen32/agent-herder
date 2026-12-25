@@ -483,3 +483,48 @@ async fn every_waiter_is_woken_when_its_turn_comes_whatever_it_calls_itself() {
     sent.sort();
     assert_eq!(sent, ["claude-web:session_1", "codex:01a", "opencode:ses_bare", "session:known"], "each once");
 }
+
+/// Owner's rule of 25.12: waking a chat gone cold makes the model read all of
+/// its context again, so a report waits for a letter that is worth it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_report_waits_for_a_cold_chat_and_comes_with_the_next_question() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ChannelStore::new(dir.path());
+    let context = Context::now("mcp:test".into()).unwrap();
+    let call = |name: &str, args| mailbox::call(&store, name, args, &context).unwrap();
+    for me in ["cold", "warm"] {
+        call("mailbox_join", serde_json::json!({"topic":"t","me":me,"session":format!("session:{me}")}));
+    }
+    let letter = |tag: &str, text: &str| {
+        call("mailbox_post", serde_json::json!({"topic":"t","me":"c","text":text,"to":["cold","warm"],"tag":tag}))
+    };
+    let sent: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>> = Default::default();
+    let deliver = |args: serde_json::Value| {
+        let sent = sent.clone();
+        let text = |name: &str| args[name].as_str().unwrap().to_owned();
+        let letter = (text("session_ref"), text("message"));
+        async move {
+            sent.lock().unwrap().push(letter);
+            Ok(())
+        }
+    };
+    let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = asked.clone();
+    let mut waker = Waker::holding(std::sync::Arc::new(move |session, _| {
+        count.fetch_add(usize::from(session == "session:cold"), std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move { session == "session:cold" })
+    }));
+    assert!(letter("report", "rolled out")["mayWait"].is_string());
+    for _ in 0..3 {
+        wake(&mut waker, &store, true, deliver).await;
+    }
+    let sessions = || sent.lock().unwrap().iter().map(|(session, _)| session.clone()).collect::<Vec<_>>();
+    assert_eq!(sessions(), ["session:warm"], "the warm one has it, the cold one sleeps on");
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1, "not asked on every round");
+    sent.lock().unwrap().clear();
+    assert!(letter("question", "which port?")["mayWait"].is_null());
+    wake(&mut waker, &store, false, deliver).await;
+    let sent = sent.lock().unwrap();
+    let (_, cold) = sent.iter().find(|(session, _)| session == "session:cold").expect("a question wakes");
+    assert!(cold.contains("rolled out") && cold.contains("which port?"), "{cold}");
+}

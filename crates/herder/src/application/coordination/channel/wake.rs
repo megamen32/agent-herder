@@ -5,6 +5,7 @@ use super::address::{Standing, holder_of, role_of, role_wait, standing};
 use super::decide::unread_for;
 use super::model::{Channel, Member, Post};
 use super::session::canonical;
+use super::tag::Tag;
 use crate::application::claude_web_parent::session_refused;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -34,6 +35,9 @@ pub struct Wake {
     pub lapsed: Vec<String>,
     /// Every role a letter in this wake addresses.
     pub roles: Vec<String>,
+    /// When the oldest letter was written, if all of them can wait for a
+    /// better moment (`mailbox_cold`).
+    pub waits_since: Option<i64>,
 }
 
 /// A letter calls for `me` when it names `me`, or answers `me` without naming
@@ -95,6 +99,7 @@ pub fn due_wakes(channel: &Channel, now_ms: i64) -> Vec<Wake> {
                 })
                 .cloned()
                 .collect();
+            let waits_since = waits_since(channel, me, &letters);
             Some(Wake {
                 member: me.into(),
                 session: session.into(),
@@ -102,9 +107,29 @@ pub fn due_wakes(channel: &Channel, now_ms: i64) -> Vec<Wake> {
                 letters: letters.into_iter().cloned().collect(),
                 lapsed,
                 roles: addressed,
+                waits_since,
             })
         })
         .collect()
+}
+
+/// The answer to a question of `me` cannot wait, whatever its tag: `me` does.
+fn can_wait(channel: &Channel, me: &str, post: &Post) -> bool {
+    let answers = |seq| {
+        let mut asked = channel.posts.iter().filter(|known| known.seq == seq && known.from == me);
+        asked.any(|known| known.tag == Some(Tag::Question))
+    };
+    post.tag.is_some_and(Tag::can_wait) && !post.reply_to.is_some_and(answers)
+}
+
+/// `None` when a letter cannot wait or nobody knows how long it already does.
+fn waits_since(channel: &Channel, me: &str, letters: &[&Post]) -> Option<i64> {
+    let written = |post: &&Post| chrono::DateTime::parse_from_rfc3339(post.at.as_deref()?).ok();
+    if !letters.iter().all(|post| can_wait(channel, me, post)) {
+        return None;
+    }
+    let times: Option<Vec<i64>> = letters.iter().map(|post| Some(written(post)?.timestamp_millis())).collect();
+    times?.into_iter().min()
 }
 
 /// Roles that the letters address, sorted and without repeats.
