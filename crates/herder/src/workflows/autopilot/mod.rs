@@ -9,6 +9,8 @@ mod ask_session_tests;
 mod chat_delivery_e2e_tests;
 #[cfg(test)]
 mod new_chat_e2e_tests;
+#[cfg(test)]
+mod outage_e2e_tests;
 
 use crate::adapters::chatgpt::{
     NormalizedMessage, Role,
