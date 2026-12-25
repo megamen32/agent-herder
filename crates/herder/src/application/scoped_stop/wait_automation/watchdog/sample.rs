@@ -22,9 +22,17 @@ pub(super) fn retry_hint(v: Option<&Value>) -> Option<u64> {
         .find_map(Value::as_u64)
 }
 
+/// Far enough that only a send wakes the session.
+pub(super) const UNTIL_SENT: u64 = 30 * 24 * 3600;
+
 /// Edge of the unreadable-sample path: the next look, with the one diagnostic line when the
 /// provider asked for a pause. A rate limit skips the tick; it is never an error.
 pub(super) fn skip_until(s: &State, session: &str, reason: Reason, observation: Option<&Value>, enabled: bool, now: u64, interval: u64) -> u64 {
+    // A chat with no mounted tab and no callback waiting is not looked at again until something is sent to it
+    // (`candidates::WOKEN` makes it due at once then): the registry decides, no runner call (live 24.12: ~40 chats every 2 minutes).
+    if reason == Reason::NoTab && s.pending.is_none() {
+        return now.saturating_add(UNTIL_SENT);
+    }
     let hint = retry_hint(observation);
     let due = retry(s, reason, hint, enabled, now, interval);
     if let Some(ms) = hint {
@@ -207,4 +215,13 @@ fn rate_limit_note_names_no_content() {
         "INFO stall watchdog: session=…abc12345 rate_limited asked_ms=4000 next_look_in_secs=60"
     );
     assert!(rate_limit_note("secret-token", 1, 2).contains("redacted"));
+}
+
+#[test]
+fn a_chat_with_no_tab_and_no_callback_waits_for_a_send_and_one_with_a_callback_keeps_backing_off() {
+    let mut s = State::default();
+    assert_eq!(skip_until(&s, "x", Reason::NoTab, None, true, 1000, 1800), 1000 + UNTIL_SENT);
+    assert_eq!(skip_until(&s, "x", Reason::ReadFailed, None, true, 1000, 1800), retry(&s, Reason::ReadFailed, None, true, 1000, 1800));
+    s.pending = Some("k".into());
+    assert_eq!(skip_until(&s, "x", Reason::NoTab, None, true, 1000, 1800), retry(&s, Reason::NoTab, None, true, 1000, 1800));
 }
