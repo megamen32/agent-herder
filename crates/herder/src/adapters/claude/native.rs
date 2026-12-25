@@ -19,6 +19,7 @@ pub(in crate::adapters) fn route(method: &str, id: &str) -> Route {
         "cancelTurn" if super::web::web_id(id) => Route::Web,
         "cancelTurn" => Route::Reject,
         "sendMessage" | "stopSession" if reserved => Route::Reject,
+        "listHistory" => Route::Web,
         _ if reserved => Route::Web,
         _ => Route::Cli,
     }
@@ -59,6 +60,14 @@ fn spoken(name: &str, input: &Value) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// The other calls of a row: what the agent did, by name and input.
+pub(super) fn unspoken(row: &Value) -> impl Iterator<Item = (&str, &Value)> {
+    row["message"]["content"].as_array().into_iter().flatten().filter_map(|part| {
+        let name = part["name"].as_str().filter(|_| part["type"] == "tool_use")?;
+        spoken(name, &part["input"]).is_none().then_some((name, &part["input"]))
+    })
 }
 
 /// Turns the calls an agent speaks through into text parts, in their order.

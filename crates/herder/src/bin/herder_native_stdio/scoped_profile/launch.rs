@@ -1,7 +1,7 @@
 use super::{adapter, browser_backend, bindings::{allowed_adapter_env, validate_browser_binding, validate_codex_native_binding, validate_native_browser}, trust::{invalid, trusted_executable}, types::OwnerProfile, OpenedOwner, Reader, THREAD_OWNER};
 use herder::{application::{scoped_stop::{ScopedAuthority, session_recovery::RecoveryRunner}, target_gate::acquire_pinned}, store::Writer};
 use serde::Deserialize;
-use std::{fs::OpenOptions, io::{self, Read}, os::unix::fs::{MetadataExt, OpenOptionsExt}, path::{Path, PathBuf}};
+use std::{fs::OpenOptions, io, os::unix::fs::{MetadataExt, OpenOptionsExt}, path::{Path, PathBuf}};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -28,7 +28,7 @@ pub fn open_http_owner(path: &Path) -> Result<OpenedOwner, Box<dyn std::error::E
     open_bound_owner(path, false)
 }
 fn open_bound_owner(path: &Path, stdio: bool) -> Result<OpenedOwner, Box<dyn std::error::Error>> {
-    let (authority, profile) = open_profile(path)?;
+    let (authority, profile, raw) = open_profile(path)?;
     let mut owner = profile.owner.ok_or_else(invalid)?; owner.request_limit = herder::mcp::limits::resolve_limit(std::env::var("HERDER_OWNER_REQUEST_LIMIT").ok().as_deref(), owner.request_limit, 1, herder::mcp::transport::MAX_OWNER_REQUEST_LIMIT);
     // Local Codex supplies this process-scoped identity to its stdio children.
     // A shared server uses an explicit trusted profile instead.
@@ -208,7 +208,8 @@ fn open_bound_owner(path: &Path, stdio: bool) -> Result<OpenedOwner, Box<dyn std
         return Err(invalid().into());
     }
     super::workspace::restore(&owner.instance, &owner.cwd);
-    Ok(OpenedOwner::new(authority, owner, profile.database, profile.gate, profile.generation))
+    let fingerprint = super::fingerprint::fingerprint(&raw).ok();
+    Ok(OpenedOwner::new(authority, owner, profile.database, profile.gate, profile.generation).with_fingerprint(fingerprint))
 }
 /// A protected profile grants only exact existing native identities in its
 /// pinned account. No wildcard, native draft alias, or cross-provider import.
@@ -237,43 +238,14 @@ pub(super) fn validate_existing_sessions(owner: &OwnerProfile) -> io::Result<()>
     }
     Ok(())
 }
-fn open_profile(path: &Path) -> Result<(ScopedAuthority, Profile), Box<dyn std::error::Error>> {
+fn open_profile(path: &Path) -> Result<(ScopedAuthority, Profile, String), Box<dyn std::error::Error>> {
     unsafe extern "C" {
         fn geteuid() -> u32;
     }
     let uid = unsafe { geteuid() };
     let parent = path.parent().ok_or_else(invalid)?;
-    let canonical_parent = parent.canonicalize()?;
-    // Root-owned or current-user-owned ancestors must not be replaceable by
-    // another user. Same-UID adversaries and concurrent chmod are out of scope.
-    for ancestor in canonical_parent.ancestors() {
-        let m = std::fs::symlink_metadata(ancestor)?;
-        if !m.is_dir() || (m.uid() != uid && m.uid() != 0) || m.mode() & 0o022 != 0 {
-            return Err(invalid().into());
-        }
-    }
-    let dir = parent.metadata()?;
-    if !path.is_absolute() || !dir.is_dir() || dir.uid() != uid || dir.mode() & 0o077 != 0 {
-        return Err(invalid().into());
-    }
-    let mut file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
-    let meta = file.metadata()?;
-    if !meta.is_file()
-        || meta.uid() != uid
-        || meta.nlink() != 1
-        || meta.mode() & 0o077 != 0
-        || meta.len() > 16384
-    {
-        return Err(invalid().into());
-    }
-    let mut json = String::new();
-    (&mut file).take(16385).read_to_string(&mut json)?;
-    if json.len() > 16384 {
-        return Err(invalid().into());
-    }
+    let canonical_parent = super::protected_read::protected_parent(path)?;
+    let json = super::protected_read::read_protected(path, 16384)?;
     let p: Profile = serde_json::from_str(&json)?;
     if p.database.parent() != Some(parent)
         || p.gate.parent() != Some(parent)
@@ -375,7 +347,7 @@ fn open_profile(path: &Path) -> Result<(ScopedAuthority, Profile), Box<dyn std::
             Err(error) => return Err(error.into()),
         }
     }
-    Ok((authority, p))
+    Ok((authority, p, json))
 }
 
 /// Every configured key is one the selected harness documents.

@@ -56,7 +56,8 @@ curl -fsSL https://github.com/megamen32/agent-herder/releases/latest/download/in
 
 - **До выкатки** там ссылка на зелёный полный CI и слова `not measured yet`. Это пишет CI при публикации.
 - **После выкатки** раз в час `release-reliability.timer` на server-100 дописывает числа из настоящей работы: сколько было попыток, с какого времени и сколько за 7 дней до выпуска. Обновляются `dev`, последняя пробная и последняя обычная версия. Если новых чисел нет, релиз не меняется.
-- Числа берутся из записей самого herder, агенты отчётов не пишут: очередь колбэков в `state.db`, строки `wake` в темах почты, время выкатки в `ci-receipts`.
+- Числа берутся из записей самого herder, агенты отчётов не пишут: очередь колбэков в `state.db`, строки `wake` в темах почты, предложения очереди за ресурсом в теме `resources`, время выкатки в `ci-receipts`.
+- Очередь за общим ресурсом: освободившийся ресурс держат для следующего 15 минут. Срок написан в самом письме. Разбудили позже или не разбудили — это потеря. Живые проверки очереди (`lease-probe-*`) стоят отдельной строкой.
 - «Не подтверждено» — herder не получил квитанцию за 5 минут. Сообщение могло дойти. Предупреждения о недоставленном колбэке в счёт не идут.
 - Наружу уходят только количества, задержки и коды ошибок. Имён и id сессий там нет.
 
@@ -69,4 +70,5 @@ curl -fsSL https://github.com/megamen32/agent-herder/releases/latest/download/in
 - `.github/workflows/dev-channel.yml` — публикация `dev` после зелёного `main`. Тег `dev` стоит на месте, меняются только файлы релиза; коммит сборки указан в тексте релиза и в `SOURCE_SHA`.
 - `.github/workflows/release.yml` — выпуск версии.
 - `scripts/release_channel.py` — правила (чистые функции) и упаковка; `scripts/install.sh` — установка. Тест обоих: `tests/native/test_release_channel.py`.
+- `.github/workflows/main-compiles.yml` — сразу после мержа, вне общей очереди: собирается ли `main`. Если нет, `scripts/main_compiles_mail.py` (на server-100 по таймеру `deploy/systemd/main-compiles-mail.timer` раз в 3 минуты) пишет в тему почты `agents` и будит сессию автора последнего мержа. Поставить: скрипт в `~/.local/lib/main-compiles-mail/`, оба юнита в `~/.config/systemd/user/`, `systemctl --user enable --now main-compiles-mail.timer`. Тест: `tests/native/test_main_compiles_mail.py`.
 - `scripts/release_reliability.py` — раздел о надёжности; тест `tests/native/test_release_reliability.py`.

@@ -52,11 +52,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let methods: Vec<String> = clients
                     .values()
                     .flat_map(|c| {
-                        c.capabilities()["methods"]
+                        let caps = c.capabilities();
+                        caps["methods"]
                             .as_array()
                             .into_iter()
                             .flatten()
                             .filter_map(|x| x.as_str().map(str::to_owned))
+                            .collect::<Vec<String>>()
                     })
                     .collect();
                 let tools: Vec<Value> = core::tool_names(&methods).iter().map(|name| {
@@ -101,7 +103,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }
                         let client = &clients[&a.instance_id];
-                        adapters.push(json!({"instance_id":a.instance_id,"harness":a.harness,"capabilities":client.capabilities()}));
+                        adapters.push(json!({"instance_id":a.instance_id,"harness":a.harness,"capabilities":*client.capabilities()}));
                     }
                     writeln!(
                         stdout,

@@ -31,14 +31,7 @@ impl Fixture {
         Self::new_in(&PathBuf::from(std::env::var_os("HOME").unwrap()))
     }
     pub(super) fn new_in(parent: &std::path::Path) -> Self {
-        let root = parent.join(format!(
-            "herder-launch-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let root = parent.join(crate::fixture_root::unique("herder-launch"));
         fs::create_dir(&root).unwrap();
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
         let db = root.join("state.db");

@@ -110,12 +110,12 @@ where
                 .await;
                 return Some(match run {
                     Ok(Ok(status)) => {
-                        let receipt = status.get("receipt");
-                        if receipt
-                            .is_some_and(|value| value["outcome"] == "cloud_session_not_found")
-                        {
+                        let refusal = status["receipt"]["outcome"]
+                            .as_str()
+                            .filter(|code| crate::application::claude_web_parent::session_refused(code));
+                        if let Some(code) = refusal {
                             CallToolResult::structured_error(json!({
-                                "code":"cloud_session_not_found","effect":"none","receipt":status
+                                "code":code,"effect":"none","receipt":status
                             }))
                         } else if status["finished"] == true {
                             CallToolResult::structured(
@@ -309,7 +309,7 @@ where
                 // negotiation changed the exact dispatch hash during delivery.
                 if matches!(
                     result,
-                    Ok(crate::application::reconcile::DurableDispatch::Admitted(_))
+                    Ok(crate::application::reconcile::DurableDispatch::Admitted(_) | crate::application::reconcile::DurableDispatch::TurnFailed {..})
                 ) {
                     return Ok("task");
                 }

@@ -41,7 +41,15 @@ pub struct Diagnostic {
     pub receipt_ref: Option<String>,
     pub diagnostic_ref: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub reason: Option<&'static str>,
+    pub reason: Option<String>,
+}
+
+/// Explicit admission and terminal turn failure; this is never a before-send refusal.
+pub(crate) fn admitted_turn_failure(body: &Value) -> bool {
+    body["code"] == "native_turn_failed" && body["outcome"] == "turn_failed"
+        && body["admitted"] == true && body["nonRetryable"] == true
+        && body["effect"] == "confirmed" && body["retry"] == "forbidden"
+        && body["reason"].as_str().is_some_and(|reason| !reason.is_empty())
 }
 
 fn mode_name(mode: SendMode) -> &'static str {
@@ -52,10 +60,127 @@ fn mode_name(mode: SendMode) -> &'static str {
     }
 }
 
+/// The reason of a stored refusal. A projection (`structuredContent`) only ever held a cleaned reason or a known
+/// code. A raw record written before cleaning existed may hold the message, so it shows known codes only.
+pub(crate) fn recovered_delivery_reason(value: &serde_json::Value) -> Option<String> {
+    let (record, cleaned) = match value.get("structuredContent") {
+        Some(projection) => (projection, true),
+        None => (value, value["reason_sanitized"] == true),
+    };
+    let reason = record.get("reason")?.as_str()?;
+    if cleaned { delivery_refusal_reason(reason, "") } else { safe_refusal_reason(reason).map(str::to_owned) }
+}
+
+#[cfg(test)]
+#[test]
+fn recovered_delivery_reason_rejects_legacy_prompt_echoes() {
+    use serde_json::json;
+    assert_eq!(recovered_delivery_reason(&json!({"reason":"private\nmessage"})), None);
+    for value in [json!({"reason":"fixture hidden","reason_sanitized":true}), json!({"structuredContent":{"reason":"fixture hidden"}})] {
+        assert_eq!(recovered_delivery_reason(&value).as_deref(), Some("fixture hidden"));
+    }
+    assert_eq!(recovered_delivery_reason(&json!({"reason":"browser_before_send"})).as_deref(), Some("browser_before_send"));
+}
+
+/// How much of an adapter's refusal text is looked at to make the caller-facing one.
+const REASON_READ_MAX: usize = 2_000;
+/// Fewest characters at the end of a reason that count as the start of a message the adapter cut off.
+const CUT_ECHO_MIN: usize = 12;
+
+/// The caller-facing text of a refusal: one short line without the echoed prompt, credentials, URL queries and
+/// local paths. An adapter's text is not trusted: that it proves nothing was sent does not make its wording safe.
+pub(crate) fn delivery_refusal_reason(reason: &str, message: &str) -> Option<String> {
+    if let Some(code) = safe_refusal_reason(reason) {
+        return Some(code.to_owned());
+    }
+    let shown: String = without_echo(reason, message)
+        .chars()
+        .map(|c| if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') { ' ' } else { c })
+        .collect();
+    // First the one that knows a labelled value may take several words: the other cuts the label off its value.
+    let shown = crate::workflows::autopilot::failure_text::sanitize(&shown);
+    let shown = crate::application::scoped_stop::session_autopilot::judge::redact(&shown);
+    (!shown.is_empty()).then_some(shown)
+}
+
+/// `reason` with every echo of `message` replaced. Spaces and control characters are not compared, because an
+/// adapter may have dropped them; an echo cut off by the end of the reason counts too.
+fn without_echo(reason: &str, message: &str) -> String {
+    let compared = |c: &char| !c.is_control() && !c.is_whitespace();
+    let reason: Vec<char> = reason.chars().take(REASON_READ_MAX).collect();
+    let message: Vec<char> = message.chars().filter(compared).take(REASON_READ_MAX).collect();
+    let echo_end = |start: usize| {
+        let rest = reason[start..].iter().enumerate().filter(|(_, c)| compared(c));
+        let (mut same, mut end) = (0, start);
+        for ((at, c), expected) in rest.zip(&message) {
+            if c != expected {
+                return None;
+            }
+            (same, end) = (same + 1, start + at + 1);
+        }
+        (same > 0 && (same == message.len() || same >= CUT_ECHO_MIN)).then_some(end)
+    };
+    let (mut out, mut at) = (String::new(), 0);
+    while at < reason.len() {
+        match compared(&reason[at]).then(|| echo_end(at)).flatten() {
+            Some(end) => {
+                out.push_str("[redacted]");
+                at = end;
+            }
+            None => {
+                out.push(reason[at]);
+                at += 1;
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+#[test]
+fn delivery_refusal_reason_is_bounded_and_redacted() {
+    assert_eq!(delivery_refusal_reason("browser_before_send", "prompt").as_deref(), Some("browser_before_send"));
+    assert_eq!(delivery_refusal_reason("bad\nprivate prompt", "private prompt").as_deref(), Some("bad [redacted]"));
+    assert_eq!(delivery_refusal_reason(&"я".repeat(201), "prompt").unwrap().chars().count(), 161);
+    assert_eq!(delivery_refusal_reason(" ", "prompt"), None);
+    // The AHAP client drops control characters from a reason and cuts it before it gets here.
+    let long = "line one\nline two\tand more words ".repeat(40);
+    let echoed: String = format!("model refused: {long}").chars().filter(|c| !c.is_control()).take(512).collect();
+    let cases = [
+        ("bad privatemessage end", "private\nmessage", "bad [redacted] end"),
+        ("bad private message", "private\r\nmessage", "bad [redacted]"),
+        (echoed.as_str(), long.as_str(), "model refused: [redacted]"),
+        ("a queue is full", "a queue is a list of waiting jobs", "a queue is full"),
+        ("no text", " \n", "no text"),
+        ("credential=fixture-secret; cwd=/home/fixture/private", "hello", "credential=<redacted> <path>"),
+        ("login failed for sk-fixture1234567890 at https://u:p@host/x?token=abc", "hello", "login failed for [REDACTED] at https://host/x"),
+        ("model glm-9 is not available", "hello", "model glm-9 is not available"),
+        ("Authorization: Basic Zml4dHVyZTpmaXh0dXJl", "hello", "[REDACTED]"),
+        ("denied Authorization=Digest username=u, response=Zml4dHVy", "hello", "denied [REDACTED]"),
+        ("denied: Bearer Zml4dHVyZTpmaXh0dXJl", "hello", "denied: [REDACTED]"),
+        ("failed at C:\\Users\\fixture\\private.json", "hello", "failed at <path>"),
+        ("open (/home/fixture/private.json).", "hello", "open <path>"),
+    ];
+    for (reason, message, expected) in cases {
+        let shown = delivery_refusal_reason(reason, message);
+        assert_eq!(shown.as_deref(), Some(expected), "{message:?}");
+        assert_eq!(delivery_refusal_reason(expected, ""), shown, "a stored reason is read back unchanged");
+    }
+}
+
+/// Pure: the field a refused send names and what its sender does next.
+pub(crate) fn refusal_advice(reason: Option<&str>) -> (Option<&'static str>, &'static str) {
+    match reason {
+        Some("message_too_long") => (Some("message"), "a shorter message, or the long part as an attached file; the same text is refused again"),
+        _ => (None, "check the configured adapter and request before using a new request key"),
+    }
+}
+
 pub(crate) fn safe_refusal_reason(reason: &str) -> Option<&'static str> {
     match reason {
         "native adapter reports no admission" | "native_not_submitted" => Some("native_not_submitted"),
         "browser_before_send" => Some("browser_before_send"),
+        "message_too_long" => Some("message_too_long"),
         "browser_scope_check_failed" => Some("browser_scope_check_failed"),
         "browser_page_unavailable" => Some("browser_page_unavailable"),
         "browser_tab_capacity" => Some("browser_tab_capacity"),
@@ -106,6 +231,7 @@ mod refusal_reason_tests {
         for (raw, expected) in [
             ("native adapter reports no admission", Some("native_not_submitted")),
             ("browser_before_send", Some("browser_before_send")),
+            ("message_too_long", Some("message_too_long")),
             ("browser_tab_capacity", Some("browser_tab_capacity")),
             ("browser_tab_identity", Some("browser_tab_identity")),
             ("browser_site_refused", Some("browser_site_refused")),
@@ -113,6 +239,15 @@ mod refusal_reason_tests {
             ("chatgpt_composer_preflight: private text", None),
         ] {
             assert_eq!(safe_refusal_reason(raw), expected);
+        }
+    }
+
+    #[test]
+    fn a_refusal_for_length_tells_the_sender_to_shorten_the_message() {
+        let (field, expected) = refusal_advice(Some("message_too_long"));
+        assert_eq!((field, expected.contains("shorter")), (Some("message"), true));
+        for other in [Some("browser_before_send"), None] {
+            assert_eq!(refusal_advice(other).0, None);
         }
     }
 
@@ -150,7 +285,7 @@ impl Diagnostic {
     pub(crate) fn invalid_attachments(reason: &'static str) -> Self {
         Self {
             code: "invalid_attachments",
-            reason: Some(reason),
+            reason: Some(reason.into()),
             field: Some("attachments"),
             received: Some(reason),
             expected: None,
@@ -165,7 +300,7 @@ impl Diagnostic {
     pub(crate) fn attachments_unsupported(reason: &'static str) -> Self {
         Self {
             code: "attachments_unsupported",
-            reason: Some(reason),
+            reason: Some(reason.into()),
             field: Some("attachments"),
             received: None,
             expected: Some(vec!["a native browser adapter with attachment support"]),

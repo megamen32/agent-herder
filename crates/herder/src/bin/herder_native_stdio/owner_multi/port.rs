@@ -1,14 +1,17 @@
 use super::*;
+use super::roster::{Roster, snapshot};
 
 /// Lets a workflow `ask` route step create, prompt and read a child session
 /// on any owner instance of this process. Each call runs through that
 /// owner's own server, limits and receipts, as the operator panel does.
 pub(super) struct FleetPort {
-    bindings: std::sync::Weak<Vec<BoundOwner>>,
+    bindings: std::sync::Weak<Roster<BoundOwner>>,
 }
 
 impl FleetPort {
-    pub(super) fn attach(bindings: &Arc<Vec<BoundOwner>>) {
+    /// Attaches only once the process has several owners: a set of one keeps
+    /// the single-owner routing it always had. Called at start and after each add.
+    pub(super) fn attach(bindings: &Arc<Roster<BoundOwner>>) {
         if bindings.len() > 1 {
             herder::workflows::attach_fleet(Arc::new(Self {
                 bindings: Arc::downgrade(bindings),
@@ -62,7 +65,7 @@ impl herder::mcp::transport::ApplicationPort for FleetPort {
         use herder::mcp::catalog::Dispatched;
         Box::pin(async move {
             let owner = MultiOwner {
-                bindings: self.bindings.upgrade()?,
+                bindings: snapshot(&self.bindings)?,
             };
             let (target, access) = fleet_route(&request)?;
             let binding = match target {

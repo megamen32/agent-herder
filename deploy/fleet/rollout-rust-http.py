@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
 import sys
 sys.path.insert(0, str(ROOT / "deploy/fleet"))
 import fcntl
-import main_guard, ui_publish, post_rollout_check, invoker_identity, profile_swap, shared_resource
+import main_guard, ui_publish, post_rollout_check, invoker_identity, profile_swap, shared_resource, owner_list
 import http_process_pair as pair
 import browser_runner_rollout as runners
 CHECK = runpy.run_path(str(Path(__file__).with_name("check-rust-http.py")))
@@ -147,14 +147,14 @@ def render_service_command(
     web_root: Path,
     public_origin: str,
     auth_config: Path | None = None,
-    process_runtime: dict | None = None,
+    process_runtime: dict | None = None, owner_path: str | None = None,
 ) -> bytes:
     return (
         "[Service]\n"
         "ExecStartPre=\n"
         "ExecStart=\n"
         f"ExecStart={pair.command_prefix(process_runtime)}{binary} --listen 127.0.0.1:{port} "
-        + " ".join(f"--trusted-owner-profile {profile}" for profile in profiles)
+        + " ".join(f"--trusted-owner-profile {profile}" for profile in profiles) + (f" {owner_list.FLAG} {owner_path}" if owner_path else "")
         # An explicit auth file keeps the built-in OAuth door from switching itself on.
         + (f" --auth-config {auth_config}" if auth_config is not None else "")
         + f" --web-root {web_root} --public-origin {public_origin}\n"
@@ -405,7 +405,7 @@ def same_revision(args: argparse.Namespace) -> dict[str, object]:
             raise ValueError("rust_auth_config_invalid")
         target_port, target_origin = args.port, canonical_origin(args.public_origin)
         command = render_service_command(binary, target_port, args.owner_profiles, args.web_root,
-                                         target_origin, args.auth_config, runtime)
+                                         target_origin, args.auth_config, runtime, owner_list.dropin_list(before[1]))
         launch_endpoint(command, binary, runtime)
         config = dict(json.loads(before[0]), port=target_port)
         target = ((json.dumps(config, sort_keys=True) + "\n").encode(), command, before[2])
@@ -510,7 +510,7 @@ def apply(args: argparse.Namespace, lock: RolloutLock) -> dict[str, object]:
         old_runtime = pair.manifest_pair(old_manifest, str(old_release))
     paired_transition = runtime is not None or old_runtime is not None
     backup = catalog / "rollback" / f"{args.previous_sha}-before-{args.sha[:8]}"
-    expected_runners = None
+    expected_runners, list_change = None, None
     if getattr(args, 'chatgpt_runner', None):
         if paired_transition or args.rollback or not old_release or not old_dropin:
             raise ValueError('runner switch requires an unpaired HTTP promotion; paired profiles need rebuilt pins')
@@ -518,7 +518,7 @@ def apply(args: argparse.Namespace, lock: RolloutLock) -> dict[str, object]:
         generation = active_generation(args.unit, old_binary)
         if not generation:
             raise ValueError('previous HTTP generation unavailable')
-        args.owner_profiles, expected_runners = runners.prepare(
+        args.owner_profiles, expected_runners, list_change = runners.prepare(
             args, pair.parse_launch(old_dropin, str(old_binary)), backup, generation[0], digest, write_atomic)
     error = enrollment_transition_error(old_runtime, runtime, restoring=args.rollback)
     if error:
@@ -547,10 +547,8 @@ def apply(args: argparse.Namespace, lock: RolloutLock) -> dict[str, object]:
             raise ValueError("rust_auth_config_invalid")
         active = pair.parse_launch(old_dropin, current['binary'])['profiles'] if old_release and old_dropin else None
         profiles = runners.select_profiles(args.owner_profiles, active, paired_transition, DEFAULT_OWNER_PROFILES)
-        command = render_service_command(
-            binary, port, profiles, args.web_root, public_origin,
-            auth_config, runtime,
-        )
+        owner_path, list_change = owner_list.introduce(old_dropin, getattr(args, 'owner_profile_list', None), list_change)
+        command = render_service_command(binary, port, profiles, args.web_root, public_origin, auth_config, runtime, owner_path)
         launch_endpoint(command, binary, runtime)
         if paired_transition:
             pair.require(bool(args.owner_profiles), "explicit_profiles_required")
@@ -591,7 +589,7 @@ def apply(args: argparse.Namespace, lock: RolloutLock) -> dict[str, object]:
         require_unchanged(state, previous)
         quiesced = True
         write_atomic(state["dropin"], command, 0o600)
-        write_atomic(state["config"], config)
+        write_atomic(state["config"], config); owner_list.write_change(list_change)
         temporary_link = catalog / f".current-rust-{os.getpid()}"
         temporary_link.symlink_to(release)
         os.replace(temporary_link, state["current"])
@@ -657,6 +655,7 @@ def apply(args: argparse.Namespace, lock: RolloutLock) -> dict[str, object]:
         else:
             write_atomic(state["dropin"], old_dropin, 0o600)
         write_atomic(state["config"], old_config)
+        owner_list.restore_change(list_change)
         if old_link is not None:
             temporary_link = catalog / f".current-rollback-{os.getpid()}"
             temporary_link.symlink_to(old_link)
@@ -680,6 +679,7 @@ def main() -> int:
                         help="auth configuration file passed to herder-http; {\"mode\":\"none\"} keeps the built-in OAuth door off")
     parser.add_argument("--restart-cmd")
     parser.add_argument("--trusted-owner-profile", dest="owner_profiles", action="append")
+    parser.add_argument("--owner-profile-list", dest="owner_profile_list", help="introduce the owner list (absolute path)")
     profile_swap.add_arguments(parser)
     parser.add_argument("--web-root", type=Path)
     parser.add_argument("--rollback", action="store_true")

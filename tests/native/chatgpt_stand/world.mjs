@@ -7,7 +7,7 @@
 // lost-reply (the site takes the question and answers it, but the page's request fails: Failed to fetch),
 // drop-notice (and the bridge says that it dropped events),
 // stale (the page's query cache no longer gets new turns), cut / cut-half (the site cuts the stream of an answer after
-// its last line or in the middle, and nothing names the end of the turn), busy (tab ids another program holds). stdin: {"tab":103,"js":"..."} evaluates in a tab,
+// its last line or in the middle, and nothing names the end of the turn), busy (tab ids another program holds), offline (Chrome is closed). stdin: {"tab":103,"js":"..."} evaluates in a tab,
 // {"open":url} opens a tab nobody leases, {"close":103} closes one, {"close_chat":id} the tabs of a chat, {"only":[id]} every other tab,
 // {"fill":20} opens
 // old chats until the browser has that many tabs,
@@ -201,6 +201,33 @@ async function serve(q, s) {
 const tlsDir = mkdtempSync(join(dir, "tls-")); const key = join(tlsDir, "key.pem");
 const cert = execFileSync("openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", key, "-days", "1", "-subj", "/CN=" + HOST, "-addext", `subjectAltName=DNS:${HOST},DNS:login.fixture`], { stdio: ["ignore", "pipe", "ignore"] });
 const web = https({ cert, key: readFileSync(key) }, (q, s) => serve(q, s).catch(e => { log("serve-error", { e: String(e.stack) }); try { s.writeHead(500).end(); } catch {} }));
+// Opt-in fixture only: a real browser WebSocket, on this same local TLS listener.
+// No provider connection; the test sends the socket end only after a logged SSE cut.
+const turnSockets = new Map();
+web.on("upgrade", (request, socket) => {
+  const url = new URL(request.url, `https://${HOST}`), chat = url.searchParams.get("chat");
+  const key = request.headers["sec-websocket-key"];
+  if (other || !flag("socket-end") || url.pathname !== "/fixture/turn-socket" || !chats.has(chat)
+      || request.headers.origin !== `https://${HOST}` || typeof key !== "string") return socket.destroy();
+  const accept = createHash("sha1").update(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
+  socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\n\r\n");
+  turnSockets.get(chat)?.destroy();
+  turnSockets.set(chat, socket);
+  const remove = () => { if (turnSockets.get(chat) === socket) turnSockets.delete(chat); };
+  socket.on("close", remove); socket.on("error", remove);
+  socket.on("data", bytes => { if ((bytes[0] & 15) === 8) socket.end(Buffer.from([0x88, 0])); });
+  log("socket-open", { chat });
+});
+function socketEnd(chat, answer, previous = false) {
+  const socket = turnSockets.get(chat);
+  const expected = chats.get(chat)?.filter(row => row.role === "assistant").at(previous ? -2 : -1)?.id;
+  if (!socket || socket.destroyed || expected !== answer) return false;
+  const data = Buffer.from(JSON.stringify({ topic_id: "conversations", payload: { type: "conversation-turn-complete",
+    payload: { conversation_id: chat, current_message_id: answer } } }));
+  const header = Buffer.alloc(4); header[0] = 0x81; header[1] = 126; header.writeUInt16BE(data.length, 2);
+  socket.write(Buffer.concat([header, data])); log("socket-end", { chat, answer });
+  return true;
+}
 await new Promise(r => web.listen(0, "127.0.0.1", r));
 const spki = createHash("sha256").update(new X509Certificate(cert).publicKey.export({ type: "spki", format: "der" })).digest("base64");
 const browser = await chromium.launch({ executablePath: process.env.HERDER_FIXTURE_CHROMIUM || undefined, channel: process.env.HERDER_FIXTURE_CHROMIUM ? undefined : "chromium", headless: true, args: ["--no-sandbox", "--disable-auto-reload", "--no-proxy-server", "--host-resolver-rules=MAP " + HOST + ":443 127.0.0.1:" + web.address().port + ", MAP login.fixture:443 127.0.0.1:" + web.address().port + ", MAP * ~NOTFOUND", "--ignore-certificate-errors-spki-list=" + spki] });
@@ -219,7 +246,7 @@ async function addTab(page) {
     // A script saved for a lease is heard only while that lease holds the tab (checked live on 0.8.4).
     const bound = scripts.get(e.script)?.scope.leaseId;
     const lost = (MODE === "0.8.3" && !live(t)) || (bound && live(t)?.leaseId !== bound) || (flag("drop-events") && ["answer", "done"].includes(e.name)) || (flag("drop-start") && ["conversation", "prompt"].includes(e.name));
-    log("event", { tab: id, name: e.name, chat: e.data?.conversationId, lost });
+    log("event", { tab: id, name: e.name, chat: e.data?.conversationId, reason: e.data?.reason, answer: e.data?.currentMessageId, lost });
     if (lost && flag("drop-notice") && e.name === "done") events.push({ seq: ++seq, name: "bezbrowser.dropped", data: { count: 2 }, tabId: id, browserId: BROWSER_ID, ts: Date.now() });
     if (!lost) events.push({ seq: ++seq, script: e.script, name: e.name, data: e.data, tabId: id, browserId: BROWSER_ID, ts: Date.now() });
   });
@@ -241,6 +268,7 @@ function claim(t, a, client) {
   return ok({ lease: { leaseId: t.lease.leaseId, owner: t.lease.owner, tabId: t.id, fence: t.fence }, sessionId: "s-" + client, tab: row(t) });
 }
 async function call(name, a, client) {
+  if (flag("offline")) return bad("BROWSER_OFFLINE", "The requested browser is not connected.", { browserId: BROWSER_ID });
   if (a.browserId !== undefined && a.browserId !== BROWSER_ID) return bad("BROWSER_OFFLINE", "The requested browser is not connected.", { browserId: a.browserId });
   if (name === "browser_status") return ok({ browsers: [{ browserId: BROWSER_ID, connected: true, userScripts: "available" }] });
   if (name === "browser_profiles") return ok({ profiles: [{ browserId: BROWSER_ID }] });
@@ -310,6 +338,7 @@ const bridge = net(socket => {
   }); });
 });
 createInterface({ input: process.stdin }).on("line", async l => { const m = JSON.parse(l);
+  if (m.socket_end) return console.log(JSON.stringify(socketEnd(m.socket_end.chat, m.socket_end.answer, m.socket_end.previous === true)));
   if (m.open) { const t = await addTab(await context.newPage()); await t.page.goto(m.open); return console.log(JSON.stringify(t.id)); } // a tab somebody else opened
   if (m.lease_over) { const own = scripts.get(`herder-chatgpt-network-${m.lease_over}`); own.scope.leaseId = "over"; tabs.get(m.lease_over).lease = null; return console.log("true"); }
   if (m.close_chat) { const own = [...tabs.values()].filter(t => t.page.url().endsWith("/c/" + m.close_chat)); for (const t of own) await t.page.close(); return console.log(own.length); }

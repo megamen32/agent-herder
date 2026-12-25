@@ -1,6 +1,8 @@
 #![allow(dead_code)]
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
+#[path = "support/fixture_root.rs"]
+mod fixture_root;
 use herder::{
     application::{
         process_bindings::{BindingHooks, ProcessRuntimeConfig, add_delegation, write_delegation},
@@ -31,7 +33,6 @@ use std::{
     io::Write,
     os::unix::fs::{MetadataExt, OpenOptionsExt, symlink},
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 const NONCE: &str = "01234567-89ab-4cde-8fab-0123456789ab";
@@ -45,14 +46,7 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
-        let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
-            "herder-diagnostics-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let root = std::env::temp_dir().canonicalize().unwrap().join(fixture_root::unique("herder-diagnostics"));
         let resources = root.join("authority");
         fs::create_dir_all(&resources).unwrap();
         let authority = StorageAuthority {

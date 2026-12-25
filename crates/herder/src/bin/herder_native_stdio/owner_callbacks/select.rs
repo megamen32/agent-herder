@@ -12,6 +12,7 @@ pub(super) fn select_candidates<K: Clone + Eq + std::hash::Hash>(
     select_candidates_with_budget(rows, pending, FULL_READ_BUDGET)
 }
 
+#[cfg(test)]
 pub(super) fn select_candidates_with_budget<K: Clone + Eq + std::hash::Hash>(
     rows: &[(K, bool, bool)],
     pending: &mut VecDeque<K>,
@@ -39,6 +40,7 @@ pub(super) fn select_candidates_with_budget<K: Clone + Eq + std::hash::Hash>(
     selected
 }
 
+#[cfg(test)]
 pub(super) fn select_for_scan<K: Clone + Eq + std::hash::Hash>(
     rows: &[(K, bool, bool)],
     pending: &mut VecDeque<K>,

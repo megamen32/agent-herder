@@ -1,4 +1,5 @@
 use super::*;
+use super::super::decide::should_restart;
 
 #[test]
 fn closed_transport_only_restarts_for_safe_reads() {

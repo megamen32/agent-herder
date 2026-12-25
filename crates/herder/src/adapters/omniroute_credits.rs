@@ -1,8 +1,12 @@
 //! Reuse OmniRoute's local usage endpoint for connected OpenRouter accounts.
+use crate::application::plan_accounts::is_insufficient_balance;
 use reqwest::{Client, redirect::Policy};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::{BTreeSet, HashMap},
+    time::Duration,
+};
 
 fn provider_keys(body: &Value) -> HashMap<String, String> {
     body["connections"]
@@ -84,6 +88,7 @@ pub fn merge(mut direct: Value, reading: Option<AccountRead>) -> Value {
             };
             direct["source"] = json!("omniroute_usage_api");
         }
+        let mut recovered_windows = BTreeSet::new();
         if let Some(previous) = direct["accounts"].as_array() {
             for account in &mut accounts {
                 if let Some(old) = previous
@@ -91,11 +96,32 @@ pub fn merge(mut direct: Value, reading: Option<AccountRead>) -> Value {
                     .find(|old| old["backend_id"] == account["backend_id"])
                 {
                     account["windows"] = old["windows"].clone();
-                    if matches!(
-                        old["error_class"].as_str(),
-                        Some("auth" | "insufficient_balance")
-                    ) && account["state"] != "reported"
-                    {
+                    let previous_class = old["error_class"].as_str();
+                    // A successful key-only read cannot disprove a prior
+                    // account-balance refusal. The balance is recovered only
+                    // by a live account balance with the provider's raw
+                    // not-exhausted decision (the displayed USD is rounded).
+                    let balance_recovered = account["state"] == "reported"
+                        && account["balance_usd"].is_number()
+                        && account["limit_reached"] == false;
+                    if is_insufficient_balance(previous_class) {
+                        if balance_recovered {
+                            // The router excluded this account from its pool,
+                            // so its fresh windows may have no aggregate yet.
+                            recovered_windows.extend(
+                                account["windows"]
+                                    .as_array()
+                                    .into_iter()
+                                    .flatten()
+                                    .filter_map(|window| window["window"].as_str())
+                                    .filter(|name| *name != "credits")
+                                    .map(str::to_owned),
+                            );
+                        } else {
+                            account["balance_error_class"] = account["error_class"].clone();
+                            account["error_class"] = json!("insufficient_balance");
+                        }
+                    } else if previous_class == Some("auth") && account["state"] != "reported" {
                         account["balance_error_class"] = account["error_class"].clone();
                         account["error_class"] = old["error_class"].clone();
                     }
@@ -117,10 +143,18 @@ pub fn merge(mut direct: Value, reading: Option<AccountRead>) -> Value {
             .filter_map(|account| account["backend_id"].as_str())
             .collect();
         if let Some(windows) = direct["windows"].as_array_mut() {
+            for name in recovered_windows {
+                if !windows.iter().any(|window| window["window"] == name) {
+                    windows.push(json!({"window": name}));
+                }
+            }
             for window in windows {
                 let candidates: Vec<(String, f64, Option<i64>)> = accounts
                     .iter()
-                    .filter(|account| account["error_class"] != "auth")
+                    .filter(|account| {
+                        account["error_class"] != "auth"
+                            && !is_insufficient_balance(account["error_class"].as_str())
+                    })
                     .filter_map(|account| {
                         let id = account["backend_id"].as_str()?;
                         let item = account["windows"]

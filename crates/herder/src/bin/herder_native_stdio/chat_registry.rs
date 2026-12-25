@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use super::owner_opencode::BoundOwner;
 use crate::application::scoped_stop::ScopedAuthority;
 use serde_json::{Value, json};
@@ -106,7 +107,7 @@ fn save_links(
 }
 
 pub(super) fn project(
-    bindings: &[BoundOwner],
+    bindings: &[Arc<BoundOwner>],
     field: &str,
     args: &serde_json::Map<String, Value>,
     rows: &mut Vec<Value>,

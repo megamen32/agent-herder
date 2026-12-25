@@ -38,14 +38,15 @@ fn only_a_called_member_with_a_session_is_woken() {
 
 #[test]
 fn one_wake_until_read_or_an_hour() {
+    let long = TO_B.replace("\"x\"", &format!("\"{}\"", "я".repeat(FULL_CHARS + 1)));
     assert_eq!(wakes(&[JOIN, TO_B, WOKEN], 2000), vec![]);
     assert_eq!(
-        wakes(&[JOIN, TO_B, WOKEN, TO_B], 2000),
+        wakes(&[JOIN, TO_B, WOKEN, &long], 2000),
         vec![],
-        "not read yet"
+        "not read yet, and this one cannot be shown either"
     );
     assert_eq!(wakes(&[JOIN, TO_B, WOKEN, READ, TO_B], 2000)[0].1, 2);
-    assert_eq!(wakes(&[JOIN, TO_B, WOKEN, TO_B], 1000 + REWAKE_MS)[0].1, 2);
+    assert_eq!(wakes(&[JOIN, TO_B, WOKEN, &long], 1000 + REWAKE_MS)[0].1, 2);
     assert_eq!(
         wakes(&[JOIN, TO_B, WOKEN], 1000 + REWAKE_MS),
         vec![],
@@ -65,10 +66,35 @@ fn a_letter_given_in_full_holds_nothing_back() {
     let channel = fold(&[JOIN, TO_B, unsure].join("\n"));
     assert_eq!(unread_for(&channel, "b", 0).len(), 1, "it may not have arrived");
     let partly = r#"{"type":"wake","from":"b","upTo":2,"atMs":1000,"given":[1]}"#;
-    assert_eq!(wakes(&[JOIN, TO_B, TO_B, partly, TO_B], 2000), vec![]);
+    let later = wakes(&[JOIN, TO_B, TO_B, partly, TO_B], 2000);
+    assert_eq!(later, [("b".into(), 3, vec!["a".into()])], "measured 25.12: it waited up to an hour for the unread one");
     let channel = fold(&[JOIN, TO_B, TO_B, partly].join("\n"));
     let unread: Vec<u64> = unread_for(&channel, "b", 0).iter().map(|post| post.seq).collect();
     assert_eq!(unread, [2]);
+}
+
+/// A session that took nothing is asked again with the next letter, at once and
+/// with the letters it did not take: it may have opened in the meantime.
+#[test]
+fn a_refused_letter_goes_again_with_the_next_one() {
+    let refused = r#"{"type":"wake","from":"b","upTo":1,"atMs":1000,"failed":"cloud_session_archived"}"#;
+    let both = vec!["a".to_owned(), "a".to_owned()];
+    assert_eq!(wakes(&[JOIN, TO_B, refused], 2000), vec![], "no new letter, no new knock");
+    assert_eq!(wakes(&[JOIN, TO_B, refused, TO_B], 2000), vec![("b".to_owned(), 2, both.clone())]);
+    // The first letter may have arrived: it is never sent twice.
+    let unsure = r#"{"type":"wake","from":"b","upTo":1,"atMs":900,"unconfirmed":true,"given":[1]}"#;
+    let second = r#"{"type":"wake","from":"b","upTo":2,"atMs":1000,"failed":"cloud_session_archived"}"#;
+    let lines = [JOIN, TO_B, unsure, TO_B, second, TO_B];
+    assert_eq!(wakes(&lines, 2000), vec![("b".to_owned(), 3, both.clone())]);
+    // A notice that only named the first letter was not refused either.
+    let second_again = second.replace("1000", "1100");
+    for named in [
+        r#"{"type":"wake","from":"b","upTo":1,"atMs":900}"#,
+        r#"{"type":"wake","from":"b","upTo":1,"atMs":900,"unconfirmed":true}"#,
+    ] {
+        let lines = [JOIN, TO_B, named, TO_B, second, &second_again, TO_B];
+        assert_eq!(wakes(&lines, 2000), vec![("b".to_owned(), 3, both.clone())], "{named}");
+    }
 }
 
 #[test]
@@ -98,6 +124,10 @@ fn delivery_outcomes_decide_the_next_step() {
         after_delivery(None, Err(OUTCOME_UNKNOWN), 5),
         gave_up(OUTCOME_UNKNOWN)
     );
+    // The same door stays closed for hours; the next letter tries it again.
+    for closed in ["cloud_session_archived", "cloud_session_needs_trusted_device"] {
+        assert_eq!(after_delivery(None, Err(closed), 5), gave_up(closed));
+    }
 }
 
 #[test]

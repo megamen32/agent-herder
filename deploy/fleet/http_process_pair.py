@@ -311,11 +311,13 @@ def parse_launch(command: bytes, binary: str) -> dict:
         selected = absolute(match[1]); line = "ExecStart=" + match[2]
     match = re.fullmatch(re.escape("ExecStart=" + binary + " --listen 127.0.0.1:")
                          + r"([0-9]+) ((?:--trusted-owner-profile [^\s]+ )*) *"
+                         r"(?:--owner-profile-list ([^\s]+) )?"
                          r"(?:--auth-config ([^\s]+) )?--web-root ([^\s]+) --public-origin ([^\s]+)", line)
     if match is None or not 0 < int(match[1]) <= 65535:
         raise ValueError("rust_launch_snapshot_invalid")
     return {"port": int(match[1]), "profiles": re.findall(r"--trusted-owner-profile ([^\s]+)", match[2]),
-            "auth_config": match[3], "web_root": match[4], "public_origin": match[5], "process_config": selected}
+            "owner_list": match[3], "auth_config": match[4], "web_root": match[5], "public_origin": match[6],
+            "process_config": selected}
 
 
 def validate_launch_selection(runtime: dict | None, launch: dict) -> None:

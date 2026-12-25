@@ -8,7 +8,11 @@ pub(super) struct TrackedChild {
     pub(super) parent: herder::mcp::catalog::DeliveryPeer,
     pub(super) completion: Option<CloudCompletion>,
 }
+#[cfg(test)]
 pub(super) fn tracked_children(binding: &BoundOwner) -> Result<Vec<TrackedChild>, &'static str> {
+    tracked_children_at(binding, now())
+}
+pub(super) fn tracked_children_at(binding: &BoundOwner, now_ms: u64) -> Result<Vec<TrackedChild>, &'static str> {
     use herder::application::scoped_stop::attribution::AttributionRecord;
     let db = read_store(&binding.policy)?;
     let mut statement = db.prepare(
@@ -45,7 +49,7 @@ pub(super) fn tracked_children(binding: &BoundOwner) -> Result<Vec<TrackedChild>
             row.map_err(|_| "callback_store_unavailable")?;
         let (parent, completion) = if explicit {
             let Ok(mut callback) = serde_json::from_str::<CloudCompletion>(&raw) else { continue };
-            if !is_claude_web(&callback.sender) || !readiness::ready(callback.not_before_ms, now()) { continue; }
+            if !is_claude_web(&callback.sender) || !readiness::ready(callback.not_before_ms, now_ms) { continue; }
             if profiles::profile(&binding.harness).callback_inputs {
                 use herder::adapters::ahap_opencode::chatgpt_callback::chatgpt_callback_input;
                 let Some(input) = chatgpt_callback_input(&callback.turn_id) else { continue };

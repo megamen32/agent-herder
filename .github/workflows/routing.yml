@@ -52,7 +52,7 @@ jobs:
         run: npx tsc --noEmit --pretty false
       - name: Verify web UI controls, loading states, and message activity
         if: steps.ts.outputs.run == 'true'
-        run: npx vitest run --root . --config vitest.config.ts tests/web-ui-controls.test.ts tests/web-ui-message-activity.test.ts
+        run: npx vitest run --root . --config vitest.config.ts tests/web-ui-controls.test.ts tests/web-ui-message-activity.test.ts tests/state-separation-rows-honest.test.ts tests/zcode-queue-resume-receipt.test.ts
       - name: Verify peer transport, owner authentication, and process generation
         if: steps.ts.outputs.run == 'true'
         run: npx vitest run --root . --config vitest.config.ts tests/harness-mesh-fleet-transport.test.ts
@@ -71,6 +71,7 @@ jobs:
           python3 deploy/fleet/shared-resource-test.py
           python3 -m unittest discover -s tests/native -p test_release_channel.py
           python3 -m unittest discover -s tests/native -p test_release_reliability.py
+          python3 -m unittest discover -s tests/native -p test_main_compiles_mail.py
           python3 -m unittest discover -s tests/native -p 'test*zcode_*.py'
 
       - name: Verify rendered session identity and ChatGPT page scripts (TS)

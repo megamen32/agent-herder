@@ -20,7 +20,8 @@ pub(super) fn native_warning(raw: Option<&str>) -> Option<Value> {
 
 impl ScopedAuthority {
     /// Finalize and read a delivery task using the authoritative store. The
-    /// terminal status/result are persisted together and never overwritten.
+    /// terminal status/result are persisted together. A typed, provisional
+    /// admission readback may be refined only by its exact in-flight failed turn.
     /// The authenticated principal needs the exact session read grant.
     pub fn get_delivery_task(
         &self,
@@ -125,20 +126,14 @@ impl ScopedAuthority {
                                 "resolve the authorized HumanStop hold before using a new request key",
                             )
                         } else if diagnostic["outcome"] == "rejected" {
-                            (
-                                "adapter_refused",
-                                None,
-                                "check the configured adapter and request before using a new request key",
-                            )
+                            let (field, expected) = crate::error::refusal_advice(diagnostic["reason"].as_str());
+                            ("adapter_refused", field, expected)
                         } else {
                             return Err(GateError::Store);
                         };
                         serde_json::to_value(Diagnostic {
                             code,
-                            reason: diagnostic
-                                .get("reason")
-                                .and_then(|v| v.as_str())
-                                .and_then(crate::error::safe_refusal_reason),
+                            reason: crate::error::recovered_delivery_reason(&diagnostic),
                             field,
                             received: None,
                             expected: Some(vec![expected]),

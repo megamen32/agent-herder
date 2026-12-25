@@ -202,6 +202,12 @@ impl WorkflowApplication {
                 self.arm_resource(&job.id, source, call);
             }
             for call in pending.iter().filter(|call| call.kind == "agent.ask") {
+                let recorded = &result["dispatch"][&call.key];
+                if recorded["non_retryable_admission"] == true && recorded["admission_issued_rev"] == call.issued_rev
+                    && crate::error::admitted_turn_failure(&recorded["refusal"]) {
+                    self.fail_ask_with_retry(&job.id,source,&journal,call,&format!("deliver failed after admission: {}",recorded["refusal"]["reason"]),false,Some(recorded));
+                    continue;
+                }
                 if call.args["harness"].as_str().is_some_and(|id| crate::adapters::profiles::profile(id).tool_loop)
                     && (call.args["options"]["tools"].is_array()
                         || !call.args["options"]["finalSchema"].is_null())
@@ -277,7 +283,8 @@ impl WorkflowApplication {
                     }
                 }
                 if dispatch["awaiting_receipt"] == true || idle_delivery_pending(dispatch) {
-                    self.poll_delivery_receipt(&job.id, source, &journal, call, dispatch);
+                    let generation = result["generations"][&call.key].as_u64().unwrap_or_default();
+                    self.poll_delivery_receipt(&job.id, source, &journal, call, dispatch, generation);
                 }
                 if dispatch["awaiting_receipt"] == true
                     || dispatch["read_retry_at"]
@@ -285,7 +292,8 @@ impl WorkflowApplication {
                         .is_some_and(|next| next > unix_ms())
                 {
                     continue;
-                } else if dispatch["dispatched"] == true && dispatch["remote"] == true {
+                } else if dispatch["dispatched"] == true && (dispatch["remote"] == true
+                    || super::ask_accepted::reconcile::observation_present(dispatch)) {
                     self.poll_remote(&job.id, source, &journal, call, dispatch);
                 } else if dispatch["dispatched"] == true || reserved_worker.is_some() {
                     if self

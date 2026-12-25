@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use super::*;
 
 #[derive(Debug, PartialEq)]
@@ -34,7 +35,7 @@ pub(super) fn await_route(
     }
 }
 
-pub(super) fn workflow_owner(bindings: &[BoundOwner], run_id: &str) -> Option<String> {
+pub(super) fn workflow_owner(bindings: &[Arc<BoundOwner>], run_id: &str) -> Option<String> {
     let mut databases = HashSet::new();
     let mut owner = None;
     for binding in bindings.iter().filter(|binding| binding.workflow_engine) {

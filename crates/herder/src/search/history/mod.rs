@@ -24,7 +24,7 @@ pub use pick::{Found, Query, Quote, pick, result_limit};
 pub use window::{Window, iso};
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     time::{Duration, Instant},
 };
@@ -64,6 +64,10 @@ pub struct History {
     pub stopped_at_ms: Option<i64>,
     /// Sessions of the span whose record is gone or cannot be read.
     pub unread: usize,
+    /// Which of an index's sessions these are.
+    pub unknown: BTreeSet<String>,
+    /// Of these, the ones being read right now.
+    pub reading: usize,
     /// Sessions herder has not read that lived at another time, by the list of their account.
     pub elsewhere: usize,
 }

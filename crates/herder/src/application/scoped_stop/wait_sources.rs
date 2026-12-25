@@ -1,5 +1,7 @@
 //! Exact, read-only native turn proofs routed through configured canonical owners.
 mod capture;
+mod registry;
+pub use registry::DependencyRegistry;
 use super::{ScopedAuthority, create_prompt::FreshSessionGrantPolicy};
 use crate::{
     application::{claude_web_parent::cloud_wait_session, target_gate::PinnedTargetGateGuard},
@@ -18,7 +20,7 @@ use std::{
     future::Future,
     os::unix::fs::MetadataExt,
     pin::Pin,
-    sync::{Arc, OnceLock},
+    sync::Arc,
 };
 
 pub(super) type Result<T> = std::result::Result<T, &'static str>;
@@ -299,6 +301,7 @@ impl DependencySource {
     ) -> Result<Option<NativeTurn>> {
         let proof = self.capture(identity, session, false)?;
         let target = proof.owner.address();
+        crate::application::read_census::record_internal(crate::application::read_census::InternalOrigin::CallbackHistory);
         enrolled_turn
             .map_or_else(
                 || self.reader.current_turn(&target),
@@ -395,125 +398,6 @@ impl DependencySource {
             }
             Ok(turn)
         })
-    }
-}
-
-#[derive(Default)]
-pub struct DependencyRegistry {
-    sources: OnceLock<Vec<Arc<DependencySource>>>,
-}
-impl DependencyRegistry {
-    pub fn new() -> Self {
-        Self::default()
-    }
-    pub fn configure(
-        &self,
-        sources: Vec<Arc<DependencySource>>,
-    ) -> std::result::Result<(), &'static str> {
-        if sources.is_empty() || sources.len() > super::automation_driver::MAX_AUTOMATION_OWNERS {
-            return Err("invalid_owner_count");
-        }
-        let principal = &sources[0].principal;
-        let mut instances = std::collections::HashSet::new();
-        let mut gates = BTreeMap::new();
-        for source in &sources {
-            if &source.principal != principal
-                || !instances.insert((
-                    source.instance.node.0.clone(),
-                    source.instance.instance_id.clone(),
-                ))
-            {
-                return Err("ambiguous_owner_profile");
-            }
-            let gate = source.gate_identity()?;
-            let anchor = (&source.authority.db, &source.authority.generation);
-            if let Some(existing) = gates.insert(gate, anchor)
-                && existing != anchor
-            {
-                return Err("ambiguous_authority_gate");
-            }
-        }
-        self.sources
-            .set(sources)
-            .map_err(|_| "dependency_registry_already_configured")
-    }
-    fn sources(&self) -> Result<&[Arc<DependencySource>]> {
-        self.sources
-            .get()
-            .map(Vec::as_slice)
-            .ok_or("dependency_registry_unavailable")
-    }
-    pub(super) fn all_sources(&self) -> Result<Vec<Arc<DependencySource>>> {
-        Ok(self.sources()?.to_vec())
-    }
-    pub(super) fn by_session(
-        &self,
-        identity: &ConnectionIdentity,
-        session: &SessionRef,
-    ) -> Result<Arc<DependencySource>> {
-        let mut found = None;
-        for source in self.sources()? {
-            if source.maybe_address(identity, session)?.is_some() {
-                if found.is_some() {
-                    return Err("ambiguous_session");
-                }
-                found = Some(source.clone());
-            }
-        }
-        found.ok_or("session_unavailable")
-    }
-    pub(super) fn for_proof(
-        &self,
-        identity: &ConnectionIdentity,
-        proof: &SessionProof,
-        write: bool,
-    ) -> Result<Arc<DependencySource>> {
-        let source = if cloud_wait_session(&proof.session_ref).is_some() {
-            let source = self
-                .sources()?
-                .iter()
-                .find(|source| source.instance == proof.owner.address().instance)
-                .ok_or("session_unavailable")?;
-            source.principal(identity)?;
-            source.clone()
-        } else {
-            let source = self.by_session(identity, &SessionRef(proof.session_ref.clone()))?;
-            source.grants(identity, &SessionRef(proof.session_ref.clone()), write)?;
-            source
-        };
-        if source.instance != proof.owner.address().instance
-            || source.harness != proof.owner.harness
-            || source.authority_ref() != Ok(proof.authority_ref.clone())
-        {
-            return Err("session_binding_changed");
-        }
-        Ok(source)
-    }
-    /// Canonical metadata only. In particular, active HumanStop does not conceal
-    /// an authorized native mapping needed for read-only receipt reconciliation.
-    pub fn resolve_native(
-        &self,
-        identity: &ConnectionIdentity,
-        harness: &str,
-        native: &str,
-        node: Option<&str>,
-    ) -> Result<Value> {
-        if !valid_id(harness) || !valid_id(native) || node.is_some_and(|v| !valid_id(v)) {
-            return Err("invalid_native_session");
-        }
-        let mut found = None;
-        for source in self.sources()? {
-            if source.harness != harness || node.is_some_and(|n| n != source.instance.node.0) {
-                continue;
-            }
-            if let Some(value) = source.resolve_native(identity, native, node)? {
-                if found.is_some() {
-                    return Err("ambiguous_native_session");
-                }
-                found = Some(value);
-            }
-        }
-        found.ok_or("native_session_not_registered")
     }
 }
 

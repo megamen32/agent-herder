@@ -263,6 +263,7 @@ impl SessionRecovery {
         if matches!(
             outcome,
             DurableDispatch::Admitted(_)
+                | DurableDispatch::TurnFailed {..}
                 | DurableDispatch::Unknown
                 | DurableDispatch::BrowserOutcomeUnknown(_)
         ) {

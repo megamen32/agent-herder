@@ -6,7 +6,8 @@
 use super::{
     channel::{
         Channel, Code, Entry, JoinDecision, Kind, MAX_TEXT_BYTES, Member, Outcome, Post, PostDecision, PostInput,
-        Tag, decide_join, decide_post, key_hash, render_entry,
+        Tag, Wake, decide_join, decide_post, due_wakes, key_hash, render_entry,
+        session::canonical,
         address::{
             Address, AddressKind, COORDINATOR, RoleDecision, RoleRequest, RoleStatus, Standing, decide_aliases,
             decide_role, find_project, normal_name, parse_address, renewal, role_of, standing,
@@ -153,7 +154,7 @@ pub struct Forward {
     pub tag: Option<Tag>,
     pub to: Vec<String>,
     pub nonce: String,
-    /// The live holder, when the letter names it directly: it has the letter.
+    /// The live holder, when the letter names it directly and it surely has the letter.
     pub given_to: Option<String>,
 }
 
@@ -165,6 +166,32 @@ fn live_holder_named(target: &Channel, role: &str, post: &Post, now_ms: i64) -> 
         .filter(|address| standing(address, now_ms) == Standing::Live)
         .and_then(|address| address.holder.clone())
         .filter(|holder| post.to.contains(holder))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Handed {
+    Yes,
+    /// Its delivery in the source topic has no outcome yet.
+    Pending,
+    No,
+}
+
+/// Whether the session of `me` got a letter that names it, by the receipts of
+/// the letter's own topic. Members of one session get it once, under one name.
+fn handed(source: &Channel, me: &str, seq: u64, now_ms: i64) -> Handed {
+    let session = |name: &str| {
+        let session = source.members.get(name).and_then(|member| member.session.as_deref());
+        session.filter(|session| !session.is_empty()).map(canonical)
+    };
+    let mine = session(me);
+    let same = |name: &str| name == me || (mine.is_some() && session(name) == mine);
+    let read = source.read.iter().any(|(name, read)| *read >= seq && same(name));
+    let given = source.given.iter().any(|(name, given)| given.get(&seq) == Some(&true) && same(name));
+    if read || given {
+        return Handed::Yes;
+    }
+    let due = |wake: &Wake| same(&wake.member) && wake.letters.iter().any(|post| post.seq == seq);
+    if due_wakes(source, now_ms).iter().any(due) { Handed::Pending } else { Handed::No }
 }
 
 /// The text of a copy: where it came from, and no longer than a letter may be.
@@ -194,14 +221,21 @@ pub fn forwards(source: &str, channel: &Channel, topics: &[(String, Channel)], n
         }
         for (target, roles) in by_target {
             let there = topics.iter().find(|(topic, _)| *topic == target).map(|(_, channel)| channel);
-            let given = |role: &String| there.and_then(|there| live_holder_named(there, role, post, now_ms));
+            let named = |role: &String| there.and_then(|there| live_holder_named(there, role, post, now_ms));
+            let holder = roles.iter().find_map(named);
+            let given_to = match holder.as_deref().map(|holder| handed(channel, holder, post.seq, now_ms)) {
+                // The wake line changes the file, so the outcome is looked at again.
+                Some(Handed::Pending) => continue,
+                Some(Handed::Yes) => holder,
+                Some(Handed::No) | None => None,
+            };
             out.push(Forward {
                 target,
                 // An address has no spaces, a hand-written name may.
                 author: post.from.split_whitespace().collect::<Vec<_>>().join("-"),
                 text: copy_text(source, post),
                 tag: post.tag,
-                given_to: roles.iter().find_map(given),
+                given_to,
                 to: roles.into_iter().collect(),
                 nonce: format!("fwd:{}", &key_hash(&format!("{source}|{}", post.id))[..32]),
             });

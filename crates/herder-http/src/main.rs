@@ -13,6 +13,8 @@ mod access;
 mod adapter_profile;
 mod auth_trace;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod caller;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod drain;
 mod hooks;
 mod oauth;
@@ -22,6 +24,8 @@ mod operator;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod panel;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod owner_list;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod preflight;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod production;
@@ -30,6 +34,8 @@ use herder_http::fleet_api;
 use herder::mcp::catalog_watch::Closing;
 #[cfg(unix)]
 mod meshd_service;
+#[cfg(unix)]
+mod neighbour_tools;
 use rmcp::ServerHandler;
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
@@ -44,6 +50,8 @@ use std::{
     sync::Arc,
 };
 use tower_http::services::ServeDir;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use caller::has_local_opencode_caller;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn sso_owner_subject(principal: &str, configured: Option<String>) -> String {
@@ -117,6 +125,7 @@ async fn run(ownership: &mut production::Ownership) -> Result<(), Box<dyn std::e
     let arg_refs: Vec<&str> = raw_args.iter().map(String::as_str).collect();
     let mut args = raw_args.iter().skip(1);
     let (mut config, mut web, mut insecure) = (None, None, false);
+    let mut profile_list = None;
     let mut public_origin = None;
     let mut issue_token = None;
     while let Some(flag) = args.next() {
@@ -128,6 +137,11 @@ async fn run(ownership: &mut production::Ownership) -> Result<(), Box<dyn std::e
         match flag.as_str() {
             "--listen" => addr = value.parse()?,
             "--trusted-owner-profile" => {}
+            "--owner-profile-list" => {
+                if profile_list.replace(PathBuf::from(value)).is_some() {
+                    return Err("--owner-profile-list given twice".into());
+                }
+            }
             "--auth-config" => config = Some(value),
             "--web-root" => web = Some(PathBuf::from(value)),
             "--public-origin" => public_origin = Some(value),
@@ -196,10 +210,13 @@ async fn run(ownership: &mut production::Ownership) -> Result<(), Box<dyn std::e
             resource: format!("{origin}/mcp"),
         };
     }
-    let mut profiles = profile_paths
+    let profiles = profile_paths
         .iter()
         .map(|path| local_owner::scoped_profile::open_http_owner(path))
         .collect::<Result<Vec<_>, _>>()?;
+    let service_exec = matches!(&cfg, access::Config::OAuth { .. } | access::Config::Oidc(_));
+    let (mut profiles, watch) =
+        owner_list::start_profiles(profiles, &profile_paths, profile_list, service_exec);
     let owner = profiles
         .first()
         .ok_or("--trusted-owner-profile required")?
@@ -226,10 +243,13 @@ async fn run(ownership: &mut production::Ownership) -> Result<(), Box<dyn std::e
     }
     ownership.claim(&mut profiles)?;
     let owner = profiles[0].owner.clone();
-    if profiles.len() == 1 {
+    if profiles.len() == 1 && watch.is_none() {
         let profile = profiles.pop().ok_or("--trusted-owner-profile required")?;
         let (server, _callback_bindings) = local_owner::server(profile).await?;
         let server = Arc::new(server);
+        let handler = server.clone();
+        // A single profile is not growable: its readers stay empty.
+        let no_readers: preflight::Readers = Arc::new(Vec::new);
         return serve_http(
             listener,
             address,
@@ -239,16 +259,23 @@ async fn run(ownership: &mut production::Ownership) -> Result<(), Box<dyn std::e
             insecure,
             owner,
             accepts_opencode_caller,
-            server.clone(),
-            server,
-            vec![],
+            move || handler.clone(),
+            server.into(),
+            no_readers,
             ownership,
             oauth.clone(),
         )
         .await;
     }
 
-    let (handler, server, readers) = local_owner::owner_multi::build_http(profiles).await?;
+    let live = local_owner::owner_multi::build_http(profiles).await?;
+    if let Some(options) = watch {
+        local_owner::owner_refresh::run::start(live.clone(), options);
+    }
+    let current = live.clone();
+    let server = herder_http::primary::Primary::live(move || current.primary());
+    let readers = preflight::live_readers(live.clone());
+    let handler = live.clone();
     serve_http(
         listener,
         address,
@@ -258,7 +285,7 @@ async fn run(ownership: &mut production::Ownership) -> Result<(), Box<dyn std::e
         insecure,
         owner,
         accepts_opencode_caller,
-        handler,
+        move || handler.server_handler(),
         server,
         readers,
         ownership,
@@ -267,89 +294,25 @@ async fn run(ownership: &mut production::Ownership) -> Result<(), Box<dyn std::e
     .await
 }
 
+/// Pure: whether the session pages ask for the owner's sign-in. A single fixed profile has no
+/// readers. A process that reads its owners anew may get a second one at any time, so it asks
+/// from the start, even with one owner.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn has_local_opencode_caller<'a>(
-    owner: &local_owner::scoped_profile::OwnerProfile,
-    profiles: impl IntoIterator<Item = &'a local_owner::scoped_profile::OwnerProfile>,
-) -> bool {
-    // The header carries a session ID only, so it cannot select a remote node or owner.
-    profiles.into_iter().any(|binding| {
-        binding.kind == "opencode"
-            && binding.node == owner.node
-            && binding.principal == owner.principal
-    })
+fn guards_sessions(auth_mode: &str, readers: usize) -> bool {
+    auth_mode == "oauth" || (auth_mode == "none" && readers > 0)
 }
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
-mod caller_profile_tests {
-    use super::{has_local_opencode_caller, local_owner::scoped_profile::OwnerProfile};
-
-    fn profile(kind: &str, node: &str, principal: &str) -> OwnerProfile {
-        serde_json::from_value(serde_json::json!({
-            "kind": kind, "node": node, "principal": principal, "instance": kind,
-            "executable": "/fixture/runner", "code_home": "/fixture", "cwd": "/fixture"
-        }))
-        .unwrap()
-    }
-
-    #[test]
-    fn owner_request_limit_defaults_and_clamps_invalid_values() {
-        use serde_json::json;
-        let mut profile = json!({"kind":"codex","node":"local","principal":"owner","instance":"codex",
-            "executable":"/fixture/runner","code_home":"/fixture","cwd":"/fixture"});
-        assert_eq!(
-            serde_json::from_value::<OwnerProfile>(profile.clone())
-                .unwrap()
-                .request_limit,
-            8
-        );
-        profile["request_limit"] = json!(2);
-        assert_eq!(
-            serde_json::from_value::<OwnerProfile>(profile.clone())
-                .unwrap()
-                .request_limit,
-            2
-        );
-        for (value, expected) in [
-            (json!(0), 8),
-            (json!(9), 9),
-            (json!(999), 64),
-            (json!("4"), 8),
-            (json!(-1), 8),
-            (json!(null), 8),
-        ] {
-            profile["request_limit"] = value;
-            assert_eq!(
-                serde_json::from_value::<OwnerProfile>(profile.clone())
-                    .unwrap()
-                    .request_limit,
-                expected
-            );
-        }
-    }
-
-    #[test]
-    fn codex_primary_uses_only_the_same_owner_and_node_opencode_binding() {
-        let codex = profile("codex", "local", "owner");
-        let zcode = profile("zcode", "local", "owner");
-        let chatgpt = profile("chatgpt", "local", "owner");
-        let remote = profile("opencode", "remote", "owner");
-        let other_owner = profile("opencode", "local", "other");
-        let opencode = profile("opencode", "local", "owner");
-
-        assert!(!has_local_opencode_caller(
-            &codex,
-            [&codex, &zcode, &chatgpt]
-        ));
-        assert!(!has_local_opencode_caller(
-            &codex,
-            [&codex, &remote, &other_owner]
-        ));
-        assert!(has_local_opencode_caller(
-            &codex,
-            [&codex, &zcode, &chatgpt, &opencode]
-        ));
-        assert!(has_local_opencode_caller(&opencode, [&opencode]));
+#[test]
+fn session_pages_are_guarded_wherever_owners_may_join() {
+    for (mode, readers, want) in [
+        ("oauth", 0, true),
+        ("none", 0, false),
+        ("none", 1, true),
+        ("none", 2, true),
+        ("oidc", 2, false),
+    ] {
+        assert_eq!(guards_sessions(mode, readers), want, "{mode} {readers}");
     }
 }
 
@@ -369,7 +332,7 @@ fn write_token_file(path: &Path, token: &str) -> Result<(), Box<dyn std::error::
     clippy::too_many_arguments,
     reason = "HTTP composition boundary keeps independently owned services explicit"
 )]
-async fn serve_http<H: ServerHandler + 'static>(
+async fn serve_http<S: ServerHandler + 'static>(
     listener: tokio::net::TcpListener,
     address: SocketAddr,
     origin: String,
@@ -378,9 +341,9 @@ async fn serve_http<H: ServerHandler + 'static>(
     insecure: bool,
     owner: herder::local_owner::scoped_profile::OwnerProfile,
     accepts_opencode_caller: bool,
-    backend: Arc<H>,
-    server: Arc<herder::application::scoped_stop::mcp_task_server::ScopedTaskServer>,
-    readers: Vec<preflight::Reader>,
+    make_handler: impl Fn() -> S + Send + Sync + 'static,
+    server: herder_http::primary::Primary,
+    readers: preflight::Readers,
     ownership: &mut production::Ownership,
     oauth: Arc<oauth::OAuthService>,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -402,7 +365,11 @@ async fn serve_http<H: ServerHandler + 'static>(
     let instance = owner.instance.clone();
     let peer_profiles = owner.fleet_peers.clone();
     let service = StreamableHttpService::new(
-        move || Ok(backend.clone()),
+        {
+            // The owners are read anew for every request: a listed owner may join a running herder.
+            let (node, instance, launched, readers) = (node.clone(), instance.clone(), sender.is_some(), readers.clone());
+            move || Ok(neighbour_tools::Fleet::new(Arc::new(make_handler()), (&node, &instance), launched, &readers()))
+        },
         Arc::new(LocalSessionManager::default()),
         StreamableHttpServerConfig::default()
             .with_legacy_session_mode(false)
@@ -436,7 +403,7 @@ async fn serve_http<H: ServerHandler + 'static>(
     #[cfg(unix)]
     herder::application::fleet::meshd::neighbours::start(&node);
     #[cfg(unix)]
-    meshd_service::serve(server.clone(), &readers);
+    meshd_service::serve(server.clone(), readers.clone());
     let fleet = Arc::new(fleet_api::Fleet {
         local_host: node.clone(),
         profile: instance,
@@ -445,16 +412,13 @@ async fn serve_http<H: ServerHandler + 'static>(
         peers,
     });
     #[cfg(unix)]
-    let wake_owners = herder_http::mailbox::Owners::new((&node, &fleet.profile, &harness, server.clone()), &readers);
-    let sources = if readers.is_empty() {
-        vec![panel::Source::new(&fleet.profile, &node, &harness, server.clone())]
-    } else {
-        readers.iter().map(|(host, id, kind, reader)| {
-            panel::Source::new(id, host, kind, Arc::new(reader.clone()))
-        }).collect()
-    };
-    let production = ownership.bind(&fleet.peers[0], &readers).await?;
-    let guard_sessions = auth_mode == "oauth" || (auth_mode == "none" && sources.len() > 1);
+    let wake_owners = herder_http::mailbox::Owners::new((&node, &fleet.profile, &harness, server.clone()), readers.clone());
+    let sources = preflight::live_sources(
+        readers.clone(),
+        panel::Source::new(&fleet.profile, &node, &harness, server.now()),
+    );
+    let production = ownership.bind(&fleet.peers[0], &readers()).await?;
+    let guard_sessions = guards_sessions(auth_mode, readers().len());
     let mut routes = Router::new()
         .nest_service("/mcp", service)
         .merge(preflight::routes(fleet.clone(), readers, production))
@@ -467,7 +431,7 @@ async fn serve_http<H: ServerHandler + 'static>(
         ))
         .merge(panel::routes(
             panel::Panel {
-                sources: Arc::new(sources),
+                sources,
                 server: server.clone(),
                 harness,
                 host: node,

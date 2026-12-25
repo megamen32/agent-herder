@@ -19,15 +19,40 @@ const KEEP: Duration = Duration::from_secs(10);
 /// How long the asking side repeats one slow read.
 const PATIENCE: Duration = Duration::from_secs(28);
 pub(super) const PAUSE: Duration = Duration::from_millis(200);
+/// An exchange this long reached the peer, whose word was late on a slow link;
+/// a peer without a herder fails at once.
+const LATE: Duration = Duration::from_millis(2_500);
+/// A peer that says nothing for this long is dead, not late.
+const SILENCE: Duration = Duration::from_secs(8);
 
-/// Reads that open a chat in a browser or a cloud and may take tens of seconds.
+/// Reads that open a chat in a browser or a cloud, or wait for every harness
+/// of the machine, and may take tens of seconds.
 fn is_slow_read(tool: &str) -> bool {
-    matches!(tool, "session_messages" | "session_context" | "session_last_assistant")
+    matches!(tool, "session_list" | "session_messages" | "session_context" | "session_last_assistant")
 }
 
-/// The peer said that this slow read is still running, and there is time to ask again.
-pub(super) fn ask_again(tool: &str, failure: MeshdFailure, elapsed: Duration) -> bool {
-    is_slow_read(tool) && failure == MeshdFailure::Refused("fleet_read_deadline") && elapsed < PATIENCE
+/// One failed exchange of a call, by the clock of the asking side.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Failed {
+    pub(super) why: MeshdFailure,
+    /// How long this exchange took.
+    pub(super) took: Duration,
+    /// Since the call began.
+    pub(super) elapsed: Duration,
+    /// Since the peer last said anything.
+    pub(super) silence: Duration,
+}
+
+/// The peer said that the read still runs.
+pub(super) fn running(why: MeshdFailure) -> bool {
+    why == MeshdFailure::Refused("fleet_read_deadline")
+}
+
+/// This slow read still runs there, or that word was lost on the way, and there
+/// is time to ask again.
+pub(super) fn ask_again(tool: &str, failed: Failed) -> bool {
+    let lost = failed.why == MeshdFailure::SendFailed && failed.took >= LATE && failed.silence < SILENCE;
+    is_slow_read(tool) && failed.elapsed < PATIENCE && (running(failed.why) || lost)
 }
 
 #[derive(Default)]
@@ -102,15 +127,32 @@ mod tests {
     #[test]
     fn only_a_running_slow_read_is_asked_again() {
         let running = MeshdFailure::Refused("fleet_read_deadline");
-        for (tool, failure, elapsed, expected) in [
-            ("session_messages", running, Duration::ZERO, true),
+        let zero = Duration::ZERO;
+        for (tool, why, elapsed, expected) in [
+            ("session_messages", running, zero, true),
             ("session_messages", running, PATIENCE, false),
-            ("session_messages", MeshdFailure::SendFailed, Duration::ZERO, false),
-            ("session_messages", MeshdFailure::Refused("unsupported"), Duration::ZERO, false),
-            ("deliver_message", running, Duration::ZERO, false),
-            ("session_list", running, Duration::ZERO, false),
+            ("session_messages", MeshdFailure::Refused("unsupported"), zero, false),
+            ("deliver_message", running, zero, false),
+            ("session_list", running, zero, true),
+            ("discover_instances", running, zero, false),
         ] {
-            assert_eq!(ask_again(tool, failure, elapsed), expected, "{tool} {failure:?} {elapsed:?}");
+            let failed = Failed { why, took: LATE, elapsed, silence: SILENCE };
+            assert_eq!(ask_again(tool, failed), expected, "{tool} {failed:?}");
+        }
+    }
+
+    #[test]
+    fn a_lost_word_is_asked_for_again_but_not_from_a_dead_peer() {
+        let ms = Duration::from_millis;
+        for (tool, took, elapsed, silence, expected) in [
+            ("session_list", LATE, LATE, LATE, true),
+            ("session_list", LATE, PATIENCE, LATE, false),
+            ("session_list", LATE, SILENCE, SILENCE, false),
+            ("session_list", ms(20), ms(20), ms(20), false),
+            ("deliver_message", LATE, LATE, LATE, false),
+        ] {
+            let failed = Failed { why: MeshdFailure::SendFailed, took, elapsed, silence };
+            assert_eq!(ask_again(tool, failed), expected, "{tool} {failed:?}");
         }
     }
 

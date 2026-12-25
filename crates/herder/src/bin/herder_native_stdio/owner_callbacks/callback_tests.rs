@@ -7,14 +7,15 @@ fn recorded_callback_is_skipped_before_native_history_read() {
         .unwrap();
     let child = "session:child";
     let turn = "enrolled-user";
+    let key=completion::outbox_key(child,turn);
     db.execute(
         "INSERT INTO settings(scope,setting_key,value_json) VALUES (?1,?2,?3)",
         rusqlite::params![
             "completion-outbox-v1",
-            completion::outbox_key(child, turn),
+            &key,
             json!({
                 "item": {"child":child,"parent":"claude-web:parent","event_id":turn,
-                    "request_key":"callback","payload":{}},
+                    "request_key":key,"payload":{}},
                 "attempts":0,"ready_at":0,"finished":false,"receipt":null
             })
             .to_string()

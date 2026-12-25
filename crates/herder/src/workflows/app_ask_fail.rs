@@ -1,6 +1,39 @@
 use super::*;
 
 impl WorkflowApplication {
+    /// Persist exact non-retryable admission even if STOP arrived mid-send.
+    /// Returns true only for a saved admission whose ask may still conclude;
+    /// during cancellation retain the evidence without scheduling continuation.
+    pub(super) fn save_failed_admission(&self,id:&str,call:&PendingCall,generation:u64,request_key:&str,failure:&Value,readback:bool)->bool {
+        let mut continue_ask=false;
+        let result=self.jobs.update(id,|job|{
+            let waiting=job.state==JobState::Waiting;
+            if !waiting && job.state!=JobState::Cancelling {return;}
+            if let Some(result)=job.result.as_mut().filter(|v|v.is_object()) {
+                if !result["pending"].as_array().is_some_and(|pending| pending.iter().any(|entry| entry["key"]==call.key && entry["issued_rev"].as_u64().unwrap_or_default()==call.issued_rev)) {return;}
+                if result["generations"][&call.key].as_u64().unwrap_or_default()!=generation {return;}
+                let dispatch=&mut result["dispatch"][&call.key];
+                if readback && dispatch["delivery_key"]!=request_key && dispatch["idle_delivery_key"]!=request_key {return;}
+                if super::ask_accepted::record_terminal_admission(dispatch,failure) {
+                    continue_ask=waiting;
+                    dispatch["delivery_key"]=json!(request_key);
+                    dispatch["admission_issued_rev"]=json!(call.issued_rev);
+                    // Pin the host-authored evidence in the same store update.
+                    // A concurrent terminal snapshot must not erase the only
+                    // no-replay proof when its result becomes guest output.
+                    let evidence=dispatch.clone();
+                    if let Some(metadata)=job.metadata.get_or_insert_with(||json!({})).as_object_mut() {
+                        let pinned=metadata.entry("non_retryable_admissions").or_insert_with(||json!({}));
+                        if let Some(entries)=pinned.as_object_mut() {
+                            entries.entry(call.key.clone()).or_insert(evidence);
+                        }
+                    }
+                }
+            }
+        });
+        result.is_ok() && continue_ask
+    }
+
     pub(super) fn fail_ask(&self, id: &str, source: &str, journal: &Journal, call: &PendingCall, error: &str) {
         self.fail_ask_with_retry(id, source, journal, call, error, true, None);
     }
@@ -110,7 +143,7 @@ impl WorkflowApplication {
                 let attempts = result["dispatch"][&call.key]["attempts"]
                     .as_u64()
                     .unwrap_or(0);
-                if attempts >= 5 {
+                if attempts >= 5 || super::ask_accepted::reconcile::armed(&result["dispatch"][&call.key]) {
                     return;
                 }
                 if let Some(key) = previous.filter(|key| result["dispatch"][key]["slot"] == slot) {
@@ -142,6 +175,7 @@ impl WorkflowApplication {
         journal: &Journal,
         call: &PendingCall,
         dispatch: &Value,
+        generation: u64,
     ) {
         let Some(host) = &self.host else {
             return;
@@ -173,7 +207,9 @@ impl WorkflowApplication {
                 .inflight
                 .lock()
                 .expect("workflow dispatch state is not poisoned");
-            if inflight.contains_key(&inflight_key) {
+            if inflight.contains_key(&inflight_key)
+                || super::ask_accepted::reconcile::armed(dispatch)
+                    && inflight.contains_key(&format!("{id}:{}", call.key)) {
                 return;
             }
             inflight.insert(inflight_key.clone(), id.to_owned());
@@ -196,6 +232,14 @@ impl WorkflowApplication {
             .is_none()
             .then(|| delivery_receipt_deadline(&call, dispatch))
             .flatten();
+        let receipt_key = request_key.to_owned();
+        let receipt_session = session_ref.to_owned();
+        let expected_dispatch = dispatch.clone();
+        let observation_port = if idle_key.is_none() && dispatch["ask_delivery_baseline"].is_object() {
+            if dispatch["remote"] == true { Some(Arc::clone(&port)) } else { host.reads.get().cloned() }
+        } else {
+            None
+        };
         tokio::spawn(async move {
             let read = port.call(&identity, request);
             let response = match deadline {
@@ -210,7 +254,19 @@ impl WorkflowApplication {
                 None => read.await,
             };
             let mut rejected_original = false;
-            if let Some(content) = response.and_then(|result| result.structured_content) {
+            let original_baseline = idle_key.is_none() && expected_dispatch["ask_delivery_baseline"].is_object();
+            if let Some(content) = response.filter(|result| !original_baseline || result.is_error != Some(true))
+                .and_then(|result| result.structured_content)
+                .filter(|content| !original_baseline ||
+                    super::ask_accepted::reconcile::coherent_receipt(content, &receipt_session, &receipt_key)) {
+                if let Some(failure) = content.get("turn_failure").filter(|v| crate::error::admitted_turn_failure(v)
+                    && (!original_baseline || super::ask_accepted::reconcile::admitted_receipt(&content))) {
+                    if application.save_failed_admission(&id,&call,generation,&receipt_key,failure,true) {
+                        application.fail_ask_with_retry(&id,&source,&journal,&call,&format!("deliver failed after admission: {}",failure["reason"]),false,None);
+                    }
+                    application.finish_host_operation(&inflight_key);
+                    return;
+                }
                 let rejected = matches!(
                     content["state"].as_str(),
                     Some("refused" | "failed" | "rejected" | "definitely_not_sent")
@@ -226,27 +282,66 @@ impl WorkflowApplication {
                     } else if content["found"] == false {
                         application.settle_idle_delivery(&id, &call.key, &idle_key, None);
                     }
-                } else if let Some(turn_id) = turn_id.filter(|_| !rejected) {
+                } else if let Some(turn_id) = turn_id.filter(|_| !rejected && (!original_baseline || super::ask_accepted::reconcile::admitted_receipt(&content))) {
                     let _ = application.jobs.update(&id, |job| {
+                        if expected_dispatch["ask_delivery_baseline"].is_object()
+                            && (!poll_matches(job, &call.key, &expected_dispatch)
+                                || !job.result.as_ref().is_some_and(|result|
+                                    result["generations"][&call.key].as_u64().unwrap_or_default() == generation))
+                        {
+                            return;
+                        }
                         if let Some(result) =
                             job.result.as_mut().filter(|result| result.is_object())
                         {
                             let dispatch = &mut result["dispatch"][&call.key];
                             dispatch["turn_id"] = json!(turn_id);
                             dispatch["awaiting_receipt"] = json!(false);
+                            dispatch["ask_delivery_armed"] = Value::Null;
                             dispatch["last_activity_at"] = json!(unix_ms());
                         }
                     });
-                } else if rejected {
+                } else if rejected && (!original_baseline || super::ask_accepted::reconcile::proves_no_send(&content)) {
                     rejected_original = true;
-                    application.fail_ask(
-                        &id,
-                        &source,
-                        &journal,
-                        &call,
-                        &format!("deliver failed: {content}"),
-                    );
+                    if expected_dispatch["ask_delivery_baseline"].is_object() {
+                        // A generic refusal/failure is not proof that an uncertain
+                        // effect never ran. Only the explicit pre-submission
+                        // evidence can release this delivery for a retry.
+                        let absent = super::ask_accepted::reconcile::proves_no_send(&content);
+                        let mut expected = expected_dispatch.clone();
+                        if absent {
+                            let mut saved = false;
+                            let _ = application.jobs.update(&id, |job| {
+                                if poll_matches(job, &call.key, &expected_dispatch) {
+                                    let dispatch = &mut job.result.as_mut().expect("pending poll has result")["dispatch"][&call.key];
+                                    dispatch["awaiting_receipt"] = json!(false);
+                                    dispatch["ask_delivery_armed"] = Value::Null;
+                                    dispatch["refusal"] = json!({"code":"definitely_not_sent","effect":"none"});
+                                    saved = true;
+                                }
+                            });
+                            if saved {
+                                expected["awaiting_receipt"] = json!(false);
+                                expected["ask_delivery_armed"] = Value::Null;
+                            } else {
+                                application.finish_host_operation(&inflight_key);
+                                return;
+                            }
+                        }
+                        application.fail_ask_with_retry(&id, &source, &journal, &call,
+                            if absent { "deliver failed: definitely not sent" } else { "delivery outcome unknown: rejection did not prove non-submission" },
+                            absent, Some(&expected));
+                    } else {
+                        application.fail_ask(
+                            &id, &source, &journal, &call,
+                            &format!("deliver failed: {content}"),
+                        );
+                    }
                 }
+            }
+            if !rejected_original && let Some(read_port) = observation_port {
+                application.observe_uncertain_ask(&id, &call, &expected_dispatch, generation,
+                    &receipt_key, &read_port, &identity).await;
             }
             if !rejected_original
                 && deadline.is_some_and(|deadline| unix_ms() >= deadline)
@@ -256,8 +351,12 @@ impl WorkflowApplication {
                     .get(&id)
                     .ok()
                     .flatten()
-                    .and_then(|job| job.result)
-                    .is_some_and(|result| result["dispatch"][&call.key]["awaiting_receipt"] == true)
+                    .is_some_and(|job| {
+                        (!expected_dispatch["ask_delivery_baseline"].is_object()
+                            || poll_matches(&job, &call.key, &expected_dispatch))
+                            && job.result.is_some_and(|result|
+                                result["dispatch"][&call.key]["awaiting_receipt"] == true)
+                    })
             {
                 application.fail_ask_with_retry(
                     &id,
@@ -266,7 +365,7 @@ impl WorkflowApplication {
                     &call,
                     "delivery outcome unknown: receipt deadline elapsed",
                     false,
-                    None,
+                    expected_dispatch["ask_delivery_baseline"].is_object().then_some(&expected_dispatch),
                 );
             }
             application.finish_host_operation(&inflight_key);

@@ -197,6 +197,13 @@ pub struct Question {
     pub closed: bool,
 }
 
+/// Why a session takes no letters, and the newest letter it was told of before that.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Refusal {
+    pub why: String,
+    pub after: u64,
+}
+
 /// The whole state of one channel, rebuilt from its file.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -209,6 +216,8 @@ pub struct Channel {
     pub read: BTreeMap<String, u64>,
     /// Last wake of each member: newest letter covered and when.
     pub woken: BTreeMap<String, (u64, i64)>,
+    /// Members whose session did not take the last letter.
+    pub refused: BTreeMap<String, Refusal>,
     /// Letters sent to each member in full inside a notice, and whether that
     /// notice surely arrived.
     #[serde(skip)]

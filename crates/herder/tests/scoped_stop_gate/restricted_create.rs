@@ -406,7 +406,7 @@ async fn direct_queue_delivery_requires_capability_and_deduplicates_across_activ
 }
 
 #[tokio::test]
-async fn create_with_a_model_outside_the_instance_catalog_is_refused_before_any_native_create() {
+async fn create_with_a_model_outside_the_instance_catalog_starts_on_the_default_model_with_a_warning() {
     use herder::application::scoped_stop::{
         create_prompt::FreshSessionGrantPolicy, mcp_create::ScopedCreateApplication,
     };
@@ -448,24 +448,17 @@ async fn create_with_a_model_outside_the_instance_catalog_is_refused_before_any_
             Ok(None)
         }
     }
-    let f = Fixture::new();
     let only_instance: Vec<_> = grants()
         .into_iter()
         .filter(
             |g| matches!(&g.resource,PrivateResource::Resource(r) if r.starts_with("instance:")),
         )
         .collect();
-    let intents = || -> i64 {
-        Connection::open(&f.db)
-            .unwrap()
-            .query_row("SELECT count(*) FROM intents", [], |r| r.get(0))
-            .unwrap()
-    };
-    assert_eq!(intents(), 0);
     for (listed, code) in [
         (Ok(false), "unsupported_model"),
         (Err("catalog offline"), "model_catalog_unavailable"),
     ] {
+        let f = Fixture::new();
         let creator = Arc::new(Create {
             instance: address().instance,
             listed,
@@ -501,11 +494,10 @@ async fn create_with_a_model_outside_the_instance_catalog_is_refused_before_any_
             .await
             .unwrap();
         let value = result.structured_content.unwrap();
-        assert_eq!(result.is_error, Some(true));
-        assert_eq!(value["code"], code, "{value}");
-        assert_eq!(value["model"], "gpt-9-nope");
-        assert_eq!(value["effect"], "none");
-        assert_eq!(creator.calls.load(Ordering::SeqCst), 0);
-        assert_eq!(intents(), 0, "a refused model leaves no durable intent");
+        assert_ne!(result.is_error, Some(true), "{value}");
+        assert_eq!(value["warnings"][0]["code"], code, "{value}");
+        assert_eq!(value["warnings"][0]["model"], "gpt-9-nope");
+        assert_eq!(value["warnings"][0]["effect"], "default_model");
+        assert_eq!(creator.calls.load(Ordering::SeqCst), 1, "{value}");
     }
 }

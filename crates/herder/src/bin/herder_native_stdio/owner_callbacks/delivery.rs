@@ -2,28 +2,25 @@ use super::*;
 
 /// One attempt for one leased row.
 pub(super) fn send_callback(
-    bindings: &[BoundOwner],
+    bindings: &[std::sync::Arc<BoundOwner>],
     item: &OutboxItem,
     runtime: &tokio::runtime::Handle,
 ) -> Result<Option<Value>, ParentSinkError> {
     if let Some(session) = cloud_wait_session(&item.parent.0) {
         let sender = herder::application::browser_chat_parent::CloudCallbackSender::default();
-        if item.payload["kind"] == "explicit_cloud_delivery" {
+        let sent = if item.payload["kind"] == "explicit_cloud_delivery" {
             let message = item.payload["message"]
                 .as_str()
                 .ok_or(ParentSinkError::unknown("invalid_callback"))?;
-            return match sender.send_explicit(session, message, &item.request_key) {
-                Err(error) if error.code == "cloud_session_not_found" => {
-                    Ok(Some(json!({"outcome":"cloud_session_not_found"})))
-                }
-                result => result.map(Some),
-            };
-        }
-        return ClaudeWebParent {
-            session_id: session,
-            sender: &sender,
-        }
-        .send(item);
+            sender.send_explicit(session, message, &item.request_key).map(Some)
+        } else {
+            ClaudeWebParent {
+                session_id: session,
+                sender: &sender,
+            }
+            .send(item)
+        };
+        return refusal_ends_the_row(sent);
     }
     let peer: DeliveryPeer = serde_json::from_value(item.payload["parent_peer"].clone())
         .map_err(|_| ParentSinkError::unknown("callback_parent_unknown"))?;
@@ -57,6 +54,18 @@ pub(super) fn send_callback(
     .send(&routed)
 }
 
+/// A session that surely took nothing closes the row as failed: left open it
+/// would look like a message that may have arrived, and a warning about it
+/// would go to the same closed session.
+pub(super) fn refusal_ends_the_row(
+    sent: Result<Option<Value>, ParentSinkError>,
+) -> Result<Option<Value>, ParentSinkError> {
+    match sent {
+        Err(error) if session_refused(error.code) => Ok(Some(json!({"outcome":error.code}))),
+        sent => sent,
+    }
+}
+
 /// Leased rows are sent here, apart from the scan. The delivery key is stable,
 /// so a retry after a lost answer meets the stored intent of that key instead
 /// of a second submit.
@@ -82,7 +91,7 @@ pub(super) fn callback_retry_admission(
     }
 }
 
-pub(super) fn deliver_pending(bindings: &[BoundOwner], runtime: &tokio::runtime::Handle) -> usize {
+pub(super) fn deliver_pending(bindings: &[std::sync::Arc<BoundOwner>], runtime: &tokio::runtime::Handle) -> usize {
     let mut authorities = HashSet::new();
     let mut sent = 0usize;
     for owner in bindings

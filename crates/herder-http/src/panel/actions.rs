@@ -3,6 +3,8 @@
 //! the MiniMax execution policy. Handlers only read, call a herder tool, and
 //! shape the answer; the decisions live in `shape`.
 mod shape;
+#[cfg(test)]
+mod queue_resume_http_tests;
 
 use super::*;
 use axum::routing::{get, post};
@@ -227,7 +229,7 @@ async fn queue_resume(
         .await
     {
         Ok(core) => {
-            let (status, answer) = queue_resume_answer(&core, &request.input_id);
+            let (status, answer) = queue_resume_answer(&core, &request, &id);
             Ok((status, Json(answer)))
         }
         Err(e) => Ok(failed(e)),

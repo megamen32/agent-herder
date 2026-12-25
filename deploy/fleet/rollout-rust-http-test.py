@@ -239,7 +239,7 @@ class ApplyPromotion(SettleClock, unittest.TestCase):
             with (patch.object(rollout, 'paths', return_value=state),
                   patch.object(rollout, 'candidate', side_effect=lambda c, sha: (root / sha, {'binary_sha256': 'fixture'})),
                   patch.object(rollout, 'active_generation', return_value=(42, 'live')),
-                  patch.object(rollout.runners, 'prepare', return_value=([root / 'new-profile'], {'chatgpt-maha': ('new', 'new')})),
+                  patch.object(rollout.runners, 'prepare', return_value=([root / 'new-profile'], {'chatgpt-maha': ('new', 'new')}, None)),
                   patch.object(rollout.runners, 'children', return_value=[('chatgpt-maha', 43, 'new', 'old')]),
                   patch.object(rollout, 'quiesce_unit'), patch.object(rollout, 'mcp_ready', return_value=True),
                   patch.object(rollout.subprocess, 'run', side_effect=command)):

@@ -302,31 +302,60 @@ pub(super) fn queue_resume_args(request: &QueueResume, session_id: &str) -> Valu
     })
 }
 
-/// The UI reads `state` as a string: "unknown" and "not_attempted" end the
-/// poll, a 200 with a plain state is shown with its error text. The owner
-/// answers synchronously, so an accepted order has no job to poll; its error
-/// text says so instead of claiming a result it cannot show.
-pub(super) fn queue_resume_answer(core: &Value, input_id: &str) -> (StatusCode, Value) {
-    let answer = |state: &str, error: &str| {
-        (
-            StatusCode::OK,
-            json!({"inputId": input_id, "state": state, "error": error}),
-        )
+/// The native readback is not a job and must not be invented from an acknowledgement alone.
+fn queue_native_state(state: &Value) -> bool {
+    let safe = |v: &Value| v.as_u64().is_some_and(|n| n <= MAX_SAFE);
+    state["autoDrain"].is_boolean() && safe(&state["baseRevision"]) && safe(&state["pendingCount"])
+        && state["loaded"] == true && state["capability"] == "setAutoDrain"
+        && state["nativeState"].as_str().is_some_and(|s| !s.is_empty())
+        && (state["oldestQueueItemId"].is_null() || state["oldestQueueItemId"].is_string())
+}
+
+/// The owner replies synchronously: `outcome` is the final decision, `nativeState` its exact readback.
+/// Treat missing, foreign or inconsistent evidence as unknown, and never manufacture a pollable job.
+pub(super) fn queue_resume_answer(core: &Value, request: &QueueResume, session_id: &str) -> (StatusCode, Value) {
+    let target = queue_get_args(&request.host_id, session_id);
+    let answer = |state: &str, outcome: Option<&str>, readback: Option<&Value>, error: &str| {
+        let mut body = json!({"target":target,"inputId":request.input_id,"state":state,
+            "nonRetryable":state != "not_attempted","error":error});
+        if let Some(outcome) = outcome { body["outcome"] = json!(outcome); }
+        if let Some(readback) = readback { body["nativeState"] = readback.clone(); }
+        (StatusCode::OK, body)
     };
-    if core["state"].as_str() == Some("unknown") {
-        return answer("unknown", "Исход команды неизвестен; повтор не выполняется.");
-    }
-    match core["status"].as_str() {
-        Some("accepted") => answer(
-            "accepted",
-            "Команда принята владельцем очереди. Обновите очередь; повтор не выполняется.",
+    let unknown = || answer("unknown", None, None, "Исход команды неизвестен; повтор не выполняется.");
+    // Absence is allowed only on documented legacy fields; a present malformed or conflicting
+    // flag is not proof of no write and must not release the caller's durable input intent.
+    let flag = |key: &str| match core.get(key) { None => Some(None), Some(v) => v.as_bool().map(Some) };
+    let Some(non_retryable) = flag("nonRetryable") else { return unknown(); };
+    let Some(ok) = flag("ok") else { return unknown(); };
+    let outcome = core["outcome"].as_str();
+    let status = core["status"].as_str();
+    if core["target"] != target || core["inputId"] != request.input_id || core["state"] == "unknown"
+        || non_retryable == Some(true)
+        || (core.get("outcome").is_some() && outcome.is_none()) || (core.get("status").is_some() && status.is_none())
+        || (outcome.is_some() && status.is_some() && outcome != status) { return unknown(); }
+    let (outcome, readback) = if let Some(outcome) = outcome {
+        let accepted = outcome == "accepted";
+        let expected_state = if accepted { "queued" } else { "not_attempted" };
+        if core["state"] != expected_state || (accepted && ok == Some(false))
+            || (!accepted && (non_retryable != Some(false) || ok == Some(true))) { return unknown(); }
+        (outcome, &core["nativeState"])
+    } else if let Some(status) = status {
+        // Legacy no-write needs an explicit failed operation; accepted needs its exact readback.
+        if (!core["state"].is_object() && !core["state"].is_null() && core["state"] != "not_attempted")
+            || (status == "accepted" && ok == Some(false)) || (status != "accepted" && ok != Some(false)) { return unknown(); }
+        (status, &core["state"])
+    } else if core["state"] == "not_attempted" && non_retryable == Some(false) && ok != Some(true) {
+        ("not-submitted", &Value::Null)
+    } else { return unknown(); };
+    let readback = queue_native_state(readback).then_some(readback);
+    match outcome {
+        "accepted" if readback.is_some_and(|s| s["autoDrain"] == true && s["baseRevision"].as_u64().is_some_and(|r| r >= request.expected_revision)) => answer(
+            "accepted", Some(outcome), readback, "Команда принята владельцем очереди. Запуск сообщения не подтверждён; повтор не выполняется.",
         ),
-        Some("stale-no-write") => answer(
-            "not_attempted",
-            "Состояние очереди изменилось; обновите очередь перед новым действием.",
-        ),
-        Some("not-submitted") => answer("not_attempted", "Native-команда не была отправлена."),
-        _ => answer("unknown", "Исход команды неизвестен; повтор не выполняется."),
+        "stale-no-write" => answer("not_attempted", Some(outcome), readback, "Состояние очереди изменилось; обновите очередь перед новым действием."),
+        "not-submitted" => answer("not_attempted", Some(outcome), readback, "Native-команда не была отправлена."),
+        _ => unknown(),
     }
 }
 

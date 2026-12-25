@@ -24,6 +24,12 @@ impl WorkflowApplication {
             ) {
                 Ok(value) => value,
                 Err(errors) => {
+                    if super::ask_accepted::reconcile::observation_present(dispatch) {
+                        self.fail_ask_with_retry(id, source, journal, call,
+                            "schema_mismatch: observed answer did not match; no correction sent",
+                            false, Some(dispatch));
+                        return;
+                    }
                     let attempts = dispatch["schema_attempts"].as_u64().unwrap_or(0);
                     let retries = dispatch["schema_retries"].as_u64().unwrap_or(2);
                     let fail_schema_correction = |error: &str| {
@@ -152,6 +158,12 @@ impl WorkflowApplication {
                 if dispatch["questions"] == true
                     && let Some(question) = parse_question(completion.text.trim())
                 {
+                    if super::ask_accepted::reconcile::observation_present(dispatch) {
+                        self.fail_ask_with_retry(id, source, journal, call,
+                            "observed answer is a question; no native continuation authorized",
+                            false, Some(dispatch));
+                        return;
+                    }
                     self.record_child_question(id, call, dispatch, completion, question);
                     return;
                 }

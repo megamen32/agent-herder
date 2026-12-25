@@ -131,7 +131,7 @@ impl ApplicationPort for App {
                 identity,
                 &request,
                 &self.policy,
-                self.adapter.capabilities(),
+                &self.adapter.capabilities(),
                 super::super::owner_policy::extensions::Source::Ahap(&self.adapter),
             )
             .await
@@ -150,10 +150,13 @@ impl ApplicationPort for App {
                     .await,
                 );
             }
-            if let Some(result) =
-                self.policy
-                    .discover_instance(identity, &request, Some(self.adapter.capabilities()))
-            {
+            let runner = self.adapter.runner_executable();
+            if let Some(result) = self.policy.discover_instance(
+                identity,
+                &request,
+                Some(&self.adapter.capabilities()),
+                Some(runner.as_path()),
+            ) {
                 return Some(result);
             }
             if let catalog::Request::Automation(catalog::Automation::WaitStatus {
@@ -396,7 +399,7 @@ impl ApplicationPort for App {
                     let effect: Box<
                         dyn FnOnce(&mut herder::store::Writer, &str) -> Result<serde_json::Value, ()>
                             + 'a,
-                    > = match registry_archive::route(self.adapter.capabilities(), !archived) {
+                    > = match registry_archive::route(&self.adapter.capabilities(), !archived) {
                         Route::Registry => Box::new(move |writer, id| {
                             registry_archive::store(
                                 writer,

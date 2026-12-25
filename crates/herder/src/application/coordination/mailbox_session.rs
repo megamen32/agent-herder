@@ -37,10 +37,13 @@ pub fn asleep(channel: &Channel, post: &Post) -> Vec<Value> {
         .filter(|id| *id != post.from)
         .filter_map(|id| {
             let why = match channel.members.get(&id).map(|member| member.session.as_deref()) {
-                Some(Some("")) => "it switched notices off and sees the letter when it reads the mailbox",
-                Some(Some(_)) => return None,
-                Some(None) => "herder does not know its session; it sees the letter when it reads the mailbox",
-                None => "nobody has used this id in this topic yet; check the spelling",
+                Some(Some("")) => "it switched notices off and sees the letter when it reads the mailbox".to_owned(),
+                Some(Some(_)) => format!(
+                    "its session did not take the last letter ({}); herder tries this one once, count on it only when it reads the mailbox",
+                    channel.refused.get(&id)?.why,
+                ),
+                Some(None) => "herder does not know its session; it sees the letter when it reads the mailbox".to_owned(),
+                None => "nobody has used this id in this topic yet; check the spelling".to_owned(),
             };
             Some(json!({"id": id, "why": why}))
         })
@@ -125,6 +128,28 @@ mod tests {
         assert_eq!(ids(&[], Some(1)), ["plain"], "an answer is meant for its author");
         assert_eq!(ids(&["on"], Some(1)), Vec::<String>::new());
         assert_eq!(ids(&[], None), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_session_that_refused_the_last_letter_is_asleep_until_one_arrives() {
+        let post = Post { from: "me".into(), to: vec!["far".into()], ..Post::default() };
+        let join = "{\"type\":\"join\",\"from\":\"far\",\"session\":\"claude-web:session_1\"}\n{\"from\":\"me\",\"text\":\"x\",\"to\":[\"far\"]}\n";
+        let refused = "{\"type\":\"wake\",\"from\":\"far\",\"upTo\":1,\"failed\":\"cloud_session_needs_trusted_device\"}\n";
+        let took = "{\"type\":\"wake\",\"from\":\"far\",\"upTo\":1,\"given\":[1]}\n";
+        let moved = "{\"type\":\"join\",\"from\":\"far\",\"session\":\"codex:2\"}\n";
+        for (lines, sleeps) in [
+            (join.to_owned(), false),
+            (format!("{join}{refused}"), true),
+            (format!("{join}{refused}{took}"), false),
+            (format!("{join}{refused}{moved}"), false),
+        ] {
+            let rows = asleep(&fold(&lines), &post);
+            assert_eq!(rows.len(), usize::from(sleeps), "{lines}");
+            if sleeps {
+                let why = rows[0]["why"].as_str().unwrap();
+                assert!(why.contains("cloud_session_needs_trusted_device"), "{why}");
+            }
+        }
     }
 
     #[test]

@@ -62,18 +62,28 @@ impl Machine {
         let adapter = include_str!("fixtures/adapter.py")
             .replace("http-session", &format!("{name}-session"))
             // A chat is listed only once it exists, as in a real harness.
-            .replace("result = [session]", "result = [session] if messages else []")
-            .replace(
-                "        result = messages\n",
-                "        delay = Path(os.environ[\"HOME\"]) / \"delay\"\n        __import__(\"time\").sleep(float(delay.read_text()) if delay.exists() else 0)\n        result = messages\n",
-            );
+            .replace("result = [session]", "result = slow(\"list-delay\", [session] if messages else [])")
+            .replace("        result = messages\n", "        result = slow(\"delay\", messages)\n");
+        // A harness as slow as the file `name` says, in seconds.
+        let slow = "import os, time\nfrom pathlib import Path\ndef slow(name, value):\n    wait = Path(os.environ[\"HOME\"]) / name\n    time.sleep(float(wait.read_text()) if wait.exists() else 0)\n    return value\n";
+        let adapter = format!("{slow}{adapter}");
         fs::write(dir.join("adapter.py"), adapter).unwrap();
-        let owner = json!({"kind":"chatgpt","principal":"test-owner","node":name,"instance":format!("chat-{name}"),
-            "code_home":dir,"cwd":dir,"executable":fs::canonicalize("/usr/bin/python3").unwrap(),
-            "ahap_script":dir.join("adapter.py"),"ahap_env":{"AHAP_BROWSER_PAGE_ID":"fixture"}});
-        let profile = json!({"database":db,"gate":gate,"generation":"generation","owner":owner});
-        fs::write(dir.join("owner.json"), profile.to_string()).unwrap();
-        fs::set_permissions(dir.join("owner.json"), fs::Permissions::from_mode(0o600)).unwrap();
+        // Real machines run several instances; the spare one never has a chat.
+        let spare = dir.join("spare");
+        fs::create_dir(&spare).unwrap();
+        fs::write(spare.join("adapter.py"), include_str!("fixtures/adapter.py").replace("result = [session]", "result = []")).unwrap();
+        let (spare_db, spare_gate) = authority(&spare);
+        for (instance, home, db, gate) in [
+            (format!("chat-{name}"), dir, db, gate),
+            (format!("spare-{name}"), spare.as_path(), spare_db, spare_gate),
+        ] {
+            let owner = json!({"kind":"chatgpt","principal":"test-owner","node":name,"instance":instance,
+                "code_home":home,"cwd":home,"executable":fs::canonicalize("/usr/bin/python3").unwrap(),
+                "ahap_script":home.join("adapter.py"),"ahap_env":{"AHAP_BROWSER_PAGE_ID":"fixture"}});
+            let profile = json!({"database":db,"gate":gate,"generation":"generation","owner":owner});
+            fs::write(home.join("owner.json"), profile.to_string()).unwrap();
+            fs::set_permissions(home.join("owner.json"), fs::Permissions::from_mode(0o600)).unwrap();
+        }
         Self { name, root, process: None, url: String::new() }
     }
 
@@ -81,17 +91,20 @@ impl Machine {
         self.root.path().join(file)
     }
 
-    fn start(&mut self, sso: &str, neighbour: &str) {
+    fn start(&mut self, sso: &str, neighbour: &str, extra: &[(&str, &str)]) {
         let mut process = Command::new(env!("CARGO_BIN_EXE_herder-http"))
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", self.root.path())
+            .envs(extra.iter().copied())
             .env("AGENT_HERDER_SSO_CHECK_URL", format!("{sso}/check"))
             .env("AGENT_HERDER_MESHD_SOCKET", self.path("core.sock"))
             .env("AGENT_HERDER_MESHD_SERVICE_SOCKET", self.path("herder.sock"))
             .env("AGENT_HERDER_MESHD_ALLOWED_PEERS", neighbour)
             .args(["--listen", "127.0.0.1:0", "--trusted-owner-profile"])
             .arg(self.path("owner.json"))
+            .arg("--trusted-owner-profile")
+            .arg(self.path("spare/owner.json"))
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
@@ -132,14 +145,27 @@ impl Machine {
         (response.status().as_u16(), response.json().await.unwrap_or(Value::Null))
     }
 
+    /// One MCP tool call; the reply's `result` holds `isError` and `structuredContent`.
+    async fn call_tool(&self, name: &str, arguments: Value) -> (u16, Value) {
+        let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}});
+        let (status, reply) = self.post("/mcp", call).await;
+        (status, reply["result"].clone())
+    }
+
     /// Herder lists registered sessions, so the machine's own chat starts with one prompt.
     async fn create_session(&self) {
         let arguments = json!({"instance_ref":format!("chat-{}", self.name),"request_key":"first","prompt":"hello","on_complete":"none"});
-        let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"session_create","arguments":arguments}});
-        let (status, created) = self.post("/mcp", call).await;
-        assert_eq!(status, 200, "{created}");
-        assert_ne!(created["result"]["isError"], true, "{created}");
+        self.tool("session_create", arguments).await;
         self.chats_when(|page| hosts(page).contains(&self.name.to_owned())).await;
+    }
+
+    /// One MCP call of an agent connected to this machine.
+    async fn tool(&self, name: &str, arguments: Value) -> Value {
+        let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}});
+        let (status, reply) = self.post("/mcp", call).await;
+        assert_eq!(status, 200, "{name} {reply}");
+        assert_ne!(reply["result"]["isError"], true, "{name} {reply}");
+        reply["result"]["structuredContent"].clone()
     }
 
     async fn chats_when(&self, ready: impl Fn(&Value) -> bool) -> Value {
@@ -177,17 +203,28 @@ async fn sso() -> String {
     url
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn neighbours_show_read_and_write_each_others_chats() {
+/// Two running machines joined by the stand-in meshd, each with one chat.
+async fn linked_pair() -> (Machine, Machine) {
+    linked_pair_with(|_| ()).await
+}
+
+async fn linked_pair_with(prepare: impl Fn(&Machine)) -> (Machine, Machine) {
     let (key_a, key_b) = ("a".repeat(64), "b".repeat(64));
     let (mut a, mut b) = (Machine::new("machine-a"), Machine::new("machine-b"));
     mesh::daemon(&a.path("core.sock"), key_a.clone(), vec![(key_b.clone(), b.path("herder.sock"))]);
     mesh::daemon(&b.path("core.sock"), key_b.clone(), vec![(key_a.clone(), a.path("herder.sock"))]);
+    prepare(&b);
     let sso = sso().await;
-    a.start(&sso, &key_b);
-    b.start(&sso, &key_a);
+    a.start(&sso, &key_b, &[]);
+    b.start(&sso, &key_a, &[]);
     a.create_session().await;
     b.create_session().await;
+    (a, b)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn neighbours_show_read_and_write_each_others_chats() {
+    let (a, mut b) = linked_pair().await;
 
     let both = ["machine-a", "machine-b"];
     for (here, there) in [(&a, &b), (&b, &a)] {
@@ -235,4 +272,132 @@ async fn neighbours_show_read_and_write_each_others_chats() {
         assert!(started.elapsed() < Duration::from_secs(3), "a dead neighbour must not slow the list");
         assert!(hosts(&page).contains(&"machine-a".to_owned()), "{page}");
     }
+}
+
+/// The values of one field of the listed rows, sorted.
+fn listed(page: &Value, rows: &str, field: &str) -> Vec<String> {
+    let mut found: Vec<_> = page[rows]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| row.pointer(field)?.as_str().map(str::to_owned))
+        .collect();
+    found.sort();
+    found
+}
+
+/// Live, half of the instances of server-100 needed more than 2 s to list their
+/// chats, and the neighbour showed the machine without them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_instance_of_the_neighbour_still_shows_its_chats() {
+    let (a, _b) = linked_pair_with(|b| fs::write(b.path("list-delay"), "3").unwrap()).await;
+    a.chats_when(|page| hosts(page) == ["machine-a", "machine-b"]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agent_reaches_the_chats_of_the_neighbour_through_mcp() {
+    let (a, mut b) = linked_pair().await;
+    a.chats_when(|page| hosts(page) == ["machine-a", "machine-b"]).await;
+
+    let nodes = a.tool("discover_nodes", json!({})).await;
+    assert_eq!(listed(&nodes, "nodes", "/node_ref"), ["machine-a", "machine-b"], "{nodes}");
+    let instances = a.tool("discover_instances", json!({})).await;
+    assert_eq!(listed(&instances, "instances", "/instance_ref"), ["chat-machine-a", "chat-machine-b", "spare-machine-a", "spare-machine-b"], "{instances}");
+
+    let all = a.tool("session_list", json!({})).await;
+    assert_eq!(listed(&all, "sessions", "/id"), ["machine-a-session", "machine-b-session"], "{all}");
+    let own = a.tool("session_list", json!({"node_ref":"machine-a"})).await;
+    assert_eq!(listed(&own, "sessions", "/id"), ["machine-a-session"], "{own}");
+    let remote = a.tool("session_list", json!({"node_ref":"machine-b","limit":10})).await;
+    assert_eq!(listed(&remote, "sessions", "/id"), ["machine-b-session"], "{remote}");
+    assert_eq!(remote["sessions"][0]["instance_ref"], "chat-machine-b", "{remote}");
+    let session = listed(&remote, "sessions", "/session_ref").remove(0);
+
+    let delivery = json!({"session_ref":session,"message":"hi from an agent","mode":"queue","request_key":"agent-1"});
+    a.tool("deliver_message", delivery).await;
+    let started = Instant::now();
+    loop {
+        let read = a.tool("session_messages", json!({"session_ref":session})).await;
+        if read.to_string().contains("Fixture reply to hi from an agent") {
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(20), "{read}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    b.stop();
+    let started = Instant::now();
+    loop {
+        let page = a.tool("session_list", json!({})).await;
+        assert!(listed(&page, "sessions", "/id").contains(&"machine-a-session".to_owned()), "{page}");
+        if page["complete"] == false {
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(20), "a silent neighbour is not named: {page}");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// Live, the roster held machines without a herder: each listing names them,
+/// and they must not make every listing incomplete for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_peer_without_a_herder_is_named_and_leaves_the_listing_complete() {
+    let (key_a, key_b) = ("a".repeat(64), "b".repeat(64));
+    let mut a = Machine::new("machine-a");
+    mesh::daemon(&a.path("core.sock"), key_a, vec![(key_b.clone(), a.path("nobody.sock"))]);
+    a.start(&sso().await, &key_b, &[]);
+    for (tool, rows) in [("discover_nodes", "nodes"), ("session_list", "sessions")] {
+        let page = a.tool(tool, json!({})).await;
+        assert_eq!(page["complete"], true, "{page}");
+        let sources = page["sources"].as_array().unwrap();
+        assert!(sources.iter().any(|source| source["peer"] == key_b && source["ok"] == false), "{page}");
+        assert!(!listed(&page, rows, "/node_ref").contains(&"machine-b".to_owned()), "{page}");
+    }
+}
+
+/// Machine B keeps its mail on machine A: the coordinator it joins is A's, B writes no
+/// topic file, and with A down a post on B says so instead of writing locally.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_machine_with_a_mail_home_keeps_its_mail_there() {
+    let (key_a, key_b) = ("a".repeat(64), "b".repeat(64));
+    let (mut a, mut b) = (Machine::new("machine-a"), Machine::new("machine-b"));
+    mesh::daemon(&a.path("core.sock"), key_a.clone(), vec![(key_b.clone(), b.path("herder.sock"))]);
+    mesh::daemon(&b.path("core.sock"), key_b.clone(), vec![(key_a.clone(), a.path("herder.sock"))]);
+    let sso = sso().await;
+    a.start(&sso, &key_b, &[]);
+    b.start(&sso, &key_a, &[("AGENT_HERDER_MAIL_HOME", key_a.as_str())]);
+    let topic = ".local/state/agent-herder/channels/topics/ops.jsonl";
+
+    let (status, joined) = b
+        .call_tool("mailbox_join", json!({"topic":"ops","me":"coordinator-88","role":"coordinator"}))
+        .await;
+    assert_eq!(status, 200, "{joined}");
+    assert_ne!(joined["isError"], true, "{joined}");
+    assert_eq!(joined["structuredContent"]["role"]["holder"], "coordinator-88", "{joined}");
+    assert!(a.path(topic).exists(), "the letter file lives on the mail home");
+    assert!(!b.path(topic).exists(), "the mail home's file is not copied to B");
+
+    let (_, read) = a.call_tool("mailbox_read", json!({"topic":"ops","help":true})).await;
+    assert_eq!(read["structuredContent"]["roles"]["coordinator"]["holder"], "coordinator-88", "{read}");
+
+    let (_, second) = a
+        .call_tool("mailbox_join", json!({"topic":"ops","me":"coordinator-99","role":"coordinator"}))
+        .await;
+    assert_eq!(second["structuredContent"]["role"]["status"], "held", "{second}");
+    assert_eq!(second["structuredContent"]["role"]["holder"], "coordinator-88", "{second}");
+
+    let wrong = json!({"topic":"no such topic!","me":"coordinator-88","text":"x"});
+    let (_, here) = a.call_tool("mailbox_post", wrong.clone()).await;
+    let (_, there) = b.call_tool("mailbox_post", wrong).await;
+    assert_eq!(there["isError"], true, "{there}");
+    assert_eq!(there["structuredContent"], here["structuredContent"], "the mail home's own reason comes through");
+
+    a.stop();
+    let (_, sent) = b
+        .call_tool("mailbox_post", json!({"topic":"ops","me":"coordinator-88","text":"ready","nonce":"p1"}))
+        .await;
+    assert_eq!(sent["isError"], true, "{sent}");
+    assert_eq!(sent["structuredContent"]["code"], "mail_home_unreachable", "{sent}");
+    assert_eq!(sent["structuredContent"]["effect"], "none", "{sent}");
+    assert!(!b.path(topic).exists(), "a post that failed writes nothing on B");
 }

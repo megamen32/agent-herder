@@ -5,12 +5,16 @@ use super::address::{Standing, holder_of, role_of, role_wait, standing};
 use super::decide::unread_for;
 use super::model::{Channel, Member, Post};
 use super::session::canonical;
+use crate::application::claude_web_parent::session_refused;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A member that was told of a letter but has not read it is woken again only
-/// for a newer letter and not sooner than this. A letter sent in full holds
-/// nothing back.
+/// for a newer letter and not sooner than this. That holds back only letters
+/// which are too long for the notice, since it can merely name them again.
 pub const REWAKE_MS: i64 = 60 * 60 * 1000;
+
+/// Letter text in one notice, in characters.
+pub const FULL_CHARS: usize = 4096;
 
 /// Delays after a failed delivery; then the wake is given up and recorded.
 const RETRY_MS: [i64; 5] = [60_000, 300_000, 900_000, 1_800_000, 3_600_000];
@@ -66,11 +70,20 @@ pub fn due_wakes(channel: &Channel, now_ms: i64) -> Vec<Wake> {
                 .filter(|post| calls_for(channel, post, me))
                 .filter(|post| is_first(channel, sharing, post, me))
                 .partition(|post| role_wait(channel, me, post.seq).unwrap_or(post.seq <= woken));
-            let waits = told.iter().any(|post| !given.is_some_and(|given| given.contains_key(&post.seq)));
-            if waits && now_ms < woken_at.saturating_add(REWAKE_MS) {
+            let refused = channel.refused.get(me);
+            // Not in any notice so far; a letter in an unconfirmed one may have arrived.
+            let ungiven: Vec<&Post> = told
+                .into_iter()
+                .filter(|post| !given.is_some_and(|given| given.contains_key(&post.seq)))
+                .collect();
+            let shown = letters.iter().any(|post| post.text.chars().count() <= FULL_CHARS);
+            if refused.is_none() && !shown && !ungiven.is_empty() && now_ms < woken_at.saturating_add(REWAKE_MS) {
                 return None;
             }
             let up_to = letters.last()?.seq;
+            // The refused letters go again; those an earlier notice covered do not.
+            let again = ungiven.into_iter().filter(|post| refused.is_some_and(|refusal| post.seq > refusal.after));
+            let letters: Vec<&Post> = again.chain(letters).collect();
             let addressed = addressed_roles(channel, &letters);
             let lapsed = addressed
                 .iter()
@@ -156,7 +169,7 @@ pub fn may_try(pending: Option<Pending>, now_ms: i64) -> bool {
 
 /// What to do after a delivery attempt. An unknown outcome may have arrived,
 /// so it is recorded and never sent again; a refusal is retried with growing
-/// pauses and then given up.
+/// pauses and then given up, at once when the session itself is closed.
 pub fn after_delivery(pending: Option<Pending>, outcome: Result<(), &str>, now_ms: i64) -> Step {
     let reason = match outcome {
         Ok(()) => return Step::Record(None),
@@ -164,7 +177,7 @@ pub fn after_delivery(pending: Option<Pending>, outcome: Result<(), &str>, now_m
     };
     let failures = pending.unwrap_or_default().failures;
     match RETRY_MS.get(failures) {
-        Some(delay) if reason != OUTCOME_UNKNOWN => Step::Retry(Pending {
+        Some(delay) if reason != OUTCOME_UNKNOWN && !session_refused(reason) => Step::Retry(Pending {
             failures: failures + 1,
             retry_at_ms: now_ms.saturating_add(*delay),
         }),

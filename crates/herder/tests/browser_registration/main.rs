@@ -1,6 +1,8 @@
 //! Owner registration through the Rust stdio launcher and isolated adapter profiles.
 #![cfg(target_os = "linux")]
 
+#[path = "../support/fixture_root.rs"]
+mod fixture_root;
 use herder::{application::target_gate::acquire_pinned, store::Writer};
 use rusqlite::{Connection, functions::FunctionFlags};
 use serde_json::{Value, json};
@@ -11,7 +13,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
     sync::mpsc::{self, Receiver},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 mod attachments;

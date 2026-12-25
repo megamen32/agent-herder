@@ -21,14 +21,7 @@ impl Fixture {
     pub(super) fn new() -> Self {
         // The trusted launcher rejects /tmp and other replaceable ancestors.
         let home = fs::canonicalize(std::env::var_os("HOME").unwrap()).unwrap();
-        let root = home.join(format!(
-            "herder-registration-wire-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let root = home.join(crate::fixture_root::unique("herder-registration-wire"));
         fs::create_dir(&root).unwrap();
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
         let db = root.join("state.db");
