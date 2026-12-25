@@ -64,6 +64,10 @@ pub(super) async fn bound<S: Source>(
     feed.cursor = next;
     feed.events.extend(network_events::parse_all(&items));
     let Pick::One(chat) = network_events::chat_of_click(&feed.events, feed.clicked_ms, before) else { return None };
+    // The page named the prompt itself (the id it gave it and its text): the chat is proved without a read of ours.
+    if let Some((message, said)) = network_events::prompt_said(&feed.events, &chat) && network_events::same_text(&said, text) {
+        return Some((chat, message));
+    }
     if feed.last_proof.is_some_and(|at| now.duration_since(at) < PROOF_EVERY) {
         return None;
     }
@@ -144,6 +148,34 @@ mod tests {
             let _ = bound(&mut source, &mut feed, "hello", &[], t0 + Duration::from_secs(seconds)).await;
         }
         assert_eq!(source.proofs, 2, "the first look and the one after ten seconds");
+    }
+
+    fn prompt(id: &str, message: &str, part: u64, parts: u64, text: &str) -> Value {
+        json!({"name": "prompt", "data": {"conversationId": id, "messageId": message, "part": part, "parts": parts, "text": text}})
+    }
+
+    /// 25.12 (chat 6b2daace): the prompt was in the ring a second after the click while the receipt polled forty times.
+    #[tokio::test]
+    async fn the_prompt_event_proves_the_chat_without_any_read() {
+        let mut source = fake(vec![vec![conv(CHAT, 10_100), prompt(CHAT, "m-1", 1, 1, "hello")]], None);
+        let mut feed = Feed::new(10_000);
+        assert_eq!(bound(&mut source, &mut feed, "hello", &[], Instant::now()).await, Some((CHAT.to_owned(), "m-1".to_owned())));
+        assert_eq!(source.proofs, 0);
+        // A late event, in the look after the first one found nothing.
+        let mut source = fake(vec![vec![conv(CHAT, 10_100)], vec![prompt(CHAT, "m-2", 1, 2, "hel"), prompt(CHAT, "m-2", 2, 2, "lo")]], None);
+        let mut feed = Feed::new(10_000);
+        let t0 = Instant::now();
+        assert!(bound(&mut source, &mut feed, "hello", &[], t0).await.is_none());
+        assert_eq!(bound(&mut source, &mut feed, "hello", &[], t0 + Duration::from_secs(1)).await, Some((CHAT.to_owned(), "m-2".to_owned())));
+    }
+
+    #[tokio::test]
+    async fn a_prompt_with_another_text_or_a_missing_part_proves_nothing() {
+        for batch in [vec![prompt(CHAT, "m-1", 1, 1, "not ours")], vec![prompt(CHAT, "m-1", 1, 2, "hel")]] {
+            let mut source = fake(vec![vec![vec![conv(CHAT, 10_100)], batch].concat()], None);
+            let mut feed = Feed::new(10_000);
+            assert!(bound(&mut source, &mut feed, "hello", &[], Instant::now()).await.is_none());
+        }
     }
 
     #[tokio::test]

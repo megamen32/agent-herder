@@ -83,6 +83,8 @@ pub enum Event {
     Conversation { id: String, started_at: u64 },
     Done { id: Option<String>, reason: String, uncertain: bool },
     Failed { status: Option<u64> },
+    /// The page named the prompt of a turn: the id it gave the message and one part of its text (`part` of `parts`, from 1).
+    Prompt { chat: String, message: String, part: u64, parts: u64, text: String },
 }
 
 fn valid_id(id: &str) -> bool {
@@ -103,6 +105,13 @@ pub fn parse(item: &Value) -> Option<Event> {
             uncertain: data["uncertain"].as_bool().unwrap_or(false),
         }),
         "error" => Some(Event::Failed { status: data["status"].as_u64() }),
+        "prompt" => Some(Event::Prompt {
+            chat: data["conversationId"].as_str().filter(|id| valid_id(id))?.to_owned(),
+            message: data["messageId"].as_str().filter(|id| !id.is_empty() && id.len() <= 128)?.to_owned(),
+            part: data["part"].as_u64().unwrap_or(1),
+            parts: data["parts"].as_u64().unwrap_or(1).clamp(1, 64),
+            text: data["text"].as_str()?.to_owned(),
+        }),
         _ => None,
     }
 }
@@ -137,6 +146,22 @@ pub fn chat_of_click(events: &[Event], clicked_ms: u64, boundary: &[String]) -> 
         [one] => Pick::One((*one).to_owned()),
         _ => Pick::Ambiguous,
     }
+}
+
+/// The newest prompt of `chat` the page named whole: the id it gave the message and its text (parts joined). A prompt of which
+/// a part is missing is not whole yet.
+pub fn prompt_said(events: &[Event], chat: &str) -> Option<(String, String)> {
+    let last = events.iter().rev().find_map(|event| match event {
+        Event::Prompt { chat: c, message, parts, .. } if c == chat => Some((message.as_str(), *parts)),
+        _ => None,
+    })?;
+    let mut parts: Vec<(u64, &str)> = events.iter().filter_map(|event| match event {
+        Event::Prompt { chat: c, message, part, text, .. } if c == chat && message == last.0 => Some((*part, text.as_str())),
+        _ => None,
+    }).collect();
+    parts.sort_by_key(|(part, _)| *part);
+    parts.dedup_by_key(|(part, _)| *part);
+    (parts.len() as u64 == last.1).then(|| (last.0.to_owned(), parts.iter().map(|(_, text)| *text).collect()))
 }
 
 /// Whether the turn of `chat` has ended, and whether the page was sure (`uncertain` means no signal

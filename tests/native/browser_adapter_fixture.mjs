@@ -158,7 +158,7 @@ function installPage(harness, initialRows, activeInput, supersede) {
     const node = document.createElement("article");
     node.className = row.role + "-message";
     node.dataset.messageAuthorRole = row.role;
-    node.dataset.messageId = row.id;
+    node.dataset.messageId = row.id; if (harness === "chatgpt" && row.role === "user") node.dataset.acceptedPromptId = row.id; // the site marks the bubble it accepted
     node.id = "message-" + row.id;
     node.textContent = row.text;
     for (const file of row.files ?? []) {
