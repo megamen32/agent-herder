@@ -1,5 +1,6 @@
 //! `leakwatch fingerprint|seed|once|run`. See docs/leak-watch.md.
 
+use leak_watch::access::{outcome, Access, Tell};
 use leak_watch::fingerprint::{make, Fingerprints, Matcher};
 use leak_watch::git::{list, Account, Checker};
 use leak_watch::plan::{to_check, Repo, Seen, State, Task};
@@ -88,16 +89,18 @@ fn record(place: &Place, found: Vec<Finding>) -> io::Result<()> {
 }
 
 /// One round. A repository that failed keeps its old state and is tried again next time.
+/// Fails if GitHub did not give an account's list: nothing in that account was checked.
 fn round(place: &Place, accounts: &[Account], all: bool, seed: bool) -> io::Result<()> {
     let prints: Fingerprints = place.read("fingerprints.json")?;
     let cache = place.0.join("cache");
     let checker = Checker { matcher: Matcher::new(&prints), shapes: Shapes::default(), key: &prints.key, cache: &cache };
     let mut state: State = place.read("state.json")?;
+    let mut refused = Vec::new();
     for account in accounts {
         let repos: Vec<Repo> = match list(account, all) {
             Ok(repos) => repos,
             Err(e) => {
-                eprintln!("список репозиториев: {e}");
+                refused.push((account.0.display().to_string(), e.to_string()));
                 continue;
             }
         };
@@ -120,19 +123,32 @@ fn round(place: &Place, accounts: &[Account], all: bool, seed: bool) -> io::Resu
             }
         }
     }
-    Ok(())
+    outcome(&refused).map_err(Error::other)
 }
 
 fn run(place: &Place, accounts: &[Account]) -> io::Result<()> {
     let every = Duration::from_secs(env("LEAKWATCH_EVERY", "60".into()).parse().map_err(Error::other)?);
     let mut full: Option<Instant> = None;
+    let mut access = Access::default();
+    let start = Instant::now();
     loop {
         // Once an hour every repository: catches what a short list missed and repositories that became public.
         let all = full.is_none_or(|t| t.elapsed() > Duration::from_secs(3600));
-        if let Err(e) = round(place, accounts, all, false) {
-            eprintln!("проверка: {e}");
-        } else if all {
-            full = Some(Instant::now());
+        let result = round(place, accounts, all, false);
+        match &result {
+            Err(e) => eprintln!("проверка: {e}"),
+            Ok(()) if all => full = Some(Instant::now()),
+            Ok(()) => {}
+        }
+        let (next, tell) = access.after(result.is_ok(), start.elapsed());
+        let sent = match (tell, &result) {
+            (Some(Tell::Lost), Err(e)) => notify(&format!("Проверка GitHub на утечки не работает уже 15 минут: {e}")),
+            (Some(Tell::Back), _) => notify("Проверка GitHub на утечки снова работает, пропущенные пуши проверены."),
+            _ => Ok(()),
+        };
+        match sent {
+            Ok(()) => access = next,
+            Err(e) => eprintln!("{e}, повторю"),
         }
         std::thread::sleep(every);
     }
