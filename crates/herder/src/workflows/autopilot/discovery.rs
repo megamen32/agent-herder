@@ -105,12 +105,19 @@ pub(super) fn read_cause(kept: Option<CallFailure>, reader: Option<String>) -> O
     kept.map(|failure| format!("{}: {}", failure.tool, failure.what)).or(reader)
 }
 
-/// Pure: what went wrong in one browser call: a refusal of the bridge, or the first line of an error the page threw.
+/// Pure: the text with every part in double quotes replaced by an ellipsis; a quote that never ends hides the rest.
+pub(super) fn without_quoted(text: &str) -> String {
+    let parts: Vec<_> = text.split('"').enumerate().map(|(index, part)| if index % 2 == 1 { "…" } else { part }).collect();
+    parts.join("\"")
+}
+
+/// Pure: what went wrong in one browser call: a refusal of the bridge, or the first line of an error the page
+/// threw, without the data it quotes.
 fn call_failure(answer: &Result<Value, ParentSinkError>) -> Option<String> {
     let thrown = |value: &Value| {
         let details = [value, &value["result"]].into_iter().map(|part| &part["exceptionDetails"]).find(|part| !part.is_null())?;
         let text = details["exception"]["description"].as_str().or_else(|| details["text"].as_str()).unwrap_or_default();
-        Some(format!("the page threw: {}", text.lines().next().unwrap_or_default()))
+        Some(format!("the page threw: {}", without_quoted(text.lines().next().unwrap_or_default())))
     };
     match answer {
         Ok(value) => thrown(value),

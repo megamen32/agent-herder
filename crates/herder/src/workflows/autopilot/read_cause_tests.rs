@@ -1,6 +1,6 @@
 //! A failed read of a chat names its cause. Live 25.12.2026: reads of a working chat failed at 16:56, 18:48 and 18:57
 //! with the bare word "Transport", the run stopped after 30 minutes without progress, and nothing said why.
-use super::{discovery::{CallFailure, Discovery, discover, kept_failure, read_cause}, pace::Pace};
+use super::{discovery::{CallFailure, Discovery, discover, kept_failure, read_cause, without_quoted}, pace::Pace};
 use crate::adapters::cdp::CdpTargetIdentity;
 use crate::application::{browser_chat_parent::BrowserMcp, completion::ParentSinkError};
 use serde_json::{Value, json};
@@ -87,6 +87,28 @@ async fn a_refused_release_of_the_tab_does_not_hide_the_cause() {
     let page = json!({"exceptionDetails": {"text": "Uncaught", "exception": {"description": "Error: page data is not ready"}}});
     let found = swept(OneTab { claim, page, loses_lease: false.into(), refused: &["browser_tab_release"] }).await;
     assert_eq!(found.details.get("abc").map(String::as_str), Some("browser_cdp: the page threw: Error: page data is not ready"), "{:?}", found.chats);
+}
+
+/// A failed `JSON.parse` quotes the data of the page, which may be the text of a chat.
+#[tokio::test]
+async fn an_error_of_the_page_is_named_without_the_data_it_quotes() {
+    let claim = Ok(json!({"tabId": 1, "leaseId": "lease", "sessionId": "session"}));
+    let page = json!({"exceptionDetails": {"text": "Uncaught", "exception": {"description": "SyntaxError: Unexpected token 'M', \"My secret \"... is not valid JSON"}}});
+    let found = swept(OneTab { claim, page, loses_lease: false.into(), refused: &[] }).await;
+    assert_eq!(found.details.get("abc").map(String::as_str), Some("browser_cdp: the page threw: SyntaxError: Unexpected token 'M', \"…\"... is not valid JSON"), "{:?}", found.chats);
+}
+
+#[test]
+fn quoted_text_is_left_out() {
+    let cases = [
+        ("", ""),
+        ("no quotes", "no quotes"),
+        ("a \"b\" c \"d\" e", "a \"…\" c \"…\" e"),
+        ("the quote \"never ends", "the quote \"…"),
+    ];
+    for (text, expected) in cases {
+        assert_eq!(without_quoted(text), expected, "{text}");
+    }
 }
 
 fn failed(tool: &str, what: &str) -> Option<CallFailure> {
