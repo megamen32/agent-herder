@@ -25,6 +25,9 @@ pub struct Neighbour {
     pub host: Option<String>,
     pub instances: Vec<Value>,
     pub sessions: Vec<Value>,
+    /// Some sessions of the reachable machine are missing from `sessions`.
+    pub partial: bool,
+    /// Why the machine did not answer the last time.
     pub error: Option<&'static str>,
 }
 
@@ -51,9 +54,16 @@ fn instances(reply: &Value, local: &str) -> Option<(String, Vec<Value>)> {
     Some((host, own))
 }
 
+fn failed_source(page: &Value) -> bool {
+    page["sources"].as_array().is_some_and(|all| all.iter().any(|source| source["ok"] == false))
+}
+
 /// A failed read keeps what was known; a silent neighbour loses its rows after a while.
 fn observed(before: Neighbour, age: Duration, read: Result<Neighbour, &'static str>) -> Neighbour {
     match read {
+        Ok(seen) if seen.partial && seen.sessions.is_empty() && age <= MAX_STALE => {
+            Neighbour { sessions: before.sessions, ..seen }
+        }
         Ok(seen) => seen,
         Err(error) if age <= MAX_STALE => Neighbour { error: Some(error), ..before },
         Err(error) => Neighbour { error: Some(error), sessions: vec![], ..before },
@@ -95,17 +105,28 @@ impl Neighbours {
     async fn read(&self, key: &str) -> Result<Neighbour, &'static str> {
         let reply = self.call(key, "discover_instances", json!({})).await?;
         let (host, instances) = instances(&reply, &self.local).ok_or("fleet_invalid_metadata")?;
+        let (rows, partial) = self.sessions(key).await;
+        Ok(Neighbour { key: key.into(), host: Some(host), instances, sessions: rows, partial, error: None })
+    }
+
+    /// The listed sessions and whether some may be missing. The machine is
+    /// reachable, so a failed listing is a gap and not silence.
+    async fn sessions(&self, key: &str) -> (Vec<Value>, bool) {
         let mut sessions = Vec::new();
         let mut args = json!({"scope":"all"});
+        let mut partial = false;
         for _ in 0..MAX_PAGES {
-            let page = self.call(key, "session_list", args.clone()).await?;
-            sessions.extend(page["sessions"].as_array().ok_or("fleet_invalid_response")?.iter().cloned());
+            let Ok(page) = self.call(key, "session_list", args.clone()).await else { return (sessions, true) };
+            let Some(rows) = page["sessions"].as_array() else { return (sessions, true) };
+            sessions.extend(rows.iter().cloned());
             match page["next_cursor"].as_str() {
                 Some(cursor) => args["cursor"] = json!(cursor),
-                None => break,
+                None => return (sessions, partial || page["complete"] == false),
             }
+            // A page with a cursor is incomplete by definition; a failed source is not.
+            partial |= failed_source(&page);
         }
-        Ok(Neighbour { key: key.into(), host: Some(host), instances, sessions, error: None })
+        (sessions, true)
     }
 
     fn refresh(self: &Arc<Self>) {
@@ -126,7 +147,7 @@ impl Neighbours {
                 let mut state = this.state();
                 let Some(entry) = state.get_mut(&key) else { return };
                 let now = Instant::now();
-                if read.is_ok() {
+                if read.as_ref().is_ok_and(|seen| !seen.partial || !seen.sessions.is_empty()) {
                     entry.answered = Some(now);
                 }
                 let age = entry.answered.map_or(Duration::MAX, |at| now - at);
@@ -208,6 +229,8 @@ mod tests {
         let old = observed(known.clone(), MAX_STALE + S(1), Err("meshd_send_failed"));
         assert_eq!((old.host.as_deref(), old.sessions.len()), (Some("b"), 0));
         assert_eq!(observed(recent, S(60), Ok(known.clone())), known);
+        let gap = Neighbour { host: Some("b".into()), partial: true, ..Default::default() };
+        assert_eq!(observed(known, S(60), Ok(gap)).sessions.len(), 1);
     }
 
     #[test]
@@ -240,5 +263,23 @@ mod tests {
         let seen = all.snapshot().await;
         assert_eq!(seen.len(), 1);
         assert_eq!((seen[0].host.as_deref(), &seen[0].sessions), (Some("well"), &vec![json!(1), json!(2)]));
+        assert!(!seen[0].partial);
+    }
+
+    #[tokio::test]
+    async fn a_reachable_machine_with_a_failed_or_endless_listing_is_partial_not_silent() {
+        let call: Call = Arc::new(|key, tool, _| {
+            Box::pin(async move {
+                match (tool, key.as_str()) {
+                    ("discover_instances", _) => Ok(json!({"instances":[{"node_ref":key,"instance_ref":"i","harness":"codex"}]})),
+                    (_, "endless") => Ok(json!({"sessions":[1],"next_cursor":"more"})),
+                    (_, "gap") => Ok(json!({"sessions":[1],"complete":false})),
+                    _ => Err("fleet_read_deadline"),
+                }
+            })
+        });
+        let all = Neighbours::new("me", ["endless", "gap", "slow"].map(str::to_owned), call);
+        let seen: Vec<_> = all.snapshot().await.into_iter().map(|n| (n.sessions.len(), n.partial, n.error)).collect();
+        assert_eq!(seen, [(4, true, None), (1, true, None), (0, true, None)]);
     }
 }

@@ -79,10 +79,8 @@ impl MeshdClient {
         loop {
             // The peer keeps a slow read running; the same question collects its answer.
             match self.send(peer, tool, arguments).await {
-                Err(MeshdFailure::Refused("fleet_read_deadline"))
-                    if long_call::asked_again(tool) && started.elapsed() < long_call::PATIENCE =>
-                {
-                    tokio::time::sleep(Duration::from_millis(200)).await;
+                Err(failure) if long_call::ask_again(tool, failure, started.elapsed()) => {
+                    tokio::time::sleep(long_call::PAUSE).await;
                 }
                 done => return done,
             }

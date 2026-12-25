@@ -1,7 +1,7 @@
 //! A call that outlives the 3 s of one meshd exchange keeps running on the
 //! receiving side: a write is never cut off half way, and the answer of a slow
 //! read waits for the caller, who asks the same question again.
-use super::service::{Dispatch, Reply};
+use super::{service::{Dispatch, Reply}, wire::MeshdFailure};
 use serde_json::Value;
 use std::{
     collections::HashMap,
@@ -17,18 +17,24 @@ type Answer = Option<Result<Value, &'static str>>;
 /// An answer nobody came back for is dropped after this.
 const KEEP: Duration = Duration::from_secs(10);
 /// How long the asking side repeats one slow read.
-pub(super) const PATIENCE: Duration = Duration::from_secs(28);
+const PATIENCE: Duration = Duration::from_secs(28);
+pub(super) const PAUSE: Duration = Duration::from_millis(200);
 
 /// Reads that open a chat in a browser or a cloud and may take tens of seconds.
-pub(super) fn asked_again(tool: &str) -> bool {
+fn is_slow_read(tool: &str) -> bool {
     matches!(tool, "session_messages" | "session_context" | "session_last_assistant")
+}
+
+/// The peer said that this slow read is still running, and there is time to ask again.
+pub(super) fn ask_again(tool: &str, failure: MeshdFailure, elapsed: Duration) -> bool {
+    is_slow_read(tool) && failure == MeshdFailure::Refused("fleet_read_deadline") && elapsed < PATIENCE
 }
 
 #[derive(Default)]
 pub(super) struct LongCalls(Mutex<HashMap<String, (watch::Receiver<Answer>, Instant)>>);
 
 fn key(peer: &str, tool: &str, args: &Value) -> Option<String> {
-    asked_again(tool).then(|| format!("{peer} {tool} {args}"))
+    is_slow_read(tool).then(|| format!("{peer} {tool} {args}"))
 }
 
 fn start(work: Reply) -> watch::Receiver<Answer> {
@@ -91,6 +97,21 @@ mod tests {
                 Ok(json!(tool))
             })
         })
+    }
+
+    #[test]
+    fn only_a_running_slow_read_is_asked_again() {
+        let running = MeshdFailure::Refused("fleet_read_deadline");
+        for (tool, failure, elapsed, expected) in [
+            ("session_messages", running, Duration::ZERO, true),
+            ("session_messages", running, PATIENCE, false),
+            ("session_messages", MeshdFailure::SendFailed, Duration::ZERO, false),
+            ("session_messages", MeshdFailure::Refused("unsupported"), Duration::ZERO, false),
+            ("deliver_message", running, Duration::ZERO, false),
+            ("session_list", running, Duration::ZERO, false),
+        ] {
+            assert_eq!(ask_again(tool, failure, elapsed), expected, "{tool} {failure:?} {elapsed:?}");
+        }
     }
 
     #[tokio::test(start_paused = true)]

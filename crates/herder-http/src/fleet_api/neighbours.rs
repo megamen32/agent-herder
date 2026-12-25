@@ -16,7 +16,7 @@ fn known(tool: &str, neighbour: &Neighbour, instance: &str) -> Option<Result<Val
     } else {
         let own = |row: &&Value| row.pointer("/address/instance/instance_id").is_none_or(|id| id == instance);
         let rows: Vec<_> = neighbour.sessions.iter().filter(own).collect();
-        json!({"sessions":rows,"complete":true})
+        json!({"sessions":rows,"complete":!neighbour.partial})
     }))
 }
 
@@ -50,7 +50,9 @@ fn the_snapshot_answers_listings_of_one_instance_and_nothing_else() {
     let row = |id: &str| json!({"address":{"instance":{"instance_id":id}}});
     let mut seen = Neighbour { sessions: vec![row("a"), row("b")], ..Default::default() };
     let list = known("session_list", &seen, "a").unwrap().unwrap();
-    assert_eq!(list["sessions"], json!([row("a")]));
+    assert_eq!((&list["sessions"], &list["complete"]), (&json!([row("a")]), &json!(true)));
+    seen.partial = true;
+    assert_eq!(known("session_list", &seen, "a").unwrap().unwrap()["complete"], false);
     assert!(known("deliver_message", &seen, "a").is_none());
     seen.error = Some("meshd_send_failed");
     assert_eq!(known("discover_instances", &seen, "a"), Some(Err("meshd_send_failed")));
