@@ -1,6 +1,8 @@
 #![allow(dead_code)]
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
+#[path = "support/fixture_root.rs"]
+mod fixture_root;
 use herder::{
     application::process_bindings::{BindingHooks, Delegation, add_delegation, write_delegation},
     domain::{
@@ -25,7 +27,7 @@ use std::{
     path::{Path, PathBuf},
     sync::mpsc,
     thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 const FIRST: &str = "01234567-89ab-4cde-8fab-0123456789ab";
@@ -39,14 +41,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
-            "herder-binding-test-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let root = std::env::temp_dir().canonicalize().unwrap().join(fixture_root::unique("herder-binding-test"));
         let resources = root.join("resource-authority");
         fs::create_dir_all(&resources).unwrap();
         let authority = StorageAuthority {

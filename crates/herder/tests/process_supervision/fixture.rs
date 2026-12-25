@@ -19,14 +19,7 @@ pub(super) struct Fixture {
 }
 impl Fixture {
     pub(super) fn new() -> Self {
-        let root = std::env::temp_dir().join(format!(
-            "herder-process-test-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let root = std::env::temp_dir().join(crate::fixture_root::unique("herder-process-test"));
         let store = ExecutionStore::open(&root, "test-node").unwrap();
         Self { root, store }
     }
