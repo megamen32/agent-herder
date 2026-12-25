@@ -44,6 +44,21 @@ struct Entry {
     running: bool,
 }
 
+impl Entry {
+    /// The entry once a read has ended: an instance that listed its chats was heard now.
+    fn after(mut self, read: Result<Neighbour, &'static str>, now: Instant) -> Self {
+        if let Ok(seen) = &read {
+            self.answered = Some(now);
+            let ids = seen.instances.iter().filter_map(|row| row["instance_ref"].as_str());
+            let spoke = ids.filter(|id| !seen.silent.iter().any(|silent| silent == id));
+            self.heard.extend(spoke.map(|id| (id.to_owned(), now)));
+        }
+        let age = self.answered.map_or(Duration::MAX, |at| now - at);
+        let heard = self.heard.iter().map(|(id, at)| (id.clone(), now - *at)).collect();
+        Self { seen: observed(self.seen, age, &heard, read), tried: Some(now), running: false, ..self }
+    }
+}
+
 /// Read again only on demand: often while it answers, rarely while it does not.
 fn due(tried: Option<Duration>, error: bool, running: bool) -> bool {
     let pause = Duration::from_secs(if error { 30 } else { 5 });
@@ -185,16 +200,7 @@ impl Neighbours {
                 let read = read.await.unwrap_or(Err("fleet_reader_failed"));
                 let mut state = this.state();
                 let Some(entry) = state.get_mut(&key) else { return };
-                let now = Instant::now();
-                if let Ok(seen) = &read {
-                    entry.answered = Some(now);
-                    let spoke = seen.instances.iter().filter_map(|row| row["instance_ref"].as_str());
-                    entry.heard.extend(spoke.filter(|id| !seen.silent.iter().any(|s| s == id)).map(|id| (id.to_owned(), now)));
-                }
-                let age = entry.answered.map_or(Duration::MAX, |at| now - at);
-                let heard = entry.heard.iter().map(|(id, at)| (id.clone(), now - *at)).collect();
-                entry.seen = observed(std::mem::take(&mut entry.seen), age, &heard, read);
-                (entry.tried, entry.running) = (Some(now), false);
+                *entry = std::mem::take(entry).after(read, Instant::now());
             });
         }
     }
@@ -286,6 +292,25 @@ mod tests {
         let read = Neighbour { sessions: vec![row("well")], silent: vec!["late".into(), "dead".into()], ..Default::default() };
         let heard = BTreeMap::from([("late".to_owned(), S(60)), ("dead".to_owned(), MAX_STALE + S(1)), ("gone".to_owned(), S(60))]);
         assert_eq!(observed(before, S(0), &heard, Ok(read)).sessions, [row("well"), row("late")]);
+    }
+
+    #[test]
+    fn only_an_instance_that_answered_is_heard_again() {
+        let start = Instant::now();
+        let read = |silent: &[&str]| {
+            let instances = ["a", "b"].map(|id| json!({"instance_ref":id})).to_vec();
+            let sessions = ["a", "b"].iter().filter(|id| !silent.contains(id)).map(|id| json!({"instance_ref":id})).collect();
+            Ok(Neighbour { instances, sessions, silent: silent.iter().map(|s| s.to_string()).collect(), ..Default::default() })
+        };
+        let first = Entry { running: true, ..Default::default() }.after(read(&[]), start);
+        assert_eq!((first.running, first.tried, first.answered), (false, Some(start), Some(start)));
+        let late = first.clone().after(read(&["b"]), start + S(60));
+        assert_eq!(late.heard, BTreeMap::from([("a".to_owned(), start + S(60)), ("b".to_owned(), start)]));
+        assert_eq!(late.seen.sessions.len(), 2);
+        let old = late.after(read(&["b"]), start + MAX_STALE + S(1));
+        assert_eq!(old.seen.sessions, [json!({"instance_ref":"a"})]);
+        let failed = first.after(Err("meshd_send_failed"), start + S(9));
+        assert_eq!((failed.answered, failed.tried, failed.seen.sessions.len()), (Some(start), Some(start + S(9)), 2));
     }
 
     #[test]

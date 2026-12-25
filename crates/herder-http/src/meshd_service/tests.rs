@@ -137,3 +137,29 @@ fn only_the_session_list_gets_a_long_deadline() {
         assert_eq!(patience(tool), Duration::from_secs(seconds), "{tool}");
     }
 }
+
+/// One native page may be larger than a meshd reply, also when one instance is asked.
+#[tokio::test]
+async fn a_large_page_of_one_instance_arrives_in_parts() {
+    let owner = |id: &'static str| Owner {
+        instance: id.into(),
+        node: "host".into(),
+        knows: Arc::new(|_| Some(false)),
+        call: Arc::new(move |_, _| {
+            Box::pin(async move {
+                let rows: Vec<_> = (0..50).map(|i| json!({"id":format!("{id}-{i}"),"title":"x".repeat(4096)})).collect();
+                Ok(json!({"sessions":rows,"complete":true}))
+            })
+        }),
+    };
+    let (mut found, mut args) = (Vec::new(), json!({"instance_ref":"big"}));
+    for _ in 0..5 {
+        let page = socket_call(vec![owner("other"), owner("big")], "session_list", args.clone()).await;
+        found.extend(page["sessions"].as_array().unwrap_or_else(|| panic!("{page}")).iter().map(|row| row["id"].clone()));
+        match page["next_cursor"].as_str() {
+            Some(cursor) => args["cursor"] = json!(cursor),
+            None => break,
+        }
+    }
+    assert_eq!(found, (0..50).map(|i| json!(format!("big-{i}"))).collect::<Vec<_>>());
+}
