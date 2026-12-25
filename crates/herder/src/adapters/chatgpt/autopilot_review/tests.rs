@@ -1,4 +1,5 @@
 use super::*;
+use super::super::prompt_fit::units;
 
 #[test]
 fn accepts_three_verdicts() {
@@ -94,10 +95,8 @@ fn validates_prompt_and_reason() {
         )),
         Ok(Verdict::Continue("/autopilot.md: проверь описание".into()))
     );
-    assert_eq!(
-        parse_verdict(&response("continue", Some(&"а".repeat(4001)), None)),
-        Err(VerdictError::PromptTooLong)
-    );
+    let Ok(Verdict::Continue(cut)) = parse_verdict(&response("continue", Some(&"а".repeat(9000)), None)) else { panic!("a long prompt is cut") };
+    assert!(units(&cut) <= 4000 && cut.starts_with('а') && cut.ends_with('а'));
     assert!(parse_verdict(&response("continue", Some(&"а".repeat(4000)), None)).is_ok());
     for reason in ["", " \n "] {
         assert_eq!(
@@ -105,11 +104,13 @@ fn validates_prompt_and_reason() {
             Err(VerdictError::EmptyReason)
         );
     }
-    assert_eq!(
-        parse_verdict(&response("blocked", None, Some(&"а".repeat(301)))),
-        Err(VerdictError::ReasonTooLong)
-    );
-    assert!(parse_verdict(&response("blocked", None, Some(&"а".repeat(300)))).is_ok());
+    let Ok(Verdict::Blocked(cut)) = parse_verdict(&response("blocked", None, Some(&"а".repeat(3000)))) else { panic!("a long reason is cut") };
+    assert!(units(&cut) <= 1000 && cut.starts_with('а') && cut.ends_with('а'));
+    assert_eq!(parse_verdict(&response("blocked", None, Some(&"а".repeat(900)))), Ok(Verdict::Blocked("а".repeat(900))));
+    let new_chat = |prompt: Option<&str>, reason: Option<&str>| parse_verdict(&response("new_chat", prompt, reason));
+    assert_eq!(new_chat(Some("сделано: 1"), None), Ok(Verdict::NewChat("сделано: 1".into())));
+    assert_eq!(new_chat(Some(" "), None), Err(VerdictError::EmptyPrompt));
+    assert_eq!(new_chat(None, Some("нет инструмента")), Err(VerdictError::InvalidFields));
 }
 
 #[test]

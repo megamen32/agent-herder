@@ -4,7 +4,7 @@ use serde_json::json;
 #[test]
 fn autopilot_cron_protected_chats_table() {
     use crate::workflows::autopilot::{Active, Start};
-    let start = Start { command_id: "cmd".into(), manual_key: "key".into(), hint: None, goal: None, preceding: Vec::new(), previous_answer: None, blocked_reason: None };
+    let start = Start { command_id: "cmd".into(), manual_key: "key".into(), hint: None, goal: None, preceding: Vec::new(), previous_answer: None, blocked_reason: None, moves: 0 };
     let record = |profile: &str, chat: &str, change: &dyn Fn(&mut ChatRecord)| {
         let mut record = ChatRecord::new(profile, chat);
         change(&mut record);

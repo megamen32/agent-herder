@@ -1,6 +1,6 @@
 //! Browser RPC runner: per-connection state and method dispatch.
 
-use super::super::{BrowserSubmitError, Config, Provider, RecoveryInput, sessions::Sessions};
+use super::super::{BrowserSubmitError, Config, Provider, RecoveryInput, sessions::{Sessions, tasks}};
 use super::capabilities::*;
 use super::options::*;
 use super::*;
@@ -100,9 +100,12 @@ impl Runner {
         if method == "getSession" && let Some(row) = Sessions::untouched_row(config, session_id(params)?).await {
             return Ok(row);
         }
+        if method != "createSession" && method != "getSession" && tasks::refuses(config, session_id(params)?, method) {
+            return Err(RpcError::Unsupported);
+        }
         if self.sessions.is_none() && method != "createSession" {
             self.sessions = Some(
-                match Sessions::for_request(config, session_id(params)?, method == "sendMessage")
+                match Sessions::for_request(config, &tasks::tab_of(config, session_id(params)?), method == "sendMessage")
                     .await
                 {
                     Err(RpcError::Missing) if method == "getSession" => return Ok(Value::Null),

@@ -192,10 +192,13 @@ async function chatGptNative(operation, request) {
       if (data?.conversation_id === id && data.mapping?.[data.current_node]) return data;
     }
   };
-  const conversation = async (id, turns, legacy = false, fresh = false) => {
+  // `offline`: only what the page itself loaded; a request of ours is never made (the receipt of a send: a request of ours
+  // got a 429 of the provider and a cooldown of the profile, live 24.12, while the page's own send had succeeded).
+  const conversation = async (id, turns, legacy = false, fresh = false, offline = false) => {
     if (!validId(id)) fail('invalid');
     const cached = !fresh && (cachedConversation(id) || await observedConversation(id));
     if (cached) return cached;
+    if (offline) fail('cache_miss');
     try {
       return identified(id, await get('/backend-api/conversations/' + encodeURIComponent(id) +
         '?num_turns=' + turns + '&include_has_versions=true'));

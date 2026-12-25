@@ -26,6 +26,8 @@ from ahap_opencode_stand import persist_evidence
 from bezbrowser_smoke import PLAYWRIGHT_KEYS, write_bezbrowser_config
 from browser_adapter_smoke import INSTANCE, NODE, JsonLines, check, exact, private_env
 
+TASK_SESSION = "chatgpt::dottask_" + "13579bdf02468ace" * 2  # DOT_TOPIC in fixture_dots.mjs
+TASK_TEXT = "a word for the task"
 DOT_SESSION = "dot_" + "0123456789abcdef" * 4 + "_" + "fedcba9876543210" * 2  # DOT_TBO in fixture_dots.mjs
 FIRST = "Fixture Dot, are you there?"
 TEXT = "Dot smoke: one message from herder"
@@ -95,6 +97,31 @@ def run(bins, output):
             check(sent["nativeInputMessageId"] in [row.get("id") for row in rows],
                   f"the receipt {sent['nativeInputMessageId']} is not a message of the room")
             exact(after[-2:], [("user", TEXT), ("assistant", "Dot heard: " + TEXT)], "the send and the Dot's reply")
+            record["phase"] = "list the Dot's task"
+            row = None
+            for _ in range(60):  # the look at the panel goes on behind the listing
+                listed = rpc.call("listSessions", {"options": {"inventory": True}})
+                row = next((row for row in listed if row["id"] == TASK_SESSION), None)
+                if row:
+                    break
+                time.sleep(0.5)
+            check(row, f"the task is not listed: {listed}")
+            exact((row["title"], row["parentThreadId"], row["status"]), ("Fixture task", session, "unknown"), "the task under its Dot")
+            record["phase"] = "read the task"
+            exact(texts(rpc.call("getSessionMessages", {"id": TASK_SESSION, "limit": 20})),
+                  [("user", "Please fix it"), ("assistant", "On it")], "transcript of the task")
+            record["phase"] = "send into the task"
+            sent = rpc.call("sendMessage", {"id": TASK_SESSION, "options": {"queue": True, "activeTurnOnly": False,
+                                                                            "message": TASK_TEXT, "inputId": "dot-smoke-2"}})
+            record["task_sent"] = sent
+            check(sent.get("ok") is True and sent.get("sessionId") == TASK_SESSION, f"the send into the task was not confirmed: {sent}")
+            record["phase"] = "send into the room after the task"
+            again = rpc.call("sendMessage", {"id": session, "options": {"queue": True, "activeTurnOnly": False,
+                                                                        "message": TEXT + " 2", "inputId": "dot-smoke-3"}})
+            check(again.get("ok") is True, f"the room does not take a message after the task: {again}")
+            snapshot = fixture.call("snapshot")
+            exact(snapshot["dots"]["taskSends"], [TASK_TEXT], "messages the task received")
+            exact(snapshot["dots"]["sends"], [TEXT, TEXT + " 2"], "messages the room received")
             exact(snapshot["unexpected"], [], "unexpected browser requests")
             record.update(status="PASS", phase="complete")
         except Exception as error:

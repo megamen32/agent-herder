@@ -1,6 +1,6 @@
 //! Production `Edges` for the live step. Imperative shell only: every decision is a pure function, and each
 //! effect calls an existing function (docs/design/autopilot-glue.md).
-use super::{ask_queue::Ask, live::Edges, production_ask, production_callback, session_edge};
+use super::{ask_queue::Ask, live::Edges, new_chat, production_ask, production_callback, session_edge};
 use crate::auth::identity::ConnectionIdentity;
 use crate::mcp::transport::ApplicationPort;
 use crate::workflows::{WorkflowApplication, digest};
@@ -61,6 +61,10 @@ impl Edges for Production<'_> {
     /// admitted has nothing to stop.
     async fn stop(&self, run_key: &str, reason: &str) -> Result<(), String> {
         stop_admitted_run(self.app, self.workflow, run_key, reason)
+    }
+
+    async fn open(&self, key: &str, text: &str) -> Result<(), String> {
+        new_chat::create(self.port.as_ref(), &self.identity, &self.instance, key, text).await
     }
 }
 

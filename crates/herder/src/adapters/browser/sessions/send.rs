@@ -176,6 +176,13 @@ impl Sessions {
                 }
             }
         };
+        // A task is written into on the page of its Dot: the tab is the Dot's, the place is the task's.
+        let task = super::tasks::known(config, remote).and_then(|seen| seen.task);
+        if task.is_none() && crate::adapters::chatgpt::dot_tasks::is_session(remote) {
+            return Err(BeforeSend);
+        }
+        let place = task.as_ref().map_or_else(|| remote.to_owned(), crate::adapters::chatgpt::dot_tasks::place);
+        let remote = task.as_ref().map_or(remote, |task| task.dot.as_str());
         let writer = match super::super::page::SENDING.scope(true, self.writer_for(config, remote, target)).await {
             Ok(writer) => writer,
             Err(error) => {
@@ -189,14 +196,14 @@ impl Sessions {
         super::super::protocol::quiet_poll::forget(remote);
         let sent_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
         writer.set_model(model);
-        let submitted = writer.submit(Some(remote), text, files, recovery, input).await;
+        let submitted = writer.submit(Some(&place), text, files, recovery, input).await;
         // The tab keeps its lease while the turn runs: the events of the page script need it (see `page::hold`). Also
         // when the outcome is unknown (the click happened, nothing confirmed it): that is where the events are needed most.
         if matches!(submitted, Ok(_) | Err(Unknown)) {
             writer.connection().hold_for_turn(remote, sent_ms);
         }
         let (confirmed, message) = submitted?;
-        if confirmed != remote || !super::super::valid_label(&message) {
+        if confirmed != place || !super::super::valid_label(&message) {
             return Err(Unknown);
         }
         observed::record(config, remote, BrowserActivity::Busy, observed::Kind::Sent); Ok(message)

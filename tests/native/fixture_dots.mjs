@@ -7,6 +7,14 @@ export const DOT_TBO = "0123456789abcdef".repeat(4) + "~" + "fedcba9876543210".r
 export const DOT_ROOM = "0a1b2c3d4e5f60718293a4b5c6d7e8f9";
 export const DOT_OWNER = "user-fixtureowner000000000000";
 const DOT_SELF = "dot-fixture-member";
+// The Dot's tasks (live pro100, 25.12.2026): the "Summary" button opens a panel that loads
+// `/backend-api/tbo/<id>/activity/topics`; a row of it opens the task beside the room, a dialog named by the task's title
+// with a transcript (loaded from the room's `/activity/topics/<topic>/messages`, newest first) and a composer of its own.
+export const DOT_TOPIC = "89abcdef01234567".repeat(4) + "~TaskTopic_" + "13579bdf02468ace".repeat(2);
+export const DOT_TASK = { id: DOT_TOPIC, title: "Fixture task", description: "Half done", emoji: "x", status: "in_progress",
+  created_at: "2026-12-24T10:00:00Z", last_activity_at: "2026-12-24T12:00:00Z" };
+/** Another task of the same title: the page opens it again with every panel, and a click never replaces an open task. */
+export const DOT_TWIN = { ...DOT_TASK, id: "76543210fedcba98".repeat(4) + "~TaskTopic_" + "ece86420fdb97531".repeat(2) };
 export const dotReply = text => "Dot heard: " + text;
 /** How long after load the composer appears (the live page hydrates it ~1-3 s after navigation). */
 export const DOT_MOUNT_MS = 2500;
@@ -22,7 +30,7 @@ export function said(messages, text, now) {
     { id: next(2), role: "user", account_user_id: DOT_SELF, content: { text: dotReply(text), attachments: [] }, created_at: at, deleted_at: null }];
 }
 
-function installDot(initial, draft, mountMs, ackMs) {
+function installDot(initial, draft, mountMs, ackMs, tbo, room, twin) {
   const main = document.querySelector("main"), editor = document.createElement("div"), send = document.createElement("button");
   Object.assign(editor, { contentEditable: "true", style: "min-height:20px" });
   editor.setAttribute("role", "textbox");
@@ -35,7 +43,7 @@ function installDot(initial, draft, mountMs, ackMs) {
   editor.textContent = draft;
   const report = () => fetch("/__fixture/dots/editor", { method: "POST", body: JSON.stringify({ text: editor.innerText }) });
   new MutationObserver(report).observe(editor, { childList: true, characterData: true, subtree: true });
-  const render = rows => main.replaceChildren(...rows.map(row => {
+  const drawn = rows => rows.map(row => {
     const article = document.createElement("article");
     article.className = "message-row" + (row.own ? " self" : "");
     article.dataset.messageId = row.id;
@@ -50,7 +58,8 @@ function installDot(initial, draft, mountMs, ackMs) {
     body.append(sender, text);
     article.append(body);
     return article;
-  }));
+  });
+  const render = rows => main.replaceChildren(...drawn(rows));
   let shown = initial;
   send.onclick = async () => {
     const text = editor.innerText.trim();
@@ -64,17 +73,73 @@ function installDot(initial, draft, mountMs, ackMs) {
     setTimeout(() => render(shown = rows), ackMs);
   };
   render(initial);
+
+  // The panel of tasks and the task opened beside the room.
+  const summary = document.createElement("button"), panel = document.createElement("aside");
+  Object.assign(summary, { type: "button", textContent: "Summary" });
+  summary.setAttribute("aria-label", "Summary");
+  summary.setAttribute("aria-expanded", "false");
+  document.body.append(summary, panel);
+  const openTask = async task => {
+    if (document.querySelector('[role="dialog"]')) return;
+    editor.remove(); send.remove(); // the page has one composer: the opened task takes it over
+    const dialog = document.createElement("div"), close = document.createElement("button"), log = document.createElement("div");
+    const words = document.createElement("div"), post = document.createElement("button");
+    dialog.setAttribute("role", "dialog");
+    dialog.setAttribute("aria-label", task.title);
+    close.setAttribute("aria-label", "Close replies");
+    Object.assign(words, { contentEditable: "true", style: "min-height:20px" });
+    words.setAttribute("role", "textbox");
+    words.setAttribute("aria-label", "Message");
+    Object.assign(post, { type: "button", textContent: "Send" });
+    post.setAttribute("aria-label", "Send");
+    dialog.append(log, words, post);
+    document.body.append(close, dialog);
+    close.textContent = "x";
+    close.onclick = () => { close.remove(); dialog.remove(); document.body.append(editor, send); };
+    const load = async () => {
+      const answer = await (await fetch("/backend-api/messaging/rooms/" + room + "/activity/topics/" + task.id + "/messages")).json();
+      log.replaceChildren(...drawn(answer.messages.toReversed().map(m => ({ id: m.id, own: m.speaker === "owner", text: m.text }))));
+    };
+    post.onclick = async () => {
+      const text = words.innerText.trim();
+      if (!text) return;
+      words.replaceChildren();
+      await fetch("/__fixture/dots/task", { method: "POST", body: JSON.stringify({ text, topic: task.id }) });
+      await load();
+    };
+    await load();
+  };
+  summary.onclick = async () => {
+    const open = summary.getAttribute("aria-expanded") !== "true";
+    summary.setAttribute("aria-expanded", String(open));
+    panel.replaceChildren();
+    if (!open) return;
+    openTask(twin);
+    const { data } = await (await fetch("/backend-api/tbo/" + tbo + "/activity/topics?limit=25&include_attachments=true")).json();
+    panel.replaceChildren(...data.map(task => {
+      const row = document.createElement("button");
+      row.type = "button";
+      row.textContent = task.title;
+      row.setAttribute("aria-label", task.title);
+      row.dataset.activityTopicId = task.id;
+      row.onclick = () => openTask(task);
+      return row;
+    }));
+  };
 }
 
 export function createDots(enabled, getAccount) {
   let messages = said([], "Fixture Dot, are you there?", Date.UTC(2026, 11, 20, 10));
-  const sends = [];
+  const sends = [], taskSends = [];
+  const message = (n, speaker, text) => ({ id: DOT_ROOM + "~t" + String(n).padStart(4, "0"), at: Date.UTC(2026, 11, 24, 10, n) / 1000, speaker, text });
+  let task = [message(1, "owner", "Please fix it"), message(2, "dot", "On it")];
   let draft = "", editor = null;
   const doc = { id: DOT_TBO, is_primary: true, status: "active", messaging_room_id: DOT_ROOM, owner_account_user_id: DOT_OWNER };
   const rows = () => messages.map(m => ({ id: m.id, own: m.account_user_id === DOT_OWNER, text: m.content.text }));
   const page = () => `<!doctype html><html data-theme-account-id="${getAccount()}" data-theme-user-id="fixture-user">
     <meta charset="utf-8"><title>Dot</title><main></main>
-    <script>(${installDot})(${JSON.stringify(rows()).replaceAll("<", "\\u003c")}, ${JSON.stringify(draft).replaceAll("<", "\\u003c")}, ${DOT_MOUNT_MS}, ${DOT_ACK_MS});</script>`;
+    <script>(${installDot})(${JSON.stringify(rows()).replaceAll("<", "\\u003c")}, ${JSON.stringify(draft).replaceAll("<", "\\u003c")}, ${DOT_MOUNT_MS}, ${DOT_ACK_MS}, "${DOT_TBO}", "${DOT_ROOM}", ${JSON.stringify(DOT_TWIN)});</script>`;
   // Answers one fixture request; false when it is not a Dot request.
   async function route(method, path, request, json, response) {
     if (method === "GET" && path === "/backend-api/tbo") return json({ cursor: null, items: enabled ? [doc] : [] }), true;
@@ -82,6 +147,13 @@ export function createDots(enabled, getAccount) {
     if (method === "GET" && path === "/backend-api/tbo/" + DOT_TBO) return json(doc), true;
     if (method === "GET" && path === "/backend-api/messaging/rooms/" + DOT_ROOM + "/messages") {
       return json({ items: messages.slice(-10), prev_cursor: null, next_cursor: null }), true;
+    }
+    if (method === "GET" && path === "/backend-api/tbo/" + DOT_TBO + "/activity/topics") return json({ data: [DOT_TWIN, DOT_TASK], next_cursor: null }), true;
+    if (method === "GET" && path === "/backend-api/messaging/rooms/" + DOT_ROOM + "/activity/topics/" + DOT_TOPIC + "/messages") {
+      return json({ before: null, messages: task.toReversed() }), true;
+    }
+    if (method === "GET" && path === "/backend-api/messaging/rooms/" + DOT_ROOM + "/activity/topics/" + DOT_TWIN.id + "/messages") {
+      return json({ before: null, messages: [message(99, "dot", "words of the other task")] }), true;
     }
     if (method === "GET" && path === "/dots/" + DOT_TBO) {
       return response.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(page()), true;
@@ -92,6 +164,12 @@ export function createDots(enabled, getAccount) {
       return JSON.parse(Buffer.concat(chunks).toString("utf8"));
     };
     if (method === "POST" && path === "/__fixture/dots/editor") return editor = (await body()).text, json({}), true;
+    if (method === "POST" && path === "/__fixture/dots/task") {
+      const { text, topic } = await body();
+      taskSends.push(topic === DOT_TOPIC ? text : "to the other task: " + text);
+      task = [...task, message(task.length + 1, "owner", text)];
+      return json({}), true;
+    }
     if (method === "POST" && path === "/__fixture/dots/send") {
       const { text } = await body();
       sends.push(text);
@@ -101,5 +179,5 @@ export function createDots(enabled, getAccount) {
     return false;
   }
   // `draft`: what the composer holds when the Dot page next loads.
-  return { route, draft: text => (draft = text, true), snapshot: () => ({ sends: [...sends], messages: messages.length, editor }) };
+  return { route, draft: text => (draft = text, true), snapshot: () => ({ sends: [...sends], taskSends: [...taskSends], messages: messages.length, editor }) };
 }

@@ -169,6 +169,9 @@ pub struct Member {
     /// a session herder knows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
+    /// When the member said that session itself; `at` is its first line here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_at: Option<String>,
     /// The parts of the work this member takes shared items of; `*` means
     /// whatever nobody else declared. A given list replaces the old one.
     #[serde(default, skip_serializing_if = "Option::is_none")]

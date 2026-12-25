@@ -111,6 +111,7 @@ mod tests {
         let start = |blocked: Option<&str>| Start {
             command_id: "c".into(), manual_key: "k".into(), hint: None, goal: Some("цель".into()), preceding: vec![],
             previous_answer: None, blocked_reason: blocked.map(str::to_owned),
+            moves: 0,
         };
         let page = json!({"messages": [user("c", 1), failed(2, json!({"cause": "auth", "httpStatus": 401}))]});
         let status = json!({"status": "failed"});

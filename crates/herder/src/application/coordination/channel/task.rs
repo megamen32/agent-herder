@@ -219,6 +219,22 @@ fn letter(topic: &str, task: &Task, to: &str) -> String {
     )
 }
 
+/// Asks whoever filed the item to check that it is really done.
+fn check_letter(topic: &str, task: &Task, by: &str) -> String {
+    let said = |name: &str, text: &Option<String>| {
+        let text = text.as_ref().map(|text| start_of(text));
+        text.map_or(String::new(), |text| format!("\n{name}: {text}"))
+    };
+    format!(
+        "Shared list \"{topic}\": {by} closed the item {id} that you filed:\n{text}{proof}{check}\n\nThis is a claim: check it yourself. When it holds, nothing is needed. When it does not: goal_set {{\"topic\":\"{topic}\",\"me\":\"{author}\",\"id\":\"{id}\",\"state\":\"open\",\"assignee\":\"{by}\",\"note\":\"what is wrong\"}}.",
+        id = task.id,
+        text = start_of(&task.goal.text),
+        proof = said("Proof given", &task.goal.note),
+        check = said("Done when", &task.goal.check),
+        author = task.goal.from,
+    )
+}
+
 /// Decides a change of a shared item. An item nobody holds is offered to the
 /// member of its area by a letter, which is what wakes that member.
 pub fn decide_task(
@@ -281,13 +297,18 @@ pub fn decide_task(
         // Its letter comes when it is due.
         .filter(|_| standing(&next, clock.now_ms) != Standing::Later)
         .filter(|to| known.and_then(|task| task.assignee.as_ref()) != Some(to));
-    let post = asked.as_deref().and_then(|to| {
+    let closed = known.is_some() && next.goal.state == GoalState::Done && next.goal.from != from;
+    let mail = match &asked {
+        Some(to) => Some((to.clone(), letter(topic, &next, to))),
+        None => closed.then(|| (next.goal.from.clone(), check_letter(topic, &next, &from))),
+    };
+    let post = mail.and_then(|(to, text)| {
         let input = PostInput {
             from: &from,
-            text: &letter(topic, &next, to),
+            text: &text,
             kind: Kind::Message,
             tag: Some(Tag::Important),
-            to: vec![to.into()],
+            to: vec![to],
             reply_to: None,
             paths: vec![],
             ttl_ms: None,

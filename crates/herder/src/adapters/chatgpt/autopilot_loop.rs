@@ -16,6 +16,8 @@ pub const MAX_SAME_RESULTS: usize = 3;
 pub const MAX_RETURNED_CLAIMS: usize = 5;
 /// The stop reason of a run the owner ended with a message in the session.
 pub const OWNER_STOP: &str = "остановлено владельцем";
+/// The stop reason of a run whose task goes on in a new chat.
+pub const MOVED: &str = "продолжено в новом чате";
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Phase {
@@ -167,6 +169,7 @@ pub fn advance(mut state: State, event: Event) -> (State, Action) {
             match verdict {
                 Verdict::Done => return stop(state, "done"),
                 Verdict::OwnerStop(_) => return stop(state, OWNER_STOP),
+                Verdict::NewChat(_) => return stop(state, MOVED),
                 Verdict::Blocked(reason) => {
                     return pause(state, reason, at);
                 }

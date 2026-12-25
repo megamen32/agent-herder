@@ -263,7 +263,7 @@ mod tests {
     #[test]
     fn autopilot_tick_loop_redrive_stops_with_the_run() {
         use crate::workflows::autopilot::{Active, Start};
-        let start = Start { command_id: "c".into(), manual_key: "k".into(), hint: None, goal: None, preceding: Vec::new(), previous_answer: None, blocked_reason: None };
+        let start = Start { command_id: "c".into(), manual_key: "k".into(), hint: None, goal: None, preceding: Vec::new(), previous_answer: None, blocked_reason: None, moves: 0 };
         let runs = [refused("ask", ask_run::Phase::Ended, json!({"code": "adapter_refused", "effect": "none"}))];
         for (off_requested, expected) in [(false, 1), (true, 0)] {
             let mut record = ChatRecord::new("p", "c");

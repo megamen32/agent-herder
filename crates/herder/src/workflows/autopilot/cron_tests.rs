@@ -347,7 +347,7 @@ fn autopilot_cron_failed_chats_table() {
 #[test]
 fn autopilot_cron_active_chats_table() {
     use crate::workflows::autopilot::{Active, Start};
-    let start = Start { command_id: "cmd".into(), manual_key: "key".into(), hint: None, goal: None, preceding: Vec::new(), previous_answer: None, blocked_reason: None };
+    let start = Start { command_id: "cmd".into(), manual_key: "key".into(), hint: None, goal: None, preceding: Vec::new(), previous_answer: None, blocked_reason: None, moves: 0 };
     let idle = |profile: &str, chat: &str| serde_json::to_value(ChatRecord::new(profile, chat)).unwrap();
     let running = |profile: &str, chat: &str| {
         let mut record = ChatRecord::new(profile, chat);
