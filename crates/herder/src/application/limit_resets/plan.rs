@@ -45,11 +45,17 @@ pub fn units(account: &str, resets: &[Reset], lead_ms: i64) -> Vec<Unit> {
     units
 }
 
-/// Whether this unit is spent now.
-pub fn spend_now(unit: &Unit, claim: Option<&Claim>, now: i64) -> bool {
-    now >= unit.due_ms
+/// Whether this unit is spent now. `wanted`: its limit is used up already.
+/// Before its time a refusal is asked about again only once an hour.
+pub fn spend_now(unit: &Unit, claim: Option<&Claim>, wanted: bool, now: i64) -> bool {
+    let due = now >= unit.due_ms;
+    let pause = match claim {
+        Some(claim) if !due && claim.state == State::Refused => HOUR,
+        _ => RETRY,
+    };
+    (due || wanted)
         && now < unit.expires_ms
-        && claim.is_none_or(|claim| !claim.state.settled() && now - claim.last_at_ms >= RETRY)
+        && claim.is_none_or(|claim| !claim.state.settled() && now - claim.last_at_ms >= pause)
 }
 
 /// The id a provider uses to answer a repeated request without spending twice.

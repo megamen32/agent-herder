@@ -6,11 +6,12 @@ mod codex;
 pub mod logins;
 mod minimax;
 mod omniroute;
+mod usage;
 mod zai;
 
 pub use logins::{Access, Login, logins};
 
-use crate::application::limit_resets::{Failure, Outcome, Reset};
+use crate::application::limit_resets::{Failure, Outcome, Reset, usage::Usage};
 use reqwest::{Client, RequestBuilder, redirect::Policy};
 use serde_json::Value;
 use std::time::Duration;
@@ -137,9 +138,26 @@ impl Provider {
         }
     }
 
+    /// How much of its limits the account has used.
+    pub async fn usage(&self, access: &Access, now: i64) -> Result<Usage, Failure> {
+        let request = match access {
+            // The usage API is throttled per account and running CLI sessions
+            // use that allowance up, so the CLI itself is asked.
+            Access::Claude { dir, .. } => return usage::ask_claude(dir).await,
+            Access::Codex { token, account } => codex::usage(&self.http, &self.ends.codex, token, account),
+            Access::Zai { token } => zai::usage(&self.http, &self.ends.zai, token),
+            Access::MiniMax { .. } | Access::OmniCodex { .. } => return Err(Failure::new("usage_unsupported")),
+        };
+        let body = listed(send(request).await)?;
+        match access {
+            Access::Codex { .. } => usage::codex(&body),
+            _ => usage::zai(&body, now),
+        }
+    }
+
     pub async fn spend(&self, access: &Access, reset: &Reset, request_id: &str) -> Outcome {
         let request = match access {
-            Access::Claude { token, org } => {
+            Access::Claude { token, org, .. } => {
                 claude::claim(&self.http, &self.ends.claude, token, org, reset, request_id)
             }
             Access::Codex { token, account } => {

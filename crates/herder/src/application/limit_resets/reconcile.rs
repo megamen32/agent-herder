@@ -2,18 +2,57 @@
 //! `tick` performs the requests and passes their answers in.
 use super::{
     Failure, Outcome, Reset,
-    journal::{Account, Journal},
+    journal::{Account, Journal, State},
     plan::{self, Unit},
+    settings::Settings,
+    usage::{self, Look, Usage},
 };
 use std::collections::HashSet;
 
 const DAY: i64 = 24 * plan::HOUR;
 
-/// The reset of this account that is spent now.
-pub fn due(journal: &Journal, id: &str, lead_ms: i64, now: i64) -> Option<Unit> {
-    plan::units(id, &journal.accounts.get(id)?.resets, lead_ms)
+/// The reset of this account that is spent now. Right after an attempt the
+/// provider may still show the old usage, so a used-up limit counts again only
+/// an hour later. An attempt without an answer is repeated sooner: it is the
+/// same request.
+pub fn due(journal: &Journal, id: &str, settings: &Settings, now: i64) -> Option<Unit> {
+    let account = journal.accounts.get(id)?;
+    let prefix = format!("{id}/");
+    let just_spent = journal.claims.iter().any(|(key, claim)| {
+        key.starts_with(&prefix) && claim.state != State::Refused && now - claim.last_at_ms < plan::HOUR
+    });
+    let early = settings.spends_exhausted(&account.provider);
+    plan::units(id, &account.resets, settings.lead_ms).into_iter().find(|unit| {
+        let claim = journal.claims.get(&unit.key);
+        let unanswered = claim.is_some_and(|claim| claim.state == State::Unknown);
+        let wanted = early
+            && (unanswered || !just_spent)
+            && usage::exhausted(&unit.reset.window, unit.expires_ms, &account.look, now);
+        plan::spend_now(unit, claim, wanted, now)
+    })
+}
+
+/// Whether the limits of this account are looked up in this pass. A reset that
+/// is spent anyway does not wait for it.
+pub fn look_now(journal: &Journal, id: &str, settings: &Settings, costs_a_turn: bool, now: i64) -> bool {
+    let Some(account) = journal.accounts.get(id) else { return false };
+    if !settings.spends_exhausted(&account.provider) || due(journal, id, settings, now).is_some() {
+        return false;
+    }
+    let next = plan::units(id, &account.resets, settings.lead_ms)
         .into_iter()
-        .find(|unit| plan::spend_now(unit, journal.claims.get(&unit.key), now))
+        .filter(|unit| unit.expires_ms > now)
+        .find(|unit| !journal.claims.get(&unit.key).is_some_and(|claim| claim.state.settled()))
+        .map(|unit| unit.expires_ms);
+    usage::look_now(&account.look, costs_a_turn, next, now)
+}
+
+pub fn looked(journal: &mut Journal, id: &str, answer: Result<Usage, Failure>, now: i64) {
+    let Some(account) = journal.accounts.get_mut(id) else { return };
+    account.look = Look::after(&account.look, answer.map_err(|failure| failure.reason), now);
+    if account.look.failure.is_none() {
+        journal.told.remove(&format!("unmeasured:{id}"));
+    }
 }
 
 /// Records what a reading told. `known_as` is the provider and the label.
@@ -39,6 +78,7 @@ pub fn learn(
         owner,
         read_at_ms: now,
         resets,
+        look: std::mem::take(&mut account.look),
         ..Account::default()
     };
     // The next failure is news again.
@@ -82,6 +122,7 @@ pub fn finish(journal: &mut Journal, id: &str, unit: &Unit, outcome: Outcome) {
     }
     if let Some(account) = journal.accounts.get_mut(id) {
         account.read_at_ms = 0;
+        account.look = Look::default();
     }
 }
 
@@ -102,7 +143,7 @@ pub fn forget(journal: &mut Journal, known: &HashSet<&str>, now: i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::application::limit_resets::journal::State;
+    use crate::application::limit_resets::usage::Meter;
     use serde_json::Value;
 
     const END: i64 = 1_798_387_199_000;
@@ -119,13 +160,67 @@ mod tests {
         for (now, expected) in [(NOW + 1, State::Done), (END, State::Unknown)] {
             let mut journal = Journal::default();
             read(&mut journal, "a", 1, NOW);
-            let unit = due(&journal, "a", plan::HOUR, NOW).unwrap();
+            let unit = due(&journal, "a", &Settings::default(), NOW).unwrap();
             start(&mut journal, &unit, NOW);
             finish(&mut journal, "a", &unit, Outcome::Unknown("no_answer".into()));
-            assert!(due(&journal, "a", plan::HOUR, NOW).is_none(), "not again in the same pass");
+            assert!(due(&journal, "a", &Settings::default(), NOW).is_none(), "not again in the same pass");
             read(&mut journal, "a", 0, now);
             assert_eq!(journal.claims["a/r#1"].state, expected);
         }
+    }
+
+    /// Two uses of one grant and a used-up limit: the first is spent at once,
+    /// the second waits although the provider still shows the old usage.
+    #[test]
+    fn a_used_up_limit_spends_one_reset_not_all() {
+        let settings = Settings { when_exhausted: vec!["zai".into()], ..Settings::default() };
+        let mut journal = Journal::default();
+        let early = END - 72 * plan::HOUR;
+        let full = || Ok(Usage { weekly: Some(Meter { used: 100., resets_at_ms: Some(END) }), session: None });
+        read(&mut journal, "a", 2, early);
+        assert!(due(&journal, "a", &settings, early).is_none());
+        assert!(look_now(&journal, "a", &settings, false, early));
+        looked(&mut journal, "a", full(), early);
+        let unit = due(&journal, "a", &settings, early).unwrap();
+        assert_eq!(unit.key, "a/r#2");
+        assert!(due(&journal, "a", &Settings::default(), early).is_none());
+        start(&mut journal, &unit, early);
+        finish(&mut journal, "a", &unit, Outcome::Done);
+        read(&mut journal, "a", 1, early + 5 * plan::MINUTE);
+        looked(&mut journal, "a", full(), early + 5 * plan::MINUTE);
+        assert!(due(&journal, "a", &settings, early + 5 * plan::MINUTE).is_none());
+        let later = early + 2 * plan::HOUR;
+        looked(&mut journal, "a", full(), later);
+        assert_eq!(due(&journal, "a", &settings, later).unwrap().key, "a/r#1");
+    }
+
+    #[test]
+    fn a_lost_early_attempt_is_repeated_without_the_hour_of_waiting() {
+        let settings = Settings { when_exhausted: vec!["zai".into()], ..Settings::default() };
+        let mut journal = Journal::default();
+        let early = END - 72 * plan::HOUR;
+        let full = || Ok(Usage { weekly: Some(Meter { used: 100., resets_at_ms: Some(END) }), session: None });
+        read(&mut journal, "a", 2, early);
+        looked(&mut journal, "a", full(), early);
+        let unit = due(&journal, "a", &settings, early).unwrap();
+        start(&mut journal, &unit, early);
+        finish(&mut journal, "a", &unit, Outcome::Unknown("no_answer".into()));
+        let next = early + 5 * plan::MINUTE;
+        looked(&mut journal, "a", full(), next);
+        assert_eq!(due(&journal, "a", &settings, next).unwrap().key, unit.key, "the same one, not the second");
+    }
+
+    /// The provider stopped answering before the first reset expired, so the
+    /// journal still lists it next to one that is alive.
+    #[test]
+    fn an_expired_reset_does_not_stop_the_looks_for_the_next_one() {
+        let settings = Settings { when_exhausted: vec!["zai".into()], ..Settings::default() };
+        let mut journal = Journal::default();
+        read(&mut journal, "a", 1, NOW);
+        let resets = &mut journal.accounts.get_mut("a").unwrap().resets;
+        resets.push(Reset { id: "later".into(), expires_at_ms: Some(END + 9 * DAY), ..resets[0].clone() });
+        assert!(look_now(&journal, "a", &settings, false, END + plan::MINUTE));
+        assert!(!look_now(&journal, "a", &settings, false, END + 9 * DAY));
     }
 
     #[test]
