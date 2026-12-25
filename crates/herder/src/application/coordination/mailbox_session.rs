@@ -40,7 +40,7 @@ pub fn asleep(channel: &Channel, post: &Post) -> Vec<Value> {
                 Some(Some("")) => "it switched notices off and sees the letter when it reads the mailbox".to_owned(),
                 Some(Some(_)) => format!(
                     "its session did not take the last letter ({}); herder tries this one once, count on it only when it reads the mailbox",
-                    channel.refused.get(&id)?,
+                    channel.refused.get(&id)?.why,
                 ),
                 Some(None) => "herder does not know its session; it sees the letter when it reads the mailbox".to_owned(),
                 None => "nobody has used this id in this topic yet; check the spelling".to_owned(),
