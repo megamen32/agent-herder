@@ -140,16 +140,17 @@ pub(super) fn enqueue_overdue_notices<F: Fn() -> u64>(
     let records = {
         let mut statement = writer
             .connection()
-            .prepare("SELECT value_json FROM settings WHERE scope=?1")
+            .prepare("SELECT setting_key,value_json FROM settings WHERE scope=?1")
             .map_err(|_| OutboxError::StoreUnavailable)?;
         let rows = statement
-            .query_map([SCOPE], |row| row.get::<_, String>(0))
+            .query_map([SCOPE], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?)))
             .map_err(|_| OutboxError::StoreUnavailable)?;
         let mut records = Vec::new();
         for row in rows {
-            let record: Record =
-                serde_json::from_str(&row.map_err(|_| OutboxError::StoreUnavailable)?)
-                    .map_err(|_| OutboxError::StoreUnavailable)?;
+            let (key,raw)=row.map_err(|_|OutboxError::StoreUnavailable)?;
+            // An inconsistent item also cannot authorize an overdue notice
+            // to the wrong child or parent.
+            let Ok(record)=decode_record(&key,&raw) else { continue; };
             let failed = record
                 .receipt
                 .as_ref()
@@ -200,7 +201,10 @@ pub fn outbox_status(connection: &rusqlite::Connection, key: &str) -> Option<Val
         )
         .optional()
         .ok()?;
-    let record: Record = serde_json::from_str(&raw?).ok()?;
+    let record=match decode_record(key,&raw?) {
+        Ok(record)=>record,
+        Err(reason)=>return Some(json!({"state":"unknown","finished":false,"last_error":reason,"reason":reason})),
+    };
     let last = record.attempt_log.last();
     let state = callback_state(
         record.finished,

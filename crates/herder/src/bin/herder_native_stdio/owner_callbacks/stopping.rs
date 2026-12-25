@@ -4,6 +4,14 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static STOPPING: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+static SCAN_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(super) fn test_guard() -> std::sync::MutexGuard<'static,()> {
+    SCAN_TESTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 
 /// The process was asked to stop: running scans end after the child they are on.
 pub(in crate::local_owner) fn request() {
@@ -40,6 +48,7 @@ mod tests {
 
     #[test]
     fn a_stop_request_is_seen_by_every_scan() {
+        let _guard=test_guard();
         assert!(!requested());
         request();
         assert!(requested());

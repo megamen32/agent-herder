@@ -53,6 +53,7 @@ pub(super) fn read_kind(ok: bool, waited: bool, turns_recorded: &[bool]) -> Read
 
 /// Pure: a child whose callback for its turn is recorded needs no read at the start (the book is empty after a restart):
 /// it begins as settled instead of being read once to find that out.
+#[cfg(test)]
 pub(super) fn starts_settled(entry: Option<(u32, u64)>, waited_turn_recorded: bool) -> bool {
     entry.is_none() && waited_turn_recorded
 }
@@ -72,35 +73,29 @@ pub(super) fn polled(owner: &BoundOwner) -> bool {
     owner.callback_events.is_none() && !profiles::profile(&owner.harness).callback_inputs
 }
 
-/// How many polled children one scan pass may read. A restart forgets the back-offs, and the first passes then read
-/// every child at once (378 thread reads, 17–39 s in one pass at the rollout of 22.12), holding the authority writer
-/// while the process is not even ready. Children take turns instead: the window moves on by the budget each pass.
+/// Maximum native observations scheduled per pass and simultaneously in
+/// flight across owners. Each owner has one slot; the pending scheduler
+/// takes turns without spending slots on already-admitted one-shot callbacks.
 pub(super) const PASS_BUDGET: usize = 25;
 
 /// Pure: whether a pass that has read `reads_done` threads may read one more, whatever the owner (a Full pass used to
 /// read every changed child of the controlled owners besides its window of polled ones: 94 reads, 22 s, live 22.12).
 /// Children left out stay changed and are taken by the next passes.
+#[cfg(test)]
 pub(super) fn pass_has_room(reads_done: usize) -> bool {
     reads_done < PASS_BUDGET
 }
 
 /// Pure: whether child number `index` of `total` is in the window of `budget` children that starts at `start`.
+#[cfg(test)]
 pub(super) fn in_turn(index: usize, total: usize, start: usize, budget: usize) -> bool {
     total == 0 || (index + total - start % total) % total < budget
 }
 
 /// Pure: where the window of the next pass starts.
+#[cfg(test)]
 pub(super) fn next_start(start: usize, total: usize, budget: usize) -> usize {
     if total == 0 { 0 } else { (start % total + budget) % total }
-}
-
-/// The start of this pass's window; the window of the next pass is moved on.
-pub(super) fn begin_pass(total: usize) -> usize {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    static START: AtomicUsize = AtomicUsize::new(0);
-    let start = START.load(Ordering::Relaxed);
-    START.store(next_start(start, total, PASS_BUDGET), Ordering::Relaxed);
-    if total == 0 { 0 } else { start % total }
 }
 
 fn book() -> &'static Mutex<HashMap<RegistrationKey, (u32, u64)>> {
@@ -111,29 +106,17 @@ fn book() -> &'static Mutex<HashMap<RegistrationKey, (u32, u64)>> {
 /// Pure: may the child be read now? Its pause may be over, or something was sent to the chat after the pause began (a message,
 /// the autopilot, an automation: the chat has a new turn that a parent may wait for), and then it is read at once.
 pub(super) fn due_or_sent(entry: Option<(u32, u64)>, now: u64, sent_ms: impl FnOnce() -> Option<u64>) -> bool {
-    due(entry, now) || entry.is_some_and(|(_, at)| sent_ms().is_some_and(|sent| sent > at))
+    due(entry, now) || entry.is_some_and(|_| sent_after(entry, sent_ms()))
 }
 
-pub(super) fn has_entry(key: &RegistrationKey) -> bool {
-    book().lock().is_ok_and(|book| book.contains_key(key))
+pub(super) fn sent_after(entry: Option<(u32,u64)>, sent_ms: Option<u64>) -> bool {
+    entry.is_some_and(|(_, at)| sent_ms.is_some_and(|sent| sent > at))
 }
 
-pub(super) fn is_due(key: &RegistrationKey, now: u64, sent_ms: impl FnOnce() -> Option<u64>) -> bool {
-    let entry = book().lock().ok().and_then(|book| book.get(key).copied());
-    due_or_sent(entry, now, sent_ms)
-}
-
-/// The latest time (ms) something was sent to the chat through herder, from the intents of its parent's principal.
-pub(super) fn last_send_ms(db: &rusqlite::Connection, principal: &str, session_ref: &str) -> Option<u64> {
-    db.query_row(
-        "SELECT MAX(CAST(strftime('%s', updated_at) AS INTEGER)) FROM intents WHERE principal=?1 AND target=?2",
-        rusqlite::params![principal, session_ref],
-        |row| row.get::<_, Option<i64>>(0),
-    )
-    .ok()
-    .flatten()
-    .and_then(|secs| u64::try_from(secs).ok())
-    .map(|secs| secs.saturating_mul(1000))
+/// One book observation for the registration keys in this owner's snapshot.
+pub(super) fn entries(keys: &std::collections::HashSet<RegistrationKey>) -> HashMap<RegistrationKey,(u32,u64)> {
+    book().lock().map(|book| keys.iter().filter_map(|key| book.get(key).copied().map(|entry|(key.clone(),entry))).collect())
+        .unwrap_or_default()
 }
 
 pub(super) fn settle(key: &RegistrationKey, read: Read, now: u64) {
@@ -213,6 +196,15 @@ mod tests {
         for (failures, expected) in [(0, 30_000), (1, 30_000), (2, 60_000), (3, 120_000), (5, 480_000), (6, 960_000), (8, 3_840_000), (9, 3_840_000), (40, 3_840_000)] {
             assert_eq!(gap_ms(failures), expected, "{failures}");
         }
+    }
+
+    #[test]
+    fn only_a_send_after_the_pause_is_new_work() {
+        for (entry,sent,expected) in [
+            (None,Some(7),false),(Some((1,7)),None,false),
+            (Some((1,7)),Some(6),false),(Some((1,7)),Some(7),false),
+            (Some((1,7)),Some(8),true),
+        ] { assert_eq!(sent_after(entry,sent),expected); }
     }
 
     #[test]
