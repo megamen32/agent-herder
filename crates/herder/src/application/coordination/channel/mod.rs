@@ -10,6 +10,7 @@
 //! appending files, clocks and randomness live in the edge adapters.
 //! Spec: https://claude.ai/artifact/SoNSsU7Uxwt4DbbdGJvrSi
 
+pub mod address;
 mod decide;
 mod deferred;
 mod goal;
@@ -17,6 +18,7 @@ mod memory;
 mod model;
 mod parse;
 mod plan;
+pub mod session;
 mod tag;
 mod task;
 mod wake;
@@ -32,6 +34,7 @@ pub use memory::{Anchor, Bound, Memory, MemoryKind, MemoryLine, decide_memory};
 pub use model::{
     Answer, Channel, Edit, Entry, Kind, MAX_TEXT_BYTES, Member, Post, Question, Target,
 };
+pub use address::{AddressKind, AddressLine, RoleStatus, TERM_MS, decide_aliases, decide_role, find_project, renewal};
 pub use tag::{TAGS, Tag};
 pub use plan::{Size, chains, plan_hint};
 pub use task::{Clock, Task, TaskLine, decide_task};

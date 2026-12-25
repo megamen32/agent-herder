@@ -5,6 +5,7 @@ mod channels;
 pub mod inventory;
 pub(crate) mod login;
 pub(super) mod native;
+mod times;
 mod web;
 pub(crate) use web::web_dirs;
 // The SDK owns a persistent query, canUseTool callbacks and per-input replay

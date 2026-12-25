@@ -120,20 +120,6 @@ fn skip_recorded_before_native_read(native_opencode: bool, recorded: bool) -> bo
 
 pub(super) fn start(bindings: Weak<Vec<BoundOwner>>) {
     startup::start(&bindings);
-    let lease_bindings = bindings.clone();
-    let lease_runtime = tokio::runtime::Handle::current();
-    let live_leases = std::sync::Arc::new(std::sync::Mutex::default());
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            let Some(owners) = lease_bindings.upgrade() else {
-                break;
-            };
-            let runtime = lease_runtime.clone();
-            let live = live_leases.clone();
-            let _ = tokio::task::spawn_blocking(move || scan_leases(&owners, &runtime, &live)).await;
-        }
-    });
     // Claude Web enrollments the local daemon spooled on this host.
     let spool_bindings = bindings.clone();
     tokio::spawn(async move {

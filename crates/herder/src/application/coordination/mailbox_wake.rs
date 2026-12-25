@@ -21,6 +21,8 @@ pub struct TopicWake {
 #[derive(Default)]
 pub struct Scan {
     seen: HashMap<String, (u64, Option<SystemTime>)>,
+    /// The same for the forward pass, which runs first so its copies wake in this round.
+    forwarded: super::mailbox_address::Stamps,
 }
 
 impl Scan {
@@ -31,6 +33,10 @@ impl Scan {
         now_ms: i64,
         full: bool,
     ) -> io::Result<Vec<TopicWake>> {
+        // A letter that cannot be copied now must not hold back the others.
+        if let Err(error) = super::mailbox_address::forward_letters(store, &mut self.forwarded, full, now_ms) {
+            crate::application::log_queue::line(format!("mailbox forward failed: {error}"));
+        }
         let mut due = Vec::new();
         for topic in store.topics()? {
             let Some(path) = store.topic_path(&topic) else {
@@ -204,7 +210,7 @@ mod tests {
     fn the_longest_waiting_letter_goes_first_and_busy_sessions_wait() {
         let due = |topic: &str, session: &str, at: &str| {
             let letter = Post { at: Some(at.into()), ..Post::default() };
-            let wake = Wake { member: "m".into(), session: session.into(), up_to: 1, letters: vec![letter] };
+            let wake = Wake { member: "m".into(), session: session.into(), up_to: 1, letters: vec![letter], lapsed: vec![], roles: vec![] };
             TopicWake { topic: topic.into(), wake }
         };
         let all = vec![due("a", "1", "T3"), due("b", "1", "T1"), due("c", "2", "T0"), due("later", "3", "T0")];
@@ -241,7 +247,7 @@ mod tests {
     fn the_key_depends_only_on_the_letters() {
         let due = TopicWake {
             topic: "k3s".into(),
-            wake: Wake { member: "b".into(), session: "s".into(), up_to: 4, letters: vec![] },
+            wake: Wake { member: "b".into(), session: "s".into(), up_to: 4, letters: vec![], lapsed: vec![], roles: vec![] },
         };
         let mut other = due.clone();
         assert_eq!(request_key(&due, 0), request_key(&other, 0));

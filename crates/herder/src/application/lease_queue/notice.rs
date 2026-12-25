@@ -16,7 +16,7 @@ fn moscow(unix: u64) -> String {
         .map_or_else(|| "?".into(), |at| at.format("%H:%M МСК %d.%m").to_string())
 }
 
-fn until(view: &Value) -> String {
+pub(super) fn until(view: &Value) -> String {
     view["expires_at"].as_u64().map_or_else(|| "?".into(), moscow)
 }
 
@@ -49,8 +49,7 @@ pub fn letter(resource: &str, answer: &Value) -> Option<Value> {
     Some(json!({
         "topic": TOPIC,
         "tag": "plan",
-        // An address has no spaces, a holder name may.
-        "me": holder.split_whitespace().collect::<Vec<_>>().join("-"),
+        "me": super::turn::member(holder),
         "nonce": format!("lease:{queue_id}"),
         "text": format!("Занял {resource} до {}: {reason}. Это предупреждение, не запрет.", until(answer)),
     }))

@@ -74,7 +74,7 @@ pub(super) fn channel_row(channel: &Value, running: bool) -> Option<Value> {
     let id = channel["id"].as_str().filter(|id| matches!(address(id), Some(Address::Channel(_))))?;
     let title = channel["name"].as_str().filter(|name| !name.trim().is_empty()).unwrap_or("Untitled channel");
     Some(row(id, title, &channel["last_activity_at"], running, json!({"claudeWeb":true,
-        "kind":if duet(channel) { "duet" } else { "project" },
+        "kind":if duet(channel) { "duet" } else { "project" },"createdAt":channel["created_at"],
         "sessionId":session_id(&channel["channel_session_id"])})))
 }
 
@@ -85,7 +85,7 @@ pub(super) fn thread_row(channel: &Value, thread: &Value) -> Option<Value> {
     let status = thread["thread_status"].as_str().unwrap_or_default();
     let at = if thread["last_reply_at"].is_string() { &thread["last_reply_at"] } else { &thread["created_at"] };
     let mut row = row(id, head(thread["body"].as_str().unwrap_or_default()), at, status == "working",
-        json!({"claudeWeb":true,"kind":"thread","threadId":thread["id"],"threadStatus":status,
+        json!({"claudeWeb":true,"kind":"thread","createdAt":thread["created_at"],"threadId":thread["id"],"threadStatus":status,
             "sessionId":own.clone().or(session_id(&channel["channel_session_id"]))}));
     row["parentThreadId"] = channel["id"].clone();
     Some(row)

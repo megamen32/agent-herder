@@ -50,6 +50,18 @@ curl -fsSL https://github.com/megamen32/agent-herder/releases/latest/download/in
 
 Порядок выката не изменился: влитый зелёный PR выкатывается через `rollout-rust-http.py` из артефактов прогона `main` ([dev-release.md](dev-release.md)). `install.sh` там не запускать: у server-100 свой каталог релизов, снимки для отката и отдельный выкат раннера.
 
+## Насколько надёжен выпуск
+
+В тексте каждого релиза есть раздел Reliability: дошли ли колбэки, за сколько и с какой попытки.
+
+- **До выкатки** там ссылка на зелёный полный CI и слова `not measured yet`. Это пишет CI при публикации.
+- **После выкатки** раз в час `release-reliability.timer` на server-100 дописывает числа из настоящей работы: сколько было попыток, с какого времени и сколько за 7 дней до выпуска. Обновляются `dev`, последняя пробная и последняя обычная версия. Если новых чисел нет, релиз не меняется.
+- Числа берутся из записей самого herder, агенты отчётов не пишут: очередь колбэков в `state.db`, строки `wake` в темах почты, время выкатки в `ci-receipts`.
+- «Не подтверждено» — herder не получил квитанцию за 5 минут. Сообщение могло дойти. Предупреждения о недоставленном колбэке в счёт не идут.
+- Наружу уходят только количества, задержки и коды ошибок. Имён и id сессий там нет.
+
+Посмотреть без записи: `python3 scripts/release_reliability.py show`. Поставить на сервер: скопировать `scripts/release_reliability.py` и `scripts/release_channel.py` в `~/.local/lib/release-reliability/`, оба файла `deploy/systemd/release-reliability.*` в `~/.config/systemd/user/`, затем `systemctl --user enable --now release-reliability.timer`. Выключить: `systemctl --user disable --now release-reliability.timer`.
+
 ## Где это в коде
 
 - `.github/workflows/fleet-session.yml` — короткий и полный CI.
@@ -57,3 +69,4 @@ curl -fsSL https://github.com/megamen32/agent-herder/releases/latest/download/in
 - `.github/workflows/dev-channel.yml` — публикация `dev` после зелёного `main`. Тег `dev` стоит на месте, меняются только файлы релиза; коммит сборки указан в тексте релиза и в `SOURCE_SHA`.
 - `.github/workflows/release.yml` — выпуск версии.
 - `scripts/release_channel.py` — правила (чистые функции) и упаковка; `scripts/install.sh` — установка. Тест обоих: `tests/native/test_release_channel.py`.
+- `scripts/release_reliability.py` — раздел о надёжности; тест `tests/native/test_release_reliability.py`.

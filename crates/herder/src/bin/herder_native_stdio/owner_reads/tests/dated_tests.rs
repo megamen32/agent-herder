@@ -143,3 +143,30 @@ fn a_store_of_another_machine_does_not_answer() {
     assert_eq!((&result["source"], &result["total_hits"]), (&json!("herder_index"), &json!(0)), "{result}");
     assert_eq!((&result["complete"], &result["unread_sessions"]), (&json!(false), &json!(1)), "{result}");
 }
+
+/// The account's list tells when each session lived, so only those that could have worked then stay unknown.
+#[test]
+fn a_session_that_lived_at_another_time_is_not_unknown() {
+    let mut f = web(&[("read", "2026-12-13T09:00:00Z", "needle by day")]);
+    f.policy.harness = "claude".into();
+    for id in ["ended", "began-later", "alive", "unlisted"] {
+        f.create("alice", id, &f.policy.instance, &format!("native-{id}"));
+    }
+    let native = |method: &str, _: Value| -> Result<Value, ReadError> {
+        assert_eq!(method, "listSessions", "no session is opened");
+        Ok(json!([
+            {"id":"native-ended","lastActivity":"2026-12-12T20:00:00Z"},
+            {"id":"native-began-later","lastActivity":"2026-12-20T20:00:00Z","meta":{"createdAt":"2026-12-14T00:00:00Z"}},
+            {"id":"native-alive","lastActivity":"2026-12-20T20:00:00Z","meta":{"createdAt":"2026-12-10T00:00:00Z"}},
+            // What herder has read counts, whatever the list says.
+            {"id":"native-read","title":"Close webmin","lastActivity":"2026-12-01T00:00:00Z"}]))
+    };
+    let result = payload(f.invoke(dated("needle", "2026-12-13", "2026-12-13"), native));
+    assert_eq!(found(&result), ["read"], "{result}");
+    assert_eq!(result["results"][0]["title"], "Close webmin", "{result}");
+    assert_eq!((&result["unread_sessions"], &result["coverage"]), (&json!(2), &json!("partial")), "{result}");
+
+    let gone = |_: &str, _: Value| -> Result<Value, ReadError> { Err(ReadError("offline".into())) };
+    let result = payload(f.invoke(dated("needle", "2026-12-13", "2026-12-13"), gone));
+    assert_eq!((found(&result), &result["unread_sessions"]), (vec!["read"], &json!(4)), "{result}");
+}

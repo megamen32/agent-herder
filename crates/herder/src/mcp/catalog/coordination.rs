@@ -263,10 +263,14 @@ pub(super) struct MailboxRead {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[allow(dead_code)]
 pub(super) struct MailboxPost {
-    topic: String,
+    /// Topic name. Optional: with a `to` of `role@project` the letter goes to the
+    /// first project found, else to `agents`.
+    topic: Option<String>,
     me: String,
     text: String,
-    /// Ids this letter is for. A named member with a session is woken.
+    /// Ids this letter is for: a member id, an alias, or a role such as
+    /// `coordinator@bezhands` («отдай координатору»): herder finds who holds it
+    /// now. A named member with a session is woken.
     to: Option<Vec<String>>,
     reply_to: Option<u64>,
     /// Tag every letter. important: broken or concerns everyone. question: you
@@ -290,6 +294,18 @@ pub(super) struct MailboxJoin {
     topic: String,
     me: String,
     about: Option<String>,
+    /// `coordinator` takes the free place of the topic for a 24 h term that
+    /// renews itself while you use the mailbox. Replacing a live holder needs the
+    /// owner's words in `ownerSaid`; `release: true` gives the place back.
+    role: Option<String>,
+    /// The owner's own words, quoted, when the owner gives the place to you.
+    owner_said: Option<String>,
+    /// Give back the role you hold (or any role, with ownerSaid).
+    release: Option<bool>,
+    /// What people call this project, so a `role@project` can find it.
+    project_names: Option<Vec<String>>,
+    /// Extra names of yours in herder; `to` with one of them reaches you. The whole list.
+    aliases: Option<Vec<String>>,
     /// Needed only when an answer asks for it in `wake.ask`; Codex and OpenCode
     /// connected to herder directly are recognised by themselves.
     /// Your herder session_ref (session_context shows it); in a claude.ai cloud
