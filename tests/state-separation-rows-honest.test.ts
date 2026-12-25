@@ -10,6 +10,7 @@ import {
   StateSeparationTable,
   loadStateSeparation,
   loadHeldSessions,
+  heldSessionList,
   sessionStopText,
   networkPauseRowText,
   separationDimension,
@@ -143,6 +144,12 @@ describe("the held-session row is read from the scoped filtered list", () => {
     expect(String(fetch.mock.calls[0]![0])).toBe("/api/sessions?humanStopHeld=true");
     expect(sessionStopText(held, false)).toContain("неполные");
     expect(sessionStopText(held, false)).not.toContain("остановленных сессий в списке нет");
+  });
+
+  it("does not treat an unproven row as a complete empty result", () => {
+    const row = { id: "unknown", harness: "codex", meta: { humanStopHeld: false } };
+    expect(heldSessionList({ sessions: [row], total: 1, complete: true, partial: false, degraded: [] }))
+      .toEqual({ sessions: [], complete: false });
   });
 
   it("distinguishes confirmed empty from partial known holds and malformed coverage", async () => {
