@@ -19,8 +19,9 @@ fn answer(created: f64) -> Value {
         "content":[{"type":"text","id":"text-0","text":"ready"}],"finish":"stop"})
 }
 
-/// Serves `histories` one read after another, the last one for good.
-async fn read(active: Value, histories: Vec<Vec<Value>>, page: Option<&str>) -> Vec<Value> {
+/// Serves `histories` one read after another, the last one for good. As the real
+/// server does, it names a next page even after the last message; that page is empty.
+async fn serve(active: Value, histories: Vec<Vec<Value>>) -> (OpenCodeSessionReader, SessionAddress) {
     let listener = crate::test_ports::loopback_listener_async();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let histories = Arc::new(Mutex::new(histories));
@@ -39,10 +40,13 @@ async fn read(active: Value, histories: Vec<Vec<Value>>, page: Option<&str>) -> 
             let body = match path {
                 "/openapi.json" => json!({"openapi":"3.1.0","paths":{"/api/session":{"get":{},"post":{}},"/api/event":{"get":{}}}}),
                 "/api/session/active" => json!({"data": active}),
+                _ if !path.contains("/message") => json!({"data":{"id":SESSION,"projectID":"global","title":"New session",
+                    "time":{"created":1.0,"updated":1.0},"location":{"directory":"/"}}}),
+                _ if path.contains("cursor=end") => json!({"data": [], "cursor": {"previous": null, "next": null}}),
                 _ => {
                     let mut left = histories.lock().unwrap();
                     let rows = if left.len() > 1 { left.remove(0) } else { left[0].clone() };
-                    json!({"data": rows, "cursor": {"previous": null, "next": null}})
+                    json!({"data": rows, "cursor": {"previous": "start", "next": "end"}})
                 }
             }
             .to_string();
@@ -53,13 +57,26 @@ async fn read(active: Value, histories: Vec<Vec<Value>>, page: Option<&str>) -> 
     let instance = InstanceRef { node: NodeRef("server-88".into()), instance_id: "opencode-88".into() };
     let profile = Profile { runtime_cwd: "/".into(), worktree_root: "/".into(), endpoint: Some(endpoint), secret_ref: None };
     let connection = OpenCodeConnection::open_read_only(instance.clone(), &profile, None).await.unwrap();
-    let reader = OpenCodeSessionReader::new(connection);
-    let address = SessionAddress { instance, native_session_id: SESSION.into() };
+    (OpenCodeSessionReader::new(connection), SessionAddress { instance, native_session_id: SESSION.into() })
+}
+
+fn rows(messages: &[OpenCodeMessage]) -> Vec<Value> {
+    messages.iter().map(|message| serde_json::to_value(message).unwrap()).collect()
+}
+
+async fn read(active: Value, histories: Vec<Vec<Value>>, page: Option<&str>) -> Vec<Value> {
+    let (reader, address) = serve(active, histories).await;
     let read = match page {
         Some(cursor) => reader.get_session_messages_page(&address, cursor).await,
         None => reader.get_session_messages(&address, "test").await,
     };
-    read.unwrap().messages.iter().map(|message| serde_json::to_value(message).unwrap()).collect()
+    rows(&read.unwrap().messages)
+}
+
+/// The whole history, oldest first: what `session_messages` shows on a real server.
+async fn read_whole(active: Value, histories: Vec<Vec<Value>>) -> Vec<Value> {
+    let (reader, address) = serve(active, histories).await;
+    rows(&reader.snapshot_messages(&address).await.unwrap())
 }
 
 fn long_ago() -> f64 {
@@ -85,4 +102,17 @@ async fn a_turn_that_runs_or_has_just_ended_is_left_alone() {
     assert_eq!((rows.len(), &rows[0]["text"]), (2, &json!("ready")), "the answer came between the two reads");
     assert_eq!(read(json!({}), vec![vec![prompt(now_ms())]], None).await.len(), 1, "OpenCode may still be starting it");
     assert_eq!(read(json!({}), vec![vec![prompt(sent)]], Some("older")).await.len(), 1, "an older page has no end to judge");
+}
+
+#[tokio::test]
+async fn the_whole_history_ends_with_the_named_failure_too() {
+    let sent = long_ago();
+    let whole = read_whole(json!({}), vec![vec![prompt(sent)]]).await;
+    assert_eq!(whole.len(), 2, "{whole:?}");
+    assert_eq!((&whole[0]["role"], &whole[1]["terminal_failure"]), (&json!("user"), &json!({"cause":"no_answer","httpStatus":null})));
+
+    let running = json!({SESSION: {"type":"running"}});
+    assert_eq!(read_whole(running, vec![vec![prompt(sent)]]).await.len(), 1);
+    let answered = read_whole(json!({}), vec![vec![prompt(sent)], vec![prompt(sent), answer(sent + 5.0)]]).await;
+    assert_eq!((answered.len(), &answered[1]["text"]), (2, &json!("ready")), "the answer came between the two reads");
 }
