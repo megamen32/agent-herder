@@ -81,7 +81,10 @@ fn parse(raw: &str) -> Result<Manifest, &'static str> {
     if document.version != 2
         || document.denied_roots.is_empty()
         || document.allowed.is_empty()
-        || !document.denied_roots.iter().all(|p| paths::absolute(p))
+        || !document
+            .denied_roots
+            .iter()
+            .all(|p| paths::lexically_exact(p))
         || !document.allowed.iter().all(record_valid)
     {
         return Err("invalid RAG scope manifest");
@@ -116,11 +119,8 @@ impl IndexScope {
                 return Err("duplicate RAG scope source");
             }
         }
-        // Unverified/missing exclusion roots prevent indexing altogether. The
-        // operator must provide the complete host-specific set before live use.
-        for denied in &doc.denied_roots {
-            paths::canonical_dir(denied)?;
-        }
+        // Exclusion roots are owner-prevalidated lexical names. Never stat or
+        // canonicalize a prohibited root. The private manifest is required.
         Ok(Self {
             allowed,
             denied: doc.denied_roots,
@@ -133,11 +133,13 @@ impl IndexScope {
             .allowed
             .get(&(harness.into(), source.into()))
             .ok_or("RAG scope denied")?;
-        paths::canonical_dir(&record.project)?;
-        if excluded(&self.denied, &record.file, &record.project) {
+        if excluded(&self.denied, &record.file, &record.project)
+            || excluded(&self.denied, &record.owner_profile, &record.project)
+        {
             return Err("RAG scope denied");
         }
-        let generation = authority::verify(record)?;
+        paths::canonical_dir(&record.project)?;
+        let generation = authority::verify(record, &self.denied)?;
         // Only after verified owner/session membership, inspect the exact pinned file.
         let pin = paths::open_source(&record.file, record.device, record.inode)?;
         let rollout_stamp = profile(&record.harness)
@@ -181,6 +183,7 @@ impl SourcePermit {
         self.pin.try_clone().map_err(|_| "RAG source unavailable")
     }
     pub fn recheck_file(&self) -> Result<(), &'static str> {
+        self.check_scope()?;
         paths::verify_source(
             &self.record.file,
             &self.pin,
@@ -198,6 +201,7 @@ impl SourcePermit {
         if native != self.native_id() || Path::new(project) != self.record.project {
             return Err("RAG source identity mismatch");
         }
+        self.check_scope()?;
         paths::canonical_dir(Path::new(project))
     }
     pub(super) fn require(
@@ -213,19 +217,28 @@ impl SourcePermit {
         self.verify_metadata(native, project)?;
         self.recheck()
     }
-    pub(super) fn recheck(&self) -> Result<(), &'static str> {
-        self.recheck_file()?;
-        paths::canonical_dir(&self.record.project)?;
+    fn check_scope(&self) -> Result<IndexScope, &'static str> {
         let scope = IndexScope::read(self.manifest.clone())?;
         if scope
             .allowed
             .get(&(self.record.harness.clone(), self.record.source.clone()))
             != Some(&self.record)
             || excluded(&scope.denied, &self.record.file, &self.record.project)
+            || excluded(
+                &scope.denied,
+                &self.record.owner_profile,
+                &self.record.project,
+            )
         {
             return Err("RAG scope changed");
         }
-        let generation = authority::verify(&self.record)?;
+        Ok(scope)
+    }
+    pub(super) fn recheck(&self) -> Result<(), &'static str> {
+        let scope = self.check_scope()?;
+        self.recheck_file()?;
+        paths::canonical_dir(&self.record.project)?;
+        let generation = authority::verify(&self.record, &scope.denied)?;
         if generation != self.generation {
             return Err("RAG authority changed");
         }

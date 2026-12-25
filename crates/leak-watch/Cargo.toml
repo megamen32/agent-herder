@@ -1,0 +1,21 @@
+[package]
+name = "leak-watch"
+version = "0.1.0"
+edition = "2021"
+description = "Checks every push to the owner's GitHub repositories for leaked secrets, by fingerprint and by shape"
+
+[[bin]]
+name = "leakwatch"
+path = "src/main.rs"
+
+[dependencies]
+hmac = "0.12"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true

@@ -303,7 +303,7 @@ pub struct Writer<'a> {
     pub crash: &'a dyn Fn(&str, &str) -> Option<Crash>,
 }
 /// Owned drafts by session: the create connection, its draft proof and the draft's cwd.
-pub(crate) type Drafts = HashMap<String, (ZcodeConnection, Value, String)>;
+pub(crate) type Drafts = HashMap<String, (ZcodeConnection, Value, String, u64)>;
 
 impl Writer<'_> {
     fn interrupted(&self, rt: &Runtime, j: &Journal, sid: &str, b: &Value, now: u64) -> Option<()> {
@@ -365,16 +365,16 @@ impl Writer<'_> {
             return Err(DENIED);
         }
         let owned = drafts.remove(sid);
-        let proof = owned.as_ref().map(|(_, v, _)| v.clone());
+        let proof = owned.as_ref().map(|(_, v, _, _)| v.clone());
         let attached = match owned {
-            Some((conn, authority, _)) => {
+            Some((conn, authority, _, age)) => {
                 let workspace = json!({"workspacePath":self.cwd,"workspaceIdentity":self.cwd,"workspaceKey":self.cwd});
                 match rt.block_on(Subscription::attach(conn, workspace, sid)) {
                     Ok(transport) => rt.block_on(QueueSubscription::subscribe(transport)),
                     Err((conn, error)) => {
                         // The attach only reads and registers a listener: nothing was sent, so
                         // the refusal is proven and the draft authority comes back.
-                        drafts.insert(sid.to_owned(), (conn, authority, self.cwd.to_owned()));
+                        drafts.insert(sid.to_owned(), (conn, authority, self.cwd.to_owned(), age));
                         Err(error)
                     }
                 }

@@ -1,4 +1,5 @@
 //! Reuse OmniRoute's local usage endpoint for connected OpenRouter accounts.
+use crate::application::plan_accounts::is_insufficient_balance;
 use reqwest::{Client, redirect::Policy};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
@@ -19,7 +20,7 @@ fn provider_keys(body: &Value) -> HashMap<String, String> {
         .collect()
 }
 
-fn settings(text: &str) -> Option<(u16, String)> {
+pub(super) fn settings(text: &str) -> Option<(u16, String)> {
     let mut port = None;
     let mut key = None;
     for line in text.lines().map(str::trim).filter(|s| !s.starts_with('#')) {
@@ -91,11 +92,18 @@ pub fn merge(mut direct: Value, reading: Option<AccountRead>) -> Value {
                     .find(|old| old["backend_id"] == account["backend_id"])
                 {
                     account["windows"] = old["windows"].clone();
-                    if matches!(
-                        old["error_class"].as_str(),
-                        Some("auth" | "insufficient_balance")
-                    ) && account["state"] != "reported"
-                    {
+                    let previous_class = old["error_class"].as_str();
+                    // A successful key-only read cannot disprove a prior
+                    // account-balance refusal. The balance is recovered only
+                    // by a live account balance with the provider's raw
+                    // not-exhausted decision (the displayed USD is rounded).
+                    let balance_recovered = account["state"] == "reported"
+                        && account["balance_usd"].is_number()
+                        && account["limit_reached"] == false;
+                    if is_insufficient_balance(previous_class) && !balance_recovered {
+                        account["balance_error_class"] = account["error_class"].clone();
+                        account["error_class"] = json!("insufficient_balance");
+                    } else if previous_class == Some("auth") && account["state"] != "reported" {
                         account["balance_error_class"] = account["error_class"].clone();
                         account["error_class"] = old["error_class"].clone();
                     }
@@ -120,7 +128,10 @@ pub fn merge(mut direct: Value, reading: Option<AccountRead>) -> Value {
             for window in windows {
                 let candidates: Vec<(String, f64, Option<i64>)> = accounts
                     .iter()
-                    .filter(|account| account["error_class"] != "auth")
+                    .filter(|account| {
+                        account["error_class"] != "auth"
+                            && !is_insufficient_balance(account["error_class"].as_str())
+                    })
                     .filter_map(|account| {
                         let id = account["backend_id"].as_str()?;
                         let item = account["windows"]

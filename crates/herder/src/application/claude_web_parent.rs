@@ -20,6 +20,8 @@ use std::{
 };
 
 const CLOUD_SESSION_NOT_FOUND: &str = "cloud_session_not_found";
+const CLOUD_SESSION_ARCHIVED: &str = "cloud_session_archived";
+const CLOUD_SESSION_LOCKED: &str = "cloud_session_needs_trusted_device";
 const CLOUD_PROFILE_UNAUTHENTICATED: &str = "cloud_profile_unauthenticated";
 static SESSION_PROFILE_CACHE: OnceLock<Mutex<HashMap<(String, String), PathBuf>>> = OnceLock::new();
 
@@ -41,6 +43,23 @@ fn config_dirs_from_env(value: Option<&OsStr>, fallback: &Path) -> Vec<PathBuf> 
         })
         .filter(|dirs| !dirs.is_empty());
     configured.unwrap_or_else(|| vec![fallback.to_path_buf()])
+}
+
+/// claude.ai answered that it did not take the message, so nothing arrived and
+/// the same session will not take a repeat either.
+pub fn session_refused(code: &str) -> bool {
+    matches!(code, CLOUD_SESSION_NOT_FOUND | CLOUD_SESSION_ARCHIVED | CLOUD_SESSION_LOCKED)
+}
+
+/// The refusal in the words the CLI prints; any other text leaves it unknown
+/// whether the message arrived.
+fn cli_refusal(stderr: &str) -> Option<&'static str> {
+    [
+        ("is archived and cannot accept new messages", CLOUD_SESSION_ARCHIVED),
+        ("elevated session requires a trusted device", CLOUD_SESSION_LOCKED),
+    ]
+    .into_iter()
+    .find_map(|(words, code)| stderr.contains(words).then_some(code))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -362,7 +381,7 @@ impl ClaudeCliCloudSessionSender {
                         })
                         .unwrap_or_default();
                     return Err(ParentSinkError {
-                        code: "cloud_send_failed",
+                        code: cli_refusal(&message).unwrap_or("cloud_send_failed"),
                         retry_at: parse_usage_reset(&message),
                         retry_after_ms: None,
                         message,

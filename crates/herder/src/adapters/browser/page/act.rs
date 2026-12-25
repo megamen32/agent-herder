@@ -20,6 +20,12 @@ impl PageConnection {
         }
     }
 
+    /// Runs `source` in every document this tab loads from now on, before the page's own scripts. Only the bezbrowser
+    /// transport keeps the debugger session that such a script lives in.
+    pub(crate) async fn before_every_document(&mut self, source: &str) -> Result<(), CdpError> {
+        self.command("Page.addScriptToEvaluateOnNewDocument", json!({"source": source})).await.map(|_| ())
+    }
+
     pub(crate) async fn upload_files(
         &mut self,
         selector: &str,

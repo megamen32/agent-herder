@@ -59,6 +59,18 @@ pub fn owner_args(tool: &str, mut args: Value, instance: &str, node: &str) -> Va
     args
 }
 
+/// Session rows say whose they are: merged rows of several instances of one
+/// machine cannot be told apart, and a compact row carries no address.
+pub fn named(mut reply: Value, instance: &str, node: &str) -> Value {
+    for row in reply["sessions"].as_array_mut().into_iter().flatten() {
+        if let Some(fields) = row.as_object_mut().filter(|fields| !fields.contains_key("address")) {
+            fields.insert("instance_ref".into(), json!(instance));
+            fields.insert("node_ref".into(), json!(node));
+        }
+    }
+    reply
+}
+
 pub fn merge_rows(rows: &mut Vec<Value>, items: &[Value]) {
     for item in items {
         if !rows.contains(item) {

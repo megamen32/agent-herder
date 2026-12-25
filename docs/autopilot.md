@@ -52,7 +52,7 @@ completion hook for that exact session.
 
 `/goal <text>` starts a supervised run toward that text; the text may take several lines. The leader reviews every
 finished answer and either accepts the result, sends the executor what is missing, or pauses the run. `/goal off`
-stops it, and another `/goal <text>` replaces it. A session a human stopped ends its run within a minute, without a callback. `/autopilot` still works: there the goal is derived from the chat.
+stops it, and another `/goal <text>` replaces it. A session a human stopped ends its run within a minute, without a callback. `/autopilot` still works: there the goal is derived from the chat. Text after either command may begin on its line and take several lines.
 Sessions that existed before are never picked up, only a command sent after the feature was switched on starts a run.
 If the provider refuses the first turn (no login, quota, an outage), the callback thread hears it once, within a minute, with the reason.
 The goal is kept: its run begins with the first answer in that session. A turn a human broke off is not reported. Only OpenCode names such a failure so far.
@@ -84,6 +84,9 @@ The goal is kept: its run begins with the first answer in that session. A turn a
   the run pauses and asks. A chat that came up without its first message gets it in place. If the
   new chat or its first message is never confirmed, the thread gets a report that says so. A session of another
   harness starts the task anew in place.
+- A tool or service the executor works through may be down for a while (429, 502, 503, 504, `owner_unavailable`). The leader answers
+  `wait`, and the run goes on by itself after 2, 5, 10, 20, 30 and 60 minutes in a row; nobody is asked before that. A message in
+  the session goes on at once. After the last wait the run pauses and asks.
 - A long prompt or reason of the leader is cut, never refused.
 - A question to the leader or the summarizer always fits one message (15000 of the 16000 UTF-16 units a page takes). What is too long
   loses its oldest corrections first, then the middle of the result, and the middle of the goal last; a gap names its size.

@@ -239,12 +239,25 @@ fn listing_branch(
         return Branch::Denied("instance_or_session_required");
     };
     let node = args.get("node_ref").and_then(Value::as_str);
+    let mut targets = read_targets(views, node, indexed);
+    if indexed && let Some(harnesses) = named_harnesses(args) {
+        targets.retain(|&index| harnesses.contains(&views[index].harness.as_str()));
+        if targets.is_empty() {
+            return Branch::Denied("harness_not_found");
+        }
+    }
     Branch::Fanout(FanoutPlan {
         field,
         indexed,
         paged: (field == "hits" && !indexed) || field == "sessions",
-        targets: read_targets(views, node, indexed),
+        targets,
     })
+}
+
+/// The harnesses a transcript search names; an empty list names none.
+fn named_harnesses(args: &Map<String, Value>) -> Option<Vec<&str>> {
+    let names: Vec<_> = args.get("harnesses")?.as_array()?.iter().filter_map(Value::as_str).collect();
+    (!names.is_empty()).then_some(names)
 }
 
 /// The field of the merged answer that a listing fills.

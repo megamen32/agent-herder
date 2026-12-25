@@ -242,6 +242,8 @@ mod observation_tests;
 mod authorization_tests;
 #[path = "tests/search_tests.rs"]
 mod search_tests;
+#[path = "tests/dated_tests.rs"]
+mod dated_tests;
 #[path = "tests/projects_tests.rs"]
 mod projects_tests;
 #[path = "tests/sessions_tests.rs"]

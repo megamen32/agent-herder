@@ -12,7 +12,26 @@ pub(super) fn absolute(path: &Path) -> bool {
             .components()
             .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
 }
+pub(super) fn lexically_exact(path: &Path) -> bool {
+    absolute(path)
+        && path
+            .components()
+            .collect::<std::path::PathBuf>()
+            .as_os_str()
+            == path.as_os_str()
+}
 fn exact_canonical(path: &Path) -> bool {
+    // Refuse aliases before following them, including directory components.
+    if !lexically_exact(path) {
+        return false;
+    }
+    let mut prefix = std::path::PathBuf::new();
+    for component in path.components() {
+        prefix.push(component);
+        if !fs::symlink_metadata(&prefix).is_ok_and(|m| !m.file_type().is_symlink()) {
+            return false;
+        }
+    }
     path.canonicalize()
         .is_ok_and(|canonical| canonical.as_os_str() == path.as_os_str())
 }

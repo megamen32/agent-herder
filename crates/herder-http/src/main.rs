@@ -30,6 +30,8 @@ use herder_http::fleet_api;
 use herder::mcp::catalog_watch::Closing;
 #[cfg(unix)]
 mod meshd_service;
+#[cfg(unix)]
+mod neighbour_tools;
 use rmcp::ServerHandler;
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
@@ -401,6 +403,8 @@ async fn serve_http<H: ServerHandler + 'static>(
     let principal = owner.principal.clone();
     let instance = owner.instance.clone();
     let peer_profiles = owner.fleet_peers.clone();
+    #[cfg(unix)]
+    let backend = Arc::new(neighbour_tools::Fleet::new(backend, (&node, &instance), sender.is_some(), &readers));
     let service = StreamableHttpService::new(
         move || Ok(backend.clone()),
         Arc::new(LocalSessionManager::default()),
@@ -412,7 +416,7 @@ async fn serve_http<H: ServerHandler + 'static>(
     );
     let home = std::env::home_dir().ok_or("owner home directory unavailable")?;
     let native = server.clone();
-    let mut peers = vec![fleet_api::Peer {
+    let mut peers = vec![Arc::new(fleet_api::Peer {
         host: node.clone(),
         instance: instance.clone(),
         harness: harness.clone(),
@@ -429,10 +433,12 @@ async fn serve_http<H: ServerHandler + 'static>(
                 result.structured_content.ok_or("fleet_invalid_response")
             })
         }),
-    }];
+    })];
     for peer in peer_profiles {
-        peers.push(fleet_api::Peer::configured(peer));
+        peers.push(Arc::new(fleet_api::Peer::configured(peer)));
     }
+    #[cfg(unix)]
+    herder::application::fleet::meshd::neighbours::start(&node);
     #[cfg(unix)]
     meshd_service::serve(server.clone(), &readers);
     let fleet = Arc::new(fleet_api::Fleet {
@@ -584,6 +590,8 @@ async fn serve_http<H: ServerHandler + 'static>(
     ownership.activate()?;
     #[cfg(unix)]
     if let Some(store) = mailbox {
+        herder::application::limit_resets::spawn(store.clone());
+        herder::application::lease_turn::spawn(store.clone());
         herder_http::mailbox::spawn_waker(store, wake_owners);
     }
     herder::qlog!("herder-http: listening on {address}");

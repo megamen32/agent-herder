@@ -331,7 +331,11 @@ fn load_reads_only_active_accounts_of_the_provider() {
 #[test]
 fn exhausted_short_window_blocks_account_across_fresh_windows() {
     let accounts = [acct("a", "active"), acct("b", "active")];
-    for (left, age, blocked) in [(0., 60_000, true), (-5., 60_000, true), (0., 900_001, false)] {
+    for (left, age, blocked) in [
+        (0., 60_000, true),
+        (-5., 60_000, true),
+        (0., 900_001, false),
+    ] {
         let snaps = [
             snap("a", "session", left, age, 1_000_000),
             snap("a", "weekly", 95., 60_000, 9_000_000),
@@ -343,10 +347,66 @@ fn exhausted_short_window_blocks_account_across_fresh_windows() {
         let short = windows.iter().find(|w| w["window"] == "session").unwrap();
         let long = windows.iter().find(|w| w["window"] == "weekly").unwrap();
         assert_eq!(short["best_backend_id"], v["accounts"][1]["backend_id"]);
-        assert_eq!(long["best_backend_id"], v["accounts"][usize::from(blocked)]["backend_id"]);
+        assert_eq!(
+            long["best_backend_id"],
+            v["accounts"][usize::from(blocked)]["backend_id"]
+        );
         assert_eq!(long["used_percent"], 27.5);
         assert_eq!(long["remaining_sum_percent"], 145.);
         assert_eq!(short["accounts"], if blocked { 2 } else { 1 });
-        assert_eq!(short["used_percent"], if blocked { (140. - left) / 2. } else { 40. });
+        assert_eq!(
+            short["used_percent"],
+            if blocked { (140. - left) / 2. } else { 40. }
+        );
+    }
+}
+
+#[test]
+fn insufficient_balance_aliases_preserve_windows_without_entering_pool() {
+    for status in ["credits_exhausted", "insufficient_balance"] {
+        let accounts = [acct("a", status), acct("b", "active")];
+        let snaps = [
+            snap("a", "session", 99., 60_000, 1_000_000),
+            snap("b", "session", 40., 60_000, 2_000_000),
+        ];
+        let result = summarize("glm", &accounts, &snaps, NOW).unwrap();
+        assert_eq!(
+            result["accounts"][0]["error_class"], "insufficient_balance",
+            "{status}"
+        );
+        assert_eq!(
+            result["accounts"][0]["windows"][0]["remaining_percent"],
+            99.0
+        );
+        assert_eq!(result["windows"][0]["accounts"], 1);
+        assert_eq!(result["windows"][0]["remaining_sum_percent"], 40.0);
+        assert_eq!(result["windows"][0]["used_percent"], 60.0);
+        assert_eq!(result["windows"][0]["reset_at"], (NOW + 2_000_000) / 1000);
+        assert_eq!(
+            result["best_backend_id"],
+            result["accounts"][1]["backend_id"]
+        );
+        assert_eq!(result["remaining_sum_percent"], 40.0);
+
+        let only = summarize("glm", &accounts[..1], &snaps[..1], NOW).unwrap();
+        assert_eq!(only["state"], "unknown");
+        assert_eq!(only["error_class"], "insufficient_balance");
+        assert!(only["windows"].as_array().unwrap().is_empty());
+        assert!(only["best_backend_id"].is_null());
+        assert_eq!(only["accounts"][0]["windows"][0]["remaining_percent"], 99.0);
+    }
+}
+
+#[test]
+fn balance_status_class_only_accepts_explicit_aliases() {
+    for (status, expected) in [
+        (Some("credits_exhausted"), true),
+        (Some("insufficient_balance"), true),
+        (Some("auth"), false),
+        (Some("exhausted"), false),
+        (Some("balance_unavailable"), false),
+        (None, false),
+    ] {
+        assert_eq!(is_insufficient_balance(status), expected);
     }
 }

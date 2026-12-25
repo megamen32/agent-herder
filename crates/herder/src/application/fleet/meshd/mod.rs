@@ -5,6 +5,11 @@ pub mod client;
 #[cfg(unix)]
 pub mod service;
 pub mod fanout;
+pub mod fit;
+#[cfg(unix)]
+mod long_call;
+#[cfg(unix)]
+pub mod neighbours;
 pub mod wire;
 
 #[cfg(test)]

@@ -1,6 +1,7 @@
 //! Control dispatch and delivery receipts for fleet sessions.
 
 use super::*;
+use crate::history;
 
 pub(super) async fn control(
     fleet: Arc<Fleet>,
@@ -12,21 +13,21 @@ pub(super) async fn control(
     if write != matches!(op, "message" | "stop" | "resume" | "set-target") {
         return Err(invalid("fleet_invalid_control"));
     }
-    if op != "details"
-        && !matches!(
-            q.get("harness").map(String::as_str),
-            Some("codex" | "opencode" | "zcode")
-        )
-    {
-        return Err((
-            StatusCode::NOT_FOUND,
-            Json(json!({"reason":"fleet_session_invalid"})),
-        ));
-    }
     let (peer, reference, session) = fleet.session(&q).await?;
     let key = input["inputId"].as_str().filter(|k| !k.is_empty());
     match op {
-        "details" | "transcript" => {
+        "transcript" => {
+            let limit = history::parse_limit(q.get("limit").map(String::as_str)).map_err(invalid)?;
+            let offset = history::parse_cursor(input["cursor"].as_str()).map_err(invalid)?;
+            let value = peer.read("session_messages", json!({"session_ref":reference})).await.map_err(invalid)?;
+            let messages = value
+                .pointer("/page/messages")
+                .and_then(Value::as_array)
+                .ok_or_else(|| invalid("fleet_invalid_history"))?;
+            let complete = value["page"]["complete"] == true;
+            Ok(Json(history::transcript_body(&session, messages, complete, limit, offset, true)))
+        }
+        "details" => {
             let mut args = json!({"session_ref":reference});
             if let Some(cursor) = input.get("cursor") {
                 args["cursor"] = cursor.clone();
@@ -82,7 +83,10 @@ pub(super) async fn control(
                     | "gptadmin_invalid_response"
                     | "gptadmin_rpc_failed"
                     | "gptadmin_response_limit"
-                    | "gptadmin_job_identity_missing",
+                    | "gptadmin_job_identity_missing"
+                    | "fleet_read_deadline"
+                    | "meshd_send_failed"
+                    | "meshd_invalid_response",
                 ) => {
                     let result = peer
                         .read(
@@ -157,7 +161,7 @@ pub(super) async fn control(
                 .or(workspace["path"].as_str())
                 .ok_or_else(|| invalid("fleet_workspace_required"))?;
             if !std::path::Path::new(cwd).is_absolute()
-                || !fleet.peers.iter().any(|p| p.host == host)
+                || !fleet.everyone().await.iter().any(|p| p.host == host)
             {
                 return Err(invalid("fleet_workspace_invalid"));
             }

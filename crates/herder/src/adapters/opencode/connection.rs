@@ -8,10 +8,13 @@ use std::{collections::HashMap, fmt, time::Duration};
 
 use reqwest::{Client, Method, StatusCode, Url};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
 
 use crate::{config::Profile, domain::address::InstanceRef};
 
-const DESCRIPTION_PATH: &str = "openapi.json";
+/// OpenCode 2.x serves its description at the first path. OpenCode 1.x answers
+/// it with the web app and serves the description at the second.
+const DESCRIPTION_PATHS: [&str; 2] = ["openapi.json", "doc"];
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -86,6 +89,48 @@ pub struct OpenCodeApiDescription {
     pub has_session_create: bool,
     pub has_event_stream: bool,
     pub has_synthetic_queue: bool,
+    /// The prompt route takes `{"prompt":{"text"},"delivery"}` (OpenCode 1.x)
+    /// instead of `{"text","delivery","metadata"}`.
+    pub nested_prompt: bool,
+}
+
+impl OpenCodeApiDescription {
+    /// The body this instance accepts for a prompt written in the 2.x shape.
+    /// OpenCode 1.x refuses unknown keys, so the metadata stays with Herder.
+    pub fn prompt_body(&self, flat: &Value) -> Value {
+        if self.nested_prompt {
+            json!({"prompt": {"text": flat["text"]}, "delivery": flat["delivery"]})
+        } else {
+            flat.clone()
+        }
+    }
+}
+
+/// Only a path without a description sends the reader to the next one; a refusal
+/// or a lost connection says nothing about where the description lives.
+fn described_elsewhere(answer: &Result<OpenCodeApiDescription, OpenCodeConnectionError>) -> bool {
+    matches!(
+        answer,
+        Err(OpenCodeConnectionError::InvalidDescription | OpenCodeConnectionError::HttpStatus(404))
+    )
+}
+
+/// Routes advertised by one OpenAPI document; `None` when it is not one.
+fn describe(document: &[u8]) -> Option<OpenCodeApiDescription> {
+    let wire: ApiDescriptionWire = serde_json::from_slice(document).ok()?;
+    let route = |path: &str, method: &str| wire.paths.get(path).and_then(|m| m.get(method));
+    let nested_prompt = route("/api/session/{sessionID}/prompt", "post")
+        .and_then(|post| post.pointer("/requestBody/content/application~1json/schema/required"))
+        .and_then(Value::as_array)
+        .is_some_and(|required| required.iter().any(|key| key == "prompt"));
+    Some(OpenCodeApiDescription {
+        has_session_list: route("/api/session", "get").is_some(),
+        has_session_create: route("/api/session", "post").is_some(),
+        has_event_stream: route("/api/event", "get").is_some(),
+        has_synthetic_queue: route("/api/session/{sessionID}/synthetic", "post").is_some(),
+        nested_prompt,
+        openapi_version: wire.openapi,
+    })
 }
 
 /// HTTP client and native identity for exactly one configured instance.
@@ -114,12 +159,12 @@ impl fmt::Debug for OpenCodeConnection {
 #[derive(Deserialize)]
 struct ApiDescriptionWire {
     openapi: String,
-    paths: HashMap<String, HashMap<String, serde_json::Value>>,
+    paths: HashMap<String, HashMap<String, Value>>,
 }
 
 impl OpenCodeConnection {
     /// Open the configured profile and verify its session and event routes.
-    /// The only network request is a read-only GET of `openapi.json`.
+    /// The only network requests are read-only GETs of the API description.
     pub async fn open(
         instance: InstanceRef,
         profile: &Profile,
@@ -184,6 +229,7 @@ impl OpenCodeConnection {
                 has_session_create: false,
                 has_event_stream: false,
                 has_synthetic_queue: false,
+                nested_prompt: false,
             },
         };
 
@@ -199,13 +245,27 @@ impl OpenCodeConnection {
 
     /// Read the current advertised routes from the same authenticated instance.
     pub async fn read_api(&self) -> Result<OpenCodeApiDescription, OpenCodeConnectionError> {
-        let description_url = self
+        let mut answer = Err(OpenCodeConnectionError::InvalidDescription);
+        for path in DESCRIPTION_PATHS {
+            answer = self.read_description(path).await;
+            if !described_elsewhere(&answer) {
+                break;
+            }
+        }
+        answer
+    }
+
+    async fn read_description(
+        &self,
+        path: &str,
+    ) -> Result<OpenCodeApiDescription, OpenCodeConnectionError> {
+        let url = self
             .endpoint
-            .join(DESCRIPTION_PATH)
+            .join(path)
             .map_err(|_| OpenCodeConnectionError::InvalidEndpoint)?;
         let mut request = self
             .client
-            .request(Method::GET, description_url)
+            .request(Method::GET, url)
             .timeout(CONNECT_TIMEOUT);
         if let Some(auth) = &self.auth {
             request = request.basic_auth(&auth.username, Some(&auth.password));
@@ -214,7 +274,7 @@ impl OpenCodeConnection {
             .send()
             .await
             .map_err(|_| OpenCodeConnectionError::Transport)?;
-        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+        if response.status() == StatusCode::UNAUTHORIZED {
             return Err(OpenCodeConnectionError::Unauthorized);
         }
         if !response.status().is_success() {
@@ -222,23 +282,11 @@ impl OpenCodeConnection {
                 response.status().as_u16(),
             ));
         }
-        let wire: ApiDescriptionWire = response
-            .json()
+        let document = response
+            .bytes()
             .await
             .map_err(|_| OpenCodeConnectionError::InvalidDescription)?;
-
-        let has_route = |path: &str, method: &str| {
-            wire.paths
-                .get(path)
-                .is_some_and(|methods| methods.contains_key(method))
-        };
-        Ok(OpenCodeApiDescription {
-            openapi_version: wire.openapi,
-            has_session_list: has_route("/api/session", "get"),
-            has_session_create: has_route("/api/session", "post"),
-            has_event_stream: has_route("/api/event", "get"),
-            has_synthetic_queue: has_route("/api/session/{sessionID}/synthetic", "post"),
-        })
+        describe(&document).ok_or(OpenCodeConnectionError::InvalidDescription)
     }
 
     pub fn instance(&self) -> &InstanceRef {
@@ -433,5 +481,53 @@ impl OpenCodeResponse {
                 request_id,
                 failure: OpenCodeRequestFailure::OutcomeUnknown,
             })
+    }
+}
+
+#[cfg(test)]
+mod description_tests {
+    use super::*;
+
+    fn document(prompt_schema: Value) -> Vec<u8> {
+        json!({"openapi":"3.1.0","paths":{
+            "/api/session":{"get":{},"post":{}},
+            "/api/session/{sessionID}/prompt":{"post":{"requestBody":{"content":{
+                "application/json":{"schema":prompt_schema}}}}}}})
+        .to_string()
+        .into_bytes()
+    }
+
+    #[test]
+    fn only_a_missing_description_is_looked_for_elsewhere() {
+        use OpenCodeConnectionError::*;
+        for (error, expected) in [
+            (InvalidDescription, true),
+            (HttpStatus(404), true),
+            (HttpStatus(500), false),
+            (Unauthorized, false),
+            (Transport, false),
+        ] {
+            assert_eq!(described_elsewhere(&Err(error.clone())), expected, "{error}");
+        }
+        assert!(!described_elsewhere(&Ok(describe(&document(json!({}))).unwrap())));
+    }
+
+    #[test]
+    fn a_web_page_is_not_a_description() {
+        assert_eq!(describe(b"<!doctype html>"), None);
+        assert_eq!(describe(b"{}"), None);
+    }
+
+    #[test]
+    fn the_prompt_body_follows_the_advertised_schema() {
+        let flat = json!({"text":"m","delivery":"queue","metadata":{"agentHerderInputId":"k"}});
+        let v2 = describe(&document(json!({"required":["text"]}))).unwrap();
+        assert!(v2.has_session_create && !v2.has_event_stream);
+        assert_eq!(v2.prompt_body(&flat), flat);
+        let v1 = describe(&document(json!({"required":["prompt"]}))).unwrap();
+        assert_eq!(
+            v1.prompt_body(&flat),
+            json!({"prompt":{"text":"m"},"delivery":"queue"})
+        );
     }
 }

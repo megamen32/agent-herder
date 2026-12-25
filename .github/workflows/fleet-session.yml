@@ -204,6 +204,7 @@ jobs:
             crates/herder-http -> ../../target-rust-core
             crates/cd-updater-core -> ../../target-rust-core
             crates/load-watch -> ../../target-rust-core
+            crates/leak-watch -> ../../target-rust-core
           shared-key: rust-core-tests
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: TypeScript for the workflow compiler tests
@@ -223,6 +224,8 @@ jobs:
           cargo test --locked --manifest-path crates/workflows-core/Cargo.toml --target-dir target-rust-core
       - name: load-watch tests, with a live measurement
         run: cargo test --locked --manifest-path crates/load-watch/Cargo.toml --target-dir target-rust-core
+      - name: leak-watch tests, against a real git repository
+        run: cargo test --locked --manifest-path crates/leak-watch/Cargo.toml --target-dir target-rust-core
       - name: herder library tests and focused integration tests
         env:
           AGENT_HERDER_TYPESCRIPT_MODULE: ${{ runner.temp }}/ts/node_modules/typescript/lib/typescript.js
@@ -277,6 +280,7 @@ jobs:
             crates/herder-http -> ../../target-rust-core
             crates/cd-updater-core -> ../../target-rust-core
             crates/load-watch -> ../../target-rust-core
+            crates/leak-watch -> ../../target-rust-core
           shared-key: rust-core-tests
           save-if: false
       - name: TypeScript for the workflow compiler tests

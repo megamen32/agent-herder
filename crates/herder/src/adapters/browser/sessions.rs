@@ -116,7 +116,7 @@ fn session(
     let mut meta =
         json!({"pendingRemoteCreation":remote.is_none(),"browserProvider":config.provider.name()});
     if let Some(route) = remote {
-        meta["sourceRoute"] = json!(format!("{}{}", config.provider.origin(), crate::adapters::chatgpt::dots::path(route)));
+        meta["sourceRoute"] = json!(format!("{}{}", config.provider.origin(), config.provider.route_path(route)));
     }
     json!({"id":id,"harness":config.provider.name(),"title":title,"cwd":config.cwd,
         "hostId":config.identity.node_id,"status":status,"needsPermission":false,

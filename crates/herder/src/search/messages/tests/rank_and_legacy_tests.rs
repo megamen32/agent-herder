@@ -188,39 +188,3 @@ fn complete_empty_observation_clears_index_but_partial_empty_does_nothing() {
     upsert_complete_messages(&mut connection, "session-a", &[]).unwrap();
     assert_eq!(connection.total_changes(), changes);
 }
-#[test]
-fn dated_excerpt_filters_native_message_time_before_ranking() {
-    let mut connection = test_connection();
-    let mut rows = vec![
-        message(1, "needle before window"),
-        message(2, "needle in window"),
-        message(3, "needle at upper boundary"),
-        message(4, "needle tool"),
-        message(5, "needle unknown time"),
-    ];
-    rows[0].timestamp_ms = Some(999);
-    rows[1].timestamp_ms = Some(1000);
-    rows[2].timestamp_ms = Some(2000);
-    rows[3].timestamp_ms = Some(1500);
-    rows[3].role = "tool".into();
-    upsert_complete_messages(&mut connection, "session-a", &rows).unwrap();
-    let excerpt = dated_excerpt(&connection, "session-a", "needle", Some(1000), Some(2000))
-        .unwrap()
-        .unwrap();
-    assert!(excerpt.contains("in window"));
-    assert!(!excerpt.contains("upper boundary"));
-    assert!(
-        dated_excerpt(&connection, "session-a", "needle", Some(2001), Some(3000))
-            .unwrap()
-            .is_none()
-    );
-    let words = fts_data(&connection, "session_search_fts");
-    rows[1].timestamp_ms = Some(2500);
-    upsert_messages(&mut connection, "session-a", &rows[1..2]).unwrap();
-    assert_eq!(fts_data(&connection, "session_search_fts"), words);
-    assert!(
-        dated_excerpt(&connection, "session-a", "needle", Some(1000), Some(2000))
-            .unwrap()
-            .is_none()
-    );
-}

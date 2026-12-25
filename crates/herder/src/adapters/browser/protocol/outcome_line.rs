@@ -17,18 +17,38 @@ pub(super) fn of(method: &str, result: &Result<Value, RpcError>) -> Option<Strin
 /// Pure: the line with the first eight characters of the chat it concerns (the caller's `sessionId`/`id`), when it names one;
 /// enough to tell which chat a flood of refusals is about, never the chat itself.
 pub(super) fn tagged(line: String, params: &Value) -> String {
-    let id = ["sessionId", "id", "session"].iter().find_map(|key| params[*key].as_str());
-    // A draft key is `draft:<uuid>` (or `draft%3A…` once encoded): the tag is the uuid's start, not the prefix.
-    match id.map(|id| id.strip_prefix("chatgpt::").unwrap_or(id)).map(|id| ["draft:", "draft%3A", "draft%3a"].iter().find_map(|prefix| id.strip_prefix(prefix)).unwrap_or(id)).filter(|id| !id.is_empty()) {
-        Some(id) => format!("{line} chat={}", id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(8).collect::<String>()),
+    match tag_of(params) {
+        Some(tag) => format!("{line} chat={tag}"),
         None => line,
     }
+}
+
+/// Pure: the eight-character tag of the chat a call concerns.
+fn tag_of(params: &Value) -> Option<String> {
+    let id = ["sessionId", "id", "session"].iter().find_map(|key| params[*key].as_str());
+    // A draft key is `draft:<uuid>` (or `draft%3A…` once encoded): the tag is the uuid's start, not the prefix.
+    id.map(|id| id.strip_prefix("chatgpt::").unwrap_or(id))
+        .map(|id| ["draft:", "draft%3A", "draft%3a"].iter().find_map(|prefix| id.strip_prefix(prefix)).unwrap_or(id))
+        .filter(|id| !id.is_empty())
+        .map(|id| id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(8).collect())
+}
+
+/// Pure: the chat the call in flight concerns, for a refusal line (`held_chat=…`); empty when the call names none (a create).
+pub(super) fn held_chat(params: &Value) -> String {
+    tag_of(params).map(|tag| format!(" held_chat={tag}")).unwrap_or_default()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_refusal_names_the_chat_the_call_in_flight_holds() {
+        assert_eq!(held_chat(&json!({"id": "chatgpt::6b2dceaf-52c8-83ea"})), " held_chat=6b2dceaf");
+        assert_eq!(held_chat(&json!({"sessionId": "draft%3Ac50e5ece-d0b5"})), " held_chat=c50e5ece");
+        assert_eq!(held_chat(&json!({"title": "x"})), "");
+    }
 
     #[test]
     fn a_line_names_the_chat_by_its_first_eight_characters_only() {

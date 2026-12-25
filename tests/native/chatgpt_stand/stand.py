@@ -27,11 +27,11 @@ def private_dir(path):
 class World:
     """The world process and its journal (world.jsonl: sends, page events, bridge calls)."""
 
-    def __init__(self, root):
+    def __init__(self, root, site="chatgpt"):
         self.dir = private_dir(root / "world")
         self.log = open(root / "world.err", "w")
         self.process = subprocess.Popen([shutil.which("node"), str(HERE / "world.mjs"), str(self.dir)],
-                                        env={**os.environ, "BROWSER_ID": BROWSER_ID},
+                                        env={**os.environ, "BROWSER_ID": BROWSER_ID, "SITE": site},
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log, text=True)
         self.ready = json.loads(self.process.stdout.readline())
 
@@ -75,8 +75,8 @@ def bridge_config(root, world):
     return config
 
 
-def owner_profiles(bins, home, world, config, env, opencode_url=None):
-    """Profiles of one owner database: the ChatGPT account, and OpenCode when its URL is given."""
+def owner_profiles(bins, home, world, config, env, opencode_url=None, harness="chatgpt", instance=CHATGPT):
+    """Profiles of one owner database: the browser account, and OpenCode when its URL is given."""
     protected = private_dir(home / "herder-owner-home")
     seed = json.loads(subprocess.check_output([str(bins["ahap-owner-bootstrap"]), str(protected)], env=env, text=True))
     if "database" not in seed:
@@ -84,7 +84,7 @@ def owner_profiles(bins, home, world, config, env, opencode_url=None):
     base = {key: seed[key] for key in ("database", "gate", "generation")}
     common = {"principal": "stand-owner", "node": "stand", "executable": str(bins["herder_native_stdio"]),
               "cwd": str(home), "code_home": str(home)}
-    owners = {"chatgpt": {"kind": "chatgpt", "instance": CHATGPT, "ahap_env": {
+    owners = {harness: {"kind": harness, "instance": instance, "ahap_env": {
         "AHAP_BROWSER_TRANSPORT": "bezbrowser", "AHAP_BROWSER_ACCOUNT_SCOPE": world.ready["scope"],
         "AHAP_BEZBROWSER_CONFIG": str(config)}}}
     if opencode_url:

@@ -4,7 +4,7 @@ use herder::{
     application::{
         fleet::meshd::{
             fanout::{self, Route},
-            service, wire,
+            fit, service, wire,
         },
         scoped_stop::mcp_task_server::ScopedTaskServer,
     },
@@ -64,7 +64,7 @@ fn compose(owners: Vec<Owner>, primary: service::Dispatch) -> service::Dispatch 
                         );
                         let tool = &tool;
                         async move {
-                            let reply = listing(&owner.call, tool, args).await;
+                            let reply = listing(&owner.call, tool, args).await.map(|reply| fanout::named(reply, &owner.instance, &owner.node));
                             (owner.instance.as_str(), position, reply)
                         }
                     }))
@@ -87,7 +87,9 @@ fn compose(owners: Vec<Owner>, primary: service::Dispatch) -> service::Dispatch 
                 _ => None,
             };
             let call = index.map(|i| &owners[i].call).unwrap_or(&primary);
-            call(tool, args).await
+            let history = tool == "session_messages";
+            let value = call(tool, args).await?;
+            Ok(if history { fit::messages(value) } else { value })
         })
     })
 }

@@ -1,0 +1,43 @@
+name: Main compiles
+
+# Two PRs can each be green and break main together. The full run on main waits in a queue and skips
+# commits, so this one only compiles, right after the merge. A newer merge replaces an unfinished run.
+# scripts/main_compiles_mail.py on server-100 tells the author of the merge.
+on:
+  push:
+    branches: [main]
+    paths: ['crates/**', '.github/workflows/main-compiles.yml']
+
+concurrency:
+  group: main-compiles
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: cargo check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      # Same profile and target directory as rust-core-tests, so its cache fits here.
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target-rust-core
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            crates/herder -> ../../target-rust-core
+            crates/herder-http -> ../../target-rust-core
+            crates/cd-updater-core -> ../../target-rust-core
+            crates/load-watch -> ../../target-rust-core
+            crates/leak-watch -> ../../target-rust-core
+          shared-key: rust-core-tests
+          save-if: false
+      - run: cargo check --locked --manifest-path crates/herder/Cargo.toml --all-targets
+      - run: cargo check --locked --manifest-path crates/herder-http/Cargo.toml --all-targets

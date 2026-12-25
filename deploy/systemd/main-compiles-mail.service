@@ -1,0 +1,10 @@
+[Unit]
+Description=Tell the agents mail when main of agent-herder stops compiling
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/.local/lib/main-compiles-mail/main_compiles_mail.py
+TimeoutStartSec=150
+Nice=10
+IOWeight=20
+MemoryMax=512M

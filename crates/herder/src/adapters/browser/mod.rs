@@ -96,6 +96,16 @@ impl Provider {
         }
     }
 
+    /// The bridge gets an event of the page when a turn is over: the tab's lease is held until then (`page::hold`). The
+    /// others are asked, so a hold would only keep their tab until its limit.
+    fn reports_turn_end(self) -> bool {
+        matches!(self, Self::ChatGpt)
+    }
+
+    fn supports_attachments(self) -> bool {
+        !matches!(self, Self::DeepSeek)
+    }
+
     fn requires_attachment_caption(self) -> bool {
         matches!(self, Self::Zai)
     }

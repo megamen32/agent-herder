@@ -8,6 +8,7 @@ mod actions;
 mod attachments;
 mod chats;
 mod listing;
+mod neighbour_rows;
 #[cfg(test)]
 mod listing_integration;
 pub use listing::Source;

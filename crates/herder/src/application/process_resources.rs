@@ -121,6 +121,11 @@ impl ApplicationPort for ProcessResourceApplication {
                     let mut answer = lease_queue::apply(&dir, &resource.0, op, now.as_secs());
                     if acquiring {
                         answer = lease_announce::announce(self.channels.clone(), &resource.0, answer);
+                        let caller = lease_announce::Caller {
+                            session: identity.declared_session().map(str::to_owned),
+                            mark: identity.caller_mark().map(str::to_owned),
+                        };
+                        answer = lease_announce::promise(self.channels.clone(), answer, caller);
                     }
                     CallToolResult::structured(answer)
                 });

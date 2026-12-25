@@ -25,6 +25,7 @@ Herder (BezHarness, репозиторий `agent-herder`) видит сесси
 | Остановка | Стоп от человека держится, автоматика его не обходит | [stop-and-permissions](system/stop-and-permissions.md) |
 | Несколько машин | Один центральный herder, сессии живут на своих машинах | [fleet-routing](system/fleet-routing.md) |
 | Нагрузка | Отдельная программа `loadwatch` показывает, кто грузит машину | [load-watch](load-watch.md) |
+| Утечки ключей | Отдельная программа `leakwatch` проверяет каждый пуш на GitHub: нет ли в нём ваших ключей | [leak-watch](leak-watch.md) |
 
 **Какие агенты подключаются.** В коде есть адаптеры Codex, OpenCode, Claude (включая сессии claude.ai), ZCode, ChatGPT и Z.ai через браузер, Hermes, Qoder, MiniMax Code. Новый подключается отдельным процессом по [протоколу AHAP](external-adapter-protocol.md). Что подключено на конкретной установке и что умеет каждый, отвечает `discover_instances`.
 
@@ -33,7 +34,7 @@ Herder (BezHarness, репозиторий `agent-herder`) видит сесси
 | Группа | Инструменты |
 | --- | --- |
 | Что есть вокруг | `discover_nodes`, `discover_instances`, `discover_models`, `discover_projects`, `discover_model_quotas`, `extension_list` (подключённые MCP и скиллы), `extension_set` (подключить или отключить их), `account_list` |
-| Найти и прочитать сессию | `session_list`, `session_inventory`, `session_status`, `session_messages`, `session_last_assistant`, `session_attachment`, `session_context`, `session_resolve`, `session_export`, `search_sessions` (по названию), `search_transcripts` (по тексту; с `session_ref` внутри одной сессии) |
+| Найти и прочитать сессию | `session_list`, `session_inventory`, `session_status`, `session_messages`, `session_last_assistant`, `session_attachment`, `session_context`, `session_resolve`, `session_export`, `search_sessions` (по названию), `search_transcripts` (по тексту; с `session_ref` внутри одной сессии; с `from`/`to` — кто и что делал в эти часы) |
 | Создать и вести сессию | `session_create`, `session_create_cloud`, `session_register`, `session_set_settings`, `session_set_workspace`, `session_stop`, `session_resume`, `session_archive`, `session_unarchive` |
 | Написать | `deliver_message`, `deliver_receipt` |
 | Дождаться | `wait_register` (разбудить потом), `wait_await` (ждать сейчас) |

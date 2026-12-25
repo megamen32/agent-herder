@@ -14,6 +14,11 @@ pub const MAX_CORRECTIONS: usize = 20;
 pub const MAX_SAME_RESULTS: usize = 3;
 /// Done or blocked claims of the executor the leader returns before the run pauses and asks.
 pub const MAX_RETURNED_CLAIMS: usize = 5;
+/// Minutes the run waits for a tool that is down before the executor tries again, wait after wait: two hours in all.
+/// Then the run pauses and asks.
+pub const OUTAGE_WAITS_MIN: [u64; 6] = [2, 5, 10, 20, 30, 60];
+/// What a run that waits for a tool says about itself.
+pub const OUTAGE: &str = "инструмент временно не отвечает, автопилот продолжит сам";
 /// The stop reason of a run the owner ended with a message in the session.
 pub const OWNER_STOP: &str = "остановлено владельцем";
 /// The stop reason of a run whose task goes on in a new chat.
@@ -32,6 +37,14 @@ pub struct Correction {
     pub result_id: String,
     pub text: String,
     pub confirmed: bool,
+}
+
+/// The correction a run sends by itself when its wait for a tool is over.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Resume {
+    pub at: u64,
+    pub result_id: String,
+    pub text: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -53,6 +66,12 @@ pub struct State {
     /// The leader has named a stop by the owner that no message of the owner backs, for the current result.
     #[serde(default)]
     pub owner_stop_refused: bool,
+    /// Waits for a tool in a row.
+    #[serde(default)]
+    pub outage_waits: usize,
+    /// Set while the pause is a wait for a tool.
+    #[serde(default)]
+    pub resume: Option<Resume>,
     pub last_progress_at: u64,
     pub pause_started_at: Option<u64>,
     pub pause_deadline: Option<u64>,
@@ -61,7 +80,7 @@ pub struct State {
 impl State {
     pub fn new(run_key: String, at: u64) -> Self {
         Self { run_key, phase: Phase::Waiting, corrections: Vec::new(), results: Vec::new(),
-            correction_count: 0, repeats: 0, series_from: 0, returned_claims: 0, owner_stop_refused: false, last_progress_at: at, pause_started_at: None, pause_deadline: None }
+            correction_count: 0, repeats: 0, series_from: 0, returned_claims: 0, owner_stop_refused: false, outage_waits: 0, resume: None, last_progress_at: at, pause_started_at: None, pause_deadline: None }
     }
 }
 
@@ -79,6 +98,8 @@ pub enum Event {
     TimedOut,
     LeaderTimedOut,
     PauseExpired { at: u64 },
+    /// A minute has passed; a wait for a tool may be over.
+    Tick { at: u64 },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -114,7 +135,33 @@ fn stop(mut state: State, reason: &str) -> (State, Action) {
     state.phase = Phase::Stopped { reason: reason.clone() };
     state.pause_started_at = None;
     state.pause_deadline = None;
+    state.resume = None;
     (state, Action::Stop { reason })
+}
+
+/// Sends the leader's text to the executor, unless too many went in a row.
+fn correct(mut state: State, result_id: String, text: String, at: u64) -> (State, Action) {
+    if state.correction_count >= MAX_CORRECTIONS {
+        return pause(state, format!("{MAX_CORRECTIONS} продолжений подряд, цель не достигнута; напишите в сессию, что делать дальше"), at);
+    }
+    let delivery_key = delivery_key(&state.run_key, &result_id);
+    state.corrections.push(Correction { result_id, text: text.clone(), confirmed: false });
+    state.phase = Phase::Waiting;
+    (state, Action::SendCorrection { text, delivery_key })
+}
+
+/// Holds the run until the tool may be back. Nobody is told: the run goes on by itself.
+fn hold(state: State, result_id: String, text: String, at: u64) -> (State, Action) {
+    let Some(minutes) = OUTAGE_WAITS_MIN.get(state.outage_waits) else {
+        return pause(state, format!("инструмент не отвечает после {} ожиданий подряд; последнее: {text}", OUTAGE_WAITS_MIN.len()), at);
+    };
+    let (mut state, _) = pause(state, OUTAGE.into(), at);
+    state.outage_waits += 1;
+    // The answers of an outage look alike: they do not count as results that change nothing.
+    state.repeats = 0;
+    state.series_from = state.results.len();
+    state.resume = Some(Resume { at: at.saturating_add(minutes * 60), result_id, text });
+    (state, Action::Noop)
 }
 
 fn pause(mut state: State, reason: String, at: u64) -> (State, Action) {
@@ -140,6 +187,8 @@ pub fn advance(mut state: State, event: Event) -> (State, Action) {
                 state.last_progress_at = state.last_progress_at.saturating_add(at.saturating_sub(started.max(state.last_progress_at)));
             }
             state.pause_deadline = None;
+            state.resume = None;
+            state.outage_waits = 0;
             state.correction_count = 0;
             state.repeats = 0;
             state.returned_claims = 0;
@@ -173,18 +222,14 @@ pub fn advance(mut state: State, event: Event) -> (State, Action) {
                 Verdict::Blocked(reason) => {
                     return pause(state, reason, at);
                 }
+                Verdict::Wait(text) => return hold(state, result_id, text, at),
                 Verdict::Continue(text) => {
-                    if state.correction_count >= MAX_CORRECTIONS {
-                        return pause(state, format!("{MAX_CORRECTIONS} продолжений подряд, цель не достигнута; напишите в сессию, что делать дальше"), at);
-                    }
+                    state.outage_waits = 0;
                     if claimed && state.returned_claims >= MAX_RETURNED_CLAIMS {
                         return pause(state, format!("исполнитель {MAX_RETURNED_CLAIMS} раз заявил, что закончил, и каждый раз не всё сделано; последнее: {text}"), at);
                     }
                     state.returned_claims += usize::from(claimed);
-                    let key = delivery_key(&state.run_key, &result_id);
-                    state.corrections.push(Correction { result_id, text: text.clone(), confirmed: false });
-                    state.phase = Phase::Waiting;
-                    return (state, Action::SendCorrection { text, delivery_key: key });
+                    return correct(state, result_id, text, at);
                 }
             }
         }
@@ -202,6 +247,14 @@ pub fn advance(mut state: State, event: Event) -> (State, Action) {
                 c.confirmed = true;
                 state.correction_count += 1;
                 state.last_progress_at = at;
+            }
+        }
+        Event::Tick { at } if state.resume.as_ref().is_some_and(|resume| at >= resume.at) => {
+            if let Some(resume) = state.resume.take() {
+                state.pause_started_at = None;
+                state.pause_deadline = None;
+                state.last_progress_at = at;
+                return correct(state, resume.result_id, resume.text, at);
             }
         }
         Event::TurnFailed => return stop(state, "turn failed"),

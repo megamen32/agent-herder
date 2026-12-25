@@ -252,7 +252,6 @@ fn assert_failure(output: Output, reason: &str) {
         String::from_utf8_lossy(&output.stderr)
     );
 }
-
 #[test]
 fn invalid_owner_or_registered_session_denied_before_source_body() {
     for (field, reason) in [
@@ -301,7 +300,6 @@ fn exact_native_metadata_path_must_match_manifest_before_rollout_open() {
     fs::write(&f.source, b"not a transcript").unwrap();
     assert_failure(f.cli().output().unwrap(), "RAG source identity mismatch");
 }
-
 #[test]
 fn absent_scope_disabled_optin_and_deny_root_block_loading() {
     let f = Fixture::new("codex");
@@ -311,7 +309,10 @@ fn absent_scope_disabled_optin_and_deny_root_block_loading() {
     assert_failure(f.cli().output().unwrap(), "indexing paused");
     let f = Fixture::new("codex");
     let mut m = f.manifest();
-    m["denied_roots"] = json!([f.project]);
+    let absent = f.project.join("absent");
+    m["denied_roots"] = json!([absent]);
+    m["allowed"][0]["project"] = json!(absent.join("nested"));
+
     f.write_scope(&m);
     assert_failure(f.cli().output().unwrap(), "RAG scope denied");
 }
@@ -355,6 +356,11 @@ fn respond(stream: &mut TcpStream, status: &str, body: Value) {
 enum ReplyCase {
     Completed,
     Unknown,
+    MissingAckStatus,
+    Accepted202,
+    Partial206,
+    MissingCountStatus,
+    PartialCount,
     WrongCount,
     WrongModel,
     MissingIndex,
@@ -392,7 +398,7 @@ fn run(harness: &str, case: ReplyCase) {
             body,
             json!({"vectors":{"size":DIMENSIONS,"distance":"Cosine"}})
         );
-        respond(&mut stream, "200 OK", json!({"result":true}));
+        respond(&mut stream, "200 OK", json!({"status":"ok","result":true}));
         drop(stream);
         let mut stream = qdrant.accept().unwrap().0;
         let (line, body) = request(&mut stream);
@@ -401,7 +407,11 @@ fn run(harness: &str, case: ReplyCase) {
             format!("POST /collections/{COLLECTION}/points/count HTTP/1.1")
         );
         assert_eq!(body["exact"], true);
-        respond(&mut stream, "200 OK", json!({"result":{"count":0}}));
+        respond(
+            &mut stream,
+            "200 OK",
+            json!({"status":"ok","result":{"count":0}}),
+        );
         drop(stream);
         let mut stream = qdrant.accept().unwrap().0;
         let (line, body) = request(&mut stream);
@@ -420,12 +430,26 @@ fn run(harness: &str, case: ReplyCase) {
         }
         respond(
             &mut stream,
-            "200 OK",
-            json!({"result":{"status":if matches!(case,ReplyCase::Unknown){"acknowledged"}else{"completed"}}}),
+            match case {
+                ReplyCase::Accepted202 => "202 Accepted",
+                ReplyCase::Partial206 => "206 Partial Content",
+                _ => "200 OK",
+            },
+            if matches!(case, ReplyCase::MissingAckStatus) {
+                json!({"result":{"status":"completed"}})
+            } else {
+                json!({"status":"ok","result":{"status":if matches!(case,ReplyCase::Unknown){"acknowledged"}else{"completed"}}})
+            },
         );
         drop(stream);
-        if matches!(case, ReplyCase::Completed | ReplyCase::WrongCount) {
-            let rounds = if matches!(case, ReplyCase::WrongCount) {
+        if matches!(
+            case,
+            ReplyCase::Completed
+                | ReplyCase::WrongCount
+                | ReplyCase::MissingCountStatus
+                | ReplyCase::PartialCount
+        ) {
+            let rounds = if !matches!(case, ReplyCase::Completed) {
                 1
             } else {
                 2
@@ -444,8 +468,16 @@ fn run(harness: &str, case: ReplyCase) {
                 );
                 respond(
                     &mut stream,
-                    "200 OK",
-                    json!({"result":{"count":if matches!(case,ReplyCase::WrongCount){0}else{1}}}),
+                    if matches!(case, ReplyCase::PartialCount) {
+                        "206 Partial Content"
+                    } else {
+                        "200 OK"
+                    },
+                    if matches!(case, ReplyCase::MissingCountStatus) {
+                        json!({"result":{"count":1}})
+                    } else {
+                        json!({"status":"ok","result":{"count":if matches!(case,ReplyCase::WrongCount){0}else{1}}})
+                    },
                 );
             }
         }
@@ -498,8 +530,13 @@ fn run(harness: &str, case: ReplyCase) {
                 json!({"harness":harness,"session_id":NATIVE,"indexed":1})
             );
         }
-        ReplyCase::Unknown => assert_failure(output, "upsert outcome unknown"),
-        ReplyCase::WrongCount => assert_failure(output, "reconciliation required"),
+        ReplyCase::Unknown
+        | ReplyCase::MissingAckStatus
+        | ReplyCase::Accepted202
+        | ReplyCase::Partial206 => assert_failure(output, "upsert outcome unknown"),
+        ReplyCase::WrongCount | ReplyCase::MissingCountStatus | ReplyCase::PartialCount => {
+            assert_failure(output, "reconciliation required")
+        }
         ReplyCase::ChangedSource => assert_failure(output, "RAG source changed during read"),
         _ => assert_failure(output, "embeddings unavailable"),
     }
@@ -511,7 +548,14 @@ fn run(harness: &str, case: ReplyCase) {
     assert!(!f.home.join("legacy.json.qwen1024-v1").exists());
     if matches!(
         case,
-        ReplyCase::Completed | ReplyCase::Unknown | ReplyCase::WrongCount
+        ReplyCase::Completed
+            | ReplyCase::Unknown
+            | ReplyCase::WrongCount
+            | ReplyCase::MissingAckStatus
+            | ReplyCase::Accepted202
+            | ReplyCase::Partial206
+            | ReplyCase::MissingCountStatus
+            | ReplyCase::PartialCount
     ) {
         assert_failure(f.cli().output().unwrap(), "reconciliation required");
     }
@@ -534,13 +578,23 @@ fn wrong_model_and_missing_index_never_mutate() {
     run("codex", ReplyCase::MissingIndex);
     run("codex", ReplyCase::MissingModel);
 }
-
 #[test]
 fn incomplete_count_after_acknowledgment_is_not_replayed() {
     run("codex", ReplyCase::WrongCount);
 }
-
 #[test]
 fn rollout_changed_after_embedding_never_mutates() {
     run("codex", ReplyCase::ChangedSource);
+}
+#[test]
+fn ambiguous_http_acknowledgment_and_count_never_replay() {
+    for case in [
+        ReplyCase::MissingAckStatus,
+        ReplyCase::Accepted202,
+        ReplyCase::Partial206,
+        ReplyCase::MissingCountStatus,
+        ReplyCase::PartialCount,
+    ] {
+        run("codex", case);
+    }
 }

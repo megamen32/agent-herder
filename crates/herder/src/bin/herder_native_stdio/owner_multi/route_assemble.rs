@@ -189,8 +189,14 @@ pub(super) fn finish_listing(
     }
     value[field] = json!(rows);
     if indexed {
-        let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(12) as usize;
+        let dated = ["from", "to"].iter().any(|key| args.get(*key).is_some_and(|value| !value.is_null()));
+        let asked = args.get("limit").and_then(Value::as_u64).map(|limit| limit as usize);
+        let query = if dated { args.get("query").and_then(Value::as_str).unwrap_or("") } else { "undated" };
+        let limit = herder::search::history::result_limit(query, asked).unwrap_or(12);
         let all = value["results"].as_array().unwrap();
+        // Where a list of sessions was cut: here, or already by one of the owners.
+        let mut next_starts: Vec<_> =
+            sources.iter().filter_map(|s| s["result"]["continue_from"].as_str().map(str::to_owned)).collect();
         let mut results = Vec::new();
         for source in ["exact", "semantic"] {
             let mut stage: Vec<_> = all
@@ -203,12 +209,18 @@ pub(super) fn finish_listing(
                     .as_f64()
                     .partial_cmp(&a["score"].as_f64())
                     .unwrap_or(std::cmp::Ordering::Equal)
+                    // Sessions of a span have no score: they stand in the order they began to work.
+                    .then_with(|| a["first_at"].as_str().cmp(&b["first_at"].as_str()))
             });
             if stage.len() > limit {
                 has_more = true;
                 complete = false;
+                next_starts.extend(stage[limit]["first_at"].as_str().map(str::to_owned));
             }
             results.extend(stage.into_iter().take(limit));
+        }
+        if let Some(next) = next_starts.into_iter().min() {
+            value["continue_from"] = json!(next);
         }
         value["mode"] = args.get("mode").cloned().unwrap_or(json!("hybrid"));
         if value["mode"] != "exact" {
@@ -221,9 +233,11 @@ pub(super) fn finish_listing(
                 "available"
             });
         }
+        // The rows of a span quote several messages each; a second copy of them would only be longer.
         value["hits"] = json!(
             results
                 .iter()
+                .filter(|_| !dated)
                 .map(|r| json!({"session_ref":r["session_ref"],"excerpt":r["excerpt"]}))
                 .collect::<Vec<_>>()
         );

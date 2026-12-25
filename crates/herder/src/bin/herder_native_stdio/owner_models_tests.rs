@@ -137,3 +137,25 @@ async fn an_unreadable_catalog_is_reported_with_its_reason() {
         "{value}"
     );
 }
+
+#[tokio::test]
+async fn owner_zcode_discovery_warns_when_native_profile_cannot_be_read() {
+    let (_, mut policy, root) = fixture();
+    policy.harness = "zcode".into();
+    policy.instance.instance_id = "zcode-local".into();
+    let config = root.join("config.json");
+    std::fs::write(&config, br#"{"model":{"main":"stale/model$high"}}"#).unwrap();
+    // An isolated profile without a registered native server never tries another one.
+    let reader = Reader::new(Source::Zcode(config, None, None));
+    let value = discover(&reader, &policy).await;
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(value["instance_ref"], "zcode-local");
+    assert_eq!(value["source"], "config");
+    assert_eq!(value["models"], json!(["stale/model$high"]));
+    assert!(
+        value["warning"]
+            .as_str()
+            .unwrap()
+            .contains("Native ZCode profile unavailable")
+    );
+}

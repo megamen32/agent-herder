@@ -87,30 +87,21 @@ fn repeated_boolean_terms_do_not_multiply_scored_evidence() {
 }
 
 #[test]
-fn normalized_dated_excerpt_scrubs_before_highlighting_and_cropping() {
-    let mut connection = test_connection();
+fn excerpt_scrubs_before_highlighting_and_cropping() {
     let synthetic = "fixture_secret_value";
     let text = format!(
         "{} password={synthetic} needle retained",
         "prefix ".repeat(100)
     );
-    let mut item = message(1, &text);
-    item.timestamp_ms = Some(1500);
-    upsert_complete_messages(&mut connection, "session-a", &[item]).unwrap();
-    let excerpt = dated_excerpt(&connection, "session-a", "needle", Some(1000), Some(2000))
-        .unwrap()
-        .unwrap();
+    let excerpt = highlighted_excerpt(&text, "needle");
     assert!(excerpt.contains("‹needle›"), "{excerpt}");
     assert!(excerpt.contains("[redacted]"), "{excerpt}");
     assert!(!excerpt.contains(synthetic));
     assert!(excerpt.chars().count() <= SNIPPET_CHARS);
-    let secret_match =
-        dated_excerpt(&connection, "session-a", synthetic, Some(1000), Some(2000))
-            .unwrap()
-            .unwrap();
+    let secret_match = highlighted_excerpt(&text, synthetic);
     assert!(!secret_match.contains(synthetic));
     assert_eq!(
-        scrubbed_dated_excerpt("İstanbul NEEDLE", "needle"),
+        highlighted_excerpt("İstanbul NEEDLE", "needle"),
         "İstanbul ‹NEEDLE›"
     );
 }

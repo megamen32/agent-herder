@@ -40,10 +40,19 @@ pub(in crate::adapters::browser) fn touch(browser: &str, tab: u64) {
     }
 }
 
+/// What a tab this process never touched is counted older than the process: its real last use is unknown, and a runner that is
+/// replaced every twenty minutes (live 25.12: rollouts at 04:55 and 05:17, 23 and 21 tabs open after 20 minutes) would otherwise
+/// restart the idle clock of every tab of its predecessor and close none. The close itself looks at the page first and keeps
+/// a running turn, typed text and a lease, so a guess that is too early costs a reopened tab, never a lost answer.
+pub(super) const FORMER_PROCESS: Duration = Duration::from_secs(3 * 60);
+
 /// Pure: for how long a tab went unused. A tab this process never touched (left by a former process) is as old as the
-/// process, so nothing is closed in the first minutes of a run.
+/// process plus [`FORMER_PROCESS`], so nothing is closed in the first two minutes of a run and the sweep reaches such tabs after.
 pub(super) fn unused_for(last: Option<Instant>, process_start: Instant, now: Instant) -> Duration {
-    now.saturating_duration_since(last.unwrap_or(process_start))
+    match last {
+        Some(at) => now.saturating_duration_since(at),
+        None => now.saturating_duration_since(process_start) + FORMER_PROCESS,
+    }
 }
 
 pub(super) fn idle_for(browser: &str, tab: u64) -> Duration {
@@ -163,7 +172,9 @@ mod tests {
         assert_eq!(pick(&[unread], &|_| 6 * MIN, IDLE, 9), vec![20], "the page probe of the close keeps a running turn");
         let start = Instant::now();
         let now = start + 2 * MIN;
-        assert_eq!(unused_for(None, start, now), 2 * MIN, "unknown tab: as old as the process");
+        assert_eq!(unused_for(None, start, now), 5 * MIN, "unknown tab: as old as the process and the former one's last minutes");
+        assert!(unused_for(None, start, start + MIN) < IDLE, "nothing of a former process is closed in the first two minutes");
+        assert!(unused_for(None, start, start + 2 * MIN) >= IDLE, "and the sweep reaches it after");
         assert_eq!(unused_for(Some(start + MIN), start, now), MIN);
     }
 }

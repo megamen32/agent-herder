@@ -449,7 +449,8 @@ async fn read_uncached() -> Value {
     let openrouter = super::omniroute_credits::merge(openrouter, or_live);
     // `providers` keeps its published three-plan contract; the account-pool
     // facts and the dollar-balance provider are sibling fields.
-    json!({"checkedAt":chrono::DateTime::from_timestamp_millis(now).map(|t|t.to_rfc3339()),"providers":[glm,minimax,codex],"opencodex":opencodex,"openrouter":openrouter})
+    json!({"checkedAt":chrono::DateTime::from_timestamp_millis(now).map(|t|t.to_rfc3339()),"providers":[glm,minimax,codex],"opencodex":opencodex,"openrouter":openrouter,
+        "limit_resets":crate::application::limit_resets::reading()})
 }
 #[cfg(test)]
 mod tests {

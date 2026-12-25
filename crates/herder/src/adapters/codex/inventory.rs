@@ -13,7 +13,7 @@ use std::{
     time::Duration,
 };
 
-pub(super) fn open_state(home: &Path) -> Result<Connection, String> {
+pub(crate) fn open_state(home: &Path) -> Result<Connection, String> {
     let mut newest: Option<(u32, PathBuf)> = None;
     for entry in fs::read_dir(home).map_err(|_| "inventory_store_unavailable")? {
         let entry = entry.map_err(|_| "inventory_store_unavailable")?;

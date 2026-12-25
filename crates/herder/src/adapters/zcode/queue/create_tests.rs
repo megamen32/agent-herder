@@ -145,11 +145,9 @@ fn not_submitted_carries_the_proof_fields_on_the_precondition_fault() {
 }
 
 #[test]
-fn before_send_refuses_full_drafts_and_a_pending_send_only() {
-    assert_eq!(before_send(0, false), None);
-    assert_eq!(before_send(31, false), None);
-    assert!(before_send(32, false).is_some_and(|r| r.contains("черновиков")));
-    assert!(before_send(0, true).is_some_and(|r| r.contains("исхода")));
+fn before_send_refuses_a_pending_send_only() {
+    assert_eq!(before_send(false), None);
+    assert!(before_send(true).is_some_and(|r| r.contains("исхода")));
 }
 
 #[test]
@@ -183,4 +181,14 @@ fn settlement_binds_only_a_recorded_created_send() {
         matches!(&refused, Settlement::Absent(r) if r.contains("/w") && r.contains("nope")),
         "{refused:?}"
     );
+}
+
+#[test]
+fn the_oldest_drafts_give_their_place_to_a_new_one() {
+    for (count, expected) in [(0, vec![]), (31, vec![]), (32, vec!["s00"]), (33, vec!["s00", "s01"])] {
+        let drafts: Vec<_> = (0..count).rev().map(|n| (format!("s{n:02}"), n)).collect();
+        assert_eq!(oldest(drafts.iter().map(|(id, age)| (id.as_str(), *age))), expected, "{count}");
+    }
+    let same_age = (0..32).map(|n| format!("s{n:02}")).collect::<Vec<_>>();
+    assert_eq!(oldest(same_age.iter().rev().map(|id| (id.as_str(), 5))), ["s00"], "the id breaks a tie");
 }

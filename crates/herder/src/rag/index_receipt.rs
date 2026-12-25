@@ -8,9 +8,16 @@ use std::{
     path::Path,
 };
 
-pub(super) fn completed_response(body: &Value) -> bool {
-    body["result"]["status"] == "completed"
-        && body.get("status").is_none_or(|status| status == "ok")
+pub(super) fn write_status(status: u16) -> bool {
+    matches!(status, 200 | 201)
+}
+pub(super) fn completed_response(status: u16, body: &Value) -> bool {
+    write_status(status) && body["status"] == "ok" && body["result"]["status"] == "completed"
+}
+pub(super) fn count_response(status: u16, body: &Value, expected: usize) -> bool {
+    status == 200
+        && body["status"] == "ok"
+        && body["result"]["count"].as_u64() == Some(expected as u64)
 }
 
 pub(super) struct Attempt {
@@ -84,14 +91,29 @@ mod tests {
         for invalid in [
             json!({}),
             json!({"result":{"status":"acknowledged"}}),
+            json!({"result":{"status":"completed"}}),
             json!({"status":"error","result":{"status":"completed"}}),
             json!({"status":null,"result":{"status":"completed"}}),
         ] {
-            assert!(!completed_response(&invalid));
+            assert!(!completed_response(200, &invalid));
         }
         assert!(completed_response(
+            200,
             &json!({"status":"ok","result":{"status":"completed"}})
         ));
+    }
+    #[test]
+    fn partial_or_implicit_http_receipts_are_rejected() {
+        let completed = json!({"status":"ok","result":{"status":"completed"}});
+        let count = json!({"status":"ok","result":{"count":3}});
+        for status in [202, 206] {
+            assert!(!completed_response(status, &completed));
+            assert!(!count_response(status, &count, 3));
+        }
+        assert!(completed_response(201, &completed));
+        assert!(count_response(200, &count, 3));
+        assert!(!count_response(200, &json!({"result":{"count":3}}), 3));
+        assert!(!count_response(200, &count, 2));
     }
     #[test]
     fn unknown_and_completed_attempts_block_replay_and_replacement() {

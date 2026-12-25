@@ -1,15 +1,15 @@
 //! Reuse the protected launcher and current scoped owner registry, without a
 //! native session or new grant. No manifests can manufacture owner membership.
-use super::{Record, paths};
+use super::{Record, excluded, paths};
 use crate::{
     adapters::profiles::profile,
     application::{scoped_stop::registration, target::SessionRegistry},
     domain::address::{InstanceRef, NodeRef},
     local_owner::scoped_profile,
 };
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-pub(super) fn verify(record: &Record) -> Result<String, &'static str> {
+pub(super) fn verify(record: &Record, denied: &[PathBuf]) -> Result<String, &'static str> {
     // Reuse the same protected, canonical path boundary for both grants and profile.
     let _profile = paths::private_manifest(&record.owner_profile)?;
     let opened = scoped_profile::open_owner(&record.owner_profile)
@@ -54,6 +54,9 @@ pub(super) fn verify(record: &Record) -> Result<String, &'static str> {
             .get("CODEX_HOME")
             .map(Path::new)
             .unwrap_or(&owner.code_home);
+        if excluded(denied, home, &record.project) {
+            return Err("RAG scope denied");
+        }
         paths::canonical_dir(home)?;
         let (file, cwd) = crate::adapters::codex::inventory::exact_rollout_metadata(
             home,
@@ -63,6 +66,9 @@ pub(super) fn verify(record: &Record) -> Result<String, &'static str> {
             return Err("RAG source identity mismatch");
         }
     } else if let Some((_, relative)) = caps.sqlite {
+        if excluded(denied, &owner.code_home, &record.project) {
+            return Err("RAG scope denied");
+        }
         paths::canonical_dir(&owner.code_home)?;
         if owner.code_home.join(relative) != record.file {
             return Err("RAG source identity mismatch");

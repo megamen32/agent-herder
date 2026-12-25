@@ -66,8 +66,17 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
                 return Ok(owner_status::snapshot(&policy.harness, &instance.instance_id, id, read));
             }
             let revision = observation_revision(identity, policy, &canonical).ok();
-            let mut raw = native("getRawTranscript", json!({"id":address.native_session_id}))
-                .map_err(|_| "source_unavailable")?;
+            let mut raw = match native("getRawTranscript", json!({"id":address.native_session_id})).map_err(Into::into) {
+                Ok(raw) => raw,
+                // An adapter that offers no transcript still knows whether its session is at work.
+                Err(ReadFailure::Unsupported) if options.observation_only => {
+                    let id = &address.native_session_id;
+                    let read = native("getSession", json!({"id":id})).map_err(Into::into);
+                    let seen = owner_status::session_snapshot(&policy.harness, &instance.instance_id, id, read);
+                    return Ok(callback_status::observe(policy, &canonical.0, seen));
+                }
+                Err(_) => return Err("source_unavailable"),
+            };
             validate_raw(&raw)?;
             raw["lineage"] = export_lineage(identity, policy, &canonical)?;
             let bytes = STANDARD
@@ -237,6 +246,10 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
                 } => (query, project_ref, cursor.as_ref(), None),
                 Search::Indexed(input) => (&input.query, &input.project, None, Some(input)),
             };
+            if let Some(input) = rag && let Some(window) = herder::search::history::Window::parse(input.from.as_deref(), input.to.as_deref())? {
+                let store = dated::local_store(&super::super::owner_enroll::profiles::profile(&policy.harness), dated::from_environment);
+                return dated::answer(identity, policy, instance, input, window, store, native);
+            }
             let started = std::time::Instant::now();
             if query.trim().is_empty() || query.len() > 4096 {
                 return Err("invalid_query");
@@ -313,6 +326,8 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
                             .iter()
                             .map(|(_, a)| a.native_session_id.as_str())
                             .collect(),
+                        None,
+                        input.limit.unwrap_or(12),
                     )
                 })
                 .transpose()?;
@@ -388,48 +403,13 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
                 )
             })
             .map_err(|error| search_failure_policy(rag.is_some(), &error).code)?;
-            let dated = rag.filter(|r| r.from.is_some() || r.to.is_some());
             let mut hits = Vec::new();
             for hit in &page.hits {
                 let Some((reference, _)) = corpus.sessions.iter().find(|(_, a)| a == &hit.session)
                 else {
                     continue;
                 };
-                let excerpt = if let Some(input) = dated {
-                    let key =
-                        serde_json::to_string(&hit.session).map_err(|_| "scope_unavailable")?;
-                    let excerpt = if version == 5 {
-                        super::super::owner_rag::indexed_dated_excerpt(
-                            &db,
-                            &key,
-                            query,
-                            input.from.as_deref(),
-                            input.to.as_deref(),
-                        )
-                        .map_err(|_| "search_index_unavailable")?
-                    } else {
-                        let content: String = db
-                            .query_row(
-                                "SELECT content FROM session_search_fts WHERE session_ref=?1",
-                                [key],
-                                |row| row.get(0),
-                            )
-                            .map_err(|_| "search_index_unavailable")?;
-                        super::super::owner_rag::dated_excerpt(
-                            &content,
-                            query,
-                            input.from.as_deref(),
-                            input.to.as_deref(),
-                        )
-                    };
-                    let Some(excerpt) = excerpt else {
-                        continue;
-                    };
-                    excerpt
-                } else {
-                    hit.excerpt.clone()
-                };
-                hits.push(json!({"session_ref":reference.0,"excerpt":excerpt}));
+                hits.push(json!({"session_ref":reference.0,"excerpt":hit.excerpt}));
             }
             if rag.is_none() {
                 let needle = query.to_lowercase();
@@ -523,11 +503,6 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
                 "refresh":{"indexed":refreshed,"limit":REFRESH_LIMIT,"failures":failures},
                 "limitations":["At most four authorized raw snapshots are refreshed, fewer when they are slow; failed, truncated or remaining snapshots make coverage partial.",
                     "Only the first 50 matches are returned; snapshot-bound pagination is not available."]});
-            if dated.is_some() {
-                result["coverage"] = json!("partial");
-                result["complete"] = json!(false);
-                result["total_hits"] = json!(hits.len());
-            }
             if let Some(stages) = stages {
                 let bindings = allowed_rows
                     .iter()

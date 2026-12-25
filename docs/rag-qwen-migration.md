@@ -41,9 +41,12 @@ or broad enrollment. Example format (synthetic placeholders, not runnable):
 The manifest is not a grant. The existing protected owner launcher must validate
 its current authority, and its read-only registry must prove the exact owning
 principal, node, instance, harness, registered session and native ID. The
-operator must verify the complete exclusion set; unknown or noncanonical
-excluded roots prevent indexing. The source path and project must not be in
-any excluded root. For rollout sources, the protected profile's native thread
+operator must independently prevalidate the complete set of canonical, lexical
+exclusion roots and aliases before provisioning the private manifest. If that
+cannot be established without prohibited access, do not provision it. The CLI
+never probes denied roots and rejects lexical matches before touching the
+candidate's source, project or profile paths. Allowed paths reject symlink
+components rather than resolving them. For rollout sources, the protected profile's native thread
 metadata must bind the native ID to exactly this rollout path/project; the
 pinned, no-follow file's first header must also match both before any message
 is read. For SQLite readers, `source` is the exact native session ID and `file`

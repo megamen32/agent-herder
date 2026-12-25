@@ -125,14 +125,15 @@ impl VectorIndex {
             .map_err(|_| "Qdrant unavailable")?;
         let absent = collection.status() == reqwest::StatusCode::NOT_FOUND;
         if !absent {
-            if !collection.status().is_success() {
+            if collection.status() != reqwest::StatusCode::OK {
                 return Err("collection unavailable");
             }
             let info = collection
                 .json::<Value>()
                 .await
                 .map_err(|_| "invalid collection")?;
-            if info["result"]["config"]["params"]["vectors"]["size"] != DIMENSIONS
+            if info["status"] != "ok"
+                || info["result"]["config"]["params"]["vectors"]["size"] != DIMENSIONS
                 || info["result"]["config"]["params"]["vectors"]["distance"] != "Cosine"
             {
                 return Err("incompatible collection");
@@ -170,12 +171,14 @@ impl VectorIndex {
                 .send()
                 .await
                 .map_err(|_| "collection creation outcome unknown; reconciliation required")?;
-            if !response.status().is_success()
-                || response
-                    .json::<Value>()
-                    .await
-                    .map_err(|_| "collection creation outcome unknown; reconciliation required")?["result"]
-                    != true
+            let status = response.status().as_u16();
+            let body = response
+                .json::<Value>()
+                .await
+                .map_err(|_| "collection creation outcome unknown; reconciliation required")?;
+            if !index_receipt::write_status(status)
+                || body["status"] != "ok"
+                || body["result"] != true
             {
                 return Err("collection creation outcome unknown; reconciliation required");
             }
@@ -192,14 +195,14 @@ impl VectorIndex {
                 .send()
                 .await
                 .map_err(|_| "upsert outcome unknown; reconciliation required")?;
-            if !response.status().is_success()
-                || !index_receipt::completed_response(
-                    &response
-                        .json::<Value>()
-                        .await
-                        .map_err(|_| "upsert outcome unknown; reconciliation required")?,
-                )
-            {
+            let status = response.status().as_u16();
+            if !index_receipt::completed_response(
+                status,
+                &response
+                    .json::<Value>()
+                    .await
+                    .map_err(|_| "upsert outcome unknown; reconciliation required")?,
+            ) {
                 return Err("upsert outcome unknown; reconciliation required");
             }
         }
@@ -232,14 +235,12 @@ impl VectorIndex {
             .send()
             .await
             .map_err(|_| "RAG source reconciliation required")?;
-        if !response.status().is_success()
-            || response
-                .json::<Value>()
-                .await
-                .map_err(|_| "RAG source reconciliation required")?["result"]["count"]
-                .as_u64()
-                != Some(expected as u64)
-        {
+        let status = response.status().as_u16();
+        let body = response
+            .json::<Value>()
+            .await
+            .map_err(|_| "RAG source reconciliation required")?;
+        if !index_receipt::count_response(status, &body, expected) {
             return Err("RAG source reconciliation required");
         }
         Ok(())

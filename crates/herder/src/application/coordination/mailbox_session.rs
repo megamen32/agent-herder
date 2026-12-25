@@ -2,7 +2,10 @@
 //! name their session in every call are bound without asking; the others are
 //! asked once, and herder never guesses.
 
-use super::channel::{Channel, Post};
+use super::channel::{
+    Channel, Post,
+    address::{holder_of, role_of},
+};
 use serde_json::{Value, json};
 
 /// The session to write down for a member, when that changes anything. An empty
@@ -17,40 +20,46 @@ pub fn rebind<'a>(known: Option<&str>, caller: Option<&'a str>, writes: bool) ->
     }
 }
 
-/// The address of a claude.ai room or session however it was written down: a
-/// page link, a bare id or the address itself. Anything else stays as it is.
-pub fn canonical(session: &str) -> String {
-    let from_page = session.starts_with("https://claude.ai/");
-    let mut parts = session.split(['/', '?', '#', '&']).filter(|_| from_page);
-    let id = parts.find_map(cloud_id).or_else(|| cloud_id(session));
-    id.unwrap_or_else(|| session.to_owned())
-}
-
-fn cloud_id(text: &str) -> Option<String> {
-    let known = ["chan_", "session_", "cse_"];
-    let rest = known.iter().find_map(|prefix| text.strip_prefix(prefix))?;
-    let plain = !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphanumeric());
-    let room = text.starts_with("chan_");
-    plain.then(|| format!("claude-web:{}_{rest}", if room { "chan" } else { "session" }))
-}
+pub use super::channel::session::canonical;
 
 /// Whom the letter is meant for but does not wake, and why, for its writer.
 pub fn asleep(channel: &Channel, post: &Post) -> Vec<Value> {
     let answered = post.reply_to.filter(|_| post.to.is_empty());
     let author = answered.and_then(|seq| channel.posts.iter().find(|known| known.seq == seq));
-    let meant = post.to.iter().chain(author.map(|known| &known.from));
+    let meant: Vec<String> = post
+        .to
+        .iter()
+        .flat_map(|to| recipient(channel, to))
+        .chain(author.map(|known| known.from.clone()))
+        .collect();
     meant
-        .filter(|id| **id != post.from)
+        .into_iter()
+        .filter(|id| *id != post.from)
         .filter_map(|id| {
-            let why = match channel.members.get(id).map(|member| member.session.as_deref()) {
-                Some(Some("")) => "it switched notices off and sees the letter when it reads the mailbox",
-                Some(Some(_)) => return None,
-                Some(None) => "herder does not know its session; it sees the letter when it reads the mailbox",
-                None => "nobody has used this id in this topic yet; check the spelling",
+            let why = match channel.members.get(&id).map(|member| member.session.as_deref()) {
+                Some(Some("")) => "it switched notices off and sees the letter when it reads the mailbox".to_owned(),
+                Some(Some(_)) => format!(
+                    "its session did not take the last letter ({}); herder tries this one once, count on it only when it reads the mailbox",
+                    channel.refused.get(&id)?,
+                ),
+                Some(None) => "herder does not know its session; it sees the letter when it reads the mailbox".to_owned(),
+                None => "nobody has used this id in this topic yet; check the spelling".to_owned(),
             };
             Some(json!({"id": id, "why": why}))
         })
         .collect()
+}
+
+/// The member a written `to` stands for: a role or alias gives its holder, an
+/// address with a project is for another topic, anything else is itself.
+fn recipient(channel: &Channel, to: &str) -> Vec<String> {
+    if let Some(holder) = holder_of(channel, to) {
+        return vec![holder];
+    }
+    if to.contains('@') || role_of(channel, to).is_some() {
+        return vec![];
+    }
+    vec![to.to_owned()]
 }
 
 /// Tells the reader or writer whether a letter will wake it, and asks for the
@@ -119,6 +128,42 @@ mod tests {
         assert_eq!(ids(&[], Some(1)), ["plain"], "an answer is meant for its author");
         assert_eq!(ids(&["on"], Some(1)), Vec::<String>::new());
         assert_eq!(ids(&[], None), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_session_that_refused_the_last_letter_is_asleep_until_one_arrives() {
+        let post = Post { from: "me".into(), to: vec!["far".into()], ..Post::default() };
+        let join = "{\"type\":\"join\",\"from\":\"far\",\"session\":\"claude-web:session_1\"}\n{\"from\":\"me\",\"text\":\"x\",\"to\":[\"far\"]}\n";
+        let refused = "{\"type\":\"wake\",\"from\":\"far\",\"upTo\":1,\"failed\":\"cloud_session_needs_trusted_device\"}\n";
+        let took = "{\"type\":\"wake\",\"from\":\"far\",\"upTo\":1,\"given\":[1]}\n";
+        let moved = "{\"type\":\"join\",\"from\":\"far\",\"session\":\"codex:2\"}\n";
+        for (lines, sleeps) in [
+            (join.to_owned(), false),
+            (format!("{join}{refused}"), true),
+            (format!("{join}{refused}{took}"), false),
+            (format!("{join}{refused}{moved}"), false),
+        ] {
+            let rows = asleep(&fold(&lines), &post);
+            assert_eq!(rows.len(), usize::from(sleeps), "{lines}");
+            if sleeps {
+                let why = rows[0]["why"].as_str().unwrap();
+                assert!(why.contains("cloud_session_needs_trusted_device"), "{why}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_role_is_not_an_unknown_id_but_its_holder_can_sleep() {
+        let channel = fold(
+            "{\"type\":\"address\",\"from\":\"o\",\"name\":\"coordinator\",\"kind\":\"role\",\"holder\":\"quiet\",\"untilMs\":9,\"atMs\":1}\n{\"type\":\"join\",\"from\":\"quiet\"}\n",
+        );
+        let ids = |to: &[&str]| {
+            let post = Post { from: "me".into(), to: to.iter().map(|id| (*id).into()).collect(), ..Post::default() };
+            asleep(&channel, &post).iter().map(|row| row["id"].as_str().unwrap().to_owned()).collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&["coordinator@bezhands"]), Vec::<String>::new(), "an address, not an id");
+        assert_eq!(ids(&["coordinator"]), ["quiet"], "the holder without a session");
+        assert_eq!(ids(&["nobody"]), ["nobody"]);
     }
 
     #[test]
