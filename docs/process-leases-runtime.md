@@ -252,8 +252,7 @@ python3 "$HERDER_WORKTREE/deploy/fleet/process-leases-candidate.py" build \
   --node-ref roomhacker-server-100 \
   --execution-root /home/roomhacker/.local/state/agent-herder/process-executions-v1 \
   --resource-root /home/roomhacker/.local/state/agent-herder/resource-ownership-v1 \
-  --storage-id herder-resources-server-100-v1 \
-  --adapter-update opencode --adapter-update zcode
+  --storage-id herder-resources-server-100-v1
 
 python3 "$HERDER_WORKTREE/deploy/fleet/process-leases-candidate.py" check \
   --selector "$HERDER_BUNDLE/selector.json" \
@@ -261,7 +260,7 @@ python3 "$HERDER_WORKTREE/deploy/fleet/process-leases-candidate.py" check \
   --staged-profiles
 ~~~
 
-Omit the adapter-update flags for a core-only candidate. Existing scriptless browser profiles follow the new core automatically. Staged checking also accepts that baseline path. Build runs Cargo release with --locked and an isolated target directory. It copies and hashes the binaries, records source/profile/selector stability, and calls the launcher's preparation function. It does not start an MCP child, native harness, worker or remote owner.
+The example builds a core-only candidate with existing adapter pins. Existing scriptless browser profiles follow the new core automatically. Staged checking also accepts that baseline path. Build runs Cargo release with --locked and an isolated target directory. It copies and hashes the binaries, records source/profile/selector stability, and calls the launcher's preparation function. It does not start an MCP child, native harness, worker or remote owner.
 
 Inspect the resulting node, store identities, administrator list, component ancestry, exact profile transition and retained pins. Retain the base_selector_sha256 literal from the build receipt. A changed selector or profile requires new review and a new candidate.
 
