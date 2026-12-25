@@ -1,0 +1,22 @@
+name: Creator parent diagnostic
+on:
+  push:
+    branches: [chatgpt/creator-parent-diagnostic]
+jobs:
+  attribution:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test -p herder --test scoped_stop_gate native_create_preserves_bound_creator_and_explicit_cloud_parent -- --nocapture
+  creator-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test -p herder --bin herder_native_stdio enrolled_cloud_turn_is_not_repeated_by_creator_scan -- --nocapture
+  baseline-stack:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: c802411a9a1e93bcd68348580c1625a258e685c8
+      - run: cargo test -p herder --lib adapters::browser::protocol::tests::pending_answer_hint_does_not_block_cancel_on_the_same_ahap_connection -- --exact --nocapture
