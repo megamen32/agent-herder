@@ -240,7 +240,6 @@ TS-адаптер `ZcodeAdapter` и раннер `src/ahap-zcode-runner.ts` уд
 - [ ] Rust уже отдаёт сверх TS: `cancelTurn`, `getMessageAdmission`, `listActiveSessions`, `getPermissionState`, `respondPermission`, `setPermissions`, `subscribeEvents`, `pollEvents`. Из перечня выше они не нужны.
 - [x] Паритет по объявленному TS-раннеру (`crates/herder/tests/zcode_ts_parity.rs`): режимы доставки `queue, sync, steer`, `quotaWait`, ответы `-32602` на неверную форму отправки и создания. Закрыто в #1000. `quotaWait` вживую не проверен.
 - [ ] Предел размера кадра (`MAX_FRAME_BYTES` в TS) в Rust-раннере не перенесён.
-- [ ] Предел 32 открытых черновиков на процесс раннера: сверх него создание отказывает до перезапуска.
 - [ ] `deliver_message` теряет причину доказанного отказа (`safe_refusal_reason` пропускает только список известных строк); для создания причина уже видна (#997).
 - [ ] Общий AHAP-клиент превращает принятый, но упавший ход (`TurnFailed`) в неизвестный исход: признак приёма и причина теряются.
 - [ ] `AHAP_ZCODE_TRANSPORT=custom-stdio` в Rust не портирован (`ahap_config.rs` отвергает); TS поддерживал его через `AHAP_ZCODE_SERVER_NODE/ENTRY`. Проверить, что прод на `official-server`.

@@ -204,7 +204,7 @@ impl Writes {
     /// The directory of one session: its draft, else its native row, else the default. A cwd the
     /// caller names must be that directory; a mismatch is refused before any native call.
     fn session_cwd(&self, drafts: &Drafts, session: &str, requested: Option<&str>) -> Result<String, Fault> {
-        let draft = drafts.get(session).map(|(_, _, cwd)| cwd.clone());
+        let draft = drafts.get(session).map(|(_, _, cwd, _)| cwd.clone());
         let created = self.created.lock().unwrap().get(session).cloned();
         let native = native_directory(&self.native, session);
         write_route::session_cwd(draft.or(created).as_deref(), native.as_deref(), &self.default_cwd, requested)

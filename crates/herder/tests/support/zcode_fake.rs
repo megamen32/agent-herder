@@ -59,6 +59,8 @@ pub struct Scenario {
     pub turn_event: Option<&'static str>,
     /// The first `createSession` is refused by the server (202): nothing is created.
     pub refuse_first_create: bool,
+    /// The n-th `createSession` is refused the same way.
+    pub refuse_create_at: Option<usize>,
     /// The first `createSession` closes the socket without an answer.
     pub drop_first_create: bool,
     /// The real server stores an accepted input a moment after its answer. The fake writes the
@@ -391,7 +393,7 @@ fn answer(shared: &Shared, method: &str, args: &Value) -> Answer {
                     after: None,
                 };
             }
-            if shared.scenario.refuse_first_create && nth == 1 {
+            if shared.scenario.refuse_first_create && nth == 1 || shared.scenario.refuse_create_at == Some(nth) {
                 return fail("fixture create refused");
             }
             // The real server refuses a create without its native project (202, nothing created).

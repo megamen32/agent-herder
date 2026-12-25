@@ -344,3 +344,20 @@ fn a_send_after_the_draft_was_taken_keeps_the_draft_directory() {
     assert_eq!(replies[2]["result"]["ok"], true, "{}", replies[2]);
     assert_eq!(fake.sends(), 2);
 }
+
+/// 32 sessions wait for their first message. A create the server refuses takes no place, so the oldest of them still
+/// gets its message; a create that succeeds takes the place of the oldest one.
+#[test]
+fn a_refused_create_leaves_every_waiting_draft_usable() {
+    for (refused, first_accepted) in [(true, true), (false, false)] {
+        let (fixture, _) = projects();
+        let scenario = Scenario { refuse_create_at: refused.then_some(33), ..Scenario::default() };
+        let fake = Fake::spawn(&fixture.server_root(), scenario);
+        let mut calls: Vec<Value> = (1..=33).map(|n| create(n, &fixture.cwd, &format!("task {n}"))).collect();
+        calls.push(send(34, FIRST, json!({"inputId": "first", "message": "hi", "queue": true, "origin": "automation"})));
+        let (_, replies) = run_writer(&fixture, &calls);
+        assert_eq!(replies[32]["error"].is_null(), !refused, "{}", replies[32]);
+        assert_eq!(replies[33]["result"]["ok"] == true, first_accepted, "refused={refused}: {}", replies[33]);
+        assert_eq!(fake.sends(), usize::from(first_accepted));
+    }
+}
