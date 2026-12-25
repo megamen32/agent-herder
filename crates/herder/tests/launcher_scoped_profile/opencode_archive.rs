@@ -1,10 +1,12 @@
 use super::{fake_opencode::Request, *};
 use serde_json::{Value, json};
 use std::{
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, mpsc},
     thread,
     time::{Duration, Instant},
 };
+
+const ENGINE: &str = "native-opencode";
 
 type Archives = Arc<Mutex<Vec<String>>>;
 
@@ -20,6 +22,10 @@ fn archive(request: &Request, archives: &Archives) -> Option<fake_opencode::Repl
 /// A server where a new session answers its first prompt at once.
 fn answering_worker(archives: &Archives) -> u16 {
     let seen = archives.clone();
+    answering_worker_with(move |request| archive(request, &seen))
+}
+
+fn answering_worker_with(mut other: impl FnMut(&Request) -> Option<fake_opencode::Reply> + Send + 'static) -> u16 {
     let mut messages = json!([]);
     fake_opencode::start(move |request| match (request.method.as_str(), request.target.as_str()) {
         ("POST", "/api/session") => Some((200, json!({"data":{"id":"ses_Child"}}))),
@@ -34,23 +40,28 @@ fn answering_worker(archives: &Archives) -> u16 {
         ("GET", target) if target.starts_with("/api/session/ses_Child/message") => {
             Some((200, json!({"data":messages})))
         }
-        _ => archive(request, &seen),
+        _ => other(request),
     })
 }
 
-/// Runs one `ask` on the first owner and returns what was archived.
-fn archived_by_ask(owner: &mut std::process::Child, ask: &str, archives: &Archives) -> Vec<String> {
-    let engine = "native-opencode";
-    let mut call = |name: &str, args| call_opencode_fixture(owner, name, args);
+/// Starts one `ask` on the first owner.
+fn start_ask(owner: &mut std::process::Child, ask: &str) -> Value {
     let source = format!("export default async function main() {{ return await {ask}; }}");
-    let saved = call("workflow_save", json!({"name":"one-ask","source":source,"triggers":[],"instance_ref":engine}));
+    let saved = call_opencode_fixture(owner, "workflow_save",
+        json!({"name":"one-ask","source":source,"triggers":[],"instance_ref":ENGINE}));
     assert_eq!(saved["workflow"]["revision"], 1, "{saved}");
-    let started = call("workflow_run", json!({"name":"one-ask","args":"{}","instance_ref":engine}));
+    call_opencode_fixture(owner, "workflow_run", json!({"name":"one-ask","args":"{}","instance_ref":ENGINE}))
+}
+
+/// Runs one `ask` and returns what was archived.
+fn archived_by_ask(owner: &mut std::process::Child, ask: &str, archives: &Archives) -> Vec<String> {
+    let started = start_ask(owner, ask);
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut run = Value::Null;
     while Instant::now() < deadline && (run["state"] != "completed" || archives.lock().unwrap().is_empty()) {
         thread::sleep(Duration::from_millis(100));
-        run = call("workflow_status", json!({"run_id":started["run_id"],"instance_ref":engine}))["run"].clone();
+        let read = json!({"run_id":started["run_id"],"instance_ref":ENGINE});
+        run = call_opencode_fixture(owner, "workflow_status", read)["run"].clone();
     }
     assert_eq!(run["result"], "child answer", "{started} {run}");
     archives.lock().unwrap().clone()
@@ -75,6 +86,29 @@ fn a_worker_of_another_instance_is_archived_too() {
     let mut owners = FixtureChild(launch_owners(&engine, None, &[&worker]));
     let ask = "ask('work', { route: [{ instance: 'other-opencode', model: 'fixture/main' }] })";
     assert_eq!(archived_by_ask(&mut owners.0, ask, &archives), [r#"ses_Child {"archived":true}"#]);
+}
+
+/// The core has one runtime thread: it must not wait there for the reply of OpenCode.
+#[test]
+fn a_slow_archive_does_not_hold_up_other_calls() {
+    let (arrived, archiving) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
+    let (finished, outcome) = mpsc::channel();
+    let port = answering_worker_with(move |request| {
+        (request.method == "PATCH").then(|| {
+            arrived.send(()).unwrap();
+            finished.send(released.recv_timeout(Duration::from_secs(10)).is_ok()).unwrap();
+            (204, Value::Null)
+        })
+    });
+    let f = Fixture::new();
+    let (mut owner, _) = start_opencode_owner(&f, fake_opencode::SESSION, port);
+    start_ask(&mut owner.0, "ask('work')");
+    archiving.recv_timeout(Duration::from_secs(20)).unwrap();
+    let listed = call_opencode_fixture(&mut owner.0, "workflow_list", json!({}));
+    assert!(listed["workflows"].is_array(), "{listed}");
+    let _ = release.send(());
+    assert!(outcome.recv().unwrap(), "the other call was answered only after the archive");
 }
 
 #[test]

@@ -315,10 +315,10 @@ impl ApplicationPort for OwnerApp {
             };
             match &request {
                 catalog::Request::Session(catalog::Session::Archive { session_ref, request_key }) => {
-                    Some(self.set_archived(identity, &grants, session_ref, request_key, true))
+                    Some(self.set_archived(identity, grants, session_ref, request_key, true).await)
                 }
                 catalog::Request::Session(catalog::Session::Unarchive { session_ref, request_key }) => {
-                    Some(self.set_archived(identity, &grants, session_ref, request_key, false))
+                    Some(self.set_archived(identity, grants, session_ref, request_key, false).await)
                 }
                 catalog::Request::Session(_) => match authority() {
                     Ok(authority) => {
