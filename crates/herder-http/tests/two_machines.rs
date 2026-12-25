@@ -91,11 +91,12 @@ impl Machine {
         self.root.path().join(file)
     }
 
-    fn start(&mut self, sso: &str, neighbour: &str) {
+    fn start(&mut self, sso: &str, neighbour: &str, extra: &[(&str, &str)]) {
         let mut process = Command::new(env!("CARGO_BIN_EXE_herder-http"))
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", self.root.path())
+            .envs(extra.iter().copied())
             .env("AGENT_HERDER_SSO_CHECK_URL", format!("{sso}/check"))
             .env("AGENT_HERDER_MESHD_SOCKET", self.path("core.sock"))
             .env("AGENT_HERDER_MESHD_SERVICE_SOCKET", self.path("herder.sock"))
@@ -142,6 +143,13 @@ impl Machine {
             .await
             .unwrap();
         (response.status().as_u16(), response.json().await.unwrap_or(Value::Null))
+    }
+
+    /// One MCP tool call; the reply's `result` holds `isError` and `structuredContent`.
+    async fn call_tool(&self, name: &str, arguments: Value) -> (u16, Value) {
+        let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}});
+        let (status, reply) = self.post("/mcp", call).await;
+        (status, reply["result"].clone())
     }
 
     /// Herder lists registered sessions, so the machine's own chat starts with one prompt.
@@ -207,8 +215,8 @@ async fn linked_pair_with(prepare: impl Fn(&Machine)) -> (Machine, Machine) {
     mesh::daemon(&b.path("core.sock"), key_b.clone(), vec![(key_a.clone(), a.path("herder.sock"))]);
     prepare(&b);
     let sso = sso().await;
-    a.start(&sso, &key_b);
-    b.start(&sso, &key_a);
+    a.start(&sso, &key_b, &[]);
+    b.start(&sso, &key_a, &[]);
     a.create_session().await;
     b.create_session().await;
     (a, b)
@@ -345,4 +353,45 @@ async fn a_neighbour_that_never_answered_makes_the_listing_incomplete() {
         assert!(sources.iter().any(|source| source["peer"] == key_b && source["ok"] == false), "{page}");
         assert!(!listed(&page, rows, "/node_ref").contains(&"machine-b".to_owned()), "{page}");
     }
+}
+
+/// Machine B keeps its mail on machine A: the coordinator it joins is A's, B writes no
+/// topic file, and with A down a post on B says so instead of writing locally.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_machine_with_a_mail_home_keeps_its_mail_there() {
+    let (key_a, key_b) = ("a".repeat(64), "b".repeat(64));
+    let (mut a, mut b) = (Machine::new("machine-a"), Machine::new("machine-b"));
+    mesh::daemon(&a.path("core.sock"), key_a.clone(), vec![(key_b.clone(), b.path("herder.sock"))]);
+    mesh::daemon(&b.path("core.sock"), key_b.clone(), vec![(key_a.clone(), a.path("herder.sock"))]);
+    let sso = sso().await;
+    a.start(&sso, &key_b, &[]);
+    b.start(&sso, &key_a, &[("AGENT_HERDER_MAIL_HOME", key_a.as_str())]);
+    let topic = ".local/state/agent-herder/channels/topics/ops.jsonl";
+
+    let (status, joined) = b
+        .call_tool("mailbox_join", json!({"topic":"ops","me":"coordinator-88","role":"coordinator"}))
+        .await;
+    assert_eq!(status, 200, "{joined}");
+    assert_ne!(joined["isError"], true, "{joined}");
+    assert_eq!(joined["structuredContent"]["role"]["holder"], "coordinator-88", "{joined}");
+    assert!(a.path(topic).exists(), "the letter file lives on the mail home");
+    assert!(!b.path(topic).exists(), "the mail home's file is not copied to B");
+
+    let (_, read) = a.call_tool("mailbox_read", json!({"topic":"ops","help":true})).await;
+    assert_eq!(read["structuredContent"]["roles"]["coordinator"]["holder"], "coordinator-88", "{read}");
+
+    let (_, second) = a
+        .call_tool("mailbox_join", json!({"topic":"ops","me":"coordinator-99","role":"coordinator"}))
+        .await;
+    assert_eq!(second["structuredContent"]["role"]["status"], "held", "{second}");
+    assert_eq!(second["structuredContent"]["role"]["holder"], "coordinator-88", "{second}");
+
+    a.stop();
+    let (_, sent) = b
+        .call_tool("mailbox_post", json!({"topic":"ops","me":"coordinator-88","text":"ready","nonce":"p1"}))
+        .await;
+    assert_eq!(sent["isError"], true, "{sent}");
+    assert_eq!(sent["structuredContent"]["code"], "mail_home_unreachable", "{sent}");
+    assert_eq!(sent["structuredContent"]["effect"], "none", "{sent}");
+    assert!(!b.path(topic).exists(), "a post that failed writes nothing on B");
 }
