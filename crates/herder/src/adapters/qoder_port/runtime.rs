@@ -24,6 +24,8 @@ const FAILURE: Fault = Fault {
     message: "CLI failed",
     data: None,
 };
+/// Requests to claude.ai at one time. More of them wait for their turn.
+const WEB_READS: usize = 8;
 struct State {
     claude: bool,
     root: PathBuf,
@@ -172,7 +174,7 @@ async fn serve_cli(claude: bool) -> io::Result<()> {
     let profile = Profile::new(harness, &methods)
         .unwrap()
         .with_launcher_caps(if claude {
-            &["quotaFallback"]
+            &["quotaFallback", "concurrentReads"]
         } else {
             &["noSessionConvert", "quotaFallback"]
         });
@@ -202,6 +204,7 @@ async fn serve_cli(claude: bool) -> io::Result<()> {
     } else {
         process::MAX_QODER_OUTPUT
     };
+    let web_slots = tokio::sync::Semaphore::new(WEB_READS);
     let mut requests = FuturesUnordered::new();
     let (tx, mut rx) = mpsc::channel(1);
     std::thread::spawn(move || {
@@ -278,13 +281,15 @@ async fn serve_cli(claude: bool) -> io::Result<()> {
                 _ => state.sessions(&key, &external),
             };
             if route == Route::Web || (route == Route::Both && !web.is_empty()) {
-                if !web.is_empty() && requests.len() < 4 {
-                    requests.push(native::request(
-                        web.clone(),
-                        rpc,
-                        call,
-                        rows.into_values().map(|r| r.0).collect(),
-                    ));
+                if !web.is_empty() {
+                    let local = rows.into_values().map(|r| r.0).collect();
+                    let request = native::request(web.clone(), rpc, call, local);
+                    let slots = &web_slots;
+                    // Its own deadlines start with its turn; the caller has one for the whole wait.
+                    requests.push(async move {
+                        let _slot = slots.acquire().await;
+                        request.await
+                    });
                 } else {
                     respond!(rpc, call, Err(FAILURE));
                 }
