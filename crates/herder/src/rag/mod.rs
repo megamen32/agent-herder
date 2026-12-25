@@ -1,28 +1,49 @@
 //! Vector search over transcript chunks. The caller supplies the permitted document IDs.
 use reqwest::Client;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{env, fs, path::PathBuf, time::Duration};
 
 /// The TS backend allows three minutes for an embedding request.
 pub const SEARCH_TIMEOUT: Duration = Duration::from_secs(180);
-pub const COLLECTION: &str = "agent_herder_sessions_v1_kalm3840_v2";
-const MODEL: &str = "kalm-embedding-gemma3-12b-q6";
-const DIMENSIONS: usize = 3840;
+pub const COLLECTION: &str = "agent_herder_sessions_v1_qwen1024_v1";
+const MODEL: &str = "qwen3-embedding-fast-1024-v1";
+const DIMENSIONS: usize = 1024;
 
 fn path(variable: &str, default: &str) -> PathBuf {
     env::var_os(variable)
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(env::var_os("HOME").unwrap_or_default()).join(default))
 }
+fn qwen_state_path(legacy: &std::path::Path) -> PathBuf {
+    let mut name = legacy.as_os_str().to_os_string();
+    name.push(".qwen1024-v1");
+    PathBuf::from(name)
+}
+fn legacy_options_only(legacy: &Value) -> Value {
+    match legacy.get("options").filter(|value| value.is_object()) {
+        Some(options) => json!({"options":options}),
+        None => Value::Null,
+    }
+}
+fn read_json_state(bytes: &[u8]) -> Value {
+    serde_json::from_slice(bytes).unwrap_or(Value::Null)
+}
+fn settings_for_path(legacy: &std::path::Path) -> Value {
+    match fs::read(qwen_state_path(legacy)) {
+        Ok(bytes) => read_json_state(&bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => fs::read(legacy)
+            .ok()
+            .map(|bytes| legacy_options_only(&read_json_state(&bytes)))
+            .unwrap_or(Value::Null),
+        Err(_) => Value::Null,
+    }
+}
 pub fn settings() -> Value {
-    fs::read(path(
+    settings_for_path(&path(
         "AGENT_HERDER_RAG_STATE",
         ".local/state/agent-herder/rag.json",
     ))
-    .ok()
-    .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-    .unwrap_or(Value::Null)
 }
 /// UI projection of the existing opt-in, without exposing checkpoint keys.
 pub fn settings_view() -> Value {
@@ -309,3 +330,29 @@ pub fn scrub(text: &str) -> String {
 }
 
 pub mod indexing;
+pub mod scope;
+
+#[cfg(test)]
+mod qwen_embedding_identity_tests {
+    use super::*;
+    #[test]
+    fn collection_and_model_are_versioned_and_incompatible_with_kalm() {
+        assert_eq!(COLLECTION, "agent_herder_sessions_v1_qwen1024_v1");
+        assert_eq!(MODEL, "qwen3-embedding-fast-1024-v1");
+        assert_eq!(DIMENSIONS, 1024);
+    }
+    #[test]
+    fn migration_preserves_only_opt_in_not_old_checkpoints_or_run() {
+        let old = json!({"options":{"enabled":true,"harnesses":{"codex":false,"zcode":true}},"checkpoints":{"old":10},"run":{"status":"done","indexed":200}});
+        assert_eq!(legacy_options_only(&old), json!({"options":old["options"]}));
+        assert_eq!(
+            legacy_options_only(&json!({"options":{"enabled":false}})),
+            json!({"options":{"enabled":false}})
+        );
+        assert_eq!(legacy_options_only(&json!({"checkpoints":{}})), Value::Null);
+        assert_eq!(
+            qwen_state_path(std::path::Path::new("/synthetic/rag.json")),
+            PathBuf::from("/synthetic/rag.json.qwen1024-v1")
+        );
+    }
+}

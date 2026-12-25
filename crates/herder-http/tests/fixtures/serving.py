@@ -558,7 +558,7 @@ def qdrant_readiness():
             status, _, body = http_call(base, "GET", "/api/rag/qdrant-ready", owner)
             assert status == 503 and json.loads(body)["ready"] is False, (status,body)
             assert b"synthetic" not in body
-        assert requests == [("/collections/agent_herder_sessions_v1_kalm3840_v2", "Bearer synthetic-private-credential"), ("/collections/agent_herder_sessions_v1_kalm3840_v2", "Bearer synthetic-wrong-credential")], requests
+        assert requests == [("/collections/agent_herder_sessions_v1_qwen1024_v1", "Bearer synthetic-private-credential"), ("/collections/agent_herder_sessions_v1_qwen1024_v1", "Bearer synthetic-wrong-credential")], requests
     finally:
         server.shutdown(); server.server_close(); thread.join()
 

@@ -4,6 +4,7 @@ use sha2::{Digest, Sha256};
 
 pub struct Document<'a> {
     pub harness: &'a str,
+    pub source: &'a str,
     pub id: &'a str,
     pub title: &'a str,
     pub directory: &'a str,
@@ -29,7 +30,7 @@ fn point_id(parts: &[&str]) -> String {
         &hex[20..]
     )
 }
-fn enabled(harness: &str) -> bool {
+pub fn enabled(harness: &str) -> bool {
     let config = settings();
     if config["options"]["enabled"] != true || config["options"]["harnesses"][harness] != true {
         return false;
@@ -48,9 +49,11 @@ pub(super) fn background_enabled() -> bool {
 impl VectorIndex {
     pub async fn index(
         &self,
+        scope: &scope::IndexScope,
         doc: &Document<'_>,
         messages: impl IntoIterator<Item = Message>,
     ) -> Result<usize, &'static str> {
+        scope.require(doc.harness, doc.source, doc.directory)?;
         if !enabled(doc.harness) {
             return Err("indexing paused");
         }
