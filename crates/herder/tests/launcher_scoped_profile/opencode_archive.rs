@@ -17,14 +17,11 @@ fn archive(request: &Request, archives: &Archives) -> Option<fake_opencode::Repl
     })
 }
 
-/// A finished OpenCode session keeps its prompt cache warm for an hour and pays
-/// for it; an archived one does not.
-#[test]
-fn a_worker_is_archived_once_after_its_answer() {
-    let archives = Archives::default();
+/// A server where a new session answers its first prompt at once.
+fn answering_worker(archives: &Archives) -> u16 {
     let seen = archives.clone();
     let mut messages = json!([]);
-    let port = fake_opencode::start(move |request| match (request.method.as_str(), request.target.as_str()) {
+    fake_opencode::start(move |request| match (request.method.as_str(), request.target.as_str()) {
         ("POST", "/api/session") => Some((200, json!({"data":{"id":"ses_Child"}}))),
         ("POST", "/api/session/ses_Child/prompt") => {
             let at = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
@@ -38,21 +35,46 @@ fn a_worker_is_archived_once_after_its_answer() {
             Some((200, json!({"data":messages})))
         }
         _ => archive(request, &seen),
-    });
-    let f = Fixture::new();
-    let (mut owner, _) = start_opencode_owner(&f, fake_opencode::SESSION, port);
-    let mut call = |name: &str, args| call_opencode_fixture(&mut owner.0, name, args);
-    let source = "export default async function main() { return await ask('work'); }";
-    call("workflow_save", json!({"name":"one-ask","source":source,"triggers":[]}));
-    let started = call("workflow_run", json!({"name":"one-ask","args":"{}"}));
+    })
+}
+
+/// Runs one `ask` on the first owner and returns what was archived.
+fn archived_by_ask(owner: &mut std::process::Child, ask: &str, archives: &Archives) -> Vec<String> {
+    let engine = "native-opencode";
+    let mut call = |name: &str, args| call_opencode_fixture(owner, name, args);
+    let source = format!("export default async function main() {{ return await {ask}; }}");
+    let saved = call("workflow_save", json!({"name":"one-ask","source":source,"triggers":[],"instance_ref":engine}));
+    assert_eq!(saved["workflow"]["revision"], 1, "{saved}");
+    let started = call("workflow_run", json!({"name":"one-ask","args":"{}","instance_ref":engine}));
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut run = Value::Null;
     while Instant::now() < deadline && (run["state"] != "completed" || archives.lock().unwrap().is_empty()) {
         thread::sleep(Duration::from_millis(100));
-        run = call("workflow_status", json!({"run_id":started["run_id"]}))["run"].clone();
+        run = call("workflow_status", json!({"run_id":started["run_id"],"instance_ref":engine}))["run"].clone();
     }
-    assert_eq!(run["result"], "child answer", "{run}");
-    assert_eq!(*archives.lock().unwrap(), [r#"ses_Child {"archived":true}"#]);
+    assert_eq!(run["result"], "child answer", "{started} {run}");
+    archives.lock().unwrap().clone()
+}
+
+/// A finished OpenCode session keeps its prompt cache warm for an hour and pays
+/// for it; an archived one does not.
+#[test]
+fn a_worker_is_archived_once_after_its_answer() {
+    let archives = Archives::default();
+    let f = Fixture::new();
+    let (mut owner, _) = start_opencode_owner(&f, fake_opencode::SESSION, answering_worker(&archives));
+    assert_eq!(archived_by_ask(&mut owner.0, "ask('work')", &archives), [r#"ses_Child {"archived":true}"#]);
+}
+
+#[test]
+fn a_worker_of_another_instance_is_archived_too() {
+    let archives = Archives::default();
+    let (engine, worker) = (Fixture::new(), Fixture::new());
+    write_opencode_profile(&engine, "native-opencode", fake_opencode::SESSION, fake_opencode::start(|_| None));
+    write_opencode_profile(&worker, "other-opencode", fake_opencode::SESSION, answering_worker(&archives));
+    let mut owners = FixtureChild(launch_owners(&engine, None, &[&worker]));
+    let ask = "ask('work', { route: [{ instance: 'other-opencode', model: 'fixture/main' }] })";
+    assert_eq!(archived_by_ask(&mut owners.0, ask, &archives), [r#"ses_Child {"archived":true}"#]);
 }
 
 #[test]

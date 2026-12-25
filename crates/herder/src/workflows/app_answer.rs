@@ -307,11 +307,14 @@ impl WorkflowApplication {
 /// Best effort beside the run: the answer is saved already, and a session that
 /// could not be archived only spends as before.
 fn archive_child(id: &str, call: &PendingCall, dispatch: &Value, host: &Arc<WorkflowHost>) {
-    let caps = manifest::caps(dispatch["harness"].as_str().unwrap_or_default());
-    let ask = format!("{id}:{}", call.key);
-    let Some(request) = ask_target::archive_answered(dispatch, caps, &ask) else { return };
     let port = if dispatch["remote"] == true { FLEET.get() } else { host.reads.get() };
     let (Some(port), identity) = (port.cloned(), host.identity.clone()) else { return };
+    // An ask to another instance need not name its harness.
+    let harness = dispatch["child_instance"].as_str().and_then(|instance| port.instance_harness(instance));
+    let named = harness.as_deref().or(dispatch["harness"].as_str());
+    let ask = format!("{id}:{}", call.key);
+    let caps = manifest::caps(named.unwrap_or_default());
+    let Some(request) = ask_target::archive_answered(dispatch, caps, &ask) else { return };
     tokio::spawn(async move {
         let archived = port.call(&identity, request).await.is_some_and(|result| result.is_error != Some(true));
         if !archived {
