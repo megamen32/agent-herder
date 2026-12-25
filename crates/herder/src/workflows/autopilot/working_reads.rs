@@ -39,8 +39,9 @@ pub fn after(result: &Result<Option<ConversationSnapshot>, PassiveError>) -> Aft
 /// Pure: the next chat to read in a tick that has read `read` chats since `started_ms`: the stalest allowed working
 /// chat, and after them the stalest allowed idle one, so a command sent in a chat herder has already read is seen in
 /// minutes, not after every other open chat had its turn. `touched` chats (read, absent or failed in this tick) are not
-/// tried again, and an idle chat whose every read failed waits for the first read of another tick. None before the
-/// first read: that one is `pace::pick_read_skipping`'s.
+/// tried again. An idle chat whose every read failed may carry an unseen command, so one such chat per tick goes before
+/// the idle ones: the first read alone would starve it, since newly opened tabs always win that one. None before the first
+/// read: that one is `pace::pick_read_skipping`'s.
 pub fn next(listed: &[String], state: &Pace, now_ms: u64, active: &[String], touched: &[String], read: usize, started_ms: u64) -> Option<String> {
     if read == 0 || read >= PER_TICK || now_ms >= started_ms.saturating_add(BUDGET_MS) {
         return None;
@@ -49,7 +50,9 @@ pub fn next(listed: &[String], state: &Pace, now_ms: u64, active: &[String], tou
         .into_iter()
         .filter(|chat| !touched.contains(chat) && may_read(state, chat, now_ms, active.contains(chat)))
         .partition(|chat| active.contains(chat));
-    working.into_iter().chain(idle.into_iter().filter(|chat| !only_failed(state, chat))).next()
+    let (retry, idle): (Vec<String>, Vec<String>) = idle.into_iter().partition(|chat| only_failed(state, chat));
+    let retried = touched.iter().any(|chat| only_failed(state, chat));
+    working.into_iter().chain(retry.into_iter().filter(|_| !retried)).chain(idle).next()
 }
 
 #[cfg(test)]
