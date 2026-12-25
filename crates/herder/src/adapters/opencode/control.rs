@@ -139,11 +139,11 @@ impl NativeSessionControl for OpenCodeSessionControl {
 
         let path = format!("/api/session/{}/prompt", plan.target.native_session_id);
         let request = match self.connection.request(key.0.clone(), Method::POST, &path) {
-            Ok(request) => request.json(&json!({
+            Ok(request) => request.json(&self.connection.api().prompt_body(&json!({
                 "text": message,
                 "delivery": delivery,
                 "metadata": { "agentHerderInputId": key.0 },
-            })),
+            }))),
             Err(error) => {
                 return Err(definitely_not_sent(&error.to_string()));
             }
