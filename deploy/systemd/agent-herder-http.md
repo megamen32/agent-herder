@@ -31,3 +31,15 @@ for path in (
 print("static unit contract: PASS")
 PY
 ```
+
+## Список профилей без перезапуска
+
+Необязательный флаг `--owner-profile-list PATH` (один раз) задаёт файл
+`{"version":1,"profiles":["/abs/profile.json", ...]}`. Профиль из списка заменяет
+`--trusted-owner-profile` того же instance, остальные добавляются. Проверки файла
+те же, что у профиля (владелец, права 0600, без симлинков). Смена только
+`owner.executable` или `owner.ahap_script` переключает раннер без перезапуска;
+прочие изменения требуют перезапуска, и сервис в это время продолжает работать.
+Состояние по каждому instance пишется в `<PATH>.status.json`. Подробности:
+[docs/external-adapter-protocol.md](../../docs/external-adapter-protocol.md),
+раздел «Updating an adapter without restarting herder».

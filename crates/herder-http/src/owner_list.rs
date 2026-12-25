@@ -8,7 +8,7 @@ use herder::local_owner::{
     },
     scoped_profile::OpenedOwner,
 };
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// The profiles to start with. Without a list nothing changes. With one, a listed profile
 /// replaces the argument profile of its instance, and other listed profiles follow. A broken
@@ -54,9 +54,4 @@ pub fn start_profiles(
             service_exec,
         }),
     )
-}
-
-/// Where the status file of a list is written: next to the list.
-pub fn status_file(list: &Path) -> PathBuf {
-    run::status_path(list)
 }

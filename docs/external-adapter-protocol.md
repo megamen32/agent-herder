@@ -80,6 +80,45 @@ answer `initialize` within 7 s (or the config timeout, if shorter). Then:
 A runner that cannot be retired leaves the old state marked for restart: the
 next read starts the old config again. Mutations are refused until then.
 
+## Updating an adapter without restarting herder
+
+`herder-http --owner-profile-list PATH` (optional, once) watches a list file:
+`{"version":1,"profiles":["/abs/profile-a.json", ...]}`. Every 3 seconds herder
+stats the list and the listed profiles and reads them again only when one
+changed. Each listed profile passes the checks of a `--trusted-owner-profile`
+file (owner uid, no group or other bits, no symlink, safe parents, at most
+64 KiB). A listed profile replaces the argument profile of the same instance;
+other listed profiles are added. A broken list or profile is logged and the
+rest keeps running.
+
+A change applies in place when only `owner.executable` or `owner.ahap_script`
+differs from the running profile (the fingerprint of the rest of the profile
+must match):
+
+- The runner is replaced with `replace_runner` (see above). A call in flight
+  finishes on the old runner; the swap waits up to 600 seconds.
+- A seat that is down (its runner failed at start, or later) is rebuilt from
+  its profile. The new owner is seated only when its adapter is available.
+- A new instance is added when it needs no production claim.
+
+These still need a restart. The owner keeps serving; the status says
+`needs_restart` with a reason: a changed profile setting, a runner that holds
+a writer lease, a runner that cannot be replaced, an instance removed from the
+list, and an instance that needs a production claim (native Codex or OpenCode
+URL binding).
+
+The status file `<list>.status.json` is written atomically (mode 0600) after
+each change and lists every seat:
+
+```json
+{"version":1,"instances":[{"instance":"a","executable":"/r/v2","state":"current","at_ms":1798176146447}]}
+```
+
+States: `current`, `updating`, `waiting` (the runner was busy; retried),
+`failed` (with a `reason`; retried after 30 s, 60 s, 120 s, at most 300 s, and
+a changed list resets the wait), `needs_restart` (with a `reason`). The rows
+of `discover_instances` for AHAP owners carry `"runner":{"executable":...}`.
+
 ## Version and capabilities
 
 `initialize` is the first and only handshake per connection. Require

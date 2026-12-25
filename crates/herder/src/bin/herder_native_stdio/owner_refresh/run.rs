@@ -71,18 +71,39 @@ pub fn load_listed(
     Ok(open_paths(&paths, service_exec))
 }
 
+/// Opens one profile of the list for a later action. A busy gate is told apart from a failure.
+enum Opened {
+    Ready(OpenedOwner),
+    Busy,
+    Failed(String),
+}
+
+fn open_listed(path: &Path, service_exec: bool) -> Opened {
+    match scoped_profile::open_http_owner(path) {
+        Ok(mut opened) => {
+            if service_exec {
+                opened.enable_service_account_exec();
+            }
+            Opened::Ready(opened)
+        }
+        Err(error) => {
+            let kind = error.downcast_ref::<std::io::Error>().map(std::io::Error::kind);
+            if settle::open_is_busy(kind) {
+                Opened::Busy
+            } else {
+                Opened::Failed(error.to_string())
+            }
+        }
+    }
+}
+
 fn open_paths(paths: &[PathBuf], service_exec: bool) -> Vec<(String, PathBuf, OpenedOwner)> {
     paths
         .iter()
-        .filter_map(|path| match scoped_profile::open_http_owner(path) {
-            Ok(mut opened) => {
-                if service_exec {
-                    opened.enable_service_account_exec();
-                }
-                Some((opened.owner.instance.clone(), path.clone(), opened))
-            }
-            Err(error) => {
-                herder::qlog!("owner list: profile skipped path={} cause={error}", path.display());
+        .filter_map(|path| match open_listed(path, service_exec) {
+            Opened::Ready(opened) => Some((opened.owner.instance.clone(), path.clone(), opened)),
+            Opened::Busy | Opened::Failed(_) => {
+                herder::qlog!("owner list: profile not read path={}", path.display());
                 None
             }
         })
@@ -207,7 +228,7 @@ async fn watch(live: LiveOwners, options: Options) {
             dirty = true;
             // A changed file resets the backoff of every item.
             memory.failures.clear();
-            loaded = match reload(&options) {
+            loaded = match reload(&options, &loaded.effective) {
                 Some(next) => next,
                 // A broken list keeps the set as it was, until the list is fixed.
                 None => Loaded { stamps: Some(now_stamps), ..loaded },
@@ -325,15 +346,42 @@ fn executable_of(seats: &[plan::Seat], wanted: &[(String, Wanted, PathBuf)], ins
         .map_or_else(String::new, |launch| launch.executable.display().to_string())
 }
 
+/// Pure: the listed facts after a reload. A path that did not open keeps the facts it had, so a
+/// busy gate cannot make a running owner look removed (and its runner reverted).
+fn carried(
+    paths: &[PathBuf],
+    opened: &[(String, Wanted, PathBuf)],
+    previous: &[(String, Wanted, PathBuf)],
+) -> Vec<(String, Wanted, PathBuf)> {
+    let mut listed: Vec<(String, Wanted, PathBuf)> = opened.to_vec();
+    for path in paths {
+        if opened.iter().any(|(_, _, opened_path)| opened_path == path) {
+            continue;
+        }
+        if let Some(old) = previous.iter().find(|(_, _, old_path)| old_path == path) {
+            listed.push(old.clone());
+        }
+    }
+    listed
+}
+
 /// Reads the list again and reopens the profiles it names. None when the list cannot be used.
-fn reload(options: &Options) -> Option<Loaded> {
+fn reload(options: &Options, previous: &[(String, Wanted, PathBuf)]) -> Option<Loaded> {
     let paths = scoped_profile::read_trusted_text(&options.list, list::MAX_LIST_BYTES)
         .map_err(|_| "owner list unreadable or untrusted")
         .and_then(|text| list::parse(&text))
         .map_err(|reason| herder::qlog!("owner list not reloaded cause={reason}"))
         .ok()?;
     let stamps = stamp_set(&options.list, &paths);
-    let listed = listed_wanted(&paths, options.service_exec);
+    let opened: Vec<(String, Wanted, PathBuf)> = open_paths(&paths, options.service_exec)
+        .into_iter()
+        .map(|(instance, path, opened)| {
+            let mut want = wanted_of(&opened);
+            want.instance = instance.clone();
+            (instance, want, path)
+        })
+        .collect();
+    let listed = carried(&paths, &opened, previous);
     Some(Loaded {
         effective: effective(&options.base, &listed),
         listed: paths,
@@ -341,15 +389,56 @@ fn reload(options: &Options) -> Option<Loaded> {
     })
 }
 
-fn listed_wanted(paths: &[PathBuf], service_exec: bool) -> Vec<(String, Wanted, PathBuf)> {
-    open_paths(paths, service_exec)
-        .into_iter()
-        .map(|(instance, path, opened)| {
-            let mut want = wanted_of(&opened);
-            want.instance = instance.clone();
-            (instance, want, path)
-        })
-        .collect()
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::local_owner::owner_refresh::plan::Wanted;
+
+    fn entry(instance: &str, path: &str, fingerprint: &str) -> (String, Wanted, PathBuf) {
+        (
+            instance.to_owned(),
+            Wanted {
+                instance: instance.to_owned(),
+                principal: "p".into(),
+                fingerprint: fingerprint.into(),
+                launch: None,
+                needs_claim: false,
+            },
+            PathBuf::from(path),
+        )
+    }
+
+    #[test]
+    fn unopened_paths_keep_their_previous_facts() {
+        let previous = vec![entry("a", "/l/a.json", "old"), entry("b", "/l/b.json", "old-b")];
+        let cases: Vec<(&str, Vec<PathBuf>, Vec<(String, Wanted, PathBuf)>, Vec<(String, String)>)> = vec![
+            (
+                "all opened: the new facts only",
+                vec![PathBuf::from("/l/a.json")],
+                vec![entry("a", "/l/a.json", "new")],
+                vec![("a".into(), "new".into())],
+            ),
+            (
+                "busy open keeps the old facts",
+                vec![PathBuf::from("/l/a.json")],
+                vec![],
+                vec![("a".into(), "old".into())],
+            ),
+            (
+                "removed from the list is not carried",
+                vec![],
+                vec![],
+                vec![],
+            ),
+        ];
+        for (name, paths, opened, want) in cases {
+            let got: Vec<(String, String)> = carried(&paths, &opened, &previous)
+                .into_iter()
+                .map(|(instance, want, _)| (instance, want.fingerprint))
+                .collect();
+            assert_eq!(got, want, "{name}");
+        }
+    }
 }
 
 async fn carry_out(
@@ -369,18 +458,10 @@ async fn carry_out(
             let Some(path) = path else {
                 return Outcome::Failed("profile path unknown".into());
             };
-            let opened = tokio::task::spawn_blocking(move || {
-                let mut opened = scoped_profile::open_http_owner(&path)
-                    .map_err(|error| error.to_string())?;
-                if service_exec {
-                    opened.enable_service_account_exec();
-                }
-                Ok::<_, String>(opened)
-            })
-            .await;
-            let opened = match opened {
-                Ok(Ok(opened)) => opened,
-                Ok(Err(error)) => return Outcome::Failed(error),
+            let opened = match tokio::task::spawn_blocking(move || open_listed(&path, service_exec)).await {
+                Ok(Opened::Ready(opened)) => opened,
+                Ok(Opened::Busy) => return Outcome::Waiting,
+                Ok(Opened::Failed(error)) => return Outcome::Failed(error),
                 Err(error) => return Outcome::Failed(error.to_string()),
             };
             let result = if action == Action::Add {

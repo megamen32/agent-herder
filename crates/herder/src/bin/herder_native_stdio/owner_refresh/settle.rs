@@ -23,6 +23,11 @@ pub fn settle(previous: Option<Failure>, outcome: &Outcome, now_ms: u64) -> Opti
     }
 }
 
+/// Pure: an open that found the profile's gate busy is a busy runner, not a failure.
+pub fn open_is_busy(kind: Option<std::io::ErrorKind>) -> bool {
+    kind == Some(std::io::ErrorKind::WouldBlock)
+}
+
 /// Pure: the state and reason a row shows. `down` is the reason a seat is not available,
 /// `recorded` what the last action on the instance ended with.
 pub fn row_state(
@@ -83,6 +88,19 @@ mod tests {
         ];
         for (name, previous, outcome, want) in cases {
             assert_eq!(settle(previous, &outcome, 999), want, "{name}");
+        }
+    }
+
+    #[test]
+    fn busy_gate_is_not_a_failure() {
+        use std::io::ErrorKind;
+        let cases = [
+            (Some(ErrorKind::WouldBlock), true),
+            (Some(ErrorKind::PermissionDenied), false),
+            (None, false),
+        ];
+        for (kind, want) in cases {
+            assert_eq!(open_is_busy(kind), want, "{kind:?}");
         }
     }
 

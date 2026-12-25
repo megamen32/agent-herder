@@ -22,6 +22,8 @@ mod enrollment_tests;
 mod opened_owner;
 
 pub use launch::{open, open_owner};
+// The owner list reads through this; the launcher test crate includes this file without it.
+#[allow(unused_imports)]
 pub use protected_read::read_trusted_text;
 // Public paths kept for callers outside this binary; the integration test that
 // includes this file does not use every re-export.

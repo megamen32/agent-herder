@@ -6,7 +6,7 @@ use herder::application::scoped_stop::{
     wait_automation::DependencyRegistry,
 };
 use std::collections::HashMap;
-use crate::local_owner::owner_refresh::{plan::{Runner, Seat}, runner::Launch};
+use crate::local_owner::owner_refresh::{plan::Seat, runner::Launch};
 use herder::adapters::ahap::{ReplaceError, RunnerLaunch};
 use std::time::Duration;
 
