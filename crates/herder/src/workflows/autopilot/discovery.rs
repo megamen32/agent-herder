@@ -93,6 +93,8 @@ pub(super) struct CallFailure {
 /// same tool means the read recovered from it (a lost lease is claimed again and its command repeated).
 pub(super) fn kept_failure(kept: Option<CallFailure>, tool: &str, what: Option<String>) -> Option<CallFailure> {
     match what {
+        // The release of the tab may be refused too; that is not why the read failed.
+        Some(_) if tool == "browser_tab_release" => kept,
         Some(what) => Some(CallFailure { tool: tool.into(), what }),
         None => kept.filter(|failure| failure.tool != tool),
     }
@@ -149,8 +151,10 @@ async fn read_chat(
         Ok(None) => return (Ok(None), None),
         Err(error) => return (Err(error), read_cause(noting.take(), None)),
     };
+    // The tab is ready: what was refused on the way to it is not why the read fails.
+    drop(noting.take());
     let read = reader.read_conversation_or_cause().await;
-    // The release of the tab may be refused too; that is not why the read failed.
+    // Read before the close: what is refused while the tab is let go is not why the read failed.
     let failure = noting.take();
     reader.close().await;
     match read {
