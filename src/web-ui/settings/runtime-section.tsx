@@ -211,3 +211,90 @@ export function RuntimeSection(): React.ReactElement {
     </section>
   );
 }
+
+/* «Модели по размеру дела»: who gets a shared item of each size. */
+/** The stored setting and the text people edit; pure. */
+export const SIZES = ["S", "M", "L"] as const;
+export type Size = (typeof SIZES)[number];
+export type Lists = Partial<Record<Size, string[]>>;
+export type WorkerModels = { sizes: Lists; projects: Record<string, { sizes: Lists; without: string[] }> };
+
+/** One model per line. */
+export type ListsText = Record<Size, string>;
+export type ProjectText = { name: string; sizes: ListsText; without: string };
+export type WorkerModelsText = { sizes: ListsText; projects: ProjectText[] };
+
+const namesIn = (text: string, separator: RegExp) => text.split(separator).map((name) => name.trim()).filter(Boolean);
+const listsText = (lists: Lists): ListsText => ({ S: (lists.S ?? []).join("\n"), M: (lists.M ?? []).join("\n"), L: (lists.L ?? []).join("\n") });
+const listsFrom = (text: ListsText): Lists => Object.fromEntries(SIZES.map((size) => [size, namesIn(text[size], /\n/)] as const).filter(([, list]) => list.length));
+
+export const emptyProject = (): ProjectText => ({ name: "", sizes: listsText({}), without: "" });
+
+export function toText(models: WorkerModels): WorkerModelsText {
+  const projects = Object.entries(models.projects).map(([name, project]) => ({ name, sizes: listsText(project.sizes), without: project.without.join(", ") }));
+  return { sizes: listsText(models.sizes), projects };
+}
+
+/** A project without a name is a row nobody filled in yet. */
+export function fromText(text: WorkerModelsText): WorkerModels {
+  const named = text.projects.filter((project) => project.name.trim());
+  const projects = named.map((project) => [project.name.trim(), { sizes: listsFrom(project.sizes), without: namesIn(project.without, /[,\n]/) }] as const);
+  return { sizes: listsFrom(text.sizes), projects: Object.fromEntries(projects) };
+}
+
+
+const WORKER_MODELS = "/api/settings/worker-models";
+const MEANING: Record<Size, string> = { S: "поиск, правка по образцу", M: "понятная работа", L: "трудное или неясное" };
+type WorkerModelsAnswer = { models: WorkerModels; problem?: string | null; error?: string };
+
+async function askWorkerModels(init?: RequestInit): Promise<WorkerModelsAnswer> {
+  const response = await fetch(WORKER_MODELS, init);
+  const answer = await response.json().catch(() => ({})) as WorkerModelsAnswer;
+  if (!response.ok) throw new Error(answer.error ?? "Настройка моделей недоступна.");
+  return answer;
+}
+
+function SizeLists({ of, value, empty, onChange }: { of: string; value: ListsText; empty: string; onChange: (value: ListsText) => void }) {
+  return <div className="worker-models-grid">{SIZES.map((size) => <label key={size}>
+    <span><strong>{size}</strong><small>{MEANING[size]}</small></span>
+    <textarea rows={5} aria-label={`${of}, размер ${size}`} placeholder={empty} value={value[size]} onChange={(event) => onChange({ ...value, [size]: event.target.value })} />
+  </label>)}</div>;
+}
+
+export function WorkerModelsSection() {
+  const [draft, setDraft] = React.useState<WorkerModelsText>();
+  const [busy, setBusy] = React.useState(false);
+  const [notice, setNotice] = React.useState("");
+  const [error, setError] = React.useState("");
+  const run = async (init: RequestInit | undefined, done: string) => {
+    setBusy(true); setError(""); setNotice("");
+    try {
+      const answer = await askWorkerModels(init);
+      setDraft(toText(answer.models));
+      setNotice(answer.problem ? `Файл настройки не читается, показаны обычные списки: ${answer.problem}` : done);
+    } catch (cause) { setError((cause as Error).message); }
+    finally { setBusy(false); }
+  };
+  React.useEffect(() => { void run(undefined, ""); }, []);
+  const save = () => draft && void run({ method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(fromText(draft)) }, "Сохранено, действует сразу.");
+  const setProject = (index: number, project: ProjectText | undefined) => setDraft((old) => old && { ...old, projects: old.projects.flatMap((kept, at) => at !== index ? [kept] : project ? [project] : []) });
+  return <section aria-label="Модели по размеру дела">
+    <h2>Модели по размеру дела</h2>
+    <p>Кому отдавать дела из общего списка. По одной модели в строке, первая пробуется первой.</p>
+    {draft && <>
+      <SizeLists of="Все проекты" value={draft.sizes} empty="обычный список" onChange={(sizes) => setDraft({ ...draft, sizes })} />
+      {draft.projects.map((project, index) => <fieldset className="settings-group" key={index}>
+        <legend>{project.name || "Новый проект"}</legend>
+        <div className="context-options runtime-settings-grid">
+          <label><span><strong>Проект</strong><small>Тема списка дел, обычно имя папки.</small></span><input value={project.name} onChange={(event) => setProject(index, { ...project, name: event.target.value })} /></label>
+          <label><span><strong>Не использовать</strong><small>Части названий через запятую, например GPT.</small></span><input value={project.without} onChange={(event) => setProject(index, { ...project, without: event.target.value })} /></label>
+        </div>
+        <SizeLists of={project.name || "Новый проект"} value={project.sizes} empty="как у всех" onChange={(sizes) => setProject(index, { ...project, sizes })} />
+        <button type="button" className="quiet-button" onClick={() => setProject(index, undefined)}>Убрать проект</button>
+      </fieldset>)}
+      <button type="button" className="quiet-button" onClick={() => setDraft({ ...draft, projects: [...draft.projects, emptyProject()] })}>Добавить проект</button>
+      <button type="button" className="primary-button" disabled={busy} onClick={save}>{busy ? "Сохраняю…" : "Сохранить модели"}</button>
+    </>}
+    {notice && <p role="status">{notice}</p>}{error && <p role="alert">{error}</p>}
+  </section>;
+}

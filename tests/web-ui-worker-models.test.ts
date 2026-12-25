@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "vitest";
-import { emptyProject, fromText, toText } from "../src/web-ui/settings/worker-models.js";
+import { emptyProject, fromText, toText } from "../src/web-ui/settings/runtime-section.js";
 
 test("the lists survive editing as text", () => {
   const models = { sizes: { S: ["Dot", "Claude Haiku"], M: ["GLM 5.4"], L: ["GPT Astra"] }, projects: { bez: { sizes: { S: ["GLM"] }, without: ["GPT", "Claude"] } } };
