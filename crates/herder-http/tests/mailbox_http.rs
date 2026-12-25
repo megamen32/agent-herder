@@ -338,6 +338,14 @@ async fn an_item_wakes_its_assignee_when_the_items_before_it_are_closed() {
     let filed = call("goal_set", ui);
     assert_eq!((&filed["task"]["standing"], &filed["asked"]), (&"after".into(), &serde_json::Value::Null), "{filed}");
 
+    // Whoever hands out the work sees which models the project allows.
+    let own = serde_json::json!({"projects":{"herder":{"sizes":{"S":["Dot","GPT Mini"]},"without":["gpt"]}}});
+    std::fs::write(dir.path().join("worker-models.json"), own.to_string()).unwrap();
+    let listed = call("goal_list", serde_json::json!({}));
+    let models = |id: &str| listed["tasks"].as_array().unwrap().iter().find(|task| task["id"] == id).unwrap()["models"].clone();
+    assert_eq!(models("ui"), serde_json::json!(["Dot"]), "{listed}");
+    assert_eq!(models("api"), serde_json::json!(["MiniMax M4", "Claude Sonnet"]), "{listed}");
+
     let sent = std::sync::Mutex::new(Vec::new());
     let deliver = |args: serde_json::Value| {
         sent.lock().unwrap().push(args["message"].as_str().unwrap().to_owned());

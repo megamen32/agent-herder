@@ -389,3 +389,9 @@
 .herder-settings-request-list li {
   margin: 0;
 }
+
+.worker-models-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; margin: 12px 0; }
+.worker-models-grid label { display: grid; gap: 6px; }
+.worker-models-grid label > span { display: grid; gap: 2px; }
+.worker-models-grid small { opacity: .65; }
+.worker-models-grid textarea { box-sizing: border-box; width: 100%; padding: 8px 10px; border: 1px solid rgb(128 128 128 / 30%); border-radius: 6px; background: transparent; color: inherit; font: inherit; font-size: 13px; resize: vertical; }

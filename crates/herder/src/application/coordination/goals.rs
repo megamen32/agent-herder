@@ -18,6 +18,8 @@ use super::channel_store::ChannelStore;
 use super::mailbox::Context;
 #[cfg(unix)]
 use super::offers::missing_context;
+#[cfg(unix)]
+use super::worker_models::{self, WorkerModels};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -85,6 +87,15 @@ fn task_json(channel: &Channel, topic: &str, task: &Task, now_ms: i64) -> Value 
     value["topic"] = json!(topic);
     value["left"] = json!(left(&task.goal));
     value["standing"] = json!(standing(channel, task, now_ms));
+    value
+}
+
+/// An open item with its size also says which models to give it to.
+#[cfg(unix)]
+fn with_models(mut value: Value, models: &WorkerModels, topic: &str, task: &Task) -> Value {
+    if let Some(size) = task.size.filter(|_| task.goal.state.open()) {
+        value["models"] = json!(worker_models::for_item(models, topic, size));
+    }
     value
 }
 
@@ -328,13 +339,16 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
             let mut tasks = Vec::new();
             let mut areas = Vec::new();
             let mut closed = 0;
+            let (models, _) = worker_models::file::read(store);
             for topic in &topics {
                 let path = store.topic_path(topic).ok_or("invalid_topic")?;
                 let channel = store.read(&path).map_err(io)?;
                 let shown = shown(&channel, args.all);
                 let items = shown_tasks(&channel, args.all);
                 closed += channel.goals.len() - shown.len() + channel.tasks.len() - items.len();
-                tasks.extend(items.into_iter().map(|task| task_json(&channel, topic, task, ctx.now_ms)));
+                tasks.extend(items.into_iter().map(|task| {
+                    with_models(task_json(&channel, topic, task, ctx.now_ms), &models, topic, task)
+                }));
                 areas.extend(areas_json(topic, &channel));
                 goals.extend(shown.into_iter().map(|goal| goal_json(topic, goal)));
             }

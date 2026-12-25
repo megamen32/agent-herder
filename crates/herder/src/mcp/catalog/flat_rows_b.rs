@@ -334,7 +334,7 @@ pub(super) const FLAT_ROWS_B: &[Flat] = &[
         name: "goal_list",
         tool: "goal_list",
         action: None,
-        description: "Who is working on what: tasks are the shared items of the topic (standing free: take it), areas is who takes which part, goals are what agents set for themselves (topic or cwd; neither means every topic). harnesses is the unfinished work Codex, OpenCode, ZCode, Claude Code and OpenChamber keep in their own files for that project: only shown, old sessions too, with the time of the last movement (for OpenChamber, of the newest item). Read it before you start, to avoid doing the same work twice.",
+        description: "Who is working on what: tasks are the shared items of the topic (standing free: take it; models: who to give it to by its size, the first choice first), areas is who takes which part, goals are what agents set for themselves (topic or cwd; neither means every topic). harnesses is the unfinished work Codex, OpenCode, ZCode, Claude Code and OpenChamber keep in their own files for that project: only shown, old sessions too, with the time of the last movement (for OpenChamber, of the newest item). Read it before you start, to avoid doing the same work twice.",
         read_only: true,
     },
 ];

@@ -21,6 +21,7 @@ import { HooksRuntimeSwitch } from "../hooks-runtime-switch.js";
 import { ConnectionsSection } from "./connections-section.js";
 import { McpConnectionSection } from "./mcp-connection-section.js";
 import { IndexingSection } from "./indexing-section.js";
+import { WorkerModelsSection } from "./worker-models-section.js";
 import { RuntimeSection } from "./runtime-section.js";
 import { HarnessRuntimeSection } from "./harness-runtime-section.js";
 import { ProjectsSection } from "./projects-section.js";
@@ -141,6 +142,7 @@ export function SettingsScreen({
       <div className="herder-settings-panel" role="tabpanel">
         {tab === "harnesses" && <HarnessRuntimeSection />}
         {tab === "settings" && <McpConnectionSection />}
+        {tab === "settings" && <WorkerModelsSection />}
         {tab === "settings" && <IndexingSection />}
         {tab === "settings" && <section aria-label="Автоматизация" className="settings-automation-links"><h2>Автоматизация</h2><p>Управление автопилотом, продолжением работы и запуском новых сессий. Каждая группа настроек — отдельная страница со своей ссылкой.</p><ul className="settings-link-list"><li><a href="?page=autopilot">Автопилот <small>?page=autopilot</small></a></li><li><a href="?page=autocontinue">Автопродолжение <small>?page=autocontinue</small></a></li><li><a href="?page=launch-policy">Запуск сессий <small>?page=launch-policy</small></a></li></ul></section>}
         {tab === "settings"

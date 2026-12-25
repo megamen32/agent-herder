@@ -34,6 +34,7 @@ pub mod memory_check;
 pub mod notes;
 #[cfg(unix)]
 pub mod project_memory;
+pub mod worker_models;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
