@@ -323,19 +323,29 @@ pub(super) fn queue_resume_answer(core: &Value, request: &QueueResume, session_i
         (StatusCode::OK, body)
     };
     let unknown = || answer("unknown", None, None, "Исход команды неизвестен; повтор не выполняется.");
+    // Absence is allowed only on documented legacy fields; a present malformed or conflicting
+    // flag is not proof of no write and must not release the caller's durable input intent.
+    let flag = |key: &str| match core.get(key) { None => Some(None), Some(v) => v.as_bool().map(Some) };
+    let Some(non_retryable) = flag("nonRetryable") else { return unknown(); };
+    let Some(ok) = flag("ok") else { return unknown(); };
+    let outcome = core["outcome"].as_str();
+    let status = core["status"].as_str();
     if core["target"] != target || core["inputId"] != request.input_id || core["state"] == "unknown"
-        || core["nonRetryable"] == true { return unknown(); }
-    let (outcome, readback) = if let Some(outcome) = core["outcome"].as_str() {
-        if !core["status"].is_null() && core["status"] != outcome { return unknown(); }
-        let expected_state = if outcome == "accepted" { "queued" } else { "not_attempted" };
-        if core["state"] != expected_state { return unknown(); }
+        || non_retryable == Some(true)
+        || (core.get("outcome").is_some() && outcome.is_none()) || (core.get("status").is_some() && status.is_none())
+        || (outcome.is_some() && status.is_some() && outcome != status) { return unknown(); }
+    let (outcome, readback) = if let Some(outcome) = outcome {
+        let accepted = outcome == "accepted";
+        let expected_state = if accepted { "queued" } else { "not_attempted" };
+        if core["state"] != expected_state || (accepted && ok == Some(false))
+            || (!accepted && (non_retryable != Some(false) || ok == Some(true))) { return unknown(); }
         (outcome, &core["nativeState"])
-    } else if let Some(status) = core["status"].as_str() {
-        // Older terminal receipts are usable only with the same exact target/input and a readback,
-        // or an explicit no-write decision (never an unrelated queued job).
-        if !core["state"].is_object() && !core["state"].is_null() && core["state"] != "not_attempted" { return unknown(); }
+    } else if let Some(status) = status {
+        // Legacy no-write needs an explicit failed operation; accepted needs its exact readback.
+        if (!core["state"].is_object() && !core["state"].is_null() && core["state"] != "not_attempted")
+            || (status == "accepted" && ok == Some(false)) || (status != "accepted" && ok != Some(false)) { return unknown(); }
         (status, &core["state"])
-    } else if core["state"] == "not_attempted" && core["nonRetryable"] == false {
+    } else if core["state"] == "not_attempted" && non_retryable == Some(false) && ok != Some(true) {
         ("not-submitted", &Value::Null)
     } else { return unknown(); };
     let readback = queue_native_state(readback).then_some(readback);
