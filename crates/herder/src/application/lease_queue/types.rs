@@ -18,6 +18,13 @@ pub struct Entry {
     pub(super) attempts: u8,
     #[serde(default)]
     pub(super) retry_at: Option<u64>,
+    /// Asked by an agent that went on to other work: it keeps its place without
+    /// asking again. Release tooling asks again while it waits and is not patient.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) patient: bool,
+    /// Its turn came, but it has not said yet that it takes the resource.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) offered: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub info: Option<HolderInfo>,
 }
