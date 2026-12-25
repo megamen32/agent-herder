@@ -169,14 +169,19 @@ impl Neighbours {
         }
     }
 
-    /// Every neighbour that has ever answered. Only the very first read is awaited, briefly.
+    /// Every neighbour that has ever answered.
     pub async fn snapshot(self: &Arc<Self>) -> Vec<Neighbour> {
+        self.everyone().await.into_iter().filter(|n| n.host.is_some()).collect()
+    }
+
+    /// The silent ones too, without a host. Only the very first read is awaited, briefly.
+    pub async fn everyone(self: &Arc<Self>) -> Vec<Neighbour> {
         self.refresh();
         let started = Instant::now();
         loop {
             let state = self.state().clone();
             if started.elapsed() >= FIRST_ANSWER || state.values().all(|e| e.tried.is_some()) {
-                return state.into_values().map(|e| e.seen).filter(|n| n.host.is_some()).collect();
+                return state.into_values().map(|e| e.seen).collect();
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
@@ -276,6 +281,8 @@ mod tests {
         assert_eq!(seen.len(), 1);
         assert_eq!((seen[0].host.as_deref(), &seen[0].sessions), (Some("well"), &vec![json!(1), json!(2)]));
         assert!(!seen[0].partial);
+        let everyone: Vec<_> = all.everyone().await.into_iter().map(|n| (n.key, n.host)).collect();
+        assert_eq!(everyone, [("hung".into(), None), ("well".into(), Some("well".into()))]);
     }
 
     #[tokio::test]
