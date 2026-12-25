@@ -18,6 +18,8 @@ pub enum Step {
     Notify { key: String, text: String },
     /// Callback to the Claude project thread: the pause notice or the end-of-run text.
     Callback { key: String, thread: String, text: String },
+    /// Open a new chat of the same account with `text` as its first message.
+    Open { key: String, text: String },
     /// Release the run through the existing cancel path.
     Stop { run_key: String, reason: String },
     /// Wait on the stored backoff deadline; no request is made before it.
@@ -53,6 +55,7 @@ pub fn step(intent: &Intent) -> Step {
             thread: thread.clone(),
             text: text.clone(),
         },
+        Effect::OpenChat { text, .. } => Step::Open { key: intent.key.clone(), text: text.clone() },
         Effect::StopRun { run_key, reason } => Step::Stop {
             run_key: run_key.clone(),
             reason: reason.clone(),

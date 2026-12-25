@@ -16,13 +16,13 @@ use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock};
 
-const CHAT: &str = "6b2bdec4-1e6c-83e8-ad6d-a419cc8e1728";
+pub(super) const CHAT: &str = "6b2bdec4-1e6c-83e8-ad6d-a419cc8e1728";
 const SESSION: &str = "session:22f30b4f6afe721dcfee8a3103981ea5";
 const SENT_ID: &str = "0d8c4f0e-0000-4000-8000-000000000001";
-const T0: u64 = 1_798_041_300_000;
+pub(super) const T0: u64 = 1_798_041_300_000;
 
 /// What the owner answers to one deliver call.
-enum Answer {
+pub(super) enum Answer {
     Refused,
     Unknown,
     Busy,
@@ -30,14 +30,18 @@ enum Answer {
 }
 
 #[derive(Default)]
-struct Owner {
-    answers: Mutex<VecDeque<Answer>>,
+pub(super) struct Owner {
+    pub(super) answers: Mutex<VecDeque<Answer>>,
     /// The list calls that time out.
-    failed_lists: Mutex<u32>,
+    pub(super) failed_lists: Mutex<u32>,
     /// (session, request key, text) of every deliver call.
-    calls: Mutex<Vec<(String, String, String)>>,
+    pub(super) calls: Mutex<Vec<(String, String, String)>>,
     /// The sessions whose messages were read: the owner opens a tab for a chat that has none.
-    opened: Mutex<Vec<String>>,
+    pub(super) opened: Mutex<Vec<String>>,
+    /// What the owner answers to one create call.
+    pub(super) creates: Mutex<VecDeque<Answer>>,
+    /// (instance, request key, prompt) of every create call.
+    pub(super) created: Mutex<Vec<(String, String, String)>>,
 }
 
 fn recorded_refusal() -> Value {
@@ -77,6 +81,17 @@ impl ApplicationPort for Owner {
                             "native_receipt_id": format!("ahap-receipt:v1:{}", json!({"kind": "message", "native_id": SENT_ID}))}))),
                     }
                 }
+                catalog::Request::Create(catalog::Create::Create { instance_ref, prompt, request_key, .. }) => {
+                    self.created.lock().unwrap().push((instance_ref, request_key, prompt));
+                    match self.creates.lock().unwrap().pop_front().expect("a scripted answer for every create") {
+                        // The live answer of 25.12 02:13: the runner was restarted under the queued create.
+                        Answer::Refused => Some(CallToolResult::structured_error(json!({"code": "create_not_sent",
+                            "create": {"effect": "none"}, "prompt": {"effect": "none"}, "reason": "AHAP request not sent"}))),
+                        Answer::Sent => Some(CallToolResult::structured(json!({"callback": {"state": "disabled"},
+                            "create": {"effect": "confirmed", "session_ref": "session:new"}, "prompt": {"outcome": "confirmed"}}))),
+                        _ => Some(CallToolResult::structured_error(json!({"code": "outcome_unknown", "effect": "unknown"}))),
+                    }
+                }
                 catalog::Request::Session(catalog::Session::Messages { session_ref, .. }) => {
                     self.opened.lock().unwrap().push(session_ref);
                     None
@@ -97,7 +112,7 @@ impl WorkflowCompletionReader for NoCompletion {
 
 /// The sender that wakes a Claude session: (session, text, input id) of every attempt.
 #[derive(Default)]
-struct Claude(Mutex<Vec<(String, String, String)>>);
+pub(super) struct Claude(pub(super) Mutex<Vec<(String, String, String)>>);
 
 impl WorkflowCallback for Claude {
     fn send(&self, session_id: &str, text: &str, input_id: &str) -> Result<Value, String> {
@@ -107,12 +122,12 @@ impl WorkflowCallback for Claude {
 }
 
 /// The application with the recorded chat record stored, its version counted from an empty store.
-fn application(directory: &std::path::Path, owner: &Arc<Owner>) -> WorkflowApplication {
+pub(super) fn application(directory: &std::path::Path, owner: &Arc<Owner>) -> WorkflowApplication {
     application_owing(directory, owner, None, &Arc::default())
 }
 
 /// The same application; `owed` replaces what the recorded chat still has to send.
-fn application_owing(directory: &std::path::Path, owner: &Arc<Owner>, owed: Option<Intent>, claude: &Arc<Claude>) -> WorkflowApplication {
+pub(super) fn application_owing(directory: &std::path::Path, owner: &Arc<Owner>, owed: Option<Intent>, claude: &Arc<Claude>) -> WorkflowApplication {
     let mut record: ChatRecord =
         serde_json::from_str(include_str!("../../../tests/fixtures/chatgpt-runner/pending_correction.chat_record.json")).unwrap();
     if let Some(owed) = owed {
@@ -145,7 +160,7 @@ fn application_with(directory: &std::path::Path, owner: &Arc<Owner>, mut record:
     app
 }
 
-fn account() -> Account {
+pub(super) fn account() -> Account {
     let parsed = settings::parse(&json!({"enabled": true, "accounts": [{"profile": "maha", "account": "acct", "worker": "w",
         "summarizer": "session:658205bab6d4f8df9448eb1a0a302521", "leader": "session:3ad8faa4d779dcaaec0f19e9c892814d"}]}));
     parsed.accounts.into_iter().next().expect("a browser account")
@@ -168,7 +183,7 @@ fn minute_reading(app: &WorkflowApplication, minute: u64, reading: &Result<Optio
         .1
 }
 
-fn record(app: &WorkflowApplication) -> ChatRecord {
+pub(super) fn record(app: &WorkflowApplication) -> ChatRecord {
     edge::load_chat(&app.workflows, tick_edge::WORKFLOW, "maha", CHAT, None).unwrap().0
 }
 

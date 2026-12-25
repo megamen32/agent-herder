@@ -33,13 +33,13 @@ pub fn confirmed(steps: &[Step], outcomes: &[Result<Option<String>, String>]) ->
     for (step, outcome) in steps.iter().zip(outcomes) {
         match (step, outcome) {
             (Step::Stop { run_key, .. }, Ok(_)) => confirmed.stops.push(run_key.clone()),
-            (Step::Callback { key, .. }, Ok(_)) => confirmed.callbacks.push(key.clone()),
+            (Step::Callback { key, .. } | Step::Open { key, .. }, Ok(_)) => confirmed.callbacks.push(key.clone()),
             (Step::Deliver { key, .. } | Step::Notify { key, .. }, Ok(id)) => {
                 if let Some(id) = receipt_id(id.clone()) {
                     confirmed.deliveries.push((key.clone(), id));
                 }
             }
-            (Step::Deliver { key, .. } | Step::Notify { key, .. } | Step::Callback { key, .. }, Err(error)) if error.starts_with(NOT_SENT) => {
+            (Step::Deliver { key, .. } | Step::Notify { key, .. } | Step::Callback { key, .. } | Step::Open { key, .. }, Err(error)) if error.starts_with(NOT_SENT) => {
                 confirmed.not_sent.push(key.clone());
             }
             _ => {}
@@ -120,7 +120,7 @@ pub fn unsaved(steps: &[Step], confirmed: &Confirmed, results: &mut [Result<(), 
             Step::Stop { run_key, .. } if confirmed.stops.contains(run_key) => {
                 Err("stop receipt not saved; the next tick confirms it again".into())
             }
-            Step::Callback { key, .. } if confirmed.callbacks.contains(key) => {
+            Step::Callback { key, .. } | Step::Open { key, .. } if confirmed.callbacks.contains(key) => {
                 Err("callback receipt not saved; the next tick sends it again under the same key".into())
             }
             Step::Deliver { key, .. } | Step::Notify { key, .. } if confirmed.deliveries.iter().any(|(seen, _)| seen == key) => {
