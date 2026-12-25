@@ -47,7 +47,12 @@ impl Dispatcher for Runner {
     }
     async fn dispatch(&mut self, method: &str, params: &Value) -> Result<Value, RpcError> {
         let started = Instant::now();
+        // A chat refused a moment ago is refused again at once (see `read_refusals`): the poll that repeats it every ~2 s costs nothing.
+        if method == "getSessionMessages" && super::read_refusals::recently_refused(params) {
+            return Err(RpcError::Unavailable);
+        }
         let result = Runner::dispatch(self, method, params).await;
+        if method == "getSessionMessages" { super::read_refusals::note(params, matches!(result, Err(RpcError::Unavailable))); }
         if matches!(method, "getSessionMessages" | "watchdogObserve" | "listSessions") {
             super::super::tab_room::sweep_idle_if_due(&self.config).await;
         }
