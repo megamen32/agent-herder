@@ -169,7 +169,6 @@
 
 # Остатки ревью PR #493 (квоты по аккаунтам; 2026-12-18)
 
-- [ ] Аккаунт с `credits_exhausted`/`insufficient_balance` не должен попадать в `best_backend_id` и в сводку, но его свежие процентные окна сохранять; `insufficient_balance` не затирать значением `auth` при недоступном live-чтении.
 - [ ] `docs/rust-quota.md`: уточнить гарантию частичной инвентаризации OpenCodex (`inventory_too_large` без `inventory_partial`).
 - [ ] OpenCodex остаётся `stale` из-за `hub_relay_credential_unavailable` (herder не получает relay-доступ); неактуально, пока лимиты opencodex недоступны.
 - [ ] Автопилот: роли аккаунта (`session:…` у summarizer и leader) не переводятся в id чатов в `tick_edge.rs` (у `WorkflowApplication` нет доступа к `SessionRegistry`), поэтому защита «чат — служебная роль» неактивна; сейчас это видно предупреждением `role session(s) not resolved` в каждом ответе тика. Нужно передать путь к хранилищу сессий в `WorkflowApplication` и подставить `resolve` вместо `[None, None]`.
