@@ -6,10 +6,12 @@ const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || 'playwright-c
 const root = path.resolve(process.env.BUILD_DIR || 'dist/web-static');
 const origin = 'https://bezharness-goal-fixture.test';
 const id = 'chatgpt::11111111-2222-4333-8444-555555555555';
-const key = 'chatgpt:'+id;
-const session={id,harness:'chatgpt',title:'Fixture only',cwd:'/workspace/fixture',status:'idle',messageCount:0,meta:{}};
+const hostId='fixture-host';
 const browser = await chromium.launch({executablePath:process.env.HERDER_FIXTURE_CHROMIUM});
-for (const width of [1363,390]) {
+for (const [width,harness] of [[1363,'chatgpt'],[390,'opencode'],[1363,'codex']]) {
+  const key=harness+':'+id;
+  const session={id,harness,hostId,title:'Fixture only',cwd:'/workspace/fixture',status:'idle',messageCount:0,meta:{}};
+  const supported=harness!=='codex';
   const page = await browser.newPage({viewport:{width,height:820}});
   page.setDefaultTimeout(4500);
   const mutations = [], obsoleteReads = [];
@@ -20,7 +22,10 @@ for (const width of [1363,390]) {
       if (url.origin !== origin) return route.abort();
       if (url.pathname === '/') return route.fulfill({ contentType:'text/html', body:await fs.readFile(path.join(root,'index.html')) });
       if (url.pathname.startsWith('/assets/')) return route.fulfill({ path:path.join(root,url.pathname) });
+      if (method === 'POST' && url.pathname.endsWith('/message')) { const body=route.request().postDataJSON(); mutations.push(body); return route.fulfill({json:{ok:true,admitted:true,inputId:body.inputId,turnId:'fixture-turn'}}); }
       if (method !== 'GET') { mutations.push({unexpected:method+' '+url.pathname}); return route.abort(); }
+      if (url.pathname === '/api/fleet/hosts') return route.fulfill({json:{hosts:[],complete:true,defaultHostId:hostId,scopeKey:'fixture'}});
+      if (url.pathname === '/api/fleet/inventory') return route.fulfill({json:{hosts:[],pages:[],scopeKey:'fixture'}});
       if (url.pathname.startsWith('/api/autopilot/goals/')) {
         obsoleteReads.push(url.pathname);
         return route.fulfill({json:{available:false,goal:null,reason:'goal_control_not_ported'}});
@@ -53,7 +58,7 @@ for (const width of [1363,390]) {
     await page.getByRole('button',{name:'Добавить',exact:true}).click();
     const menuLink = page.getByRole('menuitem',{name:/Незавершённая работа/});
     assert.equal(await menuLink.getAttribute('href'),'/?page=unfinished');
-    assert.equal(await page.getByRole('menuitem',{name:/^Цель/}).count(),0);
+    assert.equal(await page.getByRole('menuitem',{name:/^Цель/}).count(),supported?1:0);
     const [unfinished] = await Promise.all([page.waitForEvent('popup'),menuLink.click()]);
     unfinished.setDefaultTimeout(5000);
     await unfinished.getByRole('heading',{name:'Начато, но не закончено'}).waitFor();
@@ -65,12 +70,23 @@ for (const width of [1363,390]) {
     const seed='/goal Починить синтетические тесты';
     await message.fill(seed);
     await message.press('Enter');
-    await page.getByText(/Команда \/goal недоступна; сообщение не отправлено/).waitFor();
-    assert.equal(await message.inputValue(),seed);
-    assert.deepEqual(mutations,[]);
-    await page.getByRole('button',{name:'Отправить сообщение',exact:true}).click();
-    assert.equal(await message.inputValue(),seed);
-    assert.deepEqual(mutations,[]);
+    if(supported){
+      await page.waitForFunction(()=>document.querySelector('form.composer textarea')?.value==='');
+      assert.equal(mutations.length,1); assert.equal(mutations[0].message,seed); assert.equal(mutations[0].hostId,hostId);
+      await message.fill('/goal off');
+      await page.getByRole('button',{name:'Отправить сообщение',exact:true}).click();
+      await page.waitForFunction(()=>document.querySelector('form.composer textarea')?.value==='');
+      assert.equal(mutations.length,2); assert.equal(mutations[1].message,'/goal off');
+    } else {
+      await page.getByText(/Команда \/goal недоступна; сообщение не отправлено/).waitFor();
+      assert.equal(await message.inputValue(),seed); assert.deepEqual(mutations,[]);
+      
+    }
+    await message.fill('/goal');
+    await message.press('Enter');
+    await page.getByText(/сообщение не отправлено/).waitFor();
+    assert.equal(await message.inputValue(),'/goal');
+    assert.equal(mutations.length,supported?2:0);
     assert.equal(await page.getByRole('button',{name:'Поставить цель'}).count(),0);
     assert.equal(await page.getByRole('button',{name:'Снять активную цель'}).count(),0);
     assert.ok(activeReads>0);
