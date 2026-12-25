@@ -30,6 +30,7 @@ enum Cause {
     ModelUnavailable,
     ProviderUnreachable,
     Auth,
+    NoAnswer,
     Other,
 }
 
@@ -125,6 +126,7 @@ pub fn describe(error: &Value) -> Value {
         {
             Cause::Auth
         }
+        _ if class == Some("no_answer") => Cause::NoAnswer,
         _ => Cause::Other,
     };
     let safe = PRIVATE.replace_all(line, "[redacted]");

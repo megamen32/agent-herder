@@ -13,7 +13,7 @@ pub(super) fn options_problem(provider: Provider, options: &super::Value) -> &'s
     let Some(object) = options.as_object() else { return "options_not_an_object" };
     match object.get("message").and_then(super::Value::as_str) {
         None => "message_missing",
-        Some(text) if !crate::domain::attachment::browser_message_fits(text) => "message_too_long",
+        Some(text) if text.encode_utf16().count() > provider.message_units() => "message_too_long",
         Some(text) if text.trim().is_empty() && !object.contains_key("attachments") => "message_empty",
         Some(text) if provider == Provider::Zai && !crate::domain::attachment::has_browser_caption(text) => "caption_missing",
         Some(_) => "options_not_accepted",
@@ -32,13 +32,13 @@ pub(super) fn refused_options(provider: Provider, id: &str, options: &super::Val
         // Too long is named apart: the sender can only shorten the text, sending it again as it is fails again.
         "reason":if problem == "message_too_long" { Some(problem) } else { super::BrowserSubmitError::BeforeSend.refusal_reason() },
         // What the sender needs to shorten the text (numbers and a code, never the text).
-        "detail":{"code":problem,"units":units,"limitUnits":crate::domain::attachment::BROWSER_MESSAGE_UNITS}})
+        "detail":{"code":problem,"units":units,"limitUnits":provider.message_units()}})
 }
 
 #[test]
 fn a_refused_send_names_its_problem_and_says_that_nothing_was_sent() {
     use serde_json::json;
-    let long = json!({"message":"я".repeat(16_001),"inputId":"k"});
+    let long = json!({"message":"я".repeat(24_001),"inputId":"k"});
     assert_eq!(options_problem(Provider::ChatGpt, &long), "message_too_long");
     assert_eq!(options_problem(Provider::ChatGpt, &json!({"inputId":"k"})), "message_missing");
     assert_eq!(options_problem(Provider::ChatGpt, &json!({"message":"  ","inputId":"k"})), "message_empty");
@@ -48,7 +48,7 @@ fn a_refused_send_names_its_problem_and_says_that_nothing_was_sent() {
     assert!(result.get("admissionUnknown").is_none());
     assert_eq!(result["reason"], "message_too_long", "the sender is told the real reason");
     assert_eq!(refused_options(Provider::ChatGpt, "chat", &json!({"inputId":"k"}))["reason"], "browser_before_send");
-    assert_eq!((result["detail"]["code"].as_str(), result["detail"]["units"].as_u64(), result["detail"]["limitUnits"].as_u64()), (Some("message_too_long"), Some(16_001), Some(16_000)));
+    assert_eq!((result["detail"]["code"].as_str(), result["detail"]["units"].as_u64(), result["detail"]["limitUnits"].as_u64()), (Some("message_too_long"), Some(24_001), Some(24_000)));
 }
 
 #[test]
@@ -190,9 +190,14 @@ pub(super) fn limit(
 }
 #[test]
 fn chatgpt_message_byte_limit() {
-    for (size, accepted) in [(12_000, true), (16_000, true), (16_001, false)] {
+    for (size, accepted) in [(16_001, true), (24_000, true), (24_001, false)] {
         let value = serde_json::json!({"message":"x".repeat(size),"inputId":"key"});
         assert_eq!(super::send_options(super::Provider::ChatGpt, &value).is_ok(), accepted);
+    }
+    // Nobody measured the longest message of the other sites: they keep the smaller limit.
+    for (size, accepted) in [(16_000, true), (16_001, false)] {
+        let value = serde_json::json!({"message":"x".repeat(size),"inputId":"key"});
+        assert_eq!(super::send_options(super::Provider::DeepSeek, &value).is_ok(), accepted);
     }
     // The size of the autopilot's questions of 24.12: 9,000 Russian characters, 15 KB. In units this is fine.
     let russian = serde_json::json!({"message":"я".repeat(9_000),"inputId":"key"});

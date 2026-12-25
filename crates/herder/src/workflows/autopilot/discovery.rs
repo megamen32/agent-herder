@@ -8,7 +8,7 @@ use super::working_reads::{self, After};
 use super::read_deadline::{LISTING_DEADLINE, READ_DEADLINE, timed_out_text};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Candidate { Read(String), Duplicate(String) }
@@ -72,7 +72,7 @@ pub struct Discovery {
     pub chats: Vec<(String, Result<Option<ConversationSnapshot>, PassiveError>)>,
     pub listed: Vec<String>,
     pub read: Vec<String>,
-    /// The detail of each chat read that ran out of its wait, by chat id.
+    /// The detail of each failed chat read, by chat id: what failed, or that its wait ran out.
     pub details: BTreeMap<String, String>,
     /// Chats the listing named that wait for a later tick: a sweep reads one idle chat, and an absent
     /// tab probed in this sweep is not waiting (its result is in `chats`).
@@ -82,15 +82,91 @@ pub struct Discovery {
 }
 
 
-/// Edge: one chat read. The chat's tab is observed, read and closed; a read that is dropped at its
-/// deadline leaves the tab to its lease.
+/// A browser call that went wrong, and what went wrong in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CallFailure {
+    pub(super) tool: String,
+    pub(super) what: String,
+}
+
+/// Pure: the failure to keep after one more call of `tool`. A new failure replaces the old one; a good answer of the
+/// same tool means the read recovered from it (a lost lease is claimed again and its command repeated).
+pub(super) fn kept_failure(kept: Option<CallFailure>, tool: &str, what: Option<String>) -> Option<CallFailure> {
+    match what {
+        // The release of the tab may be refused too; that is not why the read failed.
+        Some(_) if tool == "browser_tab_release" => kept,
+        Some(what) => Some(CallFailure { tool: tool.into(), what }),
+        None => kept.filter(|failure| failure.tool != tool),
+    }
+}
+
+/// Pure: why a read failed: the browser call it did not recover from, else what the reader found wrong.
+pub(super) fn read_cause(kept: Option<CallFailure>, reader: Option<String>) -> Option<String> {
+    kept.map(|failure| format!("{}: {}", failure.tool, failure.what)).or(reader)
+}
+
+/// Pure: the text with every part in double quotes replaced by an ellipsis; a quote that never ends hides the rest.
+pub(super) fn without_quoted(text: &str) -> String {
+    let parts: Vec<_> = text.split('"').enumerate().map(|(index, part)| if index % 2 == 1 { "…" } else { part }).collect();
+    parts.join("\"")
+}
+
+/// Pure: what went wrong in one browser call: a refusal of the bridge, or the first line of an error the page
+/// threw, without the data it quotes.
+fn call_failure(answer: &Result<Value, ParentSinkError>) -> Option<String> {
+    let thrown = |value: &Value| {
+        let details = [value, &value["result"]].into_iter().map(|part| &part["exceptionDetails"]).find(|part| !part.is_null())?;
+        let text = details["exception"]["description"].as_str().or_else(|| details["text"].as_str()).unwrap_or_default();
+        Some(format!("the page threw: {}", without_quoted(text.lines().next().unwrap_or_default())))
+    };
+    match answer {
+        Ok(value) => thrown(value),
+        Err(error) => Some(listing_detail(error.code, &error.message)),
+    }
+}
+
+/// The browser with a note of the last call this read did not recover from, for the reason of a failed one.
+struct Noting {
+    inner: Arc<dyn BrowserMcp + Send + Sync>,
+    failure: Mutex<Option<CallFailure>>,
+}
+
+impl Noting {
+    fn take(&self) -> Option<CallFailure> {
+        self.failure.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+}
+
+impl BrowserMcp for Noting {
+    fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
+        let answer = self.inner.call(tool, args);
+        let mut kept = self.failure.lock().unwrap_or_else(PoisonError::into_inner);
+        *kept = kept_failure(kept.take(), tool, call_failure(&answer));
+        drop(kept);
+        answer
+    }
+}
+
+/// Edge: one chat read, and for a failed one what failed. The chat's tab is observed, read and closed; a read that is
+/// dropped at its deadline leaves the tab to its lease.
 async fn read_chat(
     mcp: Arc<dyn BrowserMcp + Send + Sync>, identity: CdpTargetIdentity, browser: &str, id: &str, account: &str,
-) -> Result<Option<ConversationSnapshot>, PassiveError> {
-    match passive::observe(mcp, identity, browser, id, account).await {
-        Ok(Some(mut reader)) => { let result = reader.read_conversation().await; reader.close().await; result.map(Some) }
-        Ok(None) => Ok(None),
-        Err(error) => Err(error),
+) -> (Result<Option<ConversationSnapshot>, PassiveError>, Option<String>) {
+    let noting = Arc::new(Noting { inner: mcp, failure: Mutex::new(None) });
+    let mut reader = match passive::observe(noting.clone(), identity, browser, id, account).await {
+        Ok(Some(reader)) => reader,
+        Ok(None) => return (Ok(None), None),
+        Err(error) => return (Err(error), read_cause(noting.take(), None)),
+    };
+    // The tab is ready: what was refused on the way to it is not why the read fails.
+    drop(noting.take());
+    let read = reader.read_conversation_or_cause().await;
+    // Read before the close: what is refused while the tab is let go is not why the read failed.
+    let failure = noting.take();
+    reader.close().await;
+    match read {
+        Ok(snapshot) => (Ok(Some(snapshot)), None),
+        Err((error, cause)) => (Err(error), read_cause(failure, Some(cause))),
     }
 }
 
@@ -152,7 +228,12 @@ pub async fn discover<C: Fn() -> u64 + Sync>(
         };
         let Some(id) = picked else { break };
         let result = match within("read", READ_DEADLINE, read_chat(mcp.clone(), identity.clone(), &browser, &id, account)).await {
-            Ok(result) => result,
+            Ok((result, cause)) => {
+                if let Some(cause) = cause.filter(|_| is_failed_read(&result)) {
+                    discovery.details.insert(id.clone(), cause);
+                }
+                result
+            }
             Err(detail) => {
                 discovery.details.insert(id.clone(), detail);
                 Err(PassiveError::Transport)

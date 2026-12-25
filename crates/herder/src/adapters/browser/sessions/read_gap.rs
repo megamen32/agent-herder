@@ -88,29 +88,72 @@ pub(super) fn book(profile: &str, chat: &str, now: u64) -> Result<(), u64> {
 fn book_for(asker: Asker, profile: &str, chat: &str, now: u64) -> Result<(), u64> {
     let Ok(mut book) = book_slot().lock() else { return Ok(()) };
     // A chat id is only unique within its profile.
-    let chat = &format!("{profile}/{chat}");
-    let failures = asker.failures(book.failures.get(chat.as_str()).copied().unwrap_or(0));
-    let last_chat = book.chat.get(chat.as_str()).copied();
-    let wait = wait_ms(book.profile.get(profile).copied(), last_chat, failures, now);
-    let other_refused = book.refused.get(&(profile.to_owned(), asker.other())).copied();
-    let wait = if wait > 0 { wait } else { yield_ms(book.last.get(profile).copied(), asker, other_refused, now) };
-    if wait > 0 {
-        // Only an asker whose chat is due waits for a slot; one that must wait for its own chat keeps nobody back.
-        if wait_ms(None, last_chat, failures, now) == 0 {
-            book.refused.insert((profile.to_owned(), asker), now);
+    let chat = format!("{profile}/{chat}");
+    let seen = Seen {
+        last_profile: book.profile.get(profile).copied(),
+        last_chat: book.chat.get(&chat).copied(),
+        failures: book.failures.get(&chat).copied().unwrap_or(0),
+        last_asker: book.last.get(profile).copied(),
+        other_refused: book.refused.get(&(profile.to_owned(), asker.other())).copied(),
+    };
+    match admit(asker, &seen, now) {
+        Admission::Read => book.record(asker, profile, chat, now),
+        Admission::Wait { ms, for_a_slot } => {
+            if for_a_slot {
+                book.refused.insert((profile.to_owned(), asker), now);
+            }
+            return Err(ms);
         }
-        return Err(wait);
     }
-    book.refused.remove(&(profile.to_owned(), asker));
-    book.last.insert(profile.to_owned(), asker);
-    if book.chat.len() >= TRACKED {
-        book.chat.retain(|_, at| now.saturating_sub(*at) < chat_gap_ms(MAX_DOUBLINGS));
-        let tracked: Vec<String> = book.chat.keys().cloned().collect();
-        book.failures.retain(|key, _| tracked.contains(key));
-    }
-    book.profile.insert(profile.to_owned(), now);
-    book.chat.insert(chat.clone(), now);
     Ok(())
+}
+
+/// What the book says of a profile and a chat when a read is asked for.
+#[derive(Clone, Copy, Debug, Default)]
+struct Seen {
+    last_profile: Option<u64>,
+    last_chat: Option<u64>,
+    failures: u32,
+    last_asker: Option<Asker>,
+    /// When the other kind of asker was last refused for want of a slot.
+    other_refused: Option<u64>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Admission {
+    Read,
+    /// `for_a_slot`: the chat itself is due, only a slot is missing. Such an asker is waiting, and the other kind gives way to it;
+    /// one that must wait for its own chat keeps nobody back.
+    Wait { ms: u64, for_a_slot: bool },
+}
+
+/// Pure: whether a read by `asker` may start now.
+fn admit(asker: Asker, seen: &Seen, now: u64) -> Admission {
+    let failures = asker.failures(seen.failures);
+    let ms = match wait_ms(seen.last_profile, seen.last_chat, failures, now) {
+        0 => yield_ms(seen.last_asker, asker, seen.other_refused, now),
+        wait => wait,
+    };
+    if ms == 0 { Admission::Read } else { Admission::Wait { ms, for_a_slot: wait_ms(None, seen.last_chat, failures, now) == 0 } }
+}
+
+impl Book {
+    fn record(&mut self, asker: Asker, profile: &str, chat: String, now: u64) {
+        self.refused.remove(&(profile.to_owned(), asker));
+        self.last.insert(profile.to_owned(), asker);
+        if self.chat.len() >= TRACKED {
+            self.chat.retain(|_, at| now.saturating_sub(*at) < chat_gap_ms(MAX_DOUBLINGS));
+            let chats = &self.chat;
+            self.failures.retain(|key, _| chats.contains_key(key));
+        }
+        self.profile.insert(profile.to_owned(), now);
+        self.chat.insert(chat, now);
+    }
+}
+
+/// The line of the log that names the chat of an open-tab read and who asked for it.
+pub(super) fn asked_line(chat: &str) -> String {
+    format!("chatgpt read-open asker={:?} chat={}", asker(), chat.get(..8).unwrap_or(chat))
 }
 
 /// The read just booked ended: a failure lengthens the chat's gap, a success restores it.
@@ -187,6 +230,24 @@ mod tests {
             (Some(Requested), Requested, Some(1_000), 2_000, 15_000),
         ] {
             assert_eq!(yield_ms(last, asker, other_refused, now), expected, "{last:?} {asker:?} {other_refused:?} {now}");
+        }
+    }
+
+    #[test]
+    fn table_a_read_is_admitted_or_told_how_long_and_what_it_waits_for() {
+        use Asker::*;
+        let wait = |ms, for_a_slot| Admission::Wait { ms, for_a_slot };
+        let now = 1_000_000;
+        for (name, asker, seen, expected) in [
+            ("nothing read yet", Background, Seen::default(), Admission::Read),
+            ("no slot, the chat is due", Requested, Seen { last_profile: Some(now - 5_000), ..Seen::default() }, wait(10_000, true)),
+            ("a slot, the chat is not due", Background, Seen { last_chat: Some(now - 20_000), ..Seen::default() }, wait(40_000, false)),
+            ("the free slot is left to the other kind", Background, Seen { last_asker: Some(Background), other_refused: Some(now - 1_000), ..Seen::default() }, wait(15_000, true)),
+            ("the other kind read last", Requested, Seen { last_asker: Some(Background), other_refused: Some(now - 1_000), ..Seen::default() }, Admission::Read),
+            ("a failing chat, asked for", Requested, Seen { last_chat: Some(now - 60_000), failures: 3, ..Seen::default() }, wait(60_000, false)),
+            ("a failing chat, the round", Background, Seen { last_chat: Some(now - 60_000), failures: 3, ..Seen::default() }, wait(420_000, false)),
+        ] {
+            assert_eq!(admit(asker, &seen, now), expected, "{name}");
         }
     }
 

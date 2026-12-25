@@ -218,3 +218,13 @@ fn wait_needs_a_next_prompt_and_the_leader_is_told_when_to_use_it() {
     assert!(prompt.contains("wait с null reason") && REVIEW_RULES.contains("owner_unavailable"));
     assert!(!REVIEW_RULES.contains("или не работает внешний сервис"), "an outage is no reason to ask a person");
 }
+
+/// Live 25.12.2026: 16 of the 20 corrections of a run went to an executor that only waited for a CI run of 10 minutes.
+#[test]
+fn the_leader_waits_for_a_check_that_is_still_running() {
+    let prompt = review_context(Some("PR с зелёными проверками"), Some("Проверки CI ещё идут"), &[], None, &[], 5, None, None);
+    for rule in ["проверка CI или сборка ещё идёт, а другой работы по цели сейчас нет", "Упавшая проверка CI", "или закончится проверка"] {
+        assert!(prompt.contains(rule), "{rule}");
+    }
+    assert!(!prompt.contains("Непройденная проверка CI"), "a running check is not a failed one");
+}

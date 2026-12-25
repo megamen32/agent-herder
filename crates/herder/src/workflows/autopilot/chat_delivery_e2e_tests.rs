@@ -61,6 +61,8 @@ fn row(session: &str, chat: &str) -> Value {
 impl ApplicationPort for Owner {
     fn call<'a>(&'a self, _identity: &'a ConnectionIdentity, request: catalog::Request) -> ApplicationFuture<'a> {
         Box::pin(async move {
+            // Production reaches the owner through the fleet port: a call that port does not carry has no answer.
+            crate::workflows::fleet_route::fleet_route(&request)?;
             match request {
                 // The chat is on the second page of the list.
                 catalog::Request::Sessions(catalog::Sessions::List { instance_ref, cursor, .. }) => {

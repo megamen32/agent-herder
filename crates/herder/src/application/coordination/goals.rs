@@ -107,10 +107,12 @@ fn with_models(mut value: Value, models: &WorkerModels, topic: &str, task: &Task
     value
 }
 
-/// The answer of a started worker, as a change of its item.
+/// The answer of a started worker, as a change of its item. Only while the
+/// worker holds it: a repeated answer must not raise the size twice.
 #[cfg(unix)]
 fn answered(channel: &Channel, line: TaskLine, answer: Option<&hand_out::Answer>) -> TaskLine {
-    let task = channel.tasks.get(&line.id.trim().to_lowercase());
+    let mine = |task: &&Task| task.assignee.as_deref() == Some(line.goal.from.as_str());
+    let task = channel.tasks.get(&line.id.trim().to_lowercase()).filter(mine);
     let Some(change) = task.zip(answer).map(|(task, answer)| hand_out::change(task, answer)) else {
         return line;
     };
@@ -424,6 +426,17 @@ mod tests {
             assert!(text.contains(part), "{part}: {text}");
         }
         assert!(goals_text("t", "L", &Channel::default(), false, &Listing::default()).contains("(no open goals)"));
+    }
+
+    #[test]
+    fn an_answer_counts_only_from_the_worker_that_holds_the_item() {
+        let answer = hand_out::Answer { outcome: hand_out::Ended::NotDone, result: "why".into() };
+        for (assignee, raised) in [(r#","assignee":"w1""#, true), (r#","assignee":"w2""#, false), ("", false)] {
+            let channel = fold(&format!(r#"{{"type":"task","id":"a","from":"lead","text":"do","size":"S"{assignee}}}"#));
+            let line: TaskLine = serde_json::from_value(json!({"id":"a","from":"w1"})).unwrap();
+            let got = answered(&channel, line, Some(&answer));
+            assert_eq!((got.size, got.goal.state.is_some()), (raised.then_some(Size::M), raised), "{assignee}");
+        }
     }
 
     #[test]

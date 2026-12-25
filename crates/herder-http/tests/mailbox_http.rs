@@ -356,6 +356,8 @@ async fn an_item_wakes_its_assignee_when_the_items_before_it_are_closed() {
     let late = call("goal_set", serde_json::json!({"me":"herder-hands-late","id":"docs","state":"active"}));
     assert_eq!(late["heldBy"], me, "{late}");
     let answer = serde_json::json!({"outcome":"not_done","result":"too hard"});
+    call("goal_set", serde_json::json!({"me":me,"id":"docs","answer":answer}));
+    // Sent again after a lost reply: still one size up, not two.
     let harder = call("goal_set", serde_json::json!({"me":me,"id":"docs","answer":answer}));
     assert_eq!((&harder["task"]["size"], &harder["task"]["standing"]), (&"M".into(), &"free".into()), "{harder}");
 

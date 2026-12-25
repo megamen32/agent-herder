@@ -57,7 +57,8 @@ impl Dispatcher for Runner {
             return Err(RpcError::Unavailable);
         }
         let asker = read_gap::Asker::of(params);
-        let result = read_gap::asked_by(asker, Runner::dispatch(self, method, params)).await;
+        // On the heap: the future of a call is large, and a stack that holds copies of it overflows.
+        let result = read_gap::asked_by(asker, Box::pin(Runner::dispatch(self, method, params))).await;
         if method == "getSessionMessages" { super::read_refusals::note(params, matches!(result, Err(RpcError::Unavailable))); }
         if matches!(method, "getSessionMessages" | "watchdogObserve" | "listSessions") {
             super::super::tab_room::sweep_idle_if_due(&self.config).await;

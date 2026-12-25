@@ -362,13 +362,10 @@ pub(super) async fn with_opened_tab<T: Send + 'static>(
     if let Some(left) = config.browser_id.as_deref().and_then(cooldown_remaining) {
         return Err(RpcError::RateLimited(Some(left.saturating_mul(1000))));
     }
-    // Every such read is a request of ours: spread them over the profile and over the chats.
+    // Every such read is a request of ours: spread them over the profile and over the chats. Our own spacing names itself.
     let now = chrono::Utc::now().timestamp_millis().max(0) as u64;
-    if let Err(wait) = super::read_gap::book(config.browser_id.as_deref().unwrap_or_default(), remote, now) {
-        // Our own spacing of reads, not an answer of the provider: it names itself.
-        return Err(RpcError::Paused("local_read_pause", wait));
-    }
-    diag_emit(&format!("chatgpt read-open asker={:?} chat={}", super::read_gap::asker(), remote.get(..8).unwrap_or(remote)));
+    super::read_gap::book(config.browser_id.as_deref().unwrap_or_default(), remote, now).map_err(|wait| RpcError::Paused("local_read_pause", wait))?;
+    diag_emit(&super::read_gap::asked_line(remote));
     let remote = remote.to_owned();
     let (chat, shown) = (remote.clone(), remote.clone());
     // Where a tab created for this read enters (the chat itself), and the provider, for the closure that outlives `config`.

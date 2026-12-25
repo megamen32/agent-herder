@@ -18,7 +18,8 @@ use herder::{
             mailbox::Context,
             mailbox_cold,
             mailbox_page::{Page, Params, handle},
-            mailbox_wake::{self, Lookup, TopicWake, next_lookup},
+            mailbox_session::canonical,
+            mailbox_wake::{self, Lookup, TopicWake, Use, next_lookup},
         },
         fleet::meshd::fanout::unique,
         scoped_stop::mcp_task_server::ScopedTaskServer,
@@ -133,9 +134,13 @@ struct Sending {
 /// stay for now.
 pub type Holds = Arc<dyn Fn(String, i64) -> BoxFuture<'static, bool> + Send + Sync>;
 
+/// Whether the questions of a wake got an answer without waking anyone.
+pub type Tries = Arc<dyn Fn(TopicWake) -> BoxFuture<'static, bool> + Send + Sync>;
+
 enum Ended {
     Tried(Result<(), String>),
-    /// Nothing was sent: the letters can wait and the chat has gone cold.
+    /// Nothing was sent: the chat has gone cold, and the letters can wait or
+    /// their questions are answered.
     Held,
 }
 
@@ -148,6 +153,8 @@ pub struct Waker {
     pending: BTreeMap<(String, String), Pending>,
     /// Without it every letter goes at once.
     holds: Option<Holds>,
+    /// Without it every question goes to its addressee.
+    tries: Option<Tries>,
     /// (topic, member) of letters that stay, and when to ask about them again.
     held: BTreeMap<(String, String), i64>,
     tasks: JoinSet<Ended>,
@@ -159,6 +166,11 @@ pub struct Waker {
 impl Waker {
     pub fn holding(holds: Holds) -> Self {
         Self { holds: Some(holds), ..Self::default() }
+    }
+
+    /// `tries` is asked only about chats that `holds` finds cold.
+    pub fn trying(self, tries: Tries) -> Self {
+        Self { tries: Some(tries), ..self }
     }
 
     /// One pass: starts the deliveries that are due; `settle` records them.
@@ -198,11 +210,21 @@ impl Waker {
             };
             busy.insert(due.wake.session.clone());
             let session = args["session_ref"].as_str().unwrap_or_default().to_owned();
-            let held = self.holds.as_ref().zip(due.wake.waits_since).map(|(holds, since)| holds(session, since));
+            // A question has just come up, whenever it was written.
+            let tries = self.tries.clone().filter(|_| !due.wake.asks.is_empty() && refusals == 0);
+            let since = due.wake.waits_since.or(tries.as_ref().map(|_| now_ms));
+            let held = self.holds.as_ref().zip(since).map(|(holds, since)| holds(session, since));
+            let tried = tries.map(|tries| tries(due.clone()));
             let sent = deliver(args);
             let task = self.tasks.spawn(async move {
                 if let Some(held) = held && held.await {
-                    return Ended::Held;
+                    let stays = match tried {
+                        Some(tried) => tried.await,
+                        None => true,
+                    };
+                    if stays {
+                        return Ended::Held;
+                    }
                 }
                 Ended::Tried(sent.await)
             });
@@ -337,10 +359,10 @@ impl Owners {
     /// Herder's reference for an address in a topic: asks the owners in the
     /// order `next_lookup` decides. A session that herder has not met yet is
     /// registered, which its harness confirms or refuses.
-    async fn resolve(&self, address: &str) -> Result<String, String> {
+    async fn resolve(&self, address: &str, needed: Use) -> Result<String, String> {
         let all = self.all();
         let names = all.iter().flat_map(Owner::names);
-        let Some((name, native)) = mailbox_wake::native_address(address, names) else {
+        let Some((name, native)) = mailbox_wake::native_address(address, needed, names) else {
             return Ok(address.to_owned());
         };
         let owners: Vec<&Owner> =
@@ -372,8 +394,8 @@ const OBSERVE: Duration = Duration::from_secs(30);
 
 impl Owners {
     /// The server that a session answers to, and herder's reference for it.
-    async fn owner(self: Arc<Self>, address: &str) -> Result<(Arc<ScopedTaskServer>, String), String> {
-        let session = self.resolve(address).await?;
+    async fn owner(self: Arc<Self>, address: &str, needed: Use) -> Result<(Arc<ScopedTaskServer>, String), String> {
+        let session = self.resolve(address, needed).await?;
         let known = session.clone();
         let server = tokio::task::spawn_blocking(move || self.of(&known))
             .await
@@ -383,18 +405,23 @@ impl Owners {
 
     /// `session_status` of a session; nothing when it gave no answer in time.
     async fn status(self: Arc<Self>, address: String) -> Option<Value> {
-        let read = async {
-            let (server, session) = self.owner(&address).await.ok()?;
-            let request = catalog::dispatch("session_status", json!({"session_ref": session})).ok()?;
-            server.panel_call(request).await?.structured_content
-        };
-        tokio::time::timeout(OBSERVE, read).await.ok().flatten()
+        tokio::time::timeout(OBSERVE, self.read("session_status", &address, json!({}))).await.ok().flatten()
+    }
+
+    /// What a reading tool says about one session.
+    pub async fn read(self: Arc<Self>, tool: &str, address: &str, mut args: Value) -> Option<Value> {
+        let (server, session) = self.owner(&canonical(address), Use::Read).await.ok()?;
+        args["session_ref"] = json!(session);
+        let request = catalog::dispatch(tool, args).ok()?;
+        let answer = server.panel_call(request).await?;
+        answer.structured_content.filter(|_| answer.is_error != Some(true))
     }
 }
 
 /// Starts waking through `deliver_message` of each session's owner.
 pub fn spawn_waker(store: ChannelStore, owners: Owners) {
     let owners = Arc::new(owners);
+    crate::mailbox_said::spawn(store.clone(), owners.clone());
     let observed = owners.clone();
     let holds: Holds = Arc::new(move |session, since_ms| {
         let owners = observed.clone();
@@ -409,7 +436,7 @@ pub fn spawn_waker(store: ChannelStore, owners: Owners) {
         let owners = owners.clone();
         async move {
             let address = args["session_ref"].as_str().unwrap_or_default();
-            let (server, session) = owners.owner(address).await?;
+            let (server, session) = owners.owner(address, Use::Deliver).await?;
             args["session_ref"] = json!(session);
             let request = catalog::dispatch("deliver_message", args)
                 .map_err(|_| "invalid_arguments".to_owned())?;
@@ -428,8 +455,10 @@ pub fn spawn_waker(store: ChannelStore, owners: Owners) {
             Err(if unknown { OUTCOME_UNKNOWN.to_owned() } else { format!("{code}{why}") })
         }
     };
+    let mail = store.clone();
+    let tries: Tries = Arc::new(move |due| Box::pin(crate::mailbox_first::answered(mail.clone(), due)));
     tokio::spawn(async move {
-        let mut waker = Waker::holding(holds);
+        let mut waker = Waker::holding(holds).trying(tries);
         for round in 0u64.. {
             let full = round.is_multiple_of(FULL_SCAN_TICKS);
             let mut outcome = waker.round(&store, full, &deliver).await;

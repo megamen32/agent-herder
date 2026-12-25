@@ -388,7 +388,7 @@ impl DeepSeekReader {
         text: &str,
     ) -> Result<(String, String), BrowserSubmitError> {
         let (text, rounds) = (&*tools::with_instructions(text), tools::rounds(text));
-        if text.trim().is_empty() || !crate::domain::attachment::browser_message_fits(text) {
+        if text.trim().is_empty() || text.encode_utf16().count() > crate::domain::attachment::UNMEASURED_MESSAGE_UNITS {
             return Err(BrowserSubmitError::BeforeSend);
         }
         let (before, turn) = match remote {

@@ -1,10 +1,9 @@
 //! Pure: what of a long text or list goes into a question that must fit one message of a chat.
-use crate::domain::attachment::BROWSER_MESSAGE_UNITS;
 use serde::Serialize;
 
 /// The largest question to a role chat, in the units a page counts (UTF-16). A longer message is
-/// refused before the send; the difference is left for what is put in front of a question.
-pub const QUESTION_UNITS: usize = BROWSER_MESSAGE_UNITS - 1_000;
+/// refused before the send. Well under what a page takes: a role chat repeats a long question in its context every time.
+pub const QUESTION_UNITS: usize = 15_000;
 
 /// The length of a text as a page counts it.
 pub fn units(text: &str) -> usize {

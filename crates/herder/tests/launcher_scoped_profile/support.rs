@@ -203,6 +203,7 @@ pub(super) fn launch_recovery_owner_with_config(
         command.env("HERDER_PROCESS_CONFIG", config);
     }
     let mut child = command
+        .env("AGENT_HERDER_CHANNEL_DIR", f.root.join("channels"))
         .arg("--trusted-owner-profile")
         .arg(&f.profile)
         .stdin(Stdio::piped())

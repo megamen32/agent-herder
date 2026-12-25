@@ -87,6 +87,13 @@ enum Provider {
 }
 
 impl Provider {
+    /// The longest message of the site, in UTF-16 units. Measured for ChatGPT only.
+    fn message_units(self) -> usize {
+        match self {
+            Self::ChatGpt => crate::domain::attachment::BROWSER_MESSAGE_UNITS,
+            Self::DeepSeek | Self::Zai => crate::domain::attachment::UNMEASURED_MESSAGE_UNITS,
+        }
+    }
     fn supports_guarded_recovery(self) -> bool {
         // Guarded submit requires a provider implementation that can prove
         // and recheck the failed response and its exact input before clicking.
