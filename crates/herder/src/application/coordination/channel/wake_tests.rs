@@ -98,6 +98,10 @@ fn delivery_outcomes_decide_the_next_step() {
         after_delivery(None, Err(OUTCOME_UNKNOWN), 5),
         gave_up(OUTCOME_UNKNOWN)
     );
+    // The same door stays closed for hours; the next letter tries it again.
+    for closed in ["cloud_session_archived", "cloud_session_needs_trusted_device"] {
+        assert_eq!(after_delivery(None, Err(closed), 5), gave_up(closed));
+    }
 }
 
 #[test]

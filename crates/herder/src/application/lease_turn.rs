@@ -16,7 +16,7 @@ pub fn enlist(store: &ChannelStore, holder: &str, ctx: &mailbox::Context) -> Res
     let me = lease_queue::member(holder);
     let path = store.topic_path(TURNS).ok_or("invalid_topic")?;
     // What another topic knows about this agent is better than nothing.
-    let _ = newcomers::introduce(store, &path, std::slice::from_ref(&me), ctx);
+    let _ = newcomers::introduce(store, &path, std::slice::from_ref(&me), &ctx.at);
     join(store, &me, lease_queue::address(holder), ctx)?;
     let channel = store.read(&path).map_err(|error| error.to_string())?;
     Ok(mailbox_session::wake_json(&channel, TURNS, &me))

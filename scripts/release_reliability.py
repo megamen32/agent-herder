@@ -35,12 +35,15 @@ ROWS = [
     ("wake", "A mailbox letter woke its reader"),
 ]
 CI_TEXT = "Checked before the release: the full CI passed"
-# claude.ai answered "no": the message surely did not arrive, although herder keeps the row as unsettled.
+# claude.ai answered "no": the message surely did not arrive, although herder kept such rows as unsettled until 25.12.2026.
 REFUSED = {
     "requires a trusted device": "claude.ai refused: trusted device required",
     "is archived and cannot accept": "claude.ai refused: session archived",
+    "cloud_session_needs_trusted_device": "claude.ai refused: trusted device required",
+    "cloud_session_archived": "claude.ai refused: session archived",
 }
-LOST = {"closed", "unsupported", "cloud_session_not_found"}
+LOST = {"closed", "unsupported", "cloud_session_not_found",
+        "cloud_session_archived", "cloud_session_needs_trusted_device"}
 
 
 class Fact(NamedTuple):
@@ -77,10 +80,10 @@ def callback_fact(record, now):
     if record["finished"] and outcome not in LOST:
         ended = log[-1].get("finished_at") if log else None
         return Fact(what, created, "delivered", ended and (ended - created) / 1000, attempts, None)
-    if record["finished"]:
-        return Fact(what, created, "not delivered", None, attempts, error_code(error) if error else outcome)
-    if refused := refusal(error):
-        return Fact(what, created, "not delivered", None, attempts, refused)
+    refused = refusal(error)
+    if refused or record["finished"]:
+        reason = refused or (error_code(error) if error else outcome)
+        return Fact(what, created, "not delivered", None, attempts, reason)
     if now - created < SETTLE_MS:
         return None
     return Fact(what, created, "not confirmed", None, attempts, error_code(error) if error else "waiting")
@@ -95,7 +98,7 @@ def wake_facts(entries):
         if entry.get("type") != "wake" or not entry.get("atMs"):
             continue
         failed, number = entry.get("failed"), entry.get("upTo") or 0
-        sent = parse_time(letters[number - 1]) if 0 < number <= len(letters) and letters[number - 1] else None
+        sent = parse_time(letters[number - 1]) if 0 < number <= len(letters) else None
         if failed:
             state, reason = "not confirmed" if failed == "outcome_unknown" else "not delivered", error_code(failed)
         elif entry.get("unconfirmed"):
@@ -108,7 +111,11 @@ def wake_facts(entries):
 
 
 def parse_time(text):
-    return int(datetime.fromisoformat(re.sub(r"\.\d+", "", text).replace("Z", "+00:00")).timestamp() * 1000)
+    """None for a date a person wrote by hand in their own way: only the delay is lost then."""
+    try:
+        return int(datetime.fromisoformat(re.sub(r"\.\d+", "", text).replace("Z", "+00:00")).timestamp() * 1000)
+    except (TypeError, ValueError):
+        return None
 
 
 def quantile(values, share):
@@ -164,7 +171,7 @@ def with_section(body, block):
 
 
 def without_stamp(body):
-    return re.sub(r"Counted .*", "", body or "")
+    return re.sub(r"Counted [^,]*,", "", body or "")
 
 
 def unmeasured(ci_url):
