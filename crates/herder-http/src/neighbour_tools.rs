@@ -125,11 +125,19 @@ fn source(other: &Neighbour) -> Value {
     }
 }
 
+/// Nothing is known to be missing of this machine. A roster peer that was tried
+/// and never answered may run no herder at all: it is named, but it is no gap.
+fn whole(field: &str, other: &Neighbour) -> bool {
+    match (&other.host, other.error) {
+        (None, error) => error.is_some(),
+        (_, error) => error.is_none() && !(field == "sessions" && other.partial),
+    }
+}
+
 fn join(mut page: Value, field: &str, others: &[&Neighbour], shape: &Shape) -> Value {
     let mut added: Vec<_> = others.iter().flat_map(|other| rows(field, other)).collect();
     let sources: Vec<_> = others.iter().map(|other| source(other)).collect();
-    let whole = |other: &&Neighbour| other.host.is_some() && other.error.is_none() && !(field == "sessions" && other.partial);
-    page["complete"] = json!(page["complete"] != false && others.iter().all(whole));
+    page["complete"] = json!(page["complete"] != false && others.iter().all(|other| whole(field, other)));
     let mut all = page[field].as_array().cloned().unwrap_or_default();
     if field == "sessions" {
         added.retain(|row| shape.status.as_deref().is_none_or(|status| row["status"] == status));
