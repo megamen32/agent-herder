@@ -227,7 +227,9 @@ impl<R, C> ScopedDeliverApplication<R, C> {
             }
             StoredReceipt::Unknown => None,
         };
-        if state == "confirmed" && receipt.is_none() {
+        let terminal_failure = (state == "confirmed" && status == "completed")
+            .then(|| super::super::turn_failed::stored(result.as_deref())).flatten();
+        if state == "confirmed" && receipt.is_none() && terminal_failure.is_none() {
             return Err("delivery_receipt_unavailable");
         }
         let result = result
@@ -240,14 +242,16 @@ impl<R, C> ScopedDeliverApplication<R, C> {
             "SELECT value_json FROM settings WHERE scope=?1 AND setting_key='codex.delivery_mode'",
             params![intent_ref], |row|row.get::<_, String>(0)).optional().map_err(|_|"store_unavailable")?;
         let effective = effective.and_then(|raw| serde_json::from_str::<String>(&raw).ok());
-        Ok(
-            json!({"version":1,"complete":true,"found":true,"session_ref":session.0,
+        let mut evidence = json!({"version":1,"complete":true,"found":true,"session_ref":session.0,
             "request_key":request_key,"task_ref":task_ref,"target":target,"delivery_mode":mode,
             "effective_delivery_mode":effective,
             "automatic_continuation":self.automatic_continuation,
             "reserved_payload_hash":reserved.as_ref().map(|v|&v.payload_hash),
             "state":state,"payload_hash":payload_hash,"task_status":status,
-            "native_receipt":receipt,"task_result":result}),
-        )
+            "native_receipt":receipt,"task_result":result});
+        if let Some(failure) = terminal_failure {
+            evidence["turn_failure"] = failure;
+        }
+        Ok(evidence)
     }
 }

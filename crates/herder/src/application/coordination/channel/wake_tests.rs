@@ -38,14 +38,15 @@ fn only_a_called_member_with_a_session_is_woken() {
 
 #[test]
 fn one_wake_until_read_or_an_hour() {
+    let long = TO_B.replace("\"x\"", &format!("\"{}\"", "я".repeat(FULL_CHARS + 1)));
     assert_eq!(wakes(&[JOIN, TO_B, WOKEN], 2000), vec![]);
     assert_eq!(
-        wakes(&[JOIN, TO_B, WOKEN, TO_B], 2000),
+        wakes(&[JOIN, TO_B, WOKEN, &long], 2000),
         vec![],
-        "not read yet"
+        "not read yet, and this one cannot be shown either"
     );
     assert_eq!(wakes(&[JOIN, TO_B, WOKEN, READ, TO_B], 2000)[0].1, 2);
-    assert_eq!(wakes(&[JOIN, TO_B, WOKEN, TO_B], 1000 + REWAKE_MS)[0].1, 2);
+    assert_eq!(wakes(&[JOIN, TO_B, WOKEN, &long], 1000 + REWAKE_MS)[0].1, 2);
     assert_eq!(
         wakes(&[JOIN, TO_B, WOKEN], 1000 + REWAKE_MS),
         vec![],
@@ -65,7 +66,8 @@ fn a_letter_given_in_full_holds_nothing_back() {
     let channel = fold(&[JOIN, TO_B, unsure].join("\n"));
     assert_eq!(unread_for(&channel, "b", 0).len(), 1, "it may not have arrived");
     let partly = r#"{"type":"wake","from":"b","upTo":2,"atMs":1000,"given":[1]}"#;
-    assert_eq!(wakes(&[JOIN, TO_B, TO_B, partly, TO_B], 2000), vec![]);
+    let later = wakes(&[JOIN, TO_B, TO_B, partly, TO_B], 2000);
+    assert_eq!(later, [("b".into(), 3, vec!["a".into()])], "measured 25.12: it waited up to an hour for the unread one");
     let channel = fold(&[JOIN, TO_B, TO_B, partly].join("\n"));
     let unread: Vec<u64> = unread_for(&channel, "b", 0).iter().map(|post| post.seq).collect();
     assert_eq!(unread, [2]);
@@ -98,6 +100,10 @@ fn delivery_outcomes_decide_the_next_step() {
         after_delivery(None, Err(OUTCOME_UNKNOWN), 5),
         gave_up(OUTCOME_UNKNOWN)
     );
+    // The same door stays closed for hours; the next letter tries it again.
+    for closed in ["cloud_session_archived", "cloud_session_needs_trusted_device"] {
+        assert_eq!(after_delivery(None, Err(closed), 5), gave_up(closed));
+    }
 }
 
 #[test]

@@ -304,7 +304,7 @@ impl AhapOpenCode {
         let result = self
             .client
             .call("sendMessage", params)
-            .map_err(transport_failure)?;
+            .map_err(|error| turn_failure(error, &target, key, &self.policy.harness, recovery))?;
         let admitted = result.get("admitted").and_then(Value::as_bool) == Some(true)
             || matches!(
                 result.get("admission").and_then(Value::as_str),

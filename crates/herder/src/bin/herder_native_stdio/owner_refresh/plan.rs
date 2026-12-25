@@ -279,7 +279,7 @@ mod tests {
             ("d".to_string(), Action::Add),
         ];
         let busy: HashSet<String> = ["d".to_string()].into_iter().collect();
-        let failed_b = Failure { attempts: 1, at_ms: 1_000 };
+        let failed_b = Failure { attempts: 1, at_ms: 1_000, held: false };
         let failing = |name: &str| (name == "b").then_some(failed_b);
         let names = |now: u64| -> Vec<String> {
             startable(&rows, &busy, failing, now)

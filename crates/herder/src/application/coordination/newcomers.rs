@@ -3,9 +3,12 @@
 //! so the letter wakes it instead of waiting to be found.
 
 use super::{
-    channel::{Channel, JoinDecision, Member, Outcome, decide_join},
+    channel::{
+        Channel, Entry, JoinDecision, Member, Outcome,
+        address::{Address, AddressKind, AddressLine, normal_name, role_of},
+        decide_join, render_entry,
+    },
     channel_store::ChannelStore,
-    mailbox::Context,
 };
 use std::{io, path::Path};
 
@@ -27,26 +30,68 @@ fn known_elsewhere(channels: &[Channel], id: &str) -> Option<Member> {
         .cloned()
 }
 
-/// Writes the found agents down as members. Best effort: a letter goes out
-/// whether or not its addressee can be found.
-pub fn introduce(store: &ChannelStore, path: &Path, ids: &[String], ctx: &Context) -> io::Result<()> {
+/// The newest alias of `id` in another topic that still has a holder.
+fn alias_elsewhere(others: &[Channel], id: &str) -> Option<Address> {
+    let key = normal_name(id);
+    others
+        .iter()
+        .filter_map(|other| other.addresses.get(&key))
+        .filter(|address| address.kind == AddressKind::Alias && address.holder.is_some())
+        .max_by_key(|address| address.at_ms)
+        .cloned()
+}
+
+/// The join line that makes `id` a member here, when it is missing here and known elsewhere.
+fn member_line(here: &Channel, others: &[Channel], id: &str, at: &str) -> Option<String> {
+    if unknown_here(here, &[id.to_owned()]).is_empty() {
+        return None;
+    }
+    let member = Member { areas: None, via: Some("known-elsewhere".into()), at: Some(at.into()), ..known_elsewhere(others, id)? };
+    match decide_join(here, member) {
+        Ok(JoinDecision::Append(line)) => Some(line),
+        _ => None,
+    }
+}
+
+/// What makes an unknown id known here: its session, or its alias (newest copy wins) and its holder's session.
+pub fn introduction(here: &Channel, others: &[Channel], id: &str, at: &str) -> Option<String> {
+    if role_of(here, id).is_some() {
+        return None;
+    }
+    let agent = others.iter().any(|other| other.members.contains_key(id));
+    let Some(alias) = alias_elsewhere(others, id).filter(|_| !agent) else {
+        return member_line(here, others, id, at);
+    };
+    let key = normal_name(id);
+    let mut lines = Vec::new();
+    if here.addresses.get(&key).is_none_or(|local| local.at_ms < alias.at_ms) {
+        lines.push(render_entry(&Entry::Address(AddressLine {
+            from: "known-elsewhere".into(),
+            name: key,
+            kind: AddressKind::Alias,
+            holder: alias.holder.clone(),
+            until_ms: None,
+            names: vec![],
+            owner_said: None,
+            at: alias.at.clone(),
+            at_ms: alias.at_ms,
+        })));
+    }
+    lines.extend(alias.holder.as_deref().and_then(|holder| member_line(here, others, holder, at)));
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// Writes the found agents down as members, and the aliases of others as copies.
+/// Best effort: a letter goes out whether or not its addressee can be found.
+pub fn introduce(store: &ChannelStore, path: &Path, ids: &[String], at: &str) -> io::Result<()> {
     let unknown = unknown_here(&store.read(path)?, ids);
     if unknown.is_empty() {
         return Ok(());
     }
     let others = store.topics()?.into_iter().filter_map(|topic| store.topic_path(&topic));
     let others: Vec<Channel> = others.filter(|other| other != path).filter_map(|other| store.read(&other).ok()).collect();
-    for member in unknown.iter().filter_map(|id| known_elsewhere(&others, id)) {
-        let member = Member { areas: None, via: Some("known-elsewhere".into()), at: Some(ctx.at.clone()), ..member };
-        store.transact(path, |channel| {
-            // Someone may have joined since: what it said itself stays.
-            let missing = !unknown_here(channel, std::slice::from_ref(&member.from)).is_empty();
-            let line = match missing.then(|| decide_join(channel, member.clone())) {
-                Some(Ok(JoinDecision::Append(line))) => Some(line),
-                _ => None,
-            };
-            Outcome { line, result: () }
-        })?;
+    for id in &unknown {
+        store.transact(path, |channel| Outcome { line: introduction(channel, &others, id, at), result: () })?;
     }
     Ok(())
 }
@@ -65,6 +110,37 @@ mod tests {
         let here = fold(&format!("{}{}{{\"from\":\"plain\",\"text\":\"x\"}}\n", join("on", "s:1", "1"), join("off", "", "1")));
         let ids: Vec<String> = ["on", "off", "plain", " far ", ""].map(Into::into).into();
         assert_eq!(unknown_here(&here, &ids), ["plain", "far"]);
+    }
+
+    #[test]
+    fn an_alias_comes_with_its_holder_and_only_a_newer_copy_replaces_it() {
+        let elsewhere = fold(&format!(
+            "{}\n{}",
+            join("b", "s:b", "2026-12-24T10:00:00Z"),
+            r#"{"type":"address","from":"b","name":"gpt","kind":"alias","holder":"b","atMs":5}"#
+        ));
+        let others = [elsewhere];
+        let copied = introduction(&Channel::default(), &others, "gpt", "at").expect("lines");
+        assert!(copied.contains(r#""name":"gpt""#) && copied.contains(r#""type":"join""#), "{copied}");
+        let older = fold(r#"{"type":"address","from":"x","name":"gpt","kind":"alias","holder":"c","atMs":1}"#);
+        let replaced = introduction(&older, &others, "gpt", "at").expect("a newer copy");
+        assert!(replaced.contains(r#""holder":"b""#), "{replaced}");
+        let newer = fold(&format!(
+            "{}\n{}",
+            join("b", "s:b", "2026-12-24T10:00:00Z"),
+            r#"{"type":"address","from":"x","name":"gpt","kind":"alias","holder":"b","atMs":9}"#
+        ));
+        assert_eq!(introduction(&newer, &others, "gpt", "at"), None, "already as new");
+    }
+
+    #[test]
+    fn a_role_here_or_an_agent_elsewhere_wins_over_an_alias() {
+        let alias = r#"{"type":"address","from":"b","name":"gpt","kind":"alias","holder":"b","atMs":5}"#;
+        let others = [fold(&format!("{alias}\n{}", join("gpt", "s:gpt", "1")))];
+        let line = introduction(&Channel::default(), &others, "gpt", "at").unwrap();
+        assert!(line.contains("s:gpt") && !line.contains("alias"), "{line}");
+        let role = fold(r#"{"type":"address","from":"o","name":"gpt","kind":"role","atMs":1}"#);
+        assert_eq!(introduction(&role, &[fold(alias)], "gpt", "at"), None);
     }
 
     #[test]

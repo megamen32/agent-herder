@@ -101,7 +101,7 @@ pub(super) async fn within<T>(stage: &str, deadline: std::time::Duration, future
 }
 
 /// Edge: lists the tabs of the browser that the account's bezbrowser binding names, then reads each
-/// open conversation, but only the one chat `pace::pick_read` allows per tick and the chats of open runs. The browser
+/// open conversation, but only the one chat `pace::pick_read` allows per tick and those `working_reads` adds. The browser
 /// id is the binding's, the same id the ChatGPT adapter lists with; the profile name is not a browser id.
 pub async fn discover<C: Fn() -> u64 + Sync>(
     mcp: Arc<dyn BrowserMcp + Send + Sync>, identity: CdpTargetIdentity, account: &str, pace: &Pace, clock: &C,
@@ -137,7 +137,7 @@ pub async fn discover<C: Fn() -> u64 + Sync>(
             }
         }
     }
-    // One read per sweep, the stalest allowed chat, and after it the chats of open runs (`working_reads`). An absent tab (no open tab holds the chat) reached
+    // The stalest allowed chat, and after it the chats of open runs and the other stale ones (`working_reads`). An absent tab (no open tab holds the chat) reached
     // no page, so it is probed, not read: it is not stamped and the next allowed chat is tried in the
     // same sweep. A failed read (transport) of one chat is a penalty for that chat only: the next allowed
     // chat is tried in the same sweep too. A rate-limited read ends the sweep; every other chat waits for

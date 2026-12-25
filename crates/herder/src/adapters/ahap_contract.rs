@@ -217,6 +217,13 @@ methods![
         Messages, Option<Vec<SessionMessageView>>
     ),
     (
+        "listHistory",
+        "ahap_list_history",
+        Optional,
+        Read,
+        ReadHistory, HistorySpan
+    ),
+    (
         "getSessionMessagesPage",
         "ahap_get_session_messages_page",
         Optional,

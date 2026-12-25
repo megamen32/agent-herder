@@ -1,5 +1,7 @@
 //! Pure: the status document `<list>.status.json` describes every seat of the process.
+use super::reload::Unread;
 use serde_json::{Value, json};
+use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
@@ -31,8 +33,9 @@ pub struct Row {
     pub at_ms: u64,
 }
 
-/// Pure: the whole document. Rows keep the order they are given in.
-pub fn document(rows: &[Row]) -> Value {
+/// Pure: the whole document. Rows keep the order they are given in. `unread` are the listed
+/// profiles that could not be read, by path: their instance may be unknown.
+pub fn document(rows: &[Row], unread: &[(PathBuf, Unread)]) -> Value {
     let instances: Vec<Value> = rows
         .iter()
         .map(|row| {
@@ -48,7 +51,14 @@ pub fn document(rows: &[Row]) -> Value {
             value
         })
         .collect();
-    json!({"version": 1, "instances": instances})
+    let mut document = json!({"version": 1, "instances": instances});
+    if !unread.is_empty() {
+        document["unread"] = unread
+            .iter()
+            .map(|(path, why)| json!({"profile": path, "reason": why.reason()}))
+            .collect();
+    }
+    document
 }
 
 #[cfg(test)]
@@ -87,7 +97,12 @@ mod tests {
             ("empty", vec![], json!({"version":1,"instances":[]})),
         ];
         for (name, rows, want) in cases {
-            assert_eq!(document(&rows), want, "{name}");
+            assert_eq!(document(&rows, &[]), want, "{name}");
         }
+        let unread = [(PathBuf::from("/l/a.json"), Unread::Failed("denied".into()))];
+        assert_eq!(
+            document(&[], &unread),
+            json!({"version":1,"instances":[],"unread":[{"profile":"/l/a.json","reason":"denied"}]})
+        );
     }
 }

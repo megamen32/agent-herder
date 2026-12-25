@@ -56,7 +56,7 @@ impl From<AhapError> for ReadFailure {
             AhapError::Protocol => Self::Protocol,
             AhapError::Unsupported => Self::Unsupported,
             AhapError::OutcomeUnknown => Self::Closed,
-            AhapError::Remote => Self::Remote,
+            AhapError::Remote | AhapError::TurnFailed { .. } => Self::Remote,
             _ => Self::Unavailable,
         }
     }

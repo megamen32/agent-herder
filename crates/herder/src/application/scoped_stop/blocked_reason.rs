@@ -7,6 +7,7 @@ use crate::application::reconcile::DurableDispatch;
 pub(super) fn describe(dispatch: &DurableDispatch) -> String {
     match dispatch {
         DurableDispatch::Admitted(_) => "admitted".into(),
+        DurableDispatch::TurnFailed {..} => "admitted_turn_failed".into(),
         DurableDispatch::StoppedBeforeHandoff => "stopped_before_handoff".into(),
         DurableDispatch::DefinitelyNotSent(reason) => format!("not_sent {reason:?}"),
         DurableDispatch::Unknown => "outcome_unknown".into(),

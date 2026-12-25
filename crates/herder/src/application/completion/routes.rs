@@ -172,15 +172,17 @@ pub fn pending(
     now: u64,
 ) -> Result<Vec<OutboxItem>, OutboxError> {
     let mut statement = connection
-        .prepare("SELECT value_json FROM settings WHERE scope=?1")
+        .prepare("SELECT setting_key,value_json FROM settings WHERE scope=?1")
         .map_err(|_| OutboxError::StoreUnavailable)?;
     let rows = statement
-        .query_map([SCOPE], |row| row.get::<_, String>(0))
+        .query_map([SCOPE], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?)))
         .map_err(|_| OutboxError::StoreUnavailable)?;
     let mut pending = Vec::new();
     for row in rows {
-        let record: Record = serde_json::from_str(&row.map_err(|_| OutboxError::StoreUnavailable)?)
-            .map_err(|_| OutboxError::StoreUnavailable)?;
+        let (key,raw)=row.map_err(|_|OutboxError::StoreUnavailable)?;
+        // Retain corrupt evidence for the exact status tool. Never send it,
+        // and never block unrelated valid pending rows behind it.
+        let Ok(record)=decode_record(&key,&raw) else { continue; };
         if !record.finished && now >= record.ready_at {
             pending.push(record.item);
         }

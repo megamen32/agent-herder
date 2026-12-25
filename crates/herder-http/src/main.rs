@@ -34,6 +34,8 @@ use herder_http::fleet_api;
 use herder::mcp::catalog_watch::Closing;
 #[cfg(unix)]
 mod meshd_service;
+#[cfg(unix)]
+mod neighbour_tools;
 use rmcp::ServerHandler;
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
@@ -340,7 +342,11 @@ async fn serve_http<S: ServerHandler + 'static>(
     let instance = owner.instance.clone();
     let peer_profiles = owner.fleet_peers.clone();
     let service = StreamableHttpService::new(
-        move || Ok(make_handler()),
+        {
+            // The owners are read anew for every request: a listed owner may join a running herder.
+            let (node, instance, launched, readers) = (node.clone(), instance.clone(), sender.is_some(), readers.clone());
+            move || Ok(neighbour_tools::Fleet::new(Arc::new(make_handler()), (&node, &instance), launched, &readers()))
+        },
         Arc::new(LocalSessionManager::default()),
         StreamableHttpServerConfig::default()
             .with_legacy_session_mode(false)
@@ -522,6 +528,7 @@ async fn serve_http<S: ServerHandler + 'static>(
     #[cfg(unix)]
     if let Some(store) = mailbox {
         herder::application::limit_resets::spawn(store.clone());
+        herder::application::lease_turn::spawn(store.clone());
         herder_http::mailbox::spawn_waker(store, wake_owners);
     }
     herder::qlog!("herder-http: listening on {address}");

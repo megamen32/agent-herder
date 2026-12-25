@@ -1,7 +1,7 @@
-//! Pure timing policy: queued ZCode creation has distinct admission and RPC budgets.
+//! Pure timing policy: queued creation has distinct admission and RPC budgets.
 use std::time::Duration;
 
-const ZCODE_CREATE_QUEUE_MIN: Duration = Duration::from_secs(30);
+const CREATE_QUEUE_MIN: Duration = Duration::from_secs(30);
 
 pub(super) struct CallBudget {
     timeout: Duration,
@@ -9,17 +9,16 @@ pub(super) struct CallBudget {
 }
 
 impl CallBudget {
-    pub(super) fn for_method(harness: &str, method: &str, timeout: Duration) -> Self {
+    pub(super) fn for_method(method: &str, timeout: Duration) -> Self {
         Self {
             timeout,
-            separate_create: harness == "zcode"
-                && matches!(method, "createSession" | "createSessionWithOptions"),
+            separate_create: matches!(method, "createSession" | "createSessionWithOptions"),
         }
     }
 
     pub(super) fn queue_timeout(&self) -> Duration {
         if self.separate_create {
-            self.timeout.max(ZCODE_CREATE_QUEUE_MIN)
+            self.timeout.max(CREATE_QUEUE_MIN)
         } else {
             self.timeout
         }
@@ -49,17 +48,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_zcode_creation_gets_a_distinct_bounded_queue_and_rpc_budget() {
-        for (harness, method, timeout, queue, preflight, rpc) in [
-            ("zcode", "createSession", 10, 30, 10, 10),
-            ("zcode", "createSessionWithOptions", 10, 30, 10, 10),
-            ("zcode", "createSession", 45, 45, 45, 45),
-            ("zcode", "sendMessage", 10, 10, 0, 0),
-            ("opencode", "createSession", 10, 10, 0, 0),
-            ("codex", "createSessionWithOptions", 10, 10, 0, 0),
-            ("zcode", "listSessions", 10, 10, 0, 0),
+    fn only_creation_gets_a_distinct_bounded_queue_and_rpc_budget() {
+        for (method, timeout, queue, preflight, rpc) in [
+            ("createSession", 10, 30, 10, 10),
+            ("createSessionWithOptions", 10, 30, 10, 10),
+            ("createSession", 45, 45, 45, 45),
+            ("sendMessage", 10, 10, 0, 0),
+            ("getSessionMessages", 10, 10, 0, 0),
+            ("listSessions", 10, 10, 0, 0),
         ] {
-            let budget = CallBudget::for_method(harness, method, Duration::from_secs(timeout));
+            let budget = CallBudget::for_method(method, Duration::from_secs(timeout));
             assert_eq!(budget.queue_timeout(), Duration::from_secs(queue));
             assert_eq!(
                 budget.preflight_timeout(Duration::from_secs(12)),
@@ -70,5 +68,18 @@ mod tests {
                 Duration::from_secs(rpc)
             );
         }
+    }
+
+    #[test]
+    fn ordinary_calls_keep_the_remaining_budget() {
+        let budget = CallBudget::for_method("sendMessage", Duration::from_secs(10));
+        assert_eq!(
+            budget.preflight_timeout(Duration::from_secs(2)),
+            Duration::from_secs(8)
+        );
+        assert_eq!(
+            budget.rpc_timeout(Duration::from_secs(7)),
+            Duration::from_secs(7)
+        );
     }
 }

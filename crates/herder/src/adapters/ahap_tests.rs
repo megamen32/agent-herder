@@ -311,7 +311,7 @@ fn waiting_for_busy_adapter_is_bounded_and_does_not_poison_it() {
     let concurrent = client.clone();
     let (sent, received) = mpsc::channel();
     let thread = thread::spawn(move || {
-        sent.send(concurrent.call("createSession", json!({})))
+        sent.send(concurrent.call("sendMessage", json!({})))
             .unwrap();
     });
     assert!(matches!(
@@ -321,7 +321,7 @@ fn waiting_for_busy_adapter_is_bounded_and_does_not_poison_it() {
     assert!(
         !fs::read_to_string(f.0.join("trace"))
             .unwrap()
-            .contains("createSession")
+            .contains("sendMessage")
     );
     drop(lease);
     thread.join().unwrap();
@@ -558,3 +558,6 @@ fn replacement_capability_change_reports_reason_and_never_writes() {
 
 #[path = "ahap/tests/create_queue.rs"]
 mod create_queue;
+
+#[path = "ahap/tests/create_recovery_budget.rs"]
+mod create_recovery_budget;

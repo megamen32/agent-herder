@@ -12,6 +12,9 @@ pub enum Outcome {
     /// The runner was busy: not a failure, retried on a later pass.
     Waiting,
     Failed(String),
+    /// The new runner was tried and rolled back. Trying it again would stop the working runner
+    /// again, so it waits until a watched file changes.
+    Refused(String),
 }
 
 /// Pure: the failure record after an outcome. A success clears it; a busy runner keeps it.
@@ -20,6 +23,7 @@ pub fn settle(previous: Option<Failure>, outcome: &Outcome, now_ms: u64) -> Opti
         Outcome::Current => None,
         Outcome::Waiting => previous,
         Outcome::Failed(_) => Some(backoff::after_failure(previous, now_ms)),
+        Outcome::Refused(_) => Some(Failure { held: true, ..backoff::after_failure(previous, now_ms) }),
     }
 }
 
@@ -46,7 +50,7 @@ pub fn row_state(
             None => (State::Current, None),
         },
         _ => match recorded {
-            Some(Outcome::Failed(reason)) => (State::Failed, Some(reason.clone())),
+            Some(Outcome::Failed(reason) | Outcome::Refused(reason)) => (State::Failed, Some(reason.clone())),
             Some(Outcome::Waiting) => (State::Waiting, None),
             _ => (State::Updating, None),
         },
@@ -68,7 +72,7 @@ mod tests {
 
     #[test]
     fn settle_table() {
-        let old = Some(Failure { attempts: 2, at_ms: 100 });
+        let old = Some(Failure { attempts: 2, at_ms: 100, held: false });
         let cases = vec![
             ("success clears", old, Outcome::Current, None),
             ("busy keeps the record", old, Outcome::Waiting, old),
@@ -77,13 +81,19 @@ mod tests {
                 "failure counts up",
                 old,
                 Outcome::Failed("x".into()),
-                Some(Failure { attempts: 3, at_ms: 999 }),
+                Some(Failure { attempts: 3, at_ms: 999, held: false }),
+            ),
+            (
+                "a rolled back runner is held",
+                None,
+                Outcome::Refused("x".into()),
+                Some(Failure { attempts: 1, at_ms: 999, held: true }),
             ),
             (
                 "first failure",
                 None,
                 Outcome::Failed("x".into()),
-                Some(Failure { attempts: 1, at_ms: 999 }),
+                Some(Failure { attempts: 1, at_ms: 999, held: false }),
             ),
         ];
         for (name, previous, outcome, want) in cases {
@@ -107,6 +117,7 @@ mod tests {
     #[test]
     fn row_table() {
         let failed = Outcome::Failed("boom".into());
+        let refused = Outcome::Refused("rolled back".into());
         let cases: Vec<(&str, Action, bool, Option<&str>, Option<&Outcome>, (State, Option<String>))> = vec![
             ("busy shows updating", swap(), true, None, Some(&failed), (State::Updating, None)),
             ("keep and up is current", Action::Keep, false, None, None, (State::Current, None)),
@@ -133,6 +144,14 @@ mod tests {
                 Some("down"),
                 Some(&failed),
                 (State::Failed, Some("boom".into())),
+            ),
+            (
+                "a rolled back runner shows why",
+                swap(),
+                false,
+                None,
+                Some(&refused),
+                (State::Failed, Some("rolled back".into())),
             ),
             (
                 "work waiting on a busy runner",

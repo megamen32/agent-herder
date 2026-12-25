@@ -18,6 +18,10 @@ mod tree;
 mod select;
 #[path = "owner_callbacks/scan_pass.rs"]
 mod scan_pass;
+#[path = "owner_callbacks/evidence.rs"]
+mod evidence;
+#[path = "owner_callbacks/schedule.rs"]
+mod schedule;
 #[path = "owner_callbacks/read_backoff.rs"]
 mod read_backoff;
 #[path = "owner_callbacks/stopping.rs"]
@@ -41,10 +45,13 @@ mod reportable_tests;
 #[cfg(test)]
 #[path = "owner_callbacks/tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "owner_callbacks/scan_outer_tests.rs"]
+mod scan_outer_tests;
 use retry::{CallbackStamp, busy_stamp, callback_stamp, unchanged};
 use herder::{
     application::{
-        claude_web_parent::{ClaudeWebParent, CloudCompletion, cloud_wait_session, is_claude_web},
+        claude_web_parent::{ClaudeWebParent, CloudCompletion, cloud_wait_session, is_claude_web, session_refused},
         completion::{
             self, CompletionCore, OutboxItem, ParentSink, ParentSinkError, harness_serves,
         },
@@ -101,6 +108,7 @@ fn reportable<T>(turns: impl Iterator<Item = T>, chat_parent: bool) -> Vec<T> {
 /// Full thread reads are the expensive part of a tick. A start or a restart
 /// spreads its first pass over several ticks instead of holding one tick for
 /// every child.
+#[cfg(test)]
 const FULL_READ_BUDGET: usize = 8;
 
 fn callback_recorded(binding: &BoundOwner, child: &str, turn: &str) -> bool {
@@ -112,7 +120,7 @@ fn callback_recorded(binding: &BoundOwner, child: &str, turn: &str) -> bool {
 
 pub(super) fn callback_recorded_in(db: &rusqlite::Connection, child: &str, turn: &str) -> bool {
     let key = completion::outbox_key(child, turn);
-    completion::outbox_status(db, &key).is_some()
+    completion::recorded_key(db,&key)
 }
 
 fn skip_recorded_before_native_read(native_opencode: bool, recorded: bool) -> bool {
@@ -150,20 +158,6 @@ fn watch_owner(owner: &BoundOwner, wake: &tokio::sync::mpsc::UnboundedSender<Cal
 
 pub(super) fn start(bindings: Weak<Roster<BoundOwner>>) -> CallbackWaker {
     startup::start(&bindings);
-    let lease_bindings = bindings.clone();
-    let lease_runtime = tokio::runtime::Handle::current();
-    let live_leases = std::sync::Arc::new(std::sync::Mutex::default());
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            let Some(owners) = snapshot(&lease_bindings) else {
-                break;
-            };
-            let runtime = lease_runtime.clone();
-            let live = live_leases.clone();
-            let _ = tokio::task::spawn_blocking(move || scan_leases(&owners, &runtime, &live)).await;
-        }
-    });
     // Claude Web enrollments the local daemon spooled on this host.
     let spool_bindings = bindings.clone();
     tokio::spawn(async move {
@@ -185,23 +179,26 @@ pub(super) fn start(bindings: Weak<Roster<BoundOwner>>) -> CallbackWaker {
         wake: wake_tx.clone(),
     };
     let scan_bindings = bindings.clone();
-    let seen = std::sync::Arc::new(std::sync::Mutex::new((HashMap::new(), VecDeque::new())));
+    let state = std::sync::Arc::new(std::sync::Mutex::new(ScanState::default()));
     let mut tick = 0u32;
+    enum Request { Legacy, InputPolling, Full, Reactive(HashSet<DirtySession>) }
     tokio::spawn(async move {
         // Timer-only owners have no watcher clone, so retain the sender here.
         let _wake_guard = wake_tx;
         let mut legacy = tokio::time::interval(Duration::from_secs(2));
+        legacy.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut polling = tokio::time::interval(Duration::from_secs(45));
         polling.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         polling.reset();
         let mut fallback = tokio::time::interval(Duration::from_secs(5 * 60));
+        fallback.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            let kind = tokio::select! {
-                _ = legacy.tick() => ScanKind::Legacy,
-                _ = polling.tick() => ScanKind::InputPolling,
-                _ = fallback.tick() => ScanKind::Full,
+            let (request,event) = tokio::select! {
+                _ = legacy.tick() => (Request::Legacy,false),
+                _ = polling.tick() => (Request::InputPolling,false),
+                _ = fallback.tick() => (Request::Full,false),
                 wake = wake_rx.recv() => match wake {
-                    Some(CallbackWake::Full) => ScanKind::Full,
+                    Some(CallbackWake::Full) => (Request::Full,true),
                     Some(CallbackWake::Dirty(first)) => {
                         super::outboxes::SESSION_CHANGED.notify_one();
                         let mut dirty = DirtySessions(HashSet::from([first]));
@@ -209,69 +206,36 @@ pub(super) fn start(bindings: Weak<Roster<BoundOwner>>) -> CallbackWaker {
                         while let Ok(wake) = wake_rx.try_recv() {
                             match wake {
                                 CallbackWake::Full => force_full = true,
-                                CallbackWake::Dirty((instance, session)) => {
-                                    dirty.mark(&instance, &session)
-                                }
+                                CallbackWake::Dirty((instance,session)) => dirty.mark(&instance,&session),
                             }
                         }
-                        let dirty = dirty.take();
-                        // The set must live through the synchronous scan below.
-                        let Some(owners) = snapshot(&scan_bindings) else { break };
-                        let seen = seen.clone();
-                        let result = tokio::task::spawn_blocking(move || {
-                            let started = std::time::Instant::now();
-                            let Ok(mut seen) = seen.lock() else {
-                                return (0usize, 0usize, Duration::ZERO);
-                            };
-                            let (seen, cursor) = &mut *seen;
-                            let kind = if force_full {
-                                ScanKind::Full
-                            } else {
-                                ScanKind::Reactive(&dirty)
-                            };
-                            let (tracked, full_reads) = scan(&owners, seen, cursor, kind);
-                            (tracked, full_reads, started.elapsed())
-                        }).await;
-                        if let Ok((tracked, full_reads, elapsed)) = result
-                            && tracked > 0
-                        {
-                            herder::application::log_queue::line(format!(
-                                "parent callback event: children={tracked} thread_reads={full_reads} elapsed_ms={}",
-                                elapsed.as_millis()
-                            ));
-                        }
-                        continue;
+                        (if force_full { Request::Full } else { Request::Reactive(dirty.take()) },true)
                     }
                     None => break,
                 },
             };
-            let Some(owners) = snapshot(&scan_bindings) else {
-                break;
-            };
-            let seen = seen.clone();
+            let Some(owners) = snapshot(&scan_bindings) else { break };
+            let planner = state.clone();
             tick += 1;
-            let Ok((tracked, full_reads, elapsed)) = tokio::task::spawn_blocking(move || {
+            // Only the ledger/index selection is awaited. A slow AHAP history
+            // read never holds the pass or the selection mutex.
+            let Ok((owners,plan,elapsed)) = tokio::task::spawn_blocking(move || {
                 let started = std::time::Instant::now();
-                let Ok(mut seen) = seen.lock() else {
-                    return (0usize, 0usize, Duration::ZERO);
+                let kind = match &request {
+                    Request::Legacy => ScanKind::Legacy,
+                    Request::InputPolling => ScanKind::InputPolling,
+                    Request::Full => ScanKind::Full,
+                    Request::Reactive(dirty) => ScanKind::Reactive(dirty),
                 };
-                let (seen, cursor) = &mut *seen;
-                let (tracked, full_reads) = scan(&owners, seen, cursor, kind);
-                (tracked, full_reads, started.elapsed())
-            })
-            .await
-            else {
-                continue;
-            };
-            // Half a minute per line, plus every tick that read a thread or
-            // ran long: a slow scan starves the owner's other reads.
-            if tracked > 0
-                && (elapsed >= Duration::from_millis(500)
-                    || full_reads > 0
-                    || tick.is_multiple_of(15))
-            {
+                let plan = plan_scan_shared(&owners,&planner,kind);
+                (owners,plan,started.elapsed())
+            }).await else { continue };
+            let (registered,pending,scheduled)=(plan.registered,plan.pending,plan.scheduled_reads());
+            dispatch_plan(owners,state.clone(),plan);
+            if registered > 0 && (event || elapsed >= Duration::from_millis(500) || scheduled > 0 || tick.is_multiple_of(15)) {
+                let kind = if event { "event" } else { "scan" };
                 herder::application::log_queue::line(format!(
-                    "parent callback scan: children={tracked} thread_reads={full_reads} elapsed_ms={}",
+                    "parent callback {kind}: children={pending} registered={registered} scheduled_reads={scheduled} elapsed_ms={}",
                     elapsed.as_millis()
                 ));
             }

@@ -20,9 +20,10 @@ const KEEP: Duration = Duration::from_secs(10);
 const PATIENCE: Duration = Duration::from_secs(28);
 pub(super) const PAUSE: Duration = Duration::from_millis(200);
 
-/// Reads that open a chat in a browser or a cloud and may take tens of seconds.
+/// Reads that open a chat in a browser or a cloud, or wait for every harness
+/// of the machine, and may take tens of seconds.
 fn is_slow_read(tool: &str) -> bool {
-    matches!(tool, "session_messages" | "session_context" | "session_last_assistant")
+    matches!(tool, "session_list" | "session_messages" | "session_context" | "session_last_assistant")
 }
 
 /// The peer said that this slow read is still running, and there is time to ask again.
@@ -108,7 +109,8 @@ mod tests {
             ("session_messages", MeshdFailure::SendFailed, Duration::ZERO, false),
             ("session_messages", MeshdFailure::Refused("unsupported"), Duration::ZERO, false),
             ("deliver_message", running, Duration::ZERO, false),
-            ("session_list", running, Duration::ZERO, false),
+            ("session_list", running, Duration::ZERO, true),
+            ("discover_instances", running, Duration::ZERO, false),
         ] {
             assert_eq!(ask_again(tool, failure, elapsed), expected, "{tool} {failure:?} {elapsed:?}");
         }

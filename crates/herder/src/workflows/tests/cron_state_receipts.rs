@@ -7,18 +7,48 @@ async fn cron_tick_admits_and_acknowledges_the_same_occurrence_once() {
     let source = "export const on = {cron: '* * * * *'}; async function main() { return 42; }";
     app.workflows.save_source("sample", source, Some(0)).unwrap();
     let mut file = app.workflows.read().unwrap();
-    let due = unix_ms();
+    let due = 1_799_999_999_999;
     file.automations[0].next_fire_at_ms = Some(due);
     app.workflows.write(&file).unwrap();
 
-    app.tick_cron_automations();
-    app.tick_cron_automations();
+    // Both ticks observe the same occurrence, even at the end of a minute.
+    app.tick_cron_automations_at(due);
+    app.tick_cron_automations_at(due);
     let jobs = app.jobs.list().unwrap();
     assert_eq!(jobs.len(), 1);
     let automation = app.workflows.list_automations(Some("sample")).unwrap().remove(0);
     assert_eq!(automation.last_fired_at_ms, Some(due));
     assert_eq!(automation.last_run_id.as_deref(), Some(jobs[0].id.as_str()));
     assert_eq!(terminal(&app, &jobs[0].id).await.result, Some(json!(42)));
+}
+
+
+#[tokio::test]
+async fn cron_tick_crossing_minute_admits_two_distinct_occurrences() {
+    let directory = tempfile::tempdir().unwrap();
+    let app = hosted(directory.path(), Arc::new(FakeChild(Arc::new(AtomicUsize::new(0)))));
+    let source = "export const on = {cron: '* * * * *'}; async function main() { return 42; }";
+    app.workflows.save_source("sample", source, Some(0)).unwrap();
+    let due = 1_799_999_999_999;
+    let mut file = app.workflows.read().unwrap();
+    file.automations[0].next_fire_at_ms = Some(due);
+    app.workflows.write(&file).unwrap();
+    app.tick_cron_automations_at(due);
+    let first = app.jobs.list().unwrap();
+    assert_eq!(first.len(), 1);
+    let automation = app.workflows.list_automations(Some("sample")).unwrap().remove(0);
+    assert_eq!(automation.last_fired_at_ms, Some(due));
+    assert_eq!(automation.next_fire_at_ms, Some(due + 1));
+    app.tick_cron_automations_at(due + 1);
+    let jobs = app.jobs.list().unwrap();
+    assert_eq!(jobs.len(), 2);
+    assert_ne!(jobs[0].request_key, jobs[1].request_key);
+    let automation = app.workflows.list_automations(Some("sample")).unwrap().remove(0);
+    assert_eq!(automation.last_fired_at_ms, Some(due + 1));
+    assert_ne!(automation.last_run_id.as_deref(), Some(first[0].id.as_str()));
+    for job in jobs {
+        assert_eq!(terminal(&app, &job.id).await.result, Some(json!(42)));
+    }
 }
 
 #[test]

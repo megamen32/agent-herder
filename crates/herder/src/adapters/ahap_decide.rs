@@ -56,6 +56,27 @@ pub(super) fn browser_send_unconfirmed(
     browser_send_diagnostic(data).filter(|d| d.belongs_to(harness))
 }
 
+/// A correlated mutation reported terminal failure *after* admitting the input.
+/// This evidence is harness-independent and cannot be a pre-send refusal.
+pub(super) fn admitted_turn_failed(method: &str, error: &Value) -> Option<super::AhapError> {
+    let data = error.get("data")?.as_object()?;
+    const KEYS: &[&str] = &["admitted","nonRetryable","reason","nativeInputMessageId","inputId","sessionId","harness"];
+    let valid_id = |v: &Value| v.as_str().is_some_and(|id| !id.is_empty() && id.len() <= 4096 && !id.chars().any(char::is_control));
+    if method != "sendMessage" || error["code"] != -32000
+        || data.get("admitted").and_then(Value::as_bool) != Some(true)
+        || data.get("nonRetryable").and_then(Value::as_bool) != Some(true)
+        || !data.keys().all(|key| KEYS.contains(&key.as_str()))
+        || ["nativeInputMessageId","inputId","sessionId","harness"].iter().any(|key| data.get(*key).is_some_and(|v| !valid_id(v)))
+    { return None; }
+    let reason: String = data.get("reason")?.as_str()?.chars().filter(|c| !c.is_control()).take(NOT_SUBMITTED_REASON_MAX).collect();
+    if reason.trim().is_empty() { return None; }
+    // Only bounded receipt/correlation fields survive, never the raw error body.
+    let fields = ["nativeInputMessageId","inputId","sessionId","harness"].into_iter()
+        .filter_map(|key| data.get(key).filter(|v| valid_id(v)).map(|v| (key.to_owned(), v.clone())))
+        .collect();
+    Some(super::AhapError::TurnFailed { reason, data: Value::Object(fields) })
+}
+
 pub(super) fn should_restart(transport_closed: bool, timeout_reaped: bool, method: &str) -> bool {
     (transport_closed || timeout_reaped) && safe_read(method)
 }
@@ -205,5 +226,30 @@ mod tests {
         let bounded = not_submitted_reason(&proof(&long)).unwrap();
         assert_eq!(bounded.chars().count(), NOT_SUBMITTED_REASON_MAX);
         assert!(bounded.chars().all(|c| c == 'я'));
+    }
+}
+
+#[test]
+fn admitted_failed_turn_requires_exact_nonretryable_proof_and_send_method() {
+    use serde_json::json;
+    let base=json!({"code":-32000,"message":"synthetic","data":{"reason":"exact synthetic reason","admitted":true,"nonRetryable":true}});
+    assert!(matches!(admitted_turn_failed("sendMessage",&base),Some(super::AhapError::TurnFailed{reason,..}) if reason=="exact synthetic reason"));
+    assert!(admitted_turn_failed("createSession",&base).is_none());
+    for (field,val) in [("admitted",json!(false)),("nonRetryable",json!(false)),("reason",json!("")),("notSubmitted",json!(true)),("admissionUnknown",json!(true)),("inputId",json!(null))] {
+        let mut bad=base.clone();bad["data"][field]=val;
+        assert!(admitted_turn_failed("sendMessage",&bad).is_none(),"{field}");
+    }
+    let mut missing=base.clone();missing["data"].as_object_mut().unwrap().remove("nonRetryable");
+    assert!(admitted_turn_failed("sendMessage",&missing).is_none());
+}
+
+#[test]
+fn supplied_invalid_terminal_receipt_never_proves_admission() {
+    use serde_json::json;
+    let base=json!({"code":-32000,"message":"synthetic","data":{"reason":"fixture failure","admitted":true,"nonRetryable":true}});
+    assert!(admitted_turn_failed("sendMessage",&base).is_some());
+    for bad in [Value::Null,json!(""),json!(17),json!("invalid\n"),json!("x".repeat(4097))] {
+        let mut reply=base.clone();reply["data"]["nativeInputMessageId"]=bad;
+        assert!(admitted_turn_failed("sendMessage",&reply).is_none(),"present invalid receipt: {reply}");
     }
 }

@@ -88,8 +88,9 @@ pub fn detect_commands(
             } else if rest == " off" {
                 Command::Off
             } else if let Some(hint) = rest.strip_prefix(' ') {
+                // A task that begins on the command line may go on below it.
                 let hint = hint.trim();
-                if hint.is_empty() || hint.contains('\n') || hint.contains('\r') {
+                if hint.is_empty() {
                     return None;
                 }
                 Command::Start(Some(hint.into()))

@@ -56,6 +56,8 @@ use std::{os::unix::fs::MetadataExt, path::PathBuf};
 mod storage;
 mod authority_create;
 mod authority_handoff;
+mod turn_failed;
+#[cfg(test)] mod turn_failed_handoff_tests;
 mod authority_scope;
 mod authority_stop;
 mod types;

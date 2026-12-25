@@ -130,3 +130,10 @@ async fn socket_keeps_healthy_owners() {
     assert_eq!(data["sources"][1]["instance_ref"], "two");
     assert_eq!(data["sources"][1]["error"], "owner_deadline");
 }
+
+#[test]
+fn only_the_session_list_gets_a_long_deadline() {
+    for (tool, seconds) in [("session_list", 10), ("discover_nodes", 2), ("discover_instances", 2), ("session_messages", 2)] {
+        assert_eq!(patience(tool), Duration::from_secs(seconds), "{tool}");
+    }
+}

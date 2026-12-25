@@ -15,6 +15,8 @@ use std::time::Duration;
 pub enum SwapError {
     /// Another swap or a call in flight outlasted the patience. Not a failure: try again.
     Busy,
+    /// The new runner started but was rolled back: the old one was stopped and started again.
+    Refused(String),
     Failed(String),
 }
 
@@ -336,6 +338,7 @@ impl LiveOwners {
         match result {
             Ok(()) => Ok(()),
             Err(ReplaceError::Busy) => Err(SwapError::Busy),
+            Err(error @ ReplaceError::RolledBack(_)) => Err(SwapError::Refused(error.to_string())),
             Err(error) => Err(SwapError::Failed(error.to_string())),
         }
     }

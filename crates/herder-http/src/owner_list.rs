@@ -37,6 +37,10 @@ pub fn start_profiles(
         herder::qlog!("owner list not used at start path={} cause={reason}", list.display());
         Vec::new()
     });
+    let started: Vec<(String, Wanted, PathBuf)> = listed
+        .iter()
+        .map(|(instance, path, opened)| (instance.clone(), run::wanted_of(opened), path.clone()))
+        .collect();
     let argument_pairs = profiles
         .iter()
         .map(|profile| (profile.owner.instance.clone(), profile.clone()))
@@ -51,6 +55,7 @@ pub fn start_profiles(
         Some(Options {
             list,
             base,
+            listed: started,
             service_exec,
         }),
     )

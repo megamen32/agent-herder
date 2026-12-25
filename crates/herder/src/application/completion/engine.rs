@@ -10,9 +10,8 @@ impl<F: Fn() -> u64> CompletionCore<F> {
             .get_setting_versioned(SCOPE, key)
             .map_err(|_| OutboxError::StoreUnavailable)?
             .map(|(revision, raw)| {
-                serde_json::from_str(&raw)
-                    .map(|record| (revision, record))
-                    .map_err(|_| OutboxError::StoreUnavailable)
+                decode_record(key,&raw).map(|record|(revision,record))
+                    .map_err(|_|OutboxError::InvalidRecord)
             })
             .transpose()
     }
@@ -22,6 +21,7 @@ impl<F: Fn() -> u64> CompletionCore<F> {
         revision: u64,
         record: &Record,
     ) -> Result<bool, OutboxError> {
+        if !record_matches_key(key,record) { return Err(OutboxError::InvalidRecord); }
         let raw = serde_json::to_string(record).map_err(|_| OutboxError::StoreUnavailable)?;
         self.writer
             .compare_and_set_setting(SCOPE, key, revision, &raw, &(self.clock)().to_string())

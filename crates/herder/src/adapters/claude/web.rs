@@ -327,6 +327,11 @@ pub(in crate::adapters) async fn request(
 }
 
 async fn across(api: &str, dirs: &[PathBuf], call: &Call) -> Result<Value, Fault> {
+    if call.method() == "listHistory" {
+        let webs = futures_util::future::join_all(dirs.iter().map(|dir| bounded(web(api, dir)))).await;
+        let webs: Vec<_> = webs.into_iter().flatten().collect();
+        return super::span::history(&webs, call, super::span::WAIT).await;
+    }
     match plan(call.method()) {
         Plan::EveryAccount => {
             combine(futures_util::future::join_all(dirs.iter().map(|dir| one(api, dir, call))).await)

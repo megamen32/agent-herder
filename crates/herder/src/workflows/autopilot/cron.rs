@@ -228,7 +228,7 @@ pub fn paused_sweep_warnings(profile: &str, sweep: &Sweep) -> Vec<String> {
 }
 
 /// Edge: one account's sweep. Off writes nothing; a paused account touches nothing; otherwise the
-/// account is listed, one chat is read (the stalest allowed one, see `pace::pick_read`) and then the chats of open runs, then the
+/// account is listed, one chat is read (the stalest allowed one, see `pace::pick_read`) and then the chats of open runs and other stale ones, then the
 /// pace is saved when it changed. Ticks run one at a time on `turn` (production: `SWEEP_TURN`). The
 /// clock is read after the turn is held, and the read is stamped with the time it starts.
 #[allow(clippy::too_many_arguments)]

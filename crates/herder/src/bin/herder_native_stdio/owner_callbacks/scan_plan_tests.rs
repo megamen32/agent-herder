@@ -1,0 +1,128 @@
+use super::*;
+use herder::domain::address::NodeRef;
+
+fn instance(index:usize)->InstanceRef {
+    InstanceRef{node:NodeRef("node".into()),instance_id:format!("owner-{index}")}
+}
+fn peer(id:&str)->DeliveryPeer {
+    DeliveryPeer{host_id:"node".into(),harness:"codex".into(),native_session_id:id.into()}
+}
+fn row(id:&str,parent:&str,recorded:bool)->ObservedChild {
+    let child=TrackedChild {
+        reference:id.into(),target:peer(id),parent:peer(parent),
+        completion:Some(CloudCompletion{sender:peer(parent),turn_id:"turn".into(),name:None,not_before_ms:None}),
+    };
+    ObservedChild{
+        key:registration_key(std::path::Path::new("fixture"),"generation","owner",&child),
+        child,stamp:None,recorded,readiness:false,sent:None,backoff:None,
+    }
+}
+fn group(index:usize,children:Vec<ObservedChild>)->ObservedOwner {
+    ObservedOwner{index,instance:instance(index),event_feed:false,callback_inputs:false,controlled:false,children}
+}
+
+#[test]
+fn pure_pass_ignores_recorded_enrollments_before_selecting_pending_work() {
+    let mut rows:Vec<_>=(0..630).map(|i|row(&format!("done-{i}"),"root",true)).collect();
+    rows.push(row("pending","root",false));
+    let mut state=ScanState::default();
+    let plan=plan_observed(vec![group(0,rows)],&mut state,ScanKind::Full,1);
+    assert_eq!((plan.registered,plan.pending,plan.scheduled_reads()),(631,1,1));
+    assert_eq!(plan.work[0].child.reference,"pending");
+    assert_eq!(state.busy,HashSet::from([0]));
+}
+
+#[test]
+fn cycles_and_backoff_are_decisions_on_supplied_observations() {
+    let mut state=ScanState::default();
+    let plan=plan_observed(vec![group(0,vec![row("a","b",false),row("b","a",false),row("leaf","root",false)])],
+        &mut state,ScanKind::Full,1);
+    assert_eq!(plan.pending,1);
+    assert_eq!(plan.work[0].child.reference,"leaf");
+
+    for (at,sent,expected) in [(200,None,0),(200,Some(100),0),(200,Some(101),1),(30_100,None,1)] {
+        let mut candidate=row("child","root",false);
+        candidate.backoff=Some((1,100));
+        candidate.sent=sent;
+        let plan=plan_observed(vec![group(0,vec![candidate])],&mut ScanState::default(),ScanKind::Full,at);
+        assert_eq!(plan.scheduled_reads(),expected);
+    }
+}
+
+#[test]
+fn a_controlled_stamp_requires_change_or_an_explicit_retry() {
+    for retry in [false,true] {
+        let mut candidate=row("child","root",true);
+        candidate.stamp=Some(7);
+        let key=candidate.key.clone();
+        let mut owner=group(0,vec![candidate]);
+        owner.controlled=true;
+        let mut state=ScanState::default();
+        state.seen.insert(key,CallbackStamp{retry_pending:retry,..CallbackStamp::settled(7)});
+        assert_eq!(plan_observed(vec![owner],&mut state,ScanKind::Full,1).scheduled_reads(),usize::from(retry));
+    }
+    let mut state=ScanState::default();
+    state.seen.insert(row("removed","root",false).key,CallbackStamp::settled(7));
+    let dirty=HashSet::new();
+    plan_observed(vec![],&mut state,ScanKind::Reactive(&dirty),1);
+    assert_eq!(state.seen.len(),1);
+    plan_observed(vec![],&mut state,ScanKind::Full,1);
+    assert!(state.seen.is_empty());
+}
+
+#[test]
+fn queued_events_survive_other_passes_and_global_busy_slots_bound_work() {
+    let candidate=row("dirty","root",false);
+    let key=candidate.key.clone();
+    let mut owner=group(0,vec![candidate]);
+    owner.event_feed=true;
+    let mut state=ScanState::default();
+    state.pending.push_back(key.clone());
+    state.busy.insert(0);
+    let plan=plan_observed(vec![owner],&mut state,ScanKind::Legacy,1);
+    assert_eq!(plan.scheduled_reads(),0);
+    assert!(state.pending == VecDeque::from([key.clone()]));
+    state.busy.clear();
+    let mut owner=group(0,vec![row("dirty","root",false)]);
+    owner.event_feed=true;
+    assert_eq!(plan_observed(vec![owner],&mut state,ScanKind::Legacy,2).scheduled_reads(),1);
+
+    let mut state=ScanState{busy:(0..24).collect(),..Default::default()};
+    let plan=plan_observed(vec![group(24,vec![row("one","root",false)]),group(25,vec![row("two","root",false)])],
+        &mut state,ScanKind::Full,1);
+    assert_eq!(plan.scheduled_reads(),1);
+    assert_eq!(state.busy.len(),25);
+}
+
+#[test]
+fn pending_readiness_needs_no_native_read_of_recorded_turn() {
+    let mut candidate=row("child","root",true);
+    candidate.readiness=true;
+    let plan=plan_observed(vec![group(0,vec![candidate])],&mut ScanState::default(),ScanKind::Full,1);
+    assert_eq!(plan.pending,1);
+    assert_eq!(plan.work.len(),1);
+    assert_eq!(plan.scheduled_reads(),0);
+}
+
+
+#[test]
+fn observation_io_does_not_hold_the_selection_mutex() {
+    let state=std::sync::Mutex::new(ScanState::default());
+    let (entered_tx,entered_rx)=std::sync::mpsc::channel();
+    let (release_tx,release_rx)=std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let state_ref=&state;
+        let observer=scope.spawn(move || {
+            plan_shared_with(state_ref,ScanKind::Full,1,|_| {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                Vec::new()
+            },||false)
+        });
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let unlocked=state.try_lock().is_ok();
+        release_tx.send(()).unwrap();
+        assert_eq!(observer.join().unwrap().scheduled_reads(),0);
+        assert!(unlocked,"observation held selection state");
+    });
+}

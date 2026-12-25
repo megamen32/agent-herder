@@ -88,7 +88,11 @@ impl AhapClient {
                 state.init_pending = false;
                 if method == "init" { return result; }
             }
-            let result = rpc(state, method, params.clone(), budget.rpc_timeout(deadline.saturating_duration_since(Instant::now())), &self.harness);
+            // Only a provably unsent operation can reach another iteration.
+            // Creation gets its own actual RPC budget; ordinary methods
+            // still share the original queue/preflight/RPC deadline.
+            let timeout = budget.rpc_timeout(deadline.saturating_duration_since(Instant::now()));
+            let result = rpc(state, method, params.clone(), timeout, &self.harness);
             if let Err(error) = &result {
                 if retry_after(error, state.transport_closed, state.write_restart_safe, attempted, self.owner_managed, method) { continue; }
                 if matches!(error, AhapError::BeforeSend) && state.transport_closed && state.write_restart_safe && is_write(method) {
