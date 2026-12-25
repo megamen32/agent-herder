@@ -132,6 +132,19 @@ struct Call {
     id: Value,
     method: String,
     params: Value,
+    /// When the runner read the request: a write that waited behind another call says so (`queued_ms`).
+    arrived: Instant,
+}
+
+/// Pure: the diag line of a call that stood in the queue for a second or more before it ran; `None` when it did not.
+fn queued_line(method: &str, queued_ms: u64, params: &Value) -> Option<String> {
+    (queued_ms >= 1_000).then(|| super::outcome_line::tagged(format!("chatgpt queued method={} queued_ms={queued_ms}", method.chars().filter(|c| c.is_ascii_alphanumeric()).take(40).collect::<String>()), params))
+}
+
+#[test]
+fn a_call_that_waited_a_second_says_how_long() {
+    assert_eq!(queued_line("sendMessage", 20_500, &json!({"id": "chatgpt::6b2dceaf-52c8"})).as_deref(), Some("chatgpt queued method=sendMessage queued_ms=20500 chat=6b2dceaf"));
+    assert_eq!(queued_line("sendMessage", 999, &json!({})), None);
 }
 
 enum Frame {
@@ -175,7 +188,7 @@ async fn next_frame(input: &mut (impl AsyncBufRead + Unpin), line: &mut Vec<u8>)
         Err(_) => return Ok(Frame::Reply(RpcError::Parse.frame(&Value::Null))),
     };
     Ok(match request(&parsed) {
-        Ok((id, method, params)) => Frame::Call(Call { id: id.clone(), method: method.to_owned(), params: params.clone() }),
+        Ok((id, method, params)) => Frame::Call(Call { id: id.clone(), method: method.to_owned(), params: params.clone(), arrived: Instant::now() }),
         Err(error) => Frame::Reply(error.frame(&Value::Null)),
     })
 }
@@ -194,6 +207,7 @@ async fn run_call<D: Dispatcher>(
 ) -> io::Result<bool> {
     let busy = dispatcher.busy();
     let started = Instant::now();
+    if let Some(line) = queued_line(&call.method, call.arrived.elapsed().as_millis() as u64, &call.params) { crate::adapters::chatgpt::diag_emit(&line); }
     async fn answer_busy<D: Dispatcher>(busy: &D::Busy, call: &Call) -> Option<Result<Value, RpcError>> {
         D::answer_while_busy(busy, &call.method, &call.params).await
     }
