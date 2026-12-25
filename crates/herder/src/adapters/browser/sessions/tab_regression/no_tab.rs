@@ -17,6 +17,8 @@ struct NoTab {
     needs_reload: std::sync::atomic::AtomicBool,
     /// The site answered the page's own request for the chat with 429.
     limited: std::sync::atomic::AtomicBool,
+    /// The page says "We couldn't open this chat" and has no editor until its button is pressed.
+    not_opened: std::sync::atomic::AtomicBool,
     keep_broken: std::sync::atomic::AtomicBool,
     /// The tab that shows the chat cannot tell its activity (the page is not readable).
     unreadable: std::sync::atomic::AtomicBool,
@@ -66,6 +68,15 @@ impl BrowserMcp for NoTab {
                 if expr.contains("herder.chatgpt.baseline") && self.needs_reload.load(Ordering::SeqCst) {
                     return Ok(json!({"result":{"value":{"origin":"https://chatgpt.com","scope":"a".repeat(64),"error":"cache_miss"}}}));
                 }
+                if expr.contains("herder.open-again look") {
+                    return Ok(json!({"result":{"value":{"path":path,"pending":true,"messages":false,"buttons":[self.not_opened.load(Ordering::SeqCst) as u8]}}}));
+                }
+                if expr.contains("herder.open-again press") {
+                    return Ok(json!({"result":{"value":self.not_opened.swap(false, Ordering::SeqCst)}}));
+                }
+                if expr.contains("herder.chatgpt.baseline") && self.not_opened.load(Ordering::SeqCst) {
+                    return Ok(json!({"result":{"value":{"origin":"https://chatgpt.com","scope":"a".repeat(64),"error":"preflight","blocker":"editor_unavailable"}}}));
+                }
                 if expr.contains("herder.page-limited") {
                     return Ok(json!({"result":{"value":self.limited.load(Ordering::SeqCst)}}));
                 }
@@ -106,7 +117,7 @@ fn no_tab_config(home: &std::path::Path, name: &str) -> (Config, Arc<NoTab>) {
     let mut config = config(home, Arc::new(Browser::default()));
     config.browser_id = Some(name.into());
     let route = DraftStore::target_binding("chatgpt", &config.scope, "fixture", "node", "instance", "anchor");
-    let browser = Arc::new(NoTab { created: AtomicUsize::new(0), navigated: Default::default(), clicks: AtomicUsize::new(0), anchor_key: format!("chatgpt:{route}"), loading_probes: AtomicUsize::new(0), probes: AtomicUsize::new(0), chat_tab_says: Default::default(), needs_reload: Default::default(), limited: Default::default(), keep_broken: Default::default(), unreadable: Default::default(), reloads: AtomicUsize::new(0), anchor_closed: AtomicUsize::new(0) });
+    let browser = Arc::new(NoTab { created: AtomicUsize::new(0), navigated: Default::default(), clicks: AtomicUsize::new(0), anchor_key: format!("chatgpt:{route}"), loading_probes: AtomicUsize::new(0), probes: AtomicUsize::new(0), chat_tab_says: Default::default(), needs_reload: Default::default(), limited: Default::default(), not_opened: Default::default(), keep_broken: Default::default(), unreadable: Default::default(), reloads: AtomicUsize::new(0), anchor_closed: AtomicUsize::new(0) });
     config.bezbrowser = Some(browser.clone());
     (config, browser)
 }
@@ -450,4 +461,23 @@ async fn a_429_of_the_page_itself_silences_the_round_over_old_chats() {
         assert_eq!(book(name, "asked-for", in_two_minutes + 61_000), Ok(()), "{name}: somebody who asked is not held back");
         sessions.close().await;
     }
+}
+
+/// Live 25.12.2026 23:25: four sends into such a page were refused with `chatgpt_editor_unavailable`, 41 s each. The reload
+/// meant for it never ran: the draft guard needs an editor to look at.
+#[tokio::test]
+async fn a_send_into_a_page_that_could_not_open_its_chat_presses_try_again_and_goes_on() {
+    let home = tempfile::tempdir().unwrap();
+    let (config, browser) = no_tab_config(home.path(), "no-tab-not-opened");
+    *browser.chat_tab_says.lock().unwrap() = Some("hello".into());
+    browser.not_opened.store(true, Ordering::SeqCst);
+    let mut sessions = Sessions::open(&config).await.unwrap();
+    let draft = sessions.drafts.create("fixture").unwrap();
+    sessions.drafts.begin(&draft.id).unwrap();
+    sessions.drafts.bind(&draft.id, REMOTE, "input", "bezbrowser-tab-777").unwrap();
+    let id = config.provider.public_draft(&draft);
+    let receipt = sessions.send(&config, &id, "followup", "hello again", &[], None, None).await;
+    assert_eq!(receipt.unwrap(), "receipt");
+    assert_eq!((browser.reloads.load(Ordering::SeqCst), browser.clicks.load(Ordering::SeqCst)), (0, 1), "sent once, nothing reloaded");
+    sessions.close().await;
 }

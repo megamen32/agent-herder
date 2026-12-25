@@ -186,3 +186,35 @@ fn a_page_without_its_conversation_does_not_keep_an_old_pause_alive() {
     assert_eq!(after_sweep(&state, 10, &[Reading::Read, no_data]), Backoff::default(), "another chat was read: the account is well");
     assert_eq!(after_sweep(&state, 10, &[no_data]), state.backoff, "alone it neither lengthens nor clears the schedule");
 }
+
+/// `OneTab`, and how often its page was asked to try to open the chat again.
+struct AskedAgain(OneTab, std::sync::atomic::AtomicUsize);
+
+impl BrowserMcp for AskedAgain {
+    fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
+        let script = args["params"]["expression"].as_str().unwrap_or_default();
+        if script.contains("herder.open-again look") {
+            return Ok(json!({"result": {"value": {"path": "/c/abc", "pending": true, "messages": false, "buttons": [1]}}}));
+        }
+        if script.contains("herder.open-again press") {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            return Ok(json!({"result": {"value": true}}));
+        }
+        self.0.call(tool, args)
+    }
+}
+
+/// Live 25.12.2026: the tab of a working chat showed "We couldn't open this chat" for 23 minutes; every sweep failed to read
+/// it and nothing asked the page to try again, so a run stops after 30 minutes "without progress".
+#[tokio::test]
+async fn a_page_that_could_not_open_its_chat_is_asked_to_try_again_once_not_at_every_sweep() {
+    let claim = Ok(json!({"tabId": 1, "leaseId": "lease", "sessionId": "session"}));
+    let page = json!({"result": {"value": {"origin": "https://chatgpt.com", "path": "/c/abc", "href": "https://chatgpt.com/c/abc", "scope": "acct-again", "error": "cache_miss"}}});
+    let browser = Arc::new(AskedAgain(OneTab { claim, page, loses_lease: false.into(), refused: &[] }, Default::default()));
+    for _ in 0..2 {
+        let identity = CdpTargetIdentity { node_id: "n".into(), instance_id: "i".into(), browser_context_id: "bt-again".into(), target_id: "bezbrowser".into() };
+        let found = discover(browser.clone(), identity, "acct-again", &Pace::default(), &|| 0, &[]).await.unwrap();
+        assert!(found.details.contains_key("abc"), "{:?}", found.chats);
+    }
+    assert_eq!(browser.1.load(Ordering::SeqCst), 1);
+}
