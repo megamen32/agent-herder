@@ -61,16 +61,16 @@ fn zcode_create_waits_for_a_busy_runner_without_losing_rpc_budget() {
 // Here both operations individually fit in the ordinary deadline. The old
 // shared clock kills the runner during the second RPC, leaving the create
 // unknown; the new clock gives that RPC its full original execution budget.
-#[test]
-fn zcode_create_is_not_killed_after_a_shorter_queued_call() {
+fn create_is_not_killed_after_a_shorter_queued_call(harness: &str, method: &str) {
     let script = SCRIPT
-        .replace("opencode", "zcode")
+        .replace("opencode", harness)
         .replace("time.sleep(1)", "time.sleep(6)")
         .replace(
             "elif m=='createSession':v=",
             "elif m=='createSession':time.sleep(6);v=",
-        );
-    let (fixture, client) = fixture_harness(&script, Duration::from_secs(10), false, "zcode");
+        )
+        .replace("createSession", method);
+    let (fixture, client) = fixture_harness(&script, Duration::from_secs(10), false, harness);
     let trace_path = fixture.0.join("trace");
     thread::scope(|scope| {
         let busy = scope.spawn(|| client.call("sendMessage", json!({})));
@@ -86,7 +86,7 @@ fn zcode_create_is_not_killed_after_a_shorter_queued_call() {
             );
             thread::sleep(Duration::from_millis(10));
         }
-        let result = client.call("createSession", json!({}));
+        let result = client.call(method, json!({}));
         assert!(busy.join().unwrap().is_ok());
         assert_eq!(result.unwrap()["id"], "ses_fixture");
         assert!(client.call("getSessionMessages", json!({})).is_ok());
@@ -98,10 +98,25 @@ fn zcode_create_is_not_killed_after_a_shorter_queued_call() {
             "initialize",
             "init",
             "sendMessage",
-            "createSession",
+            method,
             "getSessionMessages"
         ]
     );
+}
+
+#[test]
+fn zcode_create_is_not_killed_after_a_shorter_queued_call() {
+    create_is_not_killed_after_a_shorter_queued_call("zcode", "createSession");
+}
+
+#[test]
+fn opencode_create_is_not_killed_after_a_shorter_queued_call() {
+    create_is_not_killed_after_a_shorter_queued_call("opencode", "createSession");
+}
+
+#[test]
+fn codex_create_with_options_is_not_killed_after_a_shorter_queued_call() {
+    create_is_not_killed_after_a_shorter_queued_call("codex", "createSessionWithOptions");
 }
 
 #[test]

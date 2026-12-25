@@ -508,7 +508,7 @@ impl AhapClient {
             return side.read(method, params, self.timeout);
         }
         let started = Instant::now();
-        let budget = call_budget::CallBudget::for_method(&self.harness, method, self.timeout);
+        let budget = call_budget::CallBudget::for_method(method, self.timeout);
         let mut lease = self.checkout(started + budget.queue_timeout()).map_err(|e| match e {
             AhapError::BeforeSend if safe_read(method) => {
                 AhapError::Read(ReadFailure::QueueTimeout)
