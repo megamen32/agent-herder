@@ -19,6 +19,7 @@ use std::{
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    sync::atomic::{AtomicU64, Ordering},
     thread,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -37,6 +38,15 @@ fn write_private(path: &Path, value: &impl Serialize) {
     file.write_all(b"\n").unwrap();
     file.sync_all().unwrap();
 }
+/// Pure: the folder name of one fixture. The clock alone is not unique: two tests running in parallel can read the
+/// same nanosecond, so the number of the fixture in this process is part of the name.
+fn root_name(pid: u32, nanos: u128, fixture: u64) -> String {
+    format!("herder-release-bridge-{pid}-{nanos}-{fixture}")
+}
+#[test]
+fn fixtures_made_in_the_same_nanosecond_get_different_folders() {
+    assert_ne!(root_name(7, 1_798_160_000_000_000_000, 0), root_name(7, 1_798_160_000_000_000_000, 1));
+}
 struct Fixture {
     root: PathBuf,
     executable: PathBuf,
@@ -51,14 +61,9 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
-        let root = std::env::temp_dir().join(format!(
-            "herder-release-bridge-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(root_name(std::process::id(), nanos, NEXT.fetch_add(1, Ordering::Relaxed)));
         fs::create_dir(&root).unwrap();
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
         let executable = root.join("herder_resource_bridge");
