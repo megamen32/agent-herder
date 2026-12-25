@@ -103,16 +103,17 @@ pub fn verdict(cwd: &str, reply: &Result<Value, ZcodeConnectionError>) -> Outcom
     }
 }
 
-/// Refusals that come before any native write: too many open drafts, or a pending send in the
-/// journal. `None` when the create may proceed.
-pub fn before_send(open_drafts: usize, pending: bool) -> Option<&'static str> {
-    if open_drafts >= 32 {
-        Some("ZCode: открыто слишком много черновиков.")
-    } else if pending {
-        Some("ZCode журнал ждёт исхода прошлой отправки.")
-    } else {
-        None
-    }
+/// A pending journal refuses before any draft is removed or native write attempted.
+pub fn before_send(_open_drafts: usize, pending: bool) -> Option<&'static str> {
+    pending.then_some("ZCode журнал ждёт исхода прошлой отправки.")
+}
+
+/// Oldest available drafts, with session ID as a deterministic tie breaker.
+fn oldest_available<'a>(entries: impl Iterator<Item = (&'a str, u64)>, protected: Option<&str>) -> Vec<String> {
+    let mut entries: Vec<_> = entries.collect();
+    let remove = entries.len().saturating_sub(31);
+    entries.sort_unstable_by_key(|&(id, age)| (age, id));
+    entries.into_iter().filter(|(id, _)| Some(*id) != protected).take(remove).map(|(id, _)| id.to_owned()).collect()
 }
 
 /// What the journal settlement of one create means: bind it, prove it absent, or leave it unknown.
@@ -205,7 +206,8 @@ impl Writer<'_> {
         if let Some(reason) = before_send(drafts.len(), j.pending.is_some()) {
             return Err(not_submitted(&not_created(reason)));
         }
-        let trace = trace(entropy());
+        let creation = entropy();
+        let trace = trace(creation);
         let key = format!("create:{trace}");
         let refusal = |reason: &str| not_submitted(&not_created(reason));
         validate_request(&opts.cwd, &trace, &opts.name, "")
@@ -234,6 +236,10 @@ impl Writer<'_> {
             mcp_servers: &prepared.mcp_servers,
             model: prepared.model.as_ref(),
         });
+        // The synchronous writer has already taken any sending draft out of this map.
+        for id in oldest_available(drafts.iter().map(|(id, (_, _, _, age))| (id.as_str(), *age)), None) {
+            drafts.remove(&id);
+        }
         let mut settled = None;
         let fenced = self.lease.send(j, &trace, &key, || {
             let outcome = verdict(&opts.cwd, &rt.block_on(conn.create_session(args.clone())));
@@ -247,7 +253,7 @@ impl Writer<'_> {
         match (settle_create(fenced.is_ok(), settled, &opts.cwd), fenced) {
             (Settlement::Bound { session, proof }, Ok(journal)) => {
                 self.bind(rt, &mut conn, &journal, &session, &trace, &opts)?;
-                drafts.insert(session.clone(), (conn, proof, opts.cwd.clone()));
+                drafts.insert(session.clone(), (conn, proof, opts.cwd.clone(), creation.2));
                 Ok(
                     json!({"id": session, "harness": "zcode", "hostId": self.instance.reference.node.0,
                     "cwd": opts.cwd, "status": "idle", "needsPermission": false, "title": opts.name,

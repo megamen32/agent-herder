@@ -145,11 +145,11 @@ fn not_submitted_carries_the_proof_fields_on_the_precondition_fault() {
 }
 
 #[test]
-fn before_send_refuses_full_drafts_and_a_pending_send_only() {
-    assert_eq!(before_send(0, false), None);
-    assert_eq!(before_send(31, false), None);
-    assert!(before_send(32, false).is_some_and(|r| r.contains("черновиков")));
-    assert!(before_send(0, true).is_some_and(|r| r.contains("исхода")));
+fn before_send_allows_draft_eviction_but_refuses_pending_journal() {
+    for count in [0, 31, 32, 33] {
+        assert_eq!(before_send(count, false), None, "count={count}");
+        assert_eq!(before_send(count, true), Some("ZCode журнал ждёт исхода прошлой отправки."));
+    }
 }
 
 #[test]
@@ -183,4 +183,25 @@ fn settlement_binds_only_a_recorded_created_send() {
         matches!(&refused, Settlement::Absent(r) if r.contains("/w") && r.contains("nope")),
         "{refused:?}"
     );
+}
+
+#[test]
+fn oldest_available_drafts_table() {
+    for (count, protected, returned, expected) in [
+        (31, None, false, vec![]),
+        (32, None, false, vec![0]),
+        (33, None, false, vec![0, 1]),
+        (32, Some(0), false, vec![1]),
+        (33, Some(0), true, vec![1, 2]),
+        (32, None, true, vec![0]),
+    ] {
+        let mut entries: Vec<_> = (0..count).rev().map(|n| (format!("s{n:02}"), n as u64)).collect();
+        if returned {
+            let oldest = entries.pop().unwrap();
+            entries.insert(0, oldest);
+        }
+        let protected = protected.map(|n| format!("s{n:02}"));
+        let actual = oldest_available(entries.iter().map(|(id, age)| (id.as_str(), *age)), protected.as_deref());
+        assert_eq!(actual, expected.into_iter().map(|n| format!("s{n:02}")).collect::<Vec<_>>());
+    }
 }
