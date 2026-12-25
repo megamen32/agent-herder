@@ -247,3 +247,86 @@ fn store_failure_has_absolute_paths() {
     assert_eq!(result["lease"], "unavailable_proceeding");
     assert_eq!(result["files"], files(&dir, "deploy"));
 }
+
+#[test]
+fn queue_wait_projection_uses_the_enqueue_and_reservation_times_only() {
+    for (enqueued, granted, position, now, expected) in [
+        (10, None, 1, 10, json!(0)),
+        (10, None, 2, 25, json!(15)),
+        (10, Some(10), 0, 25, json!(0)),
+        (10, Some(20), 0, 20, json!(10)),
+        (10, Some(20), 0, 50, json!(10)),
+        (10, None, 0, 50, json!(null)), // legacy holder, no grant time
+        (10, None, 1, 9, json!(null)), // reversed queue clock
+        (10, Some(9), 0, 50, json!(null)), // impossible grant before enqueue
+        (10, Some(20), 0, 19, json!(null)), // current clock before grant
+        (10, Some(20), 1, 50, json!(null)), // inconsistent queued/granted entry
+    ] {
+        let mut entry = Entry::new("synthetic".into(), "fixture".into(), 60, enqueued);
+        entry.granted_at = granted;
+        let view = entry.view(position, now);
+        assert_eq!(view.get("queue_wait_seconds"), Some(&expected),
+            "queue wait enqueued={enqueued} granted={granted:?} position={position} now={now}");
+        assert_eq!(view["age_seconds"], now.saturating_sub(granted.unwrap_or(enqueued)),
+            "existing holder age contract");
+    }
+}
+
+#[test]
+fn wait_to_offer_survives_exact_disk_reopen_and_renewal_without_claiming_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |op, now| apply(dir.path(), "fixture-wait", op, now);
+    let patient = |id: &str, ttl, now| {
+        Operation::Acquire(Entry::new(id.into(), format!("q-{id}"), ttl, now).patient())
+    };
+    let granted = run(patient("holder", 1000, 100), 100);
+    let queued = run(patient("waiter", 120, 110), 110);
+    let waiting = run(Operation::Status, 130)["queue"][0].clone();
+    assert_eq!(queued["status"], "queued");
+    assert_eq!(waiting["queue_id"], "q-waiter");
+    assert_eq!(waiting["age_seconds"], 20);
+    // Release really promotes the next patient waiter into a durable offer.
+    assert_eq!(run(Operation::Release("holder".into()), 160)["status"], "released");
+    let offered = run(Operation::Status, 160)["holder"].clone();
+    assert_eq!(offered["queue_id"], "q-waiter");
+    assert_eq!(offered["offered"], true);
+    assert_eq!(offered["age_seconds"], 0);
+    assert_eq!(offered["expires_at"], 160 + OFFER);
+
+    let lease_path = Path::new(granted["files"]["lease"].as_str().unwrap());
+    let queue_path = Path::new(granted["files"]["queue"].as_str().unwrap());
+    let prior_lease = fs::read(lease_path).unwrap();
+    let prior_queue = fs::read(queue_path).unwrap();
+    // An advisory peek is not a wake, a new grant or a storage mutation.
+    let advisory = peek(dir.path(), "fixture-wait", 170).unwrap()["holder"].clone();
+    assert_eq!(advisory["offered"], true);
+    assert_eq!(fs::read(lease_path).unwrap(), prior_lease);
+    assert_eq!(fs::read(queue_path).unwrap(), prior_queue);
+
+    // Each apply opens the existing durable files anew; taking an offer and
+    // renewing the TTL must not rewrite the historical waiting interval.
+    let taken = run(patient("waiter", 120, 180), 180);
+    assert_eq!(taken["queue_id"], "q-waiter");
+    assert_eq!(taken["offered"], false);
+    assert_eq!(taken["age_seconds"], 20);
+    assert_eq!(taken["expires_at"], 300);
+    let renewed = run(Operation::Renew("waiter".into(), 150), 190);
+    assert_eq!(renewed["expires_at"], 340);
+    let reopened = run(Operation::Status, 200)["holder"].clone();
+    assert_eq!(reopened["age_seconds"], 40);
+    let entries = read(lease_path, &mut vec![]).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].enqueued_at, 110);
+    assert_eq!(entries[0].granted_at, Some(160));
+    assert_eq!(entries[0].heartbeat_at, Some(190));
+
+    // All real authority operations and persisted timestamps are proved
+    // above. The new read projection must report the wait to reservation,
+    // not the later duration until the waiter took the offer or renewed.
+    assert_eq!(granted.get("queue_wait_seconds"), Some(&json!(0)));
+    assert_eq!(queued.get("queue_wait_seconds"), Some(&json!(0)));
+    assert_eq!(waiting.get("queue_wait_seconds"), Some(&json!(20)));
+    for view in [offered, advisory, taken, renewed, reopened] {
+        assert_eq!(view.get("queue_wait_seconds"), Some(&json!(50)), "lost durable wait interval: {view}");
+    }
+}
