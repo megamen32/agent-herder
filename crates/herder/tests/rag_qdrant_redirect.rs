@@ -7,12 +7,16 @@ use std::{
 #[tokio::test]
 async fn qdrant_redirect_is_not_treated_as_success() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let state = directory.path().join("rag.json");
+    std::fs::write(directory.path().join("rag.json.qwen1024-v1"), r#"{"qwen_activation":{"collection":"agent_herder_sessions_v1_qwen1024_v1","model":"qwen3-embedding-fast-1024-v1","dimensions":1024,"verified":true}}"#).unwrap();
     unsafe {
+        std::env::set_var("AGENT_HERDER_RAG_STATE", state);
         std::env::set_var(
             "AGENT_HERDER_QDRANT_URL",
             format!("http://{}", listener.local_addr().unwrap()),
         );
-        std::env::set_var("AGENT_HERDER_EMBEDDING_URL", "http://127.0.0.1:1");
+        std::env::set_var("AGENT_HERDER_EMBEDDING_URL", "http://127.0.0.1:1/v1/embeddings");
         std::env::set_var("AGENT_HERDER_EMBEDDING_TOKEN", "fixture-only");
     }
     let server = thread::spawn(move || {

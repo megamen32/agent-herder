@@ -39,6 +39,9 @@ fn settings_for_path(legacy: &std::path::Path) -> Value {
         Err(_) => Value::Null,
     }
 }
+pub fn migration_active(state: &Value) -> bool {
+    collection_contract::activated(state)
+}
 pub fn settings() -> Value {
     settings_for_path(&path(
         "AGENT_HERDER_RAG_STATE",
@@ -48,7 +51,8 @@ pub fn settings() -> Value {
 /// UI projection of the existing opt-in, without exposing checkpoint keys.
 pub fn settings_view() -> Value {
     let state = settings();
-    let background = indexing::background_enabled();
+    let active = migration_active(&state);
+    let background = active && indexing::background_enabled();
     let mut run = state
         .get("run")
         .cloned()
@@ -56,7 +60,7 @@ pub fn settings_view() -> Value {
     if !background {
         run["status"] = json!("paused");
     }
-    json!({"enabled":state["options"]["enabled"]==true,"backgroundIndexing":background,
+    json!({"enabled":active && state["options"]["enabled"]==true,"qwenActivation":active,"backgroundIndexing":background,
         "harnesses":state["options"].get("harnesses").cloned().unwrap_or(json!({"codex":true,"zcode":true,"opencode":true})),
         "collection":COLLECTION,"dimensions":DIMENSIONS,"model":MODEL,"run":run})
 }
@@ -152,16 +156,16 @@ pub async fn qdrant_ready() -> bool {
         Some(token) => request.bearer_auth(token),
         None => request,
     };
-    readiness_status(
-        request
-            .send()
-            .await
-            .ok()
-            .map(|response| response.status().as_u16()),
-    )
-}
-fn readiness_status(status: Option<u16>) -> bool {
-    status.is_some_and(|code| (200..300).contains(&code))
+    let Ok(response) = request.send().await else {
+        return false;
+    };
+    let status = response.status().as_u16();
+    if status != 200 {
+        return false;
+    }
+    response.json::<Value>().await.is_ok_and(|body| {
+        collection_contract::collection_compatible(status, &body)
+    })
 }
 fn validated_qdrant_token(base: &str, token: Option<String>) -> Option<Option<String>> {
     let Some(token) = token else {
@@ -179,20 +183,7 @@ fn validated_qdrant_token(base: &str, token: Option<String>) -> Option<Option<St
 }
 #[cfg(test)]
 mod qdrant_configuration_tests {
-    use super::{readiness_status, validated_qdrant_token};
-    #[test]
-    fn readiness_requires_a_successful_http_response() {
-        for (status, expected) in [
-            (None, false),
-            (Some(200), true),
-            (Some(204), true),
-            (Some(307), false),
-            (Some(401), false),
-            (Some(503), false),
-        ] {
-            assert_eq!(readiness_status(status), expected);
-        }
-    }
+    use super::validated_qdrant_token;
     #[test]
     fn credential_requires_secure_transport_or_loopback() {
         for (url, token, accepted) in [
@@ -219,6 +210,9 @@ fn embedding_endpoint(raw: &str) -> Option<String> {
 }
 impl VectorIndex {
     pub fn configured() -> Option<Self> {
+        if !migration_active(&settings()) {
+            return None;
+        }
         let connection = QdrantConnection::configured()?;
         Some(Self {
             client: Client::builder()
@@ -268,16 +262,24 @@ impl VectorIndex {
         struct Reply {
             result: Vec<Hit>,
         }
+        if !migration_active(&settings()) {
+            return Err("Qwen migration not activated".into());
+        }
         let collection = self
             .qdrant(self.qdrant_client.get(&self.collection))
             .send()
             .await
             .map_err(|e| failure("Qdrant collection", e))?;
-        if !collection.status().is_success() {
-            return Err(format!(
-                "Qdrant collection: HTTP {}",
-                collection.status().as_u16()
-            ));
+        let status = collection.status().as_u16();
+        if status != 200 {
+            return Err(format!("Qdrant collection: HTTP {status}"));
+        }
+        let body = collection.json::<Value>().await.map_err(|e| failure("Qdrant collection", e))?;
+        if !collection_contract::collection_compatible(status, &body) {
+            return Err("incompatible collection".into());
+        }
+        if !migration_active(&settings()) {
+            return Err("Qwen migration not activated".into());
         }
         let vector = self
             .embed(&[scrub(query)])
@@ -328,6 +330,7 @@ pub fn scrub(text: &str) -> String {
     PATTERNS[2].replace_all(&t, "${1}[redacted]").into_owned()
 }
 
+mod collection_contract;
 mod embedding_reply;
 mod index_receipt;
 pub mod indexing;
@@ -344,7 +347,7 @@ mod qwen_embedding_identity_tests {
     }
     #[test]
     fn migration_preserves_only_opt_in_not_old_checkpoints_or_run() {
-        let old = json!({"options":{"enabled":true,"harnesses":{"codex":false,"zcode":true}},"checkpoints":{"old":10},"run":{"status":"done","indexed":200}});
+        let old = json!({"options":{"enabled":true,"harnesses":{"codex":false,"zcode":true}},"checkpoints":{"old":10},"run":{"status":"done","indexed":200},"qwen_activation":{"verified":true}});
         assert_eq!(legacy_options_only(&old), json!({"options":old["options"]}));
         assert_eq!(
             legacy_options_only(&json!({"options":{"enabled":false}})),

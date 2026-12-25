@@ -88,6 +88,8 @@ impl Stages {
         let settings = rag::settings();
         let semantic = if input.mode == SearchMode::Exact || ids.is_empty() {
             Ok(vec![])
+        } else if !rag::migration_active(&settings) {
+            Err("Qwen migration not activated".into())
         } else if let Some(reason) = semantic_refusal(&settings["options"], harness) {
             Err(reason.into())
         } else {

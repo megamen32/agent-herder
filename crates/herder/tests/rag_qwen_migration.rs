@@ -196,6 +196,10 @@ impl Fixture {
         let state = home.join("legacy.json");
         let scope = home.join("scope.json");
         private(&state,&json!({"options":{"enabled":true,"harnesses":{(harness):true}},"checkpoints":{"legacy":123}}).to_string());
+        private(&home.join("legacy.json.qwen1024-v1"),
+            &json!({"options":{"enabled":true,"harnesses":{(harness):true}},
+                    "qwen_activation":{"collection":COLLECTION,"model":MODEL,
+                                       "dimensions":DIMENSIONS,"verified":true}}).to_string());
         Self {
             _dir: dir,
             home,
@@ -300,22 +304,9 @@ fn exact_native_metadata_path_must_match_manifest_before_rollout_open() {
     fs::write(&f.source, b"not a transcript").unwrap();
     assert_failure(f.cli().output().unwrap(), "RAG source identity mismatch");
 }
-#[test]
-fn absent_scope_disabled_optin_and_deny_root_block_loading() {
-    let f = Fixture::new("codex");
-    assert_failure(f.cli().output().unwrap(), "RAG scope unavailable");
-    f.write_scope(&f.manifest());
-    fs::write(&f.state, "{\"options\":{\"enabled\":false}}").unwrap();
-    assert_failure(f.cli().output().unwrap(), "indexing paused");
-    let f = Fixture::new("codex");
-    let mut m = f.manifest();
-    let absent = f.project.join("absent");
-    m["denied_roots"] = json!([absent]);
-    m["allowed"][0]["project"] = json!(absent.join("nested"));
+#[path = "support/rag_qwen_activation.rs"]
+mod activation;
 
-    f.write_scope(&m);
-    assert_failure(f.cli().output().unwrap(), "RAG scope denied");
-}
 fn request(stream: &mut TcpStream) -> (String, Value) {
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
@@ -371,6 +362,8 @@ fn run(harness: &str, case: ReplyCase) {
     let f = Fixture::new(harness);
     f.write_scope(&f.manifest());
     let legacy = fs::read(&f.state).unwrap();
+    let versioned = f.home.join("legacy.json.qwen1024-v1");
+    let versioned_before = fs::read(&versioned).unwrap();
     let qdrant = TcpListener::bind("127.0.0.1:0").unwrap();
     let embeddings = TcpListener::bind("127.0.0.1:0").unwrap();
     let qurl = format!("http://{}", qdrant.local_addr().unwrap());
@@ -545,7 +538,7 @@ fn run(harness: &str, case: ReplyCase) {
     qdrant.set_nonblocking(true).unwrap();
     assert!(matches!(qdrant.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
     assert_eq!(fs::read(&f.state).unwrap(), legacy);
-    assert!(!f.home.join("legacy.json.qwen1024-v1").exists());
+    assert_eq!(fs::read(&versioned).unwrap(), versioned_before);
     if matches!(
         case,
         ReplyCase::Completed

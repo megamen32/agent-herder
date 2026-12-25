@@ -541,7 +541,7 @@ def qdrant_readiness():
             self.send_response(200 if requests[-1][1] == "Bearer synthetic-private-credential" else 401)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
-            self.wfile.write(b'{"result":{"status":"green"},"status":"ok"}')
+            self.wfile.write(b'{"result":{"config":{"params":{"vectors":{"size":1024,"distance":"Cosine"}}}},"status":"ok"}')
     server = ThreadingHTTPServer(("127.0.0.1",0), Qdrant)
     thread = threading.Thread(target=server.serve_forever,daemon=True); thread.start()
     token = root / "qdrant-token"; token.write_text("synthetic-private-credential")

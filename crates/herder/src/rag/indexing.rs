@@ -40,7 +40,7 @@ fn fingerprint(points: &[Value]) -> String {
 
 pub fn enabled(harness: &str) -> bool {
     let config = settings();
-    if config["options"]["enabled"] != true || config["options"]["harnesses"][harness] != true {
+    if !migration_active(&config) || config["options"]["enabled"] != true || config["options"]["harnesses"][harness] != true {
         return false;
     }
     background_enabled()
@@ -132,10 +132,7 @@ impl VectorIndex {
                 .json::<Value>()
                 .await
                 .map_err(|_| "invalid collection")?;
-            if info["status"] != "ok"
-                || info["result"]["config"]["params"]["vectors"]["size"] != DIMENSIONS
-                || info["result"]["config"]["params"]["vectors"]["distance"] != "Cosine"
-            {
+            if !collection_contract::collection_compatible(200, &info) {
                 return Err("incompatible collection");
             }
             // No destructive replacement or blind restart: even a partially
