@@ -41,7 +41,7 @@ fn a_reset_is_spent_only_inside_its_last_hour_and_once() {
 
 #[test]
 fn a_lost_answer_keeps_the_request_id_and_a_refusal_changes_it() {
-    let first = started(None, 10);
+    let first = started(None, END, 10);
     assert_eq!((first.state, first.tries), (State::Unknown, 1));
     let lost = answered(first.clone(), Outcome::Unknown("no_answer".into()));
     let refused = answered(first, Outcome::Refused("rate_limited".into()));
@@ -55,13 +55,14 @@ fn a_lost_answer_keeps_the_request_id_and_a_refusal_changes_it() {
 
 #[test]
 fn only_a_lost_answer_is_settled_by_a_reading() {
-    for (state, listed, expected) in [
-        (State::Unknown, false, State::Done),
-        (State::Unknown, true, State::Unknown),
-        (State::Refused, false, State::Refused),
+    for (state, listed, now, expected) in [
+        (State::Unknown, false, END - 1, State::Done),
+        (State::Unknown, false, END, State::Unknown),
+        (State::Unknown, true, END - 1, State::Unknown),
+        (State::Refused, false, END - 1, State::Refused),
     ] {
-        let mut claim = Claim { state, ..Claim::default() };
-        settle_missing(&mut claim, listed);
+        let mut claim = Claim { state, expires_ms: END, ..Claim::default() };
+        settle_missing(&mut claim, listed, now);
         assert_eq!(claim.state, expected);
     }
 }

@@ -61,11 +61,12 @@ pub fn request_id(key: &str, refusals: u32) -> String {
 }
 
 /// The claim as it is written before the provider is asked.
-pub fn started(claim: Option<&Claim>, now: i64) -> Claim {
+pub fn started(claim: Option<&Claim>, expires_ms: i64, now: i64) -> Claim {
     let mut next = claim.cloned().unwrap_or_default();
     next.state = State::Unknown;
     next.detail = "no answer yet".into();
     next.last_at_ms = now;
+    next.expires_ms = expires_ms;
     next.tries += 1;
     next
 }
@@ -84,8 +85,9 @@ pub fn answered(mut claim: Claim, outcome: Outcome) -> Claim {
 }
 
 /// A lost answer is settled by the next reading: the unit is no longer listed.
-pub fn settle_missing(claim: &mut Claim, listed: bool) {
-    if claim.state == State::Unknown && !listed {
+/// After the expiry that proves nothing, because an unused reset is gone too.
+pub fn settle_missing(claim: &mut Claim, listed: bool, now: i64) {
+    if claim.state == State::Unknown && !listed && now < claim.expires_ms {
         claim.state = State::Done;
         claim.detail = "no longer listed".into();
     }

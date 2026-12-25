@@ -49,7 +49,11 @@ pub fn pending(journal: &Journal, lead_ms: i64, now: i64) -> Vec<Letter> {
                     .map(|claim| claim.detail.as_str())
                     .or(account.failure.as_deref())
                     .map_or("попыток не было", reason);
-                add(format!("missed:{key}"), true, format!("{who}: {what} сгорел {end}, применить не удалось: {why}."));
+                let fate = match claim {
+                    Some(claim) if claim.state == State::Unknown => "применился ли он, неизвестно",
+                    _ => "применить не удалось",
+                };
+                add(format!("missed:{key}"), true, format!("{who}: срок ({what}) вышел {end}, {fate}: {why}."));
                 continue;
             }
             add(format!("found:{key}"), false, format!("{who}: есть {what}, сгорает {end}. Применю сам {due}."));

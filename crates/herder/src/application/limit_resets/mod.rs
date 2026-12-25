@@ -5,6 +5,7 @@
 pub mod journal;
 mod letters;
 pub mod plan;
+mod reconcile;
 pub mod settings;
 mod tick;
 

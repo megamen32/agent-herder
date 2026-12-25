@@ -47,6 +47,8 @@ impl State {
 pub struct Claim {
     pub state: State,
     pub last_at_ms: i64,
+    /// When the reset it is about burns.
+    pub expires_ms: i64,
     pub tries: u32,
     pub refusals: u32,
     pub detail: String,

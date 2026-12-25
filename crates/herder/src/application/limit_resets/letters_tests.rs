@@ -43,7 +43,8 @@ fn trouble_and_a_lost_reset_are_important() {
     let refused = journal(None, 0, claim(State::Refused));
     assert!(keys(&refused, near).contains(&("trouble:acc/a#1".into(), true)));
     assert_eq!(keys(&refused, END), [("missed:acc/a#1".into(), true)]);
-    assert!(pending(&refused, HOUR, END)[0].text.contains("вход устарел"));
+    assert!(pending(&refused, HOUR, END)[0].text.contains("применить не удалось: вход устарел"));
+    assert!(pending(&journal(None, 0, claim(State::Unknown)), HOUR, END)[0].text.contains("неизвестно"));
     assert_eq!(keys(&journal(None, 0, claim(State::Done)), near), [("done:acc/a#1".into(), false)]);
     assert_eq!(keys(&journal(None, 0, claim(State::Gone)), near), [("gone:acc/a#1".into(), true)]);
 }

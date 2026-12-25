@@ -122,7 +122,7 @@ async fn a_reset_is_spent_once_in_its_last_hour() {
     assert_eq!(stand.uses().len(), 1);
     assert_eq!(stand.letters().matches("есть недельный сброс").count(), 1, "{}", stand.letters());
     assert_eq!(stand.letters().matches("сброс применён").count(), 1, "{}", stand.letters());
-    assert!(!stand.letters().contains("сгорел"));
+    assert!(!stand.letters().contains("вышел"));
 }
 
 #[tokio::test]

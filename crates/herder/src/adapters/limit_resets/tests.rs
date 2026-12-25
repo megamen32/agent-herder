@@ -64,16 +64,23 @@ fn codex_credits() {
     assert!(matches!(codex::outcome(&json!({"code": "nothing_to_reset"})), Outcome::Refused(_)));
 }
 
+/// Two credits that expire together: after one is spent the other must stay a
+/// use of its own, not take the name of the spent one.
 #[test]
-fn omniroute_credits_are_known_by_expiry_not_by_token() {
-    let body = |token: &str| {
-        json!({"ok": true, "availableCount": 2, "credits": [
-            {"selectionToken": token, "expiresAt": "2026-12-30T00:00:00Z"},
-            {"selectionToken": "other", "expiresAt": "2026-12-30T00:00:00Z"}]})
+fn omniroute_credits_that_expire_together_are_spent_one_by_one() {
+    use crate::application::limit_resets::plan::units;
+    let read = |tokens: &[&str]| {
+        let credits: Vec<_> = tokens
+            .iter()
+            .map(|token| json!({"selectionToken": token, "expiresAt": "2026-12-30T00:00:00Z"}))
+            .collect();
+        omniroute::parse(&json!({"ok": true, "credits": credits})).unwrap().resets
     };
-    let ids = |token| omniroute::parse(&body(token)).unwrap().resets.into_iter().map(|r| r.id).collect::<Vec<_>>();
-    assert_eq!(ids("one"), ids("two"));
-    assert_ne!(ids("one")[0], ids("one")[1]);
+    let keys = |tokens: &[&str]| units("a", &read(tokens), 0).into_iter().map(|unit| unit.key).collect::<Vec<_>>();
+    let both = keys(&["one", "two"]);
+    assert_eq!(both, keys(&["three", "four"]), "a new token is the same credit");
+    assert_eq!(keys(&["two"]), both[1..]);
+    assert_eq!(read(&["two"])[0].claim, json!({"selection": "two"}));
 }
 
 #[test]

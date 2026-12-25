@@ -28,22 +28,23 @@ pub fn claim(http: &Client, router: &Router, connection: &str, reset: &Reset, id
     )
 }
 
-/// The selection token names a credit only for a while, so a credit is known
-/// here by its expiry and its place among those that share it.
+/// The selection token names a credit only for a while, so credits are known
+/// here by their expiry, and those that share it are uses of one reset.
 pub fn parse(body: &Value) -> Result<Reading, Failure> {
     let credits = body["credits"].as_array().ok_or_else(|| Failure::new("invalid_answer"))?;
-    let mut seen = std::collections::HashMap::<i64, u32>::new();
-    let resets = credits.iter().filter(|credit| credit["selectionToken"].is_string()).map(|credit| {
+    let mut resets: Vec<Reset> = Vec::new();
+    for credit in credits.iter().filter(|credit| credit["selectionToken"].is_string()) {
         let expires_at_ms = stamp(&credit["expiresAt"]);
-        let place = seen.entry(expires_at_ms.unwrap_or(0)).or_default();
-        *place += 1;
-        Reset {
-            id: format!("credit-{}-{place}", expires_at_ms.unwrap_or(0)),
-            window: "full".into(),
-            left: 1,
-            expires_at_ms,
-            claim: json!({"selection": credit["selectionToken"]}),
+        match resets.iter_mut().find(|reset| reset.expires_at_ms == expires_at_ms) {
+            Some(reset) => reset.left += 1,
+            None => resets.push(Reset {
+                id: format!("credit-{}", expires_at_ms.unwrap_or(0)),
+                window: "full".into(),
+                left: 1,
+                expires_at_ms,
+                claim: json!({"selection": credit["selectionToken"]}),
+            }),
         }
-    });
-    Ok(Reading { resets: resets.collect(), owner: None })
+    }
+    Ok(Reading { resets, owner: None })
 }

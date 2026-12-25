@@ -2,9 +2,8 @@
 //! before a provider is asked to spend, so a crash in between is seen later as
 //! an attempt without an answer and repeated under the same request id.
 use super::{
-    Failure,
-    journal::{self, Account, Journal},
-    letters, plan,
+    journal::{self, Journal},
+    letters, plan, reconcile,
     settings::{self, Settings},
 };
 use crate::{
@@ -17,7 +16,6 @@ use std::{collections::HashSet, io, path::Path, time::Duration};
 
 const EVERY: Duration = Duration::from_secs(300);
 const START_AFTER: Duration = Duration::from_secs(60);
-const DAY: i64 = 24 * plan::HOUR;
 
 /// Runs until the process ends. Off means no request to any provider.
 pub fn spawn(store: ChannelStore) {
@@ -65,7 +63,8 @@ pub(super) async fn pass(
     let mut journal = journal::load(path)?;
     // A reset that burned since the last pass is reported before a new reading forgets it.
     report(&mut journal, settings, now, &tell);
-    forget(&mut journal, logins, now);
+    let known = logins.iter().map(|login| login.id.as_str()).collect();
+    reconcile::forget(&mut journal, &known, now);
     let mut owners = HashSet::new();
     for login in logins {
         one(provider, login, settings, path, now, &mut journal, &mut owners).await?;
@@ -83,102 +82,33 @@ async fn one(
     journal: &mut Journal,
     owners: &mut HashSet<String>,
 ) -> io::Result<()> {
-    let due = |journal: &Journal| {
-        let resets = journal.accounts.get(&login.id).map(|account| account.resets.as_slice()).unwrap_or_default();
-        plan::units(&login.id, resets, settings.lead_ms)
-            .into_iter()
-            .find(|unit| plan::spend_now(unit, journal.claims.get(&unit.key), now))
-    };
-    let spending = due(journal).is_some();
-    let reading = plan::read_now(journal.accounts.get(&login.id), spending, now);
+    let id = &login.id;
+    let spending = reconcile::due(journal, id, settings.lead_ms, now).is_some();
+    let reading = plan::read_now(journal.accounts.get(id), spending, now);
     if !reading && !spending {
-        owners.extend(journal.accounts.get(&login.id).and_then(|account| account.owner.clone()));
+        reconcile::first_of_owner(journal, id, owners);
         return Ok(());
     }
     let access = login.open(now).await;
-    let account = journal.accounts.entry(login.id.clone()).or_default();
-    account.provider = login.provider.into();
-    account.label = login.label.clone();
     if reading {
         let answer = match &access {
-            Ok(access) => provider.read(access).await,
+            Ok(access) => provider.read(access).await.map(|reading| (reading.resets, reading.owner)),
             Err(failure) => Err(failure.clone()),
         };
-        match answer {
-            Ok(reading) => {
-                account.succeeded(reading.resets, reading.owner, now);
-                journal.told.retain(|key, _| !key.starts_with(&format!("unread:{}:", login.id)));
-                settle(journal, &login.id, settings.lead_ms);
-            }
-            Err(failure) => account.failed(&failure, now),
-        }
+        reconcile::learn(journal, id, (login.provider, &login.label), answer, settings.lead_ms, now);
     }
-    // Two keys of one account hold the same resets.
-    let owner = journal.accounts.get(&login.id).and_then(|account| account.owner.clone());
-    if owner.is_some_and(|owner| !owners.insert(owner)) {
-        journal.accounts.remove(&login.id);
+    if !reconcile::first_of_owner(journal, id, owners) {
         return Ok(());
     }
-    let (Some(unit), Ok(access)) = (due(journal), access) else { return Ok(()) };
-    let claim = plan::started(journal.claims.get(&unit.key), now);
-    let request = plan::request_id(&unit.key, claim.refusals);
-    journal.claims.insert(unit.key.clone(), claim.clone());
+    let (Some(unit), Ok(access)) = (reconcile::due(journal, id, settings.lead_ms, now), access) else {
+        return Ok(());
+    };
+    let request = reconcile::start(journal, &unit, now);
     journal::save(path, journal)?;
     let outcome = provider.spend(&access, &unit.reset, &request).await;
     crate::qlog!("limit resets: {} {}: {outcome:?}", login.label, unit.reset.window);
-    journal.claims.insert(unit.key, plan::answered(claim, outcome));
-    // The next pass reads what is left.
-    if let Some(account) = journal.accounts.get_mut(&login.id) {
-        account.read_at_ms = 0;
-    }
+    reconcile::finish(journal, id, &unit, outcome);
     journal::save(path, journal)
-}
-
-fn settle(journal: &mut Journal, id: &str, lead_ms: i64) {
-    let listed: HashSet<String> = journal
-        .accounts
-        .get(id)
-        .map(|account| plan::units(id, &account.resets, lead_ms).into_iter().map(|unit| unit.key).collect())
-        .unwrap_or_default();
-    let prefix = format!("{id}/");
-    for (key, claim) in journal.claims.iter_mut().filter(|(key, _)| key.starts_with(&prefix)) {
-        plan::settle_missing(claim, listed.contains(key));
-    }
-}
-
-/// Pure: an account whose sign-in vanished stays while it holds a reset that can
-/// still burn, so that the owner hears of it. Old records go.
-fn forget(journal: &mut Journal, logins: &[Login], now: i64) {
-    let known: HashSet<&str> = logins.iter().map(|login| login.id.as_str()).collect();
-    journal.accounts.retain(|id, account| {
-        if known.contains(id.as_str()) {
-            return true;
-        }
-        account.failed(&Failure::new("login_missing"), now);
-        account.resets.iter().any(|reset| reset.expires_at_ms.is_some_and(|at| at > now - DAY))
-    });
-    journal.claims.retain(|_, claim| now - claim.last_at_ms < 120 * DAY);
-    journal.told.retain(|_, at| now - *at < 120 * DAY);
-}
-
-impl Account {
-    fn succeeded(&mut self, resets: Vec<super::Reset>, owner: Option<String>, now: i64) {
-        *self = Self {
-            provider: std::mem::take(&mut self.provider),
-            label: std::mem::take(&mut self.label),
-            owner,
-            read_at_ms: now,
-            resets,
-            ..Self::default()
-        };
-    }
-
-    fn failed(&mut self, failure: &Failure, now: i64) {
-        self.retry_at_ms = plan::retry_at(failure, self.failures, now);
-        self.failures += 1;
-        self.failing_since_ms.get_or_insert(now);
-        self.failure = Some(failure.reason.clone());
-    }
 }
 
 /// Everything new goes into one letter; what was not kept is tried again.
