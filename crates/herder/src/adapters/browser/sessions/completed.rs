@@ -373,6 +373,7 @@ pub(super) async fn with_opened_tab<T: Send + 'static>(
     let provider = config.provider;
     let started = std::time::Instant::now();
     let owner = config.browser_id.clone();
+    let profile = owner.clone().unwrap_or_default();
     let read_fine = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let flag = read_fine.clone();
     let reused = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -418,10 +419,13 @@ pub(super) async fn with_opened_tab<T: Send + 'static>(
                 // earlier: a read before that finds no cache and fetches on its own, which is how the
                 // profile got its 429 cooldowns.
                 if let Page::ChatGpt(reader) = &mut *page && !crate::adapters::chatgpt::dots::is_session(&remote) { // a Dot has no such cache
+                    let mut loaded = false;
                     for _ in 0..WARM_POLLS {
-                        if reader.snapshot_mode(&remote, true, true).await.is_ok() { break; }
+                        loaded = reader.snapshot_mode(&remote, true, true).await.is_ok();
+                        if loaded { break; }
                         tokio::time::sleep(WARM_POLL).await;
                     }
+                    if !loaded { super::read_gap::note_page_limit(page, &profile, now).await; }
                 }
                 let out = op(page).await;
                 diag_emit(&stage_line(stage, started, out.as_ref().map(|_| ())));

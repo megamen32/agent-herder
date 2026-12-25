@@ -51,7 +51,12 @@ pub(super) const EDITOR_PLAN: [Step; 2] = [Step::Look, Step::Reload];
 impl ChatGptReader {
     /// A refused baseline, retried as `retry_kind` says; the first error stands when nothing helps.
     pub(super) async fn baseline_retried(&mut self, conversation_id: Option<&str>, args: Value, first: ChatGptReadError) -> Result<Value, ChatGptReadError> {
-        match retry_kind(conversation_id, &first) {
+        let retry = retry_kind(conversation_id, &first);
+        if let Some(chat) = conversation_id && super::super::open_again::may_be_unopened(&first) && self.press_open_again(chat, "send").await
+            && let Some(value) = self.baseline_after_press(&args).await {
+            return Ok(value);
+        }
+        match retry {
             Retry::Reload => self.baseline_after_reload(args, first).await,
             Retry::Wait => {
                 for step in EDITOR_PLAN {
@@ -75,6 +80,19 @@ impl ChatGptReader {
     /// cannot be observed, retain the original read/baseline refusal instead of destroying a possible draft.
     pub(crate) async fn reload_page(&mut self, why: &'static str) -> bool {
         self.cdp.reload_guarded(why).await
+    }
+
+    /// The baseline once the page has loaded the chat it could not open at first; none when it does not.
+    async fn baseline_after_press(&mut self, args: &Value) -> Option<Value> {
+        for pause in AFTER_RELOAD_MS {
+            tokio::time::sleep(Duration::from_millis(pause)).await;
+            match self.native("baseline", args.clone()).await {
+                Ok(value) => return Some(value),
+                Err(error) if should_reload(Some("chat"), &error) => continue,
+                Err(_) => return None,
+            }
+        }
+        None
     }
 
     /// The baseline again after one reload of the page; the first error stands when it does not help.
