@@ -9,6 +9,8 @@ import {
   STATE_SEPARATION_STALE_MS,
   StateSeparationTable,
   loadStateSeparation,
+  loadHeldSessions,
+  sessionStopText,
   networkPauseRowText,
   separationDimension,
   stateSeparationReadAtText,
@@ -131,6 +133,29 @@ describe("the fifth row: the fact of the pause, not a promise of a route", () =>
   it("names the failure of the server in the answer of the client", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => jsonResponse({ error: "Такого состояния нет." }, 404)));
     await expect(loadStateSeparation()).rejects.toThrow("Такого состояния нет.");
+  });
+});
+
+describe("the held-session row is read from the scoped filtered list", () => {
+  it("asks for held sessions before any limit and never claims none from an incomplete page", async () => {
+    const fetch = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => jsonResponse({ sessions: [], total: 0, complete: false, partial: true, degraded: [{ instance: "fixture", error: "unavailable" }] }));
+    const held = await loadHeldSessions(fetch as typeof globalThis.fetch);
+    expect(String(fetch.mock.calls[0]![0])).toBe("/api/sessions?humanStopHeld=true");
+    expect(sessionStopText(held, false)).toContain("неполные");
+    expect(sessionStopText(held, false)).not.toContain("остановленных сессий в списке нет");
+  });
+
+  it("distinguishes confirmed empty from partial known holds and malformed coverage", async () => {
+    const row = { id: "held-a", harness: "codex", title: "Fixture", meta: { humanStopHeld: true } };
+    const read = (body: unknown) => loadHeldSessions(vi.fn(async () => jsonResponse(body)) as typeof globalThis.fetch);
+    const empty = await read({ sessions: [], total: 0, complete: true, partial: false, degraded: [] });
+    expect(sessionStopText(empty, false)).toBe("остановленных сессий в списке нет");
+    const partial = await read({ sessions: [row], total: 2, complete: false, partial: true, degraded: [] });
+    expect(sessionStopText(partial, false)).toContain("Fixture");
+    expect(sessionStopText(partial, false)).toContain("неполные");
+    for (const body of [{ sessions: [] }, { sessions: [], total: 1, complete: true, partial: false, degraded: [] }, { sessions: [], total: 0, complete: true, partial: false, degraded: [{ error: "timeout" }] }]) {
+      expect(sessionStopText(await read(body), false)).toContain("неполные");
+    }
   });
 });
 
