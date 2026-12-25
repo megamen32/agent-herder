@@ -62,11 +62,11 @@ impl Machine {
         let adapter = include_str!("fixtures/adapter.py")
             .replace("http-session", &format!("{name}-session"))
             // A chat is listed only once it exists, as in a real harness.
-            .replace("result = [session]", "result = [session] if messages else []")
-            .replace(
-                "        result = messages\n",
-                "        delay = Path(os.environ[\"HOME\"]) / \"delay\"\n        __import__(\"time\").sleep(float(delay.read_text()) if delay.exists() else 0)\n        result = messages\n",
-            );
+            .replace("result = [session]", "result = slow(\"list-delay\", [session] if messages else [])")
+            .replace("        result = messages\n", "        result = slow(\"delay\", messages)\n");
+        // A harness as slow as the file `name` says, in seconds.
+        let slow = "import os, time\nfrom pathlib import Path\ndef slow(name, value):\n    wait = Path(os.environ[\"HOME\"]) / name\n    time.sleep(float(wait.read_text()) if wait.exists() else 0)\n    return value\n";
+        let adapter = format!("{slow}{adapter}");
         fs::write(dir.join("adapter.py"), adapter).unwrap();
         // Real machines run several instances; the spare one never has a chat.
         let spare = dir.join("spare");
@@ -197,10 +197,15 @@ async fn sso() -> String {
 
 /// Two running machines joined by the stand-in meshd, each with one chat.
 async fn linked_pair() -> (Machine, Machine) {
+    linked_pair_with(|_| ()).await
+}
+
+async fn linked_pair_with(prepare: impl Fn(&Machine)) -> (Machine, Machine) {
     let (key_a, key_b) = ("a".repeat(64), "b".repeat(64));
     let (mut a, mut b) = (Machine::new("machine-a"), Machine::new("machine-b"));
     mesh::daemon(&a.path("core.sock"), key_a.clone(), vec![(key_b.clone(), b.path("herder.sock"))]);
     mesh::daemon(&b.path("core.sock"), key_b.clone(), vec![(key_a.clone(), a.path("herder.sock"))]);
+    prepare(&b);
     let sso = sso().await;
     a.start(&sso, &key_b);
     b.start(&sso, &key_a);
@@ -271,6 +276,14 @@ fn listed(page: &Value, rows: &str, field: &str) -> Vec<String> {
         .collect();
     found.sort();
     found
+}
+
+/// Live, half of the instances of server-100 needed more than 2 s to list their
+/// chats, and the neighbour showed the machine without them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_instance_of_the_neighbour_still_shows_its_chats() {
+    let (a, _b) = linked_pair_with(|b| fs::write(b.path("list-delay"), "3").unwrap()).await;
+    a.chats_when(|page| hosts(page) == ["machine-a", "machine-b"]).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
