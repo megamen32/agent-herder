@@ -48,6 +48,9 @@ def run(stack, bins, root):
     session = mutate(rpc, "session_create", {"instance_ref": INSTANCE, "request_key": "first",
                                              "prompt": QUESTION})["create"]["session_ref"]
     exact([row["text"] for row in world.rows("send")], [QUESTION], "the question is sent once")
+    row = next(row for row in tool(rpc, "session_list", instance_ref=INSTANCE)["sessions"] if row["session_ref"] == session)
+    link, chat = row["native"]["meta"]["sourceRoute"], world.rows("send")[0]["chat"]
+    exact(link, f"https://chat.deepseek.com/a/chat/s/{chat}", "the link opens the chat")
     exact(status(rpc, session), "running", "an answer that still comes is running")
     exact(wait_for(lambda: status(rpc, session) == "idle", 30), True, "the end of the answer is seen")
     exact(texts(rpc, session), [QUESTION, SCORE], "the whole answer, as the model wrote it")
