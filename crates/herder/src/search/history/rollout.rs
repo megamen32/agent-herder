@@ -68,15 +68,20 @@ pub(super) fn read(home: &Path, window: Window, mut budget: Budget) -> Result<Hi
             history.stopped_at_ms = Some(thread.created_ms.max(window.from_ms));
             break;
         }
-        match lines(&thread, window) {
-            Ok(entries) => {
-                budget.take(&entries);
+        match lines(&thread, window, &mut budget) {
+            Ok((entries, whole)) => {
+                if !whole {
+                    history.stopped_at_ms = Some(thread.created_ms.max(window.from_ms));
+                }
                 if !entries.is_empty() {
                     history.entries.extend(entries);
                     history.sessions.insert(thread.id, thread.meta);
                 }
             }
             Err(_) => history.unread += 1,
+        }
+        if history.stopped_at_ms.is_some() {
+            break;
         }
     }
     Ok(history)
@@ -101,15 +106,22 @@ fn threads(home: &Path) -> Result<Vec<Thread>, &'static str> {
         .map_err(|_| UNREADABLE)
 }
 
-fn lines(thread: &Thread, window: Window) -> std::io::Result<Vec<Entry>> {
+/// What the file says, and whether it was read to its end.
+fn lines(thread: &Thread, window: Window, budget: &mut Budget) -> std::io::Result<(Vec<Entry>, bool)> {
     let mut reader = BufReader::with_capacity(256 * 1024, open(&thread.file)?);
     let mut entries = Vec::new();
     let mut line = Vec::new();
     while reader.read_until(b'\n', &mut line)? > 0 {
-        entries.extend(said(&thread.id, &String::from_utf8_lossy(&line), window));
+        if budget.spent() {
+            return Ok((entries, false));
+        }
+        if let Some(entry) = said(&thread.id, &String::from_utf8_lossy(&line), window) {
+            budget.take(std::slice::from_ref(&entry));
+            entries.push(entry);
+        }
         line.clear();
     }
-    Ok(entries)
+    Ok((entries, true))
 }
 
 fn open(file: &Path) -> std::io::Result<Box<dyn Read>> {

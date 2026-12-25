@@ -70,3 +70,12 @@ fn table_the_thread_list_mixes_seconds_and_milliseconds() {
         assert_eq!(rollout::milliseconds(stamp), expected);
     }
 }
+
+#[test]
+fn a_long_rollout_is_left_in_the_middle_when_the_space_ends() {
+    let (_home, store) = home();
+    let Store::Rollouts(home) = &store else { unreachable!() };
+    let budget = Budget { entries: MAX_ENTRIES - 1, ..Budget::new(READ_TIME) };
+    let history = rollout::read(home, SPAN, budget).unwrap();
+    assert_eq!((history.entries.len(), history.stopped_at_ms), (1, Some(SPAN.from_ms)));
+}

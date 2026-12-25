@@ -91,7 +91,7 @@ times, for searches by time.
 | Argument | Meaning |
 | --- | --- |
 | `from`, `to` | A date (a whole UTC day) or a time. A time without a zone is UTC. |
-| `query` | Same syntax as without dates. Empty: every session that worked in the span, quoted by its first request and last answer. Tool input is searched too, tool output is not. |
+| `query` | Words, phrases, `AND`, `OR`, `NOT` and parentheses, as without dates. A word is also found inside a longer one, `NEAR(…)` only asks for its words in one message, and `^` is ignored. Empty: every session that worked in the span, quoted by its first request and last answer. Tool input is searched too, tool output is not. |
 | `harnesses`, `project` | Narrow the search; a harness that is not named is not asked. |
 | `limit` | 1–200; 12 for a query, 50 for an empty one. |
 

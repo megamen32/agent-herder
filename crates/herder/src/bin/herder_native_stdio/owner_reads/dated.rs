@@ -53,12 +53,11 @@ pub(super) fn answer<E>(
         corpus.sessions.iter().map(|(session, address)| (address.native_session_id.as_str(), session)).collect();
     let newest: Vec<_> = corpus.sessions.iter().take(KNOWN_SAMPLE).map(|(_, address)| address.native_session_id.clone()).collect();
     let own = store.filter(|store| store.knows(&newest)).map(|store| store.read(window));
-    // A store that cannot be read leaves what herder has read itself.
-    let failure = own.as_ref().and_then(|read| read.as_ref().err().copied());
-    let from_store = matches!(own, Some(Ok(_)));
+    let (own, failure) = chosen(own);
+    let from_store = own.is_some();
     let mut history = match own {
-        Some(Ok(history)) => history,
-        _ => history::indexed(&*read_store(policy)?, &index_keys(&corpus)?, window).map_err(|_| "search_index_unavailable")?,
+        Some(history) => history,
+        None => history::indexed(&*read_store(policy)?, &index_keys(&corpus)?, window).map_err(|_| "search_index_unavailable")?,
     };
     if from_store {
         let foreign = registered_to_others(policy, instance, history.sessions.keys())?;
@@ -95,6 +94,15 @@ pub(super) fn answer<E>(
     let semantic_ms = started.elapsed().as_millis();
     value["timings"] = json!({"exactMs":exact_ms,"semanticMs":semantic_ms,"totalMs":exact_ms+semantic_ms});
     Ok(value)
+}
+
+/// Pure: the harness's own history if it was read; otherwise nothing, which leaves the index, and why.
+fn chosen(own: Option<Result<History, &'static str>>) -> (Option<History>, Option<&'static str>) {
+    match own {
+        Some(Ok(history)) => (Some(history), None),
+        Some(Err(code)) => (None, Some(code)),
+        None => (None, None),
+    }
 }
 
 fn index_keys(corpus: &Corpus) -> ReadResult<BTreeMap<String, String>> {
@@ -188,14 +196,33 @@ fn by_meaning(value: &mut Value, policy: &OwnerPolicy, input: &IndexedSearch, wi
     stages.combine(&mut meaning, bindings, &policy.harness, 0, 0, |id, row| {
         addresses.get(id).is_some_and(|address| super::super::owner_rag::scoped_payload(&db, address, row))
     });
+    join(value, &meaning, only_meaning);
+    Ok(())
+}
+
+/// Pure: the answer by words with the one by meaning after it.
+fn join(value: &mut Value, meaning: &Value, only_meaning: bool) {
     for key in ["semantic", "searchError"] {
         if let Some(said) = meaning.get(key) {
             value[key] = said.clone();
         }
     }
     let words = if only_meaning { Vec::new() } else { value["results"].as_array().cloned().unwrap_or_default() };
-    value["results"] = json!(words.into_iter().chain(meaning["results"].as_array().into_iter().flatten().cloned()).collect::<Vec<_>>());
-    Ok(())
+    let more: Vec<_> = meaning["results"].as_array().cloned().unwrap_or_default();
+    let new = more.iter().filter(|row| words.iter().all(|word| word["session_id"] != row["session_id"])).count();
+    if only_meaning {
+        value["total_hits"] = json!(more.len());
+        value["has_more"] = json!(false);
+        value["continue_from"] = Value::Null;
+    } else {
+        value["total_hits"] = json!(value["total_hits"].as_u64().unwrap_or(0) + new as u64);
+    }
+    // The nearest by meaning are never all there is.
+    if meaning["semantic"] == "available" {
+        value["complete"] = json!(false);
+        value["coverage"] = json!("partial");
+    }
+    value["results"] = json!(words.into_iter().chain(more).collect::<Vec<_>>());
 }
 
 #[cfg(test)]
@@ -216,6 +243,35 @@ mod tests {
             assert_eq!(local_store(&profile(harness), moved), named, "{harness}");
         }
         assert_eq!(local_store(&profile("opencode"), |_| None), None);
+    }
+
+    #[test]
+    fn table_the_index_answers_when_the_own_history_does_not() {
+        for (own, expected) in [
+            (None, (None, None)),
+            (Some(Err("history_unreadable")), (None, Some("history_unreadable"))),
+            (Some(Ok(History::default())), (Some(History::default()), None)),
+        ] {
+            assert_eq!(chosen(own), expected);
+        }
+    }
+
+    #[test]
+    fn table_an_answer_by_meaning_is_counted_with_the_words() {
+        let words = json!({"results":[{"session_id":"a"}],"total_hits":5,"has_more":true,"continue_from":"later","complete":true,"coverage":"complete"});
+        let found = json!({"semantic":"available","results":[{"session_id":"a"},{"session_id":"b"}]});
+        let none = json!({"semantic":"unavailable","searchError":"down","results":[]});
+        for (meaning, only, rows, total, more, next, complete) in [
+            (&found, false, 3, 6, true, json!("later"), false),
+            (&found, true, 2, 2, false, Value::Null, false),
+            (&none, false, 1, 5, true, json!("later"), true),
+        ] {
+            let mut value = words.clone();
+            join(&mut value, meaning, only);
+            assert_eq!(value["results"].as_array().unwrap().len(), rows, "{value}");
+            assert_eq!((&value["total_hits"], &value["has_more"], &value["continue_from"]), (&json!(total), &json!(more), &next), "{value}");
+            assert_eq!((&value["complete"], &value["coverage"]), (&json!(complete), &json!(if complete { "complete" } else { "partial" })), "{value}");
+        }
     }
 
     #[test]
