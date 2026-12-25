@@ -42,7 +42,12 @@ def run(stack, bins, root):
     env = base_env(home)
     profile, rpc = start(bins, home, world, bridge_config(root, world), env)
     stack.callback(rpc.close)
+    # Live 25.12 after a reboot: herder started while Chrome was still closed and DeepSeek never came back.
+    world.flag("offline")
     rpc.preflight()
+    exact(tool(rpc, "session_list", instance_ref=INSTANCE)["sessions"], [], "with Chrome closed the list still answers")
+    owner_task(rpc, "session_create", {"instance_ref": INSTANCE, "request_key": "closed", "prompt": "Рано."})
+    world.flag("offline", on=False)
 
     world.flag("slow")
     session = mutate(rpc, "session_create", {"instance_ref": INSTANCE, "request_key": "first",
@@ -63,6 +68,16 @@ def run(stack, bins, root):
                                           "request_key": f"turn-{number}"})
         asked += [question, f"Ответ: {question}"]
         exact(wait_for(lambda: texts(rpc, session) == asked, 30), True, f"turn {number}: every message, also those not drawn")
+
+    # Chrome is restarted under a running herder: its tabs are gone, the chat is not.
+    world.flag("offline")
+    world.ask({"only": [0]})
+    texts(rpc, session)
+    world.flag("offline", on=False)
+    exact(wait_for(lambda: texts(rpc, session) == asked, 30), True, "the chat is read after Chrome came back")
+    rpc_tool(rpc, "deliver_message", {"session_ref": session, "mode": "start", "message": "Ты тут?", "request_key": "back"})
+    asked += ["Ты тут?", "Ответ: Ты тут?"]
+    exact(wait_for(lambda: texts(rpc, session) == asked, 30), True, "a turn after Chrome came back")
 
     world.flag("slow")
     rpc_tool(rpc, "deliver_message", {"session_ref": session, "mode": "start", "message": "Долгий вопрос.", "request_key": "long"})

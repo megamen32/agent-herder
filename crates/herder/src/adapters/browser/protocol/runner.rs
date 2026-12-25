@@ -15,7 +15,33 @@ pub(super) struct Runner {
     pub(super) sessions: Option<Sessions>,
 }
 
+/// Whether the runner holds one tab of its own for every call. ChatGPT's calls choose their tab themselves.
+fn keeps_own_anchor(provider: Provider, bezbrowser: bool) -> bool {
+    bezbrowser && provider != Provider::ChatGpt
+}
+
+/// A browser or a tab that is gone may be back at the next call; a page of another account is a refusal.
+fn may_come_back(error: &RpcError) -> bool {
+    matches!(error, RpcError::Unavailable | RpcError::Missing)
+}
+
 impl Runner {
+    /// Opens the runner's tab, or a new one when Chrome was restarted or somebody closed it.
+    async fn hold_anchor(&mut self) -> Result<(), RpcError> {
+        if let Some(sessions) = &mut self.sessions {
+            match sessions.verify_anchor(&self.config).await {
+                Ok(()) => return Ok(()),
+                Err(error) if may_come_back(&error) => (),
+                Err(error) => return Err(error),
+            }
+        }
+        if let Some(gone) = self.sessions.take() {
+            gone.close().await;
+        }
+        self.sessions = Some(Sessions::open(&self.config).await?);
+        Ok(())
+    }
+
     pub(super) async fn dispatch_once(
         &mut self,
         method: &str,
@@ -48,7 +74,9 @@ impl Runner {
             if self.ready {
                 return Err(RpcError::Protocol);
             }
-            if config.provider != Provider::ChatGpt || config.bezbrowser.is_none() {
+            // Through bezbrowser the browser may be closed now and open later: the first call that needs it opens the tab.
+            // A failure here would end the runner, and its owner starts no other one.
+            if config.bezbrowser.is_none() {
                 self.sessions = Some(Sessions::open(config).await?);
             }
             self.ready = true;
@@ -63,6 +91,17 @@ impl Runner {
         if method == "watchdogObserve" {
             return watchdog::observe(config, params, self.sessions.as_mut()).await;
         }
+        if keeps_own_anchor(config.provider, config.bezbrowser.is_some()) {
+            match self.hold_anchor().await {
+                Err(error) if method == "sendMessage" && may_come_back(&error) => {
+                    return methods::cold_refusal(self.config.provider, params);
+                }
+                // The list has a form without a browser: the chats that herder itself keeps.
+                Err(error) if method == "listSessions" && may_come_back(&error) => (),
+                held => held?,
+            }
+        }
+        let config = &self.config;
         if method == "listSessions" {
             let options = params.get("options");
             if options.is_some_and(|v| !v.is_object()) {
@@ -268,6 +307,30 @@ impl Runner {
                 Ok(result)
             }
             _ => super::super::sessions::handoff::dispatch(sessions, config, method, params).await,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn table_who_holds_one_tab_for_every_call() {
+        for (provider, bezbrowser, holds) in [
+            (Provider::DeepSeek, true, true),
+            (Provider::Zai, true, true),
+            (Provider::ChatGpt, true, false),
+            (Provider::DeepSeek, false, false),
+        ] {
+            assert_eq!(keeps_own_anchor(provider, bezbrowser), holds);
+        }
+    }
+
+    #[test]
+    fn another_account_is_not_a_browser_that_may_come_back() {
+        for (error, back) in [(RpcError::Unavailable, true), (RpcError::Missing, true), (RpcError::Identity, false)] {
+            assert_eq!(may_come_back(&error), back);
         }
     }
 }
