@@ -21,6 +21,7 @@ mod activity;
 mod lifecycle;
 mod messages;
 mod send;
+mod tool_pages;
 #[cfg(test)]
 mod branch_tests;
 #[cfg(test)]
@@ -179,6 +180,8 @@ pub(super) struct Sessions {
     anchor: Page,
     anchor_slot: anchor::Slot,
     writer: Option<(String, Page)>,
+    /// Former writers whose model still works with tools.
+    at_tools: Vec<Page>,
     reserved: std::collections::HashMap<String, Page>,
     drafts: DraftStore,
     foreign_warning: Option<Value>,

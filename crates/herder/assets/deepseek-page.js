@@ -81,6 +81,7 @@
   }).filter(row => row.text);
   /** One round of the tools: the BezHands bridge, a userscript of this browser, puts a button on a call it finds in an
    *  answer. A press runs the call; the bridge writes the result into the box and sends it, which starts the next answer.
+   *  The bridge takes only a press of the browser itself, so herder presses (see `aim`) and the page waits for it.
    *  Runs only in a chat that herder's own message gave the tools, until an answer has no call. */
   const toolStep = async id => {
     const tools = state.tools;
@@ -89,10 +90,14 @@
     const button = () => [...document.querySelectorAll(".ds-message")].at(-1)?.querySelector(".ds-markdown .mcp-inline-play");
     if (openChat() !== id || chatOf(id).turns.at(-1)?.stopped || tools.left-- <= 0 || !await until(button, 5_000) || state.tools !== tools) return over();
     const turn = state.turn;
-    button().click();
+    tools.button = button;
+    const pressed = event => { if (event.isTrusted && button()?.contains(event.target)) tools.button = null; };
+    document.addEventListener("click", pressed, true);
     // The bridge sends with the Enter key, which a site may not take: then the result still stands in the box.
     const written = () => composer()?.box.value.startsWith("[MCP ");
-    if (!await until(() => state.turn > turn || written() || state.tools !== tools, 120_000) || state.tools !== tools) return over();
+    const went = await until(() => state.turn > turn || written() || state.tools !== tools, 120_000);
+    document.removeEventListener("click", pressed, true); tools.button = null;
+    if (!went || state.tools !== tools) return over();
     if (await until(() => state.turn > turn || state.tools !== tools, 6_000)) return;
     if (written() && enabled(composer().button)) composer().button.click();
     if (!await until(() => state.turn > turn, 10_000)) over();
@@ -126,6 +131,14 @@
       composer().button.click();
       if (state.draft && await until(() => composer()?.box.value === "", 5_000)) put(composer().box, state.draft);
       return true;
+    },
+    /** Puts the focus on the call that waits for a press, so that the Enter key presses it: "ready". A call that was
+     *  pressed is not aimed at again. "over": the model has no tools any more. */
+    aim() {
+      if (!state.tools) return "over";
+      const button = state.tools.button?.();
+      button?.focus({ preventScroll: true });
+      return button && document.activeElement === button ? "ready" : "wait";
     },
     /** The send button is the stop button while an answer runs; only then may this be called. */
     stop() {

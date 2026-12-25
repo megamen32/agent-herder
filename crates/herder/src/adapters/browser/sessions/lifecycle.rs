@@ -16,6 +16,7 @@ impl Sessions {
             foreign_warning: None,
             foreign_copy: None, model: None,
             writer: None,
+            at_tools: Vec::new(),
             reserved: Default::default(),
             answer_ready: None,
             retired_releases: Vec::new(),
@@ -28,6 +29,7 @@ impl Sessions {
         if let Some((_, page)) = self.writer {
             page.release().await;
         }
+        for page in self.at_tools { page.release().await; }
         if matches!(&self.anchor, Page::ChatGpt(_)) && self.anchor.connection().reusable() { self.anchor.release().await; } else { self.anchor.close_created().await; }
     }
 
@@ -39,6 +41,8 @@ impl Sessions {
             {
                 active.stop();
                 hint.retired.push(page);
+            } else if page.tools_run() {
+                self.at_tools.push(page);
             } else {
                 page.release().await;
             }

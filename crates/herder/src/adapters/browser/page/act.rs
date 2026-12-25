@@ -26,6 +26,16 @@ impl PageConnection {
         self.command("Page.addScriptToEvaluateOnNewDocument", json!({"source": source})).await.map(|_| ())
     }
 
+    /// The Enter key, as the browser itself makes it (a trusted event), to whatever has the focus in the page.
+    pub(crate) async fn press_enter(&mut self) -> Result<(), CdpError> {
+        self.prepare_background_tab().await?;
+        let key = |kind: &str| json!({"type": kind, "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13});
+        let mut down = key("keyDown");
+        down["text"] = json!("\r");
+        self.command("Input.dispatchKeyEvent", down).await?;
+        self.command("Input.dispatchKeyEvent", key("keyUp")).await.map(|_| ())
+    }
+
     pub(crate) async fn upload_files(
         &mut self,
         selector: &str,

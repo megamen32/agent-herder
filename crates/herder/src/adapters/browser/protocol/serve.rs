@@ -18,6 +18,8 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite};
 
 /// How long a call may run before the reads behind it stop waiting for it.
 pub(super) const GRACE: Duration = Duration::from_secs(8);
+/// The pause between two ticks of a restless dispatcher.
+const TICK: Duration = Duration::from_secs(1);
 
 /// What the loop needs from a runner.
 pub(super) trait Dispatcher {
@@ -28,6 +30,9 @@ pub(super) trait Dispatcher {
     async fn answer_while_busy(busy: &Self::Busy, method: &str, params: &Value) -> Option<Result<Value, RpcError>>;
     async fn dispatch(&mut self, method: &str, params: &Value) -> Result<Value, RpcError>;
     async fn tab_ask(&self, id: &Value) -> Value;
+    /// Whether there is work of the dispatcher's own (`tick`) to do while no request is there.
+    fn restless(&self) -> bool { false }
+    async fn tick(&mut self) {}
     /// End of the connection: reconcile and release what the dispatcher owns.
     async fn finish(&mut self) -> io::Result<()>;
 }
@@ -65,6 +70,12 @@ impl Dispatcher for Runner {
     }
     async fn tab_ask(&self, id: &Value) -> Value {
         Runner::tab_ask(self, id).await
+    }
+    fn restless(&self) -> bool {
+        self.sessions.as_ref().is_some_and(Sessions::tools_run)
+    }
+    async fn tick(&mut self) {
+        if let Some(sessions) = &mut self.sessions { sessions.press_tools().await; }
     }
     async fn finish(&mut self) -> io::Result<()> {
         // Transport errors also reconcile the owned task before this scope ends.
@@ -208,6 +219,44 @@ fn a_call_that_waited_a_second_says_how_long() {
     assert_eq!(queued_line("sendMessage", 999, &json!({})), None);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_restless_dispatcher_ticks_until_it_is_done_and_a_request_is_still_answered() {
+    use tokio::io::AsyncWriteExt;
+    struct Fake { left: u32, seen: Vec<String> }
+    impl Dispatcher for Fake {
+        type Busy = ();
+        fn busy(&self) {}
+        async fn answer_while_busy(_: &(), _: &str, _: &Value) -> Option<Result<Value, RpcError>> { None }
+        async fn dispatch(&mut self, method: &str, _: &Value) -> Result<Value, RpcError> {
+            self.seen.push(method.to_owned());
+            Ok(Value::Null)
+        }
+        async fn tab_ask(&self, _: &Value) -> Value { Value::Null }
+        fn restless(&self) -> bool { self.left > 0 }
+        async fn tick(&mut self) { self.left -= 1; self.seen.push("tick".into()); }
+        async fn finish(&mut self) -> io::Result<()> { Ok(()) }
+    }
+    let (mut client, server) = tokio::io::duplex(1024);
+    let mut fake = Fake { left: 3, seen: Vec::new() };
+    let asking = async move {
+        let request = format!("{}\n", json!({"jsonrpc":"2.0","id":1,"method":"getSession","params":{}}));
+        let (start, end) = request.split_at(20);
+        client.write_all(start.as_bytes()).await.unwrap(); // half a line: a tick loses nothing of it
+        tokio::time::sleep(TICK * 3 / 2).await;
+        client.write_all(end.as_bytes()).await.unwrap();
+        // Requests that leave no pause of a tick between them do not keep the dispatcher from its work.
+        for _ in 0..5 {
+            tokio::time::sleep(TICK * 2 / 5).await;
+            client.write_all(request.as_bytes()).await.unwrap();
+        }
+    };
+    let (served, ()) = tokio::join!(serve_with(&mut fake, tokio::io::BufReader::new(server), tokio::io::sink(), GRACE), asking);
+    served.unwrap();
+    assert_eq!(fake.seen.iter().filter(|what| *what == "tick").count(), 3, "{:?}", fake.seen);
+    assert_eq!(fake.seen.len(), 9, "every request is answered: {:?}", fake.seen);
+    assert_ne!(fake.seen.last().map(String::as_str), Some("tick"), "{:?}", fake.seen);
+}
+
 enum Frame {
     Eof,
     /// An error frame to write, the line was not a request.
@@ -252,6 +301,25 @@ async fn next_frame(input: &mut (impl AsyncBufRead + Unpin), line: &mut Vec<u8>)
         Ok((id, method, params)) => Frame::Call(Call { id: id.clone(), method: method.to_owned(), params: params.clone(), arrived: Instant::now() }),
         Err(error) => Frame::Reply(error.frame(&Value::Null)),
     })
+}
+
+/// Does the dispatcher's own work when its time has come, also between requests that follow each other without a pause.
+async fn tick_if_due<D: Dispatcher>(dispatcher: &mut D, due: &mut Instant) {
+    if dispatcher.restless() && Instant::now() >= *due {
+        dispatcher.tick().await;
+        *due = Instant::now() + TICK;
+    }
+}
+
+/// The next request; while none comes the dispatcher does its own work.
+async fn next_frame_or_ticks<D: Dispatcher>(dispatcher: &mut D, due: &mut Instant, input: &mut (impl AsyncBufRead + Unpin), line: &mut Vec<u8>) -> io::Result<Frame> {
+    while dispatcher.restless() {
+        if let Ok(frame) = tokio::time::timeout_at(*due, next_frame(input, line)).await {
+            return frame;
+        }
+        tick_if_due(dispatcher, due).await;
+    }
+    next_frame(input, line).await
 }
 
 /// Run one call. Frames that arrive meanwhile are answered (reads) or queued (everything else).
@@ -337,12 +405,14 @@ pub(super) async fn serve_with<D: Dispatcher>(
     let mut line = Vec::new();
     let mut queue: VecDeque<Call> = VecDeque::new();
     let mut eof = false;
+    let mut due = Instant::now() + TICK;
     let transport = async {
         loop {
+            tick_if_due(dispatcher, &mut due).await;
             let call = match queue.remove(next_index(&queue)) {
                 Some(call) => call,
                 None if eof => break,
-                None => match next_frame(&mut input, &mut line).await? {
+                None => match next_frame_or_ticks(dispatcher, &mut due, &mut input, &mut line).await? {
                     Frame::Eof => break,
                     Frame::Reply(reply) => {
                         write_response(&mut output, &Value::Null, reply).await?;

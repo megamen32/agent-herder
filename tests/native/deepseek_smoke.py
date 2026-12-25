@@ -103,6 +103,15 @@ def run(stack, bins, root):
     exact([rows[2][:26], rows[3]], ["[MCP Result: hub/discover]", "Нашёл: server-100."], "the call's result is answered")
     exact(len(world.rows("call")), 1, "one call is made, the quoted one is not")
 
+    # Another chat is written to while the model still works with the tools: its calls go on.
+    world.flag("slow")
+    first = mutate(rpc, "session_create", {"instance_ref": INSTANCE, "request_key": "tools-2",
+                                           "prompt": "@mcp А теперь?"})["create"]["session_ref"]
+    mutate(rpc, "session_create", {"instance_ref": INSTANCE, "request_key": "beside", "prompt": "Рядом."})
+    world.flag("slow", on=False)
+    exact(wait_for(lambda: len(world.rows("call")) == 2, 30), True, "the call of the first chat is pressed")
+    exact(wait_for(lambda: texts(rpc, first)[-1:] == ["Нашёл: server-100."], 30), True, "its result is answered")
+
     # A runner that knows nothing of the chat reads it from the page again.
     rpc.close()
     again = RpcProcess(bins["herder_native_stdio"], profile, env)
