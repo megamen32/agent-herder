@@ -18,5 +18,5 @@ pub use notice::{TOPIC, advice, letter};
 pub use queue::*;
 pub use scan::LiveScan;
 pub use storage::*;
-pub use turn::{TURNS, address, meanwhile, member, turn_letter};
+pub use turn::{TURNS, address, guess, meanwhile, member, told, turn_letter};
 pub use types::*;

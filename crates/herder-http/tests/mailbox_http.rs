@@ -424,7 +424,9 @@ async fn every_waiter_is_woken_when_its_turn_comes_whatever_it_calls_itself() {
     let context = Context::now("mcp:test".into()).unwrap();
     mailbox::call(&store, "mailbox_join", serde_json::json!({"topic":"agents","me":"known","session":"session:known"}), &context).unwrap();
     let acquire = |resource: &str, holder: &str, id: u64, session: Option<&str>| {
-        let op = lease_queue::acquire_op(holder, Some(600), None, std::time::Duration::new(100, id as u32));
+        // The harness is only a remark: it must not replace what is known.
+        let info = lease_queue::HolderInfo { harness: Some("opencode".into()), ..Default::default() };
+        let op = lease_queue::acquire_op(holder, Some(600), Some(&info), std::time::Duration::new(100, id as u32));
         let answer = lease_queue::apply(&leases, resource, op, 100);
         let caller = lease_announce::Caller { session: session.map(Into::into), mark: None };
         lease_announce::promise(Some(store.clone()), answer, caller)
@@ -433,12 +435,13 @@ async fn every_waiter_is_woken_when_its_turn_comes_whatever_it_calls_itself() {
         ("known", None, "session:known"),
         ("claude-web:session_1", None, "claude-web:session_1"),
         ("seen by its connection", Some("codex:01a"), "codex:01a"),
+        ("ses_bare", None, "opencode:ses_bare"),
     ];
     for (n, (holder, session, _)) in waiters.iter().enumerate() {
         let resource = format!("phone-{n}");
         assert!(acquire(&resource, "first", 1, None)["meanwhile"].is_null(), "granted at once");
         let queued = acquire(&resource, holder, 2, *session);
-        assert_eq!(queued["wake"]["on"], true, "{queued}");
+        assert_eq!(queued["wake"]["on"], *holder != "ses_bare", "{queued}");
         assert!(queued["meanwhile"].as_str().unwrap().contains("switch to other work"));
     }
     let stranger = acquire("phone-0", "stranger", 3, None);
@@ -478,5 +481,5 @@ async fn every_waiter_is_woken_when_its_turn_comes_whatever_it_calls_itself() {
     }
     let mut sent = sent.into_inner().unwrap();
     sent.sort();
-    assert_eq!(sent, ["claude-web:session_1", "codex:01a", "session:known"], "each once");
+    assert_eq!(sent, ["claude-web:session_1", "codex:01a", "opencode:ses_bare", "session:known"], "each once");
 }

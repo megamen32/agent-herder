@@ -3,7 +3,7 @@
 //! repeated after a refusal and survives a restart of herder.
 
 use super::notice::until;
-use crate::application::coordination::{channel::key_hash, mailbox_marks};
+use crate::application::coordination::{channel::key_hash, mailbox_marks, mailbox_session::canonical};
 use serde_json::{Value, json};
 
 /// Turn letters have a topic of their own: they concern one reader each.
@@ -18,17 +18,25 @@ pub fn member(holder: &str) -> String {
     mailbox_marks::without_code(&id).to_owned()
 }
 
-/// The session a holder names by itself: a herder reference, `harness:id`, or
-/// a bare native id next to its harness.
-pub fn address(holder: &str, harness: Option<&str>) -> Option<String> {
-    let session = crate::application::coordination::mailbox_session::canonical(holder);
-    if session.contains(char::is_whitespace) || session.is_empty() {
-        return None;
-    }
-    if session.split_once(':').is_some_and(|(kind, id)| !kind.is_empty() && !id.is_empty()) {
-        return Some(session);
-    }
-    harness.filter(|name| !name.is_empty()).map(|name| format!("{name}:{session}"))
+/// The session a holder names by itself: a herder reference or `harness:id`.
+pub fn address(holder: &str) -> Option<String> {
+    let session = canonical(holder);
+    let (kind, id) = session.split_once(':')?;
+    let whole = !kind.is_empty() && !id.is_empty() && !session.contains(char::is_whitespace);
+    whole.then_some(session)
+}
+
+/// The last resort when nothing is known of a holder but its harness: the bare
+/// name may be a native id, as release owners give it.
+pub fn guess(known: Option<&str>, holder: &str, harness: Option<&str>) -> Option<String> {
+    let harness = harness.filter(|name| known.is_none() && !name.is_empty())?;
+    address(&format!("{harness}:{holder}"))
+}
+
+/// A turn letter that was written before counts as told: the lease has only
+/// been prolonged since. Any other refusal is tried again.
+pub fn told(posted: Result<(), &str>) -> Result<(), &str> {
+    posted.or_else(|code| if code == "idempotency_conflict" { Ok(()) } else { Err(code) })
 }
 
 /// What a queued caller does meanwhile.
@@ -69,22 +77,45 @@ mod tests {
 
     #[test]
     fn a_holder_is_found_by_whatever_it_called_itself() {
-        for (holder, harness, known) in [
-            ("session:1", None, Some("session:1")),
-            ("claude-web:session_1", None, Some("claude-web:session_1")),
-            ("https://claude.ai/code/session_1", None, Some("claude-web:session_1")),
-            ("ses_1", Some("opencode"), Some("opencode:ses_1")),
-            ("claude-k3s", None, None),
-            ("claude-k3s", Some(""), None),
-            ("codex:", None, None),
-            ("two words: x", Some("codex"), None),
-            ("", Some("codex"), None),
+        for (holder, known) in [
+            ("session:1", Some("session:1")),
+            ("claude-web:session_1", Some("claude-web:session_1")),
+            ("https://claude.ai/code/session_1", Some("claude-web:session_1")),
+            ("claude-k3s", None),
+            ("codex:", None),
+            ("two words: x", None),
+            ("", None),
         ] {
-            assert_eq!(address(holder, harness).as_deref(), known, "{holder}");
+            assert_eq!(address(holder).as_deref(), known, "{holder}");
         }
         assert_eq!(member("claude deploy"), "claude-deploy");
         assert_eq!(member("dot~0123456789abcdef"), "dot");
         assert_eq!(member("dot~x"), "dot~x");
+    }
+
+    #[test]
+    fn a_native_id_is_guessed_only_when_nothing_is_known() {
+        for (known, holder, harness, guessed) in [
+            (None, "ses_1", Some("opencode"), Some("opencode:ses_1")),
+            (Some("session:known"), "fixer", Some("codex"), None),
+            (Some(""), "silent", Some("codex"), None),
+            (None, "claude-k3s", None, None),
+            (None, "claude-k3s", Some(""), None),
+            (None, "two words", Some("codex"), None),
+        ] {
+            assert_eq!(guess(known, holder, harness).as_deref(), guessed, "{holder}");
+        }
+    }
+
+    #[test]
+    fn only_a_written_letter_counts_as_told() {
+        for (posted, result) in [
+            (Ok(()), Ok(())),
+            (Err("idempotency_conflict"), Ok(())),
+            (Err("coordination_unavailable"), Err("coordination_unavailable")),
+        ] {
+            assert_eq!(told(posted), result);
+        }
     }
 
     #[test]

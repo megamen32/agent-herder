@@ -3,7 +3,7 @@
 //! letter is written, so neither a restart nor a broken mailbox loses it.
 
 use super::{
-    coordination::{channel_store::ChannelStore, mailbox, mailbox_session, newcomers},
+    coordination::{channel::Channel, channel_store::ChannelStore, mailbox, mailbox_session, newcomers},
     lease_queue::{self, LiveScan, Operation, TURNS},
 };
 use serde_json::{Value, json};
@@ -12,18 +12,22 @@ use std::{path::Path, time::Duration};
 const EVERY: Duration = Duration::from_secs(1);
 
 /// Enters a waiter as a member; the answer says whether herder can wake it.
-pub fn enlist(store: &ChannelStore, holder: &str, harness: Option<&str>, ctx: &mailbox::Context) -> Result<Value, String> {
+pub fn enlist(store: &ChannelStore, holder: &str, ctx: &mailbox::Context) -> Result<Value, String> {
     let me = lease_queue::member(holder);
     let path = store.topic_path(TURNS).ok_or("invalid_topic")?;
     // What another topic knows about this agent is better than nothing.
     let _ = newcomers::introduce(store, &path, std::slice::from_ref(&me), ctx);
-    let mut join = json!({"topic": TURNS, "me": me});
-    if let Some(session) = lease_queue::address(holder, harness) {
-        join["session"] = json!(session);
-    }
-    mailbox::call(store, "mailbox_join", join, ctx)?;
+    join(store, &me, lease_queue::address(holder), ctx)?;
     let channel = store.read(&path).map_err(|error| error.to_string())?;
     Ok(mailbox_session::wake_json(&channel, TURNS, &me))
+}
+
+fn join(store: &ChannelStore, me: &str, session: Option<String>, ctx: &mailbox::Context) -> Result<(), String> {
+    let mut join = json!({"topic": TURNS, "me": me});
+    if let Some(session) = session {
+        join["session"] = json!(session);
+    }
+    mailbox::call(store, "mailbox_join", join, ctx).map(drop).map_err(Into::into)
 }
 
 /// Writes the letters of all turns that came since the last pass.
@@ -49,15 +53,18 @@ fn tell(store: &ChannelStore, resource: &str, holder: &Value) -> Result<(), Stri
     let ctx = mailbox::Context::now("resource".into()).map_err(|error| error.to_string())?;
     // Someone who joined the queue by file was never entered.
     let name = holder["session_id"].as_str().unwrap_or_default();
-    let wake = enlist(store, name, holder["holder_info"]["harness"].as_str(), &ctx)?;
-    if wake["on"] != true {
+    enlist(store, name, &ctx)?;
+    let me = lease_queue::member(name);
+    let known = |channel: &Channel| channel.members.get(&me).and_then(|member| member.session.clone());
+    let path = store.topic_path(TURNS).ok_or("invalid_topic")?;
+    let session = known(&store.read(&path).map_err(|error| error.to_string())?);
+    let guess = lease_queue::guess(session.as_deref(), name, holder["holder_info"]["harness"].as_str());
+    if guess.is_some() {
+        join(store, &me, guess, &ctx)?;
+    } else if session.is_none_or(|session| session.is_empty()) {
         crate::qlog!("lease turn wakes nobody: {resource} holder={name}");
     }
-    match mailbox::call(store, "mailbox_post", letter, &ctx) {
-        // Written before; the lease has been prolonged since.
-        Ok(_) | Err("idempotency_conflict") => Ok(()),
-        Err(code) => Err(code.into()),
-    }
+    Ok(lease_queue::told(mailbox::call(store, "mailbox_post", letter, &ctx).map(drop))?)
 }
 
 /// Runs until the process ends.

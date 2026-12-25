@@ -49,11 +49,11 @@ pub fn promise(store: Option<ChannelStore>, mut answer: Value, caller: Caller) -
     let (Some(store), true, Some(holder)) = (store, answer["status"] == "queued", answer["session_id"].as_str()) else {
         return answer;
     };
-    let (holder, harness) = (holder.to_owned(), answer["holder_info"]["harness"].as_str().map(str::to_owned));
+    let holder = holder.to_owned();
     let wake = patiently(move || {
         let mut ctx = mailbox::Context::now("resource".into()).map_err(|error| error.to_string())?;
         (ctx.session, ctx.mark) = (caller.session, caller.mark);
-        lease_turn::enlist(&store, &holder, harness.as_deref(), &ctx)
+        lease_turn::enlist(&store, &holder, &ctx)
     });
     let wake = wake.unwrap_or_else(|error| json!({"on": false, "error": error, "ask": "call resource_acquire again"}));
     answer["meanwhile"] = json!(lease_queue::meanwhile(wake["on"] == true));
