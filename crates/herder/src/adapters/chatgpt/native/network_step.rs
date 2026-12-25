@@ -64,8 +64,10 @@ pub(super) async fn bound<S: Source>(
     feed.cursor = next;
     feed.events.extend(network_events::parse_all(&items));
     let Pick::One(chat) = network_events::chat_of_click(&feed.events, feed.clicked_ms, before) else { return None };
-    // The page named the prompt itself (the id it gave it and its text): the chat is proved without a read of ours.
-    if let Some((message, said)) = network_events::prompt_said(&feed.events, &chat) && network_events::same_text(&said, text) {
+    // The page named the prompt itself (the id it gave it): the chat is proved without a read of ours. One prompt in the chat since
+    // our click is ours whatever the editor made of the text (a table, HTML, emoji, maths...): the text is only a warning.
+    if let Some((message, differs)) = network_events::ours_among(&feed.events, &chat, text) {
+        if differs { crate::adapters::chatgpt::diag_emit("chatgpt receipt accepted from the only prompt of the new chat: its text is not the text sent"); }
         return Some((chat, message));
     }
     if feed.last_proof.is_some_and(|at| now.duration_since(at) < PROOF_EVERY) {
@@ -170,12 +172,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_prompt_with_another_text_or_a_missing_part_proves_nothing() {
-        for batch in [vec![prompt(CHAT, "m-1", 1, 1, "not ours")], vec![prompt(CHAT, "m-1", 1, 2, "hel")]] {
+    async fn the_only_prompt_is_ours_whatever_the_editor_made_of_the_text() {
+        let mut source = fake(vec![vec![conv(CHAT, 10_100), prompt(CHAT, "m-1", 1, 1, "| a | b |\n|---|---|\n<b>x</b> 😀 $x^2$")]], None);
+        let mut feed = Feed::new(10_000);
+        assert_eq!(bound(&mut source, &mut feed, "hello", &[], Instant::now()).await, Some((CHAT.to_owned(), "m-1".to_owned())));
+        assert_eq!(source.proofs, 0);
+    }
+
+    #[tokio::test]
+    async fn a_missing_part_or_two_foreign_prompts_prove_nothing() {
+        for batch in [
+            vec![prompt(CHAT, "m-1", 1, 2, "hel")],
+            vec![prompt(CHAT, "m-1", 1, 1, "not ours"), prompt(CHAT, "m-2", 1, 1, "nor this")],
+        ] {
             let mut source = fake(vec![vec![vec![conv(CHAT, 10_100)], batch].concat()], None);
             let mut feed = Feed::new(10_000);
             assert!(bound(&mut source, &mut feed, "hello", &[], Instant::now()).await.is_none());
         }
+        // Two prompts: the text decides.
+        let mut source = fake(vec![vec![conv(CHAT, 10_100), prompt(CHAT, "m-1", 1, 1, "other"), prompt(CHAT, "m-2", 1, 1, "hello")]], None);
+        let mut feed = Feed::new(10_000);
+        assert_eq!(bound(&mut source, &mut feed, "hello", &[], Instant::now()).await, Some((CHAT.to_owned(), "m-2".to_owned())));
     }
 
     #[tokio::test]
