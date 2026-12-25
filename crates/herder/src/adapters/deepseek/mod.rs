@@ -4,6 +4,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::time::{Duration, sleep};
 
+mod heard;
+
+use heard::Heard;
+
 use super::{
     browser::{BrowserActivity, BrowserSubmitError, Refusal, page::PageConnection},
     cdp::{
@@ -16,31 +20,52 @@ const ORIGIN: &str = "https://chat.deepseek.com";
 const ACCOUNT: &str = r#"(async()=>{const raw=localStorage.getItem('__appKit_userInfo');if(!raw)return {origin:location.origin};const bytes=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(raw));return {origin:location.origin,scope:[...new Uint8Array(bytes)].map(b=>b.toString(16).padStart(2,'0')).join('')}})()"#;
 const LIST: &str = r#"(()=>({origin:location.origin,ids:[...new Set([...document.querySelectorAll('a[href*="/a/chat/s/"]')].map(a=>/^\/a\/chat\/s\/([a-z0-9-]{12,80})$/i.exec(new URL(a.href).pathname)?.[1]).filter(Boolean))]}))()"#;
 /// Listens to what the page loads and works its message box; see the head of the file.
-const PAGE: &str = include_str!("page.js");
+const PAGE: &str = include_str!("../../../assets/deepseek-page.js");
 /// How long an opened chat may take to load its history before what the page keeps or draws is read instead.
 const LOAD_POLLS: usize = 40;
 /// How long a click may take to become a message of the chat (the page first works out the site's proof of work).
 const RECEIPT_POLLS: usize = 100;
+const STOP_POLLS: usize = 20;
 
 /// An operation of the page script. The script goes first every time: the page may have been loaded again meanwhile.
 fn operation(call: &str) -> String {
     format!("(async()=>{{{PAGE};return globalThis.__herderDeepSeek.{call}}})()")
 }
 
-/// What the page script tells of the open chat.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+/// The open chat, as far as it is known.
+#[derive(Debug, Clone, PartialEq)]
 struct Snapshot {
-    origin: String,
     path: String,
-    /// `live`: heard from the page's own requests; `cache`: kept by the page earlier; `drawn`: read off the screen.
-    #[serde(default)]
-    source: Option<String>,
+    source: Source,
     busy: Option<bool>,
     error: Option<String>,
-    /// The site itself said no to the last message, so it took nothing.
-    #[serde(default)]
     refused: bool,
+    /// The last request for an answer the page made in this chat.
+    turn: u64,
     messages: Vec<Message>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Source {
+    /// Heard from the page's own requests.
+    Live,
+    /// Kept by the page earlier.
+    Cache,
+    /// Read off the screen.
+    Drawn,
+}
+
+impl From<&Heard> for Snapshot {
+    fn from(heard: &Heard) -> Self {
+        let chat = heard.chat();
+        let told = chat.messages();
+        let (source, messages) = match (told.is_empty(), chat.live) {
+            (true, _) => (Source::Drawn, heard.drawn().to_vec()),
+            (false, true) => (Source::Live, told),
+            (false, false) => (Source::Cache, told),
+        };
+        Self { path: heard.path.clone(), source, busy: heard.busy(&chat), error: chat.error, refused: chat.refused, turn: chat.turn, messages }
+    }
 }
 
 impl Snapshot {
@@ -54,7 +79,7 @@ impl Snapshot {
     /// The user message a send made: the last one, new since `before`, with the text that was sent. What is only drawn
     /// proves nothing: the page draws a message before the site has taken it.
     fn receipt(&self, before: Option<&str>, text: &str) -> Option<&Message> {
-        self.last_user().filter(|_| self.source.as_deref() != Some("drawn")).filter(|m| Some(m.id.as_str()) != before && m.text.trim() == text.trim())
+        self.last_user().filter(|_| self.source != Source::Drawn).filter(|m| Some(m.id.as_str()) != before && m.text.trim() == text.trim())
     }
     fn last_user(&self) -> Option<&Message> {
         self.messages.iter().rev().find(|m| m.role == Role::User)
@@ -234,7 +259,7 @@ impl DeepSeekReader {
                 && snapshot.chat() == Some(id)
                 && !snapshot.messages.is_empty()
             {
-                if snapshot.source.as_deref() == Some("live") {
+                if snapshot.source == Source::Live {
                     return Ok(());
                 }
                 shown = Some(());
@@ -251,8 +276,16 @@ impl DeepSeekReader {
     }
     async fn snapshot(&mut self) -> Result<Snapshot, DeepSeekReadError> {
         let value = self.cdp.evaluate(&operation("snapshot()")).await.map_err(DeepSeekReadError::Cdp)?;
-        let snapshot: Snapshot = serde_json::from_value(value).map_err(|_| DeepSeekReadError::InvalidResponse)?;
-        (snapshot.origin == ORIGIN).then_some(snapshot).ok_or(DeepSeekReadError::WrongOrigin)
+        let heard: Heard = serde_json::from_value(value).map_err(|_| DeepSeekReadError::InvalidResponse)?;
+        if heard.origin != ORIGIN {
+            return Err(DeepSeekReadError::WrongOrigin);
+        }
+        let snapshot = Snapshot::from(&heard);
+        if let (Some(turn), Some(id)) = (heard.settled(), snapshot.chat()) {
+            // Only a saving: the raw streams stay when it fails.
+            let _ = self.cdp.evaluate(&operation(&format!("keep({},{turn},{})", json!(id), json!(heard.chat())))).await;
+        }
+        Ok(snapshot)
     }
     pub async fn session_activity(
         &mut self,
@@ -281,12 +314,25 @@ impl DeepSeekReader {
         }
         Err(DeepSeekReadError::InvalidResponse)
     }
+    /// Stops the answer to the question `input` while it runs.
     pub async fn cancel_turn(&mut self, id: &str, input: &str) -> Result<bool, DeepSeekReadError> {
         if !self.on_route(id).await? {
             return Ok(false);
         }
-        let call = operation(&format!("stop({})", json!(input)));
-        Ok(self.cdp.evaluate(&call).await.map_err(DeepSeekReadError::Cdp)?.as_bool() == Some(true))
+        let now = self.snapshot().await?;
+        if now.busy != Some(true) || now.last_user().is_none_or(|asked| asked.id != input) {
+            return Ok(false);
+        }
+        if self.cdp.evaluate(&operation("stop()")).await.map_err(DeepSeekReadError::Cdp)?.as_bool() != Some(true) {
+            return Ok(false);
+        }
+        for _ in 0..STOP_POLLS {
+            if self.snapshot().await?.busy == Some(false) {
+                return Ok(true);
+            }
+            sleep(Duration::from_millis(250)).await;
+        }
+        Ok(false)
     }
     pub async fn submit_message(
         &mut self,
@@ -296,16 +342,16 @@ impl DeepSeekReader {
         if text.trim().is_empty() || !crate::domain::attachment::browser_message_fits(text) {
             return Err(BrowserSubmitError::BeforeSend);
         }
-        let before = match remote {
+        let (before, turn) = match remote {
             Some(id) => {
                 self.open_conversation(id).await.map_err(|_| BrowserSubmitError::BeforeSend)?;
                 let snapshot = self.snapshot().await.map_err(|_| BrowserSubmitError::BeforeSend)?;
                 if snapshot.activity() == BrowserActivity::Busy {
                     return Err(BrowserSubmitError::BeforeSend);
                 }
-                snapshot.last_user().map(|m| m.id.clone())
+                (snapshot.last_user().map(|m| m.id.clone()), snapshot.turn)
             }
-            None if self.fresh_blank => None,
+            None if self.fresh_blank => (None, 0),
             None => return Err(BrowserSubmitError::BeforeSend),
         };
         self.fill(text).await?;
@@ -322,7 +368,7 @@ impl DeepSeekReader {
                     self.fresh_blank = false;
                     return Ok((id.to_owned(), message.id.clone()));
                 }
-                if let Some(error) = &snapshot.error {
+                if let Some(error) = snapshot.error.as_ref().filter(|_| snapshot.turn > turn) {
                     crate::adapters::chatgpt::diag_emit(&format!("deepseek refused the message: {}", error.chars().take(160).collect::<String>()));
                     return Err(if snapshot.refused { BrowserSubmitError::Refused(Refusal::Site) } else { BrowserSubmitError::Unknown });
                 }
@@ -370,8 +416,9 @@ mod tests {
     use super::*;
 
     fn snapshot(path: &str, busy: Option<bool>, rows: &[(&str, &str)]) -> Snapshot {
-        let messages: Vec<Value> = rows.iter().map(|(id, text)| json!({"id":id,"role":id.split('-').next(),"text":text})).collect();
-        serde_json::from_value(json!({"origin":ORIGIN,"path":path,"source":"live","busy":busy,"error":null,"messages":messages})).unwrap()
+        let role = |id: &str| if id.starts_with("user") { Role::User } else { Role::Assistant };
+        let messages = rows.iter().map(|(id, text)| Message { id: (*id).into(), role: role(id), text: (*text).into() }).collect();
+        Snapshot { path: path.into(), source: Source::Live, busy, error: None, refused: false, turn: 0, messages }
     }
 
     #[test]
@@ -394,7 +441,7 @@ mod tests {
         for (before, text, expected) in [(Some("user-1"), "да", Some("user-3")), (Some("user-3"), "да", None), (None, "нет", None)] {
             assert_eq!(snapshot("/", None, &rows).receipt(before, text).map(|m| m.id.as_str()), expected, "{before:?} {text}");
         }
-        let drawn = Snapshot { source: Some("drawn".into()), ..snapshot("/", None, &rows) };
+        let drawn = Snapshot { source: Source::Drawn, ..snapshot("/", None, &rows) };
         assert_eq!(drawn.receipt(Some("user-1"), "да"), None);
     }
 
