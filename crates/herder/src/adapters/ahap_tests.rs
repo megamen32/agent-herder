@@ -494,3 +494,15 @@ fn reads_that_start_together_all_reach_the_runner() {
     });
     assert!(failures.is_empty(), "{} of 400 reads refused, first: {:?}", failures.len(), failures.first());
 }
+
+#[test]
+fn idle_runner_exit_recovers_on_first_write_without_read() {
+    let script = format!("{SCRIPT} if m=='init' and not os.path.exists('exited'):\\n  open('exited','w').close(); sys.exit(0)\\n");
+    let (f, client) = fixture(&script, Duration::from_secs(2));
+    let lease = client.checkout(Instant::now() + Duration::from_secs(2)).unwrap();
+    // A real process closed its stdout; no sleep or preceding read to wake it.
+    assert!(matches!(lease.state.as_ref().unwrap().rx.recv_timeout(Duration::from_secs(2)), Err(RecvTimeoutError::Disconnected)));
+    drop(lease);
+    assert_eq!(client.call("createSession", json!({})).unwrap(), json!({"id":"ses_fixture"}));
+    assert_eq!(fs::read_to_string(f.0.join("trace")).unwrap(), "initialize\\ninit\\ninitialize\\ninit\\ncreateSession\\n");
+}
