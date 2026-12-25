@@ -98,3 +98,35 @@ async fn a_missed_catalog_carries_its_reason_and_is_not_served_for_a_minute() {
     assert_eq!(recovered["models"], json!(["gpt-6.1-terra"]));
     assert!(recovered.get("error").is_none());
 }
+
+#[tokio::test]
+async fn warned_config_fallback_is_not_cached_as_a_live_registry_for_a_minute() {
+    let cache = CatalogCache::default();
+    let fallback = cache
+        .observe_dynamic("zcode", async {
+            Ok(zcode::fallback(
+                "Registry timeout",
+                &json!({"model":{"main":"stale/old$medium"}}),
+                None,
+            ))
+        })
+        .await;
+    assert_eq!(fallback["source"], "config");
+    assert_eq!(fallback["models"], json!(["stale/old$medium"]));
+    assert!(
+        fallback["warning"]
+            .as_str()
+            .unwrap()
+            .contains("Registry timeout")
+    );
+    cache.0.lock().await.as_mut().unwrap().0 -= Duration::from_secs(3);
+    let recovered = cache.observe_dynamic("zcode", async {
+        Ok(zcode::registry(&json!({"providers":[{"providerId":"live","models":[{"modelId":"fast","config":{"optionSpecs":{"reasoningLevel":{"values":["off","high"]}}}}]}]})).unwrap())
+    }).await;
+    assert_eq!(recovered["source"], "live");
+    assert_eq!(
+        recovered["models"],
+        json!(["live/fast$off", "live/fast$high"])
+    );
+    assert!(recovered.get("warning").is_none());
+}
