@@ -37,6 +37,12 @@ fn due(chats: &Chats, next: &HashMap<String, u64>, now: u64) -> Vec<String> {
     chats.keys().filter(|id| dots::is_session(id) && next.get(*id).is_none_or(|at| *at <= now)).cloned().collect()
 }
 
+/// Pure: when a Dot whose look ended at `now` with `found` is looked at next. Only a busy tab is worth a soon retry: a page that
+/// failed would be opened, and ask the site, over and over.
+fn next_look(found: Result<usize, &str>, now: u64) -> u64 {
+    now + if found == Err(BUSY) { LOOK_RETRY_MS } else { LOOK_AGAIN_MS }
+}
+
 static NEXT: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 
 fn schedule(dot: &str, at: u64) {
@@ -65,9 +71,7 @@ pub(super) fn look_behind(config: &Config, chats: &Chats) {
         for dot in dots {
             let found = look(&config, &dot).await;
             crate::adapters::chatgpt::diag_emit(&format!("chatgpt dot tasks looked at: {}", found.map_or_else(|why| format!("no ({why})"), |count| count.to_string())));
-            if found != Err(BUSY) {
-                schedule(&dot, now_ms() + LOOK_AGAIN_MS);
-            }
+            schedule(&dot, next_look(found, now_ms()));
         }
     });
 }
@@ -141,6 +145,18 @@ mod tests {
         ] {
             let next = next.map(|at| (dot.clone(), at)).into_iter().collect();
             assert_eq!(due(&chats, &next, 10), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn table_when_a_dot_is_looked_at_next() {
+        for (name, found, expected) in [
+            ("tasks listed", Ok(3), 10 + LOOK_AGAIN_MS),
+            ("no tasks", Ok(0), 10 + LOOK_AGAIN_MS),
+            ("busy tab", Err(BUSY), 10 + LOOK_RETRY_MS),
+            ("failed page", Err("page_failed"), 10 + LOOK_AGAIN_MS),
+        ] {
+            assert_eq!(next_look(found, 10), expected, "{name}");
         }
     }
 }
