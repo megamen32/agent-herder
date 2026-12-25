@@ -401,3 +401,24 @@ fn native_opencode_message_cursor_rejects_changed_snapshot() {
     );
     assert_eq!(changed["code"], "unsupported_cursor", "{changed}");
 }
+
+/// A workflow reads the answer of its turn together with the prompt. A turn of
+/// many steps does not fit on one native page.
+#[test]
+fn a_workflow_reads_a_turn_longer_than_one_page_back_to_its_prompt() {
+    use serde_json::json;
+    let f = Fixture::new();
+    fs::write(f.root.join("long-turn-history"), "").unwrap();
+    let (_server, mut owner, session) = start_opencode_fixture(&f);
+    for cursor in ["workflow-turn:msg_Prompt", "workflow-turn"] {
+        let read = call_opencode_fixture(
+            &mut owner.0,
+            "session_messages",
+            json!({"session_ref":session,"cursor":cursor}),
+        );
+        let messages = read["page"]["messages"].as_array().unwrap();
+        assert_eq!(messages[0]["text"], "step 60", "{cursor}");
+        assert_eq!(messages.last().unwrap()["id"], "msg_Prompt", "{cursor}: {} rows", messages.len());
+        assert_eq!(read["page"]["complete"], true, "{cursor}");
+    }
+}

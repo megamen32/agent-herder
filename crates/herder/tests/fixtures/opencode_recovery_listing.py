@@ -150,6 +150,15 @@ class Handler(BaseHTTPRequestHandler):
                                              "text": "x" * (16 * 1024 * 1024 + 1) if second else "first",
                                              "time": {"created": started}}],
                                    "cursor": {"next": None if second else "huge-page-2"}})
+            if Path("long-turn-history").exists():
+                # Newest first: one turn whose steps fill the first page, its prompt is on the second.
+                rows = [{"type": "assistant", "id": f"msg_Step{i}", "content": [{"type": "text", "text": f"step {i}"}],
+                         "finish": "stop" if i == 60 else "tool-calls",
+                         "time": {"created": started + i, "completed": started + i}} for i in range(60, 0, -1)]
+                rows.append({"type": "user", "id": "msg_Prompt", "text": "long work", "time": {"created": started}})
+                second = query.get("cursor") == ["long-turn-2"]
+                return self.reply({"data": rows[50:] if second else rows[:50],
+                                   "cursor": {"next": None if second else "long-turn-2"}})
             if Path("large-history").exists():
                 offset = 100 if query.get("cursor") == ["history-page-2"] else 0
                 suffix = "changed" if Path("history-changed").exists() else "stable"

@@ -48,12 +48,21 @@ impl ScopedMessageReader for MessageReader {
     fn read_messages(&mut self, target: &SessionAddress) -> Result<serde_json::Value, ()> {
         let reader = self.0.lock().map_err(|_| ())?.clone();
         let target = target.clone();
-        let messages =
-            thread_block_on(async move { reader.messages(&target).await }).map_err(|_| ())?;
-        Ok(json!({
-            "messages": messages.messages,
-            "next_cursor": messages.next,
-            "complete": messages.next.is_none(),
-        }))
+        thread_block_on(async move { reader.messages(&target).await }).map(page).map_err(|_| ())
     }
+    fn read_turn_messages(&mut self, target: &SessionAddress) -> Result<serde_json::Value, ()> {
+        let reader = self.0.lock().map_err(|_| ())?.clone();
+        let target = target.clone();
+        thread_block_on(async move { reader.reader.workflow_turn_messages(&target).await })
+            .map(page)
+            .map_err(|_| ())
+    }
+}
+
+fn page(messages: OpenCodeSessionMessages) -> serde_json::Value {
+    json!({
+        "messages": messages.messages,
+        "next_cursor": messages.next,
+        "complete": messages.next.is_none(),
+    })
 }
