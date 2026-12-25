@@ -20,20 +20,20 @@ fn journal(failure: Option<&str>, since: i64, claim: Option<Claim>) -> Journal {
 }
 
 fn keys(journal: &Journal, now: i64) -> Vec<(String, bool)> {
-    pending(journal, HOUR, now).into_iter().map(|letter| (letter.key, letter.important)).collect()
+    pending(journal, &Settings::default(), now).into_iter().map(|letter| (letter.key, letter.important)).collect()
 }
 
 #[test]
 fn a_new_reset_is_announced_once_with_its_time() {
     let mut journal = journal(None, 0, None);
-    let letters = pending(&journal, HOUR, END - 3 * DAY);
+    let letters = pending(&journal, &Settings::default(), END - 3 * DAY);
     assert_eq!(letters.len(), 1);
     assert_eq!(
         letters[0].text,
         "Z.AI (second): есть недельный сброс, сгорает 27.12 18:59 МСК. Применю сам 27.12 17:59 МСК."
     );
     journal.told.insert(letters[0].key.clone(), 0);
-    assert!(pending(&journal, HOUR, END - 3 * DAY).is_empty());
+    assert!(pending(&journal, &Settings::default(), END - 3 * DAY).is_empty());
 }
 
 #[test]
@@ -43,8 +43,8 @@ fn trouble_and_a_lost_reset_are_important() {
     let refused = journal(None, 0, claim(State::Refused));
     assert!(keys(&refused, near).contains(&("trouble:acc/a#1".into(), true)));
     assert_eq!(keys(&refused, END), [("missed:acc/a#1".into(), true)]);
-    assert!(pending(&refused, HOUR, END)[0].text.contains("применить не удалось: вход устарел"));
-    assert!(pending(&journal(None, 0, claim(State::Unknown)), HOUR, END)[0].text.contains("неизвестно"));
+    assert!(pending(&refused, &Settings::default(), END)[0].text.contains("применить не удалось: вход устарел"));
+    assert!(pending(&journal(None, 0, claim(State::Unknown)), &Settings::default(), END)[0].text.contains("неизвестно"));
     assert_eq!(keys(&journal(None, 0, claim(State::Done)), near), [("done:acc/a#1".into(), false)]);
     assert_eq!(keys(&journal(None, 0, claim(State::Gone)), near), [("gone:acc/a#1".into(), true)]);
 }
@@ -54,7 +54,12 @@ fn an_unreadable_account_is_reported_when_it_matters() {
     let now = END - 10 * DAY;
     let has = |journal: &Journal, now, key: &str| keys(journal, now).iter().any(|(found, _)| found == key);
     assert!(!has(&journal(Some("rate_limited"), now, None), now, "unread:acc:rate_limited"));
-    assert!(has(&journal(Some("rate_limited"), now - DAY, None), now, "unread:acc:rate_limited"));
+    assert!(has(&journal(Some("rate_limited"), now - BLIND, None), now, "unread:acc:rate_limited"));
+    let mut unmeasured = journal(None, 0, None);
+    unmeasured.accounts.get_mut("acc").unwrap().look =
+        crate::application::limit_resets::usage::Look::after(&Default::default(), Err("no_answer".into()), now);
+    assert!(!has(&unmeasured, now, "unmeasured:acc"));
+    assert!(has(&unmeasured, now + HOUR, "unmeasured:acc"));
     assert!(has(&journal(Some("login_required"), now, None), now, "unread:acc:login_required"));
     assert!(has(&journal(Some("rate_limited"), END - DAY, None), END - DAY, "blind:acc/a#1"));
 }

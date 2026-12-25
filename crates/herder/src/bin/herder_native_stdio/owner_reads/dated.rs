@@ -4,7 +4,7 @@
 use super::*;
 use super::super::owner_rag::{QUERY_LIMIT, Stages};
 use herder::{
-    adapters::profiles::AdapterProfile,
+    adapters::profiles::{AdapterProfile, profile},
     mcp::catalog::{IndexedSearch, SearchMode},
     rag,
     search::history::{self, Found, History, Meta, Query, Store, Window, iso},
@@ -55,17 +55,23 @@ pub(super) fn answer<E>(
     let own = store.filter(|store| store.knows(&newest)).map(|store| store.read(window));
     let (own, failure) = chosen(own);
     let from_store = own.is_some();
+    // The list of a web account costs no page and tells when every session lived. Without it more
+    // sessions stay unknown, and a search by project, which needs it, fails below.
+    let listed = if !from_store && (input.project.is_some() || profile(&policy.harness).web_inventory) {
+        observe(&corpus, native)
+    } else {
+        Ok(BTreeMap::new())
+    };
     let mut history = match own {
         Some(history) => history,
-        None => history::indexed(&*read_store(policy)?, &index_keys(&corpus)?, window).map_err(|_| "search_index_unavailable")?,
+        None => history::indexed(&*read_store(policy)?, &index_keys(&corpus)?, &elsewhere(listed.as_ref().ok(), window), window).map_err(|_| "search_index_unavailable")?,
     };
     if from_store {
         let foreign = registered_to_others(policy, instance, history.sessions.keys())?;
         history.entries.retain(|entry| !foreign.contains(&entry.session));
-    } else if input.project.is_some() {
-        for (id, row) in observe(&corpus, native)? {
-            history.sessions.insert(id, observed_meta(&row));
-        }
+    } else {
+        let listed = if input.project.is_some() { listed? } else { listed.unwrap_or_default() };
+        history.sessions.extend(listed.iter().map(|(id, row)| (id.clone(), observed_meta(row))));
     }
     if let Some(wanted) = &input.project {
         let db = read_store(policy)?;
@@ -128,6 +134,14 @@ fn registered_to_others<'a>(policy: &OwnerPolicy, instance: &InstanceRef, ids: i
     .map_err(|_| "scope_unavailable")
 }
 
+/// Pure: the listed sessions that ended before the span or began after it.
+fn elsewhere(listed: Option<&BTreeMap<String, Value>>, window: Window) -> BTreeSet<String> {
+    let rows = listed.into_iter().flatten();
+    rows.filter(|(_, row)| !window.may_touch(row["meta"]["createdAt"].as_str(), row["lastActivity"].as_str()))
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
 fn observed_meta(row: &Value) -> Meta {
     let title = ["title", "name"].iter().find_map(|key| row[*key].as_str());
     Meta { title: title.map(str::to_owned), cwd: project(row).map(str::to_owned) }
@@ -166,6 +180,9 @@ fn describe(value: &mut Value, history: &History, window: Window, from_store: bo
             "{} sessions were never read by herder or have no message times: what they did in this span is unknown. Read one with session_messages to include it.",
             history.unread
         ));
+    }
+    if history.elsewhere > 0 {
+        limitations.push(format!("{} sessions were not looked at: by their account's list they ended before this span or began after it.", history.elsewhere));
     }
     if !from_store && truncated {
         limitations.push("Only the newest registered sessions were searched.".to_owned());
@@ -228,7 +245,6 @@ fn join(value: &mut Value, meaning: &Value, only_meaning: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use herder::adapters::profiles::profile;
 
     #[test]
     fn table_a_store_is_where_the_profile_says() {
@@ -254,6 +270,21 @@ mod tests {
         ] {
             assert_eq!(chosen(own), expected);
         }
+    }
+
+    #[test]
+    fn table_only_the_listed_dates_put_a_session_elsewhere() {
+        let day = Window { from_ms: 1_797_120_000_000, to_ms: 1_797_206_400_000 }; // 2026-12-13, UTC
+        for (row, expected) in [
+            (json!({"lastActivity":"2026-12-12T20:00:00Z"}), true),
+            (json!({"lastActivity":"2026-12-20T20:00:00Z","meta":{"createdAt":"2026-12-14T00:00:00Z"}}), true),
+            (json!({"lastActivity":"2026-12-20T20:00:00Z","meta":{"createdAt":"2026-12-10T00:00:00Z"}}), false),
+            (json!({"meta":{"createdAt":null}}), false),
+        ] {
+            let listed = BTreeMap::from([("id".to_owned(), row)]);
+            assert_eq!(elsewhere(Some(&listed), day).contains("id"), expected, "{listed:?}");
+        }
+        assert!(elsewhere(None, day).is_empty());
     }
 
     #[test]

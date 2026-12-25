@@ -35,8 +35,20 @@ fn a_reset_is_spent_only_inside_its_last_hour_and_once() {
         (Some(claim(State::Refused, at - 5 * MINUTE)), at, true),
         (Some(claim(State::Unknown, at - 5 * MINUTE)), at, true),
     ] {
-        assert_eq!(spend_now(unit, claimed.as_ref(), now), expected, "{claimed:?} at {now}");
+        assert_eq!(spend_now(unit, claimed.as_ref(), false, now), expected, "{claimed:?} at {now}");
     }
+}
+
+#[test]
+fn a_used_up_limit_spends_a_reset_before_its_time() {
+    let unit = &units("acc", &[reset("a", 1, Some(END))], HOUR)[0];
+    let early = END - 48 * HOUR;
+    let refused = |ago| Claim { state: State::Refused, last_at_ms: early - ago, ..Claim::default() };
+    assert!(spend_now(unit, None, true, early));
+    assert!(!spend_now(unit, None, false, early));
+    assert!(!spend_now(unit, Some(&refused(5 * MINUTE)), true, early));
+    assert!(spend_now(unit, Some(&refused(HOUR)), true, early));
+    assert!(!spend_now(unit, None, true, END));
 }
 
 #[test]
