@@ -1,46 +1,8 @@
-use super::{phrase, ranking::*, types::*};
-use rusqlite::{Connection, OptionalExtension, params};
+use super::types::*;
 
-/// Date-filtered excerpts for the existing transcript search. Bounds are Unix
-/// milliseconds, lower inclusive and upper exclusive. Unknown timestamps never
-/// satisfy a date filter; legacy raw rows use the existing legacy decoder.
-pub fn dated_excerpt(
-    connection: &Connection,
-    session_ref: &str,
-    query: &str,
-    from_ms: Option<i64>,
-    to_ms: Option<i64>,
-) -> rusqlite::Result<Option<String>> {
-    if !phrase::valid_phrase(query) { return Err(rusqlite::Error::InvalidQuery); }
-    let expression = quote(query.trim());
-    let mut best: Option<(f64, String)> = None;
-    for tokenizer in [Tokenizer::Words, Tokenizer::Trigrams] {
-        let table = tokenizer.table();
-        let candidate = connection
-            .query_row(
-                &format!(
-                    "SELECT bm25({table}),m.content \
-             FROM {table} JOIN session_search_messages m ON m.rowid={table}.rowid \
-             WHERE {table} MATCH ?1 AND m.session_ref=?2 AND m.message_no>0 \
-             AND m.role IN ('user','assistant') AND m.timestamp_ms IS NOT NULL \
-             AND (?3 IS NULL OR m.timestamp_ms>=?3) AND (?4 IS NULL OR m.timestamp_ms<?4) \
-             ORDER BY bm25({table}),m.message_no LIMIT 1"
-                ),
-                params![expression, session_ref, from_ms, to_ms],
-                |row| Ok((row.get::<_, f64>(0)?, row.get::<_, String>(1)?)),
-            )
-            .optional()?;
-        if let Some(candidate) = candidate
-            && best.as_ref().is_none_or(|old| candidate.0 < old.0)
-        {
-            best = Some(candidate);
-        }
-    }
-    Ok(best.map(|(_, text)| scrubbed_dated_excerpt(&text, query)))
-}
 /// Sanitize the complete selected message before cropping or adding markers.
 /// Neither a cropped credential prefix nor inserted markup may defeat scrub.
-pub(super) fn scrubbed_dated_excerpt(text: &str, query: &str) -> String {
+pub fn highlighted_excerpt(text: &str, query: &str) -> String {
     let clean = crate::rag::scrub(text);
     let needle = query.trim().to_lowercase();
     if needle.is_empty() {

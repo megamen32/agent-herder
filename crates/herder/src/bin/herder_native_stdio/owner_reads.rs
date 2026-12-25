@@ -67,6 +67,8 @@ mod dispatch;
 mod observe;
 #[path = "owner_reads/handle_read.rs"]
 mod handle_read;
+#[path = "owner_reads/dated.rs"]
+mod dated;
 #[path = "owner_reads/refresh_turn.rs"]
 mod refresh_turn;
 #[path = "owner_reads/access.rs"]

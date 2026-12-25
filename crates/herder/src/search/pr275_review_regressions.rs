@@ -1,7 +1,7 @@
 //! Existing-API behavioural regressions for the confirmed PR275 review findings.
 //! This file must compile before any implementation patch is applied.
 use crate::search::{
-    messages::{IndexedMessage, dated_excerpt, search, test_connection, upsert_complete_messages},
+    messages::{IndexedMessage, highlighted_excerpt, search, test_connection, upsert_complete_messages},
     observation::message_observations,
 };
 use serde_json::json;
@@ -76,27 +76,12 @@ fn review_regression_word_and_substring_terms_intersect_before_result_limit() {
 }
 
 #[test]
-fn review_regression_dated_excerpt_scrubs_complete_content_before_crop() {
-    let mut connection = test_connection();
+fn review_regression_excerpt_scrubs_complete_content_before_crop() {
     // Deliberately synthetic: a long value makes a cropped excerpt lose the
     // assignment prefix needed by a scrubber that runs only after cropping.
     let synthetic = format!("{}fixture_secret_tail", "x".repeat(500));
     let text = format!("before password={synthetic} needle retained");
-    upsert_complete_messages(
-        &mut connection,
-        "review-session",
-        &[fixture_message(1, &text)],
-    )
-    .unwrap();
-    let excerpt = dated_excerpt(
-        &connection,
-        "review-session",
-        "needle",
-        Some(1000),
-        Some(2000),
-    )
-    .unwrap()
-    .unwrap();
+    let excerpt = highlighted_excerpt(&text, "needle");
     assert!(
         !excerpt.contains("fixture_secret_tail"),
         "synthetic credential suffix leaked: {excerpt}"
