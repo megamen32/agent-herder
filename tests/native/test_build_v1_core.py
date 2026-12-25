@@ -8,11 +8,15 @@ import tempfile
 import re
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location("build_v1_core", ROOT / "deploy/fleet/build-v1-core.py")
 builder = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(builder)
+PROBE_SPEC = importlib.util.spec_from_file_location("test_build_v1_probe", ROOT / "deploy/fleet/test-build-v1-core.py")
+probe_module = importlib.util.module_from_spec(PROBE_SPEC)
+PROBE_SPEC.loader.exec_module(probe_module)
 
 
 # Only these fixed test-probe phase markers may be exposed after a timeout.
@@ -77,6 +81,14 @@ class NativeBuildTest(unittest.TestCase):
             self.assertEqual(manifest["core_release"]["core_sha256"], manifest["sha256"]["core"])
             with self.assertRaises(FileExistsError):
                 builder.build(args)
+
+    def test_loopback_fixture_does_not_resolve_hostname(self):
+        with patch("socket.getfqdn", side_effect=AssertionError("fixture tried reverse DNS")):
+            with probe_module.fixture_server(probe_module.BaseHTTPRequestHandler) as server:
+                self.assertEqual(server.server_address[0], "127.0.0.1")
+                self.assertEqual(server.server_name, "127.0.0.1")
+                self.assertGreater(server.server_port, 0)
+                self.assertEqual(server.server_port, server.server_address[1])
 
     def test_timeout_evidence_reports_only_bounded_fixture_phases(self):
         phase = "initialize-check 0.123s opencode begin"

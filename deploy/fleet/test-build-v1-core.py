@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+from socketserver import TCPServer
 import sys
 import tempfile
 import threading
@@ -24,6 +25,20 @@ def digest(path):
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             value.update(chunk)
     return value.hexdigest()
+
+
+class LoopbackFixtureServer(ThreadingHTTPServer):
+    def server_bind(self):
+        # Unlike HTTPServer.server_bind, do not resolve a hostname for this
+        # literal loopback-only fixture. A test must not depend on reverse DNS.
+        TCPServer.server_bind(self)
+        host, port = self.server_address
+        self.server_name = host
+        self.server_port = port
+
+
+def fixture_server(handler):
+    return LoopbackFixtureServer(("127.0.0.1", 0), handler)
 
 
 def main():
@@ -80,7 +95,7 @@ def main():
             requests.append(("POST", self.path))
             self.send_error(500, "Native mutations forbidden in initialize check")
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Fixture)
+    server = fixture_server(Fixture)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     phase("fixture", "end")
