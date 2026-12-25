@@ -21,7 +21,7 @@ import { FallbackModelsSettings } from "./fallback-models-controls.js";
 import { SettingsScreen } from "./settings/settings-screen.js";
 import { SessionMetadata, AppErrorBoundary, hasModelSource, detailsHostId, nextListSettings } from "./session-metadata.js";
 import { ServiceTierControl, ServiceTierPanel, useServiceTierControl } from "./service-tier-control.js";
-import { AutopilotGoalPanel, parseComposerGoal } from "./autopilot-goal-panel.js";
+import { AutopilotGoalPanel, UnfinishedGoalLink, parseComposerGoal } from "./autopilot-goal-panel.js";
 import { NativePermissionStrip, decodeReadonlyPermissionMode, ReadonlyPermissionModeFacts } from "./native-permission.js";
 import { ComposerQueue, canEditQueuedEntry, continuationEntries, deliveryHost, draftKey, hostOutbox, UnaddressedQueue, useHostDraft, pinnedHost, type DetailPin } from "./composer-queue.js";
 import {useHistoryUpdates,useHistoryScroll} from "./use-history-scroll.js";
@@ -884,7 +884,6 @@ function App() {
   const [collapsedChildren, setCollapsedChildren] = React.useState<Set<string>>(new Set());
   const draftHost = details?.session && keyOf(details.session) === activeKey ? details.session.hostId : undefined;
   const [composer, setComposer] = useHostDraft(activeKey, draftHost, "");
-  const [goalOpenRequest, setGoalOpenRequest] = React.useState<{ scope: string; seed: string }>();
   const [goalCommandIssue, setGoalCommandIssue] = React.useState<string>();
 
   const [composerImages, setComposerImages] = useHostDraft<UploadedImage[]>(activeKey, draftHost, []);
@@ -1301,12 +1300,9 @@ function App() {
   // status of the catalog, so a working session is not read as idle.
   const activeSession = React.useMemo(()=>{
     if(!activeSessionBase) return activeSessionBase;
-    const merged=mergeActiveActivity([activeSessionBase],activity.snapshot.confirmed,{hostId:directory.localHostId,goals:activity.goals})[0];
+    const merged=mergeActiveActivity([activeSessionBase],activity.snapshot.confirmed,{hostId:directory.localHostId})[0];
     return (merged??activeSessionBase) as HerderSession;
-  },[activeSessionBase,activity.snapshot.confirmed,activity.goals,directory.localHostId]);
-  const activeSessionIdentity = activeSession ? JSON.stringify([activeSession.harness, activeSession.id, activeSession.cwd]) : "";
-  const activeSessionIdentityRef = React.useRef(activeSessionIdentity);
-  activeSessionIdentityRef.current = activeSessionIdentity;
+  },[activeSessionBase,activity.snapshot.confirmed,directory.localHostId]);
   const refreshPermissionModeState = React.useCallback(async () => {
     const session = activeSession;
     if (!showInspector || !session?.hostId) {
@@ -1550,18 +1546,6 @@ function App() {
     } finally {
       setAutopilotSessionSaving(false);
     }
-  };
-  const refreshAutopilotSessionAfterGoalChange = (target: { harness: string; id: string; cwd?: string }) => {
-    const targetIdentity = JSON.stringify([target.harness, target.id, target.cwd]);
-    if (activeSessionIdentityRef.current !== targetIdentity) return;
-    const path = `/api/autopilot/sessions/${encodeURIComponent(target.harness)}/${encodeURIComponent(target.id)}?cwd=${encodeURIComponent(target.cwd ?? "")}`;
-    void api<WebAutopilotSession>(path).then((state) => {
-      if (activeSessionIdentityRef.current !== targetIdentity || state.harness !== target.harness || state.sessionId !== target.id || (state.cwd !== undefined && state.cwd !== target.cwd)) return;
-      setAutopilotSession(state);
-      setAutopilotSessionError(undefined);
-    }).catch((error) => {
-      if (activeSessionIdentityRef.current === targetIdentity) setAutopilotSessionError((error as Error).message);
-    });
   };
   const toggleSessionAutostart = async () => {
     if (!activeSession || !sessionAutostart || sessionAutostartSaving) return;
@@ -2119,6 +2103,7 @@ function App() {
     void sendMessage(mode);
   };
   const clickSendButton = (mode?: DeliveryMode) => {
+    if (submitComposerGoal()) return;
     if (isResumeMode && !queueEdit) void runAction("resume");
     else if (mode) chooseSendMode(mode);
     else void sendMessage();
@@ -2396,29 +2381,18 @@ function App() {
   };
   const goalScope = activeKey && activeSession ? draftKey(activeKey, activeSession.hostId ?? draftHost) : undefined;
   React.useEffect(() => {
-    setGoalOpenRequest(current => current?.scope === goalScope ? current : undefined);
     setGoalCommandIssue(undefined);
   }, [goalScope]);
   const goalAllowed = !!goalScope && !showCreateSession && !readOnlySession && !archivedSession && !remoteSelection
     && (!activeSession?.hostId || activeSession.hostId === directory.localHostId);
-  const openComposerGoal = (seed = "") => {
-    if (!goalAllowed || !goalScope) return;
-    setAttachmentMenuOpen(false);
-    setGoalCommandIssue(undefined);
-    setGoalOpenRequest({ scope: goalScope, seed });
-  };
   const submitComposerGoal = () => {
-    if (queueEdit) return false;
-    const seed = parseComposerGoal(composer);
-    if (seed === null) return false;
-    if (!goalAllowed) {
-      setGoalCommandIssue(goalScope ?? activeKey);
-      return true;
-    }
-    openComposerGoal(seed);
-    setComposer("");
+    if (queueEdit || parseComposerGoal(composer) === null) return false;
+    // The Rust goal-control API is unavailable. Keep the draft and consume
+    // the command locally instead of sending it as ordinary chat input.
+    setGoalCommandIssue(goalScope ?? activeKey);
     return true;
   };
+  const goalCommandUnavailable = !!goalCommandIssue && goalCommandIssue === (goalScope ?? activeKey) && parseComposerGoal(composer) !== null;
 
   const dedicatedSection = page !== "chat";
   const showSessionList = (toggle = false) => {
@@ -2524,9 +2498,7 @@ function App() {
       </div>}
       {!showCreateSession && !showWorkflows && !showStatistics && !showJobs && !showQuota && showScrollToLatest && <button className="scroll-latest" aria-label="Прокрутить к последним" onClick={scrollToBottom}>↓</button>}
       {!dedicatedSection && <div className="composer-stack">
-      {goalAllowed && activeSession && <AutopilotGoalPanel key={goalScope} session={{ harness:activeSession.harness,id:activeSession.id,cwd:activeSession.cwd }} request={api} supported={goalAllowed}
-        onChanged={refreshAutopilotSessionAfterGoalChange} openRequest={goalOpenRequest?.scope === goalScope ? goalOpenRequest : undefined} />}
-      {goalCommandIssue && goalCommandIssue === (goalScope ?? activeKey) && parseComposerGoal(composer) !== null && <p className="composer-goal-error" role="status">В этой сессии цель недоступна.</p>}
+      {(goalAllowed || goalCommandUnavailable) && <AutopilotGoalPanel commandUnavailable={goalCommandUnavailable} />}
 
       <UnaddressedQueue entries={outbox} onReviewed={dismissOutboxEntry} onCheck={checkOutboxEntry}/>
       <div className="activity-slot">{!showCreateSession && sessionActivity && <div className={`activity-line activity-${sessionActivity.kind}`} role="status" aria-live="polite"><span className="pulse-dot" aria-hidden="true" />{activeSession?.status === "running" && !sending ? <span><ActivityElapsed sinceMs={runningSince} />{sessionActivity.label ? <em className="activity-detail"> · {sessionActivity.label}</em> : null}</span> : <span>{sessionActivity.label}</span>}</div>}</div>
@@ -2548,10 +2520,10 @@ function App() {
           {createSessionError && <div className="create-session-error">{createSessionError}</div>}
         </div>}
         {!showCreateSession && <><div className="composer-left">{supportsImages && !readOnlySession ? <input ref={imageInputRef} className="composer-file-input" type="file" disabled={Boolean(queueEdit)} accept="image/png,image/jpeg,image/webp" multiple aria-label="Прикрепить изображение" onChange={event => { setAttachmentMenuOpen(false); void uploadImages(event.target.files, "image"); }} /> : null}{supportsFiles && !readOnlySession ? <input ref={fileInputRef} className="composer-file-input" type="file" disabled={Boolean(queueEdit)} multiple aria-label="Прикрепить файл" onChange={event => { setAttachmentMenuOpen(false); void uploadImages(event.target.files, "file"); }} /> : null}{(goalAllowed || supportsImages || supportsFiles) && !readOnlySession ? <>
-          <button type="button" className="composer-plus" aria-label="Добавить" title="Цель и вложения" aria-haspopup="menu" aria-expanded={attachmentMenuOpen}
+          <button type="button" className="composer-plus" aria-label="Добавить" title="Незавершённая работа и вложения" aria-haspopup="menu" aria-expanded={attachmentMenuOpen}
             disabled={imageUploading || !activeKey || Boolean(queueEdit)} onClick={() => setAttachmentMenuOpen(current => !current)}>+</button>
           {attachmentMenuOpen && <div className="composer-attachment-menu" role="menu" aria-label="Действия с сообщением">
-            {goalAllowed && <button type="button" role="menuitem" onClick={() => openComposerGoal()}>Цель <small>/goal</small></button>}
+            {goalAllowed && <UnfinishedGoalLink menuItem onClick={() => setAttachmentMenuOpen(false)} />}
             {supportsImages && <button type="button" role="menuitem" onClick={() => { setAttachmentMenuOpen(false); imageInputRef.current?.click(); }}>Изображение <small>до 5 МБ</small></button>}
             {supportsFiles && <button type="button" role="menuitem" onClick={() => { setAttachmentMenuOpen(false); fileInputRef.current?.click(); }}>Файл <small>до 16 МБ</small></button>}
           </div>}

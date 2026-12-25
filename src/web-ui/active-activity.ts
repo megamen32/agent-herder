@@ -19,9 +19,6 @@ export type ActiveActivityRow = {
   workspaces?: Array<{hostId?: string; absolutePath?: string}>;
 };
 
-/** The business goal of a session, when the runtime of the host records one. */
-export type ActiveGoal = {objective?: string; status?: string; result?: string};
-
 export type ActiveActivitySnapshot = {
   /** Every row of the answer, confirmed or not. */
   rows: ActiveActivityRow[];
@@ -61,11 +58,6 @@ export function activeGoal(row: ActiveActivityRow): string {
   // The native id stands in for a missing title. It names the session, not its task.
   if (title === row.id) return "";
   return title;
-}
-
-/** The business result of a session, when the runtime of the host recorded one. */
-export function activeResult(goal: ActiveGoal | undefined): string {
-  return text(goal?.result).trim();
 }
 
 /**
@@ -150,15 +142,12 @@ export function activeActivityIndex(rows: readonly ActiveActivityRow[]): Map<str
 export function mergeActiveActivity(
   sessions: SessionListSession[],
   rows: readonly ActiveActivityRow[],
-  options: {hostId?: string; goals?: ReadonlyMap<string, ActiveGoal>} = {},
+  options: {hostId?: string} = {},
 ): SessionListSession[] {
   const confirmed = rows.filter(isConfirmedActive);
   if (!confirmed.length) return sessions;
-  const goals = options.goals ?? new Map<string, ActiveGoal>();
   const localHostId = text(options.hostId).toLowerCase();
   const index = activeActivityIndex(confirmed);
-  const goalOf = (row: ActiveActivityRow): string => text(goals.get(row.id)?.objective).trim() || activeGoal(row);
-  const resultOf = (row: ActiveActivityRow): string => activeResult(goals.get(row.id));
   const matched = new Set<ActiveActivityRow>();
   const merged = sessions.map(session => {
     const host = text(session.hostId).toLowerCase();
@@ -166,8 +155,7 @@ export function mergeActiveActivity(
       ?? (session.remote ? undefined : index.get(nativeKey(session.harness, session.id)));
     if (!row) return session;
     matched.add(row);
-    const goal = goalOf(row);
-    const result = resultOf(row);
+    const goal = activeGoal(row);
     return {
       ...session,
       status: activeStatus(row),
@@ -177,7 +165,6 @@ export function mergeActiveActivity(
         activityEvidence: row.activity?.evidence,
         activityObservedAt: row.activity?.observedAt,
         ...(goal ? {activityGoal: goal} : {}),
-        ...(result ? {activityResult: result} : {}),
       },
     } satisfies SessionListSession;
   });
@@ -185,8 +172,7 @@ export function mergeActiveActivity(
   for (const row of confirmed) {
     if (matched.has(row)) continue;
     const host = text(row.runtimeHostId) || text(options.hostId);
-    const goal = goalOf(row);
-    const result = resultOf(row);
+    const goal = activeGoal(row);
     extra.push({
       hostId: host || undefined,
       remote: Boolean(host) && host.toLowerCase() !== localHostId,
@@ -201,7 +187,6 @@ export function mergeActiveActivity(
         activityEvidence: row.activity?.evidence,
         activityObservedAt: row.activity?.observedAt,
         ...(goal ? {activityGoal: goal} : {}),
-        ...(result ? {activityResult: result} : {}),
       },
     });
   }
