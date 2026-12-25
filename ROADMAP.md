@@ -169,7 +169,6 @@
 
 # Остатки ревью PR #493 (квоты по аккаунтам; 2026-12-18)
 
-- [ ] Аккаунт с `credits_exhausted`/`insufficient_balance` не должен попадать в `best_backend_id` и в сводку, но его свежие процентные окна сохранять; `insufficient_balance` не затирать значением `auth` при недоступном live-чтении.
 - [ ] `docs/rust-quota.md`: уточнить гарантию частичной инвентаризации OpenCodex (`inventory_too_large` без `inventory_partial`).
 - [ ] OpenCodex остаётся `stale` из-за `hub_relay_credential_unavailable` (herder не получает relay-доступ); неактуально, пока лимиты opencodex недоступны.
 - [ ] Автопилот: роли аккаунта (`session:…` у summarizer и leader) не переводятся в id чатов в `tick_edge.rs` (у `WorkflowApplication` нет доступа к `SessionRegistry`), поэтому защита «чат — служебная роль» неактивна; сейчас это видно предупреждением `role session(s) not resolved` в каждом ответе тика. Нужно передать путь к хранилищу сессий в `WorkflowApplication` и подставить `resolve` вместо `[None, None]`.
@@ -258,7 +257,8 @@ TS-адаптер `ZcodeAdapter` и раннер `src/ahap-zcode-runner.ts` уд
 
 - Идея владельца на потом (25.12): ставить сборку до окончания полного CI. Сейчас не делаем, «слишком много проблем».
 - В раздел Reliability релизов добавить очередь за общим ресурсом: сколько ждали и возобновились ли сами. Числа даст работа над общими ресурсами.
-- Отказ claude.ai «elevated session requires a trusted device» и «session is archived» herder хранит как неясный исход. Это окончательный отказ: сразу сообщать отправителю и не слать предупреждение тому же адресату.
+
+- `scripts/release_reliability.py` написан на Python рядом с остальными скриптами выпуска, но раз в час работает и на server-100. Если правило 1 («новый код на Rust») относится и к нему, перенести в Rust.
 
 # Удаление старых имён MCP (срок 2027-01-07)
 

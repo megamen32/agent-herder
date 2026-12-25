@@ -29,6 +29,12 @@ name it once.
 The turn letter goes to the mailbox topic `resources` with the waiter in `to`,
 so it takes the same road as every letter: into the running turn or as a new
 one, repeated after a refusal (1, 5, 15, 30, 60 minutes), not lost by a restart.
+An agent keeps its place for a day without asking again. When its turn comes,
+the resource is kept for it for 15 minutes; `resource_acquire` or
+`resource_heartbeat` takes it, and its own `ttl` counts from then. If it does
+not, the next one is told. Release tooling and rows appended by hand keep the
+plain TTL.
+
 The grant stays marked in the lease file until the letter is written. `grep`
 the topic file for `wake` lines to see when each letter arrived.
 

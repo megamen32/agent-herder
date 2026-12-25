@@ -31,7 +31,7 @@ pub fn advice(resource: &str, answer: &Value) -> Option<String> {
     let reason = purpose(holder).map(|p| format!(" ({p})")).unwrap_or_default();
     Some(format!(
         "{resource} is taken by {} until {}{reason}. This is a warning, not a lock: \
-wait, write to them in the mailbox, or go ahead if your work cannot wait.",
+write to them in the mailbox, or go ahead if your work cannot wait.",
         holder["session_id"].as_str().unwrap_or("?"),
         until(holder),
     ))

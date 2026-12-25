@@ -116,6 +116,63 @@ fn claude_sessions_are_listed_answered_and_a_broken_runner_hides_nobody() {
     let _ = child.wait();
 }
 
+/// The texts are what the CLI printed on the server on 25.12.2026. claude.ai
+/// took nothing, so the sender hears that at once instead of "unknown", and the
+/// closed door is not knocked on again.
+#[test]
+fn a_message_claude_ai_refuses_is_reported_as_not_sent() {
+    let claude = owner("claude");
+    let cli = claude.root.join("cloud-cli");
+    fs::write(&cli, format!(r#"#!/bin/sh
+echo "$3" >> '{}/tried'
+case "$3" in
+*locked) why='elevated session requires a trusted device (HTTP 403)' ;;
+*) why="cloud session $3 is archived and cannot accept new messages" ;;
+esac
+echo "Error: failed to send message to cloud session $3: $why" >&2
+exit 1
+"#, claude.root.display())).unwrap();
+    fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_herder_native_stdio"))
+        .env_remove("CODEX_THREAD_ID")
+        .env("HERDER_CLAUDE_WEB_CLI", &cli)
+        .env("HERDER_CLAUDE_WEB_CONFIG_DIR", &claude.root)
+        .arg("--trusted-owner-profile")
+        .arg(&claude.profile)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let meta = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities":{}});
+    let mut tell = |session: &str| -> Value {
+        writeln!(input, "{}", json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"_meta":meta,"name":"deliver_message","arguments":{
+                "session_ref":format!("claude-web:{session}"),"message":"hello",
+                "mode":"queue","request_key":"once"}}})).unwrap();
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        serde_json::from_str::<Value>(&line).unwrap()["result"]["structuredContent"].clone()
+    };
+    for (session, code) in [
+        ("session_01locked", "cloud_session_needs_trusted_device"),
+        ("session_01old", "cloud_session_archived"),
+    ] {
+        for _ in 0..2 {
+            let answer = tell(session);
+            assert_eq!(answer["code"], code, "{answer}");
+            assert_eq!(answer["effect"], "none", "{answer}");
+            assert_eq!(answer["receipt"]["state"], "failed", "{answer}");
+        }
+    }
+    let tried = fs::read_to_string(claude.root.join("tried")).unwrap();
+    assert_eq!(tried, "session_01locked\nsession_01old\n");
+    drop(input);
+    let _ = child.wait();
+}
+
 /// A runner that sees a channel of a connected account and a thread in it.
 const CHANNEL_ADAPTER: &str = r#"import json,os,sys
 kind=os.environ['AHAP_HARNESS']

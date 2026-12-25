@@ -5,6 +5,12 @@ use crate::domain::lease_holder::HolderInfo;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
+/// How long an agent keeps its place while it works on something else.
+const PATIENCE: u64 = 24 * 3600;
+/// How long a resource is kept for an agent whose turn came. An agent that is
+/// gone holds up the next one no longer than this.
+pub(super) const OFFER: u64 = 900;
+
 impl Entry {
     /// Entry of a release owner: its harness, host and pid are the holder info.
     pub fn for_owner(
@@ -36,18 +42,36 @@ impl Entry {
             granted_at: None,
             attempts: 0,
             retry_at: None,
+            patient: false,
+            offered: false,
             info: None,
+        }
+    }
+    pub fn patient(mut self) -> Self {
+        self.patient = true;
+        self
+    }
+    /// The holder is at work: from now on its own TTL counts.
+    fn seen(&mut self, now: u64) {
+        self.offered = false;
+        self.heartbeat_at = Some(now);
+    }
+    fn lasts(&self) -> u64 {
+        match (self.offered, self.granted_at) {
+            (true, _) => OFFER,
+            (false, None) if self.patient => self.ttl.max(PATIENCE),
+            _ => self.ttl,
         }
     }
     pub(super) fn expiry(&self) -> u64 {
         self.heartbeat_at
             .or(self.granted_at)
             .unwrap_or(self.enqueued_at)
-            .saturating_add(self.ttl)
+            .saturating_add(self.lasts())
     }
     pub(super) fn view(&self, position: usize, now: u64) -> Value {
         json!({"session_id": self.session_id, "queue_id": self.queue_id, "position": position,
-            "ahead": position, "ttl": self.ttl, "expires_at": self.expiry(), "heartbeat_at": self.heartbeat_at,
+            "ahead": position, "ttl": self.ttl, "expires_at": self.expiry(), "heartbeat_at": self.heartbeat_at, "offered": self.offered,
             "notification_pending": self.retry_at.is_some(), "notification_attempts":self.attempts, "age_seconds": now.saturating_sub(self.granted_at.unwrap_or(self.enqueued_at)),
             "holder_info": self.info})
     }
@@ -89,6 +113,7 @@ impl Queue {
             e.granted_at = Some(now);
             e.heartbeat_at = Some(now);
             e.retry_at = Some(now);
+            e.offered = e.patient;
             self.holder = Some(e);
         }
     }
@@ -98,6 +123,14 @@ impl Queue {
             Operation::Acquire(mut entry) => {
                 if entry.ttl == 0 || entry.session_id.is_empty() || entry.queue_id.is_empty() {
                     return json!({"error":"invalid_lease_request"});
+                }
+                if let Some(e) = &mut self.holder
+                    && e.offered
+                    && e.session_id == entry.session_id
+                {
+                    (e.ttl, e.info) = (entry.ttl, entry.info.or(e.info.take()));
+                    e.seen(now);
+                    return disposition(e, 0, now);
                 }
                 if let Some((pos, e)) = self
                     .holder
@@ -141,7 +174,7 @@ impl Queue {
                     && e.session_id == session
                 {
                     e.ttl = ttl;
-                    e.heartbeat_at = Some(now);
+                    e.seen(now);
                     disposition(e, 0, now)
                 } else {
                     json!({"status":"absent"})
@@ -155,7 +188,7 @@ impl Queue {
                     .enumerate()
                     .find(|(_, e)| e.session_id == session)
                 {
-                    e.heartbeat_at = Some(now);
+                    e.seen(now);
                     disposition(e, pos, now)
                 } else {
                     json!({"status":"absent"})
@@ -204,6 +237,6 @@ pub fn acquire_op(
     now: std::time::Duration,
 ) -> Operation {
     let id = format!("q-{}-{}", std::process::id(), now.as_nanos());
-    let entry = Entry::new(holder.to_owned(), id, ttl.unwrap_or(300), now.as_secs());
+    let entry = Entry::new(holder.to_owned(), id, ttl.unwrap_or(300), now.as_secs()).patient();
     Operation::Acquire(info.cloned().map_or(entry.clone(), |i| entry.with_info(i)))
 }
