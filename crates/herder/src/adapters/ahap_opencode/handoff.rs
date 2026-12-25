@@ -120,6 +120,7 @@ impl BoundedNativeHandoff for AhapOpenCode {
         self.policy.harness == "codex" && self.mutation_ready()
     }
     fn model_switch(&self) -> bool { model_switch::declared(&self.capabilities()) && self.mutation_ready() }
+    fn accepts_model_request(&self) -> bool { self.mutation_ready() }
     fn current_turn_settings(
         &self,
         address: &SessionAddress,
@@ -283,7 +284,11 @@ impl BoundedNativeHandoff for AhapOpenCode {
         if self.automatic_delivery {
             options["origin"] = json!("automation");
         }
-        self.send_message(plan.target, options, key, None)
+        let warning = model_switch::unapplied_warning(payload.settings, options.get("model").is_some());
+        self.send_message(plan.target, options, key, None).map(|mut admission| {
+            admission.warning = model_switch::combine_warning(warning, admission.warning);
+            admission
+        })
     }
 }
 impl AhapOpenCode {
