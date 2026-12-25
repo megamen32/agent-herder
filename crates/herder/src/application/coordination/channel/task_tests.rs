@@ -202,3 +202,35 @@ fn hand_written_items_fold() {
     assert_eq!(channel.tasks["x"].goal.state, GoalState::Open);
     assert!(channel.goals.is_empty(), "not a's own goal");
 }
+
+/// Done is a claim: whoever filed the item knows how to check it.
+#[test]
+fn an_item_closed_by_another_agent_goes_back_to_its_author_for_a_check() {
+    let mut item = filed("chat", "admin is broken", None);
+    item.goal.check = Some("the page opens".into());
+    let (file, _) = after(TEAM, item);
+    let id = fold(&file).tasks.values().next().unwrap().id.clone();
+    let (file, closed) = after(&file, done("dot", &id));
+    assert_eq!(closed.task.goal.state, GoalState::Done);
+    let channel = fold(&file);
+    let letter = channel.posts.last().unwrap();
+    assert_eq!((letter.from.as_str(), letter.to.as_slice()), ("dot", ["chat".to_owned()].as_slice()));
+    for part in ["PR 1", "the page opens", "\"state\":\"open\"", "\"assignee\":\"dot\""] {
+        assert!(letter.text.contains(part), "lacks {part}: {}", letter.text);
+    }
+    let (_, again) = after(&file, done("dot", &id));
+    assert_eq!(again.line, None, "one letter for one close");
+
+    let mut back = line("chat", &id, Some(GoalState::Open));
+    back.assignee = Some("dot".into());
+    back.goal.note = Some("still 502".into());
+    assert_eq!(after(&file, back).1.asked.as_deref(), Some("dot"));
+}
+
+#[test]
+fn an_author_who_closes_its_own_item_gets_no_letter() {
+    let (file, _) = after(TEAM, filed("chat", "broken", None));
+    let id = fold(&file).tasks.values().next().unwrap().id.clone();
+    let letters = fold(&file).posts.len();
+    assert_eq!(fold(&after(&file, done("chat", &id)).0).posts.len(), letters);
+}
