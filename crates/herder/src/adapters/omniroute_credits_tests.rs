@@ -320,18 +320,46 @@ fn recovered_balance_restores_windows_missing_from_the_router_pool() {
         direct["accounts"] = pool["accounts"].clone();
         direct["windows"] = pool["windows"].clone();
 
-        for (balance, limit_reached, authoritative) in [
-            (None, false, false),
-            (Some(0.0), true, false),
-            (Some(12.0), false, true),
+        // Exercise the actual provider parser and per-account merge; cent
+        // rounding, key-only reads and missing cap evidence cannot prove a
+        // key is exhausted. A confirmed cap with zero raw remaining can.
+        for (balance, key, authoritative) in [
+            (
+                None,
+                Some(json!({"data":{"limit":10,"limit_remaining":5}})),
+                false,
+            ),
+            (Some(0.0), None, false),
+            (Some(12.0), None, true),
+            (
+                Some(12.0),
+                Some(json!({"data":{"limit":10,"limit_remaining":0}})),
+                false,
+            ),
+            (
+                Some(12.0),
+                Some(json!({"data":{"limit":10,"limit_remaining":0.004}})),
+                true,
+            ),
+            (
+                Some(12.0),
+                Some(json!({"data":{"limit":10,"limit_remaining":null}})),
+                true,
+            ),
+            (
+                Some(12.0),
+                Some(json!({"data":{"limit":null,"limit_remaining":0}})),
+                true,
+            ),
         ] {
-            let mut live = vec![json!({
-                "backend_id":recovered_id,
-                "state":"reported",
-                "error_class":if balance.is_some() {Value::Null} else {json!("balance_unavailable")},
-                "balance_usd":balance,
-                "limit_reached":limit_reached
-            })];
+            let credits =
+                balance.map(|left| json!({"data":{"total_credits":12.0,"total_usage":12.0-left}}));
+            let provider =
+                crate::adapters::openrouter_credits::parse(credits.as_ref(), key.as_ref());
+            let mut live = vec![merge_direct(
+                parse_usage("recovered", &Value::Null),
+                &provider,
+            )];
             if another_account {
                 live.push(json!({"backend_id":other_id,"state":"reported"}));
             }
@@ -360,7 +388,7 @@ fn recovered_balance_restores_windows_missing_from_the_router_pool() {
             } else {
                 assert!(
                     daily.is_none(),
-                    "key-only or exhausted balance cannot recover the window"
+                    "key-only, exhausted balance, or confirmed exhausted key cap cannot recover the window"
                 );
             }
             if another_account {
