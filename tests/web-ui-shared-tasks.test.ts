@@ -1,7 +1,7 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { SharedTasksList, groupTasks, readSharedTasks, whoText, type SharedTask } from "../src/web-ui/session-metadata.js";
+import { SharedTasksList, groupOf, groupTasks, readSharedTasks, whoText, type SharedTask } from "../src/web-ui/session-metadata.js";
 
 const task = (patch: Partial<SharedTask> = {}): SharedTask => ({ topic: "roadmap", id: "t-1", text: "Не звонит", state: "open", left: 0, ...patch });
 const render = (tasks: SharedTask[], failed: string[] = []): string => renderToStaticMarkup(createElement(SharedTasksList, { answer: { tasks, failed } }));
