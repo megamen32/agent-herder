@@ -18,6 +18,15 @@ pub enum Tell {
     Back,
 }
 
+/// A round fails if GitHub refused any account's list, given as (account, reason).
+pub fn outcome(refused: &[(String, String)]) -> Result<(), String> {
+    if refused.is_empty() {
+        return Ok(());
+    }
+    let why: Vec<_> = refused.iter().map(|(account, why)| format!("{account}: {}", why.trim())).collect();
+    Err(format!("GitHub не дал список репозиториев, они не проверены. {}", why.join("; ")))
+}
+
 impl Access {
     /// What follows from one more round, and what to say. Keep the old value if the message was not delivered.
     pub fn after(self, ok: bool, now: Duration) -> (Access, Option<Tell>) {
@@ -33,6 +42,14 @@ impl Access {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_round_fails_if_any_account_was_refused_and_names_each() {
+        let refused = |names: &[&str]| names.iter().map(|n| (n.to_string(), "401\n".to_string())).collect::<Vec<_>>();
+        assert_eq!(outcome(&[]), Ok(()));
+        assert!(outcome(&refused(&["one"])).unwrap_err().ends_with(". one: 401"));
+        assert!(outcome(&refused(&["one", "two"])).unwrap_err().ends_with(". one: 401; two: 401"));
+    }
 
     #[test]
     fn tells_once_after_a_while_and_once_when_it_is_back() {

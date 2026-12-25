@@ -1,6 +1,6 @@
 //! `leakwatch fingerprint|seed|once|run`. See docs/leak-watch.md.
 
-use leak_watch::access::{Access, Tell};
+use leak_watch::access::{outcome, Access, Tell};
 use leak_watch::fingerprint::{make, Fingerprints, Matcher};
 use leak_watch::git::{list, Account, Checker};
 use leak_watch::plan::{to_check, Repo, Seen, State, Task};
@@ -100,7 +100,7 @@ fn round(place: &Place, accounts: &[Account], all: bool, seed: bool) -> io::Resu
         let repos: Vec<Repo> = match list(account, all) {
             Ok(repos) => repos,
             Err(e) => {
-                refused.push(format!("{}: {}", account.0.display(), e.to_string().trim()));
+                refused.push((account.0.display().to_string(), e.to_string()));
                 continue;
             }
         };
@@ -123,7 +123,7 @@ fn round(place: &Place, accounts: &[Account], all: bool, seed: bool) -> io::Resu
             }
         }
     }
-    if refused.is_empty() { Ok(()) } else { Err(Error::other(format!("GitHub не дал список репозиториев, они не проверены. {}", refused.join("; ")))) }
+    outcome(&refused).map_err(Error::other)
 }
 
 fn run(place: &Place, accounts: &[Account]) -> io::Result<()> {
