@@ -227,7 +227,7 @@ function installPage(harness, initialRows, activeInput, supersede) {
     event.preventDefault();
     if (submit.disabled || activeInput) return;
     const result = await post("/__fixture/send", { id: chatId(), text: composer.value ?? composer.innerText, files: uploaded.slice(), model: document.querySelector("[data-model-slug]")?.dataset.modelSlug ?? null });
-    if (harness === "chatgpt") await (await fetch("/backend-api/f/conversation", { method: "POST", body: JSON.stringify({ fixture_chat: result.id }) })).text();
+    if (harness === "chatgpt") await (await fetch("/backend-api/f/conversation", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ action: "next", conversation_id: chatId() || null, fixture_chat: result.id, messages: [{ id: result.rows[0].id, author: { role: "user" }, content: { content_type: "text", parts: [result.rows[0].text] } }] }) })).text();
     history.replaceState({}, "", "/c/" + result.id);
     if ("value" in composer) composer.value = ""; else composer.textContent = "";
     uploaded.length = 0;
