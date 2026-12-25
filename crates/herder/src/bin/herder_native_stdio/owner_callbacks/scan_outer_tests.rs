@@ -243,3 +243,28 @@ fn mismatched_receipt_remains_unresolved_at_the_real_discovery_and_delivery_edge
     }
     assert_eq!(completion::deliver_due(&authority,now,|_|panic!("mismatched receipt must not send even an overdue notice"),|_|{}),0);
 }
+
+#[test]
+fn enrolled_cloud_turn_is_not_repeated_by_creator_scan() {
+    let _guard = stopping::test_guard();
+    let temp = tempfile::tempdir().unwrap();
+    let (owner, authority) = owner(temp.path());
+    register(&owner, &authority, 1);
+    let children = tracked_children(&owner).unwrap();
+    assert_eq!(children.len(), 1);
+    let child = &children[0];
+    let record = herder::application::scoped_stop::attribution::AttributionRecord {
+        created_by_session: Some(child.parent.clone()),
+        parent_session: Some(child.parent.clone()),
+        ..Default::default()
+    };
+    authority.callback_store(|w| {
+        w.connection().execute(
+            "INSERT INTO settings(scope,setting_key,value_json,revision,updated_at) VALUES(?1,'created_by',?2,1,'now')",
+            rusqlite::params![json!(["attribution", child.reference]).to_string(), serde_json::to_string(&record).unwrap()],
+        ).unwrap();
+    }).unwrap();
+    let tracked = tracked_children(&owner).unwrap();
+    assert_eq!(tracked.len(), 1, "enrolled turn must not also be tracked as a creator callback");
+    assert!(tracked[0].completion.is_some());
+}
