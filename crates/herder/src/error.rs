@@ -97,8 +97,9 @@ pub(crate) fn delivery_refusal_reason(reason: &str, message: &str) -> Option<Str
         .chars()
         .map(|c| if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') { ' ' } else { c })
         .collect();
-    let shown = crate::application::scoped_stop::session_autopilot::judge::redact(&shown);
+    // First the one that knows a labelled value may take several words: the other cuts the label off its value.
     let shown = crate::workflows::autopilot::failure_text::sanitize(&shown);
+    let shown = crate::application::scoped_stop::session_autopilot::judge::redact(&shown);
     (!shown.is_empty()).then_some(shown)
 }
 
@@ -154,6 +155,11 @@ fn delivery_refusal_reason_is_bounded_and_redacted() {
         ("credential=fixture-secret; cwd=/home/fixture/private", "hello", "credential=<redacted> <path>"),
         ("login failed for sk-fixture1234567890 at https://u:p@host/x?token=abc", "hello", "login failed for [REDACTED] at https://host/x"),
         ("model glm-9 is not available", "hello", "model glm-9 is not available"),
+        ("Authorization: Basic Zml4dHVyZTpmaXh0dXJl", "hello", "[REDACTED]"),
+        ("denied Authorization=Digest username=u, response=Zml4dHVy", "hello", "denied [REDACTED]"),
+        ("denied: Bearer Zml4dHVyZTpmaXh0dXJl", "hello", "denied: [REDACTED]"),
+        ("failed at C:\\Users\\fixture\\private.json", "hello", "failed at <path>"),
+        ("open (/home/fixture/private.json).", "hello", "open <path>"),
     ];
     for (reason, message, expected) in cases {
         let shown = delivery_refusal_reason(reason, message);
