@@ -329,3 +329,20 @@ async fn an_agent_reaches_the_chats_of_the_neighbour_through_mcp() {
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
 }
+
+/// Live, the first listing after a restart said it was complete without a word
+/// about the other machine, which had not been read yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_neighbour_that_never_answered_makes_the_listing_incomplete() {
+    let (key_a, key_b) = ("a".repeat(64), "b".repeat(64));
+    let mut a = Machine::new("machine-a");
+    mesh::daemon(&a.path("core.sock"), key_a, vec![(key_b.clone(), a.path("nobody.sock"))]);
+    a.start(&sso().await, &key_b);
+    for (tool, rows) in [("discover_nodes", "nodes"), ("session_list", "sessions")] {
+        let page = a.tool(tool, json!({})).await;
+        assert_eq!(page["complete"], false, "{page}");
+        let sources = page["sources"].as_array().unwrap();
+        assert!(sources.iter().any(|source| source["peer"] == key_b && source["ok"] == false), "{page}");
+        assert!(!listed(&page, rows, "/node_ref").contains(&"machine-b".to_owned()), "{page}");
+    }
+}
