@@ -99,3 +99,18 @@ mod hidden_tools_tests;
 mod legacy_dispatch_tests;
 #[path = "tests/typed_input_tests.rs"]
 mod typed_input_tests;
+
+#[test]
+fn panel_permission_state_has_no_external_schema_or_dispatch_action() {
+    let internal = json!({"action":"permission_state_for_panel","session_ref":"session:fixture",
+        "instance_ref":"instance","host_id":"host","harness":"zcode","native_session_id":"native"});
+    assert!(serde_json::from_value::<Session>(internal.clone()).is_err());
+    assert!(serde_json::to_value(Session::PermissionStateForPanel {session_ref:"session:fixture".into(),
+        instance_ref:"instance".into(),host_id:"host".into(),harness:"zcode".into(),native_session_id:"native".into()}).is_err());
+    assert!(dispatch("session",internal.clone()).is_err());
+    assert!(dispatch("session_permission_state_for_panel",internal).is_err());
+    assert!(action_access("session","permission_state_for_panel").is_none());
+    assert!(!legacy_schema("session").unwrap().to_string().contains("permission_state_for_panel"));
+    assert!(!discovery().iter().any(|tool|tool.name.contains("permission_state_for_panel")
+        ||tool.input_schema.to_string().contains("permission_state_for_panel")));
+}
