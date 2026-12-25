@@ -49,3 +49,11 @@ fn named_step_callback_without_proven_body_is_diagnosed() {
         assert!(error.contains("cannot verify named step callback"), "{error}");
     }
 }
+
+/// The program that hands out shared items is kept as text; it must stay valid.
+#[test]
+fn the_hand_out_workflow_compiles() {
+    let source = include_str!("../../../../docs/workflows/hand-out.ts");
+    let compiled = compile_workflow(source).unwrap();
+    assert!(compiled.contains("globalThis.main"), "{compiled}");
+}

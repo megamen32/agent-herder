@@ -60,6 +60,12 @@ pub fn unmet<'a>(channel: &'a Channel, task: &Task) -> Vec<&'a Task> {
         .collect()
 }
 
+/// Whether an open item waits for this one.
+pub fn waited_for(channel: &Channel, id: &str) -> bool {
+    let waits = |task: &Task| unmet(channel, task).iter().any(|before| task_key(&before.id) == task_key(id));
+    channel.tasks.values().any(|task| task.goal.state.open() && waits(task))
+}
+
 /// The items before `task` that no longer hold it.
 pub fn closed_before<'a>(channel: &'a Channel, task: &'a Task) -> impl Iterator<Item = &'a Task> {
     let known = task.after.iter().filter_map(|id| channel.tasks.get(&task_key(id)));

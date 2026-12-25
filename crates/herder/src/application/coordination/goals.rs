@@ -90,11 +90,15 @@ fn task_json(channel: &Channel, topic: &str, task: &Task, now_ms: i64) -> Value 
     value
 }
 
-/// An open item with its size also says which models to give it to.
+/// An open item with its size also says which models to give it to, where they
+/// can be started and in which folder.
 #[cfg(unix)]
 fn with_models(mut value: Value, models: &WorkerModels, topic: &str, task: &Task) -> Value {
     if let Some(size) = task.size.filter(|_| task.goal.state.open()) {
-        value["models"] = json!(worker_models::for_item(models, topic, size));
+        let names = worker_models::for_item(models, topic, size);
+        value["route"] = json!(worker_models::route(models, &names));
+        value["models"] = json!(names);
+        value["folder"] = json!(models.projects.get(topic).and_then(|project| project.folder.as_deref()));
     }
     value
 }

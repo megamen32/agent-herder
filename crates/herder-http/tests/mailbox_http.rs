@@ -339,11 +339,13 @@ async fn an_item_wakes_its_assignee_when_the_items_before_it_are_closed() {
     assert_eq!((&filed["task"]["standing"], &filed["asked"]), (&"after".into(), &serde_json::Value::Null), "{filed}");
 
     // Whoever hands out the work sees which models the project allows.
-    let own = serde_json::json!({"projects":{"herder":{"sizes":{"S":["Dot","GPT Mini"]},"without":["gpt"]}}});
+    let own = serde_json::json!({"projects":{"herder":{"sizes":{"S":["Dot","GPT Mini"]},"without":["gpt"],"folder":"/srv/herder"}},"places":{"Dot":{"instance":"pro100"},"GPT Mini":{"instance":"oc"}}});
     std::fs::write(dir.path().join("worker-models.json"), own.to_string()).unwrap();
     let listed = call("goal_list", serde_json::json!({}));
     let models = |id: &str| listed["tasks"].as_array().unwrap().iter().find(|task| task["id"] == id).unwrap()["models"].clone();
     assert_eq!(models("ui"), serde_json::json!(["Dot"]), "{listed}");
+    let ui = listed["tasks"].as_array().unwrap().iter().find(|task| task["id"] == "ui").unwrap();
+    assert_eq!((&ui["route"], &ui["folder"]), (&serde_json::json!([{"instance":"pro100"}]), &"/srv/herder".into()), "{ui}");
     assert_eq!(models("api"), serde_json::json!(["MiniMax M4", "Claude Sonnet"]), "{listed}");
 
     let sent = std::sync::Mutex::new(Vec::new());
