@@ -89,10 +89,9 @@ impl WorkflowApplication {
             .filter(|key| !kept.contains_key(*key))
             .cloned()
             .collect();
-        if dropped
-            .iter()
-            .any(|key| snapshot["dispatch"][key]["stage"] == "reconcile")
-        {
+        if resume_dispatch_guard::dispatch_requires_reconciliation(
+            snapshot, job.result.as_ref(), |key| kept.contains_key(key),
+        ) {
             return Err("workflow_resume_requires_reconciliation");
         }
         if self.host.is_none()

@@ -374,6 +374,29 @@ async fn workflow_resume_blocks_unknown_deepseek_reconciliation() {
     );
 }
 
+
+#[tokio::test]
+async fn cancelled_workflow_cannot_resume_unresolved_dispatch_without_journal_entry() {
+    for (snapshot_dispatch, live_dispatch) in [
+        (json!({"orphan":{"stage":"reconcile"}}), json!({})),
+        (json!({}), json!({"orphan":{"stage":"executing","tool_loop_state":{
+            "rounds":1,"toolCalls":1,"mutations":{"fixture":"started"}}}})),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        let job = application.jobs.start("workflow", "cancelled-with-dispatch", None).unwrap();
+        let before = application.jobs.update(&job.id, |job| {
+            job.state = JobState::Cancelled;
+            job.metadata = Some(json!({"source":"async function main() { return 7; }",
+                "journal":{},"dispatch":snapshot_dispatch}));
+            job.result = Some(json!({"journal":{},"dispatch":live_dispatch,"pending":[]}));
+        }).unwrap().unwrap();
+        assert_eq!(application.resume_run(&job.id, catalog::WorkflowResumeSource::Same, &[]).await,
+            Err("workflow_resume_requires_reconciliation"));
+        assert_eq!(application.jobs.get(&job.id).unwrap().unwrap(), before);
+    }
+}
+
 #[tokio::test]
 async fn named_step_completes_through_the_application() {
     let directory = tempfile::tempdir().unwrap();
