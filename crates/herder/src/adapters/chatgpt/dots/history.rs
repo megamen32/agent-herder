@@ -6,6 +6,8 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
 pub const MAX_PAGES: usize = 10;
+// Bound private evidence even when a malformed provider page is oversized.
+const MAX_PAGE_ITEMS: usize = 1000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoomBinding {
@@ -41,10 +43,40 @@ pub enum HistoryError {
 // neither loss is an authorization to equate different native observations.
 #[derive(Clone, PartialEq)]
 struct CheckedRow {
-    message: NormalizedMessage,
+    id: String,
+    kind: RowKind,
+}
+
+#[derive(Clone, PartialEq)]
+enum RowKind {
+    Text { message: NormalizedMessage, identity: TimedIdentity },
+    Attachment { identity: TimedIdentity, count: usize },
+    Deleted { raw_deleted_at: String },
+}
+
+#[derive(Clone, PartialEq)]
+struct TimedIdentity {
     author: String,
     raw_time: String,
     time: chrono::DateTime<chrono::FixedOffset>,
+}
+
+impl CheckedRow {
+    fn time(&self) -> Option<&chrono::DateTime<chrono::FixedOffset>> {
+        match &self.kind {
+            RowKind::Text {identity,..} | RowKind::Attachment {identity,..} => Some(&identity.time),
+            // A deletion timestamp is not the original message creation time.
+            RowKind::Deleted {..} => None,
+        }
+    }
+
+    fn visible(&self) -> bool {
+        matches!(&self.kind, RowKind::Text {..})
+    }
+
+    fn into_message(self) -> Option<NormalizedMessage> {
+        match self.kind { RowKind::Text {message,..} => Some(message), _ => None }
+    }
 }
 
 struct Page {
@@ -63,35 +95,42 @@ fn cursor(value: &Value, key: &str) -> Result<Option<String>, HistoryError> {
 }
 
 fn ordered(rows: &[CheckedRow]) -> bool {
-    rows.windows(2).all(|pair| pair[0].time <= pair[1].time)
+    let mut known=rows.iter().filter_map(CheckedRow::time);
+    let Some(mut previous)=known.next() else { return true; };
+    known.all(|at| { let ordered=previous<=at; previous=at; ordered })
 }
 
 fn native_id(value: &Value) -> Option<&str> {
     value.as_str().filter(|id| !id.is_empty() && id.len()<=4096 && !id.chars().any(char::is_control))
 }
 
-fn checked_row(item: &Value, own: &str) -> Result<Option<CheckedRow>,HistoryError> {
-    if !item.is_object() || native_id(&item["id"]).is_none() { return Err(HistoryError::MalformedPage); }
+fn checked_row(item: &Value, own: &str) -> Result<CheckedRow,HistoryError> {
+    if !item.is_object() { return Err(HistoryError::MalformedPage); }
+    let id=native_id(&item["id"]).ok_or(HistoryError::MalformedPage)?.to_owned();
     if let Some(deleted) = item.get("deleted_at").filter(|value| !value.is_null()) {
-        // An explicit, identified tombstone is not a displayed message.
-        let stamp=deleted.as_str().ok_or(HistoryError::MalformedPage)?;
+        let stamp=deleted.as_str().filter(|stamp|stamp.len()<=128).ok_or(HistoryError::MalformedPage)?;
         chrono::DateTime::parse_from_rfc3339(stamp).map_err(|_|HistoryError::MalformedPage)?;
-        return Ok(None);
+        // Never retain the deleted content, only its exact native tombstone identity.
+        return Ok(CheckedRow {id,kind:RowKind::Deleted {raw_deleted_at:stamp.into()}});
     }
     let author=native_id(&item["account_user_id"]).ok_or(HistoryError::MalformedPage)?;
-    let raw_time=item["created_at"].as_str().ok_or(HistoryError::MalformedPage)?;
+    let raw_time=item["created_at"].as_str().filter(|stamp|stamp.len()<=128).ok_or(HistoryError::MalformedPage)?;
     let time=chrono::DateTime::parse_from_rfc3339(raw_time).map_err(|_|HistoryError::MalformedPage)?;
+    let identity=TimedIdentity {author:author.into(),raw_time:raw_time.into(),time};
     let content=item["content"].as_object().ok_or(HistoryError::MalformedPage)?;
-    match content.get("text") {
-        Some(Value::String(_)) => {}
-        // A real attachment-only row is not malformed or a text message.
-        // Its native identity/time and explicit attachment evidence are required.
-        None | Some(Value::Null) if content.get("attachments").and_then(Value::as_array)
-            .is_some_and(|files| !files.is_empty() && files.iter().all(Value::is_object)) => return Ok(None),
+    let kind=match content.get("text") {
+        Some(Value::String(_)) => RowKind::Text {message:message_row(item,own).ok_or(HistoryError::MalformedPage)?,identity},
+        // Keep attachment-only identity, not attachment contents. It can
+        // overlap another attachment observation, never an older text row.
+        None | Some(Value::Null) => {
+            let files=content.get("attachments").and_then(Value::as_array)
+                .filter(|files| !files.is_empty() && files.iter().all(Value::is_object))
+                .ok_or(HistoryError::MalformedPage)?;
+            RowKind::Attachment {identity,count:files.len()}
+        }
         _ => return Err(HistoryError::MalformedPage),
-    }
-    let message=message_row(item,own).ok_or(HistoryError::MalformedPage)?;
-    Ok(Some(CheckedRow {message,author:author.into(),raw_time:raw_time.into(),time}))
+    };
+    Ok(CheckedRow {id,kind})
 }
 
 fn parse(room: &RoomBinding, page: &Value) -> Result<Page, HistoryError> {
@@ -104,17 +143,18 @@ fn parse(room: &RoomBinding, page: &Value) -> Result<Page, HistoryError> {
             return Err(HistoryError::ForeignRoom);
         }
     }
-    let items = page["items"].as_array().ok_or(HistoryError::MalformedPage)?;
+    let items = page["items"].as_array().filter(|items|items.len()<=MAX_PAGE_ITEMS)
+        .ok_or(HistoryError::MalformedPage)?;
     let older = cursor(page,"prev_cursor")?;
     let has_newer = cursor(page,"next_cursor")?.is_some();
     let mut rows: Vec<CheckedRow> = Vec::new();
     let mut ids: HashMap<String,usize> = HashMap::new();
     for item in items {
-        let Some(row)=checked_row(item,&room.owner)? else { continue; };
-        if let Some(index)=ids.get(&row.message.id) {
+        let row=checked_row(item,&room.owner)?;
+        if let Some(index)=ids.get(&row.id) {
             if rows[*index]!=row { return Err(HistoryError::ConflictingOverlap); }
         } else {
-            ids.insert(row.message.id.clone(),rows.len());
+            ids.insert(row.id.clone(),rows.len());
             rows.push(row);
         }
     }
@@ -125,12 +165,12 @@ fn parse(room: &RoomBinding, page: &Value) -> Result<Page, HistoryError> {
 /// Only an exact boundary overlap can be a repeated page edge. Never sort
 /// provider rows or interleave conflicting observations of a native ID.
 fn join(older: Vec<CheckedRow>, current: &[CheckedRow]) -> Result<Vec<CheckedRow>,HistoryError> {
-    let known: HashSet<&str> = current.iter().map(|row|row.message.id.as_str()).collect();
-    let overlap=older.iter().filter(|row|known.contains(row.message.id.as_str())).count();
+    let known: HashSet<&str> = current.iter().map(|row|row.id.as_str()).collect();
+    let overlap=older.iter().filter(|row|known.contains(row.id.as_str())).count();
     if overlap>current.len() || older[older.len()-overlap..]!=current[..overlap] {
         return Err(HistoryError::ConflictingOverlap);
     }
-    let joined: Vec<_>=older.into_iter().take_while(|row|!known.contains(row.message.id.as_str()))
+    let joined: Vec<_>=older.into_iter().take_while(|row|!known.contains(row.id.as_str()))
         .chain(current.iter().cloned()).collect();
     if !ordered(&joined) { return Err(HistoryError::ConflictingOverlap); }
     Ok(joined)
@@ -167,7 +207,7 @@ impl RoomHistory {
     /// A driver requests only this opaque cursor, and never a next/newer
     /// cursor, a repeated cursor, or another page after it has enough rows.
     pub fn older_cursor(&self) -> Option<&str> {
-        if self.stopped || self.rows.len()>=self.limit || self.pages>=MAX_PAGES { return None; }
+        if self.stopped || self.visible_count()>=self.limit || self.pages>=MAX_PAGES { return None; }
         self.next.as_deref().filter(|cursor|!self.requested.contains(*cursor))
     }
 
@@ -202,11 +242,17 @@ impl RoomHistory {
         if expected { Ok(()) } else { Err(HistoryError::UnexpectedCursor) }
     }
 
+    fn visible_count(&self) -> usize {
+        self.rows.iter().filter(|row| row.visible()).count()
+    }
+
     pub fn finish(self) -> Result<HistoryResult,HistoryError> {
-        let omitted=self.stopped || self.next.is_some() || self.unseen_newer || self.rows.len()>self.limit;
-        if omitted && self.rows.is_empty() { return Err(HistoryError::IncompleteWithoutMessages); }
-        let skip=self.rows.len().saturating_sub(self.limit);
-        Ok(HistoryResult {messages:self.rows.into_iter().skip(skip).map(|row|row.message).collect(),omitted,pages_read:self.pages})
+        let visible=self.visible_count();
+        let omitted=self.stopped || self.next.is_some() || self.unseen_newer || visible>self.limit;
+        if omitted && visible==0 { return Err(HistoryError::IncompleteWithoutMessages); }
+        let skip=visible.saturating_sub(self.limit);
+        Ok(HistoryResult {messages:self.rows.into_iter().filter_map(CheckedRow::into_message).skip(skip).collect(),
+            omitted,pages_read:self.pages})
     }
 }
 
@@ -409,6 +455,18 @@ mod tests {
 
     #[test]
     fn attachment_only_and_visible_identity_within_one_page_is_invalid() { assert_within_page_conflict(false); }
+
+    #[test]
+    fn oversized_private_identity_page_stops_without_replacing_suffix() {
+        let room=binding();
+        let oversized=json!({"room_id":ROOM,"items":vec![skipped_row("same",true);MAX_PAGE_ITEMS+1],
+            "prev_cursor":null,"next_cursor":null});
+        let mut h=RoomHistory::start(room.clone(),&page(&[5,6],Some("a")),20).unwrap();
+        assert_eq!(h.accept_older("a",&room,&oversized),Err(HistoryError::MalformedPage));
+        let result=h.finish().unwrap();
+        assert_eq!(ids(&result),["m5","m6"]);
+        assert!(result.omitted);
+    }
 
     #[test]
     fn repeated_valid_skipped_boundary_does_not_leak_or_consume_message_limit() {
