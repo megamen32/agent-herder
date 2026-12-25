@@ -107,7 +107,7 @@
 - [ ] `resume_intent` очищать только при сохранении следующего снапшота, а не на Running; reopen возвращает acceptance ЭТОГО плана (`workflow_run_changed` — проигравшему).
 - [ ] `step()`: различать `undefined` и `null`; большой артефакт писать в новый файл, затем переключать дескриптор; список артефактов брать только из метаданных движка.
 - [ ] Тесты: регрессия на limits после `globalThis.`; rerun нисходящего шага при ненулевых revisions.
-- [ ] CI-флейки: recovery e2e «Codex did not reconcile the crash turn with the same owner»; ETXTBSY в тестах codex fake-binary.
+- [ ] CI-флейки: recovery e2e «Codex did not reconcile the crash turn with the same owner». Сценарий ETXTBSY в unit-тесте `stalled_pipe_obeys_request_deadline_and_is_not_reused` закрыт: удерживается дескриптор записи, но запускается стабильный `/bin/sh` (`45fde4a7`; тест перенесён в `connection/tests.rs` коммитом `0b4e73c5`). Фикстура `fake_create_control` также читает сценарий через стабильный интерпретатор (`8d5a864be`). Это не подтверждает исправление recovery e2e.
 
 Из плана [`docs/plans/workflow-step-resume-leader.md`](docs/plans/workflow-step-resume-leader.md) ещё не сделаны: PR C (leader) и PR D (`ask<T>`, named agents, `run()`, example, deploy).
 
