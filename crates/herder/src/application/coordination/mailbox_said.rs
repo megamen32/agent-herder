@@ -1,0 +1,206 @@
+//! Answers taken from what a woken agent simply writes. The notice asks it to
+//! begin a line with `Answer <topic>#<number>:`; the text after it becomes the
+//! letter, so nobody spends a tool call, and another reading of the whole
+//! context, on an answer. Without that line nothing is sent, so an agent that
+//! has nothing to say says nothing.
+//!
+//! Only a letter that a notice gave to this very session can be answered this
+//! way, once, and an answer sent by a tool counts as well.
+
+use super::{
+    channel::{Channel, MAX_TEXT_BYTES, Tag},
+    channel_store::ChannelStore,
+    mailbox::{Context, call},
+};
+use regex::Regex;
+use serde_json::{Value, json};
+use std::{collections::BTreeSet, io, sync::LazyLock};
+
+const MINUTE_MS: i64 = 60_000;
+/// An agent at work may answer late, but not a day later.
+const LISTEN_MS: i64 = 6 * 60 * MINUTE_MS;
+/// Pauses before each reading of a session; the last one repeats.
+const PAUSES_MS: [i64; 6] = [30_000, MINUTE_MS, 2 * MINUTE_MS, 4 * MINUTE_MS, 8 * MINUTE_MS, 15 * MINUTE_MS];
+
+/// A woken session whose words may hold answers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Listen {
+    pub topic: String,
+    pub member: String,
+    pub session: String,
+    pub woken_at_ms: i64,
+    /// Letters the notice carried in full and that have no answer yet.
+    pub open: BTreeSet<u64>,
+}
+
+impl Listen {
+    pub fn is_open(&self, now_ms: i64) -> bool {
+        now_ms.saturating_sub(self.woken_at_ms) < LISTEN_MS && !self.open.is_empty()
+    }
+}
+
+/// What the notice tells its reader to begin the answer with.
+pub fn opening(topic: &str, seq: u64) -> String {
+    format!("Answer {topic}#{seq}:")
+}
+
+/// Whom of a topic to listen to now.
+pub fn listens(channel: &Channel, topic: &str, now_ms: i64) -> Vec<Listen> {
+    let answered = |member: &str, seq: u64| {
+        channel.posts.iter().any(|post| post.from == member && post.reply_to == Some(seq))
+    };
+    channel
+        .members
+        .values()
+        .filter_map(|member| {
+            let session = member.session.as_deref().filter(|session| !session.is_empty())?;
+            let (_, woken_at_ms) = *channel.woken.get(&member.from)?;
+            let given = channel.given.get(&member.from)?;
+            let known = |seq: &u64| channel.posts.iter().any(|post| post.seq == *seq);
+            let open: BTreeSet<u64> =
+                given.keys().filter(|seq| known(seq) && !answered(&member.from, **seq)).copied().collect();
+            let listen = Listen {
+                topic: topic.into(),
+                member: member.from.clone(),
+                session: session.into(),
+                woken_at_ms,
+                open,
+            };
+            Some(listen).filter(|listen| listen.is_open(now_ms))
+        })
+        .collect()
+}
+
+/// When to read the session for the `tries`-th time after the first.
+pub fn next_try(tries: usize, now_ms: i64) -> i64 {
+    now_ms.saturating_add(PAUSES_MS[tries.min(PAUSES_MS.len() - 1)])
+}
+
+/// The answers in the words of an agent: letter number and text, in order.
+/// A line with the placeholder of the notice is a quotation, not an answer.
+pub fn answers(text: &str, topic: &str) -> Vec<(u64, String)> {
+    static OPENING: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?im)^[ \t*_`]*(?:answer|ответ)[ \t]+([a-z0-9._-]+)#(\d+)[*_`]*:[*_`]*").unwrap());
+    let marks: Vec<_> = OPENING.captures_iter(text).collect();
+    let ends = marks.iter().skip(1).map(|next| next.get(0).unwrap().start()).chain([text.len()]);
+    marks
+        .iter()
+        .zip(ends)
+        .filter(|(mark, _)| &mark[1] == topic)
+        .filter_map(|(mark, end)| {
+            let said = text[mark.get(0).unwrap().end()..end].trim();
+            (!matches!(said, "" | "…" | "...")).then(|| Some((mark[2].parse().ok()?, bounded(said))))?
+        })
+        .collect()
+}
+
+fn bounded(text: &str) -> String {
+    let end = (0..=text.len().min(MAX_TEXT_BYTES)).rev().find(|end| text.is_char_boundary(*end));
+    text[..end.unwrap_or(0)].to_owned()
+}
+
+/// Whether the session has ended a turn after it was woken, by its
+/// `session_status`: then all it had to say is said.
+pub fn is_over(status: &Value, woken_at_ms: i64) -> bool {
+    let last = crate::application::session_children::activity_ms(&status["lastActivityAt"]);
+    super::mailbox_cold::is_quiet(status) && last.is_some_and(|at| i64::try_from(at).is_ok_and(|at| at > woken_at_ms))
+}
+
+/// The finished words of the agent on a `session_messages` page. While it still
+/// works, its last message may be half written.
+pub fn finished_words(page: &Value, over: bool) -> Vec<&str> {
+    let rows = page["messages"].as_array().map_or(&[][..], Vec::as_slice);
+    let finished = if over { rows.len() } else { rows.len().saturating_sub(1) };
+    let own = rows[..finished].iter().filter(|row| row["role"] == "assistant");
+    own.filter_map(|row| row["text"].as_str()).collect()
+}
+
+/// Sends the answers found in `words`; gives the numbers of the letters they answer.
+pub fn send(store: &ChannelStore, listen: &Listen, words: &[&str]) -> io::Result<Vec<u64>> {
+    let mut sent = Vec::new();
+    let found = words.iter().flat_map(|text| answers(text, &listen.topic));
+    for (seq, text) in found {
+        if !listen.open.contains(&seq) || sent.contains(&seq) {
+            continue;
+        }
+        let path = store.topic_path(&listen.topic).ok_or_else(|| io::Error::other("invalid topic"))?;
+        // The answer to news is news: it need not wake a chat gone cold.
+        let news = store.read(&path)?.posts.iter().any(|post| post.seq == seq && post.tag.is_some_and(Tag::folds));
+        let letter = json!({
+            "topic": listen.topic, "me": listen.member, "text": text, "replyTo": seq,
+            "nonce": format!("said-{seq}"), "tag": news.then(|| Tag::Report.name()),
+        });
+        match call(store, "mailbox_post", letter, &Context::now("said".into())?) {
+            Ok(_) | Err("idempotency_conflict") => sent.push(seq),
+            Err(code) => return Err(io::Error::other(code)),
+        }
+    }
+    Ok(sent)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::channel::fold;
+    use super::*;
+
+    #[test]
+    fn an_answer_is_what_follows_its_opening_line() {
+        let found = |text: &str| answers(text, "agents");
+        let one = |seq, text: &str| vec![(seq, text.to_owned())];
+        assert_eq!(found("Answer agents#5: port 80"), one(5, "port 80"));
+        assert_eq!(found("Looking.\n\n**Answer agents#5:** yes\n\n- a\n- b\n"), one(5, "yes\n\n- a\n- b"));
+        assert_eq!(found("ответ agents#5:\nда"), one(5, "да"));
+        assert_eq!(
+            found("Answer agents#5: a\nAnswer k3s#6: other topic\nAnswer agents#7: c"),
+            [(5, "a".to_owned()), (7, "c".to_owned())]
+        );
+        for none in ["Done.", "> Answer agents#5: quoted", "see Answer agents#5: x", "Answer agents#5: …", "Answer agents#5:", "Answer agents #5 x"] {
+            assert_eq!(found(none), [], "{none}");
+        }
+        let long = found(&format!("Answer agents#5: {}", "я".repeat(MAX_TEXT_BYTES)));
+        assert!(long[0].1.len() <= MAX_TEXT_BYTES && long[0].1.ends_with('я'));
+        assert_eq!(found(&format!("{} yes", opening("agents", 5))), one(5, "yes"));
+    }
+
+    const TOPIC: &str = r#"{"type":"join","from":"b","session":"s-1"}
+{"type":"join","from":"idle","session":"s-2"}
+{"from":"a","text":"1","to":["b"]}
+{"from":"a","text":"2","to":["b"]}
+{"from":"a","text":"3","to":["b"]}
+{"type":"wake","from":"b","upTo":3,"atMs":1000,"given":[1,2]}"#;
+
+    #[test]
+    fn only_given_letters_without_an_answer_are_waited_for() {
+        let open = |lines: &str, now| {
+            listens(&fold(lines), "t", now).into_iter().map(|l| (l.member, l.session, l.open)).collect::<Vec<_>>()
+        };
+        let of_b = |seqs: &[u64]| vec![("b".to_owned(), "s-1".to_owned(), seqs.iter().copied().collect())];
+        assert_eq!(open(TOPIC, 2000), of_b(&[1, 2]), "3 was only named");
+        let answered = format!("{TOPIC}\n{}", r#"{"from":"b","text":"x","replyTo":1}"#);
+        assert_eq!(open(&answered, 2000), of_b(&[2]), "by any means");
+        assert_eq!(open(TOPIC, 1000 + LISTEN_MS), []);
+    }
+
+    #[test]
+    fn a_half_written_message_is_left_for_later() {
+        let page = json!({"messages":[
+            {"role":"user","text":"u"}, {"role":"assistant","text":"a"}, {"role":"assistant","text":"b"}]});
+        assert_eq!(finished_words(&page, true), ["a", "b"]);
+        assert_eq!(finished_words(&page, false), ["a"]);
+        assert!(finished_words(&Value::Null, false).is_empty());
+    }
+
+    #[test]
+    fn a_turn_is_over_only_after_the_wake() {
+        let status = |state: &str, at: i64| json!({"status":state,"lastActivityAt":at});
+        assert!(is_over(&status("idle", 11), 10));
+        assert!(!is_over(&status("idle", 10), 10), "it has not begun yet");
+        assert!(!is_over(&status("running", 11), 10));
+        assert!(!is_over(&Value::Null, 10));
+    }
+
+    #[test]
+    fn readings_grow_rarer() {
+        assert_eq!([0, 1, 5, 50].map(|tries| next_try(tries, 0) / 1000), [30, 60, 900, 900]);
+    }
+}

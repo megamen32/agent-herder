@@ -383,18 +383,22 @@ impl Owners {
 
     /// `session_status` of a session; nothing when it gave no answer in time.
     async fn status(self: Arc<Self>, address: String) -> Option<Value> {
-        let read = async {
-            let (server, session) = self.owner(&address).await.ok()?;
-            let request = catalog::dispatch("session_status", json!({"session_ref": session})).ok()?;
-            server.panel_call(request).await?.structured_content
-        };
-        tokio::time::timeout(OBSERVE, read).await.ok().flatten()
+        tokio::time::timeout(OBSERVE, self.read("session_status", &address)).await.ok().flatten()
+    }
+
+    /// What a reading tool says about one session.
+    pub(crate) async fn read(self: Arc<Self>, tool: &str, address: &str) -> Option<Value> {
+        let (server, session) = self.owner(address).await.ok()?;
+        let request = catalog::dispatch(tool, json!({"session_ref": session})).ok()?;
+        let answer = server.panel_call(request).await?;
+        answer.structured_content.filter(|_| answer.is_error != Some(true))
     }
 }
 
 /// Starts waking through `deliver_message` of each session's owner.
 pub fn spawn_waker(store: ChannelStore, owners: Owners) {
     let owners = Arc::new(owners);
+    crate::mailbox_said::spawn(store.clone(), owners.clone());
     let observed = owners.clone();
     let holds: Holds = Arc::new(move |session, since_ms| {
         let owners = observed.clone();
