@@ -35,6 +35,11 @@ ROWS = [
     ("wake", "A mailbox letter woke its reader"),
 ]
 CI_TEXT = "Checked before the release: the full CI passed"
+# claude.ai answered "no": the message surely did not arrive, although herder keeps the row as unsettled.
+REFUSED = {
+    "requires a trusted device": "claude.ai refused: trusted device required",
+    "is archived and cannot accept": "claude.ai refused: session archived",
+}
 LOST = {"closed", "unsupported", "cloud_session_not_found"}
 
 
@@ -51,6 +56,10 @@ def error_code(text):
     """`cloud_send_failed: Error: ...` -> `cloud_send_failed`: the rest may name sessions."""
     match = re.match(r"[a-z][a-z0-9_]*(?= |:|$)", text or "")
     return match.group() if match else "other"
+
+
+def refusal(text):
+    return next((reason for phrase, reason in REFUSED.items() if phrase in (text or "")), None)
 
 
 def callback_fact(record, now):
@@ -70,6 +79,8 @@ def callback_fact(record, now):
         return Fact(what, created, "delivered", ended and (ended - created) / 1000, attempts, None)
     if record["finished"]:
         return Fact(what, created, "not delivered", None, attempts, error_code(error) if error else outcome)
+    if refused := refusal(error):
+        return Fact(what, created, "not delivered", None, attempts, refused)
     if now - created < SETTLE_MS:
         return None
     return Fact(what, created, "not confirmed", None, attempts, error_code(error) if error else "waiting")
@@ -209,6 +220,12 @@ def release_sha(release):
     return named.group(1) if named else release["target_commitish"]
 
 
+def published(release):
+    """`dev` keeps the date of its first publication; the age of its files is the age of the build."""
+    return max([parse_time(asset["created_at"]) for asset in release["assets"]], default=None) \
+        or parse_time(release["published_at"])
+
+
 def read_json(text):
     try:
         value = json.loads(text)
@@ -245,7 +262,7 @@ def update(args):
     facts, rolled = read_facts(args.db, args.topics, args.now), read_rollouts(args.rollouts)
     for release in targets(json.loads(gh(f"repos/{args.repo}/releases?per_page=100"))):
         tag, old = release["tag_name"], release["body"] or ""
-        window = rollout_window(rolled, release_sha(release), parse_time(release["published_at"]))
+        window = rollout_window(rolled, release_sha(release), published(release))
         block = section(facts, window, args.now, ci_line(old))
         if block is None:
             print(f"{tag}: not rolled out yet")

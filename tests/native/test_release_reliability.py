@@ -42,6 +42,10 @@ class Rules(unittest.TestCase):
              ("callback", "not delivered", None, 1, "cloud_session_not_found")),
             ("unconfirmed", row(finished=False, log=FAILED),
              ("callback", "not confirmed", None, 1, "cloud_send_failed")),
+            ("refused for good", row(finished=False, log=(
+                (0, 1500, "failed", "cloud_send_failed: Error: failed to send message to cloud session session_1: "
+                 "elevated session requires a trusted device (HTTP 403)\n"),)),
+             ("callback", "not delivered", None, 1, "claude.ai refused: trusted device required")),
             ("no attempt yet, long ago", row(finished=False, log=()), ("callback", "not confirmed", None, 0, "waiting")),
             ("still on its way", row(created=now - MIN, finished=False), None),
             ("a warning about a callback", row(kind="callback_delivery_failure"), None),
@@ -100,6 +104,12 @@ class Rules(unittest.TestCase):
         self.assertEqual(m.with_section(first, m.wrap("two")), m.with_section("Notes.\n", m.wrap("two")))
         self.assertTrue(first.startswith("Notes.\n"))
 
+    def test_dev_is_dated_by_its_files(self):
+        # The release `dev` keeps its first publication date for ever; only its files are new.
+        release = {"published_at": "1970-01-01T00:00:01Z", "assets": [{"created_at": "1970-01-01T00:00:09Z"}]}
+        self.assertEqual(m.published(release), 9000)
+        self.assertEqual(m.published({**release, "assets": []}), 1000)
+
     def test_target_releases(self):
         def release(tag, draft=False):
             return {"tag_name": tag, "draft": draft}
@@ -126,7 +136,7 @@ class Consumer(unittest.TestCase):
             receipt.write_text("{}")
             os.utime(receipt, (now / 1000 - DAY / 1000, now / 1000 - DAY / 1000))
             releases = [{"id": 5, "tag_name": "dev", "name": f"dev {sha}", "target_commitish": "main", "draft": False,
-                         "published_at": "1970-01-19T00:00:00Z", "body": "Latest build.\n"}]
+                         "published_at": "1970-01-19T00:00:00Z", "body": "Latest build.\n", "assets": []}]
             (tmp / "releases.json").write_text(json.dumps(releases))
             gh = tmp / "bin/gh"
             gh.write_text(f'#!/bin/sh\ncase "$*" in *PATCH*) echo "$*" >> {tmp}/calls; cat > {tmp}/patch.json;; '
