@@ -3,7 +3,14 @@ import {readFileSync} from 'node:fs';
 import {test} from 'node:test';
 import {runInNewContext} from 'node:vm';
 
-const source = readFileSync(new URL('./reload-guard.js', import.meta.url), 'utf8');
+const rust = readFileSync(new URL('./reload.rs', import.meta.url), 'utf8');
+const source = rust.match(/const RELOAD_GUARD_JS: &str = r#"([\s\S]*?)"#;/)[1];
+const emitted = name => {
+  const method = rust.match(new RegExp('fn '+name+'\\(\\) -> String \\{\\s*format!\\(("(?:\\\\.|[^"\\\\])*")\\)\\s*\\}'));
+  assert.ok(method, 'the exact Rust page expression exists');
+  return JSON.parse(method[1]).replace(/\{\{|\}\}|\{RELOAD_GUARD_JS\}/g, token =>
+    token === '{{' ? '{' : token === '}}' ? '}' : source);
+};
 const {emptyReloadDraft, observeEmptyReloadDraft, reloadPageClear, scheduleGuardedReload} =
   runInNewContext(`(() => { ${source}
     return {emptyReloadDraft, observeEmptyReloadDraft, reloadPageClear, scheduleGuardedReload};
@@ -46,6 +53,7 @@ function fixture(state = {}) {
     cloneNode: () => {
       let removedWidget = !state.widget;
       return {
+        childNodes: state.structure ?? [],
         get textContent() { return removedWidget ? state.text ?? '' : 'provider suggestion'; },
         querySelectorAll: selector => {
           assert.match(selector, /ProseMirror-widget/);
@@ -109,6 +117,8 @@ test('late owner input or a newly active stream stops the actual scheduled reloa
     [{text:'owner typed after probe'}, 0, 0],
     [{files:[{files:[{}]}]}, 0, 0],
     [{preview:true}, 0, 0],
+    [{structure:[paragraph(br()),paragraph(br())]}, 0, 0],
+    [{structure:[paragraph(element('SPAN'))]}, 0, 0],
     [{editors:0}, 0, 0],
     [{}, 1, 0],
     [{stop:true}, 0, 0],
@@ -129,4 +139,57 @@ test('late owner input or a newly active stream stops the actual scheduled reloa
   // A draft that exists at the first check is not even scheduled.
   assert.equal(scheduleGuardedReload(() => reloadPageClear(fixture({preview:true}), 0),
     () => assert.fail('draft cannot schedule a reload'), () => assert.fail('draft cannot reload')), false);
+});
+
+const element = (tagName, ...childNodes) => ({tagName, childNodes, nodeType:1});
+const br = () => element('BR');
+const paragraph = (...children) => element('P', ...children);
+
+test('empty textContent alone cannot authorize destroying structural owner input', () => {
+  const cases = [
+    [[], true],
+    [[br()], true],
+    [[paragraph()], true],
+    [[paragraph(br())], true],
+    [[paragraph(br(), br())], false],
+    [[paragraph(br()), paragraph(br())], false],
+    [[br(), br()], false],
+    [[element('DIV')], false],
+    [[paragraph(element('SPAN'))], false],
+  ];
+  for (const [structure, expected] of cases) {
+    const doc = fixture({structure});
+    assert.equal(observeEmptyReloadDraft(doc), expected, JSON.stringify(structure));
+    let loads = 0;
+    const timers = [];
+    const scheduled = scheduleGuardedReload(() => reloadPageClear(doc,0), cb=>timers.push(cb), () => loads++);
+    assert.equal(scheduled, expected, JSON.stringify(structure));
+    timers.forEach(run => run());
+    assert.equal(loads, expected ? 1 : 0, JSON.stringify(structure));
+  }
+});
+
+test('exact composed Rust reload expressions preserve structural markup and late changes', () => {
+  for (const structure of [[paragraph(br()),paragraph(br())],[paragraph(element('SPAN'))]]) {
+    let loads=0;
+    const timers=[];
+    const context={document:fixture({structure}),__bezbrowserChatgptNetworkStreams:0,
+      setTimeout: f=>timers.push(f),location:{reload:()=>loads++}};
+    assert.equal(runInNewContext(emitted('page_clear_js'),context),false);
+    assert.equal(runInNewContext(emitted('reload_js'),context),false);
+    assert.equal(timers.length,0);
+    assert.equal(loads,0);
+  }
+  const state={structure:[paragraph(br())]}, timers=[];
+  let loads=0;
+  const context={document:fixture(state),__bezbrowserChatgptNetworkStreams:0,
+    setTimeout: f=>timers.push(f),location:{reload:()=>loads++}};
+  assert.equal(runInNewContext(emitted('reload_js'),context),true);
+  state.structure=[paragraph(br()),paragraph(br())];
+  timers[0]();
+  assert.equal(loads,0);
+  state.structure=[paragraph(br())];
+  assert.equal(runInNewContext(emitted('reload_js'),context),true);
+  timers[1]();
+  assert.equal(loads,1);
 });

@@ -424,7 +424,7 @@ impl PageConnection {
 
     /// Whether nothing is going on in the page (see `CALM_JS`): it may be loaded again.
     pub(crate) async fn calm(&mut self) -> bool {
-        let expression = format!("({}) && ({CALM_JS})", crate::adapters::chatgpt::reload::PAGE_CLEAR_JS);
+        let expression = format!("({}) && ({CALM_JS})", crate::adapters::chatgpt::reload::page_clear_js());
         self.evaluate(&expression).await.ok().and_then(|value| value.as_bool()).unwrap_or(false)
     }
 
@@ -512,7 +512,8 @@ impl PageConnection {
             crate::adapters::chatgpt::diag_emit(&format!("chatgpt page not loaded again ({why}): active answer stream"));
             return false;
         }
-        match self.evaluate(reload::RELOAD_JS).await.ok().and_then(|value| value.as_bool()) {
+        let expression = reload::reload_js();
+        match self.evaluate(&expression).await.ok().and_then(|value| value.as_bool()) {
             Some(false) => {
                 crate::adapters::chatgpt::diag_emit(&format!("chatgpt page not loaded again ({why}): draft, stream or uncertain page"));
                 false

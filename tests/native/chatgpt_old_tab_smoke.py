@@ -6,6 +6,7 @@ earlier read and went silent with it, although it had said `ready`. The receipt 
 either, because the site folds a long prompt under a button and its label was compared as part of the text.
 The question had arrived and was answered, and the delivery ended as unknown after 150 seconds.
 """
+import json
 import sys
 
 from ahap_opencode_stand import rpc_tool
@@ -62,6 +63,27 @@ def read_without_losing_attachment(world, rpc, session, tab):
     world.page(tab, CLEAR_ATTACHMENT)  # The fixture owner removes its own synthetic file.
 
 
+
+def read_without_losing_structure(world, rpc, session, tab):
+    # A line break and unsupported owner markup can both have empty textContent. The
+    # document must not be reloaded unless it is the canonical empty placeholder.
+    box = 'document.querySelector("#prompt-textarea")'
+    for markup in ("<p><br></p><p><br></p>", '<p><span data-fixture-owner-markup=""></span></p>'):
+        world.page(tab, f"{box}.innerHTML = {json.dumps(markup)}")
+        exact(world.page(tab, f"[{box}.innerHTML, {box}.textContent]"), [markup, ""],
+              "the structural owner draft has empty textContent")
+        sends = len(world.rows("send"))
+        documents = len(world.rows("document"))
+        calls = len(world.rows("tool"))
+        exact(bool(wait_for(lambda: transcript(rpc, session), 30)), True, "the structural draft's chat is read")
+        exact(any(row["name"] == "browser_cdp" and row.get("tab") == tab for row in world.rows("tool")[calls:]),
+              True, "Herder evaluated the structural draft's tab")
+        exact(world.page(tab, f"{box}.innerHTML"), markup, "owner line breaks and unknown markup survive")
+        exact(len(world.rows("document")), documents, "the structural draft must not reload")
+        exact(len(world.rows("send")), sends, "the owner draft is never sent by reading")
+    world.page(tab, f"{box}.innerHTML = '<p><br></p>'")  # The fixture owner clears its own synthetic markup.
+
+
 def ask(world, rpc, session, tab, question):
     before = len(world.rows("send"))
     rpc_tool(rpc, "deliver_message", {"session_ref": session, "mode": "start", "message": question,
@@ -84,10 +106,11 @@ def run(stack, bins, root):
     old = world.ask({"open": f"https://chatgpt.com/c/{chat}"})
     world.ask({"close": tab})
     read_without_losing_attachment(world, rpc, session, old)
+    read_without_losing_structure(world, rpc, session, old)
     # The page's data does not get the new turn: only the script and what the page draws tell of it.
     world.flag("stale")
     ask(world, rpc, session, old, LONG.strip())
-    return {"tab": old, "attachment_only_draft_preserved": True}
+    return {"tab": old, "attachment_only_draft_preserved": True, "structural_drafts_preserved": True}
 
 
 if __name__ == "__main__":
