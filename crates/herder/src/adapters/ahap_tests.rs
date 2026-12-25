@@ -15,21 +15,20 @@ fn fixture(body: &str, timeout: Duration) -> (Fixture, AhapClient) {
     fixture_mode(body, timeout, false)
 }
 fn fixture_mode(body: &str, timeout: Duration, lazy: bool) -> (Fixture, AhapClient) {
-    let dir = std::env::temp_dir().join(format!(
-        "herder-ahap-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    fs::create_dir(&dir).unwrap();
+    fixture_harness(body, timeout, lazy, "opencode")
+}
+fn fixture_harness(body: &str, timeout: Duration, lazy: bool, harness: &str) -> (Fixture, AhapClient) {
+    let dir = tempfile::Builder::new()
+        .prefix("herder-ahap-")
+        .tempdir()
+        .unwrap()
+        .keep();
     let executable = dir.join("adapter");
     fs::write(&executable, body).unwrap();
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
     let config = AhapConfig {
         instance_id: "node-a/profile-a".into(),
-        harness: "opencode".into(),
+        harness: harness.into(),
         executable: fs::canonicalize("/usr/bin/python3").unwrap(),
         args: vec![executable.to_string_lossy().into_owned()],
         cwd: dir.clone(),
@@ -312,7 +311,7 @@ fn waiting_for_busy_adapter_is_bounded_and_does_not_poison_it() {
     let concurrent = client.clone();
     let (sent, received) = mpsc::channel();
     let thread = thread::spawn(move || {
-        sent.send(concurrent.call("createSession", json!({})))
+        sent.send(concurrent.call("sendMessage", json!({})))
             .unwrap();
     });
     assert!(matches!(
@@ -322,7 +321,7 @@ fn waiting_for_busy_adapter_is_bounded_and_does_not_poison_it() {
     assert!(
         !fs::read_to_string(f.0.join("trace"))
             .unwrap()
-            .contains("createSession")
+            .contains("sendMessage")
     );
     drop(lease);
     thread.join().unwrap();
@@ -556,3 +555,8 @@ fn replacement_capability_change_reports_reason_and_never_writes() {
     assert!(matches!(result, Err(AhapError::NotSubmitted(ref reason)) if reason.contains("capabilities")), "{result:?}");
     assert_eq!(fs::read_to_string(f.0.join("trace")).unwrap(), "initialize\ninit\ninitialize\ninit\n");
 }
+#[path = "ahap/tests/create_queue.rs"]
+mod create_queue;
+
+#[path = "ahap/tests/create_recovery_budget.rs"]
+mod create_recovery_budget;

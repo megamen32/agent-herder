@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
-"""Package prebuilt V1 core/bootstrap, the Rust ZCode AHAP binary and TS runners; never install/switch.
+"""Package prebuilt V1 core/bootstrap and native Rust AHAP runners; never install/switch.
 
 From the checkout root:
+  cargo build --locked --manifest-path crates/herder/Cargo.toml \
+      --bin herder_native_stdio --bin herder_ahap_opencode --bin herder_codex_cli_ahap \
+      --bin herder-browser --bin herder_zcode_ahap
+  cargo build --locked --manifest-path deploy/fleet/owner-bootstrap/Cargo.toml --bin ahap-owner-bootstrap
   python3 deploy/fleet/build-v1-core.py --output /absolute/new/candidate \
       --source-sha COMMIT --node /absolute/pinned/node
 
-The caller builds Rust and compiles TS before this command. A source commit is
+The caller builds the Rust executables before this command. A source commit is
 provenance supplied by the caller, not proof of how prebuilt inputs were built.
 Every shipped component is independently pinned by SHA256. On failure, preserve
 the partial output for inspection; a manifest exists only for a completed build.
@@ -24,9 +28,16 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
+# Historical bundled runner constants are consumed only by the old targeted
+# adapter migration tooling for a source revision that still contains TS.
+# A fresh V1 package never executes that bundler.
 RUNNERS = ("opencode", "browser", "codex")
-# ZCode is served only by the Rust binary; it is pinned as-is, never bundled or node-checked.
-RUST_ADAPTERS = {"zcode": "herder_zcode_ahap"}
+RUST_ADAPTERS = {
+    "opencode": "herder_ahap_opencode",
+    "browser": "herder-browser",
+    "codex": "herder_codex_cli_ahap",
+    "zcode": "herder_zcode_ahap",
+}
 CORE_RELEASE_SCHEMA = "agent-family.core-release.v1"
 CORE_ID = "agent-platform-rust-core"
 CORE_VERSION = "1"
@@ -126,12 +137,10 @@ def build(args):
         ["git", "rev-parse", "--verify", "--end-of-options", args.source_sha + "^{commit}"],
         cwd=ROOT, text=True).strip()
     core, bootstrap, node = map(executable, (args.core, args.bootstrap, args.node))
-    zcode_ahap = executable(args.zcode_ahap)
     compat = executable(args.compat) if args.compat else None
-    compiled = args.compiled_dir.resolve(strict=True)
-    entries = {name: compiled / f"ahap-{name}-runner.js" for name in RUNNERS}
-    entry_hashes = {name: digest(path) for name, path in entries.items()}
-    inputs = {"core": core, "bootstrap": bootstrap, "node": node, "zcode": zcode_ahap}
+    inputs = {"core": core, "bootstrap": bootstrap, "node": node}
+    inputs.update({kind: executable(getattr(args, kind + "_ahap"))
+                   for kind in RUST_ADAPTERS})
     if compat is not None:
         inputs["compat"] = compat
     input_hashes = {name: digest(path) for name, path in inputs.items()}
@@ -139,7 +148,7 @@ def build(args):
     fixture = output / "fixture"
     fixture.mkdir(mode=0o700)
     names = {"core": "herder_native_stdio", "bootstrap": "ahap-owner-bootstrap",
-             "node": "node", "compat": "herder-compat", "zcode": RUST_ADAPTERS["zcode"]}
+             "node": "node", "compat": "herder-compat", **RUST_ADAPTERS}
     shipped = {}
     for name, source in inputs.items():
         target = fixture / names[name]
@@ -148,27 +157,14 @@ def build(args):
         if digest(target) != input_hashes[name] or digest(source) != input_hashes[name]:
             raise RuntimeError(f"Input changed while copying: {name}")
         shipped[name] = target
-    subprocess.run([str(node), "--input-type=module", "--eval", BUNDLE,
-                    str(compiled), str(fixture)], cwd=ROOT, check=True,
-                   env={"PATH": os.defpath}, timeout=180)
-    if entry_hashes != {name: digest(path) for name, path in entries.items()}:
-        raise RuntimeError("Compiled entrypoint changed while bundling")
-    adapters = {name: fixture / f"ahap-{name}-runner.mjs" for name in RUNNERS}
-    adapters["zcode"] = shipped["zcode"]
-    if set(fixture.iterdir()) != set(shipped.values()) | set(adapters.values()):
-        raise RuntimeError("Bundler emitted unexpected files; refusing an unpinned component")
-    # The browser entrypoint is shared; harness identity remains explicit at launch.
+    if set(fixture.iterdir()) != set(shipped.values()):
+        raise RuntimeError("Unexpected files; refusing an unpinned component")
+    # Browser providers share the binary, not a browser identity or profile.
+    adapters = {kind: shipped[kind] for kind in RUST_ADAPTERS}
     adapters.update(chatgpt=adapters["browser"], zai=adapters["browser"])
     hashes = {name: digest(path) for name, path in shipped.items()}
     hashes["adapter"] = digest(adapters["opencode"])
     hashes["adapters"] = {name: digest(path) for name, path in adapters.items()}
-    for name, path in adapters.items():
-        if name in RUST_ADAPTERS:
-            continue
-        subprocess.run([str(shipped["node"]), "--check", str(path)],
-                       check=True, env={"PATH": os.defpath}, timeout=30)
-        path.chmod(0o400)
-
     products = product_descriptors()
     core_release = {
         "schema": CORE_RELEASE_SCHEMA,
@@ -215,6 +211,7 @@ def build(args):
         "artifact_root": str(output), "source_commit": sha, "source_sha": sha,
         **{name: str(path) for name, path in shipped.items()},
         "adapter": str(adapters["opencode"]),
+        "adapter_runtime": "native-ahap",
         "adapters": {name: str(path) for name, path in adapters.items()},
         "sha256": hashes,
         "core_release": {
@@ -228,7 +225,7 @@ def build(args):
         },
         "products": product_paths,
         "product_sha256": product_hashes,
-        "build_inputs": {"compiled_entrypoint_sha256": entry_hashes,
+        "build_inputs": {"compiled_entrypoint_sha256": {},
                          "binary_sha256": input_hashes,
                          "source_commit_role": "caller-supplied provenance for prebuilt inputs"},
         "launch": [str(shipped["core"]), "--trusted-owner-profile", "{protected_owner_profile}"],
@@ -253,10 +250,13 @@ def main():
     parser.add_argument("--source-sha", required=True)
     parser.add_argument("--node", type=Path, required=True)
     parser.add_argument("--core", type=Path, default=ROOT / "crates/herder/target/debug/herder_native_stdio")
-    parser.add_argument("--bootstrap", type=Path, default=ROOT / "crates/herder/target/debug/ahap-owner-bootstrap")
-    parser.add_argument("--zcode-ahap", type=Path, default=ROOT / "crates/herder/target/debug/herder_zcode_ahap",
-                        help="Rust herder_zcode_ahap binary served as the zcode adapter")
-    parser.add_argument("--compiled-dir", type=Path, default=ROOT / ".tmp/v1-dist")
+    parser.add_argument("--bootstrap", type=Path, default=ROOT / "deploy/fleet/owner-bootstrap/target/debug/ahap-owner-bootstrap")
+    for kind, filename in RUST_ADAPTERS.items():
+        parser.add_argument("--" + kind + "-ahap", type=Path,
+                            default=ROOT / "crates/herder/target/debug" / filename,
+                            help=f"prebuilt native {filename} executable")
+    parser.add_argument("--compiled-dir", type=Path, default=None,
+                        help="obsolete compatibility flag; no TS files are read")
     parser.add_argument("--compat", type=Path, default=None,
                         help="optional herder-compat translator binary to pin in the manifest")
     args = parser.parse_args()

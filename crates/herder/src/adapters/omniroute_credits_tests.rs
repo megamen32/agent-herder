@@ -200,3 +200,68 @@ fn known_auth_failure_is_not_hidden_by_an_unavailable_balance() {
         );
     }
 }
+
+#[test]
+fn insufficient_balance_survives_live_auth_and_stays_out_of_window_summary() {
+    for previous_class in ["credits_exhausted", "insufficient_balance"] {
+        let direct = json!({"state":"reported","windows":[{"window":"daily"}],"accounts":[
+            {"backend_id":"a","state":"unknown","error_class":previous_class,
+                "windows":[{"window":"daily","remaining_percent":99,"reset_at":100}]},
+            {"backend_id":"b","state":"reported",
+                "windows":[{"window":"daily","remaining_percent":40,"reset_at":200}]}
+        ]});
+        let reading = AccountRead {
+            partial: false,
+            accounts: vec![
+                json!({"backend_id":"a","state":"unknown","error_class":"auth"}),
+                json!({"backend_id":"b","state":"reported"}),
+            ],
+        };
+        let result = merge(direct, Some(reading));
+        assert_eq!(result["accounts"][0]["error_class"], "insufficient_balance");
+        assert_eq!(result["accounts"][0]["balance_error_class"], "auth");
+        assert_eq!(result["accounts"][0]["windows"][0]["remaining_percent"], 99);
+        assert_eq!(result["windows"][0]["remaining_sum_percent"], 40.0);
+        assert_eq!(result["windows"][0]["used_percent"], 60.0);
+        assert_eq!(result["windows"][0]["reset_at"], 200);
+        assert_eq!(result["windows"][0]["accounts"], 1);
+        assert_eq!(result["windows"][0]["best_backend_id"], "b");
+    }
+}
+
+#[test]
+fn insufficient_balance_is_not_cleared_by_key_only_result_but_live_balance_can_recover() {
+    let direct = json!({"state":"reported","windows":[{"window":"daily"}],"accounts":[
+        {"backend_id":"a","state":"unknown","error_class":"insufficient_balance",
+            "windows":[{"window":"daily","remaining_percent":99}]},
+        {"backend_id":"b","state":"reported","windows":[{"window":"daily","remaining_percent":40}]}
+    ]});
+    for (live, expected_class, expected_sum, expected_pick) in [
+        (
+            json!({"backend_id":"a","state":"reported","error_class":"balance_unavailable",
+            "balance_usd":null,"limit_remaining_usd":5}),
+            json!("insufficient_balance"),
+            40.0,
+            "b",
+        ),
+        (
+            json!({"backend_id":"a","state":"reported","error_class":null,
+            "balance_usd":12.0,"limit_reached":false}),
+            Value::Null,
+            139.0,
+            "a",
+        ),
+    ] {
+        let result = merge(
+            direct.clone(),
+            Some(AccountRead {
+                partial: false,
+                accounts: vec![live, json!({"backend_id":"b","state":"reported"})],
+            }),
+        );
+        assert_eq!(result["accounts"][0]["error_class"], expected_class);
+        assert_eq!(result["accounts"][0]["windows"][0]["remaining_percent"], 99);
+        assert_eq!(result["windows"][0]["remaining_sum_percent"], expected_sum);
+        assert_eq!(result["windows"][0]["best_backend_id"], expected_pick);
+    }
+}

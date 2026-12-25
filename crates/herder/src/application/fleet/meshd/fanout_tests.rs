@@ -167,3 +167,13 @@ fn merge_deduplicates_and_reports_partial_and_failed_sources() {
     );
     assert!(!source_complete(&json!({"complete":true}), false, false));
 }
+
+#[test]
+fn compact_rows_of_one_instance_are_named_and_addressed_rows_are_left_alone() {
+    let page = json!({"sessions":[{"id":"x"},{"id":"y","address":{}}],"complete":true});
+    assert_eq!(
+        named(page, "one", "b"),
+        json!({"sessions":[{"id":"x","instance_ref":"one","node_ref":"b"},{"id":"y","address":{}}],"complete":true})
+    );
+    assert_eq!(named(json!({"nodes":[1]}), "one", "b")["nodes"], json!([1]));
+}

@@ -1,6 +1,7 @@
 //! Lease queue tests.
 
 use super::apply::*;
+use super::queue::OFFER;
 use super::storage::*;
 use super::types::*;
 use crate::domain::lease_holder::{HolderInfo, is_orphan};
@@ -87,13 +88,45 @@ fn ttl_heartbeat_and_dead_waiters() {
     assert_eq!(q.run(Operation::Status, 14)["holder"]["session_id"], "a");
     assert_eq!(q.run(Operation::Status, 15)["holder"]["session_id"], "c");
 }
+/// Seen on 25.12: a waiter that went on to other work, as it is told to, fell
+/// out of the queue after its own five minutes and was never woken.
 #[test]
-fn unknown_grant_ack_retries_same_id_then_stops() {
+fn a_patient_waiter_keeps_its_place_and_then_has_time_to_take_its_turn() {
+    let patient = |id: &str, ttl, now| {
+        Operation::Acquire(Entry::new(id.into(), format!("q-{id}"), ttl, now).patient())
+    };
+    let holder = |q: &mut Queue, now| q.run(Operation::Status, now)["holder"].clone();
+    let mut q = Queue::default();
+    q.run(patient("a", 7200, 0), 0);
+    for id in ["b", "gone", "c"] {
+        q.run(patient(id, 60, 0), 0);
+    }
+    q.run(acquire("tool", 60, 0), 0);
+    assert_eq!(holder(&mut q, 7199)["session_id"], "a");
+    // The holder vanished without a release.
+    let turn = holder(&mut q, 7200);
+    assert_eq!((&turn["session_id"], &turn["offered"]), (&json!("b"), &json!(true)));
+    assert_eq!(turn["expires_at"], 7200 + OFFER);
+    // Busy with other work for ten minutes; its TTL starts when it takes the turn.
+    let taken = q.run(patient("b", 120, 7800), 7800);
+    assert_eq!((&taken["status"], &taken["queue_id"], &taken["expires_at"]), (&json!("granted"), &json!("q-b"), &json!(7920)));
+    assert_eq!(q.run(patient("b", 999, 7810), 7810)["expires_at"], 7920, "asking again changes nothing");
+    q.run(Operation::Release("b".into()), 7900);
+    assert_eq!(holder(&mut q, 7900 + OFFER - 1)["session_id"], "gone");
+    assert_eq!(holder(&mut q, 7900 + OFFER)["session_id"], "c", "the tool gave up long ago");
+    assert_eq!(q.run(Operation::Heartbeat("c".into()), 9000)["expires_at"], 9060);
+    // Nobody waits for ever.
+    q.run(patient("d", 60, 9000), 9000);
+    q.run(Operation::Renew("c".into(), 200_000), 9001);
+    assert_eq!(q.run(Operation::Status, 9000 + 86_400)["queue"], json!([]));
+}
+#[test]
+fn an_untold_grant_is_retried_until_it_is_confirmed() {
     let mut q = Queue::default();
     q.run(acquire("a", 1000, 0), 0);
     q.run(acquire("b", 1000, 0), 0);
     q.run(Operation::Release("a".into()), 1);
-    for t in [1, 31, 61] {
+    for t in [1, 31, 61, 91, 121] {
         assert_eq!(
             q.run(Operation::TakeNotification("q-b".into()), t)["grant"]["queue_id"],
             "q-b"
@@ -103,11 +136,12 @@ fn unknown_grant_ack_retries_same_id_then_stops() {
                 .is_null()
         );
     }
+    q.run(Operation::Confirm("q-b".into()), 121);
     assert!(
-        q.run(Operation::TakeNotification("q-b".into()), 91)
+        q.run(Operation::TakeNotification("q-b".into()), 151)
             .is_null()
     );
-    assert_eq!(q.run(Operation::Status, 91)["holder"]["session_id"], "b");
+    assert_eq!(q.run(Operation::Status, 151)["holder"]["session_id"], "b");
 }
 #[test]
 fn disk_round_trip_offline_append_and_restart() {

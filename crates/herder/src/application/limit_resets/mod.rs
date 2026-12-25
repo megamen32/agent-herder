@@ -8,6 +8,7 @@ pub mod plan;
 mod reconcile;
 pub mod settings;
 mod tick;
+pub mod usage;
 
 pub use journal::reading;
 pub use tick::{run, spawn};
