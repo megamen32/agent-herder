@@ -44,6 +44,7 @@ impl OwnerPolicy {
         identity: &herder::auth::identity::ConnectionIdentity,
         request: &herder::mcp::catalog::Request,
         capabilities: Option<&serde_json::Value>,
+        runner: Option<&std::path::Path>,
     ) -> Option<rmcp::model::CallToolResult> {
         use herder::{
             auth::identity::Caller,
@@ -72,6 +73,9 @@ impl OwnerPolicy {
                         "node_ref":self.instance.node.0,"harness":self.harness});
                     if let Some(capabilities) = capabilities {
                         row["capabilities"] = capabilities.clone();
+                    }
+                    if let Some(runner) = runner {
+                        row["runner"] = json!({"executable": runner.display().to_string()});
                     }
                     row
                 })

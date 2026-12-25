@@ -234,6 +234,16 @@ pub struct NativeServer {
     saturated_stop_hold: bool,
 }
 
+impl NativeServer {
+    /// Whether both servers answer through the same application object.
+    pub(crate) fn same_application(&self, other: &Self) -> bool {
+        match (&self.application, &other.application) {
+            (Some(ours), Some(theirs)) => Arc::ptr_eq(ours, theirs),
+            _ => false,
+        }
+    }
+}
+
 impl Default for NativeServer {
     fn default() -> Self {
         Self {

@@ -416,7 +416,7 @@ impl ApplicationPort for OwnerApp {
                     *archived,
                 ));
             }
-            if let Some(result) = self.policy.discover_instance(identity, &request, None) {
+            if let Some(result) = self.policy.discover_instance(identity, &request, None, None) {
                 return Some(result);
             }
             if let Some(result) = super::super::owner_registration::call(

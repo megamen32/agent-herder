@@ -239,7 +239,7 @@ impl Candidate {
 
     pub fn connect(self, required: &[&str]) -> Result<Connected, AhapError> {
         let client = AhapClient::open_lazy_init(self.0)?;
-        admit(client.harness(), client.capabilities(), required)?;
+        admit(client.harness(), &client.capabilities(), required)?;
         client.call("init", serde_json::json!({}))?;
         Ok(Connected(client))
     }
@@ -249,7 +249,7 @@ pub struct PendingReader(AhapClient);
 
 impl PendingReader {
     pub fn read(&self, id: &str) -> Result<Value, AhapError> {
-        admit(self.0.harness(), self.0.capabilities(), &["getSession"])?;
+        admit(self.0.harness(), &self.0.capabilities(), &["getSession"])?;
         self.0.call("getSession", serde_json::json!({"id":id}))
     }
 }

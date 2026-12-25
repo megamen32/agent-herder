@@ -51,13 +51,15 @@ impl State {
 impl AhapClient {
     fn replace_state(&self, state: &mut State, deadline: Instant) -> Result<(), AhapError> {
         state.timeout_reaped = false;
-        let replacement = Self::open_bounded_startup(self.config.clone(), false, deadline.saturating_duration_since(Instant::now()))?;
-        if replacement.capabilities != self.capabilities { return Err(AhapError::Protocol); }
+        // The runner in place now: a swap may have changed it since this client was opened.
+        let live = self.live();
+        let replacement = Self::open_bounded_startup(live.config.clone(), false, deadline.saturating_duration_since(Instant::now()))?;
+        if *replacement.capabilities() != *live.capabilities { return Err(AhapError::Protocol); }
         *state = replacement.state.into_inner().map_err(|_| AhapError::Unavailable)?.ok_or(AhapError::Unavailable)?;
-        if let Ok(mut side) = self.side.lock() { *side = state.side.clone(); }
+        self.publish(Live { side: state.side.clone(), ..(*live).clone() });
         Ok(())
     }
-    pub(super) fn call_checked_out(&self, state: &mut State, method: &str, params: Value, preflight_deadline: Instant, budget: &call_budget::CallBudget) -> Result<Value, AhapError> {
+    pub(super) fn call_checked_out(&self, state: &mut State, method: &str, params: Value, deadline: Instant, budget: &call_budget::CallBudget) -> Result<Value, AhapError> {
         let mut attempted = false;
         loop {
             // Only clean EOF from the reader pump is used before writing anything.
@@ -72,12 +74,12 @@ impl AhapClient {
                     } else { AhapError::Unavailable });
                 }
                 attempted = true;
-                self.replace_state(state, preflight_deadline).map_err(|error| if is_write(method) {
+                self.replace_state(state, deadline).map_err(|error| if is_write(method) {
                     AhapError::NotSubmitted(format!("AHAP runner restart failed before request: {}", startup_reason(&error)))
                 } else { error })?;
             }
             if state.init_pending {
-                let result = rpc(state, "init", json!({}), preflight_deadline.saturating_duration_since(Instant::now()), &self.harness);
+                let result = rpc(state, "init", json!({}), deadline.saturating_duration_since(Instant::now()), &self.harness);
                 if let Err(cause) = result {
                     state.poison();
                     if retry_after(&cause, state.transport_closed, state.write_restart_safe, attempted, self.owner_managed, method) { continue; }
@@ -89,7 +91,7 @@ impl AhapClient {
             // Only a provably unsent operation can reach another iteration.
             // Creation gets its own actual RPC budget; ordinary methods
             // still share the original queue/preflight/RPC deadline.
-            let timeout = budget.rpc_timeout(preflight_deadline.saturating_duration_since(Instant::now()));
+            let timeout = budget.rpc_timeout(deadline.saturating_duration_since(Instant::now()));
             let result = rpc(state, method, params.clone(), timeout, &self.harness);
             if let Err(error) = &result {
                 if retry_after(error, state.transport_closed, state.write_restart_safe, attempted, self.owner_managed, method) { continue; }

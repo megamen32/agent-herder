@@ -1,23 +1,30 @@
 //! Instance-bound AHAP v0.1 JSON-RPC over stdio.
 //! Mutations are never replayed after any possible write. One replacement
 //! is allowed only when local transport proves zero request bytes were sent.
+mod call;
 mod call_budget;
 mod env;
+mod live;
 mod read_failure;
+mod replace;
+mod replace_decide;
+#[cfg(test)]
+#[path = "ahap/replace_tests.rs"]
+mod replace_tests;
 mod recovery;
 mod shutdown;
 mod side;
 mod writer;
 pub use read_failure::ReadFailure;
+pub use replace::{ReplaceError, RunnerLaunch};
+use live::Live;
 use read_failure::safe_read;
 use side::Side;
 #[path = "ahap_decide.rs"]
 mod decide;
 pub(crate) mod tab_limit;
 use crate::domain::adapter::BrowserSendDiagnostic;
-use decide::{
-    admitted_turn_failed, browser_send_unconfirmed, codex_create_quota_not_submitted, not_submitted_reason,
-};
+use decide::{admitted_turn_failed, browser_send_unconfirmed, codex_create_quota_not_submitted, not_submitted_reason};
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
@@ -25,7 +32,7 @@ use std::{
     path::PathBuf,
     process::{Child, Command, Stdio},
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, RwLock,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver},
     },
@@ -87,19 +94,20 @@ struct State {
     instance: String,
 }
 pub struct AhapClient {
-    config: AhapConfig,
     instance_id: String,
     harness: String,
-    methods: HashSet<String>,
-    capabilities: Value,
+    timeout: Duration,
+    // Replaced as one unit by a runner swap; readers take a snapshot.
+    live: RwLock<Arc<Live>>,
     // The mutex protects a short checkout, never the subprocess RPC itself.
     // Waiters sleep within their own bounded queue deadline.
     state: Mutex<Option<State>>,
     available: Condvar,
-    timeout: Duration,
-    // Reads that overtake a call in flight (only for a runner that says it can answer them).
-    side: Mutex<std::sync::Arc<Side>>,
-    concurrent_reads: bool,
+    // One swap at a time; a second caller is Busy.
+    replace_gate: Mutex<()>,
+    // Set while a swap holds the checkout: overtaking reads wait for it instead.
+    swapping: AtomicBool,
+    // The owner holds this runner's writer lease: only the owner may start another one.
     owner_managed: bool,
 }
 struct StateLease<'a> {
@@ -458,18 +466,24 @@ impl AhapClient {
             })?;
         }
         state.init_pending = lazy_init && methods.contains("init");
-        Ok(Self {
+        let live = Live {
+            concurrent_reads: init.pointer("/capabilities/concurrentReads")
+                == Some(&Value::Bool(true)),
+            capabilities: Arc::new(init["capabilities"].clone()),
+            methods,
+            side,
             config: config.clone(),
+        };
+        Ok(Self {
             instance_id: config.instance_id,
             harness: config.harness,
-            methods,
-            capabilities: init["capabilities"].clone(),
+            timeout: config.timeout,
+            live: RwLock::new(Arc::new(live)),
             state: Mutex::new(Some(state)),
             available: Condvar::new(),
-            timeout: config.timeout,
-            side: Mutex::new(side),
+            replace_gate: Mutex::new(()),
+            swapping: AtomicBool::new(false),
             owner_managed,
-            concurrent_reads: init.pointer("/capabilities/concurrentReads") == Some(&Value::Bool(true)),
         })
     }
     pub fn instance_id(&self) -> &str {
@@ -479,54 +493,13 @@ impl AhapClient {
     pub fn harness(&self) -> &str {
         &self.harness
     }
-    /// Adapter-advertised initialize capabilities, preserved without inference.
-    pub fn capabilities(&self) -> &Value {
-        &self.capabilities
+    /// Adapter-advertised initialize capabilities, preserved without inference. The snapshot is
+    /// the one of the runner in place now.
+    pub fn capabilities(&self) -> Arc<Value> {
+        self.live().capabilities.clone()
     }
     pub fn supports(&self, method: &str) -> bool {
-        self.methods.contains(method)
-    }
-    fn checkout(&self, deadline: Instant) -> Result<StateLease<'_>, AhapError> {
-        let slot = self.state.lock().map_err(|_| AhapError::Unavailable)?;
-        let (mut slot, _) = self
-            .available
-            .wait_timeout_while(
-                slot,
-                deadline.saturating_duration_since(Instant::now()),
-                |state| state.is_none(),
-            )
-            .map_err(|_| AhapError::Unavailable)?;
-        if slot.is_none() || Instant::now() >= deadline {
-            // This caller has not written anything. The in-flight caller keeps
-            // ownership of the runner and its outcome is left untouched.
-            return Err(AhapError::BeforeSend);
-        }
-        Ok(StateLease {
-            client: self,
-            state: slot.take(),
-        })
-    }
-
-    pub fn call(&self, method: &str, params: Value) -> Result<Value, AhapError> {
-        if !self.supports(method) {
-            return Err(AhapError::Unsupported);
-        }
-        if self.concurrent_reads && side::overtakes(method) && self.state.try_lock().is_ok_and(|slot| slot.is_none()) {
-            let side = self.side.lock().map_err(|_| AhapError::Unavailable)?.clone();
-            return side.read(method, params, self.timeout);
-        }
-        let started = Instant::now();
-        let budget = call_budget::CallBudget::for_method(method, self.timeout);
-        let mut lease = self.checkout(started + budget.queue_timeout()).map_err(|e| match e {
-            AhapError::BeforeSend if safe_read(method) => {
-                AhapError::Read(ReadFailure::QueueTimeout)
-            }
-            e => e,
-        })?;
-        let checked_out = Instant::now();
-        let preflight_deadline = checked_out + budget.preflight_timeout(checked_out.saturating_duration_since(started));
-        let s = lease.state.as_mut().expect("checked out AHAP state");
-        self.call_checked_out(s, method, params, preflight_deadline, &budget)
+        self.live().methods.contains(method)
     }
 }
 

@@ -26,6 +26,8 @@ use std::{borrow::Cow, collections::HashSet, sync::Arc};
 
 #[path = "owner_fleet.rs"]
 mod owner_fleet;
+#[path = "owner_multi/roster.rs"]
+pub(super) mod roster;
 #[path = "owner_multi/route_assemble.rs"]
 mod route_assemble;
 #[cfg(test)]
@@ -44,7 +46,8 @@ use route_assemble::{ambiguous_listing, self_binding_required};
 use route_decide::Branch;
 
 struct MultiOwner {
-    bindings: Arc<Vec<BoundOwner>>,
+    /// One snapshot of the owners, taken when the request arrives.
+    bindings: Arc<Vec<Arc<BoundOwner>>>,
 }
 #[path = "owner_multi/host_identity.rs"]
 mod host_identity;
@@ -123,4 +126,4 @@ use listing::*;
 use port::*;
 use routes::*;
 pub(super) use serve::serve_bindings;
-pub use serve::{build_http, serve};
+pub use serve::{LiveOwners, SwapError, build_http, serve};

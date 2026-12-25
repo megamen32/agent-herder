@@ -10,6 +10,8 @@ pub struct OpenedOwner {
     pub gate: PathBuf,
     pub generation: String,
     pub(crate) owner_host_exec: bool,
+    /// Fingerprint of the profile file as it was read (see owner_refresh::fingerprint).
+    pub fingerprint: Option<String>,
 }
 
 impl OpenedOwner {
@@ -29,7 +31,13 @@ impl OpenedOwner {
             gate,
             generation,
             owner_host_exec: false,
+            fingerprint: None,
         }
+    }
+
+    pub(super) fn with_fingerprint(mut self, fingerprint: Option<String>) -> Self {
+        self.fingerprint = fingerprint;
+        self
     }
 
     /// The launch transport has its usual owner boundary. This grants no

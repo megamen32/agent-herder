@@ -530,7 +530,7 @@ fn two_runners_that_close_stdin_before_a_mutation_are_not_restarted_forever() {
 fn owner_managed_runner_requires_a_fresh_owner_claim() {
     let script = format!("{SCRIPT} if m=='init': sys.exit(0)\n");
     let (f, initial) = fixture(&script, Duration::from_secs(2));
-    let config = initial.config.clone();
+    let config = initial.live().config.clone();
     drop(initial);
     fs::write(f.0.join("trace"), "").unwrap();
     let held = fs::File::create(f.0.join("owner-lock")).unwrap();
@@ -555,6 +555,7 @@ fn replacement_capability_change_reports_reason_and_never_writes() {
     assert!(matches!(result, Err(AhapError::NotSubmitted(ref reason)) if reason.contains("capabilities")), "{result:?}");
     assert_eq!(fs::read_to_string(f.0.join("trace")).unwrap(), "initialize\ninit\ninitialize\ninit\n");
 }
+
 #[path = "ahap/tests/create_queue.rs"]
 mod create_queue;
 

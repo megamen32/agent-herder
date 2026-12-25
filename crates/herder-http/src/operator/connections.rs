@@ -8,9 +8,10 @@ use axum::{
     http::StatusCode,
     routing::{get, post},
 };
-use herder::{application::scoped_stop::mcp_task_server::ScopedTaskServer, mcp::catalog};
+use herder::mcp::catalog;
+use herder_http::primary::Primary;
 use serde_json::{Value, json};
-use std::{path::PathBuf, sync::Arc};
+use std::path::PathBuf;
 
 type Error = (StatusCode, Json<Value>);
 fn error(status: StatusCode, code: &str) -> Error {
@@ -46,7 +47,7 @@ fn require_local(
 #[derive(Clone)]
 struct Owner {
     host: String,
-    server: Arc<ScopedTaskServer>,
+    server: Primary,
     runtime: PathBuf,
 }
 impl Owner {
@@ -106,7 +107,7 @@ async fn projects(
     }).collect();
     Ok(Json(json!({"projects":projects,"complete":v["complete"]})))
 }
-pub fn routes(home: PathBuf, host: String, server: Arc<ScopedTaskServer>) -> Router {
+pub fn routes(home: PathBuf, host: String, server: Primary) -> Router {
     Router::new()
         .route("/api/harness-runtime", get(runtime::get).put(runtime::set))
         .route("/api/adapters", get(adapters))

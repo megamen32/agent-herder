@@ -57,6 +57,75 @@ but the protocol is general: any language can implement it.
 5. Reply to `shutdown({})` with null, release listeners and exit. Also handle
    EOF/termination: clients may close without a graceful shutdown RPC.
 
+### Replacing a runner
+
+A runner process can be replaced without restarting herder. The new process
+gets the same config with only the executable and args changed, and must
+answer `initialize` within 7 s (or the config timeout, if shorter). Then:
+
+1. The new runner must keep every method the old one advertised, and the
+   values herder reads once per owner must not change: `deliveryModes`,
+   `nativeProtocol`, `nativeStartAdmission`, `nativeAutomaticContinuation`,
+   `browserFeatures.guardedRecovery`. Other capabilities may be added or
+   changed. A mismatch keeps the old runner and reports the method or key.
+2. The swap waits up to the caller's patience for a call in flight, which
+   finishes on the old runner. Reads that may overtake a call wait during the
+   swap; reads already on the old side get 5 s to finish.
+3. The old runner is retired before the new one gets any other call: stdin is
+   closed (EOF), it has 10 s to exit, then its own process group is killed.
+4. If the old runner had completed `init`, the new one runs `init` now. If that
+   fails, the new runner is killed and the old config is started again.
+   Otherwise `init` stays pending on the new runner, as with lazy init.
+
+A runner that cannot be retired leaves the old state marked for restart: the
+next read starts the old config again. Mutations are refused until then.
+
+## Updating an adapter without restarting herder
+
+`herder-http --owner-profile-list PATH` (optional, once) watches a list file:
+`{"version":1,"profiles":["/abs/profile-a.json", ...]}`. Every 3 seconds herder
+stats the list and the listed profiles and reads them again only when one
+changed. Each listed profile passes the checks of a `--trusted-owner-profile`
+file (owner uid, no group or other bits, no symlink, safe parents, at most
+64 KiB). A listed profile replaces the argument profile of the same instance;
+other listed profiles are added. A broken list or profile is logged and the
+rest keeps running.
+
+A change applies in place when only `owner.executable` or `owner.ahap_script`
+differs from the running profile (the fingerprint of the rest of the profile
+must match):
+
+- The runner is replaced with `replace_runner` (see above). A call in flight
+  finishes on the old runner; the swap waits up to 600 seconds.
+- A seat that is down (its runner failed at start, or later) is rebuilt from
+  its profile. The new owner is seated only when its adapter is available.
+- A new instance is added when it needs no production claim.
+
+These still need a restart. The owner keeps serving; the status says
+`needs_restart` with a reason: a changed profile setting, a runner that holds
+a writer lease, a runner that cannot be replaced, an instance removed from the
+list, and an instance that needs a production claim (native Codex or OpenCode
+URL binding).
+
+The status file `<list>.status.json` is written atomically (mode 0600) after
+each change and lists every seat:
+
+```json
+{"version":1,"instances":[{"instance":"a","executable":"/r/v2","runner":"swappable","state":"current","at_ms":1798176146447}]}
+```
+
+States: `current`, `updating`, `waiting` (the runner was busy; retried),
+`failed` (with a `reason`; retried after 30 s, 60 s, 120 s, at most 300 s, and
+a changed list resets the wait), `needs_restart` (with a `reason`). A new runner
+that was rolled back is not tried again by time alone, because each try stops the
+working runner: it stays `failed` until the list or a listed profile changes.
+`runner` says what a list change can do: `swappable`, `leased` (writer lease, needs
+a restart) or `none`. A listed profile that could not be read appears in `unread`
+(`{"profile":path,"reason":...}`) and is read again by itself.
+`deploy/fleet/adapter_refresh.py` updates, adds and rolls back adapters through this
+file. The rows
+of `discover_instances` for AHAP owners carry `"runner":{"executable":...}`.
+
 ## Version and capabilities
 
 `initialize` is the first and only handshake per connection. Require

@@ -16,6 +16,11 @@ use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 impl ScopedTaskServer {
+    /// Cheap identity: true when both servers were built from the same owner application.
+    pub fn same_as(&self, other: &Self) -> bool {
+        self.inner.same_application(&other.inner)
+    }
+
     /// Same per-instance read grant as the multi-owner MCP router.
     pub fn knows_session(
         &self,

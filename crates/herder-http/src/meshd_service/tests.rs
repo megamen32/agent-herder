@@ -14,7 +14,8 @@ async fn address_selects_one_owner_or_the_actual_primary() {
         call: Arc::new(move |_, _| Box::pin(async move { Ok(json!(id)) })),
     });
     let primary = owners[1].call.clone();
-    let send = compose(owners.into(), primary);
+    let owners: Arc<Vec<Owner>> = Arc::new(owners.into());
+    let send = compose(move || owners.clone(), primary);
     for (args, expected) in [
         (json!({"instance_ref":"three"}), "three"),
         (json!({"session_ref":"one"}), "one"),
@@ -52,7 +53,13 @@ async fn socket_call(owners: Vec<Owner>, tool: &str, args: Value) -> Value {
     let task = tokio::spawn(service::serve(
         listener,
         Default::default(),
-        compose(owners, primary),
+        compose(
+            {
+                let owners = Arc::new(owners);
+                move || owners.clone()
+            },
+            primary,
+        ),
     ));
     let mut socket = UnixStream::connect(path).await.unwrap();
     let request =

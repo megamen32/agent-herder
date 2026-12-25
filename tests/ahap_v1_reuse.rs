@@ -130,7 +130,7 @@ fn read_only_all_harnesses_preserve_wire_and_advertised_methods() {
         let capabilities = json!({"methods":["listSessions","listProjects","getRawTranscript"],
             "deliveryModes":[],"controlCapabilities":{"steer":false},"vendor":{"exact":true}});
         let (f, port, address) = fixture(harness, json!({"capabilities":capabilities}));
-        assert_eq!(port.capabilities(), &capabilities);
+        assert_eq!(&*port.capabilities(), &capabilities);
         assert_eq!(
             port.list_sessions(json!({"limit":7})).unwrap()["exhaustive"],
             false

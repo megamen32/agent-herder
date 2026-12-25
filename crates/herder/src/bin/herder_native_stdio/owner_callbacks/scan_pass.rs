@@ -108,7 +108,7 @@ struct ObservedOwner {
 
 /// Thin I/O boundary: collect receipts, registration, index and backoff
 /// observations. The entire queue/cycle/eligibility decision is below.
-fn observe_scan(bindings: &[BoundOwner], at: u64, kind: ScanKind<'_>, queued: &HashSet<RegistrationKey>) -> Vec<ObservedOwner> {
+fn observe_scan(bindings: &[std::sync::Arc<BoundOwner>], at: u64, kind: ScanKind<'_>, queued: &HashSet<RegistrationKey>) -> Vec<ObservedOwner> {
     bindings.iter().enumerate().filter(|(_,b)| b.adapter_available)
         .filter_map(|(index,b)| {
             let children=tracked_children_at(b,at).ok()?;
@@ -143,7 +143,7 @@ fn observe_scan(bindings: &[BoundOwner], at: u64, kind: ScanKind<'_>, queued: &H
 }
 
 #[cfg(test)]
-fn plan_scan(bindings:&[BoundOwner],state:&mut ScanState,kind:ScanKind<'_>) -> ScanPlan {
+fn plan_scan(bindings:&[std::sync::Arc<BoundOwner>],state:&mut ScanState,kind:ScanKind<'_>) -> ScanPlan {
     if stopping::requested() { return ScanPlan::default(); }
     let at=now();
     let queued=state.pending.iter().cloned().collect();
@@ -170,7 +170,7 @@ fn plan_shared_with(
     state.lock().map(|mut state|plan_observed(observed,&mut state,kind,at)).unwrap_or_default()
 }
 
-pub(super) fn plan_scan_shared(bindings:&[BoundOwner],state:&std::sync::Mutex<ScanState>,kind:ScanKind<'_>)->ScanPlan {
+pub(super) fn plan_scan_shared(bindings:&[std::sync::Arc<BoundOwner>],state:&std::sync::Mutex<ScanState>,kind:ScanKind<'_>)->ScanPlan {
     let at=now();
     plan_shared_with(state,kind,at,|queued|observe_scan(bindings,at,kind,queued),stopping::requested)
 }
@@ -389,7 +389,7 @@ impl Drop for Permit {
 /// Observations run independently of the next scheduler pass, one in flight
 /// per owner and at most PASS_BUDGET started in any pass.
 pub(super) fn dispatch_plan(
-    bindings: std::sync::Arc<Vec<BoundOwner>>,
+    bindings: std::sync::Arc<Vec<std::sync::Arc<BoundOwner>>>,
     state: std::sync::Arc<std::sync::Mutex<ScanState>>,
     plan: ScanPlan,
 ) {
@@ -412,7 +412,7 @@ pub(super) fn dispatch_plan(
 // The outer regression uses the exact planner and worker, synchronously to
 // deterministically observe first-pass admission and the fake delivery sink.
 #[cfg(test)]
-pub(super) fn scan(bindings:&[BoundOwner], seen:&mut HashMap<RegistrationKey,CallbackStamp>,
+pub(super) fn scan(bindings:&[std::sync::Arc<BoundOwner>], seen:&mut HashMap<RegistrationKey,CallbackStamp>,
     pending:&mut VecDeque<RegistrationKey>, kind:ScanKind<'_>) -> (usize,usize) {
     let mut state = ScanState {seen:std::mem::take(seen),pending:std::mem::take(pending),..Default::default()};
     let plan = plan_scan(bindings,&mut state,kind);
