@@ -74,14 +74,15 @@ pub fn is_answered(channel: &Channel, seq: u64) -> bool {
 
 /// The questions a cheap model may try before `letters` wake their addressee:
 /// all that cannot wait are plain questions, and none asks again after such an
-/// answer.
+/// answer. A question to several members asks each of them, so one answer for
+/// all would not do.
 pub fn askable(channel: &Channel, letters: &[&Post], can_wait: impl Fn(&Post) -> bool) -> Vec<u64> {
     let again = |post: &Post| {
         let answers = |known: &&Post| Some(known.seq) == post.reply_to;
         channel.posts.iter().find(answers).is_some_and(|known| known.via.as_deref() == Some(VIA))
     };
     let urgent: Vec<&&Post> = letters.iter().filter(|post| !can_wait(post)).collect();
-    let plain = urgent.iter().all(|post| post.tag == Some(Tag::Question) && !again(post));
+    let plain = urgent.iter().all(|post| post.tag == Some(Tag::Question) && post.to.len() <= 1 && !again(post));
     if plain { urgent.iter().map(|post| post.seq).collect() } else { Vec::new() }
 }
 
@@ -127,6 +128,23 @@ Project notes:\n{}\n\nEarlier letters of the two:\n{}\n\nThe question, #{} from 
 pub fn answer(printed: &str) -> Option<&str> {
     let text = printed.trim().strip_prefix(MARK)?.trim();
     (!text.is_empty() && text.len() <= ANSWER_BYTES).then_some(text)
+}
+
+/// What to do with a question after the program ran.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Next<'a> {
+    Send(&'a str),
+    /// Its addressee is woken, who then sees all the letters, so the questions
+    /// left are not tried. Holds the reason for the log.
+    Wake(&'a str),
+}
+
+pub fn next<'a>(printed: Result<&'a str, &'a str>) -> Next<'a> {
+    match printed.map(answer) {
+        Ok(Some(text)) => Next::Send(text),
+        Ok(None) => Next::Wake("passed"),
+        Err(reason) => Next::Wake(reason),
+    }
 }
 
 /// Writes the answer, which wakes whoever asked.
@@ -198,6 +216,19 @@ mod tests {
         assert_eq!(with(r#"{"from":"c","text":"x","to":["b"],"tag":"report","at":"1970-01-01T00:00:03Z"}"#), [1]);
         assert_eq!(with(r#"{"from":"c","text":"x","to":["b"],"tag":"important"}"#), [0u64; 0], "it wakes b anyway");
         assert_eq!(with(r#"{"from":"c","text":"x","to":["b"]}"#), [0u64; 0]);
+    }
+
+    #[test]
+    fn a_question_to_several_wakes_each_of_them() {
+        let both = TOPIC.replace(r#""to":["b"]"#, r#""to":["b","c"]"#);
+        assert_eq!(wake(&both).asks, [0u64; 0]);
+    }
+
+    #[test]
+    fn only_a_sure_answer_keeps_the_addressee_asleep() {
+        assert_eq!(next(Ok("ANSWER: 1")), Next::Send("1"));
+        assert_eq!(next(Ok("PASS")), Next::Wake("passed"));
+        assert_eq!(next(Err("no answer in time")), Next::Wake("no answer in time"));
     }
 
     #[test]

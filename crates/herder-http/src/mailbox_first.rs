@@ -3,7 +3,7 @@
 
 use herder::application::coordination::{
     channel_store::ChannelStore,
-    first_answer::{self, FirstAnswer, answer, open_questions, prompt, send},
+    first_answer::{self, FirstAnswer, Next, next, open_questions, prompt, send},
     mailbox::Context,
     mailbox_wake::TopicWake,
 };
@@ -22,19 +22,19 @@ pub async fn answered(store: ChannelStore, due: TopicWake) -> bool {
     }
 }
 
-/// One pass is enough to wake the addressee, who then sees all the letters.
+/// Tries the questions of a wake one by one, as `next` decides.
 pub async fn try_all(store: &ChannelStore, due: &TopicWake, first: &FirstAnswer) -> bool {
     let member = due.wake.member.as_str();
     let Some(folder) = first.folder(&due.topic) else { return false };
     let Some(Ok(channel)) = store.topic_path(&due.topic).map(|path| store.read(&path)) else { return false };
     for question in open_questions(&channel, &due.wake) {
         let printed = run(first, folder, prompt(&channel, &due.topic, member, question)).await;
-        let sent = match printed.as_deref().map(answer) {
-            Ok(Some(text)) => Context::now("first".into())
+        let printed = printed.map_err(|error| error.to_string());
+        let sent = match next(printed.as_deref().map_err(String::as_str)) {
+            Next::Send(text) => Context::now("first".into())
                 .and_then(|ctx| send(store, &due.topic, first, (member, question), text, &ctx))
                 .map_err(|error| error.to_string()),
-            Ok(None) => Err("passed".into()),
-            Err(error) => Err(error.to_string()),
+            Next::Wake(reason) => Err(reason.to_owned()),
         };
         let result = sent.as_ref().err().map_or("answered", String::as_str);
         herder::qlog!("mailbox first answer topic={} letter={} by={}: {result}", due.topic, question.seq, first.name);
@@ -45,7 +45,15 @@ pub async fn try_all(store: &ChannelStore, due: &TopicWake, first: &FirstAnswer)
     true
 }
 
+/// The time runs from the start of the wait for a turn, so that a burst of
+/// questions wakes nobody late.
 async fn run(first: &FirstAnswer, folder: &Path, prompt: String) -> std::io::Result<String> {
+    let limit = Duration::from_secs(first.timeout_seconds);
+    let late = |_| std::io::Error::other("no answer in time");
+    tokio::time::timeout(limit, run_in_turn(first, folder, prompt)).await.map_err(late)?
+}
+
+async fn run_in_turn(first: &FirstAnswer, folder: &Path, prompt: String) -> std::io::Result<String> {
     let _turn = RUNS.acquire().await.map_err(std::io::Error::other)?;
     let mut child = Command::new(&first.command[0])
         .args(&first.command[1..])
@@ -57,15 +65,10 @@ async fn run(first: &FirstAnswer, folder: &Path, prompt: String) -> std::io::Res
         .kill_on_drop(true)
         .spawn()?;
     let mut stdin = child.stdin.take().ok_or_else(|| std::io::Error::other("no stdin"))?;
-    let work = async move {
-        // A program that does not read its input may still answer.
-        let _ = stdin.write_all(prompt.as_bytes()).await;
-        drop(stdin);
-        child.wait_with_output().await
-    };
-    let done = tokio::time::timeout(Duration::from_secs(first.timeout_seconds), work)
-        .await
-        .map_err(|_| std::io::Error::other("no answer in time"))??;
+    // A program that does not read its input may still answer.
+    let _ = stdin.write_all(prompt.as_bytes()).await;
+    drop(stdin);
+    let done = child.wait_with_output().await?;
     if !done.status.success() {
         return Err(std::io::Error::other(format!("ended with {}", done.status)));
     }

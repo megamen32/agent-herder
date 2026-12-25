@@ -84,3 +84,16 @@ async fn without_a_sure_answer_the_chat_is_woken_at_once() {
         assert_eq!(sent[0].0, "session:cold", "{script}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_burst_of_questions_wakes_nobody_late() {
+    let mails: Vec<Mail> = (0..6).map(|_| Mail::new()).collect();
+    let started = std::time::Instant::now();
+    let rounds = mails.iter().map(|mail| {
+        mail.call("mailbox_post", json!({"topic":"t","me":"asker","text":"q?","to":["cold"],"tag":"question"}));
+        mail.round("exec sleep 30", 2)
+    });
+    let sent = futures_util::future::join_all(rounds).await;
+    assert!(sent.iter().all(|sent| sent.len() == 1 && sent[0].0 == "session:cold"), "{sent:?}");
+    assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+}
