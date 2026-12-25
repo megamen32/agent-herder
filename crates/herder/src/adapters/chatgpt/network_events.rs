@@ -13,7 +13,14 @@ pub fn normalize(text: &str) -> String {
 /// `)`, `<`, `>`, `_`, `~`) separate words, whitespace splits (live 25.12: a URL became `[url](url)` and every `*` and `` ` ``
 /// got a backslash, so the page's text never equalled ours).
 fn soft_tokens(text: &str) -> Vec<String> {
-    let plain: String = text.chars().map(|c| if "\\*`[]()<>_~".contains(c) { ' ' } else { c }).collect();
+    // A backslash before a punctuation character is the editor's escape (`\&`, `\-`, `\>`): it is no part of the word.
+    let mut unescaped = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' && chars.peek().is_some_and(|next| next.is_ascii_punctuation()) { continue; }
+        unescaped.push(c);
+    }
+    let plain: String = unescaped.chars().map(|c| if "\\*`[]()<>_~".contains(c) { ' ' } else { c }).collect();
     plain.split_whitespace().map(str::to_owned).collect()
 }
 
@@ -55,6 +62,16 @@ mod same_text_tests {
         let ours = "Итог.\n\n**Коммит:** `cc74937c…`\n\n**PR:** [#1105 — Rejected ZCode adapter updates](https://github.com/megamen32/agent-herder/pull/1105)\n\nЗапущено ожидание CI";
         let theirs = "Итог.\n\n\\*\\*Коммит:\\*\\* \\`cc74937c…\\`\n\n\\*\\*PR:\\*\\* [#1105 — Rejected ZCode adapter updates]\\([https://github.com/megamen32/agent-herder/pull/1105)\n\nЗапущено](https://github.com/megamen32/agent-herder/pull/1105\\)\n\nЗапущено) ожидание CI";
         assert!(same_text(ours, theirs) && same_text(theirs, ours));
+    }
+
+    /// 25.12 05:00 live on pro100: the receipt looped 30 times on a prompt the page named a second after the click, because
+    /// `x=1\&y=2` (escaped `&`) was not `x=1&y=2`.
+    #[test]
+    fn the_editor_escapes_of_the_live_paste_check_are_the_same_text() {
+        let ours = "Проверка вставки. Ссылка: https://example.com/a_b_c?x=1&y=2 и код `x = 1` и *звёздочки* и **жирный**\n- пункт один\n- пункт два\n\n> цитата\n«кавычки» и \"прямые\" и (скобка после ссылки https://example.org/path), конец.\nОтветь одним словом: ГОТОВ";
+        let theirs = "Проверка вставки. Ссылка: [https://example.com/a_b_c?x=1&y=2](https://example.com/a_b_c?x=1\\&y=2) и код \\`x = 1\\` и \\*звёздочки\\* и \\*\\*жирный\\*\\*\n\\- пункт один\n\\- пункт два\n\n\\> цитата\n«кавычки» и \"прямые\" и (скобка после ссылки [https://example.org/path](https://example.org/path)), конец.\nОтветь одним словом: ГОТОВ";
+        assert!(same_text(ours, theirs) && same_text(theirs, ours));
+        assert!(!same_text(ours, &theirs.replace("пункт два", "пункт три")));
     }
 
     #[test]
@@ -148,20 +165,35 @@ pub fn chat_of_click(events: &[Event], clicked_ms: u64, boundary: &[String]) -> 
     }
 }
 
-/// The newest prompt of `chat` the page named whole: the id it gave the message and its text (parts joined). A prompt of which
-/// a part is missing is not whole yet.
-pub fn prompt_said(events: &[Event], chat: &str) -> Option<(String, String)> {
-    let last = events.iter().rev().find_map(|event| match event {
-        Event::Prompt { chat: c, message, parts, .. } if c == chat => Some((message.as_str(), *parts)),
-        _ => None,
-    })?;
-    let mut parts: Vec<(u64, &str)> = events.iter().filter_map(|event| match event {
-        Event::Prompt { chat: c, message, part, text, .. } if c == chat && message == last.0 => Some((*part, text.as_str())),
-        _ => None,
-    }).collect();
-    parts.sort_by_key(|(part, _)| *part);
-    parts.dedup_by_key(|(part, _)| *part);
-    (parts.len() as u64 == last.1).then(|| (last.0.to_owned(), parts.iter().map(|(_, text)| *text).collect()))
+/// The prompts of `chat` the page named whole, oldest first: the id it gave each message and its text (parts joined). A prompt
+/// of which a part is missing is not whole yet.
+pub fn prompts_of(events: &[Event], chat: &str) -> Vec<(String, String)> {
+    let mut order: Vec<(&str, u64)> = Vec::new();
+    for event in events {
+        if let Event::Prompt { chat: c, message, parts, .. } = event && c == chat && !order.iter().any(|(m, _)| m == message) {
+            order.push((message, *parts));
+        }
+    }
+    order.into_iter().filter_map(|(message, parts)| {
+        let mut found: Vec<(u64, &str)> = events.iter().filter_map(|event| match event {
+            Event::Prompt { chat: c, message: m, part, text, .. } if c == chat && m == message => Some((*part, text.as_str())),
+            _ => None,
+        }).collect();
+        found.sort_by_key(|(part, _)| *part);
+        found.dedup_by_key(|(part, _)| *part);
+        (found.len() as u64 == parts).then(|| (message.to_owned(), found.iter().map(|(_, text)| *text).collect()))
+    }).collect()
+}
+
+/// The prompt of `chat` that is ours: with one whole prompt in the chat since the click, that one, whatever the editor made of
+/// the text (the text is a warning then, the second value says whether it differs); with several, the one whose text is ours.
+pub fn ours_among(events: &[Event], chat: &str, text: &str) -> Option<(String, bool)> {
+    let prompts = prompts_of(events, chat);
+    match prompts.as_slice() {
+        [] => None,
+        [(message, said)] => Some((message.clone(), !same_text(said, text))),
+        many => many.iter().find(|(_, said)| same_text(said, text)).map(|(message, _)| (message.clone(), false)),
+    }
 }
 
 /// Whether the turn of `chat` has ended, and whether the page was sure (`uncertain` means no signal
