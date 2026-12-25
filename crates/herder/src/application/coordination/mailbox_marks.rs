@@ -36,6 +36,11 @@ fn split(me: &str) -> (&str, Option<&str>) {
     }
 }
 
+/// The plain id in what a notice told its reader to call itself.
+pub fn without_code(me: &str) -> &str {
+    split(me).0
+}
+
 fn session_of(callers: &str, mark: &str) -> Option<String> {
     let known = callers.lines().rev().filter_map(|line| serde_json::from_str::<Known>(line).ok());
     known.into_iter().find(|known| known.mark == mark).map(|known| known.session)

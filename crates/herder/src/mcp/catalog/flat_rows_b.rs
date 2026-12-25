@@ -152,7 +152,7 @@ pub(super) const FLAT_ROWS_B: &[Flat] = &[
         name: "resource_acquire",
         tool: "resource",
         action: Some("acquire"),
-        description: "Say that you are using a shared resource (herder-restart, bezbrowser-restart, chrome-maha, a phone) until ttl seconds from now; put the reason in info.purpose. The mailbox topic agents is told for you. If someone else holds it you are queued and the answer names them, until when and why: a warning, never a ban.",
+        description: "Say that you are using a shared resource (herder-restart, bezbrowser-restart, chrome-maha, a phone) until ttl seconds from now; put the reason in info.purpose. The mailbox topic agents is told for you. If someone else holds it you are queued and the answer names them, until when and why: a warning, never a ban. Queued: switch to other work, herder writes into your session when your turn comes; do not poll.",
         read_only: false,
     },
     Flat {
