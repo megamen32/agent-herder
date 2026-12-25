@@ -219,7 +219,7 @@ fn autopilot_sequential_one_read_per_tick_visits_every_chat_stalest_first() {
         tick_at(&store, &bridge, tick * 60_000);
         per_tick.push(bridge.reads()[before..].iter().map(|(_, chat)| chat.clone()).collect::<Vec<_>>());
     }
-    let expected: Vec<Vec<String>> = ["a", "b", "c", "d", "e", "f", "a"].iter().map(|chat| vec![(*chat).to_owned()]).collect();
+    let expected: Vec<Vec<String>> = ["f", "e", "d", "c", "b", "a", "f"].iter().map(|chat| vec![(*chat).to_owned()]).collect();
     assert_eq!(per_tick, expected, "one chat per tick, stalest first, round-robin");
     assert_eq!(bridge.overlaps(), 0, "no two reads overlap");
 }
@@ -265,7 +265,7 @@ fn autopilot_sequential_a_tick_that_waited_for_the_turn_stamps_its_read_at_the_c
     let store = Arc::new(Store::default());
     let turn = Arc::new(tokio::sync::Mutex::new(()));
     let bridge = Turns::new(Reply::Refused);
-    // The first sweep reads "a" at 0 s and holds the turn inside that read.
+    // The first sweep reads "f" at 0 s and holds the turn inside that read.
     bridge.set(0);
     let (first, release) = held_sweep(&store, &turn, &bridge);
     // The second sweep is called at 100 s and waits for the turn. The clock reaches the end of the
@@ -281,8 +281,8 @@ fn autopilot_sequential_a_tick_that_waited_for_the_turn_stamps_its_read_at_the_c
     });
     assert!(matches!(first.join().unwrap(), Outcome::Swept(_)));
     assert!(matches!(second.unwrap(), Outcome::Swept(_)));
-    assert_eq!(bridge.reads(), vec![(0, "a".to_owned()), (READ_GAP_MS + 5_000, "b".to_owned())], "the second sweep reads b when its read starts");
-    // One second short of the account gap after b's read started: no third read.
+    assert_eq!(bridge.reads(), vec![(0, "f".to_owned()), (READ_GAP_MS + 5_000, "e".to_owned())], "the second sweep reads e when its read starts");
+    // One second short of the account gap after e's read started: no third read.
     let Outcome::Swept(_) = tick_at(&store, &bridge, 2 * READ_GAP_MS + 4_000) else { panic!("the third sweep runs") };
     assert_eq!(bridge.reads().len(), 2, "no read starts inside {READ_GAP_MS} ms of the previous read's start");
 }
@@ -297,21 +297,21 @@ fn autopilot_sequential_first_tick_after_a_pause_reads_exactly_one_chat() {
     let bridge = Turns::new(Reply::Refused);
     tick_at(&store, &bridge, 300_000);
     assert_eq!(bridge.reads().len(), 1, "the pause has ended: one chat, not six");
-    assert_eq!(bridge.reads()[0].1, "a", "the stalest chat (all never read: the first by id)");
+    assert_eq!(bridge.reads()[0].1, "f", "the stalest chat (all never read: the highest id)");
 }
 
 #[test]
 fn autopilot_sequential_a_dead_tab_is_penalised_and_the_next_chat_is_read_in_the_same_tick() {
     let store = Store::default();
-    let bridge = Turns::new(Reply::Dead { chat: "a" });
+    let bridge = Turns::new(Reply::Dead { chat: "f" });
     let Outcome::Swept(_) = tick_at(&store, &bridge, 0) else { panic!("the sweep runs") };
     let claimed: Vec<String> = bridge.reads().into_iter().map(|(_, chat)| chat).collect();
-    assert_eq!(claimed, chats(&["a", "b"]), "the dead chat is tried, then the next chat is read in the same tick");
-    // The failed "a" holds neither the read gap nor its chat slot beyond its penalty: the first minute's pause.
+    assert_eq!(claimed, chats(&["f", "e"]), "the dead chat is tried, then the next chat is read in the same tick");
+    // The failed "f" holds neither the read gap nor its chat slot beyond its penalty: the first minute's pause.
     let Outcome::Swept(_) = tick_at(&store, &bridge, BASE_MS) else { panic!("the sweep runs") };
-    // "b" was refused while the dead tab paused the account: it was not processed, so it is not stamped
-    // as read and is the stalest chat again. The dead chat "a" keeps its penalty and waits at the end.
-    assert_eq!(bridge.reads()[2].1, "b", "the unprocessed chat is not stamped, so it is read again before the others");
+    // "e" was refused while the dead tab paused the account: it was not processed, so it is not stamped
+    // as read and is the stalest chat again. The dead chat "f" keeps its penalty and waits at the end.
+    assert_eq!(bridge.reads()[2].1, "e", "the unprocessed chat is not stamped, so it is read again before the others");
     assert_eq!(bridge.overlaps(), 0);
 }
 
@@ -321,7 +321,7 @@ fn autopilot_sequential_a_rate_limited_read_ends_the_sweep_and_leaves_the_rest_w
     let bridge = Turns::new(Reply::RateLimited { retry_after_ms: 240_000 });
     let Outcome::Swept(sweep) = tick_at(&store, &bridge, 0) else { panic!("the sweep runs") };
     assert_eq!(bridge.reads().len(), 1, "no chat after the rate-limited read");
-    assert_eq!(sweep.waiting, chats(&["b", "c", "d", "e", "f"]));
+    assert_eq!(sweep.waiting, chats(&["a", "b", "c", "d", "e"]));
     assert!(sweep.backoff.until_ms >= 240_000, "the pause follows the retry: {:?}", sweep.backoff);
     assert_eq!(bridge.overlaps(), 0);
 }
