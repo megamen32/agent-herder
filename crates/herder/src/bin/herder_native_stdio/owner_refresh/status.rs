@@ -1,5 +1,5 @@
 //! Pure: the status document `<list>.status.json` describes every seat of the process.
-use super::reload::Unread;
+use super::{plan::Runner, reload::Unread};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
@@ -28,6 +28,8 @@ impl State {
 pub struct Row {
     pub instance: String,
     pub executable: String,
+    /// What can be done to the runner without a restart. None for an owner that is not up yet.
+    pub runner: Option<Runner>,
     pub state: State,
     pub reason: Option<String>,
     pub at_ms: u64,
@@ -45,6 +47,9 @@ pub fn document(rows: &[Row], unread: &[(PathBuf, Unread)]) -> Value {
                 "state": row.state.as_str(),
                 "at_ms": row.at_ms,
             });
+            if let Some(runner) = row.runner {
+                value["runner"] = json!(runner.as_str());
+            }
             if let Some(reason) = &row.reason {
                 value["reason"] = json!(reason);
             }
@@ -69,6 +74,7 @@ mod tests {
         Row {
             instance: "a".into(),
             executable: "/r/v2".into(),
+            runner: reason.map(|_| Runner::Swappable),
             state,
             reason: reason.map(str::to_owned),
             at_ms: 7,
@@ -93,7 +99,7 @@ mod tests {
     fn document_shape_and_reason() {
         let cases = vec![
             ("no reason", vec![row(State::Current, None)], json!({"version":1,"instances":[{"instance":"a","executable":"/r/v2","state":"current","at_ms":7}]})),
-            ("with reason", vec![row(State::Failed, Some("boom"))], json!({"version":1,"instances":[{"instance":"a","executable":"/r/v2","state":"failed","reason":"boom","at_ms":7}]})),
+            ("with reason", vec![row(State::Failed, Some("boom"))], json!({"version":1,"instances":[{"instance":"a","executable":"/r/v2","runner":"swappable","state":"failed","reason":"boom","at_ms":7}]})),
             ("empty", vec![], json!({"version":1,"instances":[]})),
         ];
         for (name, rows, want) in cases {

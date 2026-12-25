@@ -17,6 +17,17 @@ pub enum Runner {
     None,
 }
 
+impl Runner {
+    /// The name the status document gives to outside tools.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Swappable => "swappable",
+            Self::Leased => "leased",
+            Self::None => "none",
+        }
+    }
+}
+
 /// One running owner, as the planner sees it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Seat {

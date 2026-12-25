@@ -111,12 +111,19 @@ The status file `<list>.status.json` is written atomically (mode 0600) after
 each change and lists every seat:
 
 ```json
-{"version":1,"instances":[{"instance":"a","executable":"/r/v2","state":"current","at_ms":1798176146447}]}
+{"version":1,"instances":[{"instance":"a","executable":"/r/v2","runner":"swappable","state":"current","at_ms":1798176146447}]}
 ```
 
 States: `current`, `updating`, `waiting` (the runner was busy; retried),
 `failed` (with a `reason`; retried after 30 s, 60 s, 120 s, at most 300 s, and
-a changed list resets the wait), `needs_restart` (with a `reason`). The rows
+a changed list resets the wait), `needs_restart` (with a `reason`). A new runner
+that was rolled back is not tried again by time alone, because each try stops the
+working runner: it stays `failed` until the list or a listed profile changes.
+`runner` says what a list change can do: `swappable`, `leased` (writer lease, needs
+a restart) or `none`. A listed profile that could not be read appears in `unread`
+(`{"profile":path,"reason":...}`) and is read again by itself.
+`deploy/fleet/adapter_refresh.py` updates, adds and rolls back adapters through this
+file. The rows
 of `discover_instances` for AHAP owners carry `"runner":{"executable":...}`.
 
 ## Version and capabilities

@@ -329,6 +329,7 @@ fn status_table(
         table.rows.push(Row {
             instance: instance.clone(),
             executable: executable_of(seats, effective, instance),
+            runner: seat.map(|seat| seat.runner),
             state,
             reason,
             at_ms: at,
