@@ -518,3 +518,7 @@ mod tests {
         assert!(matches!(RoomHistory::start(room,&bad_first,20),Err(HistoryError::ForeignRoom)));
     }
 }
+
+#[cfg(test)]
+#[path = "history_before_tests.rs"]
+mod before_tests;

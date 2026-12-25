@@ -41,3 +41,34 @@ test("a list the site refused the page is a refusal, not an empty list", async (
   assert.deepEqual((await page(Response.json({ data: [DOT_TASK] }))).tasks.map(task => task.id), [DOT_TOPIC]);
   assert.equal(open, false, "the panel is closed again");
 });
+
+test("Dot history uses the observed before query and preserves only validation evidence", async () => {
+  const rust = await readFile(new URL("../../crates/herder/src/adapters/chatgpt/native/dots_page.rs", import.meta.url), "utf8");
+  const operation = new Function("return " + rust.slice(rust.indexOf('r#"') + 3, rust.lastIndexOf('"#')))();
+  const anchor = DOT_ROOM + "~message +/=?%&";
+  const roomPath = "/backend-api/messaging/rooms/" + DOT_ROOM + "/messages";
+  const document = {id: DOT_TBO, messaging_room_id: DOT_ROOM, owner_account_user_id: DOT_OWNER};
+  const rows = [
+    {id: DOT_ROOM+"~attachment", account_user_id: DOT_OWNER, created_at:"2026-12-20T10:00:00Z", content:{attachments:[{id:"private"}]}},
+    {id: DOT_ROOM+"~deleted", account_user_id: DOT_OWNER, deleted_at:"2026-12-20T10:01:00Z", content:{text:"must not cross CDP"}},
+  ];
+  const calls = [];
+  const get = async path => {
+    calls.push(path);
+    if (path === "/backend-api/tbo/" + DOT_TBO) return document;
+    return {items:rows,prev_cursor:null,next_cursor:null,room_id:DOT_ROOM};
+  };
+  const context = {get, sameAccount:async () => true, fail:reason=>{throw Error(reason)}};
+  const scope = "fixture-before-history";
+  const first = await operation({op:"dotRead",tbo:DOT_TBO,scope,history:true,limit:20}, context);
+  assert.deepEqual(calls, ["/backend-api/tbo/"+DOT_TBO, roomPath+"?limit=20"]);
+  assert.deepEqual(first.tbo,document);
+  assert.deepEqual(first.page.items[0].content,{attachments:[{}]});
+  assert.equal(first.page.items[1].content, undefined);
+  assert.equal(first.page.room_id,DOT_ROOM);
+  const older = await operation({op:"dotRead",tbo:DOT_TBO,scope,history:true,limit:20,before:anchor},context);
+  assert.equal(calls.at(-1),roomPath+"?before="+encodeURIComponent(anchor)+"&limit=20");
+  assert.deepEqual(older.tbo,document);
+  await assert.rejects(operation({op:"dotRead",tbo:DOT_TBO,scope:"wrong-document",history:true,limit:20}, {
+    ...context,get:async()=>({...document,id:"different"})}), /identity|invalid/);
+});
