@@ -436,7 +436,7 @@ async fn mcp_delivery_task_persists_terminal_result_and_requires_exact_read_gran
                             &control
                         )
                         .unwrap(),
-                    DurableDispatch::DefinitelyNotSent(None)
+                    DurableDispatch::DefinitelyNotSent(Some("fixture refused before write".into()))
                 );
             }
             "unknown" => {
@@ -539,6 +539,17 @@ async fn mcp_delivery_task_persists_terminal_result_and_requires_exact_read_gran
                 .unwrap(),
             task
         );
+        if outcome == "not_sent" {
+            for (raw, expected) in [("private message", None), ("browser_before_send", Some("browser_before_send"))] {
+                let diagnostic = serde_json::json!({"outcome":"rejected","native_submit":"definitely_not_sent","reason":raw});
+                let db = crate::archive_migration::migration_fixture_connection(&f);
+                db.execute("UPDATE tasks SET status='working',result_json=?1 WHERE task_id='task-i'", [diagnostic.to_string()]).unwrap();
+                drop(db);
+                let recovered = f.authority().get_delivery_task(&identity(), &read_grants, "task-i").unwrap().unwrap();
+                let wire = serde_json::to_value(recovered).unwrap();
+                assert_eq!(wire["result"]["structuredContent"]["reason"].as_str(), expected);
+            }
+        }
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }

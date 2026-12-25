@@ -419,18 +419,28 @@ fn separate_process_stop_before_claim_and_between_claim_handoff() {
             .stderr(Stdio::inherit())
             .spawn()
             .unwrap();
-        let mut stdout = BufReader::new(child.stdout.take().unwrap());
-        let expect = |stdout: &mut BufReader<std::process::ChildStdout>, expected: &str| {
-            let mut line = String::new();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in stdout.lines() {
+                if tx.send(line).is_err() { break; }
+            }
+        });
+        let expect = |child: &mut std::process::Child, expected: &str| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
             loop {
-                line.clear();
-                assert_ne!(stdout.read_line(&mut line).unwrap(), 0);
-                if line.trim() == expected {
-                    break;
+                match rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
+                    Ok(Ok(line)) if line.contains(expected) => break,
+                    Ok(Ok(_)) => continue,
+                    failure => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        panic!("missing child signal {expected}: {failure:?}");
+                    }
                 }
             }
         };
-        expect(&mut stdout, "CHILD_READY");
+        expect(&mut child, "CHILD_READY");
         if !before {
             assert!(
                 f.authority()
@@ -442,7 +452,7 @@ fn separate_process_stop_before_claim_and_between_claim_handoff() {
         writeln!(stdin, "stop").unwrap();
         stdin.flush().unwrap();
         expect(
-            &mut stdout,
+            &mut child,
             if before {
                 "CHILD_STOP:HeldBeforeHandoff"
             } else {

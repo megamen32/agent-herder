@@ -31,7 +31,7 @@ fn every_dispatch_that_blocks_a_delivery_has_a_name() {
         (DurableDispatch::Unknown, "outcome_unknown"),
         (DurableDispatch::NotClaimed, "not_claimed"),
         (DurableDispatch::DefinitelyNotSent(None), "not_sent None"),
-        (DurableDispatch::DefinitelyNotSent(Some("busy")), "not_sent Some(\"busy\")"),
+        (DurableDispatch::DefinitelyNotSent(Some("busy".into())), "not_sent Some(\"busy\")"),
     ] {
         assert_eq!(describe(&dispatch), expected);
     }
