@@ -1,8 +1,12 @@
 //! Coordination actions for an already authenticated owner transport.
 
 use herder::{
-    application::coordination::{
-        Error, Store, channel_store::ChannelStore, coordinator::Source, mailbox, notes::Actor,
+    application::{
+        coordination::{
+            Error, Store, channel_store::ChannelStore, coordinator::Source, mailbox,
+            mailbox_home, notes::Actor,
+        },
+        fleet::meshd::{MeshdClient, MeshdFailure},
     },
     auth::identity::{Caller, ConnectionIdentity},
     mcp::{
@@ -21,6 +25,31 @@ pub struct OwnerCoordination {
     channels: Option<ChannelStore>,
     local_host: String,
     project: Option<(PathBuf, Option<PathBuf>)>,
+    home: Option<MailHome>,
+}
+
+/// Mail kept by the herder at a roster key (`AGENT_HERDER_MAIL_HOME`), reached over meshd.
+struct MailHome {
+    peer: String,
+    client: Option<MeshdClient>,
+}
+
+impl MailHome {
+    /// Every mailbox call goes to the mail home; a failed one is never answered from local files.
+    /// The caller's session belongs to this machine and means nothing there, so none is named.
+    async fn call(&self, name: &str, args: Value) -> CallToolResult {
+        let answer = match &self.client {
+            Some(client) => client.call(&self.peer, name, &args).await,
+            None => Err(MeshdFailure::Unavailable),
+        };
+        match answer {
+            Ok(value) => match mailbox_home::open(value) {
+                Ok(answer) => CallToolResult::structured(answer),
+                Err(error) => CallToolResult::structured_error(error),
+            },
+            Err(cause) => CallToolResult::structured_error(mailbox_home::failure(name, cause)),
+        }
+    }
 }
 
 fn refused(code: &str) -> CallToolResult {
@@ -37,10 +66,13 @@ impl OwnerCoordination {
 
     /// Reads files, also those of other harnesses, so it runs off the server's own thread.
     async fn mailbox(&self, identity: &ConnectionIdentity, name: &str, args: Value) -> Option<CallToolResult> {
-        let channels = self.channels.clone()?;
         let Caller::Principal(principal) = identity.caller() else {
             return Some(refused("unauthorized"));
         };
+        if let Some(home) = &self.home {
+            return Some(home.call(name, args).await);
+        }
+        let channels = self.channels.clone()?;
         // Mailbox ids are self-chosen addresses, so no session binding.
         let via = format!("mcp:{}", principal.id.0);
         let session = identity.declared_session().map(str::to_owned);
@@ -165,7 +197,16 @@ pub(super) fn mount(
         .map(PathBuf::from)
         .filter(|path| path.is_absolute());
     let channels = ChannelStore::from_env();
-    if database.is_none() && channels.is_none() {
+    let home = std::env::var(mailbox_home::VARIABLE).ok();
+    let home = mailbox_home::home(home.as_deref()).unwrap_or_else(|_| {
+        herder::qlog!("{}", mailbox_home::INVALID_WARNING);
+        None
+    });
+    let home = home.map(|peer| MailHome {
+        peer,
+        client: MeshdClient::from_env(),
+    });
+    if database.is_none() && channels.is_none() && home.is_none() {
         return inner;
     }
     let mut coordinator = OwnerCoordination {
@@ -173,6 +214,7 @@ pub(super) fn mount(
         channels: None,
         local_host: host.into(),
         project: None,
+        home,
     }
     .with_channels(channels);
     if let Some(root) = std::env::var_os("AGENT_HERDER_COORDINATION_PROJECT_ROOT")
