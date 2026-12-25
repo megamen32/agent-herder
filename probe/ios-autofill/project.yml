@@ -1,0 +1,35 @@
+name: Probe
+options: { bundleIdPrefix: dev.probe, deploymentTarget: { iOS: "26.0" } }
+settings: { base: { CODE_SIGN_IDENTITY: "-", CODE_SIGN_STYLE: Manual, SWIFT_VERSION: "5.0", GENERATE_INFOPLIST_FILE: YES, CURRENT_PROJECT_VERSION: 1, MARKETING_VERSION: "1.0" } }
+targets:
+  Probe:
+    type: application
+    platform: iOS
+    sources: [App]
+    settings: { base: { PRODUCT_BUNDLE_IDENTIFIER: dev.probe.app, INFOPLIST_KEY_UILaunchScreen_Generation: YES } }
+    entitlements: { path: App/App.entitlements, properties: { com.apple.developer.authentication-services.autofill-credential-provider: true } }
+    dependencies: [ { target: Ext } ]
+  Ext:
+    type: app-extension
+    platform: iOS
+    sources: [Ext]
+    settings: { base: { PRODUCT_BUNDLE_IDENTIFIER: dev.probe.app.ext } }
+    info:
+      path: Ext/Info.plist
+      properties:
+        CFBundleDisplayName: ProbeFill
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.authentication-services-credential-provider-ui
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).ProviderVC
+          NSExtensionAttributes:
+            ASCredentialProviderExtensionCapabilities: { ProvidesPasswords: true }
+    entitlements: { path: Ext/Ext.entitlements, properties: { com.apple.developer.authentication-services.autofill-credential-provider: true } }
+  UITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [UITests]
+    dependencies: [ { target: Probe } ]
+schemes:
+  Probe:
+    build: { targets: { Probe: all, UITests: [test] } }
+    test: { targets: [UITests] }

@@ -1,0 +1,31 @@
+# Temporary: measures how iOS matches credential identities to subdomains. Not for main.
+name: iOS autofill probe
+on:
+  push:
+    branches: [claude/project-thread-8at9xd]
+    paths: ["probe/**", ".github/workflows/ios-autofill-probe.yml"]
+permissions: { contents: read }
+jobs:
+  probe:
+    runs-on: macos-26
+    timeout-minutes: 40
+    defaults: { run: { working-directory: probe/ios-autofill } }
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          xcodebuild -version; xcrun simctl list runtimes
+          which xcodegen || brew install xcodegen
+          xcodegen generate
+          python3 serve.py >/tmp/serve.log 2>&1 &
+          defaults write com.apple.iphonesimulator ConnectHardwareKeyboard -bool false
+          sleep 1; curl -sS http://admin.llm.localtest.me:8099/ | head -c 200
+      - name: test
+        run: |
+          DEV=$(xcrun simctl list devices available -j | python3 -c "import json,sys; d=json.load(sys.stdin)['devices']; r=sorted(k for k in d if 'iOS-26' in k and d[k])[-1]; print(next(x['udid'] for x in d[r] if x['name'].startswith('iPhone 17')))")
+          xcrun simctl boot $DEV; xcrun simctl bootstatus $DEV -b | tail -1
+          set -o pipefail
+          xcodebuild test -project Probe.xcodeproj -scheme Probe -destination "id=$DEV" -resultBundlePath /tmp/r.xcresult 2>&1 | tee /tmp/x.log | grep -E "PROBE|error:|Test Case|\*\* " || true
+          xcrun xcresulttool export attachments --path /tmp/r.xcresult --output-path /tmp/shots || true
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: probe, path: "/tmp/shots\n/tmp/x.log\n/tmp/serve.log" }
