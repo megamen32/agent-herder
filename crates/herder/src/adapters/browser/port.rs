@@ -80,6 +80,8 @@ impl Page {
         Self::verified_bezbrowser_owner(config, target, None, None).await
     }
     pub(super) async fn verified_bezbrowser_owner(config: &Config, target: Option<&str>, owner: Option<&str>, expected: Option<Value>) -> Result<Self, RpcError> {
+        // One claim per gone tab per runner life, checked here for every path (attach, exact open, hold, sweep): no bridge call, no log.
+        if let Some(target) = target && super::dead_targets::is_dead(target) { super::cause::note("tab_claim_failed"); return Err(RpcError::Unavailable); }
         let mcp = config.bezbrowser.clone().ok_or(RpcError::Unavailable)?;
         let browser_id = config.browser_id.clone().ok_or(RpcError::Unavailable)?;
         let connection = PageConnection::claim_bezbrowser(
