@@ -102,6 +102,20 @@ class Rules(unittest.TestCase):
         self.assertEqual(m.offer_facts([offer(name="lease-probe-x")], now)[0].what, "offer test")
         self.assertEqual(m.offer_facts([offer(at="yesterday")], now), [], "no time, no figure")
 
+    def test_an_offer_ends_when_its_letter_says(self):
+        at = m.parse_time("2026-12-25T06:00:00Z")
+        said = lambda when: m.offer_end(f"Your turn: x is kept for you until {when}. Take it by then", at) - at
+        self.assertEqual(said("09:10 МСК 25.12"), 11 * MIN, "the letter came late; its minute counts to the end")
+        self.assertEqual(said("09:15 МСК 25.12"), 16 * MIN)
+        self.assertEqual(said("?"), 15 * MIN)
+        self.assertEqual(said("09:99 МСК 25.12"), 15 * MIN)
+        night = m.parse_time("2026-12-31T20:55:00Z")
+        self.assertEqual(m.offer_end("until 00:10 МСК 01.01.", night) - night, 16 * MIN)
+        offer = {"from": "herder-queue", "to": ["b"], "at": "2026-12-25T06:00:00Z",
+                 "text": "Your turn: x is kept for you until 09:10 МСК 25.12. Take it"}
+        late = {"type": "wake", "from": "b", "given": [1], "upTo": 1, "atMs": at + 12 * MIN}
+        self.assertEqual(m.offer_facts([offer, late], at + 12 * MIN)[0].reason, "after the offer had passed")
+
     def test_the_queue_topic_is_counted_as_offers_only(self):
         with tempfile.TemporaryDirectory() as folder:
             topics = Path(folder)

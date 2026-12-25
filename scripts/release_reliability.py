@@ -12,7 +12,7 @@ Only counts, delays and error codes leave the machine: no session names, ids or 
 """
 import argparse
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import math
 from pathlib import Path
@@ -28,7 +28,7 @@ from release_channel import parse_version  # noqa: E402
 
 DAY_MS = 24 * 60 * 60 * 1000
 SETTLE_MS = 5 * 60 * 1000  # herder itself calls a callback late after five minutes
-OFFER_MS = 15 * 60 * 1000  # a freed resource is kept for the next in line this long
+OFFER_MS = 15 * 60 * 1000  # how long a freed resource is kept, when the letter does not say until when
 QUEUE_TOPIC, QUEUE, PROBE = "resources", "herder-queue", "lease-probe-"
 START, END = "<!-- reliability:start -->", "<!-- reliability:end -->"
 ROWS = [
@@ -118,10 +118,25 @@ def is_letter(entry):
     return entry.get("type", "post") == "post" and "from" in entry and "text" in entry
 
 
-def offer_outcome(at, wakes):
-    """(state, seconds, reason) of an offer made at `at`, from the wakes that covered it."""
+def offer_end(text, at):
+    """When the offer ends by its own words, `until 09:06 МСК 25.12`; that minute counts to its end."""
+    said = re.search(r"until (\d\d):(\d\d) МСК (\d\d)\.(\d\d)", text)
+    if not said:
+        return at + OFFER_MS
+    hour, minute, day_of, month = map(int, said.groups())
+    moscow = timezone(timedelta(hours=3))
+    year = datetime.fromtimestamp(at / 1000, moscow).year
+    try:
+        ends = [datetime(y, month, day_of, hour, minute, tzinfo=moscow).timestamp() for y in (year, year + 1)]
+    except ValueError:
+        return at + OFFER_MS
+    return int(min(ends, key=lambda end: abs(end - at / 1000)) * 1000) + 60_000
+
+
+def offer_outcome(at, end, wakes):
+    """(state, seconds, reason) of an offer that stood from `at` to `end`, from the wakes that covered it."""
     sure = [w["atMs"] for w in wakes if not w.get("failed") and not w.get("unconfirmed")]
-    if any(told < at + OFFER_MS for told in sure):
+    if any(told < end for told in sure):
         return "delivered", max(0, min(sure) - at) / 1000, None
     if sure:
         return "not delivered", None, "after the offer had passed"
@@ -142,8 +157,9 @@ def offer_facts(entries, now):
             continue
         wakes = [w for w in entries if w.get("type") == "wake" and w.get("atMs") and w.get("from") == letter["to"][0]
                  and (number in w["given"] if w.get("given") else w["atMs"] >= at and (w.get("upTo") or 0) >= number)]
-        state, seconds, reason = offer_outcome(at, wakes)
-        if state == "delivered" or now >= at + OFFER_MS:
+        end = offer_end(letter["text"], at)
+        state, seconds, reason = offer_outcome(at, end, wakes)
+        if state == "delivered" or now >= end:
             what = "offer test" if named.group(1).startswith(PROBE) else "offer"
             facts.append(Fact(what, at, state, seconds, 1, reason))
     return facts
