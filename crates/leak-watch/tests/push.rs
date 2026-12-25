@@ -45,7 +45,7 @@ fn a_pushed_secret_is_found_once_even_when_the_next_commit_removes_it() {
     let prints = make(&BTreeMap::from([("bot".to_string(), SECRET.to_string())]), "key");
     let checker = Checker { matcher: Matcher::new(&prints), shapes: Shapes::default(), key: "key", cache: &dir.join("cache") };
     let account = Account(dir.join("no-gh"));
-    let repo = Repo { name: "me/x".into(), public: true, pushed: "1".into() };
+    let repo = Repo { name: "me/x".into(), public: true, pushed: "1".into(), fork: false };
 
     let (found, tips) = checker.check(&account, &repo, &url, &BTreeSet::new()).unwrap();
     assert!(found.is_empty() && tips.len() == 1);
@@ -60,10 +60,19 @@ fn a_pushed_secret_is_found_once_even_when_the_next_commit_removes_it() {
     let (found, _) = checker.check(&account, &repo, &url, &later).unwrap();
     assert!(found.is_empty());
 
+    // A repository known only by its tips, one of them on a branch that never moved.
+    git(&work, &["push", "-q", &url, "HEAD:refs/heads/still"]);
+    let seeded = checker.tips_only(&account, &url).unwrap();
+    commit("b.txt", &format!("{SECRET}\n"), "four");
+    let empty = Checker { cache: &dir.join("cache2"), matcher: Matcher::new(&prints), shapes: Shapes::default(), key: "key" };
+    std::fs::create_dir(empty.cache).unwrap();
+    let (found, later) = empty.check(&account, &repo, &url, &seeded).unwrap();
+    assert_eq!(found.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["b.txt"]);
+
     // The old tip is gone after a force-push; the secret in a commit message is still seen.
     git(&work, &["commit", "-q", "--amend", "-m", &format!("oops {SECRET}")]);
     git(&work, &["push", "-qf", &url, "HEAD:main"]);
-    let (found, _) = checker.check(&account, &repo, &url, &later).unwrap();
+    let (found, _) = empty.check(&account, &repo, &url, &later).unwrap();
     assert_eq!(found.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["(описание коммита)"]);
     std::fs::remove_dir_all(dir).unwrap();
 }

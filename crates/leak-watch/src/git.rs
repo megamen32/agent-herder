@@ -27,7 +27,7 @@ fn output(mut cmd: Command, input: Option<&str>) -> io::Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-const REPOS: &str = ".[]|select(.permissions.push)|{name:.full_name,public:(.visibility==\"public\"),pushed:(.pushed_at//\"\")}";
+const REPOS: &str = ".[]|select(.permissions.push)|{name:.full_name,public:(.visibility==\"public\"),pushed:(.pushed_at//\"\"),fork:.fork}";
 const GISTS: &str = ".[]|{name:(\"gist:\"+.id),public:.public,pushed:.updated_at}";
 
 /// Repositories and gists the account can write to, the last pushed first; `all` reads every page.
@@ -84,11 +84,23 @@ impl Checker<'_> {
             return Ok((Vec::new(), now));
         }
         let fetch = ["fetch", "-q", "origin", "--no-tags", "--no-write-fetch-head", "--filter=blob:none", "--stdin"];
-        self.git(&dir, account, &fetch, Some(&new.join("\n")))?;
-        // A tip that a force-push removed may be gone: then more is checked, not less.
-        let known: Vec<String> = before.iter().filter(|t| self.git(&dir, account, &["fetch", "-q", "origin", "--no-tags", "--no-write-fetch-head", "--filter=blob:none", t], None).is_ok()).map(|t| format!("^{t}")).collect();
-        let range = new.iter().map(|t| t.to_string()).chain(known.iter().cloned()).collect::<Vec<_>>().join("\n");
-        let walk = ["rev-list", "--objects", "--missing=print", "--stdin"];
+        let get = |ids: &[&str]| self.git(&dir, account, &fetch, Some(&ids.join("\n")));
+        get(&new)?;
+        // Tips that are still there come in one go. A replaced one may be gone: then more is checked, not less.
+        let mut known: Vec<&str> = before.intersection(&now).map(String::as_str).collect();
+        if !known.is_empty() {
+            get(&known)?;
+        }
+        let replaced: Vec<&str> = before.difference(&now).map(String::as_str).collect();
+        if !replaced.is_empty() {
+            match get(&replaced) {
+                Ok(_) => known.extend(replaced),
+                Err(_) => known.extend(replaced.into_iter().filter(|t| get(&[t]).is_ok())),
+            }
+        }
+        let range = new.iter().map(|t| t.to_string()).chain(known.iter().map(|t| format!("^{t}"))).collect::<Vec<_>>().join("\n");
+        // Without "aggressive" an amended commit brings up again the files of the one it replaced.
+        let walk = ["rev-list", "--objects-edge-aggressive", "--missing=print", "--stdin"];
         let (_, missing) = objects(&self.git(&dir, account, &walk, Some(&range))?);
         if !missing.is_empty() {
             let mut bulk = vec!["-c", "fetch.negotiationAlgorithm=noop"];
@@ -106,8 +118,8 @@ impl Checker<'_> {
             let mut add = |what: String, stored: bool, tag: String| {
                 found.push((id.to_string(), kind.to_string(), Finding { repo: repo.name.clone(), public: repo.public, what, stored, path: path.into(), commit: String::new(), id: tag }))
             };
-            for name in self.matcher.find(body) {
-                add(name, true, String::new());
+            for (name, version) in self.matcher.find(body) {
+                add(name, true, version);
             }
             for (what, text) in self.shapes.find(body) {
                 add(what.into(), false, mac(self.key, text)[..12].into());

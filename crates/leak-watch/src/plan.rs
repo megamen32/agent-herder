@@ -8,6 +8,8 @@ pub struct Repo {
     pub name: String,
     pub public: bool,
     pub pushed: String,
+    #[serde(default)]
+    pub fork: bool,
 }
 
 impl Repo {
@@ -30,18 +32,27 @@ pub struct Seen {
 
 pub type State = BTreeMap<String, Seen>;
 
-/// Repositories with something to check and the tips that need no second look.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Task {
+    /// Everything that is not reachable from these tips.
+    Since(BTreeSet<String>),
+    /// Only remember the tips: a new fork starts as somebody else's history, sometimes a huge one.
+    Remember,
+}
+
+/// Repositories with something to do.
 /// A repository that became public is checked from the start: its whole history is now exposed.
-pub fn to_check<'a>(listed: &'a [Repo], state: &State) -> Vec<(&'a Repo, BTreeSet<String>)> {
+pub fn to_check<'a>(listed: &'a [Repo], state: &State) -> Vec<(&'a Repo, Task)> {
     let mut done = BTreeSet::new();
     listed
         .iter()
         .filter(|r| done.insert(&r.name))
         .filter_map(|r| match state.get(&r.name) {
-            Some(s) if r.public && !s.public => Some((r, BTreeSet::new())),
+            Some(s) if r.public && !s.public => Some((r, Task::Since(BTreeSet::new()))),
             Some(s) if s.pushed == r.pushed => None,
-            Some(s) => Some((r, s.tips.clone())),
-            None => Some((r, BTreeSet::new())),
+            Some(s) => Some((r, Task::Since(s.tips.clone()))),
+            None if r.fork => Some((r, Task::Remember)),
+            None => Some((r, Task::Since(BTreeSet::new()))),
         })
         .collect()
 }
@@ -56,10 +67,11 @@ pub fn tips(ls_remote: &str) -> BTreeSet<String> {
         .collect()
 }
 
-/// `git rev-list --objects --missing=print`: objects with their path, and objects still to download.
+/// `git rev-list --objects-edge-aggressive --missing=print`: objects with their path, and objects still to download.
+/// Lines with `-` are commits that were already checked.
 pub fn objects(rev_list: &str) -> (Vec<(String, String)>, Vec<String>) {
     let (mut here, mut missing) = (Vec::new(), Vec::new());
-    for line in rev_list.lines().filter(|l| !l.is_empty()) {
+    for line in rev_list.lines().filter(|l| !l.is_empty() && !l.starts_with('-')) {
         match line.strip_prefix('?') {
             Some(id) => missing.push(id.to_string()),
             None => {
@@ -76,7 +88,7 @@ mod tests {
     use super::*;
 
     fn repo(name: &str, public: bool, pushed: &str) -> Repo {
-        Repo { name: name.into(), public, pushed: pushed.into() }
+        Repo { name: name.into(), public, pushed: pushed.into(), fork: false }
     }
 
     #[test]
@@ -84,9 +96,10 @@ mod tests {
         let tip = BTreeSet::from(["t".to_string()]);
         let seen = |public| Seen { public, pushed: "1".into(), tips: tip.clone() };
         let state = State::from([("same".into(), seen(true)), ("pushed".into(), seen(false)), ("opened".into(), seen(false)), ("hidden".into(), seen(true))]);
-        let listed = [repo("same", true, "1"), repo("pushed", false, "2"), repo("opened", true, "1"), repo("hidden", false, "1"), repo("new", false, "1"), repo("new", false, "1")];
-        let got: Vec<_> = to_check(&listed, &state).into_iter().map(|(r, t)| (r.name.as_str(), t.len())).collect();
-        assert_eq!(got, [("pushed", 1), ("opened", 0), ("new", 0)]);
+        let listed = [repo("same", true, "1"), repo("pushed", false, "2"), repo("opened", true, "1"), repo("hidden", false, "1"), repo("new", false, "1"), repo("new", false, "1"), Repo { fork: true, ..repo("fork", true, "1") }];
+        let got: Vec<_> = to_check(&listed, &state).into_iter().map(|(r, t)| (r.name.as_str(), t)).collect();
+        let start = || Task::Since(BTreeSet::new());
+        assert_eq!(got, [("pushed", Task::Since(tip)), ("opened", start()), ("new", start()), ("fork", Task::Remember)]);
     }
 
     #[test]
@@ -98,7 +111,7 @@ mod tests {
     #[test]
     fn reads_git_output() {
         assert_eq!(tips("a\tHEAD\nb\trefs/heads/x\nc\trefs/pull/1/head\nd\trefs/tags/v1\n").into_iter().collect::<Vec<_>>(), ["b", "d"]);
-        let (here, missing) = objects("c1\nt1 \nb1 dir/a b.txt\n?b2\n");
+        let (here, missing) = objects("-c0\nc1\nt1 \nb1 dir/a b.txt\n?b2\n");
         assert_eq!(here[2], ("b1".to_string(), "dir/a b.txt".to_string()));
         assert_eq!((here.len(), missing), (3, vec!["b2".to_string()]));
     }

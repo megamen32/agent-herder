@@ -23,6 +23,11 @@ pub fn fresh(found: Vec<Finding>, known: &mut BTreeSet<String>) -> Vec<Finding> 
     found.into_iter().filter(|f| known.insert(format!("{}|{}|{}|{}", f.repo, f.what, f.id, f.public))).collect()
 }
 
+/// The owner is told about anything in a public place and about stored secrets anywhere.
+pub fn worth_telling(f: &Finding) -> bool {
+    f.public || f.stored
+}
+
 pub fn text(f: &Finding) -> String {
     let link = match f.repo.strip_prefix("gist:") {
         Some(id) => format!("https://gist.github.com/{id}/{}", f.commit),
@@ -42,11 +47,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_a_look_alike_in_a_private_place_is_kept_quiet() {
+        let f = |public, stored| Finding { repo: "me/x".into(), public, what: "bot".into(), stored, path: "a".into(), commit: "c".into(), id: String::new() };
+        let told: Vec<bool> = [(true, true), (true, false), (false, true), (false, false)].into_iter().map(|(p, s)| worth_telling(&f(p, s))).collect();
+        assert_eq!(told, [true, true, true, false]);
+    }
+
+    #[test]
     fn one_leak_is_said_once_until_the_repository_opens() {
         let f = Finding { repo: "me/x".into(), public: false, what: "bot".into(), stored: true, path: "a.env".into(), commit: "c".into(), id: String::new() };
         let mut known = BTreeSet::new();
         assert_eq!(fresh(vec![f.clone(), Finding { path: "b".into(), ..f.clone() }], &mut known).len(), 1);
         assert!(fresh(vec![f.clone()], &mut known).is_empty());
+        assert_eq!(fresh(vec![Finding { id: "the next key".into(), ..f.clone() }], &mut known).len(), 1);
         let open = fresh(vec![Finding { public: true, ..f }], &mut known);
         assert!(text(&open[0]).starts_with("УТЕЧКА: ключ «bot»"));
         assert!(text(&open[0]).ends_with("me/x, файл a.env, https://github.com/me/x/commit/c"));
