@@ -7,6 +7,7 @@ use crate::application::reconcile::DurableDispatch;
 pub(super) fn describe(dispatch: &DurableDispatch) -> String {
     match dispatch {
         DurableDispatch::Admitted(_) => "admitted".into(),
+        DurableDispatch::TurnFailed {..} => "admitted_turn_failed".into(),
         DurableDispatch::StoppedBeforeHandoff => "stopped_before_handoff".into(),
         DurableDispatch::DefinitelyNotSent(reason) => format!("not_sent {reason:?}"),
         DurableDispatch::Unknown => "outcome_unknown".into(),
@@ -30,7 +31,7 @@ fn every_dispatch_that_blocks_a_delivery_has_a_name() {
         (DurableDispatch::Unknown, "outcome_unknown"),
         (DurableDispatch::NotClaimed, "not_claimed"),
         (DurableDispatch::DefinitelyNotSent(None), "not_sent None"),
-        (DurableDispatch::DefinitelyNotSent(Some("busy")), "not_sent Some(\"busy\")"),
+        (DurableDispatch::DefinitelyNotSent(Some("busy".into())), "not_sent Some(\"busy\")"),
     ] {
         assert_eq!(describe(&dispatch), expected);
     }

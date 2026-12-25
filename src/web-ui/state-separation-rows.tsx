@@ -21,6 +21,7 @@ import React from "react";
  */
 
 export type HeldSession = { id: string; harness: string; title?: string };
+export type HeldSessionList = { sessions: HeldSession[]; complete: boolean };
 
 export type QuotaGuardPolicy = {
   enabled?: boolean;
@@ -29,7 +30,7 @@ export type QuotaGuardPolicy = {
 };
 
 /** The sessions of this machine: the source of the held sessions. */
-export const SESSIONS_ENDPOINT = "/api/sessions?quick=1&limit=100";
+export const SESSIONS_ENDPOINT = "/api/sessions?humanStopHeld=true";
 /** The quota guard of Codex: the source of the quota policy. */
 export const QUOTA_GUARD_ENDPOINT = "/api/codex-quota-guard";
 /** The route that separates the five states: the source of the emergency pause. */
@@ -67,13 +68,14 @@ export interface SeparatedStateView {
 }
 
 /** The stop of the sessions, as the owner reads it. */
-export function sessionStopText(held: HeldSession[] | null, failed: boolean): string {
+export function sessionStopText(held: HeldSessionList | null, failed: boolean): string {
   if (failed) return "состояние не прочитано";
   if (!held) return "состояние читается…";
-  if (held.length === 0) return "остановленных сессий в списке нет";
-  const names = held.slice(0, 5).map((session) => session.title?.trim() || `${session.harness}:${session.id.slice(0, 8)}`);
-  const rest = held.length > names.length ? ` и ещё ${held.length - names.length}` : "";
-  return `остановлено сессий: ${held.length} (${names.join(", ")}${rest})`;
+  const { sessions, complete } = held;
+  if (sessions.length === 0) return complete ? "остановленных сессий в списке нет" : "данные неполные: состояние остановленных сессий неизвестно";
+  const names = sessions.slice(0, 5).map((session) => session.title?.trim() || `${session.harness}:${session.id.slice(0, 8)}`);
+  const rest = sessions.length > names.length ? ` и ещё ${sessions.length - names.length}` : "";
+  return `${complete ? "" : "данные неполные: в полученном списке "}остановлено сессий: ${sessions.length} (${names.join(", ")}${rest})`;
 }
 
 /** The prohibitions of the hooks, as the owner reads them. */
@@ -140,14 +142,24 @@ export function networkPauseRowText(input: {
 type SessionRow = { id?: string; harness?: string; title?: string; meta?: { humanStopHeld?: boolean } };
 
 /** The held sessions of this machine, as the list of the owner reads it. */
-export async function loadHeldSessions(fetchImpl: typeof fetch = fetch): Promise<HeldSession[]> {
+type SessionPage = { sessions?: SessionRow[]; total?: number; complete?: boolean; partial?: boolean; degraded?: unknown[]; error?: string };
+
+/** A malformed, truncated or degraded answer never proves the absence of held sessions. */
+export function heldSessionList(body: SessionPage): HeldSessionList {
+  const rows = Array.isArray(body?.sessions) ? body.sessions : [];
+  const sessions = rows
+    .filter((session) => session?.meta?.humanStopHeld === true && typeof session.id === "string" && session.id.trim() && typeof session.harness === "string" && session.harness.trim())
+    .map((session) => ({ id: session.id!, harness: session.harness!, title: typeof session.title === "string" ? session.title : undefined }));
+  const complete = Array.isArray(body?.sessions) && body.complete === true && body.partial === false
+    && body.total === rows.length && rows.length === sessions.length && Array.isArray(body.degraded) && body.degraded.length === 0;
+  return { sessions, complete };
+}
+
+export async function loadHeldSessions(fetchImpl: typeof fetch = fetch): Promise<HeldSessionList> {
   const response = await fetchImpl(SESSIONS_ENDPOINT, { cache: "no-store" });
-  const body = await response.json() as { sessions?: SessionRow[]; error?: string };
+  const body = await response.json() as SessionPage;
   if (!response.ok) throw new Error(body?.error ?? `herder ответил ${response.status}`);
-  const sessions = Array.isArray(body?.sessions) ? body.sessions : [];
-  return sessions
-    .filter((session) => session?.meta?.humanStopHeld === true)
-    .map((session) => ({ id: String(session.id ?? ""), harness: String(session.harness ?? ""), title: session.title }));
+  return heldSessionList(body);
 }
 
 /** The quota guard of Codex, as the panel reads it. */
@@ -182,7 +194,7 @@ export type SeparationRow = { label: string; value: string };
  * levers, and one state never speaks for another one.
  */
 export function stateSeparationRows(input: {
-  held: HeldSession[] | null;
+  held: HeldSessionList | null;
   heldFailed: boolean;
   quota: QuotaGuardPolicy | null;
   quotaFailed: boolean;
@@ -283,7 +295,7 @@ export function StateSeparationRows({
   hooksEnabled: boolean | undefined;
   prohibitionsEnabled: boolean | undefined;
 }): React.ReactElement {
-  const [held, setHeld] = React.useState<HeldSession[] | null>(null);
+  const [held, setHeld] = React.useState<HeldSessionList | null>(null);
   const [heldFailed, setHeldFailed] = React.useState(false);
   const [quota, setQuota] = React.useState<QuotaGuardPolicy | null>(null);
   const [quotaFailed, setQuotaFailed] = React.useState(false);

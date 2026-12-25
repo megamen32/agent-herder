@@ -7,6 +7,9 @@
 use super::{WorkflowCompletion, digest};
 use serde_json::Value;
 
+#[path = "ask_reconcile.rs"]
+pub(super) mod reconcile;
+
 /// What an idle timeout makes of an ask whose prompt was accepted.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum AtTimeout {
@@ -79,7 +82,7 @@ pub(super) fn when_quiet(dispatch: &Value, turn: ChildTurn, now_ms: u64) -> Opti
     let changed_at = dispatch["last_activity_at"].as_u64().or_else(|| dispatch["dispatched_at"].as_u64())?;
     // Only a status that is known to be authoritative and idle ends the wait early. A chat with no tab, a cached page
     // that may lag, a status that says nothing: the answer waits for the idle timeout, never for a short quiet.
-    if turn != ChildTurn::Idle {
+    if turn != ChildTurn::Idle || reconcile::observation_present(dispatch) {
         return None;
     }
     let wait = QUIET_MS;
@@ -109,7 +112,51 @@ pub(super) fn delivery_uncertain(dispatch: &Value) -> bool {
 /// (unknown outcome), unless the turn failed by itself (an observed failure of the turn, a refusal before it ran, or
 /// no dispatch at all keep the retry).
 pub(super) fn may_resend(dispatch: Option<&Value>) -> bool {
-    dispatch.is_none_or(|dispatch| !prompt_accepted(dispatch) && !delivery_uncertain(dispatch))
+    dispatch.is_none_or(|dispatch| dispatch["non_retryable_admission"] != true
+        && !reconcile::observation_present(dispatch) && !reconcile::armed(dispatch)
+        && !prompt_accepted(dispatch) && !delivery_uncertain(dispatch))
+}
+
+/// Persist only the exact terminal error. It differs from legacy terminal turn failures
+/// that may still permit a retry under a new request.
+pub(super) fn record_terminal_admission(dispatch: &mut Value, failure: &Value) -> bool {
+    if !crate::error::admitted_turn_failure(failure) { return false; }
+    dispatch["dispatched"] = serde_json::json!(true);
+    dispatch["terminal_turn"] = serde_json::json!(true);
+    dispatch["awaiting_receipt"] = serde_json::json!(false);
+    dispatch["non_retryable_admission"] = serde_json::json!(true);
+    dispatch["turn_id"] = failure["native_receipt_id"].clone();
+    dispatch["refusal"] = failure.clone();
+    true
+}
+
+/// A stored host dispatch marker is evidence, not an arbitrary guest result.
+fn terminal_admission_marker(entry: &Value) -> bool {
+    entry["non_retryable_admission"] == true
+        && entry["dispatched"] == true && entry["terminal_turn"] == true
+        && entry["delivery_key"].as_str().is_some_and(|key| !key.is_empty())
+        && crate::error::admitted_turn_failure(&entry["refusal"])
+}
+
+/// Resume changes the delivery generation, which is not an authorization to
+/// resend a terminal admitted input. Host metadata survives terminal output.
+/// Earlier revisions may have only a host dispatch snapshot; failed/cancelled
+/// results can retain a newer host dispatch. Completed result is guest data.
+pub(super) fn resume_has_nonretryable_admission(job: &super::JobRecord) -> bool {
+    let marked = |value: &Value| value.as_object().is_some_and(|entries|
+        entries.values().any(terminal_admission_marker));
+    if job.metadata.as_ref().is_some_and(|metadata|
+        // This append-only field is exclusively host-authored. A malformed
+        // persisted value cannot establish a safe replay frontier either.
+        metadata.get("non_retryable_admissions").is_some_and(|pinned|
+            pinned.as_object().is_none_or(|entries| !entries.is_empty()))
+            || marked(&metadata["dispatch"])) {
+        return true;
+    }
+    matches!(job.state, super::JobState::Failed | super::JobState::Cancelled)
+        && job.result.as_ref().is_some_and(|result|
+            result["source"].is_string() && result["journal"].is_object()
+            && result["pending"].is_array() && marked(&result["dispatch"]))
 }
 
 /// Pure: the decision at an idle timeout. `error` is what `ask_timeout` says. The first idle timeout of a turn is
@@ -117,6 +164,13 @@ pub(super) fn may_resend(dispatch: Option<&Value>) -> bool {
 /// after the probe (`idle_probe`) the ask ends by what the chat holds.
 pub(super) fn at_timeout(dispatch: &Value, error: Option<&str>, turn: ChildTurn) -> AtTimeout {
     let Some(error) = error.filter(|error| error.starts_with("idle timeout")) else { return AtTimeout::Continue };
+    if reconcile::observation_present(dispatch) {
+        return if reconcile::observed_prompt(dispatch).is_some() && turn == ChildTurn::Running {
+            AtTimeout::Wait
+        } else {
+            AtTimeout::NoAnswer(format!("prompt observed, answer not confirmed complete; not sent again: {error}"))
+        };
+    }
     if delivery_uncertain(dispatch) {
         return AtTimeout::NoAnswer(format!("prompt delivery outcome unknown, not sent again: {error}"));
     }
@@ -288,5 +342,18 @@ mod tests {
         ] {
             assert_eq!(may_resend(dispatch.as_ref()), resend, "{dispatch:?}");
         }
+    }
+}
+
+#[test]
+fn explicit_failed_admission_never_retries_with_or_without_receipt() {
+    let mut dispatch=serde_json::json!({});
+    for receipt in [serde_json::Value::Null,serde_json::json!("native-receipt")] {
+        let failure=serde_json::json!({"code":"native_turn_failed","outcome":"turn_failed","admitted":true,"nonRetryable":true,"effect":"confirmed","retry":"forbidden","reason":"exact synthetic failure","native_receipt_id":receipt});
+        assert!(record_terminal_admission(&mut dispatch,&failure));
+        assert_eq!(dispatch["refusal"],failure);
+        assert!(!may_resend(Some(&dispatch)));
+        let reply=rmcp::model::CallToolResult::structured_error(failure);
+        assert!(super::remote_poll::delivery_may_have_landed(&reply));
     }
 }

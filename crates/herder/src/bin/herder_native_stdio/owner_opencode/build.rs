@@ -1,6 +1,7 @@
 //! Owner startup: adapter opening, composition root and serve entry.
 use super::super::{
     owner_enroll::profiles::{delivery_modes, profile},
+    owner_refresh::{runner::{runner_args, RunnerSpec}, seat::SeatInfo},
     owner_launch::Ids,
     owner_policy::OwnerPolicy,
     scoped_profile::{OpenedOwner, OwnerProfile},
@@ -66,20 +67,27 @@ pub(crate) fn open_adapter(
     instance: &InstanceRef,
     lease_dir: Option<&Path>,
 ) -> Result<(Arc<AhapOpenCode>, SendMode), Box<dyn std::error::Error>> {
+    open_adapter_shared(owner, instance, lease_dir).map(|(adapter, mode, _)| (adapter, mode))
+}
+
+/// The adapter, its delivery mode, and the AHAP client behind it (kept for runner swaps).
+pub(crate) fn open_adapter_shared(
+    owner: &OwnerProfile,
+    instance: &InstanceRef,
+    lease_dir: Option<&Path>,
+) -> Result<(Arc<AhapOpenCode>, SendMode, Arc<AhapClient>), Box<dyn std::error::Error>> {
     let harness = owner.kind.clone();
-    let args = match &owner.ahap_script {
-        Some(script) => vec![script.to_string_lossy().into_owned()],
-        None if owner.lease_writer().is_some() => Vec::new(),
-        None if owner.has_ahap_runner() => vec![
-            "--harness".into(),
-            harness.clone(),
-            "--node".into(),
-            instance.node.0.clone(),
-            "--instance".into(),
-            instance.instance_id.clone(),
-        ],
-        None => return Err("missing trusted AHAP runner".into()),
-    };
+    let args = runner_args(&RunnerSpec {
+        harness: harness.clone(),
+        node: instance.node.0.clone(),
+        instance: instance.instance_id.clone(),
+        script: owner
+            .ahap_script
+            .as_ref()
+            .map(|script| script.to_string_lossy().into_owned()),
+        lease_writer: owner.lease_writer().is_some(),
+        has_runner: owner.has_ahap_runner(),
+    })?;
     let mut env = vec![
         (
             "HOME".into(),
@@ -147,10 +155,11 @@ pub(crate) fn open_adapter(
         open_writes(claim, owner, &client);
     }
     let (delivery_mode, initial_delivery_mode) =
-        delivery_modes(local.http_binding, client.capabilities());
+        delivery_modes(local.http_binding, &client.capabilities());
+    let client = Arc::new(client);
     let adapter = Arc::new(
         AhapOpenCode::new_with_policy(
-            Arc::new(client),
+            client.clone(),
             instance.clone(),
             owner.cwd.clone(),
             "Herder".into(),
@@ -161,7 +170,7 @@ pub(crate) fn open_adapter(
         )
         .map_err(|_| "AHAP capabilities invalid")?,
     );
-    Ok((adapter, delivery_mode))
+    Ok((adapter, delivery_mode, client))
 }
 /// The writer lease for a runner that declares one. The claim happens before the runner
 /// starts. A refused claim starts the runner without the lease variables: it serves reads
@@ -223,8 +232,10 @@ pub fn build_with_registry(
         .database
         .parent()
         .map(|parent| parent.join(WRITER_LEASE_DIR));
-    let (adapter, delivery_mode) = match open_adapter(&opened.owner, &instance, lease_dir.as_deref()) {
-        Ok(adapter) => adapter,
+    let leased = opened.owner.lease_writer().is_some();
+    let ahap_runner = opened.owner.has_ahap_runner();
+    let (adapter, delivery_mode, ahap) = match open_adapter_shared(&opened.owner, &instance, lease_dir.as_deref()) {
+        Ok(opened_adapter) => opened_adapter,
         Err(error) => {
             let reason = error.to_string();
             herder::qlog!(
@@ -472,6 +483,12 @@ pub fn build_with_registry(
         .with_create_policy(policy.clone())
         .with_reconciler(reconciler);
     Ok(BoundOwner {
+        seat: SeatInfo {
+            fingerprint: None,
+            ahap: Some(ahap),
+            leased,
+            ahap_runner,
+        },
         canonical_chat_owner,
         callback_mode: automatic_continuation.then_some(if delivery_mode == SendMode::Start {
             catalog::DeliveryMode::Start

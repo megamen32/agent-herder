@@ -77,6 +77,55 @@ class Rules(unittest.TestCase):
                 self.assertEqual((fact.what, fact.state, fact.reason), ("wake", state, reason))
         self.assertEqual(m.wake_facts([post, wake])[0].seconds, 3.0)
 
+    def test_offer_facts(self):
+        def offer(to="b", at="1970-01-01T00:00:01.500Z", name="phone"):
+            return {"type": "post", "from": "herder-queue", "to": [to], "at": at, "seq": 0,
+                    "text": f"Your turn: {name} is kept for you until 09:06."}
+        def wake(seconds, given=(2,), who="b", **more):
+            return {"type": "wake", "from": who, "upTo": 2, "atMs": seconds * 1000, "given": list(given), **more}
+        other, now = {"from": "a", "text": "Your turn: not from the queue"}, 3600_000
+        for name, wakes, state, seconds, reason in [
+            ("in time", [wake(4)], "delivered", 3.0, None),
+            ("only named", [wake(4, given=())], "delivered", 3.0, None),
+            ("second try", [wake(4, failed="busy"), wake(64)], "delivered", 63.0, None),
+            ("too late", [wake(3000)], "not delivered", None, "after the offer had passed"),
+            ("nobody", [], "not delivered", None, "no wake recorded"),
+            ("another member", [wake(4, who="c")], "not delivered", None, "no wake recorded"),
+            ("another letter", [wake(4, given=(1,))], "not delivered", None, "no wake recorded"),
+            ("refused", [wake(4, given=(), failed="adapter_refused")], "not delivered", None, "adapter_refused"),
+            ("no receipt", [wake(4, unconfirmed=True)], "not confirmed", None, "no receipt"),
+        ]:
+            with self.subTest(name):
+                fact, = m.offer_facts([other, offer(), *wakes], now)
+                self.assertEqual((fact.what, fact.state, fact.seconds, fact.reason), ("offer", state, seconds, reason))
+        self.assertEqual(m.offer_facts([other, offer()], 60_000), [], "the offer still stands")
+        self.assertEqual(m.offer_facts([offer(name="lease-probe-x")], now)[0].what, "offer test")
+        self.assertEqual(m.offer_facts([offer(at="yesterday")], now), [], "no time, no figure")
+
+    def test_an_offer_ends_when_its_letter_says(self):
+        at = m.parse_time("2026-12-25T06:00:00Z")
+        said = lambda when: m.offer_end(f"Your turn: x is kept for you until {when}. Take it by then", at) - at
+        self.assertEqual(said("09:10 МСК 25.12"), 11 * MIN, "the letter came late; its minute counts to the end")
+        self.assertEqual(said("09:15 МСК 25.12"), 16 * MIN)
+        self.assertEqual(said("?"), 15 * MIN)
+        self.assertEqual(said("09:99 МСК 25.12"), 15 * MIN)
+        night = m.parse_time("2026-12-31T20:55:00Z")
+        self.assertEqual(m.offer_end("until 00:10 МСК 01.01.", night) - night, 16 * MIN)
+        offer = {"from": "herder-queue", "to": ["b"], "at": "2026-12-25T06:00:00Z",
+                 "text": "Your turn: x is kept for you until 09:10 МСК 25.12. Take it"}
+        late = {"type": "wake", "from": "b", "given": [1], "upTo": 1, "atMs": at + 12 * MIN}
+        self.assertEqual(m.offer_facts([offer, late], at + 12 * MIN)[0].reason, "after the offer had passed")
+
+    def test_the_queue_topic_is_counted_as_offers_only(self):
+        with tempfile.TemporaryDirectory() as folder:
+            topics = Path(folder)
+            lines = [{"from": "herder-queue", "to": ["b"], "at": "1970-01-01T00:00:01Z",
+                      "text": "Your turn: phone is kept for you until 09:06."},
+                     {"type": "wake", "from": "b", "upTo": 1, "atMs": 4000, "given": [1]}]
+            text = "\0\0\0\n" + "".join(json.dumps(line) + "\n" for line in lines)
+            (topics / "resources.jsonl").write_text(text)
+            self.assertEqual([(f.what, f.state) for f in m.topic_facts(topics, 9_000)], [("offer", "delivered")])
+
     def test_summary(self):
         facts = [m.Fact("callback", n, "delivered", float(n), 1 if n < 10 else 2, None) for n in range(1, 11)]
         facts += [m.Fact("callback", 11, "not confirmed", None, 1, "busy"), m.Fact("callback", 99, "delivered", 1.0, 1, None)]

@@ -47,6 +47,8 @@ fn a_pending_turn_is_admitted_and_a_failed_turn_says_it_was_admitted() {
     let failed = sync_reply(Outcome::TurnFailed("turn".into()), "i", None).unwrap_err();
     assert_eq!(failed.code, DENIED.code);
     assert_eq!(failed.data, Some(json!({"reason": "turn", "admitted": true, "nonRetryable": true})));
+    let with_receipt = sync_reply(Outcome::TurnFailed("turn".into()), "i", Some("msg".into())).unwrap_err();
+    assert_eq!(with_receipt.data, Some(json!({"reason":"turn","admitted":true,"nonRetryable":true,"nativeInputMessageId":"msg","inputId":"i"})));
 }
 
 fn config() -> Config {
@@ -102,4 +104,32 @@ fn a_cold_verdict_maps_to_a_refusal_or_an_unknown_fault_with_its_reason() {
     let unknown = verdict_fault(Verdict::Unknown("do not retry".into()));
     assert_eq!(unknown.code, -32001);
     assert_eq!(unknown.data, Some(json!({"reason": "do not retry"})));
+}
+
+#[test]
+fn failed_turn_retains_existing_native_message_from_exact_session_and_command() {
+    let dir=tempfile::tempdir().unwrap();
+    let db=dir.path().join("native.sqlite");
+    let conn=rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch("CREATE TABLE message(id TEXT,session_id TEXT,data TEXT,sequence INTEGER);
+       CREATE TABLE turn_usage(session_id TEXT,user_message_id TEXT,status TEXT,started_at INTEGER);").unwrap();
+    for (id,session,command,role,order) in [
+        ("expected","fixture-session","fixture-command","user",1),
+        ("other-session","other","fixture-command","user",2),
+        ("other-command","fixture-session","other","user",3),
+        ("assistant","fixture-session","fixture-command","assistant",4),
+    ] {
+        let payload=json!({"role":role,"anchor":{"sourceCommandId":command}}).to_string();
+        conn.execute("INSERT INTO message VALUES(?1,?2,?3,?4)",rusqlite::params![id,session,payload,order]).unwrap();
+        conn.execute("INSERT INTO turn_usage VALUES(?1,?2,'failed',?3)",rusqlite::params![session,id,order]).unwrap();
+    }
+    drop(conn);
+    let outcome=Outcome::TurnFailed("fixture turn failed".into());
+    assert_eq!(send_sync::native::user_message(&db,"fixture-session","fixture-command"),None);
+    let admitted=Outcome::Admitted(Admitted{turn_id:None,state_revision:None});
+    assert_eq!(send_sync::native::user_message_for_outcome(&db,"fixture-session","fixture-command",&admitted),None);
+    let receipt=send_sync::native::user_message_for_outcome(&db,"fixture-session","fixture-command",&outcome);
+    assert_eq!(send_sync::native::user_message_for_outcome(&db,"fixture-session","unknown-command",&outcome),None);
+    let fault=sync_reply(outcome,"i",receipt).unwrap_err();
+    assert_eq!(fault.data.unwrap()["nativeInputMessageId"],"expected");
 }

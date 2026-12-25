@@ -89,7 +89,7 @@ fn rows(field: &str, other: &Neighbour) -> Vec<Value> {
         named
     });
     match field {
-        "nodes" => vec![json!({"node_ref":other.host})],
+        "nodes" => other.host.iter().map(|host| json!({"node_ref":host})).collect(),
         "instances" => other.instances.clone(),
         _ => sessions.collect(),
     }
@@ -117,12 +117,27 @@ fn newest_first(rows: &mut [Value]) {
 
 /// Adds other machines to a listing. A silent one leaves its last known rows
 /// and its error under `sources`, and the listing is no longer complete.
+/// A machine that has never answered is known by its key only.
+fn source(other: &Neighbour) -> Value {
+    match (&other.host, other.error) {
+        (None, error) => json!({"node_ref":null,"peer":other.key,"ok":false,"error":error.unwrap_or("not_read_yet")}),
+        (host, error) => json!({"node_ref":host,"ok":error.is_none(),"error":error}),
+    }
+}
+
+/// Nothing is known to be missing of this machine. A roster peer that was tried
+/// and never answered may run no herder at all: it is named, but it is no gap.
+fn whole(field: &str, other: &Neighbour) -> bool {
+    match (&other.host, other.error) {
+        (None, error) => error.is_some(),
+        (_, error) => error.is_none() && !(field == "sessions" && other.partial),
+    }
+}
+
 fn join(mut page: Value, field: &str, others: &[&Neighbour], shape: &Shape) -> Value {
     let mut added: Vec<_> = others.iter().flat_map(|other| rows(field, other)).collect();
-    let sources: Vec<_> =
-        others.iter().map(|other| json!({"node_ref":other.host,"ok":other.error.is_none(),"error":other.error})).collect();
-    let whole = |other: &&Neighbour| other.error.is_none() && !(field == "sessions" && other.partial);
-    page["complete"] = json!(page["complete"] != false && others.iter().all(whole));
+    let sources: Vec<_> = others.iter().map(|other| source(other)).collect();
+    page["complete"] = json!(page["complete"] != false && others.iter().all(|other| whole(field, other)));
     let mut all = page[field].as_array().cloned().unwrap_or_default();
     if field == "sessions" {
         added.retain(|row| shape.status.as_deref().is_none_or(|status| row["status"] == status));
@@ -245,7 +260,7 @@ impl<H: ServerHandler> ServerHandler for Fleet<H> {
     ) -> Result<CallToolResponse, ErrorData> {
         let Some(all) = shared() else { return self.own.call_tool(request, ctx).await };
         let args = request.arguments.clone().unwrap_or_default();
-        let others = all.snapshot().await;
+        let others = all.everyone().await;
         let shape = Shape::of(&args);
         let caller = ctx.extensions.get::<axum::http::request::Parts>().and_then(|parts| parts.extensions.get::<OpenCodeCallerSession>());
         match plan(&request.name, &args, self.launched || caller.is_some(), &self.owners, &others) {

@@ -8,10 +8,13 @@ mod actions;
 mod attachments;
 mod chats;
 mod listing;
+mod session_filter;
 mod neighbour_rows;
 #[cfg(test)]
 mod listing_integration;
-pub use listing::Source;
+pub use listing::{Source, Sources, matches_owner};
+#[cfg(test)]
+pub use listing::fixed_sources;
 mod events;
 mod inspect;
 mod rag;
@@ -27,15 +30,16 @@ use axum::{
     response::Response,
     routing::{get, post},
 };
-use herder::{application::scoped_stop::mcp_task_server::ScopedTaskServer, mcp::catalog};
+use herder::{mcp::catalog};
+use herder_http::primary::Primary;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
 #[derive(Clone)]
 pub struct Panel {
-    pub sources: Arc<Vec<Source>>,
-    pub server: Arc<ScopedTaskServer>,
+    pub sources: Sources,
+    pub server: Primary,
     pub harness: String,
     pub host: String,
 }
@@ -109,12 +113,7 @@ impl Panel {
                 fields.insert("parentSessionKey".into(), json!(parent));
             }
         }
-        if let Some(held) = row.pointer("/human_stop/held").and_then(Value::as_bool) {
-            let meta = native.entry("meta").or_insert_with(|| json!({}));
-            if let Some(fields) = meta.as_object_mut() {
-                fields.insert("humanStopHeld".into(), json!(held));
-            }
-        }
+        session_filter::project_human_stop(&mut native, row.pointer("/human_stop/held").and_then(Value::as_bool));
         native.entry("title").or_insert(json!(id));
         native.entry("status").or_insert(json!("unknown"));
         Ok(Value::Object(native))
@@ -139,8 +138,8 @@ impl Panel {
             }
         })?;
         let owner = &mapping["owner"];
-        let source = self
-            .sources
+        let sources = self.sources();
+        let source = sources
             .iter()
             .find(|s| {
                 matches_owner(
@@ -151,28 +150,13 @@ impl Panel {
             })
             .ok_or_else(|| error(StatusCode::CONFLICT, "unverified owner"))?;
         let panel = Self {
-            server: source.server.clone(),
+            server: source.server.clone().into(),
             host: source.host.clone(),
             harness: source.harness.clone(),
             sources: self.sources.clone(),
         };
         Ok((panel, mapping))
     }
-}
-
-fn matches_owner(
-    owner: &Value,
-    source: (&str, &str, &str),
-    target: (Option<&str>, &str, &str),
-) -> bool {
-    let (instance, node, kind) = source;
-    let (host, harness, id) = target;
-    kind == harness
-        && host.is_none_or(|h| h == node)
-        && owner["instance_ref"] == instance
-        && owner["node_ref"] == node
-        && owner["native_session_id"] == id
-        && owner["harness"] == harness
 }
 
 /// The panel key of the session that created or spawned this one: the
@@ -227,37 +211,11 @@ fn owner_requires_exact_registration() {
     ));
 }
 
-#[derive(Deserialize)]
-struct Filter {
-    status: Option<String>,
-    harness: Option<String>,
-    limit: Option<usize>,
-}
 async fn list(
     State(panel): State<Panel>,
-    Query(filter): Query<Filter>,
+    Query(filter): Query<session_filter::Filter>,
 ) -> Result<Json<Value>, Error> {
-    let value = panel.listing().await;
-    let mut rows = Vec::new();
-    for row in value.rows {
-        if filter
-            .harness
-            .as_ref()
-            .is_none_or(|h| row["harness"] == h.as_str())
-            && filter
-                .status
-                .as_ref()
-                .is_none_or(|s| row["status"] == s.as_str())
-        {
-            rows.push(row)
-        }
-    }
-    let total = rows.len();
-    rows.truncate(filter.limit.unwrap_or(total));
-    Ok(Json(
-        json!({"sessions":rows,"total":total,"complete":value.degraded.is_empty(),
-            "partial":!value.degraded.is_empty(),"degraded":value.degraded}),
-    ))
+    Ok(Json(session_filter::project(panel.listing().await, &filter)))
 }
 
 /// The first configured source of `wanted`: each owner profile serves one
@@ -286,11 +244,12 @@ async fn models(
     let panel = if query.harness == panel.harness {
         panel
     } else {
-        let index = source_for_harness(panel.sources.iter().map(|s| s.harness.as_str()), &query.harness)
+        let sources = panel.sources();
+        let index = source_for_harness(sources.iter().map(|s| s.harness.as_str()), &query.harness)
             .ok_or_else(|| error(StatusCode::NOT_FOUND, "unknown harness"))?;
-        let source = &panel.sources[index];
+        let source = &sources[index];
         Panel {
-            server: source.server.clone(),
+            server: source.server.clone().into(),
             host: source.host.clone(),
             harness: source.harness.clone(),
             sources: panel.sources.clone(),
@@ -410,7 +369,7 @@ async fn message(
         "queue" => "queue",
         _ => return Err(error(StatusCode::BAD_REQUEST, "unknown delivery mode")),
     };
-    if missing_message_host(panel.sources.len(), input.host_id.as_deref()) {
+    if missing_message_host(panel.sources().len(), input.host_id.as_deref()) {
         return Err(error(StatusCode::BAD_REQUEST, "explicit host required"));
     }
     let (panel, target) = panel

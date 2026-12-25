@@ -115,7 +115,7 @@ impl WorkflowApplication {
             }
             matches!(observed.outcome, Ok(None))
         };
-        if remote_wait && dispatch["remote"] == true {
+        if remote_wait && (dispatch["remote"] == true || super::ask_accepted::reconcile::observation_present(dispatch)) {
             tokio::time::sleep(Duration::from_millis(REMOTE_POLL_MS)).await;
         }
     }
@@ -140,6 +140,11 @@ impl WorkflowApplication {
         dispatch: &Value,
         error: String,
     ) {
+        if super::ask_accepted::reconcile::observation_present(dispatch) {
+            // An observed message is not authorization to interrupt a native turn.
+            self.fail_ask_with_retry(id, source, journal, call, &error, false, Some(dispatch));
+            return;
+        }
         if self
             .jobs
             .get(id)
@@ -233,7 +238,20 @@ impl WorkflowApplication {
         call: &PendingCall,
         dispatch: &Value,
     ) {
-        let (Some(fleet), Some(host)) = (FLEET.get(), self.host.as_ref()) else {
+        let Some(host) = self.host.as_ref() else { return; };
+        let observed_prompt = super::ask_accepted::reconcile::observed_prompt(dispatch).map(str::to_owned);
+        let observed_only = super::ask_accepted::reconcile::observation_present(dispatch);
+        if observed_only && observed_prompt.is_none() {
+            self.fail_ask_with_retry(id, source, journal, call,
+                "observed delivery evidence is no longer valid; not sent again", false, Some(dispatch));
+            return;
+        }
+        let port = if dispatch["remote"] == true { FLEET.get() } else if observed_only { host.reads.get() } else { None };
+        let Some(port) = port else {
+            if observed_only {
+                self.fail_ask_with_retry(id, source, journal, call,
+                    "observed prompt cannot be read; not sent again", false, Some(dispatch));
+            }
             return;
         };
         let Some(session_ref) = dispatch["session_ref"].as_str().map(str::to_owned) else {
@@ -244,7 +262,7 @@ impl WorkflowApplication {
             return;
         }
         let application = self.clone_for_task();
-        let (fleet, host) = (Arc::clone(fleet), Arc::clone(host));
+        let (port, host) = (Arc::clone(port), Arc::clone(host));
         let (id, source, journal, call) = (
             id.to_owned(),
             source.to_owned(),
@@ -255,12 +273,13 @@ impl WorkflowApplication {
         let last_message_id = dispatch["last_message_id"].as_str().map(str::to_owned);
         tokio::spawn(async move {
             let read = |request| {
-                let fleet = Arc::clone(&fleet);
+                let port = Arc::clone(&port);
                 let identity = host.identity.clone();
                 async move {
-                    fleet
+                    port
                         .call(&identity, request)
                         .await
+                        .filter(|result| !observed_only || result.is_error != Some(true))
                         .and_then(|result| result.structured_content)
                         .unwrap_or(Value::Null)
                 }
@@ -269,8 +288,17 @@ impl WorkflowApplication {
                 || WORKFLOW_TURN_CURSOR.into(),
                 |turn| format!("{WORKFLOW_TURN_CURSOR}:{turn}"),
             );
-            let messages = read_remote_workflow_messages(&read, &session_ref, cursor).await;
-            let status = if messages.get("observation").is_some() || messages.get("code").is_some()
+            let messages = if observed_only {
+                read(catalog::Request::Session(catalog::Session::Messages {
+                    session_ref:session_ref.clone(),cursor:None,
+                })).await
+            } else {
+                read_remote_workflow_messages(&read, &session_ref, cursor).await
+            };
+            let evidence_current = !observed_only || super::ask_accepted::reconcile::reconcile(
+                &dispatch["ask_delivery_baseline"], &messages, unix_ms()
+            ).is_some_and(|observed| observed == dispatch["observed_delivery"]);
+            let status = if !evidence_current || messages.get("observation").is_some() || messages.get("code").is_some()
             {
                 Value::Null
             } else {
@@ -282,7 +310,7 @@ impl WorkflowApplication {
             // Whether the turn runs, as the child's own status says (None: it says nothing, e.g. a chat with no tab).
             let turn = super::ask_accepted::child_turn(&status, dispatch["dispatched_at"].as_u64().unwrap_or(u64::MAX));
             let mut observed = AskObservation {
-                activity: (!messages.is_null()).then(|| {
+                activity: (evidence_current && !messages.is_null()).then(|| {
                     digest(
                         json!([
                             status["status"],
@@ -295,8 +323,8 @@ impl WorkflowApplication {
                         .as_bytes(),
                     )
                 }),
-                last_assistant: reply_for_ask(&messages, dispatch["turn_id"].as_str()),
-                terminal_turn: matches!(
+                last_assistant: (!observed_only).then(|| reply_for_ask(&messages, dispatch["turn_id"].as_str())).flatten(),
+                terminal_turn: !observed_only && matches!(
                     status["event"].as_str(),
                     Some("completed" | "failed" | "stopped")
                 ) && !matches!(
@@ -304,14 +332,20 @@ impl WorkflowApplication {
                     Some("running" | "active")
                 ),
                 read_error: remote_read_error(&messages),
-                outcome: remote_answer(
-                    &status,
-                    &messages,
-                    last_message_id.as_deref(),
-                    dispatch["turn_id"].as_str(),
-                ),
+                outcome: if observed_only {
+                    if evidence_current {
+                        super::remote_poll::remote_observed_answer(&status, &messages, last_message_id.as_deref(),
+                            observed_prompt.as_deref().expect("validated observed prompt"))
+                    } else { Ok(None) }
+                } else {
+                    remote_answer(&status, &messages, last_message_id.as_deref(), dispatch["turn_id"].as_str())
+                },
             };
-            if let Some(native) = messages.get("observation") {
+            if observed_only {
+                observed.last_assistant = observed.outcome.as_ref().ok()
+                    .and_then(|answer| answer.as_ref().map(|answer| answer.text.clone()));
+            }
+            if !observed_only && let Some(native) = messages.get("observation") {
                 observed = if dispatch["turn_id"]
                     .as_str()
                     .is_none_or(|id| messages["workflow_turn"] == id)

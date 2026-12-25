@@ -177,6 +177,10 @@ impl Sessions {
         Self::with_anchor(config, anchor)
     }
 
+    pub(in crate::adapters::browser) async fn verify_anchor(&mut self, config: &Config) -> Result<(), RpcError> {
+        self.anchor.verify_scope(config).await
+    }
+
     /// A send may replace a vanished anchor too (somebody closed that tab): without it every later send of the runner
     /// is refused. Not while the anchor holds a reserved draft: that draft is lost with its tab.
     pub(super) async fn verify_send_anchor(&mut self, config: &Config) -> Result<(), RpcError> {

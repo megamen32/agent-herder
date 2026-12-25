@@ -14,6 +14,7 @@ mod deliver;
 mod engine;
 mod lease;
 mod routes;
+mod recorded;
 mod stale;
 mod stale_apply;
 mod types;
@@ -24,6 +25,8 @@ mod delivery_tests;
 mod tests;
 
 pub use decide::outbox_key;
+pub use recorded::{recorded_key,recorded_keys};
+use recorded::{decode_record,record_matches_key};
 pub use deliver::{OutboxStore, deliver_due, deliver_due_if, outbox_for_child, outbox_status};
 pub use stale::{
     STALE_REASON, StaleClose, StalePlan, StalePolicy, StaleReason, StaleRow, plan_stale,
@@ -32,7 +35,7 @@ pub use stale::{
 pub use stale_apply::{ApplyPolicy, ApplyTally, CloseOutcome, apply_plan};
 pub use routes::{
     CallbackRoute, callback_descriptor, callback_message_prefix, callback_route,
-    configure_callback_delivery, harness_serves, pending,
+    configure_callback_delivery, extend_callback_delivery, harness_serves, pending,
 };
 pub use types::{
     Admission, CompletionCore, Lease, OutboxError, OutboxItem, ParentSink, ParentSinkError,

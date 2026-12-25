@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use super::*;
 
 /// Cloud-completion enrollments the local TypeScript daemon spooled on this
@@ -59,7 +60,7 @@ pub(super) fn spool_entry(raw: &[u8], now_ms: u64) -> SpoolEntry {
     }
 }
 
-pub(super) async fn ingest_spool(owners: &[BoundOwner]) {
+pub(super) async fn ingest_spool(owners: &[Arc<BoundOwner>]) {
     let Some(dir) = spool_dir() else { return };
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return;

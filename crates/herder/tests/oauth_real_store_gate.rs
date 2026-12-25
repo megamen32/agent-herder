@@ -1,4 +1,6 @@
 //! Real existing OAuth store via a private test-process pipe. Not an HTTP transport.
+#[path = "support/fixture_root.rs"]
+mod fixture_root;
 use herder::{
     auth::identity::{Caller, ConnectionIdentity, OAuthAuthority, OAuthPolicy, VerifiedOAuthGrant},
     mcp::{
@@ -88,14 +90,7 @@ impl ApplicationPort for App {
 #[ignore = "requires compiled existing McpOAuthTokenStore and node"]
 async fn real_store_revocation_denies_same_gate_before_application() {
     let module = std::env::var("HERDER_OAUTH_STORE_MODULE").expect("path to built existing store");
-    let dir = std::env::temp_dir().join(format!(
-        "herder-oauth-test-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let dir = std::env::temp_dir().join(fixture_root::unique("herder-oauth-test"));
     std::fs::create_dir_all(&dir).unwrap();
     let script =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/oauth_store_fixture.mjs");

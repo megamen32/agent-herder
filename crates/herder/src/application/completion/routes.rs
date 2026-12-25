@@ -17,6 +17,57 @@ pub fn configure_callback_delivery(routes: Vec<CallbackRoute>, message_prefix: O
     *CALLBACK_PREFIX.write().expect("callback prefix lock") = message_prefix;
 }
 
+/// Adds the routes of owners started later. The message prefix and the routes
+/// already registered stay as they are; `configure_callback_delivery` would
+/// replace both.
+pub fn extend_callback_delivery(routes: Vec<CallbackRoute>) {
+    let mut current = CALLBACK_ROUTES.write().expect("callback routes lock");
+    *current = merge_routes(&current, routes);
+}
+
+/// Pure: the existing routes, then each new route that is not yet present.
+fn merge_routes(current: &[CallbackRoute], added: Vec<CallbackRoute>) -> Vec<CallbackRoute> {
+    let mut merged = current.to_vec();
+    for route in added {
+        if !merged.contains(&route) {
+            merged.push(route);
+        }
+    }
+    merged
+}
+
+#[cfg(test)]
+mod merge_tests {
+    use super::*;
+
+    fn route(host: &str, harness: &str) -> CallbackRoute {
+        CallbackRoute {
+            host: host.into(),
+            harness: harness.into(),
+        }
+    }
+
+    #[test]
+    fn merge_keeps_order_and_skips_duplicates() {
+        let cases = [
+            (vec![], vec![route("a", "x")], vec![route("a", "x")]),
+            (
+                vec![route("a", "x")],
+                vec![route("a", "x"), route("b", "y")],
+                vec![route("a", "x"), route("b", "y")],
+            ),
+            (
+                vec![route("a", "x"), route("b", "y")],
+                vec![],
+                vec![route("a", "x"), route("b", "y")],
+            ),
+        ];
+        for (current, added, want) in cases {
+            assert_eq!(merge_routes(&current, added), want);
+        }
+    }
+}
+
 pub fn callback_message_prefix() -> String {
     CALLBACK_PREFIX
         .read()
@@ -121,15 +172,17 @@ pub fn pending(
     now: u64,
 ) -> Result<Vec<OutboxItem>, OutboxError> {
     let mut statement = connection
-        .prepare("SELECT value_json FROM settings WHERE scope=?1")
+        .prepare("SELECT setting_key,value_json FROM settings WHERE scope=?1")
         .map_err(|_| OutboxError::StoreUnavailable)?;
     let rows = statement
-        .query_map([SCOPE], |row| row.get::<_, String>(0))
+        .query_map([SCOPE], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?)))
         .map_err(|_| OutboxError::StoreUnavailable)?;
     let mut pending = Vec::new();
     for row in rows {
-        let record: Record = serde_json::from_str(&row.map_err(|_| OutboxError::StoreUnavailable)?)
-            .map_err(|_| OutboxError::StoreUnavailable)?;
+        let (key,raw)=row.map_err(|_|OutboxError::StoreUnavailable)?;
+        // Retain corrupt evidence for the exact status tool. Never send it,
+        // and never block unrelated valid pending rows behind it.
+        let Ok(record)=decode_record(&key,&raw) else { continue; };
         if !record.finished && now >= record.ready_at {
             pending.push(record.item);
         }

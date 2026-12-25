@@ -119,7 +119,7 @@ impl BoundedNativeHandoff for AhapOpenCode {
     fn codex_turn_settings(&self) -> bool {
         self.policy.harness == "codex" && self.mutation_ready()
     }
-    fn model_switch(&self) -> bool { model_switch::declared(self.capabilities()) && self.mutation_ready() }
+    fn model_switch(&self) -> bool { model_switch::declared(&self.capabilities()) && self.mutation_ready() }
     fn current_turn_settings(
         &self,
         address: &SessionAddress,
@@ -225,10 +225,7 @@ impl BoundedNativeHandoff for AhapOpenCode {
                 .map_err(|_| SubmitError::DefinitelyNotSent {
                     reason: "AHAP pre-admission snapshot unavailable".into(),
                 })?;
-        let checked = crate::domain::adapter::decide_send(
-            &snapshot,
-            &crate::domain::adapter::SendCommand { mode: plan.mode },
-        )
+        let checked = crate::domain::adapter::recheck_send(&snapshot, plan.mode)
         .map_err(|_| SubmitError::DefinitelyNotSent {
             reason: "AHAP mode, activity or stop guard rejected delivery".into(),
         })?;
@@ -281,7 +278,7 @@ impl BoundedNativeHandoff for AhapOpenCode {
                 options["serviceTier"] = json!(tier);
             }
         }
-        if options.get("model").is_none() && let Some(model) = model_switch::requested_model(self.capabilities(), payload.settings) { options["model"] = json!(model); }
+        if options.get("model").is_none() && let Some(model) = model_switch::requested_model(&self.capabilities(), payload.settings) { options["model"] = json!(model); }
         if let Some(turn) = &plan.expected_turn { options["expectedTurnId"] = json!(turn); }
         if self.automatic_delivery {
             options["origin"] = json!("automation");
@@ -304,7 +301,7 @@ impl AhapOpenCode {
         let result = self
             .client
             .call("sendMessage", params)
-            .map_err(transport_failure)?;
+            .map_err(|error| turn_failure(error, &target, key, &self.policy.harness, recovery))?;
         let admitted = result.get("admitted").and_then(Value::as_bool) == Some(true)
             || matches!(
                 result.get("admission").and_then(Value::as_str),

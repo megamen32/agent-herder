@@ -1,5 +1,7 @@
 #![cfg(target_os = "linux")]
 #![allow(dead_code)]
+#[path = "../support/fixture_root.rs"]
+mod fixture_root;
 mod owner_enroll {
     pub use herder::adapters::profiles;
 } // scoped_profile.rs expects the binary's re-export

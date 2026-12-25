@@ -1,9 +1,10 @@
 //! Candidate schema and version fences only; no live migration or gate proof.
+#[path = "support/fixture_root.rs"]
+mod fixture_root;
 use herder::{application::target::SessionRegistry, domain::address::SessionRef, store::Writer};
 use rusqlite::{Connection, functions::FunctionFlags};
 use std::{
     path::PathBuf,
-    time::{SystemTime, UNIX_EPOCH},
 };
 struct Fixture(PathBuf);
 impl Drop for Fixture {
@@ -24,14 +25,7 @@ fn connection(path: &PathBuf, version: i32) -> Connection {
     c
 }
 fn fixture() -> Fixture {
-    let f = Fixture(std::env::temp_dir().join(format!(
-            "herder-humanstop-v3-{}-{}.db",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        )));
+    let f = Fixture(std::env::temp_dir().join(format!("{}.db", fixture_root::unique("herder-humanstop-v3"))));
     drop(Writer::create_file(&f.0).unwrap());
     let mut c = connection(&f.0, 1);
     let t = c.transaction().unwrap();

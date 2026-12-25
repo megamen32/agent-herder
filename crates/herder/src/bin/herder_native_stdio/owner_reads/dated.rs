@@ -55,6 +55,7 @@ pub(super) fn answer<E>(
     let own = store.filter(|store| store.knows(&newest)).map(|store| store.read(window));
     let (own, failure) = chosen(own);
     let from_store = own.is_some();
+    let mut source = if from_store { Source::Store } else { Source::Index };
     // The list of a web account costs no page and tells when every session lived. Without it more
     // sessions stay unknown, and a search by project, which needs it, fails below.
     let listed = if !from_store && (input.project.is_some() || profile(&policy.harness).web_inventory) {
@@ -62,15 +63,21 @@ pub(super) fn answer<E>(
     } else {
         Ok(BTreeMap::new())
     };
+    let elsewhere = elsewhere(listed.as_ref().ok(), window);
     let mut history = match own {
         Some(history) => history,
-        None => history::indexed(&*read_store(policy)?, &index_keys(&corpus)?, &elsewhere(listed.as_ref().ok(), window), window).map_err(|_| "search_index_unavailable")?,
+        None => history::indexed(&*read_store(policy)?, &index_keys(&corpus)?, &elsewhere, window).map_err(|_| "search_index_unavailable")?,
     };
     if from_store {
         let foreign = registered_to_others(policy, instance, history.sessions.keys())?;
         history.entries.retain(|entry| !foreign.contains(&entry.session));
     } else {
         let listed = if input.project.is_some() { listed? } else { listed.unwrap_or_default() };
+        // Sessions of an account that could have worked then are few, so they are asked themselves.
+        let alive: BTreeSet<_> = listed.keys().filter(|id| !elsewhere.contains(*id)).cloned().collect();
+        if profile(&policy.harness).web_inventory && live::fits(window, chrono::Utc::now().timestamp_millis()) {
+            source = live::read(&mut history, &alive, window, started, native);
+        }
         history.sessions.extend(listed.iter().map(|(id, row)| (id.clone(), observed_meta(row))));
     }
     if let Some(wanted) = &input.project {
@@ -90,7 +97,7 @@ pub(super) fn answer<E>(
     let found = history::pick(&history.entries, query.as_ref());
     let exact_ms = started.elapsed().as_millis();
     let mut value = page(&found, &history, &references, &policy.harness, limit);
-    describe(&mut value, &history, window, from_store, corpus.truncated, failure);
+    describe(&mut value, &history, window, source, corpus.truncated, failure);
     value["mode"] = json!(input.mode);
     value["authorized_sessions"] = json!(corpus.sessions.len());
     let started = Instant::now();
@@ -100,6 +107,17 @@ pub(super) fn answer<E>(
     let semantic_ms = started.elapsed().as_millis();
     value["timings"] = json!({"exactMs":exact_ms,"semanticMs":semantic_ms,"totalMs":exact_ms+semantic_ms});
     Ok(value)
+}
+
+/// Whose word an answer is.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) enum Source {
+    /// The harness's store on this machine.
+    Store,
+    /// The account, asked for these hours.
+    Account,
+    /// The messages herder has read.
+    Index,
 }
 
 /// Pure: the harness's own history if it was read; otherwise nothing, which leaves the index, and why.
@@ -167,20 +185,27 @@ fn page(found: &[Found], history: &History, references: &BTreeMap<&str, &Session
         "continue_from":found.get(limit).and_then(|next| iso(next.first_ms))})
 }
 
-/// Pure: what the answer covers, and what it could not see.
-fn describe(value: &mut Value, history: &History, window: Window, from_store: bool, truncated: bool, failure: Option<&str>) {
+/// Pure: what the answer covers, and what it could not see. Herder may have read only a part of any
+/// chat, so an answer from its index is never complete.
+fn describe(value: &mut Value, history: &History, window: Window, source: Source, truncated: bool, failure: Option<&str>) {
+    let from_store = source == Source::Store;
     let mut limitations = Vec::new();
     if let Some(code) = failure {
         limitations.push(format!("The harness's own history could not be read ({code}); only messages herder has read were searched."));
     }
     if history.unread > 0 && from_store {
         limitations.push(format!("{} sessions of this span have no readable record left.", history.unread));
-    } else if history.unread > 0 {
+    } else if history.unread > history.reading {
         limitations.push(format!(
-            "{} sessions were never read by herder or have no message times: what they did in this span is unknown. Read one with session_messages to include it.",
-            history.unread
+            "{} sessions were not read for these hours: what they did in this span is unknown. An account is asked for spans of up to three days.",
+            history.unread - history.reading
         ));
     }
+    if history.reading > 0 {
+        limitations.push(format!("{} sessions are being read right now: ask again in half a minute.", history.reading));
+    }
+    // The sessions of another time, named below, take nothing from an answer.
+    let covered = source != Source::Index && limitations.is_empty() && history.stopped_at_ms.is_none() && (from_store || !truncated);
     if history.elsewhere > 0 {
         limitations.push(format!("{} sessions were not looked at: by their account's list they ended before this span or began after it.", history.elsewhere));
     }
@@ -190,9 +215,7 @@ fn describe(value: &mut Value, history: &History, window: Window, from_store: bo
     if history.stopped_at_ms.is_some() {
         limitations.push("Reading stopped for lack of time at read_up_to; ask for the rest separately or narrow the span.".to_owned());
     }
-    // Herder may have read only a part of any chat, so only the harness's own store can be complete.
-    let covered = from_store && limitations.is_empty();
-    value["source"] = json!(if from_store { "harness_history" } else { "herder_index" });
+    value["source"] = json!(if source == Source::Index { "herder_index" } else { "harness_history" });
     value["window"] = json!({"from":iso(window.from_ms),"to":iso(window.to_ms)});
     value["coverage"] = json!(if covered { "complete" } else { "partial" });
     value["complete"] = json!(covered && value["has_more"] == false);
@@ -309,16 +332,20 @@ mod tests {
     fn table_an_answer_says_what_it_did_not_see() {
         let window = Window { from_ms: 0, to_ms: 1000 };
         let whole = History::default;
-        for (history, from_store, truncated, failure, complete, notes) in [
-            (whole(), true, true, None, true, 0),
-            (whole(), false, false, None, false, 0),
-            (whole(), false, true, None, false, 1),
-            (whole(), false, false, Some("history_unreadable"), false, 1),
-            (History { unread: 2, ..whole() }, true, false, None, false, 1),
-            (History { stopped_at_ms: Some(500), ..whole() }, true, false, None, false, 1),
+        for (history, source, truncated, failure, complete, notes) in [
+            (whole(), Source::Store, true, None, true, 0),
+            (whole(), Source::Index, false, None, false, 0),
+            (whole(), Source::Index, true, None, false, 1),
+            (whole(), Source::Index, false, Some("history_unreadable"), false, 1),
+            (History { unread: 2, ..whole() }, Source::Store, false, None, false, 1),
+            (History { stopped_at_ms: Some(500), ..whole() }, Source::Store, false, None, false, 1),
+            (whole(), Source::Account, false, None, true, 0),
+            (whole(), Source::Account, true, None, false, 1),
+            (History { elsewhere: 9, ..whole() }, Source::Account, false, None, true, 1),
+            (History { unread: 2, reading: 1, ..whole() }, Source::Account, false, None, false, 2),
         ] {
             let mut value = json!({"has_more":false});
-            describe(&mut value, &history, window, from_store, truncated, failure);
+            describe(&mut value, &history, window, source, truncated, failure);
             assert_eq!(value["complete"], complete, "{value}");
             assert_eq!(value["limitations"].as_array().unwrap().len(), notes, "{value}");
         }

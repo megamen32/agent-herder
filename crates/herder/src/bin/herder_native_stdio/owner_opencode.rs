@@ -90,4 +90,6 @@ pub struct BoundOwner {
     pub instance: InstanceRef,
     pub caller_session: Option<DeliveryPeer>,
     pub(super) startup_reason: Option<String>,
+    /// Refresh facts of the runner behind this owner (see owner_refresh).
+    pub seat: super::owner_refresh::seat::SeatInfo,
 }

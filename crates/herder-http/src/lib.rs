@@ -6,6 +6,7 @@ pub mod fleet_api;
 pub mod history;
 #[cfg(unix)]
 pub mod mailbox;
+pub mod primary;
 
 /// Collect the trusted owner profiles passed to the HTTP runtime.
 pub fn profile_paths(args: &[&str]) -> Result<Vec<std::path::PathBuf>, &'static str> {
@@ -22,6 +23,7 @@ pub fn profile_paths(args: &[&str]) -> Result<Vec<std::path::PathBuf>, &'static 
             | "--auth-config"
             | "--web-root"
             | "--public-origin"
+            | "--owner-profile-list"
             | "--issue-oauth-token" => {
                 index += 2;
             }

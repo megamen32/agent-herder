@@ -85,6 +85,11 @@ impl ScopedAuthority {
                     Some(result(body, true)?),
                 )
             }
+            CreatePromptOutcome::DeliveryTurnFailed {session,diagnostic} => {
+                let s=session.0;
+                ("completed",Some(s.clone()),Some(delivery_task.to_owned()),
+                    Some(result(json!({"create":{"effect":"confirmed","session_ref":s},"prompt":diagnostic}),true)?))
+            }
             CreatePromptOutcome::DeliveryBrowserOutcomeUnknown {
                 session,
                 diagnostic,

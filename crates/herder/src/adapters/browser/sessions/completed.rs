@@ -126,12 +126,10 @@ impl Sessions {
         super::super::stream_rows::or_stream(read, super::super::stream_rows::of(config, remote, session, limit).await)
     }
 
-    /// The chat has a tab of its own that is not the anchor, or herder knows it only from the account's lists.
+    /// The chat is not read on the anchor but through its own tab (see `own_tab`).
     fn shown_elsewhere(&self, config: &Config, remote: &str) -> Result<bool, RpcError> {
-        Ok(match self.saved_target(config, remote).map_err(|e| { crate::adapters::chatgpt::diag_emit(&format!("chatgpt read step=saved_target error={e:?}")); e })? {
-            Some(target) => target != self.anchor.target(),
-            None => super::super::seen_chats::known(config).contains_key(remote),
-        })
+        let target = self.saved_target(config, remote).map_err(|e| { crate::adapters::chatgpt::diag_emit(&format!("chatgpt read step=saved_target error={e:?}")); e })?;
+        Ok(super::read_step::own_tab(target.as_deref(), self.anchor.target(), config.provider == Provider::ChatGpt && config.bezbrowser.is_some()))
     }
 
     /// `place`: what is read on the tab of `remote`, the chat itself or a task of the Dot.

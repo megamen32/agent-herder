@@ -71,17 +71,10 @@ impl ChatGptReader {
         }
     }
 
-    /// The page loads its chat again, unless its script reads an answer stream (see `reload`): `false` then, nothing was done.
-    /// The reload destroys the evaluation context; an error here is expected and says nothing.
+    /// Use the same final document guard as a script-version reload; if the composer or its attachments
+    /// cannot be observed, retain the original read/baseline refusal instead of destroying a possible draft.
     pub(crate) async fn reload_page(&mut self, why: &'static str) -> bool {
-        let streams = self.network_streams_open().await;
-        if !super::super::reload::allowed(streams) {
-            super::diag::emit(&format!("chatgpt page not loaded again ({why}): it is reading an answer stream"));
-            return false;
-        }
-        super::diag::emit(&format!("chatgpt page loaded again ({why}) streams={streams:?}"));
-        let _ = self.cdp.evaluate(super::super::reload::RELOAD_JS).await;
-        true
+        self.cdp.reload_guarded(why).await
     }
 
     /// The baseline again after one reload of the page; the first error stands when it does not help.

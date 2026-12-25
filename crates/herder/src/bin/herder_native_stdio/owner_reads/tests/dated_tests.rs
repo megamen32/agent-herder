@@ -153,7 +153,9 @@ fn a_session_that_lived_at_another_time_is_not_unknown() {
         f.create("alice", id, &f.policy.instance, &format!("native-{id}"));
     }
     let native = |method: &str, _: Value| -> Result<Value, ReadError> {
-        assert_eq!(method, "listSessions", "no session is opened");
+        if method != "listSessions" {
+            return Err(ReadError("unsupported".into()));
+        }
         Ok(json!([
             {"id":"native-ended","lastActivity":"2026-12-12T20:00:00Z"},
             {"id":"native-began-later","lastActivity":"2026-12-20T20:00:00Z","meta":{"createdAt":"2026-12-14T00:00:00Z"}},
@@ -169,4 +171,64 @@ fn a_session_that_lived_at_another_time_is_not_unknown() {
     let gone = |_: &str, _: Value| -> Result<Value, ReadError> { Err(ReadError("offline".into())) };
     let result = payload(f.invoke(dated("needle", "2026-12-13", "2026-12-13"), gone));
     assert_eq!((found(&result), &result["unread_sessions"]), (vec!["read"], &json!(4)), "{result}");
+}
+
+fn claude(ids: &[&str]) -> Fixture {
+    let mut f = web(&[("tail", "2026-12-20T09:00:00Z", "needle of another day")]);
+    f.policy.harness = "claude".into();
+    for id in ids {
+        f.create("alice", id, &f.policy.instance, &format!("native-{id}"));
+    }
+    f
+}
+
+fn alive(ids: &[&str]) -> Value {
+    ids.iter().map(|id| json!({"id":id,"title":"Close webmin","lastActivity":"2026-12-20T20:00:00Z","meta":{"createdAt":"2026-12-10T00:00:00Z"}})).collect()
+}
+
+/// Herder has read none of these hours, so the account is asked for them, and only for them.
+#[test]
+fn the_hours_of_a_web_session_are_read_when_they_are_asked_for() {
+    let f = claude(&["one", "two"]);
+    let calls = std::cell::RefCell::new(Vec::new());
+    let native = |method: &str, params: Value| -> Result<Value, ReadError> {
+        if method == "listSessions" {
+            return Ok(alive(&["native-tail", "native-one", "native-two"]));
+        }
+        assert_eq!(method, "listHistory");
+        let options = &params["options"];
+        assert_eq!((&options["fromMs"], &options["toMs"]), (&json!(at("2026-12-13T00:00:00Z")), &json!(at("2026-12-14T00:00:00Z"))));
+        calls.borrow_mut().push(options["ids"].clone());
+        let entry = |id: &str, role: &str, text: &str| json!({"id":id,"atMs":at("2026-12-13T09:00:00Z"),"role":role,"text":text});
+        Ok(if calls.borrow().len() == 1 {
+            json!({"entries":[entry("native-one", "tool", "Bash systemctl stop needle")],"read":["native-one", "native-tail"],"pending":["native-two"]})
+        } else {
+            json!({"entries":[entry("native-two", "user", "stop the needle")],"read":["native-two"],"pending":[]})
+        })
+    };
+    let result = payload(f.invoke(dated("needle", "2026-12-13", "2026-12-13"), native));
+    let mut rows = found(&result);
+    rows.sort_unstable();
+    assert_eq!(rows, ["one", "two"], "{result}");
+    assert_eq!(result["results"][0]["title"], "Close webmin", "{result}");
+    assert_eq!((&result["source"], &result["coverage"], &result["unread_sessions"]), (&json!("harness_history"), &json!("complete"), &json!(0)), "{result}");
+    assert_eq!(*calls.borrow(), [json!(["native-one", "native-tail", "native-two"]), json!(["native-two"])]);
+}
+
+#[test]
+fn hours_that_are_still_being_read_are_named() {
+    let f = claude(&["one"]);
+    let native = |method: &str, _: Value| -> Result<Value, ReadError> {
+        Ok(if method == "listSessions" { alive(&["native-tail", "native-one"]) } else { json!({"entries":[],"read":["native-tail"],"pending":["native-one"]}) })
+    };
+    let result = payload(f.invoke(dated("needle", "2026-12-13", "2026-12-13"), native));
+    assert_eq!((&result["unread_sessions"], &result["coverage"], &result["complete"]), (&json!(1), &json!("partial"), &json!(false)), "{result}");
+    assert!(result["limitations"].to_string().contains("ask again"), "{result}");
+
+    // A runner that cannot read a span leaves the answer to the index.
+    let old = |method: &str, _: Value| -> Result<Value, ReadError> {
+        if method == "listSessions" { Ok(alive(&["native-tail", "native-one"])) } else { Err(ReadError("unsupported".into())) }
+    };
+    let result = payload(f.invoke(dated("needle", "2026-12-13", "2026-12-13"), old));
+    assert_eq!((&result["source"], &result["unread_sessions"]), (&json!("herder_index"), &json!(2)), "messages of a later day say nothing of this one: {result}");
 }

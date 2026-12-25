@@ -1,6 +1,19 @@
 # Roadmap
 
+## Очередь оставшихся задач (аудит 25.12.2026)
+
+Порядок по пользовательскому эффекту и безопасности; подробные пункты ниже остаются источником требований. Активные исполнители продолжают свою работу; эта очередь не назначает дублирующих задач.
+
+1. **Безопасность ввода и восстановления:** неизвестный receipt принятого ask — сверять свой промпт в новом окне сообщений, не повторять неизвестный эффект; не считать оборванный поток завершённым только по событию сокета.
+2. **Доступность интерфейса и доставки:** разбивать реальные `unavailable` операции веб-UI на отдельные проверяемые вертикальные срезы; проверять, что доказанный отказ до отправки не становится `outcome_unknown`; исправить несовместимый paired-выкат ChatGPT runner.
+3. **Задержки и ресурсы:** остаток watchdog/read census и парковки старых чатов; чтение холодных вкладок и очистка сирот; наблюдаемость ожидания общего ресурса.
+4. **Паритет и целостность:** старые unknown-черновики без текста — безопасное закрытие; оставшиеся ZCode/Hermes/Qoder AHAP-границы, разрешённые живые приёмки, внешние источники unfinished work; документированный остаток legacy TS.
+5. **Операционная приёмка и отложенные решения:** установленные проверки, quota/reset-провайдеры, миграция storage при подтверждённом триггере, архитектурные рефакторинги и будущие даты. Не считать fixture/merged PR доказательством живой приёмки.
+
+
 - [ ] Web UI on Rust herder-http (#761): these UI features answer "unavailable" because no Rust backend exists yet: autopilot goal control and choice resume; auto-compact runner; session labels; single queue item read/edit; minimax herder exec policy; permission mode change and session permission state (and `permission_respond` has no core handler); codex→opencode conversion; interactive visualization graph; quota-recovery wait state; human-stop row of state separation; adapter events, enable/disable, project-launch, RAG reindex/clear. `discover_instance` attaches capabilities only on the AHAP OpenCode owner, so attach buttons stay hidden for other owners. zcode queue resume answers synchronously while the UI expects a job id. Session target to another host is declared without probing the directory.
+
+- #761 narrow source/fixture follow-up: the held-session list in the UI filters the already scoped session list before the result limit, and reports partial/unknown coverage instead of a false empty list. The separate operator `state-separation` named-session row remains unported; live acceptance is still pending.
 
 - [ ] #504: [Move authority storage to PostgreSQL](docs/authority-storage.md) when a second writer host or sustained queue saturation justifies it. Move SQL behind domain operations before switching adapters.
 
@@ -16,7 +29,6 @@
 
 - [x] ChatGPT auto-continue: a finished turn whose answer does not report completion gets «продолжай» on the same automation tick, without the 30-minute stall wait and without an interrupt. It needs `AGENT_HERDER_STALL_WATCHDOG` on the owner, applies to the adapters that declare `singleTurn` (ChatGPT today) and is on by default for sessions created with `on_complete=notify_parent` for a parent session. `AGENT_HERDER_CHATGPT_AUTO_CONTINUE=off` disables it, `=all` continues every registered session; `AGENT_HERDER_CHATGPT_AUTO_CONTINUE_LIMIT` caps consecutive continuations (default 20, reset by a newer human or parent input). Done means `ГОТОВО`, `Готово`, `ИТОГ`, `Итог`, `DONE`, `Done`, `COMPLETED` or `Completed` at a line start, a pull request link, or an explicit completion phrase. A person is asked through `human_request` with the last answer when the answer ends with a question that is not an offer to continue, when three answers in a row repeat the previous one, or at the limit. A human stop or an outstanding question suspends it; an empty answer is left to the parent callback.
 - [ ] Child sessions follow-up (#476, review round 3): when create names a claude.ai `sender` and the caller is also a bound session, keep the bound session as `created_by_session` and the claude.ai sender as `parent_session` (today the record keeps only the sender), without the creator scan notifying the enrolled turn twice. A recovered create already honours the admitting request's `on_complete=none`; it should also take the callback target from that request rather than from the attribution an interrupted attempt stored. With `AGENT_HERDER_CHATGPT_AUTO_CONTINUE=all`, a stored claude.ai parent should not stop auto-continue when its callback was never enrolled (`on_complete=none` or a lost enrollment).
-- [ ] Auto-continue follow-up: the parent callback scan still reports every finished turn to the parent within five minutes, so a parent that answers with its own «продолжай» doubles the step. Skip the callback for a turn that auto-continue took over.
 
 - [x] ChatGPT model choice: the adapter selects any picker model before each send (decisions in `native/model_step.rs`, `model-picker.js` is DOM I/O only). Source: a session or workflow `settings.model` (forwarded only to adapters that declare `browserFeatures.modelSwitch`; other settings stay Codex-only), then the owner setting `AGENT_HERDER_CHATGPT_MODEL`, then `6.2 Sol Instant`. Empty or `current` keeps the page choice.
 - [ ] ChatGPT model picker follow-ups (PR #471 review): skip the restore when the owner changed the model meanwhile; reject or report `sendMessage` `options.model` on Browser AHAP providers that cannot switch models (DeepSeek, Z.ai); pass the model on the extension `recover` path and confirm the extension build before declaring `modelSwitch`.
@@ -40,9 +52,8 @@
 
 ## Proposed
 
-- Proposed (ChatGPT browser runner, rest after the 24.12 live work): (1) stale page scripts: `page_scripts` held 184 herder network scripts, 141 of them for tabs that no longer exist (maha 93, pro100 58) and 3 live tabs still bound to a lease; `sweep_network_scripts` (a quarter of an hour per browser) does not remove them: find why `orphaned()` skips them and clean them in one pass. (2) The stall watchdog does not read the page script's ring: a person writing into an old chat (no send of ours) or a tab appearing wakes the session only at its next `due` (at most 30 min for chats last sent to a day ago, #1026); wake it from the ring. (3) `held` (human stop) is still checked after the chat read (it needs the write gate, whose wait counts as a fail-open miss): count the gate miss separately and move the check before the read. (4) The read census (#1016) logs only reads that pass `owner_reads`; the reads of the stall watchdog and the callback scan go through the core's own AHAP adapter and are not counted there. (5) A stale uncertain draft (no chat, record unchanged for a day) answers `draft_stale` with a five minute retry (#1012/#1017); a terminal `failed` draft state would end the polling for good. (6) Read tabs (`readtab:N` in `tabs-*.json`: 9 on maha, 8 on pro100) are kept as the reading cache; a cleanup at runner start needs a rule for how long an unused one stays. (7) Our own implicit leases: the bridge hands a call without `leaseId` a lease of the caller's client id (6 h before 0.8.5, 5 min after); no runner path does that, but another client under the same id does: find who.
+- Proposed (ChatGPT browser runner, rest after the 24.12 live work): (2) The stall watchdog does not read the page script's ring: a person writing into an old chat (no send of ours) or a tab appearing wakes the session only at its next `due` (at most 30 min for chats last sent to a day ago, #1026); wake it from the ring. (3) `held` (human stop) is still checked after the chat read (it needs the write gate, whose wait counts as a fail-open miss): count the gate miss separately and move the check before the read. (4) The read census (#1016) logs only reads that pass `owner_reads`; the reads of the stall watchdog and the callback scan go through the core's own AHAP adapter and are not counted there. (5) A stale uncertain draft (no chat, record unchanged for a day) answers `draft_stale` with a five minute retry (#1012/#1017); a terminal `failed` draft state would end the polling for good. (6) Read tabs (`readtab:N` in `tabs-*.json`: 9 on maha, 8 on pro100) are kept as the reading cache; a cleanup at runner start needs a rule for how long an unused one stays. (7) Our own implicit leases: the bridge hands a call without `leaseId` a lease of the caller's client id (6 h before 0.8.5, 5 min after); no runner path does that, but another client under the same id does: find who.
 
-- Proposed: the parent-callback scan walks all registered children (630 on server-100, 24.12) and one pass took 28.5 s (`parent callback scan: children=630 thread_reads=25 elapsed_ms=28546`; usual passes 65–805 ms with 0–25 thread reads). It did not hold the delivery queue in the live check, but a pass that long can delay callbacks behind it: bound the scan (children with a pending callback only, thread reads per pass capped, long reads off the pass).
 - Proposed: the stall watchdog's remaining reads of old chats: sessions with `continuation` on are looked at every `auto_continue::POLL` ramp, and the fail-open step resets `failures`, so a chat with no mounted tab is read again about once a minute. Park it after N misses like `park::park_until` does for sessions the watchdog can do nothing for.
 
 - [x] Auto-continue: после явного финала («ГОТОВО», «Готово.», pull request link, см. `DONE` в `domain/auto_continue.rs`) сторож иногда шлёт ещё одно «продолжай» (живая проверка на maha-srv). Вероятная причина: слепой путь `domain/unobserved.rs::decide` (`snapshot_unobserved_continue`) не знает, что последний прочитанный ответ уже финальный, потому что решает только по `skips/status/actionable/blind_secs/continued`. Исправление: запомнить в состоянии сессии факт «последний наблюдавшийся ответ финальный» (флаг рядом с `blind_since`, файл `domain/auto_continue.rs` сейчас ровно на пределе, поэтому сначала вынести часть History в отдельный модуль), передавать его в `decide` и возвращать `Wait`; fail open: без наблюдавшегося финала поведение прежнее. TDD: интеграционный сценарий в `tests/canonical_waits/auto_continue.rs` («финальный ответ, затем слепое окно → не продолжать») и строки таблицы в `unobserved.rs`. (PR #732)
@@ -52,7 +63,6 @@
 
 - [ ] При переносе TS launcher передать в Rust launcher реальные capabilities из initialize адаптеров.
 
-- [ ] Review the existing npm dependency audit findings reported by `npm ci` (5 moderate, 11 high, 2 critical) and update affected dependencies after assessing impact.
 
 - [ ] Перенести AHAP-раннеры на Rust: припаркованные изменения TypeScript не проходят архитектурный запрет на новые и увеличенные файлы в `src/`; сохранить обработку событий и отсутствие повторов мутаций.
 - [ ] Перенести чтение реестра Notice Place v1 на Rust: листинг в `src/automation/v1-noticeplace-runtime.ts` увеличен (+16 строк, `f7b29c3d`) для постраничного чтения и не проходит архитектурный запрет на рост `.ts` в `src/`; сохранить отказ при неполном списке, единственную точную привязку сессии и только читающие вызовы.
@@ -70,7 +80,7 @@
 - [x] Simplify transcript access to raw export plus permanent navigation card — completed 2026-07-30; `export_transcript` supersedes internal context ranking and transcript search.
 - [ ] Event-driven ChatGPT `E-Frontier` secretary loop — proposed 2026-08-10; Telegram DM/group inbound event -> durable dedupe/wake -> authenticated Mac mini browser worker -> ChatGPT session continuation. Plan selection and browser/source gates pending.
 - [ ] quota-lens forecast v2 — proposed 2026-09-06; user request: more realistic ETA than gaussian point estimate. Tier 1 (do when quota history ≥ 3 days): interval forecast instead of point (median + 80% band from pairwise rate spread), robust burn-rate (Theil–Sen or trimmed mean) instead of gaussian mean, hour-of-day burn-risk heatmap from accumulated history. Tier 2 (only after 2–3 weeks of data): empirical-Bayes hourly rate priors (Gamma, shrinkage to global mean) → posterior ETA distribution; day-of-week factor only if variance decomposition shows effect. Rejected for now as premature: full MCMC/Kalman/ML.
-- **Выкат: `--chatgpt-runner` при paired-релизе.** `browser_runner_rollout.prepare` отказывает, если запуск paired (`launch['process_config']`), поэтому раннер ChatGPT нельзя обновить после перехода на paired; обновлять приходится unpaired-промоутом, а следующий paired-релиз должен брать профили из живого drop-in (раннер-выкат переписывает хэши chatgpt-профилей, и сборка paired с прежним списком падает на `public_configuration_changed`). Разрешить раннер в paired или брать профили для `dev-release build` из live автоматически. Также `dev-release build` требует, чтобы бинарники были не group-writable и `worker` в process-input совпадал с путём (`input_worker_mismatch`, `writable_by_others`): готовить через `install -m 700`. Состояние outbox в `state.db` нельзя править внешним sqlite (триггер `herder_writer_version`): нужна служебная операция закрытия устаревших записей в самом herder.
+- **Выкат: `--chatgpt-runner` при paired-релизе.** `browser_runner_rollout.prepare` отказывает, если запуск paired (`launch['process_config']`), поэтому раннер ChatGPT нельзя обновить после перехода на paired; обновлять приходится unpaired-промоутом, а следующий paired-релиз должен брать профили из живого drop-in (раннер-выкат переписывает хэши chatgpt-профилей, и сборка paired с прежним списком падает на `public_configuration_changed`). Разрешить раннер в paired или брать профили для `dev-release build` из live автоматически. Также `dev-release build` требует, чтобы бинарники были не group-writable и `worker` в process-input совпадал с путём (`input_worker_mismatch`, `writable_by_others`): готовить через `install -m 700`.
 
 ## Backlog
 
@@ -78,17 +88,14 @@
 
 - [ ] Если общий лимит остановки истёк во время очистки lease, отличать аварийный выход от штатного и показывать, какие журналы остались в `PanelActive`. Проверить на нескольких привязках с зависшей очисткой одной из них.
 - [ ] Обеспечить откат на бинарник до исправления: он сам не восстанавливает `PanelActive`. Перед его запуском сверить осиротевшие записи совместимой версией под эксклюзивной блокировкой и проверить переход в `Stopped`. В тесте подтвердить запуск старой версии после аварийного выхода и сохранность lease живого владельца.
-- [ ] Review the existing dependency vulnerabilities reported by `npm ci` (5 moderate, 11 high, 2 critical); assess applicability before updating dependencies.
 
 - [x] Remove existing unused-code warnings in browser tab selection and workflow startup reported by `cargo check --bins`.
-- [ ] Review npm audit findings reported by `npm ci`: 18 vulnerabilities, including 11 high and 2 critical; assess applicability and update affected dependencies separately.
-- [ ] **2026-12-12 Нарезка файлов больше 800 строк** (правило размера файла в `AGENTS.md`, мягкий лимит 600, жёсткий 800). Начинать только после завершения разбора всех открытых PR и веток, чтобы не плодить конфликты. Один файл или связка за PR, без смены поведения, поведение сначала фиксируется тестом; рутину делает исполнитель Luna/Terra. Первый кандидат: `crates/herder/src/workflows.rs`. Список кандидатов в описании PR #306. CI-чек на размер не вводим, пока долг не разобран.
+- [ ] **2026-12-12 Нарезка файлов больше 600 строк** (текущий лимит в `AGENTS.md`). Начинать только после завершения разбора всех открытых PR и веток, чтобы не плодить конфликты. Один файл или связка за PR, без смены поведения, поведение сначала фиксируется тестом; рутину делает исполнитель Luna/Terra. Первый кандидат: `crates/herder/src/workflows.rs`. Список кандидатов в описании PR #306.
 - [ ] 2026-11-24 Двухэтапные ответы между сессиями: по умолчанию ранний реальный текст и итоговый ответ; `expect_reply=false` отключает оба и напоминания. При отсутствии итога существующий хук напоминает получателю ответить и подсказывает точный способ. Только текст assistant, с корреляцией и дедупликацией через существующие delivery/reply_to; без циклов ответа и второго планировщика. Поручение владельца 10.11.2026, план `20261107-herder-v1-core`, `SESSIONREPLIES13`.
 - [ ] **2027-01-16 Связь последнего редактирования файла с сессией.** Добавить read-only просмотр того, кто последним изменил файл в рамках Agent Herder: путь, время, session/harness/host identity, change provenance и источник уверенности должны связываться с фактическим file event или commit, а не угадываться по имени агента. Предусмотреть запрос «кто последний редактировал файл?» и переход к связанной сессии/её receipt. Это будущая roadmap-задача; в текущем цикле реализация, схема хранения и runtime hooks не меняются.
 # Browser tab ownership follow-up
 
 - ChatGPT's bezbrowser transport uses the shared `crates/herder/src/adapters/browser/page.rs` connection, not the browser-chat parent sender. Apply the same remembered-tab/owner-label resolver there, including restart recovery, deterministic handling of duplicate owned tabs, and lease renewal without closing the owned tab. Preserve its existing session and target identity guarantees and add focused pure decision tests before changing the shared transport.
-- Browser-chat parent currently renews its six-hour lease only when sending. Add a lifecycle-managed heartbeat every two hours so an idle sender retains ownership.
 - After a confirmed pre-input failure, retry another eligible tab / create a new one instead of re-picking the broken one.
 - Rolling back the herder binary with the same tabs.json: old version reads the new memory format as empty (back-compat: keep numeric id alongside).
 
@@ -96,9 +103,8 @@
 
 - [ ] Stop должен различать «ход завершён» и «прерывание не отправлено» (`native_interrupt not_sent`) — оставшееся изменение протокола. Обработка ответа в workflow уже принимает `hold:active` + `not_attempted_no_known_handoff` и оставляет `required_or_reconcile` в `Cancelling`; это покрывают `cancellation_finishes_when_hold_preceded_every_handoff` и `cancellation_waits_when_active_turn_stop_is_unconfirmed`.
 - [ ] Гонка create (`recover_only`) против cancel: in-flight create после Missing; доставлять admission или Cancel детерминированно.
-- [ ] Resume отменённого DeepSeek-рана: сохранять и сверять Started-dispatch, включая keys, по которым нет результата в журнале.
-- [ ] Незавершённый dispatch не должен переноситься на изменённый позиционный вызов; Latest должен сравнивать скомпилированный источник со `snapshot["source"]`, а не всегда ставить `source_changed=true`.
-- [ ] Имя шага должно быть ОДНИМ закодированным сегментом ключа (та же кодировка в rerun-фильтре); именованный колбэк, переданный в `step()`, проверять через TS checker.
+- [ ] Незавершённый dispatch не должен переноситься на изменённый позиционный вызов.
+- [ ] Имя шага должно быть ОДНИМ закодированным сегментом ключа (та же кодировка в rerun-фильтре).
 - [ ] Явный rerun DeepSeek: новая генерация в именах сессий и delivery-ключах; уже принятые операции сохраняют старые ключи `{id}:{key}` и имя сессии без `g0`.
 - [ ] `resume_intent` очищать только при сохранении следующего снапшота, а не на Running; reopen возвращает acceptance ЭТОГО плана (`workflow_run_changed` — проигравшему).
 - [ ] `step()`: различать `undefined` и `null`; большой артефакт писать в новый файл, затем переключать дескриптор; список артефактов брать только из метаданных движка.
@@ -130,7 +136,6 @@
 ### PR #248 — workflow management UI/runtime
 
 ### PR #275 — session search
-- **Известный bounded-риск вне найденных unresolved threads:** в `PhaseRunner.stop_child` (`run_phase.py`) проверять завершение всей группы процессов, а не считать завершение родителя завершением группы; исходный review thread для этого пункта не найден. Оставлено: `run_phase.py` и `PhaseRunner` отсутствуют в текущем дереве репозитория, поэтому их потребитель и место исправления не подтверждены.
 - **Не сохранять текст наблюдения без разрешённого экспорта:** для новых status/observation текст больше не индексируется, а явный export индексируется после успешного archive. Оставлено: политика и безопасное удаление уже сохранённых наблюдений требуют отдельной миграции с различением происхождения записей, которого существующая схема не хранит. [Aggregate review #275](https://github.com/megamen32/agent-herder/pull/275#pullrequestreview-6314529301)
 
 ## Остатки ревью #521 (аренда: кто держит)
@@ -169,9 +174,7 @@
 
 # Остатки ревью PR #493 (квоты по аккаунтам; 2026-12-18)
 
-- [ ] `docs/rust-quota.md`: уточнить гарантию частичной инвентаризации OpenCodex (`inventory_too_large` без `inventory_partial`).
 - [ ] OpenCodex остаётся `stale` из-за `hub_relay_credential_unavailable` (herder не получает relay-доступ); неактуально, пока лимиты opencodex недоступны.
-- [ ] Автопилот: роли аккаунта (`session:…` у summarizer и leader) не переводятся в id чатов в `tick_edge.rs` (у `WorkflowApplication` нет доступа к `SessionRegistry`), поэтому защита «чат — служебная роль» неактивна; сейчас это видно предупреждением `role session(s) not resolved` в каждом ответе тика. Нужно передать путь к хранилищу сессий в `WorkflowApplication` и подставить `resolve` вместо `[None, None]`.
 
 # ZCode AHAP: остатки PR-F (Writer в бинаре `herder_zcode_ahap`)
 
@@ -187,7 +190,6 @@
 - [x] Smoke без нативного сервера: отказ записи при владельце журнала не Rust; удержанная сессия отказана до native, свободная доходит до авторизованного WebSocket фейкового сервера (`tests/zcode_ahap_writer_stdio.rs`). Фейк не шлёт host hello, поэтому отправка до ответа не доходит. Живой путь `sendMessage` на dev-инстансе не проверен.
 - [ ] Живая приёмка не пройдена: follow-up PR (review-fixes для #855, #862, #864) проверен юнит-тестами и `cargo check --bins`, но не на dev-инстансе ZCode. Приёмка выполняется отдельно через тред выкатки. Не объявлять ZCode writer готовым до неё.
 - [x] Follow-up ревью #855/#862/#864: буферизация кадров слушателей во время RPC (`connection/frames.rs`), регистрация новых сессий до native-отправки (`Registrar`, дедуп по id), повторная проверка gate после resume в `send_sync`, пустой `images: []` нормализуется, `AHAP_ZCODE_CREATE_MODEL` и не-каталог `state_dir` отключают запись. Решения вынесены в чистые функции `write_route::plan` и `write_route::settle`.
-- [ ] `TurnFailed` после принятия теряется в клиенте (`admitted: true, nonRetryable: true` в `error.data`, сейчас без квитанции). Writer отвечает в `write_serve.rs::sync_reply`. Клиент `adapters/ahap.rs` (~278–300) сводит ответ к `AhapError::Remote`, `ahap_opencode/receipts.rs::transport_failure` (~113–133) отдаёт `OutcomeUnknown { receipt: None }` с общим текстом: причина отказа хода и принятие не доходят до вызывающего. Нужно: вариант `AhapError` с причиной (классификация чистой функцией, тест), ветка в `adapters/ahap/read_failure.rs`, `nativeInputMessageId` в ответе Writer, цель в `handoff.rs` для `NativeReceipt`. Не сделано в PR #987: правка общего клиента AHAP и обработки ответа, которую используют все адаптеры с `admitted`/`nonRetryable`; поведение других адаптеров менять без отдельного решения нельзя.
 
 # ZCode AHAP: остатки PR-G (холодный handoff `sendHerderQueuedMessage`)
 
@@ -215,8 +217,6 @@
 
 ### Ask: промпт с неизвестным исходом (23.12)
 - Сейчас при неизвестном исходе отправки (receipt не пришёл) ask по idle timeout завершается ошибкой «not sent again». Следующий шаг: перечитать чат и найти свой промпт по тексту только среди сообщений ПОСЛЕ baseline этого ask (одинаковые «продолжай» в чате есть); нашли → дочитать ответ; не удалось прочитать → ждать или ошибка; повторная отправка только при доказанном отсутствии промпта.
-- Следом: ask по принятому промпту без явного end-of-turn завершается по стабильности чата; при появлении перехвата (A) заменить стабильность признаком done/conversation-turn-complete.
-- Очередь записи SQLite при медленном диске: watchdog.rs:327 занимал очередь записи (за минуту 64 захвата, 56 с суммарно вместо 3–5; queue_timeout до 20 с; session_create получал create_queue_unavailable). Писать только при изменении или пачкой, не держать запись во время чтения, создание сессий выше watchdog; начать с падающего теста с искусственно медленной записью.
 
 
 
@@ -228,7 +228,8 @@
 - [ ] Hermes, Rust-паритет (`docs/plans/hermes-rust-parity.md`): в job-режиме нет `getRawTranscript` (нужен буфер stdout/stderr и `redactSensitive`), нет observation-фолбэка для чужого id в `getSession`/`listSessions`/`getSessionMessages`/`getTranscript`, нет чтения HumanStop-стора, нет `pending` в `getCoordinationMessageAdmission`, нет событий gateway и MCP-уведомлений, нет `init` с пробой `conversations_list`.
 - [ ] Qoder, Rust-паритет (`docs/plans/qoder-rust-parity.md`): `qoderArgs`, `cwd`, `env` из TS-конструктора не переносятся; таймаут `--list-models` 3 с вместо 2400 мс; общий `runtime::run` режет stdout на 64 КБ.
 - [ ] TS, оставшийся после удаления: `packages/agent-resume/src/hermes/wake.ts` (Hermes wake, отдельный пакет) и ZCode/MiniMax. Правило владельца «на TS остаются только веб-UI и bezbrowser» пока не выполнено; ZCode и MiniMax вне этого PR.
-- bezbrowser (bridge): the events of a tab-scoped page script (`bezbrowser.emit` from the MAIN world) reach `browser_script_events` only while the tab is leased, whichever scope the script has (found 23.12: a turn whose lease was released right after the click gave no event, with the script running in the page). Herder keeps the lease for the length of a turn (`page::hold`); a bridge that relays the events of a tab-scoped script without a lease would make that unnecessary.
+
+- bezbrowser (bridge): lease-independent tab-scoped page-script events are supported and tested in bezbrowser 0.8.6 (#72; Herder #978/#1041). Remaining acceptance: verify that this makes Herder's per-turn lease (`page::hold`) unnecessary before changing its lifecycle; do not remove the hold based only on the bridge fixture.
 
 ### ZCode AHAP: методы, которых нет в Rust (удаление TS-адаптера, 23.12)
 TS-адаптер `ZcodeAdapter` и раннер `src/ahap-zcode-runner.ts` удалены. Раннер открывал через AHAP только `init`, `createSession`, `sendMessage`, `getSession`, `getSessionMessages`, `listSessions`, `getRawTranscript`, `listProjects`, `archiveSession`, `getQueuedContinuationState`, все `controlCapabilities=false`. Методы класса ниже никому не были доступны через AHAP и удалены вместе с классом. Расширять через протокол AHAP (правило владельца: каждый метод `HarnessAdapter` доступен через AHAP), а не возвращать класс.
@@ -236,21 +237,11 @@ TS-адаптер `ZcodeAdapter` и раннер `src/ahap-zcode-runner.ts` уд
 - [ ] `renameSession` есть в интерфейсе `HarnessAdapter` (`src/types/common.ts`), но в классе `ZcodeAdapter` не реализован. Для ZCode в AHAP его нет.
 - [ ] Rust уже отдаёт сверх TS: `cancelTurn`, `getMessageAdmission`, `listActiveSessions`, `getPermissionState`, `respondPermission`, `setPermissions`, `subscribeEvents`, `pollEvents`. Из перечня выше они не нужны.
 - [x] Паритет по объявленному TS-раннеру (`crates/herder/tests/zcode_ts_parity.rs`): режимы доставки `queue, sync, steer`, `quotaWait`, ответы `-32602` на неверную форму отправки и создания. Закрыто в #1000. `quotaWait` вживую не проверен.
-- [ ] Предел размера кадра (`MAX_FRAME_BYTES` в TS) в Rust-раннере не перенесён.
-- [ ] `deliver_message` теряет причину доказанного отказа (`safe_refusal_reason` пропускает только список известных строк); для создания причина уже видна (#997).
-- [ ] Общий AHAP-клиент превращает принятый, но упавший ход (`TurnFailed`) в неизвестный исход: признак приёма и причина теряются.
 - [ ] `AHAP_ZCODE_TRANSPORT=custom-stdio` в Rust не портирован (`ahap_config.rs` отвергает); TS поддерживал его через `AHAP_ZCODE_SERVER_NODE/ENTRY`. Проверить, что прод на `official-server`.
 - [ ] `tests/native/zcode_candidate_local.py` (через `candidate_release_gate`) поднимает старый TS-сервер `dist/index.js`, исходника которого (`src/index.ts`) на main уже нет: перевести гейт на Rust-кандидат или удалить вместе с `build-release-candidate.py`. `process_lease_canary.py` ждёт от профиля zcode `ahap_script`, а Rust-профиль запускает адаптер напрямую. Проба проекта (`saveProject`) уже на Python: `zcode_host_client.py`.
-- [ ] AHAP: после гибели раннера его поднимает только чтение, а запись до этого получает `AHAP request not sent` без причины.
-- [ ] Мёртвый TS (только компиляция, без рантайм-пути от точек входа веб-UI, скриптов, пакетов, deploy): ~90 файлов `src/`, список получен статическим обходом импортов. Включая `src/herder-jobs.ts` (только тесты и типы; ZCode-часть удалена в этом PR), `src/human-stop-store.ts` (формат читает Rust), `src/session-delivery-response.ts`, `src/mesh/*`, `src/autopilot/*`, `src/resume/*`. Удалять отдельными PR после проверки.
 
 # ChatGPT: конец хода без текста ответа (2026-12-24)
-- «Страница спокойна» (`page/network.rs::calm`) смотрит на текст в поле ввода, но не на выбранный файл без текста:
-  перезагрузка вкладки его сбросит. Проверки вложений уже есть в `chatgpt/foreign-draft.js` (CodeRabbit к #1037).
 - Если сокет страницы назвал конец хода (`turn_complete`), а поток оборван посередине, herder считает ход законченным и не перечитывает страницу (`stuck_turn::settle` смотрит только `running` и `ended_guess`). Для запроса, упавшего целиком, это уже закрыто пометкой `uncertain`.
-
-# Автопилот: команда в чате, который herder уже читал (2026-12-24)
-- Чаты без автопилота читаются по одному в минуту, самый давно читанный первым (рабочие чаты все каждую минуту). Новый чат идёт вне очереди, а `/autopilot`, написанный в старом чате среди 18 открытых, ждёт до 18 минут. Чтение берёт только загруженное страницей, поэтому можно читать несколько чатов за обход (`pace::READ_GAP_MS`) или замечать сам ход по событиям страницы.
 
 # Каналы обновления (2026-12-24)
 - `scripts/install.sh` написан на shell, хотя новый код по правилу 1 пишется на Rust: первую установку запускают там, где бинарника ещё нет. Обновление, смену канала и откат уже установленной версии можно перенести в Rust, оставив в shell только скачивание и проверку.
@@ -276,3 +267,9 @@ TS-адаптер `ZcodeAdapter` и раннер `src/ahap-zcode-runner.ts` уд
 - [ ] Banked Codex resets of the ChatGPT accounts that are signed in only in the browser (maha, pro100).
 - [ ] OpenCodex access tokens are read as stored; an expired one is reported as a dead sign-in although OpenCodex could renew it.
 - [ ] MiniMax: renew the MiniMax Code token without a person, and check the answers on a live card.
+
+# Обновление адаптеров без перезапуска (2026-12-25)
+- [ ] `deploy/fleet/adapter_refresh.py` и `owner_list.py` написаны на Python рядом с `rollout-rust-http.py`, потому что делят с ним код. По AGENTS.md новый код должен быть на Rust: перенести вместе со скриптами выката.
+- [ ] Автопилот (`workflows/autopilot/bezbrowser.rs`) берёт профили только из аргументов запуска: новый аккаунт ChatGPT, подключённый через список, он увидит после перезапуска.
+- [ ] Заголовок `x-opencode-session` принимается, только если OpenCode был среди профилей при запуске.
+- [ ] Встроенный Codex или OpenCode (URL), который не поднялся при запуске, без перезапуска не пересобирается: права на восстановление (production claim) добавляются в профиль только в памяти при старте.

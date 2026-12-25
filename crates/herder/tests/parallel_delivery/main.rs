@@ -3,6 +3,8 @@
 //! Parallel delivery behaviour of the scoped authority and the MCP deliver
 //! application: ten concurrent sessions, one hung adapter, idempotent request
 //! keys, durable receipts and honest diagnostics.
+#[path = "../support/fixture_root.rs"]
+mod fixture_root;
 use herder::{
     application::{
         scoped_stop::{
@@ -38,7 +40,6 @@ use std::{
         atomic::{AtomicUsize, Ordering},
         mpsc,
     },
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 const INSTANCE: &str = "isolated";

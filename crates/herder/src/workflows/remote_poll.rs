@@ -35,9 +35,31 @@ pub(crate) fn remote_answer(
     last_message_id: Option<&str>,
     turn_id: Option<&str>,
 ) -> Result<Option<WorkflowCompletion>, String> {
+    remote_answer_bound(status, messages, last_message_id, turn_id, None)
+}
+
+/// A page-observed prompt is not a native receipt. Its answer must have the
+/// exact user-message window and its own final-message evidence.
+pub(super) fn remote_observed_answer(
+    status: &Value,
+    messages: &Value,
+    last_message_id: Option<&str>,
+    prompt_id: &str,
+) -> Result<Option<WorkflowCompletion>, String> {
+    remote_answer_bound(status, messages, last_message_id, None, Some(prompt_id))
+}
+
+fn remote_answer_bound(
+    status: &Value,
+    messages: &Value,
+    last_message_id: Option<&str>,
+    turn_id: Option<&str>,
+    observed_prompt: Option<&str>,
+) -> Result<Option<WorkflowCompletion>, String> {
     let (mut status, mut messages) = (status.clone(), messages.clone());
-    let normalized = remote_opencode::normalize(&mut status, &mut messages, turn_id);
+    let normalized = observed_prompt.is_none() && remote_opencode::normalize(&mut status, &mut messages, turn_id);
     if let Some(failure) = status.get("failure").filter(|failure| !failure.is_null()) {
+        if observed_prompt.is_some() { return Ok(None); }
         return Err(failure
             .as_str()
             .map(str::to_owned)
@@ -45,6 +67,7 @@ pub(crate) fn remote_answer(
     }
     let state = status["status"].as_str().unwrap_or_default();
     if matches!(state, "failed" | "error" | "systemError") {
+        if observed_prompt.is_some() { return Ok(None); }
         return Err(format!("child session reported {state}"));
     }
     // A browser chat has no `event`: its own stream reports `turn` (ended, or ended by a guess) next to `idle`.
@@ -82,9 +105,14 @@ pub(crate) fn remote_answer(
     // The answer is the reply to the prompt this ask sent (its receipt names the prompt message), not the reply to
     // whatever user message the chat has last: a test delivery or a second ask into the same role chat must not
     // be taken for the answer.
-    let window = prompt_window(list, turn_id);
+    let window = if let Some(id) = observed_prompt {
+        let Some(window) = observed_window(list, id) else { return Ok(None); };
+        Some(window)
+    } else {
+        prompt_window(list, turn_id)
+    };
     // A chat page may show an old copy of the chat: without the prompt on it, the last answer is to an older prompt.
-    let needs_evidence = unmounted || status["turn_at_ms"].is_u64();
+    let needs_evidence = observed_prompt.is_some() || unmounted || status["turn_at_ms"].is_u64();
     if needs_evidence && window.is_none() && turn_id.and_then(receipt_message_id).is_some() {
         return Ok(None);
     }
@@ -160,6 +188,23 @@ pub(crate) fn prompt_window(list: &[Value], turn_id: Option<&str>) -> Option<(us
     Some((prompt, end))
 }
 
+// For an observational binding, do not take the first of duplicate or
+// conflicting message identities, or fall back to the latest user message.
+fn observed_window(list: &[Value], wanted: &str) -> Option<(usize, usize)> {
+    let mut matches = list.iter().enumerate().filter(|(_, row)| {
+        ["id","nativeMessageId","messageId","message_id"].iter().any(|key| row[*key] == wanted)
+    });
+    let (index, row) = matches.next()?;
+    if matches.next().is_some() || row["role"] != "user"
+        || ["id","nativeMessageId","messageId","message_id"].iter().any(|key|
+            row.get(*key).is_some_and(|id| id.as_str() != Some(wanted))) {
+        return None;
+    }
+    let end = list.iter().skip(index + 1).position(|message| message["role"] == "user")
+        .map_or(list.len(), |next| index + 1 + next);
+    Some((index,end))
+}
+
 /// Pure: the reply to the prompt this ask sent, as far as the page shows it. With a receipt that names a message, only
 /// the assistant messages of THAT prompt's turn count: a page that does not show the prompt yet (a stale cache) shows
 /// only older turns, and the last assistant message of the chat is then somebody else's answer. Without such a receipt
@@ -198,6 +243,7 @@ pub(crate) fn remote_last_assistant(messages: &Value) -> Option<&str> {
 pub(crate) fn delivery_may_have_landed(result: &CallToolResult) -> bool {
     result.structured_content.as_ref().is_some_and(|content| {
         content["effect"] == "unknown"
+            || crate::error::admitted_turn_failure(content)
             || matches!(
                 content["code"].as_str(),
                 Some("outcome_unknown" | "idempotency_conflict")
@@ -458,5 +504,31 @@ mod chatgpt_turn_tests {
         let receipt = r#"ahap-receipt:v1:{"kind":"message","native_id":"u2"}"#;
         assert_eq!(reply_for_ask(&stale, Some(receipt)), None);
         assert_eq!(reply_for_ask(&rows, Some(receipt)).as_deref(), Some("second answer"));
+    }
+}
+
+#[cfg(test)]
+mod observed_prompt_tests {
+    use super::*;
+
+    #[test]
+    fn observed_prompt_uses_only_its_own_confirmed_answer_without_native_receipt() {
+        let page = json!({"page":{"messages":[
+            {"role":"user","id":"old","text":"same"},
+            {"role":"assistant","id":"old-answer","text":"old","endTurn":true,"completionStatus":"finished_successfully"},
+            {"role":"user","id":"observed","text":"same"},
+            {"role":"assistant","id":"right","text":"right","endTurn":true,"completionStatus":"finished_successfully"},
+            {"role":"user","id":"other","text":"different"},
+            {"role":"assistant","id":"wrong","text":"wrong","endTurn":true,"completionStatus":"finished_successfully"}
+        ]}});
+        let status = json!({"status":"idle","turn":"ended"});
+        assert_eq!(remote_observed_answer(&status,&page,None,"observed").unwrap().unwrap().message_id, "right");
+        assert_eq!(remote_observed_answer(&status,&page,None,"missing"),Ok(None));
+        let mut partial = page.clone();
+        partial["page"]["messages"][3]["endTurn"]=json!(false);
+        assert_eq!(remote_observed_answer(&status,&partial,None,"observed"),Ok(None));
+        let mut duplicate = page.clone();
+        duplicate["page"]["messages"][4]["id"]=json!("observed");
+        assert_eq!(remote_observed_answer(&status,&duplicate,None,"observed"),Ok(None));
     }
 }

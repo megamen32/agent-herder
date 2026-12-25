@@ -11,6 +11,7 @@ pub type Reader = (
     String,
     herder::application::scoped_stop::mcp_task_server::ScopedTaskServer,
 );
+pub use herder_http::mailbox::Readers;
 
 fn covered(v: &Value) -> bool {
     v.get("coverage").is_none_or(|c| c == "complete")
@@ -192,32 +193,69 @@ async fn inspect(peer: &Peer) -> (bool, Vec<Listing>) {
     (complete, lists.into_iter().flatten().collect())
 }
 
-pub fn routes(fleet: Arc<Fleet>, readers: Vec<Reader>, production: Option<Value>) -> Router {
-    let local = Arc::new(
-        readers
-            .into_iter()
-            .map(|(host, instance, harness, server)| Peer {
-                host,
-                instance,
-                harness,
-                call: Box::new(move |name, args| {
-                    let server = server.clone();
-                    Box::pin(async move {
-                        let req =
-                            herder::mcp::catalog::dispatch(name, args).map_err(|_| "invalid")?;
-                        let result = server.panel_call(req).await.ok_or("unavailable")?;
-                        if result.is_error == Some(true) {
-                            return Err("unavailable");
-                        }
-                        result.structured_content.ok_or("unknown")
-                    })
-                }),
-            })
-            .collect::<Vec<_>>(),
+/// The peers of this process's own owners, built from one reading of them.
+fn local_peers(readers: Vec<Reader>) -> Vec<Peer> {
+    readers
+        .into_iter()
+        .map(|(host, instance, harness, server)| Peer {
+            host,
+            instance,
+            harness,
+            call: Box::new(move |name, args| {
+                let server = server.clone();
+                Box::pin(async move {
+                    let req = herder::mcp::catalog::dispatch(name, args).map_err(|_| "invalid")?;
+                    let result = server.panel_call(req).await.ok_or("unavailable")?;
+                    if result.is_error == Some(true) {
+                        return Err("unavailable");
+                    }
+                    result.structured_content.ok_or("unknown")
+                })
+            }),
+        })
+        .collect()
+}
+
+/// The owners of a multi-owner process, read again on each request or pass.
+pub fn live_readers(live: herder::local_owner::owner_multi::LiveOwners) -> Readers {
+    Arc::new(move || live.readers())
+}
+
+/// The panel's sources, kept across requests: an owner keeps its snapshot cache,
+/// an owner added at runtime gets one when it first appears, and an owner rebuilt by a
+/// reconnect gets a new one. With no readers (a single profile) the panel is `own` alone.
+pub fn live_sources(readers: Readers, own: crate::panel::Source) -> crate::panel::Sources {
+    type Known = (
+        String,
+        String,
+        herder::application::scoped_stop::mcp_task_server::ScopedTaskServer,
+        crate::panel::Source,
     );
+    let known = std::sync::Mutex::new(Vec::<Known>::new());
+    Arc::new(move || {
+        let found = readers();
+        if found.is_empty() {
+            return Arc::new(vec![own.clone()]);
+        }
+        let mut known = known.lock().unwrap_or_else(|poison| poison.into_inner());
+        for (host, id, kind, server) in found {
+            let position = known.iter().position(|(h, i, _, _)| *h == host && *i == id);
+            let source = || crate::panel::Source::new(&id, &host, &kind, Arc::new(server.clone()));
+            match position {
+                Some(index) if known[index].2.same_as(&server) => {}
+                Some(index) => known[index] = (host.clone(), id.clone(), server.clone(), source()),
+                None => known.push((host.clone(), id.clone(), server.clone(), source())),
+            }
+        }
+        Arc::new(known.iter().map(|(_, _, _, source)| source.clone()).collect())
+    })
+}
+
+pub fn routes(fleet: Arc<Fleet>, readers: Readers, production: Option<Value>) -> Router {
     Router::new().route(
         "/api/preflight",
         get(move || async move {
+            let local = local_peers(readers());
             let peers = local
                 .iter()
                 .chain(fleet.peers.iter().map(|peer| &**peer).skip(usize::from(!local.is_empty())));

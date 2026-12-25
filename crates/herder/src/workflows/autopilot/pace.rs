@@ -18,7 +18,7 @@ pub const CHAT_INTERVAL_MS: u64 = 300_000;
 /// Fewest milliseconds between two reads of a chat the autopilot works through: every minute tick, with
 /// room for a tick that starts early.
 pub const ACTIVE_CHAT_INTERVAL_MS: u64 = 45_000;
-/// While chats are worked through, the other known chats get one read of the account in this time.
+/// While chats are worked through, the other known chats get the first read of a tick at least once in this time.
 pub const IDLE_SHARE_MS: u64 = 300_000;
 
 /// What one per-chat read (or the account listing) told the sweep.
@@ -152,7 +152,7 @@ fn never_read(state: &Pace, chat: &str) -> bool {
 }
 
 /// Pure: whether every read of the chat so far has failed.
-fn only_failed(state: &Pace, chat: &str) -> bool {
+pub fn only_failed(state: &Pace, chat: &str) -> bool {
     never_read(state, chat) && state.last_failed_ms.contains_key(chat)
 }
 

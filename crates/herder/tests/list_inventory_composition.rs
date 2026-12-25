@@ -1,3 +1,5 @@
+#[path = "support/fixture_root.rs"]
+mod fixture_root;
 use herder::{
     application::{
         list::{
@@ -35,14 +37,7 @@ impl Fixture {
         Self::with_native("native-1")
     }
     fn with_native(native_id: &str) -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "herder-list-v2-{}-{}.sqlite",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let path = std::env::temp_dir().join(format!("{}.sqlite", fixture_root::unique("herder-list-v2")));
         drop(Writer::create_file(&path).unwrap());
         let c = Connection::open(&path).unwrap();
         c.create_scalar_function(
@@ -326,14 +321,7 @@ async fn live_opencode_reader_sqlite_writer_and_mcp_share_the_same_binding() {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
-    let dir = std::env::temp_dir().join(format!(
-        "herder-list-compose-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let dir = std::env::temp_dir().join(fixture_root::unique("herder-list-compose"));
     std::fs::create_dir_all(&dir).unwrap();
     let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = socket.local_addr().unwrap().port();

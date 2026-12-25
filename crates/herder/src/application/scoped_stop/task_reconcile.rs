@@ -197,6 +197,8 @@ impl ScopedAuthority {
             if !snapshot.dispatch_binding_valid() {
                 return Ok(Reconciliation::Unknown);
             }
+            let terminal_failed = snapshot.state == "confirmed" && snapshot.task_status == "completed"
+                && super::turn_failed::stored(snapshot.task_result.as_deref()).is_some();
             let persisted = match snapshot.raw_receipt.as_ref() {
                 Some(_) => match load_native_receipt(writer.connection(), &snapshot.binding())
                     .map_err(|_| GateError::Store)?
@@ -204,9 +206,13 @@ impl ScopedAuthority {
                     StoredReceipt::Found(receipt) => Some(receipt),
                     StoredReceipt::Unknown => return Ok(Reconciliation::Unknown),
                 },
+                None if terminal_failed => return Ok(Reconciliation::ReceiptAbsent),
                 None if snapshot.state == "confirmed" => return Ok(Reconciliation::Unknown),
                 None => None,
             };
+            if terminal_failed {
+                return Ok(persisted.map_or(Reconciliation::ReceiptAbsent, Reconciliation::Confirmed));
+            }
             if let Some(receipt) = &persisted
                 && snapshot.already_confirmed(receipt)
                 && !snapshot.dispatch_needs_finalization()

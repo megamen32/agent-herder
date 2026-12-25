@@ -12,9 +12,10 @@ use axum::{
     http::{StatusCode, header},
     routing::{get, post},
 };
-use herder::application::{model_quotas, scoped_stop::mcp_task_server::ScopedTaskServer};
+use herder::application::model_quotas;
+use herder_http::primary::Primary;
 use serde_json::{Value, json};
-use std::{env, path::PathBuf, sync::Arc};
+use std::{env, path::PathBuf};
 
 async fn unavailable(route: MatchedPath) -> (StatusCode, Json<Value>) {
     (
@@ -265,7 +266,7 @@ fn lease_actor(v: &Value) -> Option<Value> {
     }
     Some(actor)
 }
-pub fn routes(home: PathBuf, _host: String, _server: Arc<ScopedTaskServer>) -> Router {
+pub fn routes(home: PathBuf, _host: String, _server: Primary) -> Router {
     Router::new()
         .route("/api/quota-lens/{view}", get(quota))
         .route("/api/resources/s21-lease", get(lease))

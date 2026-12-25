@@ -1,4 +1,9 @@
-use super::{owner_opencode::BoundOwner, owner_reads::authorize_reference};
+use std::sync::Arc;
+use super::{
+    owner_multi::roster::{Roster, snapshot},
+    owner_opencode::BoundOwner,
+    owner_reads::authorize_reference,
+};
 use crate::{
     application::{
         deferred::*, deferred_storage::FileStorage, scoped_stop::automation_driver::RECONCILE,
@@ -108,14 +113,14 @@ async fn call(owner: &BoundOwner, tool: &str, args: Value) -> Option<Value> {
     owner.server.panel_call(request).await?.structured_content
 }
 
-fn target<'a>(owners: &'a [BoundOwner], m: &DeferredMessage) -> Option<(&'a BoundOwner, String)> {
+fn target<'a>(owners: &'a [Arc<BoundOwner>], m: &DeferredMessage) -> Option<(&'a BoundOwner, String)> {
     let mut matched = owners
         .iter()
         .filter(|o| o.adapter_available && Some(&o.harness) == m.harness.as_ref())
         .filter_map(|o| {
             let (reference, address, _) =
                 authorize_reference(&o.identity, &o.policy, &o.instance, &m.session_id).ok()?;
-            (address.native_session_id == m.session_id).then_some((o, reference.0))
+            (address.native_session_id == m.session_id).then_some((o.as_ref(), reference.0))
         });
     let first = matched.next()?;
     matched.next().is_none().then_some(first)
@@ -123,7 +128,7 @@ fn target<'a>(owners: &'a [BoundOwner], m: &DeferredMessage) -> Option<(&'a Boun
 
 async fn deliver(
     store: &FileStorage,
-    owners: &[BoundOwner],
+    owners: &[Arc<BoundOwner>],
     m: &DeferredMessage,
     grace: u64,
 ) -> io::Result<()> {
@@ -249,7 +254,7 @@ fn candidates<'a>(
 
 async fn deferred(
     store: &FileStorage,
-    owners: &[BoundOwner],
+    owners: &[Arc<BoundOwner>],
     cursor: &mut usize,
     policy: &Policy,
 ) -> io::Result<()> {
@@ -283,7 +288,7 @@ fn watch(inbox: PathBuf, receipts: PathBuf) -> notify::Result<notify::Recommende
     Ok(watcher)
 }
 
-pub(super) fn start(bindings: Weak<Vec<BoundOwner>>) {
+pub(super) fn start(bindings: Weak<Roster<BoundOwner>>) {
     let Some(config::Config { home, inbox, receipts, policy }) = config::Config::parse(config::Snapshot::read()) else {
         return;
     };
@@ -302,7 +307,7 @@ pub(super) fn start(bindings: Weak<Vec<BoundOwner>>) {
             };
             let (messages, notices, next) = reconcile(wake, now(), due);
             due = next;
-            let Some(owners) = bindings.upgrade() else {
+            let Some(owners) = snapshot(&bindings) else {
                 break;
             };
             tokio::join!(

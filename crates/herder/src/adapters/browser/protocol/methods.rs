@@ -29,7 +29,8 @@ pub(super) fn refused_options(provider: Provider, id: &str, options: &super::Val
     let units = options.get("message").and_then(super::Value::as_str).map(|text| text.encode_utf16().count());
     serde_json::json!({"inputId":key,"sessionId":id,"harness":provider.name(),
         "ok":false,"notSubmitted":true,"admission":"not_submitted",
-        "reason":super::BrowserSubmitError::BeforeSend.refusal_reason(),
+        // Too long is named apart: the sender can only shorten the text, sending it again as it is fails again.
+        "reason":if problem == "message_too_long" { Some(problem) } else { super::BrowserSubmitError::BeforeSend.refusal_reason() },
         // What the sender needs to shorten the text (numbers and a code, never the text).
         "detail":{"code":problem,"units":units,"limitUnits":crate::domain::attachment::BROWSER_MESSAGE_UNITS}})
 }
@@ -45,6 +46,8 @@ fn a_refused_send_names_its_problem_and_says_that_nothing_was_sent() {
     let result = refused_options(Provider::ChatGpt, "chat", &long);
     assert_eq!((result["notSubmitted"].as_bool(), result["admission"].as_str(), result["inputId"].as_str()), (Some(true), Some("not_submitted"), Some("k")));
     assert!(result.get("admissionUnknown").is_none());
+    assert_eq!(result["reason"], "message_too_long", "the sender is told the real reason");
+    assert_eq!(refused_options(Provider::ChatGpt, "chat", &json!({"inputId":"k"}))["reason"], "browser_before_send");
     assert_eq!((result["detail"]["code"].as_str(), result["detail"]["units"].as_u64(), result["detail"]["limitUnits"].as_u64()), (Some("message_too_long"), Some(16_001), Some(16_000)));
 }
 

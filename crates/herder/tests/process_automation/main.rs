@@ -1,4 +1,6 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "../support/fixture_root.rs"]
+mod fixture_root;
 use herder::{
     application::{
         process_bindings::ProcessRuntimeConfig,
@@ -45,7 +47,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 const CLAIM: &str = "01234567-89ab-4cde-8fab-0123456789ab";
@@ -59,14 +61,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
-            "herder-process-automation-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-        ));
+        let root = std::env::temp_dir().canonicalize().unwrap().join(fixture_root::unique("herder-process-automation"));
         fs::create_dir(&root).unwrap();
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
         let db = root.join("state.db");

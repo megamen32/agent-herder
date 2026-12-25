@@ -424,9 +424,35 @@ async fn migration_quarantine_create_prompt_rechecks_original_key_and_recovers_r
         if prior_prompt {
             assert!(matches!(
                 outcome,
-                CreatePromptOutcome::DeliveryDefinitelyNotSent { .. }
+                CreatePromptOutcome::DeliveryDefinitelyNotSent { reason: Some(ref reason), .. }
+                    if reason == "fixture no native effect"
             ));
             assert_eq!(submit.0.load(Ordering::SeqCst), 1);
+            let task: String = Connection::open(&f.db).unwrap().query_row(
+                "SELECT task_id FROM intents WHERE request_key LIKE 'create-prompt:%'", [], |r| r.get(0)).unwrap();
+            let mut read_grants = grants();
+            read_grants.push(Grant {
+                principal: PrincipalId("alice".into()),
+                resource: PrivateResource::Session(SessionRef("issued".into())),
+                action: Action::Read,
+            });
+            authority.get_delivery_task(&identity(), &read_grants, &task).unwrap().unwrap();
+            let after_poll = create_with_prompt(&authority, &identity(), &grants(), &create, &Issuer, &Generation, &reader, &submit, &NoAdditionalGrant, request()).await.unwrap();
+            assert!(
+                matches!(after_poll, CreatePromptOutcome::DeliveryDefinitelyNotSent { reason: Some(ref reason), .. } if reason == "fixture no native effect"),
+                "a finished task keeps the reason: {after_poll:?}"
+            );
+            for (raw, expected) in [("private prompt", None), ("browser_before_send", Some("browser_before_send"))] {
+                let diagnostic = serde_json::json!({"outcome":"rejected","native_submit":"definitely_not_sent","reason":raw});
+                let meta = fs::metadata(&f.gate).unwrap();
+                {
+                    let _guard = acquire_pinned(&f.gate, meta.dev(), meta.ino()).unwrap();
+                    migration_fixture_connection(&f).execute("UPDATE tasks SET result_json=?1 WHERE task_id IN (SELECT task_id FROM intents WHERE request_key LIKE 'create-prompt:%')", [diagnostic.to_string()]).unwrap();
+                }
+                let recovered = create_with_prompt(&authority, &identity(), &grants(), &create, &Issuer, &Generation, &reader, &submit, &NoAdditionalGrant, request()).await.unwrap();
+                assert!(matches!(recovered, CreatePromptOutcome::DeliveryDefinitelyNotSent { reason, .. } if reason.as_deref() == expected));
+                assert_eq!(submit.0.load(Ordering::SeqCst), 1);
+            }
         } else {
             assert!(
                 matches!(outcome, CreatePromptOutcome::StoppedBeforeHandoff { .. }),
@@ -441,7 +467,7 @@ async fn migration_quarantine_create_prompt_rechecks_original_key_and_recovers_r
     }
 }
 
-fn migration_fixture_connection(f: &Fixture) -> Connection {
+pub(crate) fn migration_fixture_connection(f: &Fixture) -> Connection {
     let connection = Connection::open(&f.db).unwrap();
     connection
         .create_scalar_function(

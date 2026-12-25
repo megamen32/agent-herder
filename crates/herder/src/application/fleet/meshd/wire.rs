@@ -4,6 +4,7 @@
 //! roster. A caller posts `/v1/send` on the private Unix socket; the receiving
 //! meshd writes `{"peer","task_id","body"}` to the socket mapped to the service
 //! name and returns the one JSON document read back through EOF.
+use crate::application::coordination::channel::key_hash;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
@@ -93,15 +94,30 @@ pub fn is_read_only(tool: &str) -> bool {
 /// returns the cached reply. Reads therefore get a fresh nonce, and a write
 /// reuses the caller's idempotency key so a retry is coalesced, not repeated.
 pub fn task_id(tool: &str, arguments: &Value, nonce: &str) -> String {
-    let key = ["idempotency_key", "idempotencyKey", "request_key", "requestKey", "client_request_id"]
-        .iter()
-        .find_map(|k| arguments.get(*k).and_then(Value::as_str))
-        .filter(|k| !k.trim().is_empty() && !is_read_only(tool));
+    let key = letter_key(tool, arguments).or_else(|| {
+        ["idempotency_key", "idempotencyKey", "request_key", "requestKey", "client_request_id"]
+            .iter()
+            .find_map(|k| arguments.get(*k).and_then(Value::as_str).map(str::to_owned))
+            .filter(|k| !k.trim().is_empty() && !is_read_only(tool))
+    });
     let id = match key {
         Some(key) => format!("herder:{tool}:{key}"),
         None => format!("herder:{tool}:{nonce}"),
     };
     id.chars().take(256).collect()
+}
+
+/// A letter's key on the mail home: the same author, topic and nonce name one
+/// letter, so a retry is coalesced. Lengths prefix author and topic, so no two
+/// different letters share a key, and the hash keeps it whole within the limit.
+fn letter_key(tool: &str, arguments: &Value) -> Option<String> {
+    if tool != "mailbox_post" {
+        return None;
+    }
+    let text = |field: &str| arguments.get(field).and_then(Value::as_str).unwrap_or("");
+    let (me, topic, nonce) = (text("me"), text("topic"), text("nonce"));
+    (!nonce.trim().is_empty())
+        .then(|| key_hash(&format!("{}:{me}:{}:{topic}:{nonce}", me.len(), topic.len())))
 }
 
 /// Body of `POST /v1/send` on the local meshd socket.

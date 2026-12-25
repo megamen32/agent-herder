@@ -1,6 +1,8 @@
 #![allow(dead_code)]
 //! Isolated file-lock/barrier fixture only. Not a production authority, task
 //! store, native adapter, or proof that every stop/submit writer uses the gate.
+#[path = "support/fixture_root.rs"]
+mod fixture_root;
 #[path = "../src/application/target_gate.rs"]
 mod target_gate;
 use rusqlite::Connection;
@@ -9,19 +11,11 @@ use std::{
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
-    time::{SystemTime, UNIX_EPOCH},
 };
 struct Fixture(PathBuf);
 impl Fixture {
     fn new() -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "herder-gate-fixture-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let path = std::env::temp_dir().join(fixture_root::unique("herder-gate-fixture"));
         fs::create_dir(&path).unwrap();
         File::create(path.join("gate")).unwrap();
         let db = Connection::open(path.join("fixture.db")).unwrap();
