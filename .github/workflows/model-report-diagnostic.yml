@@ -1,0 +1,28 @@
+name: Model report diagnostic
+on:
+  push:
+    branches: [chatgpt/model-report-diagnostic]
+permissions:
+  contents: read
+jobs:
+  isolated:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - ref: 32fb6de13cc86282a157545bf811010a66817308
+            filter: requested_model_without_switch_is_reported_after_successful_send
+          - ref: 32fb6de13cc86282a157545bf811010a66817308
+            filter: requested_model_warning_preserves_adapter_warning
+          - ref: c802411a9a1e93bcd68348580c1625a258e685c8
+            filter: pending_answer_hint_does_not_block_cancel_on_the_same_ahap_connection
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+      - run: cargo test --locked --manifest-path crates/herder/Cargo.toml --lib '${{ matrix.filter }}' -- --nocapture
