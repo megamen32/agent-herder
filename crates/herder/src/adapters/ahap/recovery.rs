@@ -2,6 +2,7 @@
 //! Prior ambiguous mutations still require reconciliation; owner-managed
 //! writer leases must be reacquired by the owner, not from stale config.
 use super::*;
+use crate::adapters::ahap_contract::may_retry;
 
 fn is_write(method: &str) -> bool {
     !safe_read(method) && !matches!(method, "initialize" | "init")
@@ -44,7 +45,7 @@ impl State {
     }
     pub(super) fn close_after_send(&mut self, method: &str) {
         self.transport_closed = true;
-        self.write_restart_safe = safe_read(method);
+        self.write_restart_safe = may_retry(method);
         self.poison();
     }
 }
