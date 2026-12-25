@@ -397,6 +397,57 @@ async fn cancelled_workflow_cannot_resume_unresolved_dispatch_without_journal_en
     }
 }
 
+
+#[tokio::test]
+async fn retained_ask_error_cannot_hide_live_unknown_dispatch() {
+    let directory = tempfile::tempdir().unwrap();
+    let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+    let job = application.jobs.start("workflow", "cancelled-retained-error", None).unwrap();
+    let key = "0:agent.ask";
+    let journal = Journal::from([
+        (key.into(), revised_err("synthetic unknown", 1, 0)),
+        ("1:exec".into(), native_resume_receipt(Some("exec_spawn_failed"), 2, 0)),
+    ]);
+    let before = application.jobs.update(&job.id, |job| {
+        job.state = JobState::Cancelled;
+        job.metadata = Some(json!({"source":"async function main() { return 7; }",
+            "journal":journal,"dispatch":{}}));
+        job.result = Some(json!({"journal":journal,"dispatch":{(key):{
+            "stage":"reconcile","tool_loop_state":{"rounds":1,"toolCalls":1,
+            "mutations":{"fixture":"unknown"}}}},"pending":[]}));
+    }).unwrap().unwrap();
+    assert_eq!(application.resume_run(&job.id, catalog::WorkflowResumeSource::Same, &[]).await,
+        Err("workflow_resume_requires_reconciliation"));
+    assert_eq!(application.jobs.get(&job.id).unwrap().unwrap(), before);
+}
+
+
+#[tokio::test]
+async fn exact_same_generation_success_keeps_confirmed_dispatch() {
+    let directory = tempfile::tempdir().unwrap();
+    let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+    let job = application.jobs.start("workflow", "cancelled-settled-ask", None).unwrap();
+    let key = "0:agent.ask";
+    let journal = Journal::from([
+        (key.into(), revised_ok(json!(7), 1, 0)),
+        ("1:exec".into(), native_resume_receipt(Some("exec_spawn_failed"), 2, 0)),
+    ]);
+    let dispatch = json!({(key):{"stage":"awaiting","session_ref":"fixture",
+        "tool_loop_state":{"rounds":1,"toolCalls":1,"mutations":{"fixture":"accepted"}}}});
+    application.jobs.update(&job.id, |job| {
+        job.state = JobState::Cancelled;
+        job.metadata = Some(json!({"source":"async function main() { return 7; }",
+            "journal":journal,"dispatch":dispatch,"generations":{(key):3}}));
+        job.result = Some(json!({"journal":journal,"dispatch":dispatch,
+            "generations":{(key):3},"pending":[]}));
+    }).unwrap();
+    let resumed = application.resume_run(&job.id, catalog::WorkflowResumeSource::Same, &[]).await.unwrap();
+    let metadata = resumed.metadata.as_ref().unwrap();
+    assert_eq!(metadata["journal"], json!(journal));
+    assert_eq!(metadata["dispatch"], dispatch);
+    assert_eq!(metadata["generations"][key], 3);
+}
+
 #[tokio::test]
 async fn named_step_completes_through_the_application() {
     let directory = tempfile::tempdir().unwrap();

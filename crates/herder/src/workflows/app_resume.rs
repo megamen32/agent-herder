@@ -90,7 +90,10 @@ impl WorkflowApplication {
             .cloned()
             .collect();
         if resume_dispatch_guard::dispatch_requires_reconciliation(
-            snapshot, job.result.as_ref(), |key| kept.contains_key(key),
+            snapshot, job.result.as_ref(), |key, receipt| {
+                kept.get(key).is_some_and(|value| value.is_ok() && value.native_receipt().is_none()
+                    && serde_json::from_value::<JournalValue>(receipt.clone()).is_ok_and(|saved| &saved == value))
+            },
         ) {
             return Err("workflow_resume_requires_reconciliation");
         }
