@@ -1,6 +1,6 @@
 //! Instance-bound AHAP v0.1 JSON-RPC over stdio.
-//! Mutations are never retried: a write, timeout or disconnect can leave an
-//! unknown outcome. Transport errors are not evidence of native non-admission.
+//! Mutations are never replayed after any possible write. One replacement
+//! is allowed only when local transport proves zero request bytes were sent.
 mod call;
 mod env;
 mod live;
@@ -10,8 +10,10 @@ mod replace_decide;
 #[cfg(test)]
 #[path = "ahap/replace_tests.rs"]
 mod replace_tests;
+mod recovery;
 mod shutdown;
 mod side;
+mod writer;
 pub use read_failure::ReadFailure;
 pub use replace::{ReplaceError, RunnerLaunch};
 use live::Live;
@@ -25,12 +27,12 @@ use decide::{browser_send_unconfirmed, codex_create_quota_not_submitted, not_sub
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, Read},
     path::PathBuf,
-    process::{Child, ChildStdin, Command, Stdio},
+    process::{Child, Command, Stdio},
     sync::{
         Arc, Condvar, Mutex, RwLock,
-        atomic::AtomicBool,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver},
     },
     thread,
@@ -77,12 +79,14 @@ struct State {
     child: Child,
     #[cfg(unix)]
     process_group: Option<i32>,
-    writer: mpsc::Sender<(Vec<u8>, mpsc::SyncSender<Result<(), ()>>)>,
+    writer: writer::Writer,
     rx: Receiver<Result<Value, FrameError>>,
     side: std::sync::Arc<Side>,
     next_id: u64,
     usable: bool,
     transport_closed: bool,
+    write_restart_safe: bool,
+    eof: Arc<AtomicBool>,
     timeout_reaped: bool,
     init_pending: bool,
     instance: String,
@@ -101,6 +105,8 @@ pub struct AhapClient {
     replace_gate: Mutex<()>,
     // Set while a swap holds the checkout: overtaking reads wait for it instead.
     swapping: AtomicBool,
+    // The owner holds this runner's writer lease: only the owner may start another one.
+    owner_managed: bool,
 }
 struct StateLease<'a> {
     client: &'a AhapClient,
@@ -151,7 +157,12 @@ impl Drop for State {
         self.poison();
     }
 }
-fn frames(out: impl Read, tx: mpsc::SyncSender<Result<Value, FrameError>>, side: std::sync::Arc<Side>) {
+fn frames(
+    out: impl Read,
+    tx: mpsc::SyncSender<Result<Value, FrameError>>,
+    side: std::sync::Arc<Side>,
+    eof: Arc<AtomicBool>,
+) {
     let mut r = BufReader::new(out);
     loop {
         let mut line = Vec::new();
@@ -163,6 +174,7 @@ fn frames(out: impl Read, tx: mpsc::SyncSender<Result<Value, FrameError>>, side:
             }
         };
         if n == 0 {
+            eof.store(true, Ordering::Release);
             return;
         }
         if n as u64 > MAX_FRAME || line.last() != Some(&b'\n') {
@@ -178,20 +190,6 @@ fn frames(out: impl Read, tx: mpsc::SyncSender<Result<Value, FrameError>>, side:
         }
     }
 }
-fn writes(mut input: ChildStdin, rx: Receiver<(Vec<u8>, mpsc::SyncSender<Result<(), ()>>)>) {
-    while let Ok((data, result)) = rx.recv() {
-        let written = input
-            .write_all(&data)
-            .and_then(|_| input.flush())
-            .map_err(|_| ());
-        let failed = written.is_err();
-        let _ = result.send(written);
-        if failed {
-            break;
-        }
-    }
-}
-
 fn protocol_failure(s: &mut State, method: &str) -> AhapError {
     s.poison();
     if matches!(method, "initialize" | "init") || safe_read(method) {
@@ -232,15 +230,18 @@ fn rpc(
     }
     let (ack, ack_rx) = mpsc::sync_channel(1);
     if s.writer.send((data, ack)).is_err() {
-        s.usable = false;
+        s.close_before_send();
         return Err(AhapError::BeforeSend);
     }
     match ack_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         Ok(Ok(())) => (),
+        Ok(Err(writer::Failure::NotWritten)) => {
+            s.close_before_send();
+            return Err(AhapError::BeforeSend);
+        }
         Err(mpsc::RecvTimeoutError::Timeout) => return Err(s.rpc_timeout(method)),
         _ => {
-            s.transport_closed = true;
-            s.poison();
+            s.close_after_send(method);
             return Err(AhapError::OutcomeUnknown);
         }
     }
@@ -253,8 +254,7 @@ fn rpc(
             Ok(Ok(v)) => v,
             Ok(Err(FrameError::Protocol)) => return Err(protocol_failure(s, method)),
             Ok(Err(FrameError::Io)) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                s.transport_closed = true;
-                s.poison();
+                s.close_after_send(method);
                 return Err(AhapError::OutcomeUnknown);
             }
             Err(mpsc::RecvTimeoutError::Timeout) => return Err(s.rpc_timeout(method)),
@@ -378,6 +378,7 @@ impl AhapClient {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        let owner_managed = held.is_some();
         if let Some(held) = held {
             keep_across_exec(&mut cmd, held);
         }
@@ -399,8 +400,10 @@ impl AhapClient {
         let (writer, write_rx) = mpsc::channel();
         let side = Side::new(writer.clone(), &config.instance_id);
         let pump_side = side.clone();
-        thread::spawn(move || frames(out, tx, pump_side));
-        thread::spawn(move || writes(input, write_rx));
+        let eof = Arc::new(AtomicBool::new(false));
+        let pump_eof = eof.clone();
+        thread::spawn(move || frames(out, tx, pump_side, pump_eof));
+        thread::spawn(move || writer::writes(input, write_rx));
         let mut state = State {
             #[cfg(unix)]
             process_group: Some(i32::try_from(child.id()).map_err(|_| AhapError::BeforeSend)?),
@@ -411,6 +414,8 @@ impl AhapClient {
             next_id: 1,
             usable: true,
             transport_closed: false,
+            write_restart_safe: false,
+            eof,
             timeout_reaped: false,
             init_pending: false,
             instance: config.instance_id.clone(),
@@ -474,6 +479,7 @@ impl AhapClient {
             available: Condvar::new(),
             replace_gate: Mutex::new(()),
             swapping: AtomicBool::new(false),
+            owner_managed,
         })
     }
     pub fn instance_id(&self) -> &str {
@@ -493,6 +499,8 @@ impl AhapClient {
     }
 }
 
+#[cfg(test)]
+use decide::should_restart;
 #[cfg(test)]
 #[path = "ahap_tests.rs"]
 mod tests;

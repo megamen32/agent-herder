@@ -89,6 +89,11 @@ impl AhapClient {
             .replace_gate
             .try_lock()
             .map_err(|_| ReplaceError::Busy)?;
+        if self.owner_managed {
+            return Err(ReplaceError::Incompatible(
+                "its owner holds the writer lease of the runner".into(),
+            ));
+        }
         let before = self.live();
         let mut config = before.config.clone();
         config.executable = launch.executable;
@@ -167,7 +172,9 @@ impl AhapClient {
                 ReplaceError::RolledBack(format!("init failed: {kind}; old runner restored"))
             }
             None => {
+                // It was retired while idle, so nothing of its last call is uncertain.
                 slot.transport_closed = true;
+                slot.write_restart_safe = true;
                 ReplaceError::RolledBack(format!(
                     "init failed: {kind}; old runner could not restart, the next read restarts it"
                 ))

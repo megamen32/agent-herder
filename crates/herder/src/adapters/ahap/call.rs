@@ -1,10 +1,8 @@
-//! The connection's own calls. A call checks the runner out, restarts a runner that is gone and
-//! only then speaks to it. A read that may overtake a call in flight is answered on the side.
+//! The connection's own calls. A call checks the runner out and speaks to it (recovery.rs). A read that may overtake a call in flight is answered on the side.
 use super::{
-    AhapClient, AhapError, Live, ReadFailure, StateLease, decide::should_restart,
-    read_failure::safe_read, side,
+    AhapClient, AhapError, ReadFailure, StateLease, read_failure::safe_read, side,
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     sync::{Arc, atomic::Ordering},
     time::Instant,
@@ -67,59 +65,7 @@ impl AhapClient {
             }
             e => e,
         })?;
-        // Taken after the checkout: a swap that just finished is the runner this call must reach.
-        let live = self.live();
         let s = lease.state.as_mut().expect("checked out AHAP state");
-        if !s.usable {
-            if !should_restart(s.transport_closed, s.timeout_reaped, method) {
-                return Err(AhapError::Unavailable);
-            }
-            s.timeout_reaped = false;
-            let replacement = Self::open_bounded_startup(
-                live.config.clone(),
-                false,
-                deadline.saturating_duration_since(Instant::now()),
-            )?;
-            if *replacement.capabilities() != *live.capabilities {
-                return Err(AhapError::Protocol);
-            }
-            let fresh = replacement
-                .state
-                .into_inner()
-                .map_err(|_| AhapError::Unavailable)?
-                .ok_or(AhapError::Unavailable)?;
-            *s = fresh;
-            self.publish(Live {
-                side: s.side.clone(),
-                ..(*live).clone()
-            });
-        }
-        if s.init_pending {
-            let result = super::rpc(
-                s,
-                "init",
-                json!({}),
-                deadline.saturating_duration_since(Instant::now()),
-                &self.harness,
-            );
-            if let Err(cause) = result {
-                s.poison();
-                return Err(AhapError::Initialization {
-                    phase: "init",
-                    cause: Box::new(cause),
-                });
-            }
-            s.init_pending = false;
-            if method == "init" {
-                return result;
-            }
-        }
-        super::rpc(
-            s,
-            method,
-            params,
-            deadline.saturating_duration_since(Instant::now()),
-            &self.harness,
-        )
+        self.call_checked_out(s, method, params, deadline)
     }
 }

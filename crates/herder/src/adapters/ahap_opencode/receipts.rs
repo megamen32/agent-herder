@@ -121,14 +121,27 @@ pub(super) fn transport_failure(e: AhapError) -> SubmitError {
         AhapError::CodexCreateQuotaNotSubmitted => SubmitError::DefinitelyNotSent {
             reason: "Codex quota guard rejected thread/start before native submission".into(),
         },
-        AhapError::BeforeSend | AhapError::Unavailable
-        | AhapError::Unsupported
-        | AhapError::InvalidConfig => SubmitError::DefinitelyNotSent {
-            reason: "AHAP request not sent".into(),
-        },
+        AhapError::BeforeSend => SubmitError::DefinitelyNotSent { reason: "AHAP request was not written (deadline, queue or frame validation)".into() },
+        AhapError::Unavailable => SubmitError::DefinitelyNotSent { reason: "AHAP runner unavailable before this request".into() },
+        AhapError::Unsupported => SubmitError::DefinitelyNotSent { reason: "AHAP runner does not support this method".into() },
+        AhapError::InvalidConfig => SubmitError::DefinitelyNotSent { reason: "AHAP runner configuration invalid".into() },
         _ => SubmitError::OutcomeUnknown {
             receipt: None,
             reason: "AHAP operation outcome unknown".into(),
         },
     }
+}
+
+#[test]
+fn local_non_submission_errors_keep_distinct_reasons() {
+    for (error, expected) in [
+        (AhapError::BeforeSend, "not written"),
+        (AhapError::Unavailable, "runner unavailable"),
+        (AhapError::Unsupported, "does not support"),
+        (AhapError::InvalidConfig, "configuration invalid"),
+        (AhapError::NotSubmitted("AHAP runner restart failed before request: init handshake failed".into()), "init handshake failed"),
+    ] {
+        assert!(matches!(transport_failure(error), SubmitError::DefinitelyNotSent { reason } if reason.contains(expected)));
+    }
+    assert!(matches!(transport_failure(AhapError::OutcomeUnknown), SubmitError::OutcomeUnknown { .. }));
 }
