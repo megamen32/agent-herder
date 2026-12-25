@@ -1,5 +1,7 @@
 use super::*;
 use sha2::{Digest, Sha256};
+#[path = "../support/read_census_fixture.rs"]
+mod read_census_fixture;
 use herder::application::scoped_stop::{InterruptAttempt, mcp_stop::BrowserInputInterrupt};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -328,6 +330,19 @@ mod auto_continue;
 /// never run while the write gate is held (the 24-hour authority log shows 23 s holds).
 #[tokio::test]
 async fn watchdog_reads_native_history_outside_the_write_gate() {
+    if read_census_fixture::parent(module_path!(), "watchdog_reads_native_history_outside_the_write_gate") { return; }
+    struct CountingBrowser(Browser, Arc<AtomicUsize>);
+    impl BrowserInputInterrupt for CountingBrowser {
+        fn watchdog_supported(&self) -> bool { self.0.watchdog_supported() }
+        fn watchdog_observe(&self, address: &SessionAddress) -> Option<Value> {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            self.0.watchdog_observe(address)
+        }
+        fn input_message_id(&self, id: &str) -> Option<String> { self.0.input_message_id(id) }
+        fn interrupt_input(&self, address: &SessionAddress, input: &str) -> InterruptAttempt {
+            self.0.interrupt_input(address, input)
+        }
+    }
     let mut o = Owner::new("stall");
     o.source = Arc::new(DependencySource::new(
         o.store.authority(),
@@ -374,7 +389,9 @@ async fn watchdog_reads_native_history_outside_the_write_gate() {
         .unwrap()
         .push(o.store.gate.clone());
     let o = Arc::new(o);
-    let browser = Arc::new(Browser(AtomicUsize::new(0), o.native.clone(), Case::NoObservation));
+    let observed = Arc::new(AtomicUsize::new(0));
+    let before = o.native.history_reads.load(Ordering::SeqCst);
+    let browser = Arc::new(CountingBrowser(Browser(AtomicUsize::new(0), o.native.clone(), Case::NoObservation), observed.clone()));
     let watcher = WaitAutomationApplication::new(
         o.source.clone(),
         registry(&[&o]),
@@ -396,4 +413,8 @@ async fn watchdog_reads_native_history_outside_the_write_gate() {
         o.native.history_reads.load(Ordering::SeqCst) > 0,
         "the watchdog never fell back to the native history"
     );
+    let history = o.native.history_reads.load(Ordering::SeqCst) - before;
+    assert!(history > 0);
+    assert!(observed.load(Ordering::SeqCst) > 0);
+    read_census_fixture::finish(&[("watchdog:observe", observed.load(Ordering::SeqCst)), ("watchdog:history", history)]);
 }

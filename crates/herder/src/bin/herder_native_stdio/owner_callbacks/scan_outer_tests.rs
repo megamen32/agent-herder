@@ -1,4 +1,6 @@
 use super::*;
+#[path = "../../../../tests/support/read_census_fixture.rs"]
+mod read_census_fixture;
 use herder::{
     application::{
         scoped_stop::{registration::{BoundedSessionProbe, RegistrationRequest}, wait_automation::DependencyRegistry},
@@ -94,6 +96,7 @@ fn register(owner: &BoundOwner, authority: &ScopedAuthority, count: usize) {
 
 #[test]
 fn first_outer_pass_finds_the_only_pending_callback_behind_630_registered_children() {
+    if read_census_fixture::parent(module_path!(), "first_outer_pass_finds_the_only_pending_callback_behind_630_registered_children") { return; }
     let _guard=stopping::test_guard();
     let temp = tempfile::tempdir().unwrap();
     let (owner, authority) = owner(temp.path());
@@ -133,6 +136,8 @@ fn first_outer_pass_finds_the_only_pending_callback_behind_630_registered_childr
     let db = read_store(&owners[0].policy).unwrap();
     let recorded = completion::outbox_status(&db, &completion::outbox_key(&pending_child, "turn")).unwrap();
     assert_eq!(recorded["state"], "acked");
+    assert_eq!(fs::read_to_string(temp.path().join("reads")).unwrap().lines().count(),1);
+    read_census_fixture::finish(&[("callback:history", 1), ("callback:running", 0)]);
 }
 
 /// Release the synthetic runner even when a test assertion fails.
