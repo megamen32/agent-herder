@@ -76,8 +76,8 @@ function pageMain(account) {
   });
   draw();
 }
-// What the BezHands bridge (public/mcp-bridge.user.js) does on this page: a button on every call it finds; a press runs
-// the call, writes the result into the box and presses Enter.
+// What the BezHands bridge (public/mcp-bridge.user.js 2.3.19) does on this page: a button on every call it finds; a press
+// that the browser itself made (isTrusted), not a script, runs the call, writes the result into the box and presses Enter.
 function bridgeMain() {
   const seen = new WeakSet(), box = document.querySelector("textarea");
   setInterval(() => document.querySelectorAll(".md-code-block").forEach(block => {
@@ -85,7 +85,8 @@ function bridgeMain() {
     if (seen.has(block) || !call.target || !call.tool) return;
     seen.add(block);
     const button = document.createElement("button"); button.className = "mcp-inline-play"; button.textContent = "▶";
-    button.onclick = async () => {
+    button.onclick = async event => {
+      if (!event.isTrusted) return;
       await fetch("/bridge-call", { method: "POST", body: JSON.stringify(call) });
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(box, `[MCP Result: ${call.target}/${call.tool}]\n{"targets":["server-100"]}`);
       box.dispatchEvent(new Event("input", { bubbles: true }));

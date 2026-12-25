@@ -140,6 +140,7 @@ impl Sessions {
         session: &str,
         limit: usize,
     ) -> Result<Value, RpcError> {
+        self.take_up(config, remote).await;
         let writing = writer_owns_route(self.writer.as_ref().map(|(route, _)| route.as_str()), remote);
         let rows = if writing {
             self.writer

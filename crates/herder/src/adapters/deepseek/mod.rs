@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use tokio::time::{Duration, sleep};
 
 mod heard;
+mod press;
 mod tools;
 
 use heard::Heard;
@@ -158,6 +159,8 @@ pub struct DeepSeekReader {
     fresh_blank: bool,
     /// The page script is set to run in the documents this tab loads.
     armed: bool,
+    /// Set while the model may ask for calls, which herder presses.
+    tools: Option<press::Watch>,
 }
 
 impl DeepSeekReader {
@@ -167,6 +170,7 @@ impl DeepSeekReader {
             account_scope: scope.to_ascii_lowercase(),
             fresh_blank,
             armed: false,
+            tools: None,
         }
     }
     pub(crate) fn connection_mut(&mut self) -> &mut PageConnection {
@@ -321,6 +325,10 @@ impl DeepSeekReader {
             return Err(DeepSeekReadError::WrongOrigin);
         }
         let snapshot = Snapshot::from(&heard);
+        if heard.tools && self.tools.is_none() {
+            // The tab did not answer for a while (see `Step::Lost`), and the model still works with its tools.
+            self.tools = press::Watch::of(1);
+        }
         if let (Some(turn), Some(id)) = (heard.settled(), snapshot.chat()) {
             // Only a saving: the raw streams stay when it fails.
             let _ = self.cdp.evaluate(&operation(&format!("keep({},{turn},{})", json!(id), json!(heard.chat())))).await;
@@ -396,6 +404,7 @@ impl DeepSeekReader {
             None => return Err(BrowserSubmitError::BeforeSend),
         };
         self.fill(text).await?;
+        self.tools = press::Watch::of(rounds);
         let clicked = self.cdp.site("click", Value::Null, || operation(&format!("click({rounds})"))).await.map_err(|_| BrowserSubmitError::Unknown)?;
         if clicked.as_bool() != Some(true) {
             return Err(BrowserSubmitError::Refused(Refusal::Click));
