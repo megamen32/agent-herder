@@ -24,6 +24,26 @@ pub fn journal_has_unconfirmed_effect(journal: &Journal) -> bool {
 
 pub type Journal = BTreeMap<String, JournalValue>;
 
+/// Combine a continuation's answers with its authoritative saved journal.
+/// A first claim has no snapshot yet; a later claim keeps persisted receipts.
+pub fn prepare_claimed_journal(snapshot: Option<&Value>, mut incoming: Journal) -> Result<Journal, &'static str> {
+    if let Some(snapshot) = snapshot {
+        let mut stored = serde_json::from_value::<Journal>(snapshot["journal"].clone())
+            .map_err(|_| "workflow_journal_invalid")?;
+        let pending: Vec<PendingCall> =
+            serde_json::from_value(snapshot["pending"].clone()).unwrap_or_default();
+        for call in pending {
+            if !stored.contains_key(&call.key)
+                && let Some(value) = incoming.get(&call.key).cloned()
+            {
+                stamp_journal(&mut stored, &call, value);
+            }
+        }
+        incoming = stored;
+    }
+    Ok(incoming)
+}
+
 /// The bounded result of a saved execution receipt, as the host observed it.
 pub type LoadedReceipt = Result<Value, ExecError>;
 
@@ -198,6 +218,44 @@ pub fn stamp_journal(journal: &mut Journal, call: &PendingCall, value: JournalVa
 mod tests {
     use super::*;
     use crate::exec_receipt::PreparedExec;
+
+    #[test]
+    fn claim_rejects_unreadable_saved_journal_instead_of_replacing_it() {
+        let incoming = Journal::new();
+        for snapshot in [
+            json!({"journal": {"valid":{"ok":true,"value":null},"unreadable":false}}),
+            json!({"journal":null}),
+            json!({"pending":[]}),
+        ] {
+            let before = snapshot.clone();
+            assert!(prepare_claimed_journal(Some(&snapshot), incoming.clone()).is_err());
+            assert_eq!(snapshot, before);
+        }
+    }
+
+    #[test]
+    fn claim_preserves_first_claim_and_existing_receipts() {
+        let old: Journal = serde_json::from_value(json!({
+            "valid":{"ok":true,"value":null}
+        })).unwrap();
+        let first = prepare_claimed_journal(None, old.clone()).unwrap();
+        assert_eq!(first, old);
+        let saved = json!({"journal":old,"pending":[]});
+        let replacement = serde_json::from_value(json!({"valid":{"ok":true,"value":42}})).unwrap();
+        assert_eq!(prepare_claimed_journal(Some(&saved), replacement).unwrap(), old);
+        let pending = json!({"journal":old,"pending":[{"key":"next","kind":"step","args":{},"issued_rev":1}]});
+        let more = serde_json::from_value(json!({
+            "valid":{"ok":true,"value":42},
+            "next":{"ok":true,"value":"settled"},
+            "unrelated":{"ok":true,"value":"unclaimed"}
+        })).unwrap();
+        let merged = prepare_claimed_journal(Some(&pending), more).unwrap();
+        assert_eq!(merged["valid"], old["valid"]);
+        assert_eq!(merged["next"].issued_revision(), 1);
+        assert!(!merged.contains_key("unrelated"));
+        let empty = json!({"journal":{},"pending":[]});
+        assert!(prepare_claimed_journal(Some(&empty), old).unwrap().is_empty());
+    }
 
     #[test]
     fn durable_variants_round_trip_and_sequence() {
