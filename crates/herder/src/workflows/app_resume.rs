@@ -72,7 +72,9 @@ impl WorkflowApplication {
                     .map_err(|_| "workflow_store_unavailable")?;
                 let source = compile_workflow(&compose_source(&blocks, &definition.source))
                     .map_err(|_| "workflow_compile_failed")?;
-                (source, true)
+                let previous = snapshot["source"].as_str().ok_or("workflow_snapshot_invalid")?;
+                let source_changed = source != previous;
+                (source, source_changed)
             }
         };
         let kept = native_resume_journal(
