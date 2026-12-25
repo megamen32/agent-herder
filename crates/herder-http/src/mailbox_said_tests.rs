@@ -21,12 +21,12 @@ async fn plain_words_become_the_answer_once() {
 
     let reads = Mutex::new(0);
     let page = Mutex::new((json!({"status":"running","lastActivityAt":2000}), vec!["Looking"]));
-    let read = |session: String| {
-        assert_eq!(session, "session:b");
+    let read = |listen: Listen| {
+        assert_eq!(listen.session, "session:b");
         *reads.lock().unwrap() += 1;
         let (status, words) = page.lock().unwrap().clone();
         let rows: Vec<Value> = words.iter().map(|text| json!({"role":"assistant","text":text})).collect();
-        async move { Some(Shown { status, page: json!({"messages": rows}) }) }
+        async move { Some(Shown { status, page: json!({"messages": rows}), last: None }) }
     };
     let letters = || {
         let read = store.read(&path).unwrap();

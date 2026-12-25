@@ -5,7 +5,7 @@ use crate::mailbox::Owners;
 use herder::application::coordination::{
     channel_store::ChannelStore,
     mailbox::Context,
-    mailbox_said::{Listen, finished_words, is_over, listens, next_try, send},
+    mailbox_said::{Heard, Listen, finished_words, is_over, listens, send},
 };
 use serde_json::{Value, json};
 use std::{
@@ -19,21 +19,17 @@ const TICK: Duration = Duration::from_secs(30);
 /// One slow session must not hold the answers of the others for long.
 const READ: Duration = Duration::from_secs(30);
 
-/// Readings of one member since its last wake.
-#[derive(Clone, Copy, Debug)]
-struct Heard {
-    woken_at_ms: i64,
-    tries: usize,
-    /// `None` when its turn is over and read.
-    next_ms: Option<i64>,
-}
+/// Pages of a finished turn that are read; the last words come separately.
+const PAGES: usize = 20;
 
-/// What a session shows: its `session_status` first, then its newest messages,
-/// so that a finished turn is read whole.
+/// What a session shows: its `session_status` first, then its messages, so that
+/// a finished turn is read whole.
 #[derive(Clone, Debug, Default)]
 pub struct Shown {
     pub status: Value,
     pub page: Value,
+    /// The newest finished answer, which may be past the first page.
+    pub last: Option<String>,
 }
 
 #[derive(Default)]
@@ -50,7 +46,7 @@ impl Listener {
     /// One pass at `now_ms` over everyone whose words may hold an answer.
     pub async fn round<F, R>(&mut self, store: &ChannelStore, now_ms: i64, read: F) -> io::Result<()>
     where
-        F: Fn(String) -> R,
+        F: Fn(Listen) -> R,
         R: Future<Output = Option<Shown>>,
     {
         let all = tokio::task::block_in_place(|| open_letters(store, &mut self.files, now_ms))?;
@@ -58,20 +54,18 @@ impl Listener {
         let mut due = Vec::new();
         for listen in all {
             let id = (listen.topic.clone(), listen.member.clone());
-            let first = Heard { woken_at_ms: listen.woken_at_ms, tries: 1, next_ms: Some(next_try(0, listen.woken_at_ms)) };
-            let heard = self.heard.entry(id).or_insert(first);
-            if heard.woken_at_ms != listen.woken_at_ms {
-                *heard = first;
-            }
-            if heard.next_ms.is_some_and(|at| at <= now_ms) {
+            let heard = Heard::of(self.heard.get(&id).copied(), &listen);
+            self.heard.insert(id, heard);
+            if heard.is_due(now_ms) {
                 due.push(listen);
             }
         }
-        let shown = futures_util::future::join_all(due.iter().map(|listen| read(listen.session.clone()))).await;
+        let shown = futures_util::future::join_all(due.iter().map(|listen| read(listen.clone()))).await;
         for (listen, shown) in due.iter().zip(shown) {
             let shown = shown.unwrap_or_default();
             let over = is_over(&shown.status, listen.woken_at_ms);
-            let words = finished_words(&shown.page, over);
+            let mut words = finished_words(&shown.page, over);
+            words.extend(shown.last.as_deref());
             let sent = tokio::task::block_in_place(|| send(store, listen, &words));
             match &sent {
                 Ok(seqs) if !seqs.is_empty() => {
@@ -81,8 +75,7 @@ impl Listener {
                 Err(error) => herder::qlog!("mailbox answer failed topic={} member={}: {error}", listen.topic, listen.member),
             }
             if let Some(heard) = self.heard.get_mut(&(listen.topic.clone(), listen.member.clone())) {
-                heard.next_ms = (!over || sent.is_err()).then(|| next_try(heard.tries, now_ms));
-                heard.tries += 1;
+                *heard = heard.after(over, sent.is_err(), now_ms);
             }
         }
         Ok(())
@@ -108,12 +101,35 @@ fn open_letters(
     Ok(all.filter(|listen| listen.is_open(now_ms)).cloned().collect())
 }
 
-/// `session_status`, then `session_messages`, through the session's owner.
-async fn shown(owners: Arc<Owners>, session: String) -> Option<Shown> {
+/// `session_status`, then `session_messages`, through the session's owner. A
+/// long session starts with its oldest page: while it works only its newest
+/// finished answer is added, and all pages are read once, when its turn is over.
+async fn shown(owners: Arc<Owners>, listen: Listen) -> Option<Shown> {
+    let session = listen.session.as_str();
+    let ask = |tool: &'static str, more: Value| {
+        let owners = owners.clone();
+        async move { owners.read(tool, session, more).await }
+    };
     let read = async {
-        let status = owners.clone().read("session_status", &session).await?;
-        let page = owners.read("session_messages", &session).await?["page"].take();
-        Some(Shown { status, page })
+        let status = ask("session_status", json!({})).await?;
+        let mut page = ask("session_messages", json!({})).await?["page"].take();
+        let mut last = None;
+        if !page["next_cursor"].is_null() {
+            last = ask("session_last_assistant", json!({})).await.and_then(|said| Some(said["text"].as_str()?.to_owned()));
+            for _ in 1..PAGES {
+                let cursor = page["next_cursor"].take();
+                if cursor.is_null() || !is_over(&status, listen.woken_at_ms) {
+                    break;
+                }
+                // The newest answer is in `last` in any case.
+                let Some(mut next) = ask("session_messages", json!({"cursor": cursor})).await else { break };
+                let mut next = next["page"].take();
+                let rows = next["messages"].as_array_mut().map(std::mem::take).unwrap_or_default();
+                page["messages"].as_array_mut()?.extend(rows);
+                page["next_cursor"] = next["next_cursor"].take();
+            }
+        }
+        Some(Shown { status, page, last })
     };
     tokio::time::timeout(READ, read).await.ok().flatten()
 }
@@ -124,7 +140,7 @@ pub fn spawn(store: ChannelStore, owners: Arc<Owners>) {
         loop {
             tokio::time::sleep(TICK).await;
             let round = match Context::now("said".into()) {
-                Ok(now) => listener.round(&store, now.now_ms, |session| shown(owners.clone(), session)).await,
+                Ok(now) => listener.round(&store, now.now_ms, |listen| shown(owners.clone(), listen)).await,
                 Err(error) => Err(error),
             };
             if let Err(error) = round {

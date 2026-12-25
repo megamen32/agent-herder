@@ -8,12 +8,12 @@
 //! way, once, and an answer sent by a tool counts as well.
 
 use super::{
-    channel::{Channel, MAX_TEXT_BYTES, Tag},
+    channel::{Channel, Code, Kind, MAX_TEXT_BYTES, Outcome, PostDecision, PostInput, Tag, decide_post},
     channel_store::ChannelStore,
-    mailbox::{Context, call},
+    mailbox::Context,
 };
 use regex::Regex;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{collections::BTreeSet, io, sync::LazyLock};
 
 const MINUTE_MS: i64 = 60_000;
@@ -46,9 +46,6 @@ pub fn opening(topic: &str, seq: u64) -> String {
 
 /// Whom of a topic to listen to now.
 pub fn listens(channel: &Channel, topic: &str, now_ms: i64) -> Vec<Listen> {
-    let answered = |member: &str, seq: u64| {
-        channel.posts.iter().any(|post| post.from == member && post.reply_to == Some(seq))
-    };
     channel
         .members
         .values()
@@ -58,7 +55,7 @@ pub fn listens(channel: &Channel, topic: &str, now_ms: i64) -> Vec<Listen> {
             let given = channel.given.get(&member.from)?;
             let known = |seq: &u64| channel.posts.iter().any(|post| post.seq == *seq);
             let open: BTreeSet<u64> =
-                given.keys().filter(|seq| known(seq) && !answered(&member.from, **seq)).copied().collect();
+                given.keys().filter(|seq| known(seq) && !is_answered(channel, &member.from, **seq)).copied().collect();
             let listen = Listen {
                 topic: topic.into(),
                 member: member.from.clone(),
@@ -72,7 +69,7 @@ pub fn listens(channel: &Channel, topic: &str, now_ms: i64) -> Vec<Listen> {
 }
 
 /// When to read the session for the `tries`-th time after the first.
-pub fn next_try(tries: usize, now_ms: i64) -> i64 {
+fn next_try(tries: usize, now_ms: i64) -> i64 {
     now_ms.saturating_add(PAUSES_MS[tries.min(PAUSES_MS.len() - 1)])
 }
 
@@ -115,7 +112,9 @@ pub fn finished_words(page: &Value, over: bool) -> Vec<&str> {
     own.filter_map(|row| row["text"].as_str()).collect()
 }
 
-/// Sends the answers found in `words`; gives the numbers of the letters they answer.
+/// Sends the answers found in `words`; gives the numbers of the letters they
+/// answer. The topic is asked again under its lock, since the agent may have
+/// answered by a tool in the meantime.
 pub fn send(store: &ChannelStore, listen: &Listen, words: &[&str]) -> io::Result<Vec<u64>> {
     let mut sent = Vec::new();
     let found = words.iter().flat_map(|text| answers(text, &listen.topic));
@@ -124,24 +123,78 @@ pub fn send(store: &ChannelStore, listen: &Listen, words: &[&str]) -> io::Result
             continue;
         }
         let path = store.topic_path(&listen.topic).ok_or_else(|| io::Error::other("invalid topic"))?;
-        // The answer to news is news: it need not wake a chat gone cold.
-        let news = store.read(&path)?.posts.iter().any(|post| post.seq == seq && post.tag.is_some_and(Tag::folds));
-        let letter = json!({
-            "topic": listen.topic, "me": listen.member, "text": text, "replyTo": seq,
-            "nonce": format!("said-{seq}"), "tag": news.then(|| Tag::Report.name()),
-        });
-        match call(store, "mailbox_post", letter, &Context::now("said".into())?) {
-            Ok(_) | Err("idempotency_conflict") => sent.push(seq),
-            Err(code) => return Err(io::Error::other(code)),
-        }
+        let ctx = Context::now("said".into())?;
+        store.transact(&path, |channel| answer_outcome(channel, listen, seq, &text, &ctx))?.map_err(io::Error::other)?;
+        sent.push(seq);
     }
     Ok(sent)
+}
+
+fn is_answered(channel: &Channel, member: &str, seq: u64) -> bool {
+    channel.posts.iter().any(|post| post.from == member && post.reply_to == Some(seq))
+}
+
+/// The answer as a line of the topic, unless the member has answered already.
+fn answer_outcome(channel: &Channel, listen: &Listen, seq: u64, text: &str, ctx: &Context) -> Outcome<Result<(), Code>> {
+    if is_answered(channel, &listen.member, seq) {
+        return Outcome { line: None, result: Ok(()) };
+    }
+    // The answer to news is news: it need not wake a chat gone cold.
+    let news = channel.posts.iter().any(|post| post.seq == seq && post.tag.is_some_and(Tag::folds));
+    let nonce = format!("said-{seq}");
+    let letter = PostInput {
+        from: &listen.member,
+        text,
+        kind: Kind::Message,
+        tag: news.then_some(Tag::Report),
+        to: vec![],
+        reply_to: Some(seq),
+        paths: vec![],
+        ttl_ms: None,
+        nonce: Some(&nonce),
+        via: Some(&ctx.via),
+        verified: false,
+    };
+    match decide_post(channel, letter, ctx.now_ms, &ctx.at, &ctx.new_id) {
+        Ok(PostDecision::Append { line, .. }) => Outcome { line: Some(line), result: Ok(()) },
+        Ok(PostDecision::Duplicate(_)) => Outcome { line: None, result: Ok(()) },
+        Err(code) => Outcome { line: None, result: Err(code) },
+    }
+}
+
+/// Readings of one member since its last wake.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Heard {
+    woken_at_ms: i64,
+    tries: usize,
+    /// `None` when its turn is over and read.
+    next_ms: Option<i64>,
+}
+
+impl Heard {
+    /// What is known about the member; a newer wake begins anew.
+    pub fn of(known: Option<Self>, listen: &Listen) -> Self {
+        let first = Self { woken_at_ms: listen.woken_at_ms, tries: 1, next_ms: Some(next_try(0, listen.woken_at_ms)) };
+        known.filter(|known| known.woken_at_ms == listen.woken_at_ms).unwrap_or(first)
+    }
+
+    pub fn is_due(&self, now_ms: i64) -> bool {
+        self.next_ms.is_some_and(|at| at <= now_ms)
+    }
+
+    /// After a reading: `over` when the whole turn was read, `failed` when an
+    /// answer in it could not be sent.
+    pub fn after(self, over: bool, failed: bool, now_ms: i64) -> Self {
+        let next_ms = (!over || failed).then(|| next_try(self.tries, now_ms));
+        Self { tries: self.tries + 1, next_ms, ..self }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::channel::fold;
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn an_answer_is_what_follows_its_opening_line() {
@@ -200,7 +253,26 @@ mod tests {
     }
 
     #[test]
-    fn readings_grow_rarer() {
+    fn readings_grow_rarer_and_end_with_the_turn() {
         assert_eq!([0, 1, 5, 50].map(|tries| next_try(tries, 0) / 1000), [30, 60, 900, 900]);
+        let listen = listens(&fold(TOPIC), "t", 2000).remove(0);
+        let first = Heard::of(None, &listen);
+        assert!(!first.is_due(30_999) && first.is_due(31_000));
+        let second = first.after(false, false, 31_000);
+        assert!(!second.is_due(90_999) && second.is_due(91_000));
+        assert!(!first.after(true, false, 31_000).is_due(i64::MAX), "all is read");
+        assert!(first.after(true, true, 31_000).is_due(91_000), "the answer is still to be sent");
+        assert_eq!(Heard::of(Some(second), &listen), second);
+        let woken = Listen { woken_at_ms: 500_000, ..listen };
+        assert_eq!(Heard::of(Some(second.after(true, false, 0)), &woken), Heard::of(None, &woken));
+    }
+
+    #[test]
+    fn an_answer_by_a_tool_in_the_meantime_is_enough() {
+        let listen = listens(&fold(TOPIC), "t", 2000).remove(0);
+        let ctx = Context::now("said".into()).unwrap();
+        let line = |topic: &str| answer_outcome(&fold(topic), &listen, 1, "x", &ctx).line;
+        assert!(line(TOPIC).unwrap().contains("\"replyTo\":1"));
+        assert_eq!(line(&format!("{TOPIC}\n{}", r#"{"from":"b","text":"y","replyTo":1}"#)), None);
     }
 }
