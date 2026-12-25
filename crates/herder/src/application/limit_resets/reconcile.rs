@@ -35,6 +35,7 @@ pub fn look_now(journal: &Journal, id: &str, settings: &Settings, costs_a_turn: 
     }
     let next = plan::units(id, &account.resets, settings.lead_ms)
         .into_iter()
+        .filter(|unit| unit.expires_ms > now)
         .find(|unit| !journal.claims.get(&unit.key).is_some_and(|claim| claim.state.settled()))
         .map(|unit| unit.expires_ms);
     usage::look_now(&account.look, costs_a_turn, next, now)
@@ -185,6 +186,19 @@ mod tests {
         let later = early + 2 * plan::HOUR;
         looked(&mut journal, "a", full(), later);
         assert_eq!(due(&journal, "a", &settings, later).unwrap().key, "a/r#1");
+    }
+
+    /// The provider stopped answering before the first reset expired, so the
+    /// journal still lists it next to one that is alive.
+    #[test]
+    fn an_expired_reset_does_not_stop_the_looks_for_the_next_one() {
+        let settings = Settings { when_exhausted: vec!["zai".into()], ..Settings::default() };
+        let mut journal = Journal::default();
+        read(&mut journal, "a", 1, NOW);
+        let resets = &mut journal.accounts.get_mut("a").unwrap().resets;
+        resets.push(Reset { id: "later".into(), expires_at_ms: Some(END + 9 * DAY), ..resets[0].clone() });
+        assert!(look_now(&journal, "a", &settings, false, END + plan::MINUTE));
+        assert!(!look_now(&journal, "a", &settings, false, END + 9 * DAY));
     }
 
     #[test]
