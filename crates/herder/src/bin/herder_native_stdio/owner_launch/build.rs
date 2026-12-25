@@ -268,6 +268,7 @@ pub(crate) fn build_owner(
         .with_create_policy(policy.clone())
         .with_reconciler(reconciler);
     Ok(super::super::owner_opencode::BoundOwner {
+        seat: Default::default(),
         canonical_chat_owner: false,
         callback_mode: Some(catalog::DeliveryMode::Start),
         callback_control: Some(super::super::owner_opencode::CallbackCodex {

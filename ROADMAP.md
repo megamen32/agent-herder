@@ -235,7 +235,6 @@ TS-адаптер `ZcodeAdapter` и раннер `src/ahap-zcode-runner.ts` уд
 - [ ] `renameSession` есть в интерфейсе `HarnessAdapter` (`src/types/common.ts`), но в классе `ZcodeAdapter` не реализован. Для ZCode в AHAP его нет.
 - [ ] Rust уже отдаёт сверх TS: `cancelTurn`, `getMessageAdmission`, `listActiveSessions`, `getPermissionState`, `respondPermission`, `setPermissions`, `subscribeEvents`, `pollEvents`. Из перечня выше они не нужны.
 - [x] Паритет по объявленному TS-раннеру (`crates/herder/tests/zcode_ts_parity.rs`): режимы доставки `queue, sync, steer`, `quotaWait`, ответы `-32602` на неверную форму отправки и создания. Закрыто в #1000. `quotaWait` вживую не проверен.
-- [ ] `deliver_message` теряет причину доказанного отказа (`safe_refusal_reason` пропускает только список известных строк); для создания причина уже видна (#997).
 - [ ] `AHAP_ZCODE_TRANSPORT=custom-stdio` в Rust не портирован (`ahap_config.rs` отвергает); TS поддерживал его через `AHAP_ZCODE_SERVER_NODE/ENTRY`. Проверить, что прод на `official-server`.
 - [ ] `tests/native/zcode_candidate_local.py` (через `candidate_release_gate`) поднимает старый TS-сервер `dist/index.js`, исходника которого (`src/index.ts`) на main уже нет: перевести гейт на Rust-кандидат или удалить вместе с `build-release-candidate.py`. `process_lease_canary.py` ждёт от профиля zcode `ahap_script`, а Rust-профиль запускает адаптер напрямую. Проба проекта (`saveProject`) уже на Python: `zcode_host_client.py`.
 
@@ -266,3 +265,8 @@ TS-адаптер `ZcodeAdapter` и раннер `src/ahap-zcode-runner.ts` уд
 - [ ] Banked Codex resets of the ChatGPT accounts that are signed in only in the browser (maha, pro100).
 - [ ] OpenCodex access tokens are read as stored; an expired one is reported as a dead sign-in although OpenCodex could renew it.
 - [ ] MiniMax: renew the MiniMax Code token without a person, and check the answers on a live card.
+
+# Обновление адаптеров без перезапуска (2026-12-25)
+- [ ] `deploy/fleet/adapter_refresh.py` и `owner_list.py` написаны на Python рядом с `rollout-rust-http.py`, потому что делят с ним код. По AGENTS.md новый код должен быть на Rust: перенести вместе со скриптами выката.
+- [ ] Автопилот (`workflows/autopilot/bezbrowser.rs`) берёт профили только из аргументов запуска: новый аккаунт ChatGPT, подключённый через список, он увидит после перезапуска.
+- [ ] Заголовок `x-opencode-session` принимается, только если OpenCode был среди профилей при запуске.

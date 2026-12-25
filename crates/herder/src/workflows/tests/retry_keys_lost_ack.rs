@@ -465,10 +465,15 @@ struct TranscriptState {
     sent: Vec<(String,String)>,
     baseline_reads: usize,
     later_reads: usize,
+    stops: usize,
 }
+
+#[derive(Clone, Copy, Debug)]
+enum EvidenceCase { Unique, Duplicate, MissingAnchor, ReadError, WrongSchema, PendingAnswer }
 
 struct MissingReceiptChat {
     state: Mutex<TranscriptState>,
+    case: EvidenceCase,
 }
 
 impl ApplicationPort for MissingReceiptChat {
@@ -491,9 +496,16 @@ impl ApplicationPort for MissingReceiptChat {
                     let answered = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
                         unix_ms().saturating_add(2) as i64
                     ).unwrap().to_rfc3339();
+                    if matches!(self.case, EvidenceCase::MissingAnchor) { state.rows.clear(); }
                     state.rows.push(json!({"role":"user","id":"new-prompt","text":message,"timestamp":sent}));
-                    state.rows.push(json!({"role":"assistant","id":"new-answer","text":"{\"ok\":true}",
-                        "timestamp":answered,"endTurn":true,"completionStatus":"finished_successfully"}));
+                    if !matches!(self.case, EvidenceCase::PendingAnswer) {
+                        let answer = if matches!(self.case, EvidenceCase::WrongSchema) { "{\"ok\":\"bad\"}" } else { "{\"ok\":true}" };
+                        state.rows.push(json!({"role":"assistant","id":"new-answer","text":answer,
+                            "timestamp":answered,"endTurn":true,"completionStatus":"finished_successfully"}));
+                    }
+                    if matches!(self.case, EvidenceCase::Duplicate) {
+                        state.rows.push(json!({"role":"user","id":"another-prompt","text":message,"timestamp":answered}));
+                    }
                     Some(CallToolResult::structured_error(json!({"code":"outcome_unknown","effect":"unknown"})))
                 }
                 catalog::Request::Deliver(catalog::Deliver::Receipt { session_ref, reconcile, .. }) => {
@@ -511,8 +523,11 @@ impl ApplicationPort for MissingReceiptChat {
                         state.baseline_reads += 1;
                     } else {
                         state.later_reads += 1;
+                        if matches!(self.case, EvidenceCase::ReadError) {
+                            return Some(CallToolResult::structured_error(json!({"code":"provider_unreachable"})));
+                        }
                     }
-                    let ended = if state.sent.is_empty() { json!(["old-answer"]) } else { json!(["old-answer","new-answer"]) };
+                    let ended = if state.sent.is_empty() || matches!(self.case, EvidenceCase::PendingAnswer) { json!(["old-answer"]) } else { json!(["old-answer","new-answer"]) };
                     // Actual legacy owner's latest-window shape, intentionally
                     // complete=false (older history is not claimed complete).
                     Some(CallToolResult::structured(json!({
@@ -523,9 +538,13 @@ impl ApplicationPort for MissingReceiptChat {
                 }
                 catalog::Request::Session(catalog::Session::Status { session_ref }) => {
                     assert_eq!(session_ref, SESSION);
-                    Some(CallToolResult::structured(json!({
-                        "status":"idle","turn":"ended","turn_at_ms":unix_ms(),"status_authoritative":true
-                    })))
+                    Some(CallToolResult::structured(if matches!(self.case, EvidenceCase::PendingAnswer) {
+                        json!({"status":"running","turn":"running","status_authoritative":true})
+                    } else { json!({"status":"idle","turn":"ended","turn_at_ms":unix_ms(),"status_authoritative":true}) }))
+                }
+                catalog::Request::Stop(_) => {
+                    self.state.lock().unwrap().stops += 1;
+                    Some(CallToolResult::structured_error(json!({"code":"unexpected_stop"})))
                 }
                 other => panic!("unexpected fixture request: {other:?}"),
             }
@@ -544,6 +563,7 @@ impl WorkflowCompletionReader for MissingReceiptChat {
 async fn ask_recovers_unique_post_baseline_wire_prompt_without_resending() {
     let directory = tempfile::tempdir().unwrap();
     let child = Arc::new(MissingReceiptChat {
+        case: EvidenceCase::Unique,
         state: Mutex::new(TranscriptState {
             rows: vec![
                 json!({"role":"user","id":"old-prompt","text":wire_prompt(),"timestamp":"2020-01-01T00:00:00Z"}),
@@ -571,4 +591,10 @@ async fn ask_recovers_unique_post_baseline_wire_prompt_without_resending() {
         state.sent.len(), state.baseline_reads, state.later_reads);
     assert_eq!(state.baseline_reads, 1, "one baseline before this delivery");
     assert!(state.later_reads > 0, "read the prompt and answer after the lost receipt");
+    let dispatch = &done.metadata.as_ref().unwrap()["dispatch"]["0:agent.ask"];
+    assert!(dispatch["turn_id"].is_null(), "never manufacture a native receipt");
+    assert_eq!(dispatch["observed_delivery"]["prompt_id"], "new-prompt");
 }
+
+#[path = "ask_uncertain_negative.rs"]
+mod ask_uncertain_negative;

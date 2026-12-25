@@ -65,7 +65,7 @@ for line in sys.stdin:
     let authority = ScopedAuthority::new(db.clone(), gate.clone(), "generation".into()).unwrap();
     let opened = super::super::scoped_profile::OpenedOwner {
         authority:authority.clone(), owner:profile, database:db, gate,
-        generation:"generation".into(), legacy_workflow_owner:false, owner_host_exec:false,
+        generation:"generation".into(), legacy_workflow_owner:false, owner_host_exec:false, fingerprint:None,
     };
     let binding = super::super::owner_opencode::build_with_registry(opened, Arc::new(DependencyRegistry::new())).unwrap();
     assert!(binding.adapter_available);
@@ -115,7 +115,7 @@ fn first_outer_pass_finds_the_only_pending_callback_behind_630_registered_childr
             assert!(core.complete(&event, lease, Some(json!({"outcome":"delivered"}))).unwrap());
         }).unwrap();
     }
-    let owners = [owner];
+    let owners = [Arc::new(owner)];
     let mut seen = HashMap::new();
     let mut pending = VecDeque::new();
     let (_, reads) = scan(&owners, &mut seen, &mut pending, ScanKind::Full);
@@ -162,7 +162,7 @@ async fn blocked_native_read_does_not_hold_the_next_pass_or_another_owner() {
     let fast_key=registration_key(&fast.policy.db,&fast.policy.generation,&fast.policy.principal.0,&fast_children[0]);
     fs::write(slow_dir.path().join("pause"),"pause").unwrap();
     let release = Release(slow_dir.path().join("release"));
-    let owners = Arc::new(vec![slow,fast]);
+    let owners = Arc::new(vec![Arc::new(slow),Arc::new(fast)]);
     let state = Arc::new(std::sync::Mutex::new(ScanState::default()));
     let plan = plan_scan_shared(&owners,&state,ScanKind::Full);
     assert_eq!(plan.scheduled_reads(),2);
@@ -222,7 +222,7 @@ fn mismatched_receipt_remains_unresolved_at_the_real_discovery_and_delivery_edge
         "event_id":"other-turn","request_key":key,"payload":{}},"created_at":0,
         "attempts":1,"ready_at":0,"finished":false,"receipt":null}).to_string();
     authority.callback_store(|mut w|w.put_setting_once("completion-outbox-v1",&key,&raw,"now")).unwrap().unwrap();
-    let owners=[owner];
+    let owners=[Arc::new(owner)];
     let (_,reads)=scan(&owners,&mut HashMap::new(),&mut VecDeque::new(),ScanKind::Full);
     assert_eq!(reads,1,"planner found missing exact evidence; the edge must not skip it based on a mismatched receipt");
     {

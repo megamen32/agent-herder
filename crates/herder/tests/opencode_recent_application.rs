@@ -1,4 +1,6 @@
 //! Live isolated OpenCode proof. Run explicitly with HERDER_TEST_OPENCODE_BIN set.
+#[path = "support/fixture_root.rs"]
+mod fixture_root;
 use herder::{
     adapters::opencode::{
         connection::{OpenCodeAuth, OpenCodeConnection},
@@ -40,14 +42,7 @@ impl Drop for Cleanup {
 #[ignore = "starts an isolated local OpenCode instance; requires HERDER_TEST_OPENCODE_BIN"]
 async fn native_recent_wire_enforces_acl_and_instance() {
     let binary = std::env::var("HERDER_TEST_OPENCODE_BIN").expect("explicit test binary");
-    let dir = std::env::temp_dir().join(format!(
-        "herder-read-test-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let dir = std::env::temp_dir().join(fixture_root::unique("herder-read-test"));
     std::fs::create_dir_all(&dir).unwrap();
     let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = socket.local_addr().unwrap().port();

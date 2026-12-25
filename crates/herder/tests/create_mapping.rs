@@ -1,4 +1,6 @@
 //! Fake native create control; only isolated temporary SQLite files are used.
+#[path = "support/fixture_root.rs"]
+mod fixture_root;
 use herder::{
     application::target::{
         self, CreateRequest, CreateResult, NativeCreateControl, NativeCreateOutcome,
@@ -16,14 +18,7 @@ use std::{cell::Cell, path::PathBuf};
 struct Fixture(PathBuf);
 impl Fixture {
     fn new() -> Self {
-        let f = Self(std::env::temp_dir().join(format!(
-                "herder-create-map-{}-{}.sqlite",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            )));
+        let f = Self(std::env::temp_dir().join(format!("{}.sqlite", fixture_root::unique("herder-create-map"))));
         drop(Writer::create_file(&f.0).unwrap());
         let mut c = Connection::open(&f.0).unwrap();
         let tx = c.transaction().unwrap();

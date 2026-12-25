@@ -71,7 +71,7 @@ pub enum DurableDispatch {
     /// A verified hold won the gate before the native handoff: no send occurred.
     StoppedBeforeHandoff,
     /// The native control proved no submission occurred; the key remains consumed.
-    DefinitelyNotSent(Option<&'static str>),
+    DefinitelyNotSent(Option<String>),
     Unknown,
     BrowserOutcomeUnknown(crate::domain::adapter::BrowserSendDiagnostic),
     NotClaimed,

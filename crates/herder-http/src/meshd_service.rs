@@ -1,12 +1,13 @@
 //! The owner's inbound side of meshd.
 use futures_util::{future::join_all, FutureExt};
+use herder_http::primary::Primary;
 use herder::{
     application::{
+        coordination::mailbox_home,
         fleet::meshd::{
             fanout::{self, Route},
             fit, service, wire,
         },
-        scoped_stop::mcp_task_server::ScopedTaskServer,
     },
     domain::address::{InstanceRef, NodeRef},
 };
@@ -43,10 +44,34 @@ async fn listing(
         .unwrap_or(Err("owner_deadline"))
 }
 
-fn compose(owners: Vec<Owner>, primary: service::Dispatch) -> service::Dispatch {
-    let owners = Arc::new(owners);
+/// The owners as they are now, read for each call so an owner added at runtime takes part at once.
+fn owners_of(readers: &[crate::preflight::Reader]) -> Vec<Owner> {
+    readers
+        .iter()
+        .map(|(node, id, _, server)| {
+            let instance = InstanceRef {
+                node: NodeRef(node.clone()),
+                instance_id: id.clone(),
+            };
+            let server = Arc::new(server.clone());
+            Owner {
+                node: node.clone(),
+                instance: id.clone(),
+                call: panel(server.clone().into()),
+                knows: Arc::new(move |session| server.knows_session(&instance, session)),
+            }
+        })
+        .collect()
+}
+
+/// `owners` is read for each call, so an owner added at runtime takes part at once.
+fn compose(
+    owners: impl Fn() -> Arc<Vec<Owner>> + Send + Sync + 'static,
+    primary: service::Dispatch,
+) -> service::Dispatch {
+    let owners: Arc<dyn Fn() -> Arc<Vec<Owner>> + Send + Sync> = Arc::new(owners);
     Arc::new(move |tool, args| {
-        let owners = owners.clone();
+        let owners_now = owners.clone();
         let primary = primary.clone();
         Box::pin(async move {
             if tool == crate::operator::LEASE_TOOL {
@@ -56,6 +81,7 @@ fn compose(owners: Vec<Owner>, primary: service::Dispatch) -> service::Dispatch 
                     .flatten()
                     .ok_or("unsupported");
             }
+            let owners = owners_now();
             let index = match fanout::route(&tool, &args) {
                 Route::All if !owners.is_empty() => {
                     let targets =
@@ -102,7 +128,7 @@ fn compose(owners: Vec<Owner>, primary: service::Dispatch) -> service::Dispatch 
 
 /// Makes this owner reachable by its meshd roster key: meshd maps
 /// `[services] herder = <socket>` to `AGENT_HERDER_MESHD_SERVICE_SOCKET`.
-pub(crate) fn serve(native: Arc<ScopedTaskServer>, readers: &[crate::preflight::Reader]) {
+pub(crate) fn serve(native: Primary, readers: crate::preflight::Readers) {
     let Some(path) = std::env::var_os("AGENT_HERDER_MESHD_SERVICE_SOCKET").map(PathBuf::from)
     else {
         return;
@@ -119,23 +145,7 @@ pub(crate) fn serve(native: Arc<ScopedTaskServer>, readers: &[crate::preflight::
             .ok()
             .as_deref(),
     );
-    let owners = readers
-        .iter()
-        .map(|(node, id, _, server)| {
-            let instance = InstanceRef {
-                node: NodeRef(node.clone()),
-                instance_id: id.clone(),
-            };
-            let server = Arc::new(server.clone());
-            Owner {
-                node: node.clone(),
-                instance: id.clone(),
-                call: panel(server.clone()),
-                knows: Arc::new(move |session| server.knows_session(&instance, session)),
-            }
-        })
-        .collect();
-    let dispatch = compose(owners, panel(native));
+    let dispatch = compose(move || Arc::new(owners_of(&readers())), panel(native));
     herder::qlog!(
         "[agent-herder] meshd service listening on {}",
         path.display()
@@ -143,7 +153,7 @@ pub(crate) fn serve(native: Arc<ScopedTaskServer>, readers: &[crate::preflight::
     tokio::spawn(service::serve(listener, allowed, dispatch));
 }
 
-fn panel(native: Arc<ScopedTaskServer>) -> service::Dispatch {
+fn panel(native: Primary) -> service::Dispatch {
     Arc::new(move |tool, args| {
         let native = native.clone();
         Box::pin(async move {
@@ -151,7 +161,8 @@ fn panel(native: Arc<ScopedTaskServer>) -> service::Dispatch {
                 herder::mcp::catalog::dispatch(&tool, args).map_err(|_| "invalid_request")?;
             let result = native.panel_call(request).await.ok_or("unsupported")?;
             if result.is_error == Some(true) && tool != "session_create" {
-                return Err("fleet_owner_refused");
+                return mailbox_home::seal(&tool, result.structured_content.as_ref())
+                    .ok_or("fleet_owner_refused");
             }
             result.structured_content.ok_or("fleet_invalid_response")
         })

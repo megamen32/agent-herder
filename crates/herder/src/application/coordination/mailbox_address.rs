@@ -6,7 +6,8 @@
 use super::{
     channel::{
         Channel, Code, Entry, JoinDecision, Kind, MAX_TEXT_BYTES, Member, Outcome, Post, PostDecision, PostInput,
-        Tag, decide_join, decide_post, key_hash, render_entry,
+        Tag, Wake, decide_join, decide_post, due_wakes, key_hash, render_entry,
+        session::canonical,
         address::{
             Address, AddressKind, COORDINATOR, RoleDecision, RoleRequest, RoleStatus, Standing, decide_aliases,
             decide_role, find_project, normal_name, parse_address, renewal, role_of, standing,
@@ -175,17 +176,22 @@ enum Handed {
     No,
 }
 
-/// Whether `me` got a letter that names it, by the receipts of its own topic.
-fn handed(source: &Channel, me: &str, seq: u64) -> Handed {
-    let read = source.read.get(me).is_some_and(|read| *read >= seq);
-    let given = source.given.get(me).and_then(|given| given.get(&seq)) == Some(&true);
-    let wakes = source.members.get(me).is_some_and(|member| member.session.as_deref().is_some_and(|s| !s.is_empty()));
-    let tried = source.woken.get(me).is_some_and(|(up_to, _)| *up_to >= seq);
-    match (read || given, wakes && !tried) {
-        (true, _) => Handed::Yes,
-        (false, true) => Handed::Pending,
-        (false, false) => Handed::No,
+/// Whether the session of `me` got a letter that names it, by the receipts of
+/// the letter's own topic. Members of one session get it once, under one name.
+fn handed(source: &Channel, me: &str, seq: u64, now_ms: i64) -> Handed {
+    let session = |name: &str| {
+        let session = source.members.get(name).and_then(|member| member.session.as_deref());
+        session.filter(|session| !session.is_empty()).map(canonical)
+    };
+    let mine = session(me);
+    let same = |name: &str| name == me || (mine.is_some() && session(name) == mine);
+    let read = source.read.iter().any(|(name, read)| *read >= seq && same(name));
+    let given = source.given.iter().any(|(name, given)| given.get(&seq) == Some(&true) && same(name));
+    if read || given {
+        return Handed::Yes;
     }
+    let due = |wake: &Wake| same(&wake.member) && wake.letters.iter().any(|post| post.seq == seq);
+    if due_wakes(source, now_ms).iter().any(due) { Handed::Pending } else { Handed::No }
 }
 
 /// The text of a copy: where it came from, and no longer than a letter may be.
@@ -217,7 +223,7 @@ pub fn forwards(source: &str, channel: &Channel, topics: &[(String, Channel)], n
             let there = topics.iter().find(|(topic, _)| *topic == target).map(|(_, channel)| channel);
             let named = |role: &String| there.and_then(|there| live_holder_named(there, role, post, now_ms));
             let holder = roles.iter().find_map(named);
-            let given_to = match holder.as_deref().map(|holder| handed(channel, holder, post.seq)) {
+            let given_to = match holder.as_deref().map(|holder| handed(channel, holder, post.seq, now_ms)) {
                 // The wake line changes the file, so the outcome is looked at again.
                 Some(Handed::Pending) => continue,
                 Some(Handed::Yes) => holder,

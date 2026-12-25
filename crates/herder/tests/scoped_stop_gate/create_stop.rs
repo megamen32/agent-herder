@@ -306,7 +306,7 @@ fn definitely_not_sent_is_durable_and_allows_a_new_key() {
             &control,
         )
         .unwrap();
-    assert_eq!(outcome, DurableDispatch::DefinitelyNotSent(None));
+    assert_eq!(outcome, DurableDispatch::DefinitelyNotSent(Some("fixture refused before write".into())));
     let db = Connection::open(&f.db).unwrap();
     let (state, diagnostic): (String, Option<String>) = db.query_row("SELECT i.state,t.result_json FROM intents i JOIN tasks t ON t.task_id=i.task_id WHERE i.intent_id=?1", [old.intent_id], |r| Ok((r.get(0)?,r.get(1)?))).unwrap();
     assert_eq!(
@@ -360,7 +360,7 @@ fn definitely_not_sent_is_durable_and_allows_a_new_key() {
                 &control
             )
             .unwrap(),
-        DurableDispatch::DefinitelyNotSent(None)
+        DurableDispatch::DefinitelyNotSent(Some("fixture refused before write".into()))
     );
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }

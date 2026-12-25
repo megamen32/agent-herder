@@ -1,3 +1,5 @@
+#[path = "support/fixture_root.rs"]
+mod fixture_root;
 use herder::{
     adapters::{
         ahap::AhapConfig,
@@ -13,7 +15,7 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::PathBuf,
     sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 struct Fixture(PathBuf);
@@ -25,14 +27,7 @@ impl Drop for Fixture {
 }
 
 fn fixture(session_field: &str) -> (Fixture, AhapOpenCode, SessionAddress) {
-    let dir = std::env::temp_dir().join(format!(
-        "herder-ahap-opencode-identity-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let dir = std::env::temp_dir().join(fixture_root::unique("herder-ahap-opencode-identity"));
     fs::create_dir(&dir).unwrap();
     let script = dir.join("fake-native.py");
     fs::write(

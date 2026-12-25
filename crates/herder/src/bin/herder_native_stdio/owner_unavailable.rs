@@ -177,7 +177,7 @@ impl ApplicationPort for App {
                     }
                 });
             }
-            if let Some(mut result) = self.policy.discover_instance(identity, &request, None) {
+            if let Some(mut result) = self.policy.discover_instance(identity, &request, None, None) {
                 if self.messages.is_none()
                     && result.is_error != Some(true)
                     && let Some(mut data) = result.structured_content.take()
@@ -347,6 +347,7 @@ pub(super) fn build_with_reason(
         .with_owner_label(instance.instance_id.clone())
         .with_create_policy(policy.clone());
     Ok(BoundOwner {
+        seat: Default::default(),
         canonical_chat_owner: false,
         workflow_engine,
         legacy_workflow_owner: false,

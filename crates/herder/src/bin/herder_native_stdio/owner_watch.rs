@@ -1,4 +1,5 @@
 //! Compose owner-private state with freshly authorized local or peer observations.
+use std::sync::Arc;
 use super::{owner_opencode::BoundOwner, owner_reads::authorize_reference};
 use herder::{
     application::scoped_stop::{
@@ -20,7 +21,7 @@ use std::{
 };
 
 fn local_target<'a>(
-    bindings: &'a [BoundOwner],
+    bindings: &'a [Arc<BoundOwner>],
     id: &str,
     scope: Option<&DeliveryPeer>,
 ) -> Result<Option<(&'a BoundOwner, String, DeliveryPeer)>, &'static str> {
@@ -51,7 +52,7 @@ fn local_target<'a>(
                 }) {
                     continue;
                 }
-                found = Some((b, canonical.0, target));
+                found = Some((b.as_ref(), canonical.0, target));
             }
             Err("unauthorized") => {}
             Err(code) => return Err(code),
@@ -76,7 +77,7 @@ fn trusted_peer_hosts() -> BTreeSet<String> {
         .unwrap_or_default()
 }
 async fn observe(
-    bindings: &[BoundOwner],
+    bindings: &[Arc<BoundOwner>],
     target: &DeliveryPeer,
     ctx: RequestContext<RoleServer>,
 ) -> Result<Value, String> {
@@ -109,7 +110,7 @@ async fn observe(
     Ok(data)
 }
 pub(super) async fn call(
-    bindings: &[BoundOwner],
+    bindings: &[Arc<BoundOwner>],
     request: CallToolRequestParams,
     ctx: RequestContext<RoleServer>,
 ) -> CallToolResponse {
@@ -287,7 +288,7 @@ fn source_warnings<'a>(sources: impl IntoIterator<Item = &'a str>) -> Vec<String
 
 fn owned_attribution_rows(
     authority: &ScopedAuthority,
-    bindings: &[BoundOwner],
+    bindings: &[Arc<BoundOwner>],
 ) -> Result<Vec<OwnedAttribution>, &'static str> {
     let mut seen = std::collections::HashSet::new();
     let mut rows = Vec::new();

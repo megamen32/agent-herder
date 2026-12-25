@@ -133,10 +133,7 @@ impl ScopedAuthority {
                         };
                         serde_json::to_value(Diagnostic {
                             code,
-                            reason: diagnostic
-                                .get("reason")
-                                .and_then(|v| v.as_str())
-                                .and_then(crate::error::safe_refusal_reason),
+                            reason: crate::error::recovered_delivery_reason(&diagnostic),
                             field,
                             received: None,
                             expected: Some(vec![expected]),

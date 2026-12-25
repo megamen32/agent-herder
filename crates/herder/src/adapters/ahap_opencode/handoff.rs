@@ -119,7 +119,7 @@ impl BoundedNativeHandoff for AhapOpenCode {
     fn codex_turn_settings(&self) -> bool {
         self.policy.harness == "codex" && self.mutation_ready()
     }
-    fn model_switch(&self) -> bool { model_switch::declared(self.capabilities()) && self.mutation_ready() }
+    fn model_switch(&self) -> bool { model_switch::declared(&self.capabilities()) && self.mutation_ready() }
     fn current_turn_settings(
         &self,
         address: &SessionAddress,
@@ -278,7 +278,7 @@ impl BoundedNativeHandoff for AhapOpenCode {
                 options["serviceTier"] = json!(tier);
             }
         }
-        if options.get("model").is_none() && let Some(model) = model_switch::requested_model(self.capabilities(), payload.settings) { options["model"] = json!(model); }
+        if options.get("model").is_none() && let Some(model) = model_switch::requested_model(&self.capabilities(), payload.settings) { options["model"] = json!(model); }
         if let Some(turn) = &plan.expected_turn { options["expectedTurnId"] = json!(turn); }
         if self.automatic_delivery {
             options["origin"] = json!("automation");

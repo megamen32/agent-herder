@@ -7,6 +7,9 @@
 use super::{WorkflowCompletion, digest};
 use serde_json::Value;
 
+#[path = "ask_reconcile.rs"]
+pub(super) mod reconcile;
+
 /// What an idle timeout makes of an ask whose prompt was accepted.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum AtTimeout {
@@ -79,7 +82,7 @@ pub(super) fn when_quiet(dispatch: &Value, turn: ChildTurn, now_ms: u64) -> Opti
     let changed_at = dispatch["last_activity_at"].as_u64().or_else(|| dispatch["dispatched_at"].as_u64())?;
     // Only a status that is known to be authoritative and idle ends the wait early. A chat with no tab, a cached page
     // that may lag, a status that says nothing: the answer waits for the idle timeout, never for a short quiet.
-    if turn != ChildTurn::Idle {
+    if turn != ChildTurn::Idle || reconcile::observation_present(dispatch) {
         return None;
     }
     let wait = QUIET_MS;
@@ -110,6 +113,7 @@ pub(super) fn delivery_uncertain(dispatch: &Value) -> bool {
 /// no dispatch at all keep the retry).
 pub(super) fn may_resend(dispatch: Option<&Value>) -> bool {
     dispatch.is_none_or(|dispatch| dispatch["non_retryable_admission"] != true
+        && !reconcile::observation_present(dispatch)
         && !prompt_accepted(dispatch) && !delivery_uncertain(dispatch))
 }
 
@@ -160,6 +164,13 @@ pub(super) fn resume_has_nonretryable_admission(job: &super::JobRecord) -> bool 
 /// after the probe (`idle_probe`) the ask ends by what the chat holds.
 pub(super) fn at_timeout(dispatch: &Value, error: Option<&str>, turn: ChildTurn) -> AtTimeout {
     let Some(error) = error.filter(|error| error.starts_with("idle timeout")) else { return AtTimeout::Continue };
+    if reconcile::observation_present(dispatch) {
+        return if reconcile::observed_prompt(dispatch).is_some() && turn == ChildTurn::Running {
+            AtTimeout::Wait
+        } else {
+            AtTimeout::NoAnswer(format!("prompt observed, answer not confirmed complete; not sent again: {error}"))
+        };
+    }
     if delivery_uncertain(dispatch) {
         return AtTimeout::NoAnswer(format!("prompt delivery outcome unknown, not sent again: {error}"));
     }

@@ -2,7 +2,7 @@ use super::*;
 
 /// One attempt for one leased row.
 pub(super) fn send_callback(
-    bindings: &[BoundOwner],
+    bindings: &[std::sync::Arc<BoundOwner>],
     item: &OutboxItem,
     runtime: &tokio::runtime::Handle,
 ) -> Result<Option<Value>, ParentSinkError> {
@@ -91,7 +91,7 @@ pub(super) fn callback_retry_admission(
     }
 }
 
-pub(super) fn deliver_pending(bindings: &[BoundOwner], runtime: &tokio::runtime::Handle) -> usize {
+pub(super) fn deliver_pending(bindings: &[std::sync::Arc<BoundOwner>], runtime: &tokio::runtime::Handle) -> usize {
     let mut authorities = HashSet::new();
     let mut sent = 0usize;
     for owner in bindings

@@ -1,26 +1,14 @@
 use super::*;
 
-pub(super) fn start(bindings: &Weak<Vec<BoundOwner>>) {
-    if let Some(owners) = bindings.upgrade() {
-        let mut databases = HashSet::new();
-        for p in owners
-            .iter()
-            .map(|b| &b.policy)
-            .filter(|p| databases.insert(&p.db))
-        {
-            if ScopedAuthority::new(p.db.clone(), p.gate.clone(), p.generation.clone())
-                .and_then(|authority| authority.enable_wal())
-                .is_err()
-            {
-                herder::application::log_queue::line(format!("authority: WAL unavailable; retaining current journal mode"));
-            }
-        }
+pub(super) fn start(bindings: &Weak<Roster<BoundOwner>>) {
+    if let Some(owners) = snapshot(bindings) {
+        enable_wal(owners.iter().map(|b| b.as_ref()));
     }
     let cloud_bindings = bindings.clone();
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(2)).await;
-            let Some(owners) = cloud_bindings.upgrade() else {
+            let Some(owners) = snapshot(&cloud_bindings) else {
                 break;
             };
             // A restart can pick a different primary if an adapter is offline.
@@ -33,4 +21,21 @@ pub(super) fn start(bindings: &Weak<Vec<BoundOwner>>) {
             }
         }
     });
+}
+
+/// Enables WAL once per authority database. A failure keeps the current
+/// journal mode: the owners still serve, only the log says so.
+pub(super) fn enable_wal<'a>(owners: impl Iterator<Item = &'a BoundOwner>) {
+    let mut databases = HashSet::new();
+    for p in owners
+        .map(|b| &b.policy)
+        .filter(|p| databases.insert(&p.db))
+    {
+        if ScopedAuthority::new(p.db.clone(), p.gate.clone(), p.generation.clone())
+            .and_then(|authority| authority.enable_wal())
+            .is_err()
+        {
+            herder::application::log_queue::line(format!("authority: WAL unavailable; retaining current journal mode"));
+        }
+    }
 }

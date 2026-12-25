@@ -1,4 +1,5 @@
-use super::{Arc, Panel, ScopedTaskServer, Value, catalog, json};
+use super::{Arc, Panel, Value, catalog, json};
+use herder::application::scoped_stop::mcp_task_server::ScopedTaskServer;
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, watch};
 
@@ -121,6 +122,16 @@ fn merge<'a>(
 struct State {
     pending: Option<watch::Receiver<Option<Snapshot>>>,
     cache: Option<(Instant, Rows)>,
+}
+
+/// The panel's sources, read again on each request, so an owner added at runtime is seen.
+pub type Sources = Arc<dyn Fn() -> Arc<Vec<Source>> + Send + Sync>;
+
+/// Sources that never change, for a panel built from a fixed list.
+#[cfg(test)]
+pub fn fixed_sources(sources: Vec<Source>) -> Sources {
+    let sources = Arc::new(sources);
+    Arc::new(move || sources.clone())
 }
 
 #[derive(Clone)]
@@ -270,9 +281,15 @@ fn failure(value: &Value) -> &'static str {
 }
 
 impl Panel {
+    /// The owners of the panel as they are at this call.
+    pub fn sources(&self) -> Arc<Vec<Source>> {
+        (self.sources)()
+    }
+
     pub(super) async fn listing(&self) -> Listing {
         let start = Instant::now();
-        let local = futures_util::future::join_all(self.sources.iter().map(|s| s.observe(start)));
+        let sources = self.sources();
+        let local = futures_util::future::join_all(sources.iter().map(|s| s.observe(start)));
         let (results, (rows, notes)) = tokio::join!(local, super::neighbour_rows::read());
         let mut list = merge(results, Instant::now());
         list.rows.extend(rows);
@@ -490,4 +507,20 @@ mod tests {
         );
         assert!(warm.warming && warm.degraded[0]["error"] == "partial");
     }
+}
+
+/// Pure: whether an owner read names the same instance, node, harness and session as a target.
+pub fn matches_owner(
+    owner: &Value,
+    source: (&str, &str, &str),
+    target: (Option<&str>, &str, &str),
+) -> bool {
+    let (instance, node, kind) = source;
+    let (host, harness, id) = target;
+    kind == harness
+        && host.is_none_or(|h| h == node)
+        && owner["instance_ref"] == instance
+        && owner["node_ref"] == node
+        && owner["native_session_id"] == id
+        && owner["harness"] == harness
 }

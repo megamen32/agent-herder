@@ -1,5 +1,7 @@
 #![cfg(target_os = "linux")]
 
+#[path = "support/fixture_root.rs"]
+mod fixture_root;
 #[path = "support/owner_state.rs"]
 mod owner_state;
 
@@ -11,7 +13,7 @@ use std::{
     path::{Path, PathBuf},
     process::{ChildStderr, ChildStdin, Command, Stdio},
     thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 const PARENT: &str = "sess_parent_fixture";
@@ -25,14 +27,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let root = PathBuf::from(std::env::var_os("HOME").unwrap()).join(format!(
-            "herder-zcode-callback-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let root = PathBuf::from(std::env::var_os("HOME").unwrap()).join(fixture_root::unique("herder-zcode-callback"));
         fs::create_dir(&root).unwrap();
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
         let db = root.join("state.db");

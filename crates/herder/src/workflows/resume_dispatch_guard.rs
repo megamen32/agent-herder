@@ -51,6 +51,21 @@ pub(super) fn dispatch_requires_reconciliation(
     std::iter::once(snapshot).chain(live_result).any(|saved| {
         saved["dispatch"].as_object().is_some_and(|dispatch| {
             dispatch.iter().any(|(key, slot)| {
+                // An observational answer can preserve an exact kept success, but
+                // cannot authorize a new delivery or interrupt when the ask is
+                // dropped/reopened. A captured baseline with no native receipt
+                // is also uncertain unless refusal proves no send.
+                if super::ask_accepted::reconcile::observation_present(slot) {
+                    return super::ask_accepted::reconcile::observed_prompt(slot).is_none()
+                        || !settled_accepted(snapshot, live_result, key, slot, &kept_success);
+                }
+                if slot["ask_delivery_baseline"].is_object()
+                    && (slot["awaiting_receipt"] == true
+                        || slot["turn_id"].as_str().is_none_or(str::is_empty)
+                            && slot["refusal"]["effect"] != "none")
+                {
+                    return true;
+                }
                 let Some(mutations) = slot["tool_loop_state"]["mutations"].as_object() else {
                     return slot["stage"] == "reconcile";
                 };
@@ -120,4 +135,42 @@ mod tests {
         assert!(dispatch_requires_reconciliation(&snapshot, Some(&live), successful));
         assert!(dispatch_requires_reconciliation(&snapshot, Some(&snapshot), |_, _| false));
     }
+    #[test]
+    fn uncertain_baseline_and_dropped_observed_reply_cannot_be_reopened() {
+        use super::super::ask_accepted::reconcile::{baseline, reconcile};
+        let key = "run:ask:g0";
+        let session = "session:fixture";
+        let prompt = super::super::digest(b"exact");
+        let before = json!({"session_ref":session,"page":{"complete":true,"next_cursor":null,
+            "messages":[{"id":"anchor","role":"assistant","text":"old","timestamp":"1970-01-01T00:00:00.100Z"}]}});
+        let evidence = baseline(&before,session,key,0,&prompt,1000);
+        let uncertain = json!({"dispatch":{"ask":{"session_ref":session,"delivery_key":key,
+            "dispatched":true,"awaiting_receipt":true,"turn_id":null,"ask_delivery_baseline":evidence}}});
+        assert!(dispatch_requires_reconciliation(&uncertain,None,|_,_| false));
+        let mut not_sent = uncertain.clone();
+        not_sent["dispatch"]["ask"]["awaiting_receipt"]=json!(false);
+        not_sent["dispatch"]["ask"]["dispatched"]=json!(false);
+        not_sent["dispatch"]["ask"]["refusal"]=json!({"effect":"none"});
+        assert!(!dispatch_requires_reconciliation(&not_sent,None,|_,_| false));
+
+        let mut later = before.clone();
+        later["page"]["messages"].as_array_mut().unwrap().push(
+            json!({"id":"new","role":"user","text":"exact","timestamp":"1970-01-01T00:00:01.100Z"}));
+        let observation = reconcile(&evidence,&later,1300).unwrap();
+        let mut observed = uncertain;
+        observed["dispatch"]["ask"]["awaiting_receipt"]=json!(false);
+        observed["dispatch"]["ask"]["observed_delivery"]=observation;
+        let receipt = json!({"ok":true,"value":"answer","rev":1});
+        observed["journal"]=json!({"ask":receipt});
+        let kept = |key:&str,value:&Value| key=="ask" && value==&receipt;
+        assert!(!dispatch_requires_reconciliation(&observed,Some(&observed),kept));
+        assert!(dispatch_requires_reconciliation(&observed,Some(&observed),|_,_| false));
+        let mut changed=observed.clone();
+        changed["generations"]=json!({"ask":1});
+        assert!(dispatch_requires_reconciliation(&observed,Some(&changed),kept));
+        let mut malformed=observed.clone();
+        malformed["dispatch"]["ask"]["observed_delivery"]["source"]=json!("unknown");
+        assert!(dispatch_requires_reconciliation(&malformed,Some(&malformed),kept));
+    }
+
 }

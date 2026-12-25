@@ -1,3 +1,5 @@
+#[path = "support/fixture_root.rs"]
+mod fixture_root;
 use herder::{
     application::list::{
         CachedSession, InstanceAvailability, ListApplication, ListInventory, ListInventoryPort,
@@ -300,14 +302,7 @@ async fn native_opencode_reader_reaches_list_application_over_mcp() {
         }
     }
     let binary = std::env::var("HERDER_TEST_OPENCODE_BIN").expect("test binary required");
-    let dir = std::env::temp_dir().join(format!(
-        "herder-list-native-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let dir = std::env::temp_dir().join(fixture_root::unique("herder-list-native"));
     std::fs::create_dir_all(&dir).unwrap();
     let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = socket.local_addr().unwrap().port();

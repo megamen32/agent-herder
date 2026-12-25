@@ -35,13 +35,7 @@ impl Wire {
     }
 
     pub(super) fn spawn(command: &mut Command, path: &Path) -> Self {
-        let stderr = path.with_extension(format!(
-            "{}.stderr",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let stderr = path.with_extension(format!("{}.stderr", crate::fixture_root::unique("wire")));
         let log = OpenOptions::new()
             .write(true)
             .create_new(true)

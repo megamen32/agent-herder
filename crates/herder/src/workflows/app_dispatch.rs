@@ -318,6 +318,30 @@ impl WorkflowApplication {
             }
         });
         let request_key = format!("{id}:{}:g{generation}", call.key);
+        // A transcript fallback needs evidence from before this exact wire prompt.
+        // Native local turns keep their receipt/reader path; a remote or generic
+        // owner with an authorized read port can observe its latest page.
+        let baseline_port = if mutating {
+            None
+        } else if via_fleet {
+            Some(deliver_port)
+        } else if !is_codex {
+            host.reads.get()
+        } else {
+            None
+        };
+        if let Some(port) = baseline_port {
+            if !self.prepare_ask_baseline(&id, &call, &session_ref, generation, &request_key,
+                &prompt, started_at, port, &host.identity).await {
+                self.fail_ask_with_retry(&id, &source, &journal, &call,
+                    "ask delivery baseline is no longer current; not sent again", false, None);
+                return;
+            }
+            if let Some(error) = wall_timeout(&call, &json!({"started_at": started_at})) {
+                fail(&error);
+                return;
+            }
+        }
         let deliver = catalog::Request::Deliver(catalog::Deliver::Session {
             settings,
             session_ref: session_ref.clone(),
@@ -354,8 +378,14 @@ impl WorkflowApplication {
         {
             let _ = self.jobs.update(&id, |job| {
                 if let Some(result) = job.result.as_mut().filter(|result| result.is_object()) {
-                    result["dispatch"][&call.key]["delivery_retry_at"] =
-                        json!(unix_ms().saturating_add(1000));
+                    let dispatch = &mut result["dispatch"][&call.key];
+                    dispatch["delivery_retry_at"] = json!(unix_ms().saturating_add(1000));
+                    // This exact reply proves nothing was sent. Only here may a
+                    // same-key retry take a new pre-send observation.
+                    if dispatch["ask_delivery_baseline"]["delivery_key"] == request_key {
+                        dispatch["ask_delivery_baseline"] = Value::Null;
+                        dispatch["ask_observation_retry_at"] = Value::Null;
+                    }
                 }
             });
             return;

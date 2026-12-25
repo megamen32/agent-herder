@@ -77,6 +77,10 @@ fn redact_words(tokens: &[&str]) -> Vec<String> {
 /// Pure: the contribution of one word, given the words after it.
 fn redact_step(token: &str, after: &[&str]) -> Step {
     if let Some((key, value)) = token.split_once('=').filter(|(key, _)| is_secret_pair_key(key)) {
+        if key.to_ascii_lowercase().ends_with("authorization") {
+            // A scheme and its value: `Authorization=Basic x`, `Authorization=Digest a, b`.
+            return Step::Stop(vec![format!("{key}=<redacted>")]);
+        }
         // `key=` with its value in the next word: that word is the value and is dropped.
         let skip = usize::from(value.is_empty() && !after.is_empty());
         return Step::Next { words: vec![format!("{key}=<redacted>")], skip };
@@ -119,7 +123,7 @@ fn is_secret_pair_key(key: &str) -> bool {
 
 fn is_secret_key(text: &str) -> bool {
     let lowered = text.to_ascii_lowercase();
-    ["token", "secret", "password", "passwd", "authorization", "cookie", "bearer", "api_key", "apikey"]
+    ["token", "secret", "password", "passwd", "authorization", "cookie", "bearer", "api_key", "apikey", "credential"]
         .iter()
         .any(|word| lowered.contains(word))
 }
@@ -145,12 +149,15 @@ fn redact_location(token: &str) -> String {
     token.to_owned()
 }
 
+/// Marks around a word that are not part of a path: quotes, brackets, the punctuation of a sentence.
 fn is_quote(c: char) -> bool {
-    c == '\'' || c == '"'
+    matches!(c, '\'' | '"' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | ';' | '.')
 }
 
+/// Pure: an absolute or home path, a Windows one (`C:\x`, `C:/x`, `\\host\x`) included.
 fn is_path(text: &str) -> bool {
-    text.starts_with('/') || text.starts_with("~/")
+    let drive = matches!(text.as_bytes(), [letter, b':', b'\\' | b'/', ..] if letter.is_ascii_alphabetic());
+    drive || text.starts_with('/') || text.starts_with("~/") || text.starts_with("\\\\")
 }
 
 fn cap(text: &str) -> String {
