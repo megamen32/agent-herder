@@ -2,7 +2,7 @@
 //! everyone else's, and its failure never hides the other harness.
 use super::*;
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 
 const ADAPTER: &str = r#"import json,os,sys
 home=os.environ['HOME'];kind=os.environ['AHAP_HARNESS'];native='session_01'+kind
@@ -173,8 +173,23 @@ exit 1
     let _ = child.wait();
 }
 
+/// Reports every time somebody opens the file. Each try for the gate opens it once.
+#[cfg(target_os = "linux")]
+fn opens_of(path: &std::path::Path) -> fs::File {
+    use std::os::{fd::FromRawFd, unix::ffi::OsStrExt};
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
+    assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+    let seen = unsafe { fs::File::from_raw_fd(fd) };
+    let watch = unsafe { libc::inotify_add_watch(fd, name.as_ptr(), libc::IN_OPEN) };
+    assert!(watch >= 0, "{}", std::io::Error::last_os_error());
+    seen
+}
+
 /// The store is shared by all operations of herder: on the server 30 messages an
-/// hour were refused because another one held it at that very moment.
+/// hour were refused because another one held it at that very moment. The gate is
+/// let go only after it was tried again and again, so one try can never pass.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_message_waits_for_a_store_that_is_busy_for_a_moment() {
     let claude = owner("claude");
@@ -204,8 +219,14 @@ fn a_message_waits_for_a_store_that_is_busy_for_a_moment() {
     assert_eq!(tell("free")["outcome"], "delivered");
     let gate = fs::metadata(&claude.gate).unwrap();
     let held = acquire_pinned(&claude.gate, gate.dev(), gate.ino()).unwrap();
+    let mut opens = opens_of(&claude.gate);
     let holder = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(1500));
+        // The kernel merges equal events that nobody has read yet, so every read
+        // that returns stands for at least one more try.
+        let mut events = [0; 4096];
+        for _ in 0..10 {
+            assert!(opens.read(&mut events).unwrap() > 0);
+        }
         drop(held);
     });
     let answer = tell("busy");
