@@ -64,6 +64,7 @@ fn text(failure: &Failure, task: &str, chat: &str) -> String {
         "model_capacity" => "модель перегружена",
         "model_unavailable" => "модель недоступна",
         "provider_unreachable" => "провайдер недоступен",
+        "no_answer" => "программа агента приняла сообщение, но не начала ход",
         _ => "провайдер ответил ошибкой",
     };
     let task: String = task.chars().take(RESULT_LIMIT).collect();
