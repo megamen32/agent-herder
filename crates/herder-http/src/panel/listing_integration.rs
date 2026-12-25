@@ -63,7 +63,7 @@ async fn both_handlers_keep_the_healthy_owner_while_primary_is_held() {
     let gate = Arc::new(Semaphore::new(0));
     let primary = server(Some(gate.clone()));
     let panel = Panel {
-        sources: Arc::new(vec![
+        sources: crate::panel::fixed_sources(vec![
             Source::new("slow", "node", "codex", primary.clone()),
             Source::new("fast", "node", "opencode", server(None)),
         ]),
@@ -131,7 +131,7 @@ async fn a_source_that_stalls_after_a_good_read_keeps_its_rows_for_every_harness
     let strict_gate = Arc::new(Semaphore::new(1));
     let codex = server_with(&authority, Some(codex_gate.clone()));
     let panel = Panel {
-        sources: Arc::new(vec![
+        sources: crate::panel::fixed_sources(vec![
             Source::new("codex-1", "node", "codex", codex.clone()),
             Source::new(
                 "opencode-1",
@@ -205,7 +205,7 @@ async fn a_partial_page_is_kept_when_the_next_read_stalls() {
         Arc::new(RegisteredOnly(gate.clone())),
     ));
     let panel = Panel {
-        sources: Arc::new(vec![Source::new("opencode-1", "node", "opencode", server.clone())]),
+        sources: crate::panel::fixed_sources(vec![Source::new("opencode-1", "node", "opencode", server.clone())]),
         server,
         harness: "opencode".into(),
         host: "node".into(),

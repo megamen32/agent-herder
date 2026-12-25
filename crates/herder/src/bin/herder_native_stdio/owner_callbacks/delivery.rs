@@ -1,8 +1,9 @@
+use std::sync::Arc;
 use super::*;
 
 /// One attempt for one leased row.
 pub(super) fn send_callback(
-    bindings: &[BoundOwner],
+    bindings: &[Arc<BoundOwner>],
     item: &OutboxItem,
     runtime: &tokio::runtime::Handle,
 ) -> Result<Option<Value>, ParentSinkError> {
@@ -82,7 +83,7 @@ pub(super) fn callback_retry_admission(
     }
 }
 
-pub(super) fn deliver_pending(bindings: &[BoundOwner], runtime: &tokio::runtime::Handle) -> usize {
+pub(super) fn deliver_pending(bindings: &[Arc<BoundOwner>], runtime: &tokio::runtime::Handle) -> usize {
     let mut authorities = HashSet::new();
     let mut sent = 0usize;
     for owner in bindings
@@ -129,7 +130,7 @@ pub(super) fn deliver_pending(bindings: &[BoundOwner], runtime: &tokio::runtime:
 // A grant is recorded before delivery. An unknown ACK leaves it eligible
 // for a bounded retry, including when the owner process restarts.
 pub(super) fn scan_leases(
-    bindings: &[BoundOwner],
+    bindings: &[Arc<BoundOwner>],
     runtime: &tokio::runtime::Handle,
     live: &std::sync::Mutex<herder::application::lease_queue::LiveScan>,
 ) {

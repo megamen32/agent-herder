@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use super::*;
 
 #[derive(Clone, Hash, PartialEq, Eq)]
@@ -54,7 +55,7 @@ pub(super) fn scan_work<A, T>(
 /// tracked and nothing in a tick waits for a parent: the delivery worker
 /// sends what this scan accepted.
 pub(super) fn scan(
-    bindings: &[BoundOwner],
+    bindings: &[Arc<BoundOwner>],
     seen: &mut HashMap<RegistrationKey, CallbackStamp>,
     pending: &mut VecDeque<RegistrationKey>,
     kind: ScanKind<'_>,

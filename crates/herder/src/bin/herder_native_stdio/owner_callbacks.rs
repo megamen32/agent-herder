@@ -1,5 +1,6 @@
 //! Parent completion delivery runs independently of both the create request and child turn.
 use super::{
+    owner_multi::roster::{Roster, snapshot},
     owner_opencode::BoundOwner,
     owner_reads::{IndexEnrichment, authorize_reference, read_store},
 };
@@ -118,7 +119,36 @@ fn skip_recorded_before_native_read(native_opencode: bool, recorded: bool) -> bo
     native_opencode && recorded
 }
 
-pub(super) fn start(bindings: Weak<Vec<BoundOwner>>) {
+/// Lets an owner that joins the running process get its event watcher and WAL,
+/// the same as the owners at start.
+#[derive(Clone)]
+pub(super) struct CallbackWaker {
+    wake: tokio::sync::mpsc::UnboundedSender<CallbackWake>,
+}
+
+impl CallbackWaker {
+    pub(super) fn admit(&self, owner: &BoundOwner) {
+        startup::enable_wal(std::iter::once(owner));
+        watch_owner(owner, &self.wake);
+    }
+}
+
+/// Spawns the event watcher of one owner, when it has an event connection.
+fn watch_owner(owner: &BoundOwner, wake: &tokio::sync::mpsc::UnboundedSender<CallbackWake>) {
+    if !owner.adapter_available {
+        return;
+    }
+    let Some(connection) = owner.callback_events.clone() else {
+        return;
+    };
+    tokio::spawn(watch_opencode_events(
+        owner.instance.clone(),
+        connection,
+        wake.clone(),
+    ));
+}
+
+pub(super) fn start(bindings: Weak<Roster<BoundOwner>>) -> CallbackWaker {
     startup::start(&bindings);
     let lease_bindings = bindings.clone();
     let lease_runtime = tokio::runtime::Handle::current();
@@ -126,7 +156,7 @@ pub(super) fn start(bindings: Weak<Vec<BoundOwner>>) {
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
-            let Some(owners) = lease_bindings.upgrade() else {
+            let Some(owners) = snapshot(&lease_bindings) else {
                 break;
             };
             let runtime = lease_runtime.clone();
@@ -139,28 +169,21 @@ pub(super) fn start(bindings: Weak<Vec<BoundOwner>>) {
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(2)).await;
-            let Some(owners) = spool_bindings.upgrade() else {
+            let Some(owners) = snapshot(&spool_bindings) else {
                 break;
             };
             ingest_spool(&owners).await;
         }
     });
     let (wake_tx, mut wake_rx) = tokio::sync::mpsc::unbounded_channel();
-    if let Some(owners) = bindings.upgrade() {
-        let mut instances = HashSet::new();
-        for owner in owners.iter().filter(|owner| owner.adapter_available) {
-            let Some(connection) = owner.callback_events.clone() else {
-                continue;
-            };
-            if instances.insert(owner.instance.clone()) {
-                tokio::spawn(watch_opencode_events(
-                    owner.instance.clone(),
-                    connection,
-                    wake_tx.clone(),
-                ));
-            }
+    if let Some(owners) = snapshot(&bindings) {
+        for owner in owners.iter() {
+            watch_owner(owner, &wake_tx);
         }
     }
+    let waker = CallbackWaker {
+        wake: wake_tx.clone(),
+    };
     let scan_bindings = bindings.clone();
     let seen = std::sync::Arc::new(std::sync::Mutex::new((HashMap::new(), VecDeque::new())));
     let mut tick = 0u32;
@@ -193,7 +216,7 @@ pub(super) fn start(bindings: Weak<Vec<BoundOwner>>) {
                         }
                         let dirty = dirty.take();
                         // The set must live through the synchronous scan below.
-                        let Some(owners) = scan_bindings.upgrade() else { break };
+                        let Some(owners) = snapshot(&scan_bindings) else { break };
                         let seen = seen.clone();
                         let result = tokio::task::spawn_blocking(move || {
                             let started = std::time::Instant::now();
@@ -222,7 +245,7 @@ pub(super) fn start(bindings: Weak<Vec<BoundOwner>>) {
                     None => break,
                 },
             };
-            let Some(owners) = scan_bindings.upgrade() else {
+            let Some(owners) = snapshot(&scan_bindings) else {
                 break;
             };
             let seen = seen.clone();
@@ -259,11 +282,12 @@ pub(super) fn start(bindings: Weak<Vec<BoundOwner>>) {
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(2)).await;
-            let Some(owners) = delivery_bindings.upgrade() else {
+            let Some(owners) = snapshot(&delivery_bindings) else {
                 break;
             };
             let runtime = runtime.clone();
             let _ = tokio::task::spawn_blocking(move || deliver_pending(&owners, &runtime)).await;
         }
     });
+    waker
 }

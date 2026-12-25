@@ -328,7 +328,7 @@ mod tests {
         let database = directory.path().join("owner.db");
         let authority = ScopedAuthority::new(database.clone(), directory.path().join("gate"), "test".into()).unwrap();
         let panel = Panel {
-            sources: Arc::default(),
+            sources: crate::panel::fixed_sources(Vec::new()),
             server: Arc::new(ScopedTaskServer::new(ConnectionIdentity::new(Caller::Principal(VerifiedPrincipal {
                 id: PrincipalId("test-owner".into()),
             }), None),

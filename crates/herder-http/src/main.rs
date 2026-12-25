@@ -230,6 +230,9 @@ async fn run(ownership: &mut production::Ownership) -> Result<(), Box<dyn std::e
         let profile = profiles.pop().ok_or("--trusted-owner-profile required")?;
         let (server, _callback_bindings) = local_owner::server(profile).await?;
         let server = Arc::new(server);
+        let handler = server.clone();
+        // A single profile is not growable: its readers stay empty.
+        let no_readers: preflight::Readers = Arc::new(Vec::new);
         return serve_http(
             listener,
             address,
@@ -239,16 +242,19 @@ async fn run(ownership: &mut production::Ownership) -> Result<(), Box<dyn std::e
             insecure,
             owner,
             accepts_opencode_caller,
-            server.clone(),
+            move || handler.clone(),
             server,
-            vec![],
+            no_readers,
             ownership,
             oauth.clone(),
         )
         .await;
     }
 
-    let (handler, server, readers) = local_owner::owner_multi::build_http(profiles).await?;
+    let live = local_owner::owner_multi::build_http(profiles).await?;
+    let server = live.primary();
+    let readers = preflight::live_readers(live.clone());
+    let handler = live.clone();
     serve_http(
         listener,
         address,
@@ -258,7 +264,7 @@ async fn run(ownership: &mut production::Ownership) -> Result<(), Box<dyn std::e
         insecure,
         owner,
         accepts_opencode_caller,
-        handler,
+        move || handler.server_handler(),
         server,
         readers,
         ownership,
@@ -369,7 +375,7 @@ fn write_token_file(path: &Path, token: &str) -> Result<(), Box<dyn std::error::
     clippy::too_many_arguments,
     reason = "HTTP composition boundary keeps independently owned services explicit"
 )]
-async fn serve_http<H: ServerHandler + 'static>(
+async fn serve_http<S: ServerHandler + 'static>(
     listener: tokio::net::TcpListener,
     address: SocketAddr,
     origin: String,
@@ -378,9 +384,9 @@ async fn serve_http<H: ServerHandler + 'static>(
     insecure: bool,
     owner: herder::local_owner::scoped_profile::OwnerProfile,
     accepts_opencode_caller: bool,
-    backend: Arc<H>,
+    make_handler: impl Fn() -> S + Send + Sync + 'static,
     server: Arc<herder::application::scoped_stop::mcp_task_server::ScopedTaskServer>,
-    readers: Vec<preflight::Reader>,
+    readers: preflight::Readers,
     ownership: &mut production::Ownership,
     oauth: Arc<oauth::OAuthService>,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -402,7 +408,7 @@ async fn serve_http<H: ServerHandler + 'static>(
     let instance = owner.instance.clone();
     let peer_profiles = owner.fleet_peers.clone();
     let service = StreamableHttpService::new(
-        move || Ok(backend.clone()),
+        move || Ok(make_handler()),
         Arc::new(LocalSessionManager::default()),
         StreamableHttpServerConfig::default()
             .with_legacy_session_mode(false)
@@ -436,7 +442,7 @@ async fn serve_http<H: ServerHandler + 'static>(
     #[cfg(unix)]
     herder::application::fleet::meshd::neighbours::start(&node);
     #[cfg(unix)]
-    meshd_service::serve(server.clone(), &readers);
+    meshd_service::serve(server.clone(), readers.clone());
     let fleet = Arc::new(fleet_api::Fleet {
         local_host: node.clone(),
         profile: instance,
@@ -445,16 +451,13 @@ async fn serve_http<H: ServerHandler + 'static>(
         peers,
     });
     #[cfg(unix)]
-    let wake_owners = herder_http::mailbox::Owners::new((&node, &fleet.profile, &harness, server.clone()), &readers);
-    let sources = if readers.is_empty() {
-        vec![panel::Source::new(&fleet.profile, &node, &harness, server.clone())]
-    } else {
-        readers.iter().map(|(host, id, kind, reader)| {
-            panel::Source::new(id, host, kind, Arc::new(reader.clone()))
-        }).collect()
-    };
-    let production = ownership.bind(&fleet.peers[0], &readers).await?;
-    let guard_sessions = auth_mode == "oauth" || (auth_mode == "none" && sources.len() > 1);
+    let wake_owners = herder_http::mailbox::Owners::new((&node, &fleet.profile, &harness, server.clone()), readers.clone());
+    let sources = preflight::live_sources(
+        readers.clone(),
+        panel::Source::new(&fleet.profile, &node, &harness, server.clone()),
+    );
+    let production = ownership.bind(&fleet.peers[0], &readers()).await?;
+    let guard_sessions = auth_mode == "oauth" || (auth_mode == "none" && readers().len() > 1);
     let mut routes = Router::new()
         .nest_service("/mcp", service)
         .merge(preflight::routes(fleet.clone(), readers, production))
@@ -467,7 +470,7 @@ async fn serve_http<H: ServerHandler + 'static>(
         ))
         .merge(panel::routes(
             panel::Panel {
-                sources: Arc::new(sources),
+                sources,
                 server: server.clone(),
                 harness,
                 host: node,

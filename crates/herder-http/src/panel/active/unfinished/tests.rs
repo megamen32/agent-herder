@@ -151,7 +151,7 @@ async fn the_page_shows_open_work_of_every_harness_when_one_store_is_broken() {
     let owner = Arc::new(Owner { others: others.clone() });
     let server = Arc::new(ScopedTaskServer::new(identity, vec![], Arc::new(authority), owner));
     let panel = Panel {
-        sources: Arc::new(vec![]),
+        sources: crate::panel::fixed_sources(vec![]),
         server,
         harness: "codex".into(),
         host: "node".into(),

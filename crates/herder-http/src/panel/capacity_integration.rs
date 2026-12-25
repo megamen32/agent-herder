@@ -79,7 +79,7 @@ async fn panel_list_does_not_exhaust_node_for_unrelated_reads() {
     }
     let ordinary = make_server();
     let panel = Panel {
-        sources: Arc::new(sources),
+        sources: crate::panel::fixed_sources(sources),
         server: ordinary,
         harness: "codex".into(),
         host: "node".into(),

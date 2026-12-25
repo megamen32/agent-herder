@@ -32,7 +32,7 @@ pub use stale::{
 pub use stale_apply::{ApplyPolicy, ApplyTally, CloseOutcome, apply_plan};
 pub use routes::{
     CallbackRoute, callback_descriptor, callback_message_prefix, callback_route,
-    configure_callback_delivery, harness_serves, pending,
+    configure_callback_delivery, extend_callback_delivery, harness_serves, pending,
 };
 pub use types::{
     Admission, CompletionCore, Lease, OutboxError, OutboxItem, ParentSink, ParentSinkError,
