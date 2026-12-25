@@ -21,7 +21,10 @@ from stand import CHATGPT, World, base_env, bridge_config, owner_profiles, wait_
 
 LEFTOVER = "Выполни шаг 2.\nСразу."
 DRAFT = "черновик человека\nвторая строка"
-CASES = (("own leftover", LEFTOVER, LEFTOVER, ""), ("draft of a person", DRAFT, "Выполни шаг 3.", DRAFT))
+# Live 26.12 (maha): the site draws an icon in every link of a pasted text; it passed for an attachment, and one refused
+# prompt with a link closed its chat for good.
+LINKED = "Проверь PR:\nhttps://a.example/b/pull/1\nи ответь."
+CASES = (("own leftover", LEFTOVER, LEFTOVER, ""), ("own leftover with a link", LINKED, LINKED, ""), ("draft of a person", DRAFT, "Выполни шаг 3.", DRAFT))
 BOX = 'document.querySelector("#prompt-textarea")'
 READ = f'[...{BOX}.childNodes].map(node => node.textContent).join("\\n")'
 
@@ -37,6 +40,12 @@ def typed(text):
     """Types `text` into the box the way a person does: line by line, through the browser."""
     return f"""(() => {{ {BOX}.focus(); {json.dumps(text.split(chr(10)))}.forEach((line, index) => {{
       if (index) document.execCommand("insertParagraph"); document.execCommand("insertText", false, line); }}); }})()"""
+
+
+def pasted(text):
+    """Puts `text` into the box the way herder does: as a paste, which the site takes as literal text."""
+    return f"""(() => {{ {BOX}.focus(); const clipboardData = new DataTransfer(); clipboardData.setData("text/plain", {json.dumps(text)});
+      {BOX}.dispatchEvent(new ClipboardEvent("paste", {{clipboardData, bubbles: true, cancelable: true}})); }})()"""
 
 
 def open_chat(stack, bins, root):
@@ -59,8 +68,8 @@ def open_chat(stack, bins, root):
 def run(stack, bins, root):
     world, rpc, session, tab = open_chat(stack, bins, root)
     for number, (name, left, message, after) in enumerate(CASES):
-        world.page(tab, typed(left))
-        exact(world.page(tab, READ), left, f"{name}: text in the box before the send")
+        world.page(tab, pasted(left) if left == LINKED else typed(left))
+        exact(world.page(tab, READ).replace("\n", ""), left.replace("\n", ""), f"{name}: text in the box before the send")
         mutate(rpc, "deliver_message", {"session_ref": session, "mode": "start", "message": message,
                                         "request_key": f"case-{number}"})
         exact([row["text"] for row in world.rows("send")][number + 1:], [message], f"{name}: sent text")

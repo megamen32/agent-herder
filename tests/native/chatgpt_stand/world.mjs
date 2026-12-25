@@ -117,10 +117,18 @@ function pageMain(initial, sidebar, account, hydrate, newMarkup, rendered) {
   };
   // What is pasted the site takes itself, as literal text in one paragraph, its lines divided by breaks and with no input
   // event; a paste of 5,000 characters or more it turns into a file. Measured on pro100 25.12.
+  const literally = (...parts) => { const span = document.createElement("span"); span.setAttribute("data-prompt-literal-paste", ""); span.append(...parts); return span; };
+  // An address gets the site's own link around it, with an icon in front that is not text. DOM of maha, 26.12.
+  const linked = url => {
+    const link = document.createElement("span"), inner = document.createElement("span"), icon = document.createElement("span");
+    link.setAttribute("text-link-href", url); link.setAttribute("data-rich-text-generated-autolink", "");
+    icon.className = "ProseMirror-widget"; icon.setAttribute("data-inline-url-icon", ""); icon.setAttribute("aria-hidden", "true"); icon.contentEditable = "false"; icon.append(document.createElement("span"));
+    inner.append(literally(icon, url)); link.append(inner); return link;
+  };
   const pasted = event => {
     event.preventDefault(); const text = event.clipboardData.getData("text/plain"); if (text.length >= 5000) return;
     const p = document.createElement("p"); const whole = (box.querySelector(literal) ? taken : "") + text; taken = whole;
-    whole.split("\n").forEach((line, i) => { if (i) p.append(document.createElement("br")); if (!line) return; const span = document.createElement("span"); span.setAttribute("data-prompt-literal-paste", ""); span.append(line); p.append(span); });
+    whole.split("\n").forEach((line, i) => { if (i) p.append(document.createElement("br")); for (const part of line.split(/(https?:\/\/\S+)/)) if (part) p.append(/^https?:/.test(part) ? linked(part) : literally(part)); });
     if (whole.endsWith("\n")) { const last = document.createElement("br"); last.className = "ProseMirror-trailingBreak"; p.append(last); }
     box.replaceChildren(p); const sel = getSelection(); sel.selectAllChildren(p); sel.collapseToEnd(); controls();
   };

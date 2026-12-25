@@ -73,7 +73,8 @@ async function useForeignDraft(request, {exact, surface, sameAccount}) {
       (target !== null || !document.querySelector('[data-message-author-role],[data-user-message-bubble]'));
     const clean = !!editor && !!form && !form.querySelector(preview) &&
       ![...document.querySelectorAll('input[type="file"]')].some(input => input.files?.length) &&
-      !editor.querySelector('img,video,audio,canvas,svg,[contenteditable="false"]');
+      // What the site itself draws in the text (the icon in front of every link) is no attachment.
+      ![...editor.querySelectorAll('img,video,audio,canvas,svg,[contenteditable="false"]')].some(node => !node.closest('.ProseMirror-widget'));
     const settled = returning || w?.scope !== request.scope || w.target !== target || !useChatGptComposer.submissionUnsettled({
       outsideSend: w.outsideSend, clicked: w.clicked, confirmed: w.confirmed, nowMs: Date.now(),
       landed: useChatGptComposer.landedSince(w.accepted, [...document.querySelectorAll('main [data-accepted-prompt-id]')]
