@@ -42,6 +42,16 @@ fn native_lifecycle_checks_lineage_and_never_replays_unknown() {
                     json!({"openapi":"3.1.0","paths":{"/api/session":{"get":{},"post":{}},"/api/event":{"get":{}}}})
                 }
                 ["GET", "/api/session/ses_root"] => json!({"data":row}),
+                ["GET", "/api/session/ses_permission_missing"] | ["GET", "/api/session/ses_permission_empty"] => {
+                    let mut view = row.clone();
+                    view["id"] = json!(line.split_whitespace().nth(1).unwrap().rsplit('/').next().unwrap());
+                    json!({"data":view})
+                }
+                ["GET", "/api/session/ses_permission_missing/permission"] => {
+                    write!(socket, "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").unwrap();
+                    continue;
+                }
+                ["GET", "/api/session/ses_permission_empty/permission"] => json!([]),
                 ["GET", "/api/session/ses_child"] => {
                     let mut view = child.clone();
                     if forks == 2 {
@@ -129,6 +139,12 @@ fn native_lifecycle_checks_lineage_and_never_replays_unknown() {
         )["ok"],
         true
     );
+    let absent = call("getPermissionState", json!({"id":"ses_permission_missing"}));
+    assert!(absent.is_null(), "404 permission collection is unsupported, not observed zero: {absent}");
+    let empty = call("getPermissionState", json!({"id":"ses_permission_empty"}));
+    assert_eq!(empty["target"]["sessionId"], "ses_permission_empty");
+    assert_eq!(empty["pendingRequests"], json!([]), "200 empty collection is known zero");
+    // The synthetic server permits no POST for either read-only fixture.
     assert_eq!(call("listChildren", root.clone())[0]["id"], "ses_child");
     assert_eq!(call("getParent", json!({"id":"ses_child"}))["id"], "ses_root");
     assert_eq!(call("forkSession", root)["sessionId"], "ses_child");

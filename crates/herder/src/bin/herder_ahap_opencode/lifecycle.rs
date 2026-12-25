@@ -245,9 +245,13 @@ pub(super) async fn run(peer: &OpenCodeConnection, c: &Call, id: &str) -> Reply 
         "getPermissionState" | "respondPermission" => {
             let response = peer.request("permissions", Method::GET, &format!("{path}/permission"))
                 .map_err(|_| FAILED)?.send().await.map_err(|_| FAILED)?;
-            let raw = if permission_supported(response.status().as_u16())? {
-                response.json().await.map_err(|_| FAILED)?
-            } else { json!([]) };
+            let supported = permission_supported(response.status().as_u16())?;
+            if method == "getPermissionState" && !supported {
+                // A missing native permission endpoint supplies no evidence of zero pending requests.
+                return Ok(Value::Null);
+            }
+            let raw = if supported { response.json().await.map_err(|_| FAILED)? }
+                else { json!([]) };
             let pending = requests(&raw, id)?;
             if method == "getPermissionState" {
                 return state(&row, &peer.instance().node.0, pending, chrono::Utc::now().to_rfc3339());

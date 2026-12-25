@@ -61,6 +61,8 @@ use std::{collections::BTreeMap, num::NonZeroUsize, os::unix::fs::MetadataExt, s
 mod types;
 #[path = "owner_reads/decide.rs"]
 mod decide;
+#[path = "owner_reads/permission_state.rs"]
+mod permission_state;
 #[path = "owner_reads/dispatch.rs"]
 mod dispatch;
 #[path = "owner_reads/observe.rs"]

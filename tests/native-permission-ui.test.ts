@@ -1,5 +1,7 @@
 import {expect,it,vi} from 'vitest';
-import {createNativePermissionApproval,nativePermissionActionability} from '../src/web-ui/native-permission.js';
+import {createElement} from 'react';
+import {renderToStaticMarkup} from 'react-dom/server';
+import {createNativePermissionApproval,nativePermissionActionability,decodeReadonlyPermissionMode,ReadonlyPermissionModeFacts} from '../src/web-ui/native-permission.js';
 const target={hostId:'host-a',harness:'zcode',sessionId:'native/id',requestId:'permission/id'};
 
 it('requires an exact fresh native request that the harness says is answerable',()=>{
@@ -48,4 +50,21 @@ it('blocks a replay when a legacy attempt is not bound to a host',async()=>{
  const result=await createNativePermissionApproval(fetcher as typeof fetch,storage)(target);
  expect(result.state).toBe('unknown');
  expect(fetcher).not.toHaveBeenCalled();
+});
+
+it('reads the exact mode and pending count without enabling any permission mutation',()=>{
+ const exact={hostId:'host-a',harness:'zcode' as const,sessionId:target.sessionId};
+ const state={target:exact,scope:'session',currentMode:'yolo',canSetMode:false,pendingCount:2,observedAt:'2026-12-25T00:00:00Z'};
+ const decoded=decodeReadonlyPermissionMode({available:true,permissionState:state},exact);
+ expect(decoded).toMatchObject({available:true,permissionState:{currentMode:'yolo',pendingCount:2,canSetMode:false,pendingRequests:[],supportedModes:[]}});
+ const markup=renderToStaticMarkup(createElement(ReadonlyPermissionModeFacts,{state:decoded.permissionState!}));
+ expect(markup).toContain('<strong>yolo</strong>');
+ expect(markup).toContain('<strong>2</strong>');
+ expect(markup).not.toMatch(/<button|<select|private-id/);
+ expect(nativePermissionActionability(state,target)).toBe('unsupported');
+ expect(nativePermissionActionability({...state,pendingRequests:[{id:target.requestId,canRespond:true}]},target)).toBe('unavailable');
+ for(const invalid of [{...state,canSetMode:true},{...state,pendingCount:'2'},{...state,target:{...exact,hostId:'foreign'}},{...state,pendingRequests:[{id:target.requestId,canRespond:true}]},{...state,observedAt:'invalid'}]){
+  expect(decodeReadonlyPermissionMode({available:true,permissionState:invalid},exact).available).toBe(false);
+ }
+ expect(decodeReadonlyPermissionMode({available:false,reason:'unsupported'},exact)).toEqual({available:false,reason:'unsupported'});
 });

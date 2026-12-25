@@ -5,6 +5,8 @@
 mod shape;
 #[cfg(test)]
 mod queue_resume_http_tests;
+#[cfg(test)]
+mod permission_state_http_tests;
 
 use super::*;
 use axum::routing::{get, post};
@@ -148,8 +150,15 @@ async fn permissions_get(
     Query(query): Query<HostQuery>,
 ) -> Result<Answer, Error> {
     let host = required("hostId", query.host_id.as_deref()).map_err(|e| bad(&e))?;
-    let (_panel, _target) = panel.target(&harness, Some(&host), &id).await?;
-    Ok(ok(permission_state_unavailable(&host)))
+    let (panel, mapping) = panel.target(&harness, Some(&host), &id).await?;
+    let owner = &mapping["owner"];
+    let (Some(session_ref), Some(instance_ref)) = (mapping["session_ref"].as_str(), owner["instance_ref"].as_str()) else {
+        return Ok(ok(permission_state_unavailable(&host)));
+    };
+    let result = panel.server.now().panel_permission_state(
+        session_ref.to_owned(), instance_ref.to_owned(), host.clone(), harness.clone(), id.clone(),
+    ).await;
+    Ok(ok(permission_state_answer(&host, &harness, &id, result)))
 }
 
 async fn permissions_mode_set(

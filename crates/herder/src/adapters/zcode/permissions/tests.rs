@@ -182,6 +182,23 @@ fn permission_state_is_null_for_another_session() {
 }
 
 #[test]
+fn permission_state_requires_observed_pending_request_array() {
+    let observed = "2026-12-20T00:00:00.000Z";
+    for snapshot in [
+        json!({"sessionId":"s1"}),
+        json!({"sessionId":"s1","runtime":{}}),
+        json!({"sessionId":"s1","runtime":{"pendingRequestIds":null}}),
+        json!({"sessionId":"s1","runtime":{"pendingRequestIds":"unknown"}}),
+        json!({"sessionId":"s1","runtime":{"pendingRequestIds":{}}}),
+    ] {
+        assert!(permission_state(&snapshot,"s1","host",observed).is_none(),
+            "absence or malformed native collection cannot mean zero: {snapshot}");
+    }
+    let explicit = json!({"sessionId":"s1","runtime":{"pendingRequestIds":[]}});
+    assert_eq!(permission_state(&explicit,"s1","host",observed).unwrap()["pendingRequests"], json!([]));
+}
+
+#[test]
 fn permission_state_joins_pending_ids_with_native_details() {
     let observed = "2026-12-20T00:00:00.000Z";
     let snapshot = json!({

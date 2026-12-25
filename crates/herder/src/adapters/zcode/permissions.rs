@@ -91,7 +91,8 @@ pub fn mode_confirmed(payload: &Value, id: &str, mode: &str) -> bool {
 }
 
 /// HarnessPermissionState for one session, or `None` when the snapshot names
-/// another session. `host` and `observed_at` are supplied by the edge.
+/// another session or has no observed pending-request array. The edge supplies
+/// `host` and `observed_at`.
 pub fn permission_state(
     snapshot: &Value,
     id: &str,
@@ -106,11 +107,8 @@ pub fn permission_state(
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or_default();
-    let ids = snapshot
-        .pointer("/runtime/pendingRequestIds")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or_default();
+    // An explicit empty native array proves zero; an absent or malformed value does not.
+    let ids = snapshot.pointer("/runtime/pendingRequestIds")?.as_array()?;
     let requests: Vec<Value> = ids
         .iter()
         .map(|raw| {
