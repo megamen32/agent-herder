@@ -67,6 +67,16 @@ pub fn tips(ls_remote: &str) -> BTreeSet<String> {
         .collect()
 }
 
+/// Tips checked before: those still there, and those replaced since, which GitHub may have dropped.
+pub fn split_known<'a>(before: &'a BTreeSet<String>, now: &BTreeSet<String>) -> (Vec<&'a str>, Vec<&'a str>) {
+    before.iter().map(String::as_str).partition(|t| now.contains(*t))
+}
+
+/// Tips whose history need not be read again. One that is gone cannot be excluded: more is checked, not less.
+pub fn excluded<'a>(kept: Vec<&'a str>, replaced: Vec<&'a str>, gone: &BTreeSet<&str>) -> Vec<&'a str> {
+    kept.into_iter().chain(replaced.into_iter().filter(|t| !gone.contains(t))).collect()
+}
+
 /// `git rev-list --objects-edge-aggressive --missing=print`: objects with their path, and objects still to download.
 /// Lines with `-` are commits that were already checked.
 pub fn objects(rev_list: &str) -> (Vec<(String, String)>, Vec<String>) {
@@ -106,6 +116,17 @@ mod tests {
     fn a_gist_is_a_repository_with_its_own_address() {
         assert_eq!(repo("me/x", true, "1").url(), "https://github.com/me/x.git");
         assert_eq!(repo("gist:ab1", true, "1").url(), "https://gist.github.com/ab1.git");
+    }
+
+    #[test]
+    fn excludes_what_was_checked_unless_it_is_gone() {
+        let set = |ids: &[&str]| ids.iter().map(|t| t.to_string()).collect::<BTreeSet<_>>();
+        let (before, now) = (set(&["a", "b", "c"]), set(&["a", "d"]));
+        let (kept, replaced) = split_known(&before, &now);
+        assert_eq!((&kept, &replaced), (&vec!["a"], &vec!["b", "c"]));
+        for (gone, left) in [(vec![], vec!["a", "b", "c"]), (vec!["b"], vec!["a", "c"]), (vec!["b", "c"], vec!["a"])] {
+            assert_eq!(excluded(kept.clone(), replaced.clone(), &gone.into_iter().collect()), left);
+        }
     }
 
     #[test]

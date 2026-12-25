@@ -1,7 +1,7 @@
 //! What was found and how to say it. A value never gets here, only names and places.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Finding {
@@ -28,17 +28,29 @@ pub fn worth_telling(f: &Finding) -> bool {
     f.public || f.stored
 }
 
-pub fn text(f: &Finding) -> String {
+/// One message for one place: a password saved in the store under ten names is one leak, not ten.
+pub fn by_place(found: Vec<Finding>) -> Vec<Vec<Finding>> {
+    let mut places: BTreeMap<(String, String, String, bool), Vec<Finding>> = BTreeMap::new();
+    for f in found {
+        places.entry((f.repo.clone(), f.commit.clone(), f.path.clone(), f.stored)).or_default().push(f);
+    }
+    places.into_values().collect()
+}
+
+/// What to say about findings from one place, see `by_place`.
+pub fn text(found: &[Finding]) -> String {
+    let Some(f) = found.first() else { return String::new() };
     let link = match f.repo.strip_prefix("gist:") {
         Some(id) => format!("https://gist.github.com/{id}/{}", f.commit),
         None => format!("https://github.com/{}/commit/{}", f.repo, f.commit),
     };
     let place = format!("{}, файл {}, {link}", f.repo, f.path);
+    let what = found.iter().map(|f| f.what.as_str()).collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>().join(", ");
     match (f.stored, f.public) {
-        (true, true) => format!("УТЕЧКА: ключ «{}» попал в публичный репозиторий. Его надо заменить. Где: {place}", f.what),
-        (true, false) => format!("Ключ «{}» лежит в приватном репозитории. Его надо убрать из кода. Где: {place}", f.what),
-        (false, true) => format!("Похоже на настоящий ключ ({}) в публичном репозитории. Проверить; если настоящий, заменить. Где: {place}", f.what),
-        (false, false) => format!("Похоже на ключ ({}) в приватном репозитории. Где: {place}", f.what),
+        (true, true) => format!("УТЕЧКА в публичном репозитории. Заменить: {what}. Где: {place}"),
+        (true, false) => format!("Ключ лежит в приватном репозитории, его надо убрать из кода. Имена: {what}. Где: {place}"),
+        (false, true) => format!("Похоже на настоящий ключ ({what}) в публичном репозитории. Проверить; если настоящий, заменить. Где: {place}"),
+        (false, false) => format!("Похоже на ключ ({what}) в приватном репозитории. Где: {place}"),
     }
 }
 
@@ -61,9 +73,18 @@ mod tests {
         assert!(fresh(vec![f.clone()], &mut known).is_empty());
         assert_eq!(fresh(vec![Finding { id: "the next key".into(), ..f.clone() }], &mut known).len(), 1);
         let open = fresh(vec![Finding { public: true, ..f }], &mut known);
-        assert!(text(&open[0]).starts_with("УТЕЧКА: ключ «bot»"));
-        assert!(text(&open[0]).ends_with("me/x, файл a.env, https://github.com/me/x/commit/c"));
+        assert!(text(&open).starts_with("УТЕЧКА в публичном репозитории. Заменить: bot."));
+        assert!(text(&open).ends_with("me/x, файл a.env, https://github.com/me/x/commit/c"));
         let gist = Finding { repo: "gist:ab1".into(), ..open[0].clone() };
-        assert!(text(&gist).ends_with("https://gist.github.com/ab1/c"));
+        assert!(text(&[gist]).ends_with("https://gist.github.com/ab1/c"));
+    }
+
+    #[test]
+    fn one_password_under_many_names_is_one_message() {
+        let f = |what: &str, path: &str, stored| Finding { repo: "me/x".into(), public: false, what: what.into(), stored, path: path.into(), commit: "c".into(), id: String::new() };
+        let places = by_place(vec![f("router", "a", true), f("vpn", "b", true), f("mail", "a", true), f("Telegram", "a", false)]);
+        let names: Vec<Vec<&str>> = places.iter().map(|p| p.iter().map(|f| f.what.as_str()).collect()).collect();
+        assert_eq!(names, [vec!["Telegram"], vec!["router", "mail"], vec!["vpn"]]);
+        assert!(text(&places[1]).contains("Имена: mail, router. Где: me/x, файл a,"));
     }
 }

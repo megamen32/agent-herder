@@ -1,7 +1,7 @@
 //! Everything that talks to git and GitHub. No checkout: only new commits and new files are downloaded.
 
 use crate::fingerprint::{mac, Matcher};
-use crate::plan::{objects, tips, Repo};
+use crate::plan::{excluded, objects, split_known, tips, Repo};
 use crate::report::Finding;
 use crate::shape::Shapes;
 use std::collections::{BTreeMap, BTreeSet};
@@ -86,18 +86,13 @@ impl Checker<'_> {
         let fetch = ["fetch", "-q", "origin", "--no-tags", "--no-write-fetch-head", "--filter=blob:none", "--stdin"];
         let get = |ids: &[&str]| self.git(&dir, account, &fetch, Some(&ids.join("\n")));
         get(&new)?;
-        // Tips that are still there come in one go. A replaced one may be gone: then more is checked, not less.
-        let mut known: Vec<&str> = before.intersection(&now).map(String::as_str).collect();
-        if !known.is_empty() {
-            get(&known)?;
+        let (kept, replaced) = split_known(before, &now);
+        if !kept.is_empty() {
+            get(&kept)?;
         }
-        let replaced: Vec<&str> = before.difference(&now).map(String::as_str).collect();
-        if !replaced.is_empty() {
-            match get(&replaced) {
-                Ok(_) => known.extend(replaced),
-                Err(_) => known.extend(replaced.into_iter().filter(|t| get(&[t]).is_ok())),
-            }
-        }
+        let in_one_go = replaced.is_empty() || get(&replaced).is_ok();
+        let gone = replaced.iter().filter(|t| !in_one_go && get(&[t]).is_err()).copied().collect();
+        let known = excluded(kept, replaced, &gone);
         let range = new.iter().map(|t| t.to_string()).chain(known.iter().map(|t| format!("^{t}"))).collect::<Vec<_>>().join("\n");
         // Without "aggressive" an amended commit brings up again the files of the one it replaced.
         let walk = ["rev-list", "--objects-edge-aggressive", "--missing=print", "--stdin"];
