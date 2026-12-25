@@ -218,9 +218,10 @@ web.on("upgrade", (request, socket) => {
   socket.on("data", bytes => { if ((bytes[0] & 15) === 8) socket.end(Buffer.from([0x88, 0])); });
   log("socket-open", { chat });
 });
-function socketEnd(chat, answer) {
+function socketEnd(chat, answer, previous = false) {
   const socket = turnSockets.get(chat);
-  if (!socket || socket.destroyed || chats.get(chat)?.at(-1)?.id !== answer) return false;
+  const expected = chats.get(chat)?.filter(row => row.role === "assistant").at(previous ? -2 : -1)?.id;
+  if (!socket || socket.destroyed || expected !== answer) return false;
   const data = Buffer.from(JSON.stringify({ topic_id: "conversations", payload: { type: "conversation-turn-complete",
     payload: { conversation_id: chat, current_message_id: answer } } }));
   const header = Buffer.alloc(4); header[0] = 0x81; header[1] = 126; header.writeUInt16BE(data.length, 2);
@@ -337,7 +338,7 @@ const bridge = net(socket => {
   }); });
 });
 createInterface({ input: process.stdin }).on("line", async l => { const m = JSON.parse(l);
-  if (m.socket_end) return console.log(JSON.stringify(socketEnd(m.socket_end.chat, m.socket_end.answer)));
+  if (m.socket_end) return console.log(JSON.stringify(socketEnd(m.socket_end.chat, m.socket_end.answer, m.socket_end.previous === true)));
   if (m.open) { const t = await addTab(await context.newPage()); await t.page.goto(m.open); return console.log(JSON.stringify(t.id)); } // a tab somebody else opened
   if (m.lease_over) { const own = scripts.get(`herder-chatgpt-network-${m.lease_over}`); own.scope.leaseId = "over"; tabs.get(m.lease_over).lease = null; return console.log("true"); }
   if (m.close_chat) { const own = [...tabs.values()].filter(t => t.page.url().endsWith("/c/" + m.close_chat)); for (const t of own) await t.page.close(); return console.log(own.length); }

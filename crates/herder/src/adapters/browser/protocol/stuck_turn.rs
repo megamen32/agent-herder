@@ -226,6 +226,14 @@ mod tests {
         assert_eq!(socket_cut(&partial, CHAT), Some(SocketCut { started: 10, answer: "a1" }));
         assert!(!answered_before(&partial, CHAT, 10, "a1"), "the partial answer of this turn is not older");
         assert_eq!(socket_cut(&partial, "other"), None);
+        // Late socket end of an already observed older answer: not a reason to look at the new turn.
+        let older = ev("answer", 9, CHAT, json!({"messageId": "a0", "part": 1, "parts": 1, "text": "old", "complete": true}));
+        let mut delayed = vec![older];
+        delayed.extend_from_slice(&partial[..4]);
+        delayed.push(ev("done", 14, CHAT, json!({"reason": "turn_complete", "currentMessageId": "a0"})));
+        assert_eq!(socket_cut(&delayed, CHAT), None, "late socket end of prior answer must not cause a read or reload");
+        let unobserved = [start.clone(), prompt.clone(), cut.clone(), done.clone()];
+        assert_eq!(socket_cut(&unobserved, CHAT), Some(SocketCut { started: 10, answer: "a1" }), "the socket may name an answer whose events were all lost");
         let mut newer = partial.clone();
         newer.push(ev("conversation", 15, CHAT, json!({"startedAt": 15})));
         newer.push(ev("done", 16, CHAT, json!({"reason": "turn_complete", "currentMessageId": "a2"})));

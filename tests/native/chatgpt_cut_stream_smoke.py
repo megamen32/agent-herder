@@ -36,15 +36,18 @@ def ask(world, rpc, session, question, seconds, send=rpc_tool):
     return len(world.rows("document")) - loads
 
 
-def ask_socket(world, rpc, session, question, seconds):
-    """A real local WebSocket end for the exact answer after the SSE was cut."""
-    before = len(world.rows("send"))
+def ask_socket(world, rpc, session, question, seconds, previous=False):
+    """A real local WebSocket end after the SSE was cut (possibly a late one for the previous answer)."""
+    sends = world.rows("send")
+    before = len(sends)
+    old = sends[-1]["answer"] if previous else None
     events_before = len(world.rows("event"))
     rpc_tool(rpc, "deliver_message", {"session_ref": session, "mode": "start", "message": question,
                                       "request_key": f"cut-stream-socket-{before}"})
     exact(bool(wait_for(lambda: len(world.rows("send")) > before, 20)), True, "socket case question sent")
     sent = world.rows("send")[-1]
     chat, answer = sent["chat"], sent["answer"]
+    socket_answer = old if previous else answer
 
     def cut():
         return next((row for row in world.rows("event")[events_before:]
@@ -66,11 +69,12 @@ def ask_socket(world, rpc, session, question, seconds):
     }})""")
     exact(opened, True, f"{question}: fake TLS socket connected")
     loads = len(world.rows("document"))
-    exact(world.ask({"socket_end": {"chat": chat, "answer": answer}}), True, "fixture sent exact socket end")
+    exact(world.ask({"socket_end": {"chat": chat, "answer": socket_answer, "previous": previous}}), True,
+          "fixture sent the requested socket end")
 
     def socket_done():
         return any(row["name"] == "done" and row.get("chat") == chat and row.get("reason") == "turn_complete"
-                   and row.get("answer") == answer and not row["lost"]
+                   and row.get("answer") == socket_answer and not row["lost"]
                    for row in world.rows("event")[events_before:])
 
     exact(wait_for(socket_done, 10), True, f"{question}: page script heard exact WebSocket end")
@@ -123,6 +127,11 @@ def run(stack, bins, root):
     world.flag("cut-half")
     exact(ask_socket(world, rpc, session, "Часть ответа и конец по сокету", 60), 1,
           "one reload for a partial cut stream with socket end")
+    # A late socket end naming the previous answer is not authority to reload this new turn.
+    # The current page already knows the whole answer even though the SSE carried only half.
+    world.flag("stale", on=False)
+    exact(ask_socket(world, rpc, session, "Новый ответ и запоздалое завершение старого", 60, previous=True), 0,
+          "no reload for a stale socket end when the current page has the answer")
     return {"chat": world.rows("send")[0]["chat"]}
 
 
