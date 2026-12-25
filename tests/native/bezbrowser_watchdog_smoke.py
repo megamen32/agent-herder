@@ -82,7 +82,9 @@ def settled_status_reply(rpc, session, deadline_s=15.0, pause_s=1.0):
     started = time.monotonic()
     while True:
         reply, _ = status_reply(rpc, session)
-        if not reply.get("isError") or time.monotonic() - started > deadline_s:
+        # An accepted send with no answer yet is `running`; the settled status is the one with the answer.
+        running = not reply.get("isError") and reply["structuredContent"].get("status") == "running"
+        if (not reply.get("isError") and not running) or time.monotonic() - started > deadline_s:
             return reply, time.monotonic() - started
         time.sleep(pause_s)
 
@@ -112,7 +114,7 @@ def observed_steps(stack, bins, home, case, fixture, setup, mutate):
     value = reply["structuredContent"]
     exact(value.get("status"), "idle", "observed status after a settled reply")
     check("cacheMiss" not in value, f"observed status carries a cache miss: {value.get('cacheMiss')}")
-    check(bool(value.get("assistant")), "observed status has no assistant text")
+    check(bool(value.get("assistant")), f"observed status has no assistant text: {json.dumps(value, ensure_ascii=False)[:1400]}")
     snapshot = fixture.call("snapshot")
     exact(snapshot["unexpected"], [], "unexpected browser requests")
     rpc.close()
