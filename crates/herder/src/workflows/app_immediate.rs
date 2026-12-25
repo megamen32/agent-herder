@@ -135,9 +135,11 @@ impl WorkflowApplication {
                     }
                     Err(_) => return Err(format!("herder {tool} is not a known read")),
                 };
-                if dispatched.access != catalog::Access::Read {
+                // The shared list is the one thing a workflow changes here: it needs no
+                // session and no model, and a relay to ourselves only adds a queue.
+                if dispatched.access != catalog::Access::Read && tool != "goal_set" {
                     return Err(format!(
-                        "herder() only reads: {tool} is not a read operation"
+                        "herder() only reads: {tool} is not a read operation or goal_set"
                     ));
                 }
                 let reads = host

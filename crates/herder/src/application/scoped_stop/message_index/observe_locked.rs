@@ -11,7 +11,93 @@ use crate::{
 };
 use crate::application::scoped_stop::{ScopedAuthority, Writer};
 use rusqlite::{OptionalExtension, params};
-use std::collections::BTreeSet;
+use crate::search::messages::IndexedMessage;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ReadPlan {
+    Sparse,
+    Tail,
+    None,
+}
+
+pub(super) fn read_plan(
+    complete: bool,
+    enrichment: bool,
+    next: u64,
+    has_known: bool,
+    has_rows: bool,
+) -> (ReadPlan, bool) {
+    let disconnected = !complete && next > 1 && !has_known && has_rows;
+    let plan = if enrichment {
+        ReadPlan::Sparse
+    } else if disconnected {
+        ReadPlan::Tail
+    } else {
+        ReadPlan::None
+    };
+    (plan, disconnected)
+}
+
+pub(super) enum Evidence {
+    Sparse((Vec<IndexedMessage>, bool)),
+    Later(bool),
+    Ordinary,
+}
+
+pub(super) fn number_rows(
+    mut rows: Vec<IndexedMessage>,
+    known: &BTreeMap<String, u64>,
+    next: u64,
+    complete: bool,
+    evidence: Evidence,
+) -> (Vec<IndexedMessage>, bool) {
+    match evidence {
+        Evidence::Sparse(result) => result,
+        Evidence::Later(true) => {
+            for (offset, row) in rows.iter_mut().enumerate() {
+                row.message_no = next + offset as u64;
+            }
+            (rows, false)
+        }
+        Evidence::Later(false) | Evidence::Ordinary => {
+            let assigned = numbered(&rows, known, next, complete, false);
+            if !complete && !known.is_empty() && assigned.len() < rows.len() {
+                // Preserve native order for the transactional planner when
+                // a sparse summary may have omitted an interior row.
+                for row in &mut rows {
+                    row.message_no = known.get(&row.message_id).copied().unwrap_or(0);
+                }
+                (rows, false)
+            } else {
+                (assigned, false)
+            }
+        }
+    }
+}
+
+pub(super) fn saved_key(row: &IndexedMessage, inferred: bool) -> Option<&str> {
+    // Matching text alone cannot identify a completed native item.
+    (!inferred).then_some(row.message_id.as_str())
+}
+
+type SavedRow = (String, String, bool, Option<String>, Option<i64>);
+
+pub(super) fn inherit(row: &mut IndexedMessage, saved: Option<SavedRow>, unknown: bool) {
+    let Some((role, text, is_final, finished_at, timestamp_ms)) = saved else {
+        return;
+    };
+    if role != row.role {
+        return;
+    }
+    row.timestamp_ms = row.timestamp_ms.or(timestamp_ms);
+    if text == row.text && (unknown || (row.is_final && is_final)) {
+        if unknown {
+            row.is_final = is_final;
+        }
+        row.finished_at = row.finished_at.take().or(finished_at);
+    }
+}
 
 impl ScopedAuthority {
     #[allow(clippy::too_many_arguments)]
@@ -67,73 +153,38 @@ impl ScopedAuthority {
             .collect::<Vec<_>>();
         let numbering =
             messages::numbering(writer.connection(), key, &ids).map_err(|e| e.code())?;
-        let disconnected = !complete
-            && numbering.next_message_no > 1
-            && numbering.known.is_empty()
-            && !rows.is_empty();
-        let later =
-            disconnected && !enrichment && later_completed_tail(writer.connection(), key, &rows)?;
-        let (mut rows, sparse_extension) = if enrichment {
-            sparse_numbered(
+        let (plan, disconnected) = read_plan(
+            complete, enrichment, numbering.next_message_no,
+            !numbering.known.is_empty(), !rows.is_empty(),
+        );
+        let evidence = match plan {
+            ReadPlan::Sparse => Evidence::Sparse(sparse_numbered(
                 writer.connection(),
                 key,
                 &rows,
                 &numbering.known,
                 numbering.next_message_no,
-            )?
-        } else if later {
-            (
-                rows.into_iter()
-                    .enumerate()
-                    .map(|(offset, mut row)| {
-                        row.message_no = numbering.next_message_no + offset as u64;
-                        row
-                    })
-                    .collect(),
-                false,
-            )
-        } else {
-            let assigned = numbered(
-                &rows,
-                &numbering.known,
-                numbering.next_message_no,
-                complete,
-                enrichment,
-            );
-            if !complete && !numbering.known.is_empty() && assigned.len() < rows.len() {
-                // Inconsistent offsets can mean a sparse summary omitted an
-                // interior row. Keep the entire native ID order for the
-                // transactional planner; zero marks an unassigned position.
-                for row in &mut rows {
-                    row.message_no = numbering.known.get(&row.message_id).copied().unwrap_or(0);
-                }
-                (rows, false)
-            } else {
-                (assigned, false)
+            )?),
+            ReadPlan::Tail => {
+                Evidence::Later(later_completed_tail(writer.connection(), key, &rows)?)
             }
+            ReadPlan::None => Evidence::Ordinary,
         };
+        let (mut rows, sparse_extension) = number_rows(
+            rows, &numbering.known, numbering.next_message_no, complete, evidence,
+        );
         // A normalized history page can omit terminal metadata retained by an
         // earlier exact turn observation. Equal native IDs and text preserve it.
         for row in &mut rows {
-            if inferred_ids.contains(&row.message_id) {
-                // Matching text is not proof that this is the completed native item.
+            let Some(id) = saved_key(row, inferred_ids.contains(&row.message_id)) else {
                 continue;
-            }
+            };
+            let unknown = unknown_finality.contains(id);
             let saved = writer.connection().query_row(
                 "SELECT role,content,is_final,finished_at,timestamp_ms FROM session_search_messages WHERE session_ref=?1 AND message_id=?2",
-                params![key, row.message_id], |value| Ok((value.get::<_, String>(0)?, value.get::<_, String>(1)?, value.get::<_, bool>(2)?, value.get::<_, Option<String>>(3)?, value.get::<_, Option<i64>>(4)?)),
+                params![key, id], |value| Ok((value.get(0)?, value.get(1)?, value.get(2)?, value.get(3)?, value.get(4)?)),
             ).optional().map_err(|_| "index_unavailable")?;
-            if let Some((role, text, is_final, finished_at, timestamp_ms)) = saved
-                && role == row.role
-            {
-                row.timestamp_ms = row.timestamp_ms.or(timestamp_ms);
-                if text == row.text && unknown_finality.contains(&row.message_id) {
-                    row.is_final = is_final;
-                    row.finished_at = row.finished_at.take().or(finished_at);
-                } else if text == row.text && row.is_final && is_final {
-                    row.finished_at = row.finished_at.take().or(finished_at);
-                }
-            }
+            inherit(row, saved, unknown);
         }
         let upsert = if enrichment {
             messages::upsert_observation

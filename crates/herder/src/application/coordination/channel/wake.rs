@@ -6,6 +6,7 @@ use super::decide::unread_for;
 use super::model::{Channel, Member, Post};
 use super::session::canonical;
 use super::tag::Tag;
+use crate::application::coordination::first_answer::{askable, is_answered};
 use crate::application::claude_web_parent::session_refused;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -38,6 +39,8 @@ pub struct Wake {
     /// When the oldest letter was written, if all of them can wait for a
     /// better moment (`mailbox_cold`).
     pub waits_since: Option<i64>,
+    /// Questions that a cheap model may try first (`first_answer`).
+    pub asks: Vec<u64>,
 }
 
 /// A letter calls for `me` when it names `me`, or answers `me` without naming
@@ -100,6 +103,7 @@ pub fn due_wakes(channel: &Channel, now_ms: i64) -> Vec<Wake> {
                 .cloned()
                 .collect();
             let waits_since = waits_since(channel, me, &letters);
+            let asks = askable(channel, &letters, |post| can_wait(channel, me, post));
             Some(Wake {
                 member: me.into(),
                 session: session.into(),
@@ -108,6 +112,7 @@ pub fn due_wakes(channel: &Channel, now_ms: i64) -> Vec<Wake> {
                 lapsed,
                 roles: addressed,
                 waits_since,
+                asks,
             })
         })
         .collect()
@@ -119,7 +124,8 @@ fn can_wait(channel: &Channel, me: &str, post: &Post) -> bool {
         let mut asked = channel.posts.iter().filter(|known| known.seq == seq && known.from == me);
         asked.any(|known| known.tag == Some(Tag::Question))
     };
-    post.tag.is_some_and(Tag::can_wait) && !post.reply_to.is_some_and(answers)
+    let settled = post.tag == Some(Tag::Question) && is_answered(channel, post.seq);
+    settled || (post.tag.is_some_and(Tag::can_wait) && !post.reply_to.is_some_and(answers))
 }
 
 /// `None` when a letter cannot wait or nobody knows how long it already does.

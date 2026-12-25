@@ -2,7 +2,7 @@
 //! everyone else's, and its failure never hides the other harness.
 use super::*;
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 
 const ADAPTER: &str = r#"import json,os,sys
 home=os.environ['HOME'];kind=os.environ['AHAP_HARNESS'];native='session_01'+kind
@@ -169,6 +169,69 @@ exit 1
     }
     let tried = fs::read_to_string(claude.root.join("tried")).unwrap();
     assert_eq!(tried, "session_01locked\nsession_01old\n");
+    drop(input);
+    let _ = child.wait();
+}
+
+/// Reports every time somebody opens the file. Each try for the gate opens it once.
+#[cfg(target_os = "linux")]
+fn opens_of(path: &std::path::Path) -> fs::File {
+    use std::os::{fd::FromRawFd, unix::ffi::OsStrExt};
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
+    assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+    let seen = unsafe { fs::File::from_raw_fd(fd) };
+    let watch = unsafe { libc::inotify_add_watch(fd, name.as_ptr(), libc::IN_OPEN) };
+    assert!(watch >= 0, "{}", std::io::Error::last_os_error());
+    seen
+}
+
+/// The store is shared by all operations of herder: on the server 30 messages an
+/// hour were refused because another one held it at that very moment. The gate is
+/// let go only after it was tried again and again, so one try can never pass.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_message_waits_for_a_store_that_is_busy_for_a_moment() {
+    let claude = owner("claude");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_herder_native_stdio"))
+        .env_remove("CODEX_THREAD_ID")
+        .env("HERDER_CLAUDE_WEB_CLI", cloud_cli(&claude))
+        .env("HERDER_CLAUDE_WEB_CONFIG_DIR", &claude.root)
+        .arg("--trusted-owner-profile")
+        .arg(&claude.profile)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let meta = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities":{}});
+    let mut tell = |key: &str| -> Value {
+        writeln!(input, "{}", json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"_meta":meta,"name":"deliver_message","arguments":{
+                "session_ref":"claude-web:session_01claude","message":"hello",
+                "mode":"queue","request_key":key}}})).unwrap();
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        serde_json::from_str::<Value>(&line).unwrap()["result"]["structuredContent"].clone()
+    };
+    assert_eq!(tell("free")["outcome"], "delivered");
+    let gate = fs::metadata(&claude.gate).unwrap();
+    let held = acquire_pinned(&claude.gate, gate.dev(), gate.ino()).unwrap();
+    let mut opens = opens_of(&claude.gate);
+    let holder = std::thread::spawn(move || {
+        // The kernel merges equal events that nobody has read yet, so every read
+        // that returns stands for at least one more try.
+        let mut events = [0; 4096];
+        for _ in 0..10 {
+            assert!(opens.read(&mut events).unwrap() > 0);
+        }
+        drop(held);
+    });
+    let answer = tell("busy");
+    assert_eq!(answer["outcome"], "delivered", "{answer}");
+    holder.join().unwrap();
     drop(input);
     let _ = child.wait();
 }

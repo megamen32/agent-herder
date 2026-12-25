@@ -1,7 +1,7 @@
 // Carries the items of a plan to the models of their size and the answers back. herder decides
 // what starts, with which words, and what an answer means (application/coordination/hand_out.rs).
 // Save a copy under your own name to run it every minute.
-// State: config { enabled, target, topics, parallel? }; target is herder's own MCP address.
+// State: config { enabled, topics, parallel? }.
 export const on = { cron: "* * * * *" };
 
 const SCHEMA = {
@@ -15,7 +15,7 @@ export default async function main() {
   if (!config?.enabled) return "disabled";
   const call = (tool: string, args: unknown): Promise<any> => retry(5, async (attempt) => {
     if (attempt > 1) await sleep(30000);
-    return parsed(await mcp(config.target, tool, args));
+    return herder(tool, args as Record<string, unknown>);
   });
   const work = async (topic: string, start: any) => {
     const item = { topic, me: start.me, id: start.id };

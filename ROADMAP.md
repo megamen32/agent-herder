@@ -31,7 +31,7 @@
 - [ ] Child sessions follow-up (#476, review round 3): when create names a claude.ai `sender` and the caller is also a bound session, keep the bound session as `created_by_session` and the claude.ai sender as `parent_session` (today the record keeps only the sender), without the creator scan notifying the enrolled turn twice. A recovered create already honours the admitting request's `on_complete=none`; it should also take the callback target from that request rather than from the attribution an interrupted attempt stored. With `AGENT_HERDER_CHATGPT_AUTO_CONTINUE=all`, a stored claude.ai parent should not stop auto-continue when its callback was never enrolled (`on_complete=none` or a lost enrollment).
 
 - [x] ChatGPT model choice: the adapter selects any picker model before each send (decisions in `native/model_step.rs`, `model-picker.js` is DOM I/O only). Source: a session or workflow `settings.model` (forwarded only to adapters that declare `browserFeatures.modelSwitch`; other settings stay Codex-only), then the owner setting `AGENT_HERDER_CHATGPT_MODEL`, then `6.2 Sol Instant`. Empty or `current` keeps the page choice.
-- [ ] ChatGPT model picker follow-ups (PR #471 review): skip the restore when the owner changed the model meanwhile; reject or report `sendMessage` `options.model` on Browser AHAP providers that cannot switch models (DeepSeek, Z.ai); pass the model on the extension `recover` path and confirm the extension build before declaring `modelSwitch`.
+- [ ] ChatGPT model picker follow-ups (PR #471 review): skip the restore when the owner changed the model meanwhile; pass the model on the extension `recover` path and confirm the extension build before declaring `modelSwitch`.
 
 - [ ] ChatGPT foreign draft follow-up (#454): migrate the remaining browser draft decision/parser policy and JS tests to Rust; keep the existing browser DOM bridge limited to observation/mutation. Carry correlated recovery warnings through rejected/unknown AHAP results and receipt readback, not only successful admission. Separate confirmation of attachment loss from formatting loss; support the canonical events-only producer configuration. Make the reservation replacement retryable only with a durable pre-click refusal proof; do not silently allocate for an arbitrary missing reservation. Do not send live ChatGPT messages in acceptance tests unless separately authorized.
 - [x] ChatGPT Maha: guard against new adapter JavaScript files in CI; keep rendered receipt policy in Rust and browser expressions limited to DOM I/O (#416). (PR #748)
@@ -90,7 +90,7 @@
 - [ ] Обеспечить откат на бинарник до исправления: он сам не восстанавливает `PanelActive`. Перед его запуском сверить осиротевшие записи совместимой версией под эксклюзивной блокировкой и проверить переход в `Stopped`. В тесте подтвердить запуск старой версии после аварийного выхода и сохранность lease живого владельца.
 
 - [x] Remove existing unused-code warnings in browser tab selection and workflow startup reported by `cargo check --bins`.
-- [ ] **2026-12-12 Нарезка файлов больше 600 строк** (текущий лимит в `AGENTS.md`). Начинать только после завершения разбора всех открытых PR и веток, чтобы не плодить конфликты. Один файл или связка за PR, без смены поведения, поведение сначала фиксируется тестом; рутину делает исполнитель Luna/Terra. Первый кандидат: `crates/herder/src/workflows.rs`. Список кандидатов в описании PR #306.
+- [ ] **2026-12-12 Нарезка файлов больше 800 строк** (жёсткий лимит в `AGENTS.md`). Начинать только после завершения разбора всех открытых PR и веток, чтобы не плодить конфликты. Один файл или связка за PR, без смены поведения, поведение сначала фиксируется тестом; рутину делает исполнитель Luna/Terra. Первый кандидат: `crates/herder/src/workflows.rs`. Список кандидатов в описании PR #306.
 - [ ] 2026-11-24 Двухэтапные ответы между сессиями: по умолчанию ранний реальный текст и итоговый ответ; `expect_reply=false` отключает оба и напоминания. При отсутствии итога существующий хук напоминает получателю ответить и подсказывает точный способ. Только текст assistant, с корреляцией и дедупликацией через существующие delivery/reply_to; без циклов ответа и второго планировщика. Поручение владельца 10.11.2026, план `20261107-herder-v1-core`, `SESSIONREPLIES13`.
 - [ ] **2027-01-16 Связь последнего редактирования файла с сессией.** Добавить read-only просмотр того, кто последним изменил файл в рамках Agent Herder: путь, время, session/harness/host identity, change provenance и источник уверенности должны связываться с фактическим file event или commit, а не угадываться по имени агента. Предусмотреть запрос «кто последний редактировал файл?» и переход к связанной сессии/её receipt. Это будущая roadmap-задача; в текущем цикле реализация, схема хранения и runtime hooks не меняются.
 # Browser tab ownership follow-up
@@ -108,7 +108,7 @@
 - [ ] Явный rerun DeepSeek: новая генерация в именах сессий и delivery-ключах; уже принятые операции сохраняют старые ключи `{id}:{key}` и имя сессии без `g0`.
 - [ ] `resume_intent` очищать только при сохранении следующего снапшота, а не на Running; reopen возвращает acceptance ЭТОГО плана (`workflow_run_changed` — проигравшему).
 - [ ] `step()`: различать `undefined` и `null`; большой артефакт писать в новый файл, затем переключать дескриптор; список артефактов брать только из метаданных движка.
-- [ ] Тесты: регрессия на limits после `globalThis.`; rerun нисходящего шага при ненулевых revisions.
+- [x] Тесты: `exported_cpu_budget_survives_prior_global_this_assignment` (limits после присваивания через `globalThis`) и `rerun_nonzero_frontier_invalidates_downstream_even_with_same_dependency_digest` (ненулевые `rev`/`issued_rev`, значение B и ключ C не меняются). Обе проверки отдельно прошли на `8c6d9f1` (1/1 каждая).
 - [ ] CI-флейки: recovery e2e «Codex did not reconcile the crash turn with the same owner».
 
 Из плана [`docs/plans/workflow-step-resume-leader.md`](docs/plans/workflow-step-resume-leader.md) ещё не сделаны: PR C (leader) и PR D (`ask<T>`, named agents, `run()`, example, deploy).
@@ -143,15 +143,10 @@
 - **Текст цели для релиз-моста:** `purpose` сейчас передаётся только через `resource_acquire` (`info`); TS-клиент релиза его не отправляет.
 - **Освобождение по queue_id:** `lease_release` освобождает по session_id; привязать к queue_id, проверенному под той же блокировкой.
 
-## Разбиение файлов (file-split)
-- **message_index: решение о нумерации при записи:** `observe_messages_locked` (`application/scoped_stop/message_index/observe_locked.rs`) смешивает выбор номеров и вставку в БД; вынести решение в чистую функцию с таблицей тестов, поведение не менять.
-- **messages: upsert_observation_impl:** `search/messages/upsert.rs` (около 150 строк) смешивает решение о сохранении строк (legacy, finality, positions) и SQL; вынести решение в чистую функцию с таблицей тестов, поведение не менять.
-
 ## Разбиение файлов: остаток смешанной логики
 - **`owner_reads/handle_read.rs` (`handle`, ~570 строк):** решения доступа, поиска и индексации смешаны с I/O в одной функции. Вынесено без переписывания (только перенос); выделить чистые решения за прежним интерфейсом отдельным PR, зафиксировав поведение тестом.
 
 ## Разбиение файлов: остаток смешанной логики (codex control)
-- **`CodexControl::lookup_request` (`adapters/codex/control/lookup.rs`):** пагинация и классификация поиска смешаны с RPC-вызовами; вынести решение о следующем шаге в чистую функцию с таблицей тестов, поведение не менять.
 - **`browser_chat_parent/open_flow.rs`:** открытие вкладки и отправка смешивают решения (какую вкладку взять, нужен ли повтор) с вызовами `BrowserMcp::call`. Перенесено без переписывания; выделить решение в чистую функцию с таблицей тестов отдельным PR.
 
 ## Разбиение файлов: остаток смешанной логики (owner_launch)
@@ -161,7 +156,7 @@
 - **`project_release_bridge/bridge_status.rs` (`acquire`, ~160 строк) и `Bridge::handle`/`guard_request`:** решения очереди, занятости и повтора смешаны с чтением и записью файлов ledger. Перенесено без переписывания; вынести решения в чистые функции с таблицей тестов отдельным PR, поведение не менять.
 
 ## Разбиение файлов: остаток смешанной логики (process/storage)
-- **`storage/store_prepare.rs` (`prepare_locked`, ~80 строк) и `storage/store_launch.rs` (`try_cancel_unlaunched`, `launch_worker`):** решения о допуске, отмене без эффектов и выборе пути запуска смешаны с файловыми записями и порождением процесса. Перенесено без переписывания; вынести решения в чистые функции с таблицей тестов отдельным PR, поведение не менять.
+- **`storage/store_prepare.rs` (`prepare_locked`, ~80 строк) и `storage/store_launch.rs` (`launch_worker`):** решения о допуске и выборе пути запуска смешаны с файловыми записями и порождением процесса. Перенесено без переписывания; вынести решения в чистые функции с таблицей тестов отдельным PR, поведение не менять.
 
 ## Разбиение файлов: остаток смешанной логики (owner_multi)
 - **`owner_multi.rs` (`MultiOwner::route_call`):** корень сведён к 127 строкам. Выбор ветки и владельца вынесен в чистые функции `owner_multi/route_decide.rs` (таблица в `route_decide_tests.rs`), сборка ответов и слияние строк списков в `owner_multi/route_assemble.rs` (тесты в `route_assemble_tests.rs`). Эффекты в `route_effects.rs` и `route_listing.rs`. Осталось смешанным и не вынесено без риска смены поведения: (1) `route_listing.rs::fanout`: чтение владельцев, постраничные вызовы и `registry_cleanup::maintain` чередуются с ранними возвратами по ошибкам источников; (2) `chat_registry::project` пишет архив дублей в БД внутри сборки списка; (3) `route_effects.rs::await_workflow`: дедлайн и ветка отмены зависят от часов и `ctx.ct`; (4) выбор владельца по ACL (`owner_reads::authorize_reference`, `by_session`, `resolve_native`) читает базу на каждом шаге, поэтому решения принимаются по результатам чтения, а не до него.

@@ -17,6 +17,7 @@ use std::collections::BTreeMap;
 mod read_only_tests;
 mod identity_tests;
 mod numbering_tests;
+mod observe_locked_tests;
 mod indexed_read_tests;
 mod observation_tests;
 mod metadata_tests;

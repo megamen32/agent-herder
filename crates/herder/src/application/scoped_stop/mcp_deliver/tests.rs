@@ -49,3 +49,50 @@ fn a_cloud_request_needs_a_text_and_a_clean_key_and_no_extras() {
         );
     }
 }
+
+#[test]
+fn model_only_fallback_survives_key_bound_delivery() {
+    use super::{handoff::KeyBoundHandoff, BoundedNativeHandoff, GateError};
+    use crate::domain::{
+        adapter::{Admission, DispatchPlan, NativeReceipt, RequestKey, SendPayload, SubmitError},
+        address::{InstanceRef, NodeRef, SessionAddress},
+        turn_settings::TurnSettings,
+    };
+    use serde_json::json;
+
+    struct Port { codex: bool }
+    impl BoundedNativeHandoff for Port {
+        fn accepts_model_request(&self) -> bool { true }
+        fn codex_turn_settings(&self) -> bool { self.codex }
+        fn submit_bounded(&self, _: DispatchPlan, _: &str, _: &RequestKey) -> Result<Admission, SubmitError> {
+            panic!("settings must reach the payload path")
+        }
+        fn submit_bounded_payload(&self, plan: DispatchPlan, payload: SendPayload<'_>, _: &RequestKey) -> Result<Admission, SubmitError> {
+            assert_eq!(payload.settings.unwrap().model.as_deref(), Some("wanted"));
+            Ok(Admission {
+                receipt: NativeReceipt { target: plan.target, native_id: "receipt".into() },
+                warning: Some(json!({"code":"model_not_applied","previous_warning":{"code":"chatgpt_foreign_draft_restore_failed"}})),
+            })
+        }
+    }
+    let model = TurnSettings { model: Some("wanted".into()), ..Default::default() };
+    let extra = TurnSettings { reasoning_effort: Some("low".into()), ..model.clone() };
+    for codex in [false, true] {
+        let port = Port { codex };
+        let fenced = KeyBoundHandoff { inner: &port, registry: None, principal: "p", session: "s", request_key: "key", sender: None };
+        assert!(!fenced.model_switch());
+        let payload = SendPayload::from("hi").with_settings(Some(&model));
+        assert!(fenced.check_attachment_support(payload).is_ok());
+        let checked = fenced.check_attachment_support(SendPayload::from("hi").with_settings(Some(&extra)));
+        if codex { assert!(checked.is_ok()); } else { assert!(matches!(checked, Err(GateError::SettingsUnsupported))); }
+        let plan = DispatchPlan {
+            target: SessionAddress { instance: InstanceRef { node: NodeRef("node".into()), instance_id: "profile".into() }, native_session_id: "s".into() },
+            mode: SendMode::Queue, expected_turn: None,
+        };
+        let admission = fenced.submit_bounded_payload(plan, payload, &RequestKey("key".into())).unwrap();
+        assert_eq!(admission.receipt.native_id, "receipt");
+        let warning = admission.warning.unwrap();
+        assert_eq!(warning["code"], "model_not_applied");
+        assert_eq!(warning["previous_warning"]["code"], "chatgpt_foreign_draft_restore_failed");
+    }
+}

@@ -582,3 +582,6 @@ fn artifact_helper_suspends_through_run_step() {
     assert_eq!(calls[0].kind, "artifact");
     assert_eq!(calls[0].args["id"], "report");
 }
+
+#[path = "resume_frontier_same_value.rs"]
+mod resume_frontier_same_value;

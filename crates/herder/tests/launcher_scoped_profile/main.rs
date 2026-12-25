@@ -27,6 +27,7 @@ mod claude_web_listing;
 mod codex_cloud;
 mod codex_links;
 mod codex_primary_shared;
+mod hand_out;
 mod opencode_messages;
 mod opencode_wait;
 mod owner_exec_cwd;
