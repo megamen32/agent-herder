@@ -301,6 +301,7 @@ impl DependencySource {
     ) -> Result<Option<NativeTurn>> {
         let proof = self.capture(identity, session, false)?;
         let target = proof.owner.address();
+        crate::application::read_census::record_internal(crate::application::read_census::InternalOrigin::CallbackHistory);
         enrolled_turn
             .map_or_else(
                 || self.reader.current_turn(&target),
