@@ -85,7 +85,7 @@ The source_commit in a new manifest describes replaced components. Retained adap
 
 ## Reviewed OpenCode and ZCode adapter transition
 
-The default build retains the adapter pins. The paired OpenCode and ZCode release explicitly adds `--adapter-update opencode --adapter-update zcode`. A release can also select the local Codex runner with `--adapter-update codex`. The builder recompiles the workspace package and TypeScript runners into a new private directory, then reuses `deploy/fleet/build-v1-core.py`'s Rolldown bundler from the same clean commit. The copied Node executable remains the installed pin. Only the selected bundles enter the candidate; browser, Codex, compat, bootstrap and remote wrapper pins remain unchanged.
+The default process-leases build retains installed adapter pins. Its historical `--adapter-update opencode` / `--adapter-update codex` and remote-Codex TS bundling path requires an exact historical source revision with the old TS runner files; those files are absent on current main. Fresh V1 packages built by `deploy/fleet/build-v1-core.py` now pin the prebuilt Rust AHAP executables (`herder_ahap_opencode`, `herder_codex_cli_ahap`, `herder-browser`, `herder_zcode_ahap`) directly. No TS build is needed for a fresh package. The Node executable stays pinned for compatibility with the legacy manifest and companions. Packaging does not rebind an installed profile or change any grants; existing profile migration and rollback checks remain separate.
 
 `adapter-migration.json` is pinned by the main manifest. Its versioned `herder-ahap-profile-rebind` record contains the exact old/new adapter paths, SHA256 digests and component source commits, fresh compiler/bundler evidence, all old profile hashes, and each new profile/payload hash. Both the candidate checker and the release coordinator validate this typed transition. There is no generic profile-change exception. Main ancestry is checked separately for each replaced adapter, so a valid new core cannot discard newer installed adapter work.
 
@@ -252,8 +252,7 @@ python3 "$HERDER_WORKTREE/deploy/fleet/process-leases-candidate.py" build \
   --node-ref roomhacker-server-100 \
   --execution-root /home/roomhacker/.local/state/agent-herder/process-executions-v1 \
   --resource-root /home/roomhacker/.local/state/agent-herder/resource-ownership-v1 \
-  --storage-id herder-resources-server-100-v1 \
-  --adapter-update opencode --adapter-update zcode
+  --storage-id herder-resources-server-100-v1
 
 python3 "$HERDER_WORKTREE/deploy/fleet/process-leases-candidate.py" check \
   --selector "$HERDER_BUNDLE/selector.json" \
@@ -261,7 +260,7 @@ python3 "$HERDER_WORKTREE/deploy/fleet/process-leases-candidate.py" check \
   --staged-profiles
 ~~~
 
-Omit the adapter-update flags for a core-only candidate. Existing scriptless browser profiles follow the new core automatically. Staged checking also accepts that baseline path. Build runs Cargo release with --locked and an isolated target directory. It copies and hashes the binaries, records source/profile/selector stability, and calls the launcher's preparation function. It does not start an MCP child, native harness, worker or remote owner.
+The example builds a core-only candidate with existing adapter pins. Existing scriptless browser profiles follow the new core automatically. Staged checking also accepts that baseline path. Build runs Cargo release with --locked and an isolated target directory. It copies and hashes the binaries, records source/profile/selector stability, and calls the launcher's preparation function. It does not start an MCP child, native harness, worker or remote owner.
 
 Inspect the resulting node, store identities, administrator list, component ancestry, exact profile transition and retained pins. Retain the base_selector_sha256 literal from the build receipt. A changed selector or profile requires new review and a new candidate.
 
