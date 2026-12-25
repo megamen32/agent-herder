@@ -305,7 +305,7 @@ fn autopilot_cron_reading_table() {
         (Err(PassiveError::Transport), Reading::Unread),
         (Err(PassiveError::Duplicate), Reading::Neutral),
         (Err(PassiveError::AccountChanged), Reading::Failed),
-        (Err(PassiveError::NoData), Reading::Failed),
+        (Err(PassiveError::NoData), Reading::Neutral),
         (Err(PassiveError::Duplicate), Reading::Neutral),
     ];
     for (result, expected) in cases {

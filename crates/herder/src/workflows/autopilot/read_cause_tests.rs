@@ -176,3 +176,13 @@ async fn a_page_without_its_conversation_does_not_pause_the_account() {
         assert!(store.0.lock().unwrap().last_failed_ms.contains_key("abc"), "{name}: the chat itself waits its interval");
     }
 }
+
+#[test]
+fn a_page_without_its_conversation_does_not_keep_an_old_pause_alive() {
+    use super::{backoff::Backoff, cron::error_reading, pace::{Reading, after_sweep}};
+    use crate::adapters::chatgpt::passive::PassiveError;
+    let state = Pace { backoff: Backoff { failures: 5, until_ms: 1 }, ..Pace::default() };
+    let no_data = error_reading(&PassiveError::NoData);
+    assert_eq!(after_sweep(&state, 10, &[Reading::Read, no_data]), Backoff::default(), "another chat was read: the account is well");
+    assert_eq!(after_sweep(&state, 10, &[no_data]), state.backoff, "alone it neither lengthens nor clears the schedule");
+}

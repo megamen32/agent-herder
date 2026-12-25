@@ -58,8 +58,8 @@ pub fn error_reading(error: &PassiveError) -> Reading {
         PassiveError::RateLimited(Some(retry_after_ms)) => Reading::Cooldown { retry_after_ms: *retry_after_ms },
         PassiveError::RateLimited(None) => Reading::Pressure,
         PassiveError::Transport => Reading::Unread,
-        PassiveError::Duplicate => Reading::Neutral,
-        PassiveError::AccountChanged | PassiveError::NoData => Reading::Failed,
+        PassiveError::Duplicate | PassiveError::NoData => Reading::Neutral,
+        PassiveError::AccountChanged => Reading::Failed,
     }
 }
 

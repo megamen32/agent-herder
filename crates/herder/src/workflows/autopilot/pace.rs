@@ -37,9 +37,9 @@ pub enum Reading {
     /// The provider or the owner refused for a cooldown that names its retry: the account waits
     /// exactly that long, and the refusal is not a failure of the account.
     Cooldown { retry_after_ms: u64 },
-    /// A failure that is not pressure (account changed, wrong origin, a page without its conversation).
+    /// A failure that is not pressure (account changed, wrong origin).
     Failed,
-    /// Not a read failure (a duplicate tab is skipped by the sweep itself).
+    /// Says nothing of the account: a duplicate tab the sweep skips, or a page that has not loaded its conversation.
     Neutral,
 }
 
