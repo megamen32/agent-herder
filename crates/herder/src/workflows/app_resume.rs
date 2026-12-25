@@ -105,6 +105,14 @@ impl WorkflowApplication {
         ) {
             return Err("workflow_resume_requires_reconciliation");
         }
+        // Counters are host metadata, not the terminal guest return value.
+        // The existing reconciliation gate above remains the only admission.
+        let mut generations = generation_metadata::current(&job)?;
+        for key in &dropped {
+            if snapshot["dispatch"][key].is_object() {
+                generation_metadata::increment(&mut generations, key)?;
+            }
+        }
         if self.host.is_none()
             && dropped
                 .iter()
@@ -169,16 +177,12 @@ impl WorkflowApplication {
                 next["journal"] = json!(kept);
                 next["pending"] = json!([]);
                 next["resume_intent"] = json!(true);
-                for key in &dropped {
-                    if snapshot["dispatch"][key].is_object() {
-                        let generation = next["generations"][key].as_u64().unwrap_or(0) + 1;
-                        next["generations"][key] = json!(generation);
-                    }
-                }
+                generation_metadata::preserve(&mut next, &generations);
                 if let Some(dispatch) = next["dispatch"].as_object_mut() {
                     dispatch.retain(|key, _| !dropped.contains(key));
                 }
                 let metadata = job.metadata.get_or_insert_with(|| json!({}));
+                generation_metadata::preserve(metadata, &generations);
                 if let Some(resolution) = resolution {
                     metadata["journal"] = json!(kept);
                     metadata["external_reconciled"] = json!(true);
