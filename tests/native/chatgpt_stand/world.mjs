@@ -97,10 +97,17 @@ function pageMain(initial, sidebar, account, hydrate, newMarkup, rendered) {
   // Like the site's editor: one paragraph per line.
   document.execCommand("defaultParagraphSeparator", false, "p");
   const blank = () => { box.innerHTML = "<p><br></p>"; }; blank();
-  const typed = () => [...box.childNodes].map(n => n.textContent).join("\n").trim();
+  // The site sends what was typed as markdown: marks are escaped and an address is written twice. Only a text it took as
+  // pasted literally (its own `span[data-prompt-literal-paste]`) is sent as it is. Measured on pro100 25.12.
+  let taken = "";
+  const literal = "span[data-prompt-literal-paste]";
+  const markdown = t => t.replace(/[\\*_`#<|~](?!\w)|[*_`#<|~]{2,}|^([-#]|\d+\.)(?= )|`|<|\|/gm, m => [...m].map(c => "\\" + c).join(""))
+    .replace(/https?:\/\/[^\s\\]+/g, u => `[${u}](${u})`);
+  const typed = () => box.querySelector(literal) ? taken.trim() : markdown([...box.childNodes].map(n => n.textContent).join("\n").trim());
   const controls = () => { send.disabled = !box.innerText.trim(); };
   // The site's editor redraws whatever the browser inserted as its own paragraphs.
   const normalize = () => {
+    if (box.querySelector(literal)) return;
     const nodes = [...box.childNodes]; const plain = n => n.tagName === "P" && [...n.childNodes].every(c => c.nodeType === 3 || c.tagName === "BR" && n.childNodes.length === 1);
     if (nodes.length && nodes.every(plain)) return;
     const lines = [[]]; const walk = n => { if (n.nodeType === 3) lines.at(-1).push(n.data); else if (n.tagName === "BR") lines.push([]); else { const block = n.tagName !== "SPAN"; if (block && lines.at(-1).length) lines.push([]); [...n.childNodes].forEach(walk); } };
@@ -108,7 +115,16 @@ function pageMain(initial, sidebar, account, hydrate, newMarkup, rendered) {
     box.replaceChildren(...lines.map(l => { const p = document.createElement("p"); const t = l.join(""); t ? p.append(t) : p.append(document.createElement("br")); return p; }));
     const sel = getSelection(); sel.selectAllChildren(box.lastChild); sel.collapseToEnd();
   };
-  const wire = el => { el.addEventListener("input", normalize, { capture: true }); el.oninput = controls; };
+  // What is pasted the site takes itself, as literal text in one paragraph, its lines divided by breaks and with no input
+  // event; a paste of 5,000 characters or more it turns into a file. Measured on pro100 25.12.
+  const pasted = event => {
+    event.preventDefault(); const text = event.clipboardData.getData("text/plain"); if (text.length >= 5000) return;
+    const p = document.createElement("p"); const whole = (box.querySelector(literal) ? taken : "") + text; taken = whole;
+    whole.split("\n").forEach((line, i) => { if (i) p.append(document.createElement("br")); if (!line) return; const span = document.createElement("span"); span.setAttribute("data-prompt-literal-paste", ""); span.append(line); p.append(span); });
+    if (whole.endsWith("\n")) { const last = document.createElement("br"); last.className = "ProseMirror-trailingBreak"; p.append(last); }
+    box.replaceChildren(p); const sel = getSelection(); sel.selectAllChildren(p); sel.collapseToEnd(); controls();
+  };
+  const wire = el => { el.addEventListener("input", normalize, { capture: true }); el.addEventListener("paste", pasted); el.oninput = controls; };
   wire(box); controls();
   // The model picker is part of the page. With the flag `hydrate` (ms) the page is still loading from the first thing the
   // runner asks it (`window.__hydrate()`, called by the bridge): until then the page draws its message box again at the first
@@ -174,7 +190,7 @@ async function serve(q, s) {
     const id = body.conversation_id ?? randomUUID(); sends++;
     if (!chats.has(id)) chats.set(id, []);
     const answer = { id: randomUUID(), text: reply(text) };
-    log("send", { chat: id, message: m.id, answer: answer.id, text: text.slice(0, 90), reply: answer.text.slice(0, 90) });
+    log("send", { chat: id, message: m.id, answer: answer.id, text: text.slice(0, 600), reply: answer.text.slice(0, 90) });
     chats.get(id).push({ id: m.id, role: "user", text, time: Date.now() / 1000 });
     if (flag("lost-reply")) {
       chats.get(id).push({ id: answer.id, role: "assistant", text: answer.text, time: Date.now() / 1000 });

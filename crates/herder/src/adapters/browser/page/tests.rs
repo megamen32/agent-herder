@@ -19,6 +19,7 @@ struct FakeMcp {
     false_click: bool,
     drop_upload: bool,
     guard_unknown: bool,
+    no_literal: bool,
     lease_lost_once: AtomicBool,
 }
 
@@ -61,6 +62,9 @@ impl BrowserMcp for FakeMcp {
                             expression.contains("__herderCdpInsertTextTicket")
                         }) =>
             {
+                if self.no_literal && args["params"]["expression"].as_str().is_some_and(|e| e.contains("ClipboardEvent")) {
+                    return Ok(json!({"result": {"value": false}}));
+                }
                 Ok(
                     json!({"result": {"value": if self.guard_unknown { json!("unknown") } else { json!(true) }}}),
                 )
@@ -261,8 +265,9 @@ async fn bezbrowser_upload_guard_blocks_text_when_submit_is_unknown() {
 }
 
 #[tokio::test]
-async fn bezbrowser_fill_uses_focused_cdp_input_without_lease_session() {
-    let fake = Arc::new(FakeMcp::default());
+async fn bezbrowser_fill_types_literal_text_and_falls_back_to_cdp_input() {
+  for no_literal in [false, true] {
+    let fake = Arc::new(FakeMcp { no_literal, ..FakeMcp::default() });
     let mut page = PageConnection::claim_bezbrowser(
         fake.clone(),
         "browser".into(),
@@ -282,11 +287,12 @@ async fn bezbrowser_fill_uses_focused_cdp_input_without_lease_session() {
     .unwrap();
 
     let calls = fake.calls.lock().unwrap();
-    assert!(calls.iter().any(|(tool, args)| {
+    let by_cdp = calls.iter().any(|(tool, args)| {
         tool == "browser_cdp"
             && args["method"] == "Input.insertText"
             && args["params"]["text"] == "PONG"
-    }));
+    });
+    assert_eq!(by_cdp, no_literal);
     assert!(calls.iter().any(|(tool, args)| {
         tool == "browser_cdp"
             && args["method"] == "Runtime.evaluate"
@@ -294,6 +300,7 @@ async fn bezbrowser_fill_uses_focused_cdp_input_without_lease_session() {
                 .as_str()
                 .is_some_and(|expression| expression.contains("__herderCdpInsertTextTicket"))
     }));
+  }
 }
 
 #[tokio::test]

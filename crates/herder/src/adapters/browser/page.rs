@@ -60,6 +60,7 @@ mod mcp; mod network;
 pub(in crate::adapters::browser) use network::{named_events, ring_events};
 mod read;
 pub(crate) mod settled;
+mod literal;
 mod site;
 mod state;
 mod transport;
