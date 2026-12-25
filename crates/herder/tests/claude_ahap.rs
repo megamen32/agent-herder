@@ -130,3 +130,57 @@ fn shipped_runner_serves_claude_with_several_accounts() {
     child.kill().ok();
     child.wait().unwrap();
 }
+
+/// Live 25.12 23:18: reads of claude.ai chats waited 10 to 40 seconds behind one long one, because herder sends
+/// a runner one call at a time unless it says that it answers reads together.
+#[test]
+fn web_reads_run_together_and_none_is_refused_for_the_others() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    // The login has expired, so a web read stays open until this program renews it.
+    fs::write(root.join(".credentials.json"), json!({"claudeAiOauth":{"accessToken":"","expiresAt":1}}).to_string()).unwrap();
+    let cli = root.join("cli");
+    let go = root.join("go");
+    fs::write(&cli, format!("#!/bin/sh\n[ \"$1\" = mcp ] || exit 0\nuntil [ -e '{}' ]; do sleep 0.02; done\n", go.display())).unwrap();
+    fs::set_permissions(&cli, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_herder_native_stdio"))
+        .args(["--harness", "claude", "--node", "node", "--instance", "claude-web"])
+        .env("HOME", root)
+        .env("ENABLE_CLAUDE_SDK", "false")
+        .env("CLAUDE_CONFIG_DIR", root)
+        .env("CLAUDE_BIN", &cli)
+        .env("HERDER_CLAUDE_WEB_CONFIG_DIRS", root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut ask = |id: usize, method: &str, params: Value| {
+        writeln!(input, "{}", json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})).unwrap();
+    };
+    let mut answer = || {
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        serde_json::from_str::<Value>(&line).unwrap()
+    };
+    ask(1, "initialize", json!({"harness":"claude","ahapVersion":"0.1"}));
+    assert_eq!(answer()["result"]["capabilities"]["concurrentReads"], true);
+    ask(2, "init", json!({}));
+    answer();
+    let web = 10..30;
+    for id in web.clone() {
+        ask(id, "getSession", json!({"id": format!("session_{id}")}));
+    }
+    // A local read answers while all of them are still open: none was refused.
+    ask(99, "getSession", json!({"id":"local"}));
+    assert_eq!(answer()["id"], 99);
+    fs::write(&go, "").unwrap();
+    let mut answered: Vec<_> = web.clone().map(|_| answer()).collect();
+    answered.sort_by_key(|answer| answer["id"].as_u64());
+    for (id, answer) in web.zip(&answered) {
+        assert_eq!((&answer["id"], &answer["error"]["message"]), (&json!(id), &json!("Claude Web unavailable or result unknown")));
+    }
+    drop(input);
+    assert!(child.wait().unwrap().success());
+}
