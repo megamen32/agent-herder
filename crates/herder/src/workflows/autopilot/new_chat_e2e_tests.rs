@@ -21,7 +21,7 @@ fn new_chat_verdict() -> String {
 }
 
 /// The recorded run at the moment its leader has answered `verdict`. `moves` is how often the task has already moved.
-fn reviewed(directory: &std::path::Path, owner: &Arc<Owner>, claude: &Arc<Claude>, verdict: &str, moves: u32) -> (WorkflowApplication, ConversationSnapshot) {
+pub(super) fn reviewed(directory: &std::path::Path, owner: &Arc<Owner>, claude: &Arc<Claude>, verdict: &str, moves: u32) -> (WorkflowApplication, ConversationSnapshot) {
     let app = application_owing(directory, owner, None, claude);
     let store = edge::WorkflowEdge { application: &app, selected: tick_edge::selected(&app.workflows).unwrap(), profile: "maha", chat: CHAT };
     let (mut chat, token): (ChatRecord, _) = store.load("maha", CHAT).unwrap();
@@ -45,7 +45,7 @@ fn reviewed(directory: &std::path::Path, owner: &Arc<Owner>, claude: &Arc<Claude
     (app, ConversationSnapshot { messages, omitted: Some(false), contiguous_tail_start: None })
 }
 
-fn minutes(app: &WorkflowApplication, page: &ConversationSnapshot, count: u64) -> Vec<String> {
+pub(super) fn minutes(app: &WorkflowApplication, page: &ConversationSnapshot, count: u64) -> Vec<String> {
     let definition = tick_edge::selected(&app.workflows).unwrap();
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     (1..=count)
