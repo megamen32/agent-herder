@@ -15,6 +15,9 @@ fn fixture(body: &str, timeout: Duration) -> (Fixture, AhapClient) {
     fixture_mode(body, timeout, false)
 }
 fn fixture_mode(body: &str, timeout: Duration, lazy: bool) -> (Fixture, AhapClient) {
+    fixture_harness(body, timeout, lazy, "opencode")
+}
+fn fixture_harness(body: &str, timeout: Duration, lazy: bool, harness: &str) -> (Fixture, AhapClient) {
     let dir = std::env::temp_dir().join(format!(
         "herder-ahap-{}-{}",
         std::process::id(),
@@ -29,7 +32,7 @@ fn fixture_mode(body: &str, timeout: Duration, lazy: bool) -> (Fixture, AhapClie
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
     let config = AhapConfig {
         instance_id: "node-a/profile-a".into(),
-        harness: "opencode".into(),
+        harness: harness.into(),
         executable: fs::canonicalize("/usr/bin/python3").unwrap(),
         args: vec![executable.to_string_lossy().into_owned()],
         cwd: dir.clone(),
@@ -494,3 +497,6 @@ fn reads_that_start_together_all_reach_the_runner() {
     });
     assert!(failures.is_empty(), "{} of 400 reads refused, first: {:?}", failures.len(), failures.first());
 }
+
+#[path = "ahap/tests/create_queue.rs"]
+mod create_queue;

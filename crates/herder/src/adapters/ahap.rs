@@ -1,6 +1,7 @@
 //! Instance-bound AHAP v0.1 JSON-RPC over stdio.
 //! Mutations are never retried: a write, timeout or disconnect can leave an
 //! unknown outcome. Transport errors are not evidence of native non-admission.
+mod call_budget;
 mod env;
 mod read_failure;
 mod shutdown;
@@ -87,7 +88,7 @@ pub struct AhapClient {
     methods: HashSet<String>,
     capabilities: Value,
     // The mutex protects a short checkout, never the subprocess RPC itself.
-    // Waiters sleep on the condition variable within their own call deadline.
+    // Waiters sleep within their own bounded queue deadline.
     state: Mutex<Option<State>>,
     available: Condvar,
     timeout: Duration,
@@ -506,13 +507,16 @@ impl AhapClient {
             let side = self.side.lock().map_err(|_| AhapError::Unavailable)?.clone();
             return side.read(method, params, self.timeout);
         }
-        let deadline = Instant::now() + self.timeout;
-        let mut lease = self.checkout(deadline).map_err(|e| match e {
+        let started = Instant::now();
+        let budget = call_budget::CallBudget::for_method(&self.harness, method, self.timeout);
+        let mut lease = self.checkout(started + budget.queue_timeout()).map_err(|e| match e {
             AhapError::BeforeSend if safe_read(method) => {
                 AhapError::Read(ReadFailure::QueueTimeout)
             }
             e => e,
         })?;
+        let checked_out = Instant::now();
+        let deadline = checked_out + budget.preflight_timeout(checked_out.saturating_duration_since(started));
         let s = lease.state.as_mut().expect("checked out AHAP state");
         if !s.usable {
             if !should_restart(s.transport_closed, s.timeout_reaped, method) {
@@ -560,7 +564,7 @@ impl AhapClient {
             s,
             method,
             params,
-            deadline.saturating_duration_since(Instant::now()),
+            budget.rpc_timeout(deadline.saturating_duration_since(Instant::now())),
             &self.harness,
         )
     }
