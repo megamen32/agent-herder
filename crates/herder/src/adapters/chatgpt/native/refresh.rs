@@ -52,7 +52,7 @@ impl ChatGptReader {
     /// A refused baseline, retried as `retry_kind` says; the first error stands when nothing helps.
     pub(super) async fn baseline_retried(&mut self, conversation_id: Option<&str>, args: Value, first: ChatGptReadError) -> Result<Value, ChatGptReadError> {
         let retry = retry_kind(conversation_id, &first);
-        if retry != Retry::No && let Some(chat) = conversation_id && self.press_open_again(chat, "send").await
+        if let Some(chat) = conversation_id && super::super::open_again::may_be_unopened(&first) && self.press_open_again(chat, "send").await
             && let Some(value) = self.baseline_after_press(&args).await {
             return Ok(value);
         }

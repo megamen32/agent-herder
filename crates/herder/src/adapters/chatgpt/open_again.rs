@@ -1,7 +1,8 @@
 //! A page that could not open its chat ("We couldn't open this chat"): the site refused its request, and the page never
 //! asks again by itself. Live 25.12.2026 23:25 such a page of a working chat had no editor and no messages for 23
 //! minutes: every send was refused, and every read of the sweep failed. Its button "Try again" loaded the chat in 3 s.
-use super::ChatGptReader;
+use super::{ChatGptReadError, ChatGptReader};
+use crate::adapters::browser::Refusal;
 use serde_json::{Value, json};
 use std::{collections::HashMap, sync::Mutex};
 
@@ -38,6 +39,11 @@ fn could_not_open(seen: &Value, chat: &str) -> bool {
 const FIRST_MS: u64 = 60_000;
 const MAX_DOUBLINGS: u32 = 5;
 
+/// Pure: whether a refused read or baseline may come from a page that could not open its chat: it has no data or no editor.
+pub(super) fn may_be_unopened(error: &ChatGptReadError) -> bool {
+    matches!(error, ChatGptReadError::InvalidResponse | ChatGptReadError::ComposerPreflight(Refusal::Editor))
+}
+
 /// Pure: whether the sweep presses again after `presses` in a row, the last one at `last_ms`.
 fn press_due(presses: u32, last_ms: u64, now_ms: u64) -> bool {
     presses == 0 || now_ms.saturating_sub(last_ms) >= FIRST_MS << (presses - 1).min(MAX_DOUBLINGS)
@@ -70,6 +76,21 @@ impl ChatGptReader {
     /// The chat was read: its row of presses is over.
     pub(super) fn opened(chat: &str) {
         pressed(|map| map.remove(chat));
+    }
+}
+
+#[test]
+fn table_only_a_page_without_data_or_editor_may_be_one_that_could_not_open_its_chat() {
+    for (error, expected) in [
+        (ChatGptReadError::InvalidResponse, true),
+        (ChatGptReadError::ComposerPreflight(Refusal::Editor), true),
+        (ChatGptReadError::ComposerPreflight(Refusal::Draft), false),
+        (ChatGptReadError::AccountMismatch, false),
+        (ChatGptReadError::WrongOrigin, false),
+        (ChatGptReadError::ProviderStatus(429), false),
+        (ChatGptReadError::RateLimited(1_000), false),
+    ] {
+        assert_eq!(may_be_unopened(&error), expected, "{error:?}");
     }
 }
 

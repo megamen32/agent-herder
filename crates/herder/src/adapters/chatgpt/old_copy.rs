@@ -52,7 +52,7 @@ impl ChatGptReader {
             Ok(read) => read,
             Err(error) => {
                 // The next sweep reads what the page loads now.
-                if error == ChatGptReadError::InvalidResponse { self.sweep_open_again(chat).await; }
+                if super::open_again::may_be_unopened(&error) { self.sweep_open_again(chat).await; }
                 return Err(error);
             }
         };
