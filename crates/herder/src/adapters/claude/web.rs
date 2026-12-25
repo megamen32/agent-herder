@@ -1,4 +1,5 @@
 use super::native::{message, transcript};
+use super::times::{said_at, time_coverage, timed};
 use crate::{
     adapters::ahap_dispatch::{Call, Fault},
     application::claude_web_parent::valid_session,
@@ -185,30 +186,6 @@ impl Web {
             "getRawTranscript" => Ok(web_raw(id, &self.recent(id, usize::MAX, 20).await?.0)),
             _ => Ok(Value::Null),
         }
-    }
-}
-
-/// Pure: when an event happened, by its own word or else by the server's.
-fn said_at(event: &Value) -> Option<String> {
-    [&event["payload"]["timestamp"], &event["created_at"]].into_iter().find_map(Value::as_str).map(str::to_owned)
-}
-
-fn timed(mut message: Value, time: Option<String>) -> Value {
-    if let Some(time) = time {
-        message["timestamp"] = json!(time);
-    }
-    message
-}
-
-/// Pure: a transcript whose every message has its time says so.
-fn time_coverage(messages: &[Value]) -> &'static str {
-    let timed = messages.iter().filter(|message| message["timestamp"].is_string()).count();
-    if timed == 0 {
-        "none"
-    } else if timed < messages.len() {
-        "partial"
-    } else {
-        "native"
     }
 }
 

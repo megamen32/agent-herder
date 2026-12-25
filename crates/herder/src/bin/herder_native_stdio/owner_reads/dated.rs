@@ -273,6 +273,21 @@ mod tests {
     }
 
     #[test]
+    fn table_only_the_listed_dates_put_a_session_elsewhere() {
+        let day = Window { from_ms: 1_797_120_000_000, to_ms: 1_797_206_400_000 }; // 2026-12-13, UTC
+        for (row, expected) in [
+            (json!({"lastActivity":"2026-12-12T20:00:00Z"}), true),
+            (json!({"lastActivity":"2026-12-20T20:00:00Z","meta":{"createdAt":"2026-12-14T00:00:00Z"}}), true),
+            (json!({"lastActivity":"2026-12-20T20:00:00Z","meta":{"createdAt":"2026-12-10T00:00:00Z"}}), false),
+            (json!({"meta":{"createdAt":null}}), false),
+        ] {
+            let listed = BTreeMap::from([("id".to_owned(), row)]);
+            assert_eq!(elsewhere(Some(&listed), day).contains("id"), expected, "{listed:?}");
+        }
+        assert!(elsewhere(None, day).is_empty());
+    }
+
+    #[test]
     fn table_an_answer_by_meaning_is_counted_with_the_words() {
         let words = json!({"results":[{"session_id":"a"}],"total_hits":5,"has_more":true,"continue_from":"later","complete":true,"coverage":"complete"});
         let found = json!({"semantic":"available","results":[{"session_id":"a"},{"session_id":"b"}]});
