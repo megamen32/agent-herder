@@ -1,4 +1,5 @@
 use super::native::{message, transcript};
+use super::times::{said_at, time_coverage, timed};
 use crate::{
     adapters::ahap_dispatch::{Call, Fault},
     application::claude_web_parent::valid_session,
@@ -23,7 +24,7 @@ pub(super) fn session(row: &Value, now: &str) -> Option<Value> {
         "needsPermission":false,"cwd":row["session_context"]["cwd"].as_str().unwrap_or_default(),
         "title":row["title"].as_str().filter(|s| !s.is_empty()).unwrap_or("Untitled session"),
         "lastActivity":row["updated_at"].as_str().or(row["created_at"].as_str()).unwrap_or(now),
-        "meta":{"claudeWeb":true,"origin":row["origin"],"parentSessionId":row["parent_session_id"]}});
+        "meta":{"claudeWeb":true,"createdAt":row["created_at"],"origin":row["origin"],"parentSessionId":row["parent_session_id"]}});
     if row["configured_model"].is_string() {
         value["model"] = row["configured_model"].clone();
     }
@@ -126,7 +127,8 @@ impl Web {
             let mut page = self.fetch(&path, &query, false).await?;
             for mut event in page["data"].as_array_mut().ok_or(ERROR)?.drain(..) {
                 let at = event["sequence_num"].as_str().and_then(|n| n.parse().ok()).unwrap_or(0);
-                found.extend(message(event["payload"].take(), id, at));
+                let time = said_at(&event);
+                found.extend(message(event["payload"].take(), id, at).map(|said| timed(said, time)));
             }
             cursor = match &page["next_cursor"] {
                 Value::String(next) if !next.is_empty() => Some(next.clone()),
@@ -205,7 +207,7 @@ pub(super) fn web_raw(id: &str, messages: &[Value]) -> Value {
         })
         .collect();
     lines.reverse();
-    json!({"bytes_base64":STANDARD.encode(lines.join("\n")),"complete":false,"timestampCoverage":"none",
+    json!({"bytes_base64":STANDARD.encode(lines.join("\n")),"complete":false,"timestampCoverage":time_coverage(messages),
         "limitations":["Messages only: tool calls, tool results and reasoning are not included."],
         "source":{"kind":"native-api","location":id,"format":"jsonl"}})
 }

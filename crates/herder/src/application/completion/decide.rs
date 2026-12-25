@@ -6,7 +6,7 @@ pub(super) fn cloud_callback(record: &Record) -> bool {
 
 pub(super) fn completed_outcome(receipt: Option<&str>) -> &'static str {
     match receipt {
-        Some("cloud_session_not_found") => "failed",
+        Some(code) if crate::application::claude_web_parent::session_refused(code) => "failed",
         _ => "delivered",
     }
 }

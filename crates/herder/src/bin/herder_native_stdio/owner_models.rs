@@ -3,13 +3,17 @@ use herder::{
     adapters::{
         codex::{connection::CodexInstance, read::CodexReader},
         opencode::connection::OpenCodeConnection,
+        zcode::connection::ZcodeInstance,
     },
-    application::models::{self, CatalogCache, ObservedModel},
+    application::models::{self, CatalogCache, CatalogObservation},
     auth::identity::{Caller, ConnectionIdentity},
+    domain::address::{InstanceRef, NodeRef},
     mcp::catalog::{Discover, Request},
 };
 use rmcp::model::CallToolResult;
-use serde_json::{Value, json};
+#[cfg(test)]
+use serde_json::Value;
+use serde_json::json;
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 pub enum Source {
@@ -21,7 +25,7 @@ pub enum Source {
         reader: Arc<tokio::sync::Mutex<Option<CodexReader>>>,
     },
     OpenCode(OpenCodeConnection),
-    Zcode(PathBuf, Option<String>),
+    Zcode(PathBuf, Option<String>, Option<ZcodeInstance>),
     FastAgent(PathBuf),
     Unavailable,
 }
@@ -41,6 +45,7 @@ impl Source {
             p if p.task_index => Self::Zcode(
                 owner.code_home.join(".zcode/cli/config.json"),
                 owner.ahap_env.get("AHAP_ZCODE_CREATE_MODEL").cloned(),
+                native_zcode_profile(owner),
             ),
             p if p.reader == Binding::Yaml => Self::FastAgent(
                 owner
@@ -54,8 +59,13 @@ impl Source {
         }
     }
 
-    async fn read(&self) -> Result<Vec<ObservedModel>, String> {
-        match self {
+    async fn read(&self) -> Result<CatalogObservation, String> {
+        let source = if matches!(self, Self::FastAgent(..)) {
+            "config"
+        } else {
+            "live"
+        };
+        let rows = match self {
             Self::Codex {
                 instance,
                 timeout,
@@ -78,21 +88,8 @@ impl Source {
                 .unwrap_or_else(|| Err("Codex catalog reader is unavailable".to_owned()))
             }
             Self::OpenCode(peer) => models::opencode::read(peer).await.ok_or_else(String::new),
-            Self::Zcode(path, pinned) => {
-                let path = path.clone();
-                let pinned = pinned.clone();
-                let admission = herder::mcp::transport::retain_admission();
-                tokio::task::spawn_blocking(move || {
-                    let _admission = admission;
-                    let config = std::fs::read(path)
-                        .ok()
-                        .and_then(|b| serde_json::from_slice(&b).ok())
-                        .unwrap_or(Value::Null);
-                    models::zcode::configured(&config, pinned.as_deref())
-                })
-                .await
-                .ok()
-                .ok_or_else(String::new)
+            Self::Zcode(path, pinned, instance) => {
+                return zcode_models::read(path, pinned.as_deref(), instance.as_ref()).await;
             }
             Self::FastAgent(path) => {
                 let path = path.clone();
@@ -108,7 +105,12 @@ impl Source {
                 .ok_or_else(String::new)
             }
             Self::Unavailable => Err(String::new()),
-        }
+        }?;
+        Ok(CatalogObservation {
+            rows,
+            source: source.to_owned(),
+            warning: None,
+        })
     }
 }
 
@@ -137,12 +139,7 @@ impl Reader {
                 json!({"code":"owner_profile_mismatch","effect":"none"}),
             ));
         }
-        let source = if matches!(self.0, Source::Zcode(..) | Source::FastAgent(..)) {
-            "config"
-        } else {
-            "live"
-        };
-        let mut value = self.1.observe(&policy.harness, source, self.0.read()).await;
+        let mut value = self.1.observe_dynamic(&policy.harness, self.0.read()).await;
         value["instance_ref"] = json!(instance_ref);
         value["node_ref"] = json!(policy.instance.node.0);
         Some(CallToolResult::structured(value))
@@ -152,3 +149,26 @@ impl Reader {
 #[cfg(test)]
 #[path = "owner_models_tests.rs"]
 mod tests;
+
+#[path = "owner_models_zcode.rs"]
+mod zcode_models;
+
+/// Use the existing official-server transport for the exact owning profile.
+fn native_zcode_profile(owner: &OwnerProfile) -> Option<ZcodeInstance> {
+    (owner
+        .ahap_env
+        .get("AHAP_ZCODE_TRANSPORT")
+        .map(String::as_str)
+        == Some("official-server"))
+    .then(|| {
+        ZcodeInstance::new(
+            InstanceRef {
+                node: NodeRef(owner.node.clone()),
+                instance_id: owner.instance.clone(),
+            },
+            owner.code_home.join(".zcode/server"),
+        )
+        .ok()
+    })
+    .flatten()
+}

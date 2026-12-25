@@ -104,7 +104,8 @@ machine is not answered from this one.
 
 ChatGPT and Claude, and a harness whose store is out of reach, answer from the messages herder has
 read (`source: "herder_index"`). Their coverage is always `partial`; `unread_sessions` counts those of
-which nothing is known. Their pages are never opened.
+which nothing is known. Their pages are never opened. Claude's account list tells when each session
+began and was last active, so sessions of another time are not counted as unread.
 
 Results stand in the order the sessions began to work in the span. `continue_from` says where the list
 was cut, `read_up_to` where reading stopped for lack of time.

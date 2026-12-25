@@ -10,6 +10,10 @@ pub fn list(http: &Client, base: &str, token: &str) -> RequestBuilder {
     http.get(format!("{base}{PATH}/list?targetType=PERSONAL")).bearer_auth(token)
 }
 
+pub fn usage(http: &Client, base: &str, token: &str) -> RequestBuilder {
+    http.get(format!("{base}/api/monitor/usage/quota/limit")).bearer_auth(token)
+}
+
 pub fn claim(http: &Client, base: &str, token: &str, reset: &Reset, id: &str) -> RequestBuilder {
     let mut body = reset.claim.clone();
     body["targetType"] = json!("PERSONAL");

@@ -68,12 +68,22 @@ impl Machine {
                 "        delay = Path(os.environ[\"HOME\"]) / \"delay\"\n        __import__(\"time\").sleep(float(delay.read_text()) if delay.exists() else 0)\n        result = messages\n",
             );
         fs::write(dir.join("adapter.py"), adapter).unwrap();
-        let owner = json!({"kind":"chatgpt","principal":"test-owner","node":name,"instance":format!("chat-{name}"),
-            "code_home":dir,"cwd":dir,"executable":fs::canonicalize("/usr/bin/python3").unwrap(),
-            "ahap_script":dir.join("adapter.py"),"ahap_env":{"AHAP_BROWSER_PAGE_ID":"fixture"}});
-        let profile = json!({"database":db,"gate":gate,"generation":"generation","owner":owner});
-        fs::write(dir.join("owner.json"), profile.to_string()).unwrap();
-        fs::set_permissions(dir.join("owner.json"), fs::Permissions::from_mode(0o600)).unwrap();
+        // Real machines run several instances; the spare one never has a chat.
+        let spare = dir.join("spare");
+        fs::create_dir(&spare).unwrap();
+        fs::write(spare.join("adapter.py"), include_str!("fixtures/adapter.py").replace("result = [session]", "result = []")).unwrap();
+        let (spare_db, spare_gate) = authority(&spare);
+        for (instance, home, db, gate) in [
+            (format!("chat-{name}"), dir, db, gate),
+            (format!("spare-{name}"), spare.as_path(), spare_db, spare_gate),
+        ] {
+            let owner = json!({"kind":"chatgpt","principal":"test-owner","node":name,"instance":instance,
+                "code_home":home,"cwd":home,"executable":fs::canonicalize("/usr/bin/python3").unwrap(),
+                "ahap_script":home.join("adapter.py"),"ahap_env":{"AHAP_BROWSER_PAGE_ID":"fixture"}});
+            let profile = json!({"database":db,"gate":gate,"generation":"generation","owner":owner});
+            fs::write(home.join("owner.json"), profile.to_string()).unwrap();
+            fs::set_permissions(home.join("owner.json"), fs::Permissions::from_mode(0o600)).unwrap();
+        }
         Self { name, root, process: None, url: String::new() }
     }
 
@@ -92,6 +102,8 @@ impl Machine {
             .env("AGENT_HERDER_MESHD_ALLOWED_PEERS", neighbour)
             .args(["--listen", "127.0.0.1:0", "--trusted-owner-profile"])
             .arg(self.path("owner.json"))
+            .arg("--trusted-owner-profile")
+            .arg(self.path("spare/owner.json"))
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
@@ -135,11 +147,17 @@ impl Machine {
     /// Herder lists registered sessions, so the machine's own chat starts with one prompt.
     async fn create_session(&self) {
         let arguments = json!({"instance_ref":format!("chat-{}", self.name),"request_key":"first","prompt":"hello","on_complete":"none"});
-        let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"session_create","arguments":arguments}});
-        let (status, created) = self.post("/mcp", call).await;
-        assert_eq!(status, 200, "{created}");
-        assert_ne!(created["result"]["isError"], true, "{created}");
+        self.tool("session_create", arguments).await;
         self.chats_when(|page| hosts(page).contains(&self.name.to_owned())).await;
+    }
+
+    /// One MCP call of an agent connected to this machine.
+    async fn tool(&self, name: &str, arguments: Value) -> Value {
+        let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}});
+        let (status, reply) = self.post("/mcp", call).await;
+        assert_eq!(status, 200, "{name} {reply}");
+        assert_ne!(reply["result"]["isError"], true, "{name} {reply}");
+        reply["result"]["structuredContent"].clone()
     }
 
     async fn chats_when(&self, ready: impl Fn(&Value) -> bool) -> Value {
@@ -177,8 +195,8 @@ async fn sso() -> String {
     url
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn neighbours_show_read_and_write_each_others_chats() {
+/// Two running machines joined by the stand-in meshd, each with one chat.
+async fn linked_pair() -> (Machine, Machine) {
     let (key_a, key_b) = ("a".repeat(64), "b".repeat(64));
     let (mut a, mut b) = (Machine::new("machine-a"), Machine::new("machine-b"));
     mesh::daemon(&a.path("core.sock"), key_a.clone(), vec![(key_b.clone(), b.path("herder.sock"))]);
@@ -188,6 +206,12 @@ async fn neighbours_show_read_and_write_each_others_chats() {
     b.start(&sso, &key_a);
     a.create_session().await;
     b.create_session().await;
+    (a, b)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn neighbours_show_read_and_write_each_others_chats() {
+    let (a, mut b) = linked_pair().await;
 
     let both = ["machine-a", "machine-b"];
     for (here, there) in [(&a, &b), (&b, &a)] {
@@ -234,5 +258,61 @@ async fn neighbours_show_read_and_write_each_others_chats() {
         assert_eq!(status, 200);
         assert!(started.elapsed() < Duration::from_secs(3), "a dead neighbour must not slow the list");
         assert!(hosts(&page).contains(&"machine-a".to_owned()), "{page}");
+    }
+}
+
+/// The values of one field of the listed rows, sorted.
+fn listed(page: &Value, rows: &str, field: &str) -> Vec<String> {
+    let mut found: Vec<_> = page[rows]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| row.pointer(field)?.as_str().map(str::to_owned))
+        .collect();
+    found.sort();
+    found
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agent_reaches_the_chats_of_the_neighbour_through_mcp() {
+    let (a, mut b) = linked_pair().await;
+    a.chats_when(|page| hosts(page) == ["machine-a", "machine-b"]).await;
+
+    let nodes = a.tool("discover_nodes", json!({})).await;
+    assert_eq!(listed(&nodes, "nodes", "/node_ref"), ["machine-a", "machine-b"], "{nodes}");
+    let instances = a.tool("discover_instances", json!({})).await;
+    assert_eq!(listed(&instances, "instances", "/instance_ref"), ["chat-machine-a", "chat-machine-b", "spare-machine-a", "spare-machine-b"], "{instances}");
+
+    let all = a.tool("session_list", json!({})).await;
+    assert_eq!(listed(&all, "sessions", "/id"), ["machine-a-session", "machine-b-session"], "{all}");
+    let own = a.tool("session_list", json!({"node_ref":"machine-a"})).await;
+    assert_eq!(listed(&own, "sessions", "/id"), ["machine-a-session"], "{own}");
+    let remote = a.tool("session_list", json!({"node_ref":"machine-b","limit":10})).await;
+    assert_eq!(listed(&remote, "sessions", "/id"), ["machine-b-session"], "{remote}");
+    assert_eq!(remote["sessions"][0]["instance_ref"], "chat-machine-b", "{remote}");
+    let session = listed(&remote, "sessions", "/session_ref").remove(0);
+
+    let delivery = json!({"session_ref":session,"message":"hi from an agent","mode":"queue","request_key":"agent-1"});
+    a.tool("deliver_message", delivery).await;
+    let started = Instant::now();
+    loop {
+        let read = a.tool("session_messages", json!({"session_ref":session})).await;
+        if read.to_string().contains("Fixture reply to hi from an agent") {
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(20), "{read}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    b.stop();
+    let started = Instant::now();
+    loop {
+        let page = a.tool("session_list", json!({})).await;
+        assert!(listed(&page, "sessions", "/id").contains(&"machine-a-session".to_owned()), "{page}");
+        if page["complete"] == false {
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(20), "a silent neighbour is not named: {page}");
+        tokio::time::sleep(Duration::from_millis(500)).await;
     }
 }
