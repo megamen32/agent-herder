@@ -20,7 +20,7 @@ const COMPOSER: &str = concat!(
     include_str!("composer.js"),
     "\nreturn useChatGptComposer;\n})()"
 );
-const CANCEL: &str = include_str!("cancel.js");
+static CANCEL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| super::dom_selectors::fill(include_str!("cancel.js")));
 const DOWNLOAD: &str = include_str!("download.js"); const HANDOFF: &str = concat!("(() => {\n", include_str!("handoff.js"), "\nreturn chatGptHandoff;\n})()");
 const ORIGIN: &str = "https://chatgpt.com";
 
@@ -53,7 +53,7 @@ impl ChatGptReader {
     pub(super) async fn native(&mut self, op: &str, mut args: Value) -> Result<Value, ChatGptReadError> {
         let operation = match op {
             "list" | "read" | "activity" | "recovery" => READ,
-            "cancel" => CANCEL,
+            "cancel" => CANCEL.as_str(),
             "foreignDraft" => foreign_draft::OPERATION,
             "download" => DOWNLOAD, "handoff" | "clickHandoff" => HANDOFF, "model" => model::PICKER, "ready" => send_ready::READY,
             _ => COMPOSER,
