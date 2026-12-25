@@ -180,7 +180,7 @@ const WAIT_STATE_LABELS: Record<string, string> = {
 };
 
 export function quotaWaitStateLabel(state: string): string | undefined {
-  return WAIT_STATE_LABELS[state];
+  return Object.hasOwn(WAIT_STATE_LABELS, state) ? WAIT_STATE_LABELS[state] : undefined;
 }
 
 /** Cancels superseded status reads and identifies which response may update the UI. */

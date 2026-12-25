@@ -179,6 +179,7 @@ describe("quota recovery controls API client", () => {
     expect(quotaWaitStateLabel("dispatching")).toBe("Продолжение отправляется");
     expect(quotaWaitStateLabel("accepted")).toBe("Продолжение принято агентом");
     expect(quotaWaitStateLabel("exhausted")).toBe("Запасные модели исчерпаны");
+    expect(quotaWaitStateLabel("constructor")).toBeUndefined();
   });
 
   it("rejects incomplete effective settings rather than defaulting to enabled or disabled", async () => {
