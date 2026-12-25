@@ -177,6 +177,7 @@ reread target state. A JSON-RPC ID is not a deduplication key.
 | `getRawTranscript` | id | {bytes_base64,complete:boolean,source,timestampCoverage,limitations?}? | O | read |
 | `getCodexHistoryPage` | id, limit:number, cursor? | CodexHistoryPage? | O | read |
 | `getSessionMessages` | id, limit?:number, recoverInputId? (Claude) | SessionMessageView[]? | O | read |
+| `listHistory` | options:{ids,fromMs,toMs} | {entries:{id,atMs,role,text}[],read:id[],pending:id[]}: what the sessions said and which tools they called in the span; `pending` ones are ready on a later call | O | read |
 | `getSessionMessagesPage` | id, limit?:number | SessionMessageHistoryPage? | O | read |
 | `getFirstUserMessage` | id | SessionMessageView? | O | read |
 | `getNativeMessageLinkage` | id | {latestUserId?,finalAssistantId?,finalAssistantNativeParentMessageId?}? | O | read |

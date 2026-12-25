@@ -102,10 +102,15 @@ native id. Only the owner of the instance gets such answers, and secrets are rem
 The store is used only if it holds sessions registered for the instance, so a harness on another
 machine is not answered from this one.
 
-ChatGPT and Claude, and a harness whose store is out of reach, answer from the messages herder has
-read (`source: "herder_index"`). Their coverage is always `partial`; `unread_sessions` counts those of
-which nothing is known. Their pages are never opened. Claude's account list tells when each session
-began and was last active, so sessions of another time are not counted as unread.
+Claude's sessions live on claude.ai. The account's list tells when each one began and was last active,
+and only those that could have worked in the span are asked, only for its hours (`listHistory` of the
+adapter), if the span is no longer than three days. What takes longer than the answer may wait goes on
+being read: `limitations` says how many, and the same question half a minute later has them. Past hours
+are kept in memory and not asked for twice.
+
+ChatGPT, and a harness whose store is out of reach, answer from the messages herder has read
+(`source: "herder_index"`). Their coverage is always `partial`; `unread_sessions` counts those of which
+nothing is known. The pages of ChatGPT are never opened.
 
 Results stand in the order the sessions began to work in the span. `continue_from` says where the list
 was cut, `read_up_to` where reading stopped for lack of time.
