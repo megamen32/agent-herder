@@ -84,7 +84,7 @@ async fn one(
 ) -> io::Result<()> {
     let id = &login.id;
     let spending = reconcile::due(journal, id, settings, now).is_some();
-    let looking = reconcile::look_now(journal, id, settings, now);
+    let looking = reconcile::look_now(journal, id, settings, login.look_is_a_turn(), now);
     let reading = plan::read_now(journal.accounts.get(id), spending, now);
     if !reading && !spending && !looking {
         reconcile::first_of_owner(journal, id, owners);
@@ -101,7 +101,7 @@ async fn one(
     if !reconcile::first_of_owner(journal, id, owners) {
         return Ok(());
     }
-    if reconcile::look_now(journal, id, settings, now) {
+    if reconcile::look_now(journal, id, settings, login.look_is_a_turn(), now) {
         let answer = match &access {
             Ok(access) => provider.usage(access, now).await,
             Err(failure) => Err(failure.clone()),

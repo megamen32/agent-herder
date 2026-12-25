@@ -48,8 +48,8 @@ impl Look {
 }
 
 /// Whether the limit that this reset refills is used up. A limit that soon refills
-/// by itself is waited for: spending a reset on it would waste nearly all of it. A short limit is worth a full reset
-/// only on the reset's last day.
+/// by itself is waited for: spending a reset on it would waste nearly all of it.
+/// A short limit is worth a full reset only on the reset's last day.
 pub fn exhausted(window: &str, expires_ms: i64, look: &Look, now: i64) -> bool {
     let Some(usage) = look.usage.as_ref().filter(|_| now - look.at_ms < FRESH) else { return false };
     let hit = |meter: &Option<Meter>, soon: i64| {
@@ -65,11 +65,11 @@ pub fn exhausted(window: &str, expires_ms: i64, look: &Look, now: i64) -> bool {
     }
 }
 
-/// When to look again. A Claude look is a small model turn, so it is rare until
-/// the last day of the reset.
-pub fn look_now(look: &Look, provider: &str, next_expiry_ms: Option<i64>, now: i64) -> bool {
+/// When to look again. A look that costs a model turn is rare until the last day
+/// of the reset.
+pub fn look_now(look: &Look, costs_a_turn: bool, next_expiry_ms: Option<i64>, now: i64) -> bool {
     let Some(expires_ms) = next_expiry_ms.filter(|at| *at > now) else { return false };
-    let every = if provider == "claude" && expires_ms - now > DAY { 2 * HOUR } else { 9 * MINUTE };
+    let every = if costs_a_turn && expires_ms - now > DAY { 2 * HOUR } else { 9 * MINUTE };
     now - look.at_ms >= every
 }
 
@@ -106,12 +106,12 @@ mod tests {
     }
 
     #[test]
-    fn looks_need_a_reset_to_spend_and_are_rarer_for_claude() {
+    fn looks_need_a_reset_to_spend_and_are_rarer_when_they_cost_a_turn() {
         let look = Look { at_ms: NOW - 10 * MINUTE, ..Look::default() };
-        assert!(look_now(&look, "zai", Some(NOW + 9 * DAY), NOW));
-        assert!(!look_now(&look, "claude", Some(NOW + 9 * DAY), NOW));
-        assert!(look_now(&look, "claude", Some(NOW + HOUR), NOW));
-        assert!(!look_now(&look, "zai", None, NOW) && !look_now(&look, "zai", Some(NOW), NOW));
+        assert!(look_now(&look, false, Some(NOW + 9 * DAY), NOW));
+        assert!(!look_now(&look, true, Some(NOW + 9 * DAY), NOW));
+        assert!(look_now(&look, true, Some(NOW + HOUR), NOW));
+        assert!(!look_now(&look, false, None, NOW) && !look_now(&look, false, Some(NOW), NOW));
     }
 
     #[test]

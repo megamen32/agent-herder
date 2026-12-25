@@ -28,7 +28,7 @@ pub fn due(journal: &Journal, id: &str, settings: &Settings, now: i64) -> Option
 }
 
 /// Whether the limits of this account are looked up in this pass.
-pub fn look_now(journal: &Journal, id: &str, settings: &Settings, now: i64) -> bool {
+pub fn look_now(journal: &Journal, id: &str, settings: &Settings, costs_a_turn: bool, now: i64) -> bool {
     let Some(account) = journal.accounts.get(id) else { return false };
     if !settings.spends_exhausted(&account.provider) {
         return false;
@@ -37,7 +37,7 @@ pub fn look_now(journal: &Journal, id: &str, settings: &Settings, now: i64) -> b
         .into_iter()
         .find(|unit| !journal.claims.get(&unit.key).is_some_and(|claim| claim.state.settled()))
         .map(|unit| unit.expires_ms);
-    usage::look_now(&account.look, &account.provider, next, now)
+    usage::look_now(&account.look, costs_a_turn, next, now)
 }
 
 pub fn looked(journal: &mut Journal, id: &str, answer: Result<Usage, Failure>, now: i64) {
@@ -172,7 +172,7 @@ mod tests {
         let full = || Ok(Usage { weekly: Some(Meter { used: 100., resets_at_ms: Some(END) }), session: None });
         read(&mut journal, "a", 2, early);
         assert!(due(&journal, "a", &settings, early).is_none());
-        assert!(look_now(&journal, "a", &settings, early));
+        assert!(look_now(&journal, "a", &settings, false, early));
         looked(&mut journal, "a", full(), early);
         let unit = due(&journal, "a", &settings, early).unwrap();
         assert_eq!(unit.key, "a/r#2");

@@ -45,6 +45,11 @@ impl Login {
         Self { id, provider, label, source: Source::Ready(access) }
     }
 
+    /// Whether looking its limits up costs a model turn.
+    pub fn look_is_a_turn(&self) -> bool {
+        matches!(self.source, Source::ClaudeDir(_) | Source::Ready(Access::Claude { .. }))
+    }
+
     pub async fn open(&self, now: i64) -> Result<Access, Failure> {
         match &self.source {
             Source::Ready(access) => Ok(access.clone()),
