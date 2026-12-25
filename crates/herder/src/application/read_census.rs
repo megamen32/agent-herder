@@ -42,6 +42,8 @@ pub fn record(key: &str, now_ms: u64) -> Option<String> {
 pub enum InternalOrigin {
     CallbackRunning,
     CallbackHistory,
+    WatchdogObserve,
+    WatchdogHistory,
 }
 
 impl InternalOrigin {
@@ -49,6 +51,8 @@ impl InternalOrigin {
         match self {
             Self::CallbackRunning => "callback:running",
             Self::CallbackHistory => "callback:history",
+            Self::WatchdogObserve => "watchdog:observe",
+            Self::WatchdogHistory => "watchdog:history",
         }
     }
 }
@@ -87,14 +91,16 @@ mod tests {
     }
 
     #[test]
-    fn callback_origins_are_static_distinct_and_do_not_merge_public_counts() {
+    fn internal_origins_are_static_distinct_and_do_not_merge_public_counts() {
         let mut census = Census::default();
         census.note(InternalOrigin::CallbackRunning.key(), 60_001);
         census.note(InternalOrigin::CallbackHistory.key(), 60_002);
         census.note(InternalOrigin::CallbackHistory.key(), 60_003);
         census.note(&key("codex", "synthetic", "messages"), 60_004);
+        census.note(InternalOrigin::WatchdogObserve.key(), 60_005);
+        census.note(InternalOrigin::WatchdogHistory.key(), 60_006);
         assert_eq!(census.note("next", 120_000).unwrap(),
-            "reads: 4 session reads in a minute from 3 callers: callback:history=2 callback:running=1 codex:syntheti:messages=1");
+            "reads: 6 session reads in a minute from 5 callers: callback:history=2 callback:running=1 codex:syntheti:messages=1 watchdog:history=1 watchdog:observe=1");
     }
 
     #[test]
