@@ -82,13 +82,13 @@ fn recovered_delivery_reason_rejects_legacy_prompt_echoes() {
     assert_eq!(recovered_delivery_reason(&json!({"reason":"browser_before_send"})).as_deref(), Some("browser_before_send"));
 }
 
-/// Longest caller-facing refusal text, and how much of an adapter's text is looked at to make it.
-const REASON_MAX: usize = 200;
+/// How much of an adapter's refusal text is looked at to make the caller-facing one.
 const REASON_READ_MAX: usize = 2_000;
 /// Fewest characters at the end of a reason that count as the start of a message the adapter cut off.
 const CUT_ECHO_MIN: usize = 12;
 
-/// Bound caller-facing refusal text after removing any echoed prompt.
+/// The caller-facing text of a refusal: one short line without the echoed prompt, credentials, URL queries and
+/// local paths. An adapter's text is not trusted: that it proves nothing was sent does not make its wording safe.
 pub(crate) fn delivery_refusal_reason(reason: &str, message: &str) -> Option<String> {
     if let Some(code) = safe_refusal_reason(reason) {
         return Some(code.to_owned());
@@ -97,8 +97,9 @@ pub(crate) fn delivery_refusal_reason(reason: &str, message: &str) -> Option<Str
         .chars()
         .map(|c| if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') { ' ' } else { c })
         .collect();
-    let bounded: String = shown.trim().chars().take(REASON_MAX).collect();
-    (!bounded.is_empty()).then_some(bounded)
+    let shown = crate::application::scoped_stop::session_autopilot::judge::redact(&shown);
+    let shown = crate::workflows::autopilot::failure_text::sanitize(&shown);
+    (!shown.is_empty()).then_some(shown)
 }
 
 /// `reason` with every echo of `message` replaced. Spaces and control characters are not compared, because an
@@ -139,7 +140,7 @@ fn without_echo(reason: &str, message: &str) -> String {
 fn delivery_refusal_reason_is_bounded_and_redacted() {
     assert_eq!(delivery_refusal_reason("browser_before_send", "prompt").as_deref(), Some("browser_before_send"));
     assert_eq!(delivery_refusal_reason("bad\nprivate prompt", "private prompt").as_deref(), Some("bad [redacted]"));
-    assert_eq!(delivery_refusal_reason(&"я".repeat(201), "prompt").unwrap().chars().count(), 200);
+    assert_eq!(delivery_refusal_reason(&"я".repeat(201), "prompt").unwrap().chars().count(), 161);
     assert_eq!(delivery_refusal_reason(" ", "prompt"), None);
     // The AHAP client drops control characters from a reason and cuts it before it gets here.
     let long = "line one\nline two\tand more words ".repeat(40);
@@ -150,9 +151,14 @@ fn delivery_refusal_reason_is_bounded_and_redacted() {
         (echoed.as_str(), long.as_str(), "model refused: [redacted]"),
         ("a queue is full", "a queue is a list of waiting jobs", "a queue is full"),
         ("no text", " \n", "no text"),
+        ("credential=fixture-secret; cwd=/home/fixture/private", "hello", "credential=<redacted> <path>"),
+        ("login failed for sk-fixture1234567890 at https://u:p@host/x?token=abc", "hello", "login failed for [REDACTED] at https://host/x"),
+        ("model glm-9 is not available", "hello", "model glm-9 is not available"),
     ];
     for (reason, message, expected) in cases {
-        assert_eq!(delivery_refusal_reason(reason, message).as_deref(), Some(expected), "{message:?}");
+        let shown = delivery_refusal_reason(reason, message);
+        assert_eq!(shown.as_deref(), Some(expected), "{message:?}");
+        assert_eq!(delivery_refusal_reason(expected, ""), shown, "a stored reason is read back unchanged");
     }
 }
 

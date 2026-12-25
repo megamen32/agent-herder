@@ -119,7 +119,7 @@ fn is_secret_pair_key(key: &str) -> bool {
 
 fn is_secret_key(text: &str) -> bool {
     let lowered = text.to_ascii_lowercase();
-    ["token", "secret", "password", "passwd", "authorization", "cookie", "bearer", "api_key", "apikey"]
+    ["token", "secret", "password", "passwd", "authorization", "cookie", "bearer", "api_key", "apikey", "credential"]
         .iter()
         .any(|word| lowered.contains(word))
 }

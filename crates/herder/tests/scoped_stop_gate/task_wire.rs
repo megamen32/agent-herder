@@ -311,7 +311,7 @@ async fn scoped_delivery_application_wire_dedup_tasks_and_readback() {
             self.calls.fetch_add(1, Ordering::SeqCst);
             match self.outcome {
                 "not_sent" => Err(SubmitError::DefinitelyNotSent {
-                    reason: "fixture hidden\nmessage".into(),
+                    reason: "fixture hidden\nmessage token=fixture-secret /home/fixture/private".into(),
                 }),
                 "unknown" => Err(SubmitError::OutcomeUnknown {
                     receipt: None,
@@ -425,7 +425,7 @@ async fn scoped_delivery_application_wire_dedup_tasks_and_readback() {
         match outcome {
             "not_sent" => {
                 assert_eq!(ordinary["code"], "adapter_refused");
-                assert_eq!(ordinary["reason"], "fixture hidden [redacted]");
+                assert_eq!(ordinary["reason"], "fixture hidden [redacted] [REDACTED] <path>");
             },
             "unknown" => assert_eq!(ordinary["effect"], "unknown"),
             _ => assert_eq!(ordinary["outcome"], "confirmed"),
@@ -444,7 +444,7 @@ async fn scoped_delivery_application_wire_dedup_tasks_and_readback() {
         match outcome {
             "not_sent" => {
                 assert_eq!(data["code"], "adapter_refused");
-                assert_eq!(data["reason"], "fixture hidden [redacted]");
+                assert_eq!(data["reason"], "fixture hidden [redacted] [REDACTED] <path>");
             },
             "unknown" => assert_eq!(data["effect"], "unknown"),
             _ => assert_eq!(data["outcome"], "confirmed"),
