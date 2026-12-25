@@ -87,7 +87,8 @@ function installDot(initial, draft, mountMs, ackMs, tbo, room, twin) {
     const words = document.createElement("div"), post = document.createElement("button");
     dialog.setAttribute("role", "dialog");
     dialog.setAttribute("aria-label", task.title);
-    close.setAttribute("aria-label", "Close replies");
+    // English on pro100, Russian on maha (live, 25.12.2026); the button stands outside the dialog.
+    close.setAttribute("aria-label", task.id === twin.id ? "Close replies" : "Закрыть ветку ответов");
     Object.assign(words, { contentEditable: "true", style: "min-height:20px" });
     words.setAttribute("role", "textbox");
     words.setAttribute("aria-label", "Message");
@@ -117,7 +118,7 @@ function installDot(initial, draft, mountMs, ackMs, tbo, room, twin) {
     if (!open) return;
     openTask(twin);
     const { data } = await (await fetch("/backend-api/tbo/" + tbo + "/activity/topics?limit=25&include_attachments=true")).json();
-    panel.replaceChildren(...data.map(task => {
+    const drawnRow = task => {
       const row = document.createElement("button");
       row.type = "button";
       row.textContent = task.title;
@@ -125,7 +126,13 @@ function installDot(initial, draft, mountMs, ackMs, tbo, room, twin) {
       row.dataset.activityTopicId = task.id;
       row.onclick = () => openTask(task);
       return row;
-    }));
+    };
+    // The panel shows the first tasks; the others only after its "show more" (33 of 50 on maha).
+    const more = document.createElement("button");
+    more.type = "button";
+    more.textContent = "Показать ещё";
+    more.onclick = () => more.replaceWith(...data.slice(1).map(drawnRow));
+    panel.replaceChildren(drawnRow(data[0]), more);
   };
 }
 

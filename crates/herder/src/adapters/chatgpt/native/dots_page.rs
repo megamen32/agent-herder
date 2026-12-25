@@ -42,8 +42,10 @@ async function chatGptDots(request, {get, fail, sameAccount, visible}) {
   // A task of the Dot opens beside the room as a dialog with a transcript and a composer of its own: every operation
   // looks either at the room or, with request.task, only at the opened task.
   const labelled = (...labels) => Array.from(document.querySelectorAll('button[aria-label]')).filter(button => labels.includes(button.getAttribute('aria-label')));
-  const closer = () => labelled('Close replies', 'Закрыть ответы')[0];
-  const opened = () => closer() && Array.from(document.querySelectorAll('[role="dialog"][aria-label]'))
+  const closer = () => labelled('Close replies', 'Закрыть ветку ответов', 'Закрыть ответы')[0];
+  // Told by what it holds, not by the name of its close button: that differs between languages, and a task that is not
+  // seen open would take a message meant for the room.
+  const opened = () => Array.from(document.querySelectorAll('[role="dialog"][aria-label]'))
     .find(dialog => dialog.querySelector('article.message-row, [contenteditable="true"][role="textbox"]'));
   const wanted = element => { const task = opened(); return request.task ? !!task?.contains(element) : !task?.contains(element); };
   // One operation ends well before the 20 s its caller waits for it (what it opened is closed after that).
@@ -55,7 +57,7 @@ async function chatGptDots(request, {get, fail, sameAccount, visible}) {
     }
     return test();
   };
-  const closeTask = async () => { closer()?.click(); return !!await until(() => !closer(), 3000); };
+  const closeTask = async () => { closer()?.click(); return !!await until(() => !closer() && !opened(), 3000); };
   const rows = () => Array.from(document.querySelectorAll('article.message-row[data-message-id]')).filter(wanted).map(row => ({
     id: row.getAttribute('data-message-id'), own: row.classList.contains('self'),
     // The body also holds a screen-reader sender heading ("You"); the words are in .message-text.
@@ -70,6 +72,12 @@ async function chatGptDots(request, {get, fail, sameAccount, visible}) {
     const summary = () => labelled('Summary', 'Сводка').find(button => button.hasAttribute('aria-expanded'));
     const shown = () => summary()?.getAttribute('aria-expanded') === 'true';
     if (!await until(summary, 10000)) return {tasks: null, reason: 'no_summary'};
+    const moreTasks = row => {
+      let panel = row?.parentElement;
+      const found = () => Array.from(panel.querySelectorAll('button:not([aria-label])')).find(button => ['Показать ещё', 'Show more'].includes(button.innerText.trim()));
+      while (panel && panel !== document.body && !found()) panel = panel.parentElement;
+      return panel ? found() : null;
+    };
     const list = '/backend-api/tbo/' + request.tbo + '/activity/topics', tasks = new Map(), transcripts = new Map();
     let pending = 0, listed = false, watching = true, refused = null;
     const take = (path, body) => {
@@ -99,15 +107,24 @@ async function chatGptDots(request, {get, fail, sameAccount, visible}) {
       return answer;
     };
     window.fetch = observed;
-    const wasShown = shown(), wasOpen = !!closer();
+    const wasShown = shown(), wasOpen = !!opened();
     let task = null;
     try {
       if (wasShown) { summary().click(); await until(() => !shown(), 2000); }
       summary().click();
       await until(() => (listed || refused) && !pending, 6000);
       if (request.topic) {
-        const row = await until(() => Array.from(document.querySelectorAll('[data-activity-topic-id]'))
-          .find(row => row.getAttribute('data-activity-topic-id') === request.topic), 2000);
+        // The panel shows the first tasks of a section; the others come by its "show more" and by scrolling to the end.
+        const shownRows = () => Array.from(document.querySelectorAll('[data-activity-topic-id]'));
+        const wantedRow = () => shownRows().find(row => row.getAttribute('data-activity-topic-id') === request.topic);
+        let row = await until(wantedRow, 2000);
+        while (!row && shownRows().length) {
+          const count = shownRows().length;
+          moreTasks(shownRows()[0])?.click();
+          shownRows().at(-1).scrollIntoView();
+          if (!await until(() => shownRows().length > count, 3000)) break;
+          row = wantedRow();
+        }
         // Another task may stand open, even one of the same title: only a dialog that opens after it is closed is this one.
         const cleared = await closeTask();
         if (cleared) row?.click();
