@@ -274,6 +274,16 @@ reconciliation. A result with `ok:false` is an application receipt. Preserve
 Reject unsupported methods before effects; never switch providers after an
 ambiguous write.
 
+For `sendMessage` only, an adapter may return `-32000` with
+`error.data:{admitted:true,nonRetryable:true,reason:"..."}` when the input was
+admitted and its turn failed. Optional `nativeInputMessageId`, `inputId`,
+`sessionId` and `harness` belong to this invocation; contradictory or unrelated
+fields are not admission evidence. The owner preserves a bounded reason and
+only a genuine native receipt. It records the delivery effect as confirmed,
+but the task result is a terminal error `native_turn_failed` with
+`admitted:true,nonRetryable:true,retry:"forbidden"`, never a successful turn or
+permission to send again. Missing receipt is not a before-send refusal.
+
 ## What moves out of the TS heap
 
 A 200 KB TS adapter source compiles to a few hundred MB of V8 JIT code,

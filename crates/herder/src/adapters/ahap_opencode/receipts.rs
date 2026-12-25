@@ -110,6 +110,23 @@ impl ReceiptReference {
         Ok(reference)
     }
 }
+/// Admission proof belongs to this exact invocation. Optional legacy fields may
+/// be absent for ordinary sends, never contradict the local target/key/harness.
+pub(super) fn turn_failure(error: AhapError, target: &SessionAddress, key: &RequestKey, harness: &str, recovery: Option<&RecoveryInput>) -> SubmitError {
+    let AhapError::TurnFailed { reason, data } = error else { return transport_failure(error); };
+    let correlated = [("inputId",key.0.as_str()),("sessionId",target.native_session_id.as_str()),("harness",harness)]
+        .iter().all(|(field,expected)| data.get(*field).map_or(recovery.is_none(), |value| value.as_str()==Some(*expected)));
+    if !correlated {
+        return SubmitError::OutcomeUnknown { receipt:None, reason:"native input receipt unavailable or invalid".into() };
+    }
+    let receipt = data["nativeInputMessageId"].as_str().filter(|id| valid_native_id(id)
+        && recovery.is_none_or(|guard| *id != guard.input_item_id && *id != guard.turn_id))
+        .map(|id| ReceiptReference::Message(id.into()).encode())
+        .filter(|id| id.len() <= 4096)
+        .map(|native_id| NativeReceipt {target:target.clone(),native_id});
+    SubmitError::TurnFailed {receipt,reason}
+}
+
 pub(super) fn transport_failure(e: AhapError) -> SubmitError {
     match e {
         AhapError::BrowserSendUnconfirmed(diagnostic) => SubmitError::BrowserOutcomeUnknown(diagnostic),

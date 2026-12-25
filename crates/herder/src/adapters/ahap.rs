@@ -16,7 +16,7 @@ mod decide;
 pub(crate) mod tab_limit;
 use crate::domain::adapter::BrowserSendDiagnostic;
 use decide::{
-    browser_send_unconfirmed, codex_create_quota_not_submitted, not_submitted_reason,
+    admitted_turn_failed, browser_send_unconfirmed, codex_create_quota_not_submitted, not_submitted_reason,
 };
 use serde_json::{Value, json};
 use std::{
@@ -42,6 +42,7 @@ pub enum AhapError {
     BeforeSend,
     OutcomeUnknown,
     Remote,
+    TurnFailed { reason: String, data: Value },
     /// The runner proved in error.data that nothing was admitted; the reason is bounded text.
     NotSubmitted(String),
     BrowserSendUnconfirmed(BrowserSendDiagnostic),
@@ -283,6 +284,8 @@ fn rpc(
             }
             return Err(if safe_read(method) {
                 AhapError::Read(ReadFailure::remote_of(&object["error"], method, &read_failure::subject(&s.instance, &params)))
+            } else if let Some(failure) = admitted_turn_failed(method, &object["error"]) {
+                failure
             } else if let Some(reason) = tab_limit::rejected(harness, method, object) {
                 AhapError::ChatGptTabLimit(reason)
             } else if object.len() == 3

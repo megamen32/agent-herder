@@ -309,7 +309,7 @@ where
                 // negotiation changed the exact dispatch hash during delivery.
                 if matches!(
                     result,
-                    Ok(crate::application::reconcile::DurableDispatch::Admitted(_))
+                    Ok(crate::application::reconcile::DurableDispatch::Admitted(_) | crate::application::reconcile::DurableDispatch::TurnFailed {..})
                 ) {
                     return Ok("task");
                 }

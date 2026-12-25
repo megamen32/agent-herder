@@ -342,10 +342,11 @@ pub enum SubmitError {
         receipt: Option<NativeReceipt>,
         reason: String,
     },
+    /// Native input admitted; its turn failed. Never resubmit.
+    TurnFailed { receipt: Option<NativeReceipt>, reason: String },
     /// A trusted browser runner supplied a reviewed diagnostic, not an admission receipt.
     BrowserOutcomeUnknown(BrowserSendDiagnostic),
 }
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Observation {
     Confirmed { receipt: NativeReceipt },
@@ -356,7 +357,6 @@ pub enum Observation {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReadError(pub String);
-
 /// Read-only adapters need not implement control operations.
 #[allow(async_fn_in_trait)]
 pub trait NativeSessionReader {

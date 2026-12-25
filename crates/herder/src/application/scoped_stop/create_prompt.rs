@@ -91,6 +91,7 @@ pub enum CreatePromptOutcome {
     DeliveryUnknownOrBlocked {
         session: SessionRef,
     },
+    DeliveryTurnFailed { session: SessionRef, diagnostic: serde_json::Value },
     DeliveryBrowserOutcomeUnknown {
         session: SessionRef,
         diagnostic: BrowserSendDiagnostic,
@@ -442,6 +443,10 @@ where
                 }));
             }
         }
+        if state == "confirmed" && task_status == "completed"
+            && let Some(diagnostic) = super::turn_failed::stored(raw_diagnostic.as_deref()) {
+            return Ok(Some(CreatePromptOutcome::DeliveryTurnFailed {session:session.clone(),diagnostic}));
+        }
         if matches!(state.as_str(), "admitted" | "confirmed") {
             let binding = ReceiptBinding {
                 intent_id: &prior_intent,
@@ -547,6 +552,9 @@ where
             session,
             receipt,
             recovered: false,
+        },
+        Ok(DurableDispatch::TurnFailed {receipt,reason}) => CreatePromptOutcome::DeliveryTurnFailed {
+            session, diagnostic:super::turn_failed::diagnostic(&reason,receipt.as_ref().map(|r|r.native_id.as_str())),
         },
         Ok(DurableDispatch::DefinitelyNotSent(reason)) => {
             CreatePromptOutcome::DeliveryDefinitelyNotSent { session, reason }

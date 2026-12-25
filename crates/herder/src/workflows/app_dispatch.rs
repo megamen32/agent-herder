@@ -360,6 +360,14 @@ impl WorkflowApplication {
             });
             return;
         }
+        if result.is_error == Some(true)
+            && let Some(failure) = result.structured_content.as_ref().filter(|v| crate::error::admitted_turn_failure(v))
+        {
+            if self.save_failed_admission(&id,&call,&request_key,failure,false) {
+                self.fail_ask_with_retry(&id,&source,&journal,&call,&format!("deliver failed after admission: {}",failure["reason"]),false,None);
+            }
+            return;
+        }
         if result.is_error == Some(true) && !delivery_may_have_landed(&result) {
             let refusal = result.structured_content.clone();
             let refusal = if role_session {

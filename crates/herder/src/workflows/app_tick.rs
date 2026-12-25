@@ -202,6 +202,12 @@ impl WorkflowApplication {
                 self.arm_resource(&job.id, source, call);
             }
             for call in pending.iter().filter(|call| call.kind == "agent.ask") {
+                let recorded = &result["dispatch"][&call.key];
+                if recorded["non_retryable_admission"] == true && recorded["admission_issued_rev"] == call.issued_rev
+                    && crate::error::admitted_turn_failure(&recorded["refusal"]) {
+                    self.fail_ask_with_retry(&job.id,source,&journal,call,&format!("deliver failed after admission: {}",recorded["refusal"]["reason"]),false,Some(recorded));
+                    continue;
+                }
                 if call.args["harness"].as_str().is_some_and(|id| crate::adapters::profiles::profile(id).tool_loop)
                     && (call.args["options"]["tools"].is_array()
                         || !call.args["options"]["finalSchema"].is_null())

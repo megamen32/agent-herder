@@ -47,6 +47,8 @@ fn a_pending_turn_is_admitted_and_a_failed_turn_says_it_was_admitted() {
     let failed = sync_reply(Outcome::TurnFailed("turn".into()), "i", None).unwrap_err();
     assert_eq!(failed.code, DENIED.code);
     assert_eq!(failed.data, Some(json!({"reason": "turn", "admitted": true, "nonRetryable": true})));
+    let with_receipt = sync_reply(Outcome::TurnFailed("turn".into()), "i", Some("msg".into())).unwrap_err();
+    assert_eq!(with_receipt.data, Some(json!({"reason":"turn","admitted":true,"nonRetryable":true,"nativeInputMessageId":"msg","inputId":"i"})));
 }
 
 fn config() -> Config {

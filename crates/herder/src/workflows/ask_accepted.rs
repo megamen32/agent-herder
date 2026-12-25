@@ -109,7 +109,21 @@ pub(super) fn delivery_uncertain(dispatch: &Value) -> bool {
 /// (unknown outcome), unless the turn failed by itself (an observed failure of the turn, a refusal before it ran, or
 /// no dispatch at all keep the retry).
 pub(super) fn may_resend(dispatch: Option<&Value>) -> bool {
-    dispatch.is_none_or(|dispatch| !prompt_accepted(dispatch) && !delivery_uncertain(dispatch))
+    dispatch.is_none_or(|dispatch| dispatch["non_retryable_admission"] != true
+        && !prompt_accepted(dispatch) && !delivery_uncertain(dispatch))
+}
+
+/// Persist only the exact terminal error. It differs from legacy terminal turn failures
+/// that may still permit a retry under a new request.
+pub(super) fn record_terminal_admission(dispatch: &mut Value, failure: &Value) -> bool {
+    if !crate::error::admitted_turn_failure(failure) { return false; }
+    dispatch["dispatched"] = serde_json::json!(true);
+    dispatch["terminal_turn"] = serde_json::json!(true);
+    dispatch["awaiting_receipt"] = serde_json::json!(false);
+    dispatch["non_retryable_admission"] = serde_json::json!(true);
+    dispatch["turn_id"] = failure["native_receipt_id"].clone();
+    dispatch["refusal"] = failure.clone();
+    true
 }
 
 /// Pure: the decision at an idle timeout. `error` is what `ask_timeout` says. The first idle timeout of a turn is
@@ -288,5 +302,18 @@ mod tests {
         ] {
             assert_eq!(may_resend(dispatch.as_ref()), resend, "{dispatch:?}");
         }
+    }
+}
+
+#[test]
+fn explicit_failed_admission_never_retries_with_or_without_receipt() {
+    let mut dispatch=serde_json::json!({});
+    for receipt in [serde_json::Value::Null,serde_json::json!("native-receipt")] {
+        let failure=serde_json::json!({"code":"native_turn_failed","outcome":"turn_failed","admitted":true,"nonRetryable":true,"effect":"confirmed","retry":"forbidden","reason":"exact synthetic failure","native_receipt_id":receipt});
+        assert!(record_terminal_admission(&mut dispatch,&failure));
+        assert_eq!(dispatch["refusal"],failure);
+        assert!(!may_resend(Some(&dispatch)));
+        let reply=rmcp::model::CallToolResult::structured_error(failure);
+        assert!(super::remote_poll::delivery_may_have_landed(&reply));
     }
 }

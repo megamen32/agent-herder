@@ -465,10 +465,14 @@ fn sync_reply(outcome: Outcome, input: &str, native_message: Option<String>) -> 
             reply["pending"] = json!(true);
             Ok(reply)
         }
-        Outcome::TurnFailed(message) => Err(Fault {
-            data: Some(json!({"reason": message, "admitted": true, "nonRetryable": true})),
-            ..DENIED
-        }),
+        Outcome::TurnFailed(message) => {
+            let mut data = json!({"reason":message,"admitted":true,"nonRetryable":true});
+            if let Some(id) = native_message {
+                data["nativeInputMessageId"] = json!(id);
+                data["inputId"] = json!(input);
+            }
+            Err(Fault { data:Some(data), ..DENIED })
+        },
         Outcome::Refused(reason) => Err(refused(&reason)),
         Outcome::Failed(message) if message == send_sync::OUTCOME_UNKNOWN => Err(UNKNOWN),
         Outcome::Failed(message) => Err(refused(&message)),

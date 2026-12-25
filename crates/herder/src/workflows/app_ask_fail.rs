@@ -1,6 +1,26 @@
 use super::*;
 
 impl WorkflowApplication {
+    /// Persist the exact non-retryable admission before concluding the ask.
+    /// For readback, its key must still match the active dispatch or idle delivery.
+    pub(super) fn save_failed_admission(&self,id:&str,call:&PendingCall,request_key:&str,failure:&Value,readback:bool)->bool {
+        let mut saved=false;
+        let result=self.jobs.update(id,|job|{
+            if job.state!=JobState::Waiting {return;}
+            if let Some(result)=job.result.as_mut().filter(|v|v.is_object()) {
+                if !result["pending"].as_array().is_some_and(|pending| pending.iter().any(|entry| entry["key"]==call.key && entry["issued_rev"].as_u64().unwrap_or_default()==call.issued_rev)) {return;}
+                let dispatch=&mut result["dispatch"][&call.key];
+                if readback && dispatch["delivery_key"]!=request_key && dispatch["idle_delivery_key"]!=request_key {return;}
+                saved=super::ask_accepted::record_terminal_admission(dispatch,failure);
+                if saved {
+                    dispatch["delivery_key"]=json!(request_key);
+                    dispatch["admission_issued_rev"]=json!(call.issued_rev);
+                }
+            }
+        });
+        result.is_ok() && saved
+    }
+
     pub(super) fn fail_ask(&self, id: &str, source: &str, journal: &Journal, call: &PendingCall, error: &str) {
         self.fail_ask_with_retry(id, source, journal, call, error, true, None);
     }
@@ -196,6 +216,7 @@ impl WorkflowApplication {
             .is_none()
             .then(|| delivery_receipt_deadline(&call, dispatch))
             .flatten();
+        let receipt_key = request_key.to_owned();
         tokio::spawn(async move {
             let read = port.call(&identity, request);
             let response = match deadline {
@@ -211,6 +232,13 @@ impl WorkflowApplication {
             };
             let mut rejected_original = false;
             if let Some(content) = response.and_then(|result| result.structured_content) {
+                if let Some(failure) = content.get("turn_failure").filter(|v| crate::error::admitted_turn_failure(v)) {
+                    if application.save_failed_admission(&id,&call,&receipt_key,failure,true) {
+                        application.fail_ask_with_retry(&id,&source,&journal,&call,&format!("deliver failed after admission: {}",failure["reason"]),false,None);
+                    }
+                    application.finish_host_operation(&inflight_key);
+                    return;
+                }
                 let rejected = matches!(
                     content["state"].as_str(),
                     Some("refused" | "failed" | "rejected" | "definitely_not_sent")

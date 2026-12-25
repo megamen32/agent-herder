@@ -198,6 +198,7 @@ pub(crate) fn remote_last_assistant(messages: &Value) -> Option<&str> {
 pub(crate) fn delivery_may_have_landed(result: &CallToolResult) -> bool {
     result.structured_content.as_ref().is_some_and(|content| {
         content["effect"] == "unknown"
+            || crate::error::admitted_turn_failure(content)
             || matches!(
                 content["code"].as_str(),
                 Some("outcome_unknown" | "idempotency_conflict")
