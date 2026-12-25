@@ -97,6 +97,8 @@ mod tests;
 #[cfg(test)]
 mod tests_more;
 #[cfg(test)]
+mod queued_unknown_test;
+#[cfg(test)]
 mod canonical_wait_turn_tests;
 #[cfg(test)]
 #[path = "../../../../tests/ahap_v1_reuse.rs"]

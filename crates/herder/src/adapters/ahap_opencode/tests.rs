@@ -179,7 +179,7 @@ for line in sys.stdin:
   v={'id':session,'harness':harness}
  elif m=='getSession' and os.environ['MODE']=='status_fails':
   print(json.dumps({'jsonrpc':'2.0','id':r['id'],'error':{'code':-32000,'message':'remote'}}),flush=True);continue
- elif m=='getSession':v={'id':session,'harness':harness,'status':'idle'}
+ elif m=='getSession':v={'id':session,'harness':harness,'status':{'chat_running':'running','chat_unknown':'unknown'}.get(os.environ['MODE'],'idle')}
  elif m=='getRecoveryBoundary':v=({'id':session,'status':'failed','turnId':'failed-turn','inputItemId':'latest-user','startedAtMs':int(time.time()*1000)} if harness=='chatgpt' and os.environ['MODE']=='recovery' else None)
  elif m=='getQueuedContinuationState':
   mode=os.environ['MODE'];stamp=int(time.time()*1000)
