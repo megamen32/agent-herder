@@ -153,3 +153,30 @@ fn an_unreadable_receipt_rejects_in_place_instead_of_reissuing_the_command() {
         assert_eq!(replay_with(CAUGHT, &journal, loader), StepResult::Completed(json!(code)));
     }
 }
+
+/// Pure replay fixture: no external effects except the synthetic step settlement.
+#[test]
+fn step_replay_preserves_undefined_distinct_from_explicit_null() {
+    for (returned, expected, args) in [
+        ("undefined", "undefined", json!({})),
+        ("null", "null", json!({"value": null})),
+    ] {
+        let source = format!(r#"async function main() {{
+            const value = await step("fixture", () => {returned});
+            return value === undefined ? "undefined" : value === null ? "null" : "other";
+        }}"#);
+        let first = pending(replay(&source, &Journal::new()));
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].kind, "step");
+        assert_eq!(first[0].args, args);
+        let mut journal = Journal::new();
+        // Exact current host Dispatch::Step behavior from dispatch.rs:220-235.
+        // Replace this with the reviewed production pure settlement helper once
+        // the representation and rollback compatibility are defined.
+        let value = first[0].args.get("value").cloned().unwrap_or(Value::Null);
+        settle(&mut journal, &first, &first[0].key, ok(value));
+        let persisted = serde_json::to_string(&journal).unwrap();
+        let restored: Journal = serde_json::from_str(&persisted).unwrap();
+        assert_eq!(replay(&source, &restored), StepResult::Completed(json!(expected)));
+    }
+}
