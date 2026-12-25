@@ -62,7 +62,7 @@ impl BrowserMcp for FakeMcp {
                             expression.contains("__herderCdpInsertTextTicket")
                         }) =>
             {
-                if self.no_literal && args["params"]["expression"].as_str().is_some_and(|e| e.contains("typeChatGptLiteral")) {
+                if self.no_literal && args["params"]["expression"].as_str().is_some_and(|e| e.contains("ClipboardEvent")) {
                     return Ok(json!({"result": {"value": false}}));
                 }
                 Ok(

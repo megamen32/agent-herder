@@ -78,12 +78,11 @@ impl PageConnection {
         if text.is_empty() {
             return Ok(());
         }
-        let literal = serde_json::to_string(text).map_err(|_| CdpError::Protocol)?;
         let typed = self
             .command(
                 "Runtime.evaluate",
                 json!({
-                    "expression": format!("({CHATGPT_LITERAL})({ticket},{literal})"),
+                    "expression": literal::paste(&ticket, text),
                     "returnByValue": true,
                     "userGesture": false,
                 }),
