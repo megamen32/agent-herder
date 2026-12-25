@@ -1,0 +1,155 @@
+"""Reliability figures of a release: pure rules, then one pass over real file shapes with a fake `gh`."""
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = ROOT / "scripts/release_reliability.py"
+sys.path.insert(0, str(ROOT / "scripts"))
+import release_reliability as m  # noqa: E402
+
+MIN = 60_000
+DAY = 24 * 60 * MIN
+
+
+def row(created=0, finished=True, outcome=None, kind=None, log=((0, 2000, "delivered", None),)):
+    attempts = [{"attempt": n + 1, "started_at": created + a, "finished_at": None if b is None else created + b,
+                 "outcome": c, "error": d} for n, (a, b, c, d) in enumerate(log)]
+    return {"item": {"payload": {"kind": kind} if kind else {"title": "x"}}, "created_at": created,
+            "attempts": len(attempts), "ready_at": 0, "finished": finished,
+            "receipt": {"outcome": outcome} if outcome else {}, "attempt_log": attempts}
+
+
+FAILED = ((0, 1500, "failed", "cloud_send_failed: Error: secret-session-name"),)
+
+
+class Rules(unittest.TestCase):
+    def test_callback_fact(self):
+        now = 100 * MIN
+        for name, record, expected in [
+            ("delivered", row(), ("callback", "delivered", 2.0, 1, None)),
+            ("second try", row(log=((0, 1000, "failed", "busy"), (9000, 10000, "delivered", None))),
+             ("callback", "delivered", 10.0, 2, None)),
+            ("message to a chat", row(kind="explicit_cloud_delivery"), ("message", "delivered", 2.0, 1, None)),
+            ("closed undelivered", row(outcome="closed", log=FAILED),
+             ("callback", "not delivered", None, 1, "cloud_send_failed")),
+            ("session gone", row(outcome="cloud_session_not_found"),
+             ("callback", "not delivered", None, 1, "cloud_session_not_found")),
+            ("unconfirmed", row(finished=False, log=FAILED),
+             ("callback", "not confirmed", None, 1, "cloud_send_failed")),
+            ("no attempt yet, long ago", row(finished=False, log=()), ("callback", "not confirmed", None, 0, "waiting")),
+            ("still on its way", row(created=now - MIN, finished=False), None),
+            ("a warning about a callback", row(kind="callback_delivery_failure"), None),
+        ]:
+            with self.subTest(name):
+                fact = m.callback_fact(record, now)
+                self.assertEqual(fact and (fact.what, fact.state, fact.seconds, fact.attempts, fact.reason), expected)
+
+    def test_created_falls_back_to_the_first_attempt(self):
+        old = row(created=5)
+        del old["created_at"]
+        self.assertEqual(m.callback_fact(old, DAY).at, 5)
+        self.assertIsNone(m.callback_fact({"finished": True, "item": {"payload": {}}, "attempts": 0}, DAY))
+
+    def test_wake_facts(self):
+        post = {"from": "a", "text": "hi", "at": "1970-01-01T00:00:01.500Z", "seq": 0}
+        wake = {"type": "wake", "from": "b", "upTo": 1, "atMs": 4000}
+        for name, line, state, reason in [
+            ("sure", wake, "delivered", None),
+            ("no receipt", {**wake, "unconfirmed": True}, "not confirmed", "no receipt"),
+            ("unknown", {**wake, "failed": "outcome_unknown"}, "not confirmed", "outcome_unknown"),
+            ("refused", {**wake, "failed": "adapter_refused"}, "not delivered", "adapter_refused"),
+        ]:
+            with self.subTest(name):
+                fact, = m.wake_facts([post, line])
+                self.assertEqual((fact.what, fact.state, fact.reason), ("wake", state, reason))
+        self.assertEqual(m.wake_facts([post, wake])[0].seconds, 3.0)
+
+    def test_summary(self):
+        facts = [m.Fact("callback", n, "delivered", float(n), 1 if n < 10 else 2, None) for n in range(1, 11)]
+        facts += [m.Fact("callback", 11, "not confirmed", None, 1, "busy"), m.Fact("callback", 99, "delivered", 1.0, 1, None)]
+        got = m.summary(facts, "callback", 1, 50)
+        self.assertEqual((got["total"], got["delivered"], got["first try"], got["p50"], got["p95"]), (11, 10, 9, 5.0, 10.0))
+        self.assertEqual(got["reasons"], [("busy", 1)])
+        self.assertEqual(m.summary(facts, "wake", 1, 50)["total"], 0)
+
+    def test_cell(self):
+        empty = m.summary([], "callback", 0, 1)
+        self.assertEqual(m.cell(empty), "not measured yet")
+        facts = [m.Fact("callback", 0, "delivered", 2.0, 1, None)] * 2 + [m.Fact("callback", 0, "not confirmed", None, 1, "x")]
+        self.assertEqual(m.cell(m.summary(facts, "callback", 0, 1)),
+                         "2 of 3 (66.6%), half within 2 s, 95% within 2 s; not confirmed 1")
+
+    def test_a_loss_is_never_rounded_up_to_100(self):
+        self.assertEqual(m.percent(99_999, 100_000), "99.9%")
+        self.assertEqual(m.percent(5, 5), "100%")
+
+    def test_rollout_window(self):
+        rolled = [(10, "a"), (20, "b"), (30, "c")]
+        for sha, released, expected in [("b", 15, (20, 2)), ("x", 25, (30, 1)), ("x", 99, None)]:
+            with self.subTest(sha=sha, released=released):
+                self.assertEqual(m.rollout_window(rolled, sha, released), expected)
+
+    def test_section_is_replaced_not_repeated(self):
+        first = m.with_section("Notes.\n", m.wrap("one"))
+        self.assertEqual(m.with_section(first, m.wrap("two")), m.with_section("Notes.\n", m.wrap("two")))
+        self.assertTrue(first.startswith("Notes.\n"))
+
+    def test_target_releases(self):
+        def release(tag, draft=False):
+            return {"tag_name": tag, "draft": draft}
+        releases = [release("dev"), release("v0.3.0"), release("v0.4.0-rc.1"), release("v0.5.0", True), release("v0.2.0")]
+        self.assertEqual([r["tag_name"] for r in m.targets(releases)], ["dev", "v0.4.0-rc.1", "v0.3.0"])
+
+
+class Consumer(unittest.TestCase):
+    def test_measures_and_updates_the_release_page(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            sha, now = "a" * 40, 20 * DAY
+            db = sqlite3.connect(tmp / "state.db")
+            db.execute("CREATE TABLE settings(scope TEXT, setting_key TEXT, value_json TEXT, updated_at)")
+            for n, record in enumerate([row(now - 3 * DAY), row(now - 2 * 60 * MIN), row(now - 60 * MIN, False, log=FAILED)]):
+                db.execute("INSERT INTO settings VALUES('completion-outbox-v1', ?, ?, 'x')", (str(n), json.dumps(record)))
+            db.commit()
+            db.close()
+            for name in ("topics", "receipts", "bin"):
+                (tmp / name).mkdir()
+            (tmp / "topics/agents.jsonl").write_text("broken line\n" + json.dumps(
+                {"type": "wake", "from": "b", "upTo": 1, "atMs": now - 30 * MIN}) + "\n")
+            receipt = tmp / "receipts" / f"{sha}.rust.json"
+            receipt.write_text("{}")
+            os.utime(receipt, (now / 1000 - DAY / 1000, now / 1000 - DAY / 1000))
+            releases = [{"id": 5, "tag_name": "dev", "name": f"dev {sha}", "target_commitish": "main", "draft": False,
+                         "published_at": "1970-01-19T00:00:00Z", "body": "Latest build.\n"}]
+            (tmp / "releases.json").write_text(json.dumps(releases))
+            gh = tmp / "bin/gh"
+            gh.write_text(f'#!/bin/sh\ncase "$*" in *PATCH*) echo "$*" >> {tmp}/calls; cat > {tmp}/patch.json;; '
+                          f'*) cat {tmp}/releases.json;; esac\n')
+            gh.chmod(0o755)
+            command = [sys.executable, str(SCRIPT), "publish", "--repo", "o/r", "--db", str(tmp / "state.db"),
+                       "--topics", str(tmp / "topics"), "--rollouts", str(tmp / "receipts"), "--now", str(now)]
+            env = {**os.environ, "PATH": f"{tmp}/bin:{os.environ['PATH']}"}
+            subprocess.run(command, env=env, check=True, capture_output=True, text=True)
+            body = json.loads((tmp / "patch.json").read_text())["body"]
+            self.assertIn("releases/5", (tmp / "calls").read_text())
+            self.assertTrue(body.startswith("Latest build.\n"), body)
+            callback = next(line for line in body.splitlines() if line.startswith("| A child session finished"))
+            self.assertIn("| 1 of 1 (100%)", callback)
+            self.assertIn("| 1 of 2 (50%)", callback)
+            self.assertIn("cloud_send_failed: 1", body)
+            self.assertNotIn("secret-session-name", body)
+            # The same figures again: the page is left alone.
+            releases[0]["body"] = body
+            (tmp / "releases.json").write_text(json.dumps(releases))
+            subprocess.run(command, env=env, check=True, capture_output=True, text=True)
+            self.assertEqual((tmp / "calls").read_text().count("PATCH"), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
