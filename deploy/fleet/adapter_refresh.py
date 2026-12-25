@@ -178,6 +178,17 @@ def read_profile(path: Path) -> bytes:
     return path.read_bytes()
 
 
+def real_path(path: Path) -> Path:
+    """The same file name in the directory behind any links."""
+    return path.parent.resolve(strict=True) / path.name
+
+
+def read_served(path: Path) -> bytes:
+    """A profile herder already serves. Its directory may be reached through a link, as herder allows;
+    the file itself may not be one. The checks run on the real path."""
+    return read_profile(real_path(path))
+
+
 @dataclass(frozen=True)
 class Loaded:
     pid: int
@@ -201,7 +212,7 @@ def load(env: Env, unit: str) -> Loaded:
     listed_bytes = list_path.read_bytes()
     listed = lists.parse_list(listed_bytes)
     args = [tokens[i + 1] for i, token in enumerate(tokens[:-1]) if token == "--trusted-owner-profile"]
-    docs = {path: read_profile(Path(path)) for path in dict.fromkeys(args + listed)}
+    docs = {path: read_served(Path(path)) for path in dict.fromkeys(args + listed)}
     instance_of = {path: owner_fields(data)["instance"] for path, data in docs.items()}
     return Loaded(pid, list_path, listed_bytes, listed, args, docs, instance_of,
                   lists.merge(args, listed, instance_of))
@@ -290,7 +301,8 @@ def update(env: Env, unit: str, runner: Path, new_sha: str, requested: list[str]
     with lists.ListLock(loaded.list_path):
         require_same_list(loaded)
         for name, path in targets.items():
-            runners.snapshot(Path(path), changes[name], lists.write_private)
+            # Written and checked behind a link; the list keeps the name that `database` and `gate` use.
+            runners.snapshot(real_path(Path(path)), changes[name], lists.write_private)
         backup = lists.save_backup(loaded.list_path, env.stamp())
         script = str(Path(__file__).resolve())
         return {**plan, **settle(
@@ -336,7 +348,7 @@ def rollback(env: Env, unit: str, backup: Path, apply: bool, timeout: float) -> 
     loaded = load(env, unit)
     if loaded.list_path != list_path:
         raise ValueError("backup_is_not_the_running_list")
-    desired_docs = {p: read_profile(Path(p)) for p in dict.fromkeys(loaded.args + desired_listed)}
+    desired_docs = {p: read_served(Path(p)) for p in dict.fromkeys(loaded.args + desired_listed)}
     desired_of = {p: owner_fields(d)["instance"] for p, d in desired_docs.items()}
     desired_effective = lists.merge(loaded.args, desired_listed, desired_of)
     current = {loaded.instance_of[p]: owner_fields(loaded.docs[p])["executable"] for p in loaded.effective}

@@ -324,6 +324,52 @@ class HerderStatusFlow(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "instance_served_by_other_path"):
             refresh.add(self.env(), "unit", duplicate, True, 30, False)
 
+    def linked_profile(self):
+        """An argument profile named through a symlinked directory, as on server-100."""
+        real = self.root / "real"
+        real.mkdir(mode=0o700)
+        self.arg = real / "arg.json"
+        self.arg.write_bytes(profile("b", str(self.old)))
+        self.arg.chmod(0o600)
+        link = self.root / "link"
+        link.symlink_to(real)
+        return link / "arg.json"
+
+    def test_a_profile_that_is_a_link_itself_is_refused_as_herder_refuses_it(self):
+        real = self.root / "real"
+        real.mkdir(mode=0o700)
+        (real / "arg.json").write_bytes(profile("b", str(self.old)))
+        (real / "link.json").symlink_to(real / "arg.json")
+
+        def trusted(path, private=False):
+            if path.resolve(strict=True) != path:
+                raise ValueError(f"noncanonical path: {path}")
+
+        with patch.object(refresh.runners, "trusted", trusted):
+            self.assertTrue(refresh.read_served(real / "arg.json"))
+            with self.assertRaisesRegex(ValueError, "noncanonical"):
+                refresh.read_served(real / "link.json")
+
+    def test_an_argument_profile_behind_a_symlink_does_not_stop_the_update(self):
+        self.arg = self.linked_profile()
+        checked = []
+
+        def trusted(path, private=False):
+            if path.resolve(strict=True) != path:
+                raise ValueError(f"noncanonical path: {path}")
+            checked.append(path)
+
+        with patch.object(refresh.runners, "trusted", trusted):
+            result = refresh.update(self.env(), "unit", self.new, self.new_sha, None, True, 30, False)
+        self.assertEqual(result["state"], "completed")
+        # The file behind the link is still checked, before and after the write.
+        self.assertIn(self.root / "real" / "arg.json", checked)
+        # herder opens a profile only when its directory is literally the one of `database` and `gate`
+        # (open_profile in scoped_profile/launch.rs), so the new profile keeps the name through the link.
+        new = next(p for p in lists.parse_list(self.list_path.read_bytes()) if "profile-b-" in p)
+        self.assertEqual(Path(new).parent, self.arg.parent)
+        self.assertIn(Path(new).resolve(), checked)
+
 
 if __name__ == "__main__":
     unittest.main()

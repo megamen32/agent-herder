@@ -109,7 +109,7 @@ fn build_one(
     runtime: &tokio::runtime::Handle,
 ) -> Result<BoundOwner, String> {
     let fingerprint = profile.fingerprint.clone();
-    let ahap_runner = profile.owner.has_ahap_runner();
+    let ahap_runner = crate::local_owner::owner_refresh::run::runs_ahap(&profile.owner);
     let seat = move |mut binding: BoundOwner| {
         binding.seat.fingerprint = fingerprint.clone();
         binding.seat.ahap_runner = ahap_runner;
