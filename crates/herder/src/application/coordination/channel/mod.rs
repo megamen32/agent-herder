@@ -16,6 +16,7 @@ mod goal;
 mod memory;
 mod model;
 mod parse;
+mod plan;
 mod tag;
 mod task;
 mod wake;
@@ -32,6 +33,7 @@ pub use model::{
     Answer, Channel, Edit, Entry, Kind, MAX_TEXT_BYTES, Member, Post, Question, Target,
 };
 pub use tag::{TAGS, Tag};
+pub use plan::{Size, chains, plan_hint};
 pub use task::{Clock, Task, TaskLine, decide_task};
 pub use parse::{Parsed, fold, line_id, parse_line, render_entry};
 pub use wake::{

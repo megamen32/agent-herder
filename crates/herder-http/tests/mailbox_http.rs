@@ -321,6 +321,39 @@ async fn put_off_work_returns_to_its_author_and_then_to_a_newcomer() {
     assert!(letter["freeWork"].is_null(), "taken work is offered to nobody: {letter}");
 }
 
+/// A plan is items that name what goes before them: whoever waits is woken
+/// once, when the work can really start.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_item_wakes_its_assignee_when_the_items_before_it_are_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ChannelStore::new(dir.path());
+    let context = Context::now("mcp:test".into()).unwrap();
+    let call = |name: &str, mut args: serde_json::Value| {
+        args["topic"] = "herder".into();
+        mailbox::call(&store, name, args, &context).unwrap()
+    };
+    call("mailbox_join", serde_json::json!({"me":"ui-agent","session":"session:ui"}));
+    call("goal_set", serde_json::json!({"me":"lead","id":"api","text":"write the api","size":"L"}));
+    let ui = serde_json::json!({"me":"lead","id":"ui","text":"draw the page","size":"S","after":["api"],"assignee":"ui-agent"});
+    let filed = call("goal_set", ui);
+    assert_eq!((&filed["task"]["standing"], &filed["asked"]), (&"after".into(), &serde_json::Value::Null), "{filed}");
+
+    let sent = std::sync::Mutex::new(Vec::new());
+    let deliver = |args: serde_json::Value| {
+        sent.lock().unwrap().push(args["message"].as_str().unwrap().to_owned());
+        async { Ok(()) }
+    };
+    wake(&mut Waker::default(), &store, true, deliver).await;
+    assert!(sent.lock().unwrap().is_empty(), "nobody is woken for work that cannot start");
+    let closed = call("goal_set", serde_json::json!({"me":"coder","id":"api","state":"done","note":"PR 7, GET /items"}));
+    assert_eq!(closed["released"], serde_json::json!(["ui"]), "{closed}");
+    wake(&mut Waker::default(), &store, true, deliver).await;
+    wake(&mut Waker::default(), &store, true, deliver).await;
+    let sent = sent.lock().unwrap();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].contains("draw the page") && sent[0].contains("PR 7, GET /items"), "{sent:?}");
+}
+
 /// Seen live on 25.12: a ChatGPT chat took 2.5 minutes to accept a letter, and
 /// every other member waited for it.
 #[tokio::test(flavor = "multi_thread")]

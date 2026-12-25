@@ -382,7 +382,7 @@ export function UnfinishedPage(): React.ReactElement {
 export type SharedTask = {
   topic: string; id: string; text: string; state: string; at?: string; area?: string; assignee?: string;
   note?: string; check?: string; needsOwner?: boolean; left: number;
-  due?: string; standing?: string;
+  due?: string; standing?: string; after?: string[];
 };
 export type SharedTasksAnswer = { tasks: SharedTask[]; failed: string[] };
 
@@ -395,7 +395,7 @@ export function groupOf(task: SharedTask): Group | null {
   if (task.state === "done") return "Готово за неделю";
   if (task.needsOwner) return "Нужен ты";
   if (task.state === "blocked") return "Застряло";
-  if (task.standing === "later") return "Отложено";
+  if (task.standing === "later" || task.standing === "after") return "Отложено";
   return task.state === "open" ? "Никто не взял" : "Чинят";
 }
 
@@ -427,6 +427,7 @@ function TaskRow({ task }: { task: SharedTask }) {
       {task.area && <span>{task.area}</span>}
       <span>{task.topic}</span>
       {task.due && task.state === "open" && <span>Не раньше <time dateTime={task.due}>{new Date(task.due).toLocaleString("ru-RU")}</time></span>}
+      {task.standing === "after" && <span>После: {task.after?.join(", ")}</span>}
       {task.left > 0 && <span>Осталось пунктов: {task.left}</span>}
     </p>
     {task.note && <p className="shared-task-note">{task.note}</p>}

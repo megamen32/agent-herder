@@ -6,6 +6,7 @@
 use super::decide::{PostDecision, PostInput, decide_post};
 use super::goal::GoalState;
 use super::model::{Channel, Kind};
+use super::plan::{chains, unmet};
 use super::tag::Tag;
 use super::task::{Clock, Task, member_for, start_of, task_key};
 use chrono::{DateTime, NaiveDate};
@@ -23,6 +24,8 @@ const HERDER: &str = "herder";
 pub enum Standing {
     /// Put off to a later time.
     Later,
+    /// Other items have to be closed first.
+    After,
     /// Offered to `assignee`, who still has time to answer.
     Asked,
     /// Anyone may take it.
@@ -57,7 +60,7 @@ pub fn quiet_for(task: &Task, now_ms: i64) -> i64 {
     changed_ms(task).map_or(0, |at| now_ms - at)
 }
 
-pub fn standing(task: &Task, now_ms: i64) -> Standing {
+pub fn standing(channel: &Channel, task: &Task, now_ms: i64) -> Standing {
     match task.goal.state {
         GoalState::Done | GoalState::Cancelled => Standing::Closed,
         _ if task.needs_owner => Standing::Waits,
@@ -66,6 +69,7 @@ pub fn standing(task: &Task, now_ms: i64) -> Standing {
         GoalState::Active => Standing::Held,
         GoalState::Open => match due_ms(task) {
             Some(due) if due > now_ms => Standing::Later,
+            _ if !unmet(channel, task).is_empty() => Standing::After,
             due => {
                 let asked_at = due.max(changed_ms(task));
                 let waiting = asked_at.is_some_and(|at| now_ms - at < ANSWER_MS);
@@ -80,21 +84,23 @@ pub fn standing(task: &Task, now_ms: i64) -> Standing {
 }
 
 /// The items `me` could start now: first those offered to `me`, then the
-/// longest overdue, then the oldest.
+/// longest overdue, then the start of the longest chain, then the oldest.
 pub fn offers<'a>(channel: &'a Channel, me: &str, now_ms: i64) -> Vec<&'a Task> {
     let mine = |task: &Task| task.assignee.as_deref() == Some(me);
     let mut offers: Vec<&Task> = channel
         .tasks
         .values()
-        .filter(|task| match standing(task, now_ms) {
+        .filter(|task| match standing(channel, task, now_ms) {
             Standing::Free => true,
             Standing::Asked => mine(task),
             _ => false,
         })
         .collect();
+    let chains = chains(channel);
     offers.sort_by_key(|task| {
         let due = due_ms(task).unwrap_or(i64::MAX);
-        (!mine(task), due, task.goal.since.clone())
+        let chain = chains.get(&task_key(&task.id)).copied().unwrap_or_default();
+        (!mine(task), due, std::cmp::Reverse(chain), task.goal.since.clone())
     });
     offers
 }
@@ -102,7 +108,7 @@ pub fn offers<'a>(channel: &'a Channel, me: &str, now_ms: i64) -> Vec<&'a Task> 
 /// Whether `me` already has something in hand and needs no more offers.
 pub fn busy(channel: &Channel, me: &str, now_ms: i64) -> bool {
     let holds = |task: &Task| {
-        task.assignee.as_deref() == Some(me) && standing(task, now_ms) == Standing::Held
+        task.assignee.as_deref() == Some(me) && standing(channel, task, now_ms) == Standing::Held
     };
     channel.tasks.values().any(holds)
 }
@@ -134,7 +140,7 @@ pub fn due_lines(channel: &Channel, topic: &str, clock: &Clock<'_>) -> Vec<Strin
     let mut lines = Vec::new();
     for (key, task) in &channel.tasks {
         let Some(due) = task.due.as_deref() else { continue };
-        let free = match standing(task, clock.now_ms) {
+        let free = match standing(channel, task, clock.now_ms) {
             _ if task.goal.state != GoalState::Open => continue,
             Standing::Asked => false,
             Standing::Free => true,

@@ -22,6 +22,7 @@ describe("shared tasks", () => {
     expect(whoText(task({ assignee: "dot", state: "active" }))).toBe("dot");
   });
   it("keeps put-off work apart from what nobody took", () => {
+    expect(groupOf(task({ standing: "after", after: ["api"] }))).toBe("Отложено");
     const later = task({ assignee: "dot", standing: "later", due: "2026-12-25T06:00:00Z" });
     expect(groupTasks([later, task({ standing: "free" })]).map((entry) => entry.group)).toEqual(["Никто не взял", "Отложено"]);
     expect(whoText(later)).toBe("Отложил dot");

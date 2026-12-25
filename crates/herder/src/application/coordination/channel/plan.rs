@@ -1,0 +1,152 @@
+//! Which shared items wait for others, and which of them to start first.
+//! `after` is the only thing people state; the order and the parallel work
+//! follow from it, so there is no separate plan to keep in step.
+
+use super::deferred::{Standing, standing};
+use super::goal::GoalState;
+use super::model::Channel;
+use super::task::{Task, member_for, start_of, task_key};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// How hard an item is for whoever does it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Size {
+    #[serde(alias = "s")]
+    S,
+    #[serde(alias = "m")]
+    M,
+    #[serde(alias = "l")]
+    L,
+}
+
+fn weight(task: &Task) -> u32 {
+    match task.size {
+        Some(Size::S) => 1,
+        Some(Size::M) | None => 2,
+        Some(Size::L) => 4,
+    }
+}
+
+fn open<'a>(channel: &'a Channel, id: &str) -> Option<&'a Task> {
+    channel.tasks.get(&task_key(id)).filter(|task| task.goal.state.open())
+}
+
+/// Whether `from` waits, directly or through others, for the item `key`.
+fn waits_for(channel: &Channel, from: &str, key: &str) -> bool {
+    let mut seen = BTreeSet::new();
+    let mut next = vec![task_key(from)];
+    while let Some(id) = next.pop() {
+        if id == key {
+            return true;
+        }
+        if seen.insert(id.clone())
+            && let Some(task) = open(channel, &id)
+        {
+            next.extend(task.after.iter().map(|id| task_key(id)));
+        }
+    }
+    false
+}
+
+/// The open items that `task` waits for. An unknown id and a circle hold
+/// nothing: a mistake in the plan must not stop the work.
+pub fn unmet<'a>(channel: &'a Channel, task: &Task) -> Vec<&'a Task> {
+    let key = task_key(&task.id);
+    task.after
+        .iter()
+        .filter_map(|id| open(channel, id))
+        .filter(|before| !waits_for(channel, &before.id, &key))
+        .collect()
+}
+
+/// What is wrong with the `after` of an item, for whoever wrote it.
+pub fn plan_hint(channel: &Channel, task: &Task) -> Option<String> {
+    let key = task_key(&task.id);
+    let named = |wrong: &dyn Fn(&str) -> bool| -> Vec<&str> {
+        task.after.iter().map(String::as_str).filter(|id| wrong(id)).collect()
+    };
+    let unknown = named(&|id| !channel.tasks.contains_key(&task_key(id)));
+    let circle = named(&|id| open(channel, id).is_some() && waits_for(channel, id, &key));
+    let told = |ids: Vec<&str>, why: &str| (!ids.is_empty()).then(|| format!("{}: {why}.", ids.join(", ")));
+    let parts = [
+        told(unknown, "no such item yet, so nothing waits for it"),
+        told(circle, "waits for this item itself, so neither waits"),
+    ];
+    let text = parts.into_iter().flatten().collect::<Vec<_>>().join(" ");
+    (!text.is_empty()).then_some(text)
+}
+
+/// The weight of the longest chain that starts with each open item: the item
+/// with the longest one decides when everything is ready.
+pub fn chains(channel: &Channel) -> BTreeMap<String, u32> {
+    let tasks: Vec<&Task> = channel.tasks.values().filter(|task| task.goal.state.open()).collect();
+    let mut chains: BTreeMap<String, u32> =
+        tasks.iter().map(|task| (task_key(&task.id), weight(task))).collect();
+    let edges: Vec<(String, String, u32)> = tasks
+        .iter()
+        .flat_map(|task| {
+            let befores = unmet(channel, task).into_iter();
+            befores.map(|before| (task_key(&before.id), task_key(&task.id), weight(before)))
+        })
+        .collect();
+    // `unmet` leaves out circles, so this settles after the longest chain.
+    loop {
+        let mut changed = false;
+        for (before, after, own) in &edges {
+            let through = own + chains[after];
+            if chains[before] < through {
+                chains.insert(before.clone(), through);
+                changed = true;
+            }
+        }
+        if !changed {
+            return chains;
+        }
+    }
+}
+
+/// The items that may start once `closed` is closed.
+pub fn released<'a>(channel: &'a Channel, closed: &str, now_ms: i64) -> Vec<&'a Task> {
+    let key = task_key(closed);
+    let last = |task: &Task| {
+        let unmet = unmet(channel, task);
+        !unmet.is_empty() && unmet.iter().all(|before| task_key(&before.id) == key)
+    };
+    channel
+        .tasks
+        .values()
+        .filter(|task| task.goal.state == GoalState::Open)
+        .filter(|task| standing(channel, task, now_ms) == Standing::After && last(task))
+        .collect()
+}
+
+/// Who hears that an item may start.
+pub fn starter(channel: &Channel, task: &Task) -> Option<String> {
+    task.assignee.clone().or_else(|| member_for(channel, task.area.as_deref()))
+}
+
+/// What the items before `task` left, so that nobody has to look it up.
+pub fn results(channel: &Channel, task: &Task, closed: &Task) -> String {
+    let left = |id: &String| {
+        let known = channel.tasks.get(&task_key(id));
+        let before = if task_key(id) == task_key(&closed.id) { Some(closed) } else { known };
+        let before = before?;
+        let note = before.goal.note.as_deref()?;
+        Some(format!("\n{} ({}): {note}", before.id, word(before.goal.state)))
+    };
+    let text: String = task.after.iter().filter_map(left).collect();
+    if text.is_empty() { text } else { format!("\nBefore it:{}", start_of(&text)) }
+}
+
+fn word(state: GoalState) -> &'static str {
+    match state {
+        GoalState::Done => "done",
+        GoalState::Cancelled => "cancelled",
+        _ => "open",
+    }
+}
+
+#[cfg(test)]
+#[path = "plan_tests.rs"]
+mod tests;

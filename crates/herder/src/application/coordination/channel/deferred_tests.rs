@@ -49,7 +49,8 @@ fn put_off(from: &str) -> TaskLine {
 }
 
 fn now_standing(file: &str, now_ms: i64) -> Standing {
-    standing(&fold(file).tasks["keys"], now_ms)
+    let channel = fold(file);
+    standing(&channel, &channel.tasks["keys"], now_ms)
 }
 
 const DOT: &str = "{\"type\":\"join\",\"from\":\"dot\",\"areas\":[\"*\"]}\n";

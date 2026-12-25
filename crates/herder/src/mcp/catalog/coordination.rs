@@ -350,6 +350,19 @@ pub(super) struct GoalSet {
     /// that time herder asks you first; without an answer within an hour any
     /// agent of the project may take it. Empty string: no time.
     due: Option<String>,
+    /// Shared item: ids to close first. Until then nobody is asked to do it;
+    /// then its assignee gets a letter with their results. Name only items
+    /// whose result it needs or that touch the same files.
+    after: Option<Vec<String>>,
+    /// Shared item: S routine, M clear but real work, L hard or unclear.
+    size: Option<GoalSize>,
+}
+#[derive(JsonSchema)]
+#[allow(dead_code)]
+pub(super) enum GoalSize {
+    S,
+    M,
+    L,
 }
 #[derive(JsonSchema)]
 #[serde(rename_all = "snake_case")]
