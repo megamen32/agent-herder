@@ -36,6 +36,8 @@ pub(super) struct Listing {
     pub rows: Rows,
     pub degraded: Rows,
     pub warming: bool,
+    /// Coverage gaps hidden by normal neighbour-list projection; only held filtering uses this.
+    pub held_neighbour_incomplete: bool,
 }
 
 fn wait(elapsed_ms: u128) -> Duration {
@@ -59,6 +61,7 @@ fn merge<'a>(
         rows: vec![],
         degraded: vec![],
         warming: false,
+        held_neighbour_incomplete: false,
     };
     for (observation, partial, warming) in sources {
         list.warming |= warming;
@@ -290,10 +293,11 @@ impl Panel {
         let start = Instant::now();
         let sources = self.sources();
         let local = futures_util::future::join_all(sources.iter().map(|s| s.observe(start)));
-        let (results, (rows, notes)) = tokio::join!(local, super::neighbour_rows::read());
+        let (results, (rows, notes, held_neighbour_incomplete)) = tokio::join!(local, super::neighbour_rows::read());
         let mut list = merge(results, Instant::now());
         list.rows.extend(rows);
         list.degraded.extend(notes);
+        list.held_neighbour_incomplete = held_neighbour_incomplete;
         list
     }
 }

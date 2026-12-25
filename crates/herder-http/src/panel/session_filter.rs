@@ -27,7 +27,7 @@ pub(super) fn project_human_stop(native: &mut Map<String, Value>, held: Option<b
 /// authoritative hold is unknown, the owners supplied partial/cached rows, or the limit hid matches.
 /// An ordinary list retains its existing completeness contract (source coverage, not page size).
 pub(super) fn project(list: Listing, filter: &Filter) -> Value {
-    let Listing { rows, mut degraded, .. } = list;
+    let Listing { rows, mut degraded, held_neighbour_incomplete, .. } = list;
     let mut unknown = 0;
     let mut rows: Vec<_> = rows.into_iter().filter(|row| {
         if !filter.harness.as_ref().is_none_or(|h| row["harness"] == h.as_str())
@@ -43,6 +43,7 @@ pub(super) fn project(list: Listing, filter: &Filter) -> Value {
     let total = rows.len();
     rows.truncate(filter.limit.unwrap_or(total));
     if filter.human_stop_held.is_some() {
+        if held_neighbour_incomplete { degraded.push(json!({"error":"human_stop_neighbour_incomplete","cached":false})); }
         if unknown > 0 { degraded.push(json!({"error":"human_stop_unknown","count":unknown,"cached":false})); }
         if rows.len() < total { degraded.push(json!({"error":"human_stop_limit","count":total-rows.len(),"cached":false})); }
     }
@@ -75,14 +76,14 @@ mod tests {
             (json!({"humanStopHeld":false,"harness":"codex"}), 1, 1, true),
         ] {
             let filter = serde_json::from_value(query.clone()).unwrap();
-            let page = project(Listing { rows: rows.clone(), degraded: vec![], warming: false }, &filter);
+            let page = project(Listing { rows: rows.clone(), degraded: vec![], warming: false, held_neighbour_incomplete: false }, &filter);
             assert_eq!(page["total"], total, "{query}");
             assert_eq!(page["sessions"].as_array().unwrap().len(), count, "{query}");
             assert_eq!(page["complete"], complete, "{query}");
             assert_eq!(page["partial"], !complete, "{query}");
         }
         let filter = serde_json::from_value(json!({"humanStopHeld":true,"harness":"codex"})).unwrap();
-        let page = project(Listing { rows, degraded: vec![json!({"error":"timeout","cached":true})], warming: false }, &filter);
+        let page = project(Listing { rows, degraded: vec![json!({"error":"timeout","cached":true})], warming: false, held_neighbour_incomplete: false }, &filter);
         assert_eq!(page["complete"], false);
         assert_eq!(page["total"], 2);
     }
