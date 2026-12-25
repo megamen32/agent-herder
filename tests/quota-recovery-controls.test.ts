@@ -94,6 +94,11 @@ describe("quota recovery controls API client", () => {
     { available: true, wait: null },
     { available: true, waits: "invalid" },
     { available: true, reason: "not_ported", waits: [] },
+    { available: true, waits: [], state: 7 },
+    { available: true, waits: [], wait: null, state: {} },
+    { available: true, waits: [], state: "waiting" },
+    { available: true, waits: [], state: "" },
+    { available: true, waits: [{ state: "waiting" }], state: "accepted" },
     {},
   ])("incomplete or malformed evidence never renders confirmed empty (%j)", async body => {
     vi.stubGlobal("fetch", vi.fn(async () => jsonResponse(body)));
@@ -101,6 +106,14 @@ describe("quota recovery controls API client", () => {
     const view = renderToStaticMarkup(statusLine(status));
     expect(view).toContain("Состояние ожидания не подтверждено");
     expect(view).not.toContain("Нет ожидающего восстановления");
+  });
+
+  it("still renders a valid flat legacy positive wait", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => jsonResponse({ state: "waiting", reason: "Legacy fixture" })));
+    const markup = renderToStaticMarkup(statusLine(await readQuotaWaitStatus(session)));
+    expect(markup).toContain("Ожидает проверки квоты");
+    expect(markup).toContain("Legacy fixture");
+    expect(markup).not.toContain("Нет ожидающего восстановления");
   });
 
   it("renders confirmed empty only for available true and an explicit empty list", async () => {
