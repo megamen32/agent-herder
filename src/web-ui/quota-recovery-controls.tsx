@@ -145,11 +145,16 @@ export function projectQuotaWaitStatus(body: unknown): QuotaWaitStatus {
   if ("waits" in body && (!Array.isArray(body.waits) || body.waits.length > 1)) return unknown;
   const list = Array.isArray(body.waits) ? body.waits : undefined;
   const direct = body.wait ?? undefined;
-  if (direct !== undefined && list?.length === 0) return unknown;
-  const candidate = direct ?? list?.[0] ?? (typeof body.state === "string" ? body : undefined);
+  const flat = "state" in body ? projectWait(body) : undefined;
+  // A present flat state is itself evidence, not an absent optional field.
+  // Never let an empty list override it (or an ill-typed flat state).
+  if ("state" in body && !flat) return unknown;
+  if ((direct !== undefined || flat) && list?.length === 0) return unknown;
+  if (list?.length === 1 && !projectWait(list[0])) return unknown;
+  const candidate = direct ?? list?.[0] ?? flat;
   if (candidate !== undefined) {
     const wait = projectWait(candidate);
-    if (!wait) return unknown;
+    if (!wait || flat && flat.state !== wait.state) return unknown;
     if (direct !== undefined && list?.length === 1 && JSON.stringify(projectWait(list[0])) !== JSON.stringify(wait)) return unknown;
     return { kind: "reported", wait, partial };
   }

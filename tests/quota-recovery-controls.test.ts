@@ -99,6 +99,8 @@ describe("quota recovery controls API client", () => {
     { available: true, waits: [], state: "waiting" },
     { available: true, waits: [], state: "" },
     { available: true, waits: [{ state: "waiting" }], state: "accepted" },
+    { available: true, waits: [null], state: "waiting" },
+    { available: true, wait: { state: "waiting" }, state: false },
     {},
   ])("incomplete or malformed evidence never renders confirmed empty (%j)", async body => {
     vi.stubGlobal("fetch", vi.fn(async () => jsonResponse(body)));
