@@ -3,7 +3,7 @@
 //! Calls arriving over meshd do not pass here, so nothing is forwarded twice.
 use herder::{
     application::{fleet::meshd::neighbours::{Neighbour, shared}, session_children::activity_ms},
-    mcp::catalog::{FLAT, routed_action, routed_tool},
+    mcp::{catalog::{FLAT, routed_action, routed_tool}, transport::OpenCodeCallerSession},
 };
 use rmcp::{
     ErrorData, RoleServer, ServerHandler,
@@ -34,7 +34,9 @@ enum Plan {
     Forward(usize, &'static str),
 }
 
-fn plan(name: &str, args: &Map<String, Value>, local: &[Owner], others: &[Neighbour]) -> Plan {
+/// `mine`: the calling session is known, so a listing without a scope is about
+/// its own children, as on this machine.
+fn plan(name: &str, args: &Map<String, Value>, mine: bool, local: &[Owner], others: &[Neighbour]) -> Plan {
     let tool = routed_tool(name);
     let action = routed_action(name, &Value::Object(args.clone()));
     let text = |field: &str| args.get(field).and_then(Value::as_str);
@@ -61,10 +63,12 @@ fn plan(name: &str, args: &Map<String, Value>, local: &[Owner], others: &[Neighb
     };
     // Pages, children and projects are questions about this machine's own registry.
     let own = ["cursor", "parent", "project_ref", "instance_ref"].iter().any(|key| args.get(*key).is_some_and(|v| !v.is_null()));
-    if own || args.get("archived") == Some(&json!(true)) || text("scope").is_some_and(|scope| scope != "all") {
+    let node = text("node_ref");
+    let scope = text("scope").unwrap_or(if mine && field == "sessions" && node.is_none() { "mine" } else { "all" });
+    if own || args.get("archived") == Some(&json!(true)) || scope != "all" {
         return Plan::Local;
     }
-    match text("node_ref") {
+    match node {
         None => Plan::Join(field),
         Some(node) if local.iter().any(|view| view.0 == node) => Plan::Local,
         Some(node) => others.iter().position(|other| other.host.as_deref() == Some(node)).map_or(Plan::Local, |index| Plan::Only(field, index)),
@@ -159,16 +163,28 @@ fn forwarded(name: &str, args: &Map<String, Value>) -> (Value, bool) {
     (Value::Object(args), lost)
 }
 
+/// A refused create comes back as a payload with its code, like any refusal.
+fn refused(name: &str, reply: &Value) -> bool {
+    name == "session_create" && reply["code"].is_string()
+}
+
+/// The session that this reply made addressable on the other machine.
+fn created<'a>(name: &str, reply: &'a Result<Value, &'static str>) -> Option<&'a str> {
+    let reply = reply.as_ref().ok().filter(|_| name == "session_create")?;
+    reply.pointer("/create/session_ref")?.as_str()
+}
+
 fn answer(name: &str, host: Option<&str>, reply: Result<Value, &'static str>, lost_callback: bool) -> CallToolResponse {
     match reply {
         Ok(mut value) => {
+            let refused = refused(name, &value);
             if let Some(fields) = value.as_object_mut() {
                 fields.insert("node_ref".into(), json!(host));
                 if lost_callback {
                     fields.insert("callback_warning".into(), json!("no callback comes from another machine; read the session with session_messages"));
                 }
             }
-            CallToolResult::structured(value).into()
+            if refused { CallToolResult::structured_error(value) } else { CallToolResult::structured(value) }.into()
         }
         Err(code) => {
             let read = FLAT.iter().any(|row| row.name == name && row.read_only);
@@ -184,13 +200,15 @@ fn answer(name: &str, host: Option<&str>, reply: Result<Value, &'static str>, lo
 pub(crate) struct Fleet<H> {
     own: Arc<H>,
     owners: Vec<Owner>,
+    /// The session that launched this herder, if one did, is its caller.
+    launched: bool,
 }
 
 impl<H> Fleet<H> {
-    pub(crate) fn new(own: Arc<H>, primary: (&str, &str), readers: &[crate::preflight::Reader]) -> Self {
+    pub(crate) fn new(own: Arc<H>, primary: (&str, &str), launched: bool, readers: &[crate::preflight::Reader]) -> Self {
         let mut owners: Vec<Owner> = readers.iter().map(|(node, id, ..)| (node.clone(), id.clone())).collect();
         owners.push((primary.0.into(), primary.1.into()));
-        Self { own, owners }
+        Self { own, owners, launched }
     }
 }
 
@@ -229,7 +247,8 @@ impl<H: ServerHandler> ServerHandler for Fleet<H> {
         let args = request.arguments.clone().unwrap_or_default();
         let others = all.snapshot().await;
         let shape = Shape::of(&args);
-        match plan(&request.name, &args, &self.owners, &others) {
+        let caller = ctx.extensions.get::<axum::http::request::Parts>().and_then(|parts| parts.extensions.get::<OpenCodeCallerSession>());
+        match plan(&request.name, &args, self.launched || caller.is_some(), &self.owners, &others) {
             Plan::Local => self.own.call_tool(request, ctx).await,
             Plan::Only(field, index) => {
                 let page = json!({"complete":true,"next_cursor":null,"scope":"configured_owner_instances"});
@@ -251,10 +270,7 @@ impl<H: ServerHandler> ServerHandler for Fleet<H> {
                 let other = &others[index];
                 let (args, lost) = forwarded(name, &args);
                 let reply = all.call(&other.key, name, args).await;
-                if name == "session_create"
-                    && let Ok(created) = &reply
-                    && let Some(session) = created.pointer("/create/session_ref").and_then(Value::as_str)
-                {
+                if let Some(session) = created(name, &reply) {
                     all.created(&other.key, session);
                 }
                 Ok(answer(name, other.host.as_deref(), reply, lost))

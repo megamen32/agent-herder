@@ -404,7 +404,7 @@ async fn serve_http<H: ServerHandler + 'static>(
     let instance = owner.instance.clone();
     let peer_profiles = owner.fleet_peers.clone();
     #[cfg(unix)]
-    let backend = Arc::new(neighbour_tools::Fleet::new(backend, (&node, &instance), &readers));
+    let backend = Arc::new(neighbour_tools::Fleet::new(backend, (&node, &instance), sender.is_some(), &readers));
     let service = StreamableHttpService::new(
         move || Ok(backend.clone()),
         Arc::new(LocalSessionManager::default()),

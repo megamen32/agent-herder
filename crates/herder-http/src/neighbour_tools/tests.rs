@@ -43,7 +43,7 @@ fn a_call_goes_to_the_machine_that_owns_what_it_names() {
         ("automation_list", json!({}), Plan::Local),
         ("automation_create", json!({"session_ref":"s-b"}), Plan::Local),
     ] {
-        assert_eq!(plan(name, args.as_object().unwrap(), &[view("own")], &others), expected, "{name} {args}");
+        assert_eq!(plan(name, args.as_object().unwrap(), false, &[view("own")], &others), expected, "{name} {args}");
     }
 }
 
@@ -69,7 +69,7 @@ fn a_created_session_is_known_but_not_listed_before_it_is_read() {
     b.sessions.push(json!({"session_ref":"fresh"}));
     assert!(rows("sessions", &b).is_empty());
     let args = json!({"session_ref":"fresh"});
-    assert_eq!(plan("session_status", args.as_object().unwrap(), &[view("own")], &[b]), Plan::Forward(0, "session_status"));
+    assert_eq!(plan("session_status", args.as_object().unwrap(), false, &[view("own")], &[b]), Plan::Forward(0, "session_status"));
 }
 
 #[test]
@@ -86,5 +86,36 @@ fn a_lost_callback_is_said_and_an_unsent_write_has_no_effect() {
     ] {
         let CallToolResponse::Complete(result) = answer(name, Some("b"), Err(code), false) else { panic!() };
         assert_eq!(result.structured_content.unwrap()["effect"], effect, "{name} {code}");
+    }
+}
+
+#[test]
+fn a_known_caller_hears_about_its_own_children_unless_it_asks_for_more() {
+    let others = [other("b", &[])];
+    for (name, args, expected) in [
+        ("session_list", json!({}), Plan::Local),
+        ("session_list", json!({"scope":"all"}), Plan::Join("sessions")),
+        ("session_list", json!({"node_ref":"b"}), Plan::Only("sessions", 0)),
+        ("discover_nodes", json!({}), Plan::Join("nodes")),
+    ] {
+        assert_eq!(plan(name, args.as_object().unwrap(), true, &[view("own")], &others), expected, "{name} {args}");
+    }
+}
+
+#[test]
+fn a_refused_create_stays_an_error_and_only_a_create_names_a_new_session() {
+    let made = json!({"create":{"effect":"confirmed","session_ref":"s"}});
+    let pending = json!({"code":"create_pending","create":{"session_ref":"s"}});
+    let no = json!({"code":"invalid_model","effect":"none"});
+    for (name, reply, error, session) in [
+        ("session_create", Ok(made.clone()), false, Some("s")),
+        ("session_create", Ok(pending), true, Some("s")),
+        ("session_create", Ok(no), true, None),
+        ("session_create", Err("meshd_send_failed"), true, None),
+        ("session_status", Ok(made), false, None),
+    ] {
+        assert_eq!(created(name, &reply), session, "{name} {reply:?}");
+        let CallToolResponse::Complete(result) = answer(name, Some("b"), reply.clone(), false) else { panic!() };
+        assert_eq!(result.is_error == Some(true), error, "{name} {reply:?}");
     }
 }
