@@ -1,10 +1,11 @@
 //! The reads that follow the one read of a minute tick. A read takes what the open tab already holds and asks the
-//! provider for nothing, so every chat the autopilot works through may be read in the same tick. With one read per
+//! provider for nothing, so several chats may be read in the same tick, those the autopilot works through first. With one read per
 //! minute three parallel runs waited: live 25.12.2026 the leader answered at 04:30:32 and its correction went out at
-//! 04:36:12, because the chat's own turn to be read came only then.
+//! 04:36:12, because the chat's own turn to be read came only then. The same day `/autopilot` sent in a known idle chat was never
+//! seen: idle chats had one read per five minutes, and the tab was closed first.
 use super::{
     discovery::{is_absent, is_failed_read},
-    pace::{Pace, attempt_stamps, may_read, stalest_first},
+    pace::{Pace, attempt_stamps, may_read, only_failed, stalest_first},
 };
 use crate::adapters::chatgpt::passive::{ConversationSnapshot, PassiveError};
 
@@ -35,16 +36,20 @@ pub fn after(result: &Result<Option<ConversationSnapshot>, PassiveError>) -> Aft
     }
 }
 
-/// Pure: the next working chat to read in a tick that has read `read` chats since `started_ms`. The stalest allowed
-/// one goes; `touched` chats (read, absent or failed in this tick) are not tried again. None before the first read:
-/// that one is `pace::pick_read_skipping`'s.
+/// Pure: the next chat to read in a tick that has read `read` chats since `started_ms`: the stalest allowed working
+/// chat, and after them the stalest allowed idle one, so a command sent in a chat herder has already read is seen in
+/// minutes, not after every other open chat had its turn. `touched` chats (read, absent or failed in this tick) are not
+/// tried again, and an idle chat whose every read failed waits for the first read of another tick. None before the
+/// first read: that one is `pace::pick_read_skipping`'s.
 pub fn next(listed: &[String], state: &Pace, now_ms: u64, active: &[String], touched: &[String], read: usize, started_ms: u64) -> Option<String> {
     if read == 0 || read >= PER_TICK || now_ms >= started_ms.saturating_add(BUDGET_MS) {
         return None;
     }
-    stalest_first(listed, &attempt_stamps(state))
+    let (working, idle): (Vec<String>, Vec<String>) = stalest_first(listed, &attempt_stamps(state))
         .into_iter()
-        .find(|chat| active.contains(chat) && !touched.contains(chat) && may_read(state, chat, now_ms, true))
+        .filter(|chat| !touched.contains(chat) && may_read(state, chat, now_ms, active.contains(chat)))
+        .partition(|chat| active.contains(chat));
+    working.into_iter().chain(idle.into_iter().filter(|chat| !only_failed(state, chat))).next()
 }
 
 #[cfg(test)]
