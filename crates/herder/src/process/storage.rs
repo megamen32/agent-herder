@@ -20,6 +20,8 @@ mod worker_launch;
 
 mod lost_supervisor;
 use lost_supervisor::*;
+mod unlaunched_cancel;
+use unlaunched_cancel::*;
 mod types;
 pub use types::*;
 mod files;

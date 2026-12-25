@@ -151,36 +151,21 @@ impl ExecutionStore {
     /// Launch markers, an active worker, uncertain states, and Attach are refused.
     pub fn try_cancel_unlaunched(&self, execution_ref: &str) -> io::Result<UnlaunchedCancellation> {
         let dir = self.execution_directory(execution_ref)?;
-        enum Proof {
-            NotProven,
-            Cancelled,
-            AlreadyTerminal,
-        }
-        let outcome = (|| -> io::Result<Proof> {
+        let outcome = (|| -> io::Result<UnlaunchedOutcome> {
             let Some(_launch) = lock(&dir.join("launch.lock"), false)? else {
-                return Ok(Proof::NotProven);
+                return Ok(UnlaunchedOutcome::NotProven);
             };
             let Some(_worker) = lock(&dir.join("worker.lock"), false)? else {
-                return Ok(Proof::NotProven);
+                return Ok(UnlaunchedOutcome::NotProven);
             };
             let gate = lock(&dir.join("record.lock"), true)?.expect("blocking lock");
             let mut record = self.load_record(execution_ref)?;
-            if !matches!(record.request, ExecutionRequest::Start(_)) {
-                return Ok(Proof::NotProven);
-            }
-            if record.receipt.is_some() {
-                return Ok(Proof::AlreadyTerminal);
-            }
-            if record.state != ExecutionState::Prepared
-                || record.worker.is_some()
-                || record.tree_scope.is_some()
-                || record.process.is_some()
-                || record.started_at_unix_ms.is_some()
-                || record.heartbeat_at_unix_ms.is_some()
-                || record.root_exit.is_some()
-                || !record.observed_members.is_empty()
-            {
-                return Ok(Proof::NotProven);
+            match unlaunched_record_proof(&record) {
+                UnlaunchedRecordProof::NotProven => return Ok(UnlaunchedOutcome::NotProven),
+                UnlaunchedRecordProof::AlreadyTerminal => {
+                    return Ok(UnlaunchedOutcome::AlreadyTerminal);
+                }
+                UnlaunchedRecordProof::MayBeCancelled => {}
             }
             for name in [
                 "launch.json",
@@ -190,7 +175,7 @@ impl ExecutionStore {
                 "stderr.log",
             ] {
                 match fs::symlink_metadata(dir.join(name)) {
-                    Ok(_) => return Ok(Proof::NotProven),
+                    Ok(_) => return Ok(UnlaunchedOutcome::NotProven),
                     Err(e) if e.kind() == io::ErrorKind::NotFound => (),
                     Err(e) => return Err(e),
                 }
@@ -217,26 +202,14 @@ impl ExecutionStore {
             let expected = receipt.clone();
             self.finish_locked(&mut record, receipt, &gate)?;
             Ok(if record.receipt.as_ref() == Some(&expected) {
-                Proof::Cancelled
+                UnlaunchedOutcome::Cancelled
             } else {
-                Proof::AlreadyTerminal
+                UnlaunchedOutcome::AlreadyTerminal
             })
         })()?;
         // Release all operation locks before reporting a fresh snapshot or
         // letting the caller perform ordinary resource finalization hooks.
         let snapshot = self.status(execution_ref)?;
-        Ok(match outcome {
-            Proof::Cancelled => UnlaunchedCancellation::Cancelled(snapshot),
-            Proof::AlreadyTerminal => UnlaunchedCancellation::AlreadyTerminal(snapshot),
-            // A terminal receipt is immutable proof even while a finalization-only
-            // worker still holds worker.lock. Attach never gains no-effect proof.
-            Proof::NotProven
-                if matches!(snapshot.record.request, ExecutionRequest::Start(_))
-                    && snapshot.record.receipt.is_some() =>
-            {
-                UnlaunchedCancellation::AlreadyTerminal(snapshot)
-            }
-            Proof::NotProven => UnlaunchedCancellation::NotProven(snapshot),
-        })
+        Ok(unlaunched_cancellation(outcome, snapshot))
     }
 }
