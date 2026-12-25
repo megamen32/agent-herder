@@ -31,11 +31,12 @@ pub(super) struct Side {
     writer: Writer,
     waiters: Mutex<HashMap<u64, mpsc::SyncSender<Value>>>,
     next: AtomicU64,
+    instance: String,
 }
 
 impl Side {
-    pub(super) fn new(writer: Writer) -> Arc<Self> {
-        Arc::new(Self { writer, waiters: Mutex::new(HashMap::new()), next: AtomicU64::new(BASE) })
+    pub(super) fn new(writer: Writer, instance: &str) -> Arc<Self> {
+        Arc::new(Self { writer, waiters: Mutex::new(HashMap::new()), next: AtomicU64::new(BASE), instance: instance.to_owned() })
     }
 
     /// Called by the frame pump: whether the frame answers a side read (then it is not the
@@ -59,14 +60,15 @@ impl Side {
         }
         let (answer, answered) = mpsc::sync_channel(1);
         self.waiters.lock().map_err(|_| AhapError::Read(ReadFailure::Unavailable))?.insert(id, answer);
-        let result = self.exchange(data, &answered, deadline);
+        let who = super::read_failure::subject(&self.instance, &params);
+        let result = self.exchange(data, &answered, deadline, method, &who);
         if let Ok(mut waiters) = self.waiters.lock() {
             waiters.remove(&id);
         }
         result
     }
 
-    fn exchange(&self, data: Vec<u8>, answered: &mpsc::Receiver<Value>, deadline: Instant) -> Result<Value, AhapError> {
+    fn exchange(&self, data: Vec<u8>, answered: &mpsc::Receiver<Value>, deadline: Instant, method: &str, who: &str) -> Result<Value, AhapError> {
         let unavailable = || AhapError::Read(ReadFailure::Unavailable);
         let (ack, acked) = mpsc::sync_channel(1);
         self.writer.send((data, ack)).map_err(|_| unavailable())?;
@@ -81,7 +83,7 @@ impl Side {
         match (frame.get("result"), frame.get("error")) {
             (Some(result), None) => Ok(result.clone()),
             (None, Some(error)) if error.get("code").and_then(Value::as_i64).is_some() => {
-                Err(AhapError::Read(ReadFailure::remote(error)))
+                Err(AhapError::Read(ReadFailure::remote_of(error, method, who)))
             }
             _ => Err(unavailable()),
         }
