@@ -1,6 +1,6 @@
 //! Pure AHAP failure classification: no I/O, no process or clock access.
 
-use super::read_failure::safe_read;
+use crate::adapters::ahap_contract::may_retry;
 use crate::domain::adapter::BrowserSendDiagnostic;
 use crate::error::browser_send_diagnostic;
 use serde_json::Value;
@@ -77,8 +77,10 @@ pub(super) fn admitted_turn_failed(method: &str, error: &Value) -> Option<super:
     Some(super::AhapError::TurnFailed { reason, data: Value::Object(fields) })
 }
 
+/// After a lost runner only a read may start a new one: it submits nothing, so nothing can happen twice.
+/// Which methods read is declared once, in the contract.
 pub(super) fn should_restart(transport_closed: bool, timeout_reaped: bool, method: &str) -> bool {
-    (transport_closed || timeout_reaped) && safe_read(method)
+    (transport_closed || timeout_reaped) && may_retry(method)
 }
 
 /// Longest runner reason carried to the caller; longer text is cut.

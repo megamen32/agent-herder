@@ -9,6 +9,9 @@ fn closed_transport_only_restarts_for_safe_reads() {
         (false, false, "listSessions", false),
         (false, true, "listSessions", true),
         (false, true, "getSessionMessages", true),
+        (false, true, "getSession", true),
+        (true, false, "getRawTranscript", true),
+        (false, true, "a method nobody declared", false),
         (true, false, "sendMessage", false),
         (false, true, "sendMessage", false),
         (false, true, "createSession", false),
@@ -78,4 +81,22 @@ fn a_send_waiting_behind_a_read_that_times_out_goes_to_a_new_runner_once() {
         trace.lines().collect::<Vec<_>>(),
         ["initialize", "init", "getSessionMessages", "initialize", "init", "sendMessage"]
     );
+}
+
+/// Live 25.12 23:18: a search read the raw text of a long chat until its deadline, herder ended the runner, and for
+/// minutes every status of that instance was refused, because neither method counted as a read.
+#[test]
+fn any_read_starts_a_new_runner_after_any_read_that_timed_out() {
+    let script = SCRIPT
+        .replace("'getSessionMessages'", "'getSessionMessages','getSession','getRawTranscript'")
+        .replace("elif m=='createSession'", "elif m=='getRawTranscript':sys.stdin.readline();v=None\n elif m=='createSession'")
+        .replace("elif m=='sendMessage':time.sleep(1);", "elif m=='sendMessage':");
+    for next in ["getSession", "sendMessage"] {
+        let (_f, mut client) = fixture(&script, Duration::from_secs(5));
+        client.timeout = Duration::from_millis(300);
+        assert!(client.call("getRawTranscript", json!({"id":"long"})).is_err());
+        client.timeout = Duration::from_secs(5);
+        let answer = client.call(next, json!({"id":"ses","options":{"message":"x"}}));
+        assert!(answer.is_ok(), "{next}: {answer:?}");
+    }
 }
