@@ -44,7 +44,7 @@ try {
   let releaseOldJobs,releaseCancels,releaseParallelFailures;
   try {
     const rows=['job-a','job-b'].map(id=>({id,kind:'fixture',state:'running',createdAt:'2026-01-01T00:00:00Z',updatedAt:'2026-01-01T00:00:01Z',resultRef:'result:'+id}));
-    const cancels=[],pageErrors=[];let reads=0,failMode;
+    const cancels=[],pageErrors=[];let reads=0,failMode,readFailure=false;
     jobsPage.on('pageerror',error=>pageErrors.push(error.message));
     const heldOld=new Promise(resolve=>{releaseOldJobs=resolve;});
     const heldCancel=new Promise(resolve=>{releaseCancels=resolve;});
@@ -62,6 +62,7 @@ try {
       if(url.pathname==='/api/jobs'&&method==='GET'){
         assert.equal(url.searchParams.get('limit'),'100');
         const n=++reads;
+        if(readFailure)return route.fulfill({status:503,json:{error:'fixture list read failed'}});
         if(n===2){await heldOld;return route.fulfill({json:{jobs:rows.map(r=>({...r,statusMessage:'old refresh'}))}});}
         return route.fulfill({json:{jobs:rows.map(r=>({...r,statusMessage:n===1?'initial refresh':'new refresh'}))}});
       }
@@ -133,5 +134,28 @@ try {
       remaining:{a:false,b:true,posts:['job-a'],reloads:1}
     },'failed cancellation reconciles once, no automatic repeat, and exact per-job warnings survive independent attempts');
     console.log('jobs cancellation fixture: HTTP/network unknown, one reload each, both independent warnings retained, explicit A success clears only A');
+    failMode='parallel';
+    const repeatStart=cancels.length,repeatReads=reads;
+    const againA=jobsPage.waitForRequest(req=>req.method()==='POST'&&new URL(req.url()).pathname==='/api/jobs/job-a/cancel',{timeout:10000});
+    const againB=jobsPage.waitForRequest(req=>req.method()==='POST'&&new URL(req.url()).pathname==='/api/jobs/job-b/cancel',{timeout:10000});
+    await Promise.all([jobsPage.locator('.jobs-list').evaluate(list=>{const buttons=list.querySelectorAll('button.danger-button');buttons[0].click();buttons[1].click();}),againA,againB]);await settle();
+    const activeWarnings=await warnings();
+    const pending={a:activeWarnings.includes('job-a'),b:activeWarnings.includes('job-b'),prefixed:activeWarnings.includes('Не удалось обновить задачи:'),posts:cancels.slice(repeatStart).map(item=>item.id).sort(),reloads:reads-repeatReads};
+    rows[0].state='completed';
+    const beforeTerminal=reads,beforeWrites=cancels.length;
+    await refresh.click();
+    await jobsPage.locator('.job-card').filter({hasText:'job-a'}).getByText('Завершена',{exact:true}).waitFor();
+    const terminalWarnings=await warnings();
+    const terminal={a:terminalWarnings.includes('job-a'),b:terminalWarnings.includes('job-b'),prefixed:terminalWarnings.includes('Не удалось обновить задачи:'),reads:reads-beforeTerminal,writes:cancels.length-beforeWrites};
+    readFailure=true;
+    await refresh.click();
+    await jobsPage.getByText(/fixture list read failed/).waitFor();
+    const readWarnings=await jobsPage.locator('.background-jobs-panel .statistics-warning').allTextContents();
+    assert.deepEqual({pending,terminal,read:{list:readWarnings.some(line=>line.includes('Не удалось обновить задачи: fixture list read failed')),b:readWarnings.some(line=>line.includes('job-b')&&!line.includes('Не удалось обновить задачи:')),a:readWarnings.some(line=>line.includes('job-a')),writes:cancels.length-beforeWrites}},{
+      pending:{a:true,b:true,prefixed:false,posts:['job-a','job-b'],reloads:2},
+      terminal:{a:false,b:true,prefixed:false,reads:1,writes:0},
+      read:{list:true,b:true,a:false,writes:0}
+    },'terminal exact A hides only its warning; active B remains separate from actual read failure');
+    console.log('jobs terminal fixture: A terminal warning hidden, active B remains, read error labelled separately and no extra POST');
   } catch(error){console.error((await jobsPage.locator('body').innerText()).slice(-2000));throw error;} finally {releaseOldJobs?.();releaseCancels?.();releaseParallelFailures?.();await jobsPage.close();}
 } finally { await browser.close(); }

@@ -67,3 +67,17 @@ it("displays completed days inclusively through thirty days, then months", () =>
     expect(labels).toEqual([...cases.map(([, label])=>label), ""]);
   } finally { clock.mockRestore(); }
 });
+
+
+it("projects cancellation warnings only away from exact terminal jobs", async () => {
+  const {visibleCancelWarnings}=await import("../src/web-ui/scheduled-tasks.js");
+  const warnings = new Map([["a","warning a"],["b","warning b"],["missing","warning missing"]]);
+  for (const state of ["completed","failed","cancelled","interrupted"] as const) {
+    expect(visibleCancelWarnings([{id:"a",state},{id:"b",state:"running"}],warnings)).toEqual(["warning b","warning missing"]);
+  }
+  for (const state of ["queued","running","waiting","cancelling"] as const) {
+    expect(visibleCancelWarnings([{id:"a",state},{id:"b",state:"running"}],warnings)).toEqual(["warning a","warning b","warning missing"]);
+  }
+  expect(visibleCancelWarnings([],warnings)).toEqual(["warning a","warning b","warning missing"]);
+  expect(warnings.size).toBe(3);
+});
