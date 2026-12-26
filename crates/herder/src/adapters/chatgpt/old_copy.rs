@@ -1,7 +1,7 @@
 //! A page whose own data stopped at an older turn, while it already draws a newer one (live 24.12: the request of the
 //! page failed, the site answered the chat all the same). The minute sweep of the autopilot reads those data, saw nothing
 //! new and gave the run up after half an hour. Loaded again, the page has the turn in its data.
-use super::{ChatGptReadError, ChatGptReader, NormalizedMessage, answer_events::PagePrompt, passive::ConversationSnapshot};
+use super::{ChatGptReadError, ChatGptReader, NormalizedMessage, Role, answer_events::PagePrompt, passive::ConversationSnapshot};
 use std::{collections::HashMap, sync::Mutex, time::Duration};
 
 /// A turn that started less than this ago may still run: its data come with its end.
@@ -10,6 +10,14 @@ const AGAIN_MS: u64 = 120_000;
 const LOADS: u8 = 3;
 /// Pauses before each look after the load.
 const LOOKS_MS: [u64; 4] = [1_000, 1_500, 2_500, 4_000];
+
+/// The status of the last message when its turn has no final answer and the page does not work on it.
+pub(crate) const BROKE_OFF: &str = "herder_broke_off";
+
+/// Pure: whether the last message leaves its turn open: it is the prompt, or an answer that is not the final one.
+fn turn_open(rows: &[NormalizedMessage]) -> bool {
+    rows.last().is_some_and(|last| last.role == Role::User || last.end_turn != Some(true) || last.completion_status.as_deref() != Some("finished_successfully"))
+}
 
 /// Pure: the prompt of the last turn the page draws with an answer, when the rows of its data do not have it.
 pub(super) fn missing_turn(rows: &[NormalizedMessage], page: &[PagePrompt]) -> Option<String> {
@@ -48,7 +56,7 @@ impl ChatGptReader {
     /// The conversation for the sweep. A page that draws a finished turn its data do not have is loaded once more; never
     /// while it writes, or while somebody's text is in its box. The first reading stands when that does not help.
     pub(super) async fn current_snapshot(&mut self, chat: &str) -> Result<ConversationSnapshot, ChatGptReadError> {
-        let (first, _, missing) = match self.snapshot_page(chat, false, false).await {
+        let (mut first, _, missing) = match self.snapshot_page(chat, false, false).await {
             Ok(read) => read,
             Err(error) => {
                 // The next sweep reads what the page loads now.
@@ -57,7 +65,13 @@ impl ChatGptReader {
             }
         };
         Self::opened(chat);
-        let Some(prompt) = missing else { return Ok(first) };
+        let Some(prompt) = missing else {
+            // The data of a turn that broke off look like those of one that still runs: only the page tells them apart.
+            if turn_open(&first.messages) && self.cdp.calm().await && let Some(last) = first.messages.last_mut() {
+                last.completion_status = Some(BROKE_OFF.into());
+            }
+            return Ok(first);
+        };
         let items = self.cdp.ring_events(chat).await.unwrap_or_default();
         let now = chrono::Utc::now().timestamp_millis().max(0) as u64;
         if !self.cdp.calm().await || !book(chat, &prompt, super::network_events::turn_at(&items, chat), now) {

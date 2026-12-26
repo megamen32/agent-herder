@@ -114,3 +114,32 @@ fn autopilot_last_stop_an_old_copy_of_the_chat_does_not_end_the_run() {
     let (chat, _) = read(chat, &["u1", "r1", "u3", "r3"], 1_800_000);
     assert_eq!(chat.last_stop.map(|stop| stop.reason).as_deref(), Some("progress timed out"));
 }
+
+/// Live 26.12.2026 10:19-10:49, chat 6b2f55f2: the answer to a correction broke off after one sentence, and the run waited
+/// half an hour and stopped with "progress timed out". It is told to go on after ten minutes.
+#[test]
+fn a_run_whose_answer_broke_off_goes_on_instead_of_timing_out() {
+    use crate::adapters::chatgpt::BROKE_OFF;
+    let row = |id: &str, role: Role, status: Option<&str>| NormalizedMessage {
+        id: id.into(), role, text: id.into(), attachments: vec![], create_time: None, model: None, phase: None, completion_status: status.map(str::to_owned), end_turn: None,
+    };
+    let roles = Reservation { worker: "p/c".into(), summarizer: "s".into(), leader: "l".into() };
+    let look = |chat: ChatRecord, status: Option<&str>, minute: u64| {
+        let snapshot = ConversationSnapshot { messages: vec![row("cmd", Role::User, None), row("u", Role::User, None), row("a", Role::Assistant, status)], omitted: Some(false), contiguous_tail_start: None };
+        let view = Observation::View { snapshot: &snapshot, status: Status::Running, roles: &roles, others: &[], callback: None, receipt: None, entry_cursor: None, declared: None };
+        tick::tick(chat, view, minute * 60_000)
+    };
+    let mut chat = running("k");
+    chat.cursor = Some("u".into());
+    let run = chat.runtime.run.as_mut().unwrap();
+    (run.expected_user, run.cursor) = (Some("u".into()), "u".into());
+    let (chat, effects) = look(chat, None, 1);
+    assert!(effects.is_empty(), "{effects:?}");
+    let (working, effects) = look(chat.clone(), None, 12);
+    assert!(effects.is_empty() && working.active.is_some(), "a long turn the page works on is left alone: {effects:?}");
+    let (chat, effects) = look(chat, Some(BROKE_OFF), 12);
+    assert!(matches!(effects.as_slice(), [Effect::SendCorrection { text, .. }] if text.contains("оборвался")), "{effects:?}");
+    // The word to go on is on its way: it is not said twice, and the run lives on.
+    let (chat, effects) = look(chat, Some(BROKE_OFF), 31);
+    assert!(effects.is_empty() && chat.active.is_some(), "{effects:?}");
+}

@@ -461,7 +461,7 @@ fn observe_turn(
         Duration::from_secs(1800),
     );
     match turn {
-        Turn::Waiting => vec![],
+        Turn::Waiting => super::broken_turn::go_on(chat, messages, at),
         Turn::Failed(_) => fail(chat),
         Turn::TimedOut => apply(chat, Event::TimedOut),
         Turn::Completed {
@@ -559,7 +559,7 @@ fn stop(chat: &mut ChatRecord, reason: String) -> Vec<Effect> {
     chat.runtime.pending.clear();
     std::iter::once(Effect::StopRun { run_key, reason }).chain(finish).collect()
 }
-fn apply(chat: &mut ChatRecord, event: Event) -> Vec<Effect> {
+pub(super) fn apply(chat: &mut ChatRecord, event: Event) -> Vec<Effect> {
     let run = chat.runtime.run.as_mut().unwrap();
     let (state, action) = autopilot_loop::advance(run.state.clone(), event);
     run.state = state;

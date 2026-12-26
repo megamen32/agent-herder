@@ -65,6 +65,57 @@ async fn the_sweep_loads_a_page_whose_data_lack_the_turn_it_draws_unless_somebod
     }
 }
 
+/// A page whose last turn has one message and no final one; `calm`: no stop button, no open stream, an empty box.
+struct Unfinished { scope: String, calm: bool, last: Value }
+
+impl BrowserMcp for Unfinished {
+    fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
+        crate::adapters::browser::schema_check::assert_valid(tool, &args);
+        Ok(match tool {
+            "browser_tab_claim" => json!({"lease": {"leaseId": "lease-1"}, "sessionId": "session"}),
+            "browser_script_events" => json!({"events": [], "next": 0}),
+            "browser_cdp" => {
+                let expression = args["params"]["expression"].as_str().unwrap_or_default();
+                let value = if expression.contains("herder.chatgpt.read") {
+                    json!({"origin": "https://chatgpt.com", "scope": self.scope, "value": {"id": CHAT, "omitted": false, "contiguous_tail_start": null,
+                        "messages": [{"id": "u1", "role": "user", "text": "go on", "attachments": [], "create_time": 1.0, "model": null}, self.last]}})
+                } else if expression.contains("data-final-response") {
+                    json!(self.calm)
+                } else {
+                    json!(true)
+                };
+                json!({"result": {"value": value}})
+            }
+            _ => Value::Null,
+        })
+    }
+}
+
+/// Live 26.12 10:19, chat 6b2f55f2: the answer broke off after one sentence and the page showed no stop button. Its data look
+/// like those of a turn that still runs; only the page tells them apart.
+#[tokio::test(start_paused = true)]
+async fn the_sweep_names_a_turn_without_a_final_answer_that_the_page_does_not_work_on() {
+    let row = |change: Value| {
+        let mut row = json!({"id": "a1", "role": "assistant", "text": "one sentence", "attachments": [], "create_time": 2.0, "model": null});
+        for (key, value) in change.as_object().unwrap() { row[key] = value.clone(); }
+        row
+    };
+    for (name, calm, last, broke_off) in [
+        ("it broke off", true, row(json!({})), true),
+        ("a note between two calls", true, row(json!({"completionStatus": "finished_successfully", "endTurn": false})), true),
+        ("no answer at all", true, row(json!({"role": "user"})), true),
+        ("the page works on it", false, row(json!({})), false),
+        ("it is finished", true, row(json!({"completionStatus": "finished_successfully", "endTurn": true})), false),
+    ] {
+        let page = Arc::new(Unfinished { scope: "b".repeat(64), calm, last });
+        let identity = CdpTargetIdentity { node_id: "n".into(), instance_id: "i".into(), browser_context_id: String::new(), target_id: String::new() };
+        let connection = PageConnection::claim_bezbrowser(page.clone(), "browser".into(), identity, Some("bezbrowser-tab-6"), "https://chatgpt.com", None, None).await.unwrap();
+        let mut reader = ChatGptReader::from_extension(connection, &page.scope, false);
+        let read = reader.current_snapshot(CHAT).await.unwrap();
+        assert_eq!(read.messages.last().unwrap().completion_status.as_deref() == Some(super::BROKE_OFF), broke_off, "{name}");
+    }
+}
+
 impl BrowserMcp for Page {
     fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
         crate::adapters::browser::schema_check::assert_valid(tool, &args);

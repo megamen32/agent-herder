@@ -259,3 +259,19 @@ fn a_continue_or_a_person_ends_the_count_of_waits() {
     let (s, _) = verdict(result(s, "2", "works", 130).0, "2", Verdict::Continue("next".into()), 131);
     assert_eq!(s.outage_waits, 0);
 }
+
+#[test]
+fn a_turn_that_broke_off_goes_on_three_times_in_a_row_and_then_the_run_asks() {
+    let mut s = state();
+    for turn in 0..MAX_BROKEN_TURNS {
+        let input = format!("u{turn}");
+        let (next, action) = advance(s, Event::TurnBrokeOff { input: input.clone(), at: 600 });
+        assert_eq!(action, Action::SendCorrection { text: GO_ON_AFTER_BREAK.into(), delivery_key: delivery_key("run", &format!("broke-off:{input}")) });
+        assert_eq!((next.phase.clone(), next.last_progress_at), (Phase::Waiting, 600));
+        s = confirm(next, &format!("broke-off:{input}"), 601);
+    }
+    let (asks, action) = advance(s.clone(), Event::TurnBrokeOff { input: "u9".into(), at: 700 });
+    assert!(matches!(asks.phase, Phase::Paused { .. }) && matches!(action, Action::NotifyPaused { .. }));
+    // A finished turn starts the row anew.
+    assert_eq!(result(s, "r", "done a step", 700).0.broken_turns, 0);
+}
