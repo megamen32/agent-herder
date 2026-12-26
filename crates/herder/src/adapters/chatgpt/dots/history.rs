@@ -293,7 +293,8 @@ impl RoomHistory {
         let Some(at) = remembered.rows.iter().position(|row| row.id == first.id) else { return };
         let Ok(rows) = join(remembered.rows[..at].to_vec(), &self.rows) else { return };
         self.rows = rows;
-        self.next = remembered.next.clone();
+        // This read may have just found the beginning of the room behind the oldest remembered row.
+        if at > 0 || self.next.is_some() { self.next = remembered.next.clone(); }
     }
 
     /// What the next read may recall: the newest `MAX_REMEMBERED` rows. A legacy cursor read leaves nothing.

@@ -69,6 +69,15 @@ fn the_beginning_of_the_room_is_remembered_and_the_memory_is_bounded() {
     again.recall(&seen);
     assert_eq!(again.older_cursor(), None);
 
+    // Remembered before anybody looked behind the first row: the read that finds nothing there is believed.
+    let unsure = start(&page(1..=3), 3).remember().unwrap();
+    let mut found = start(&page(2..=3), 9);
+    found.recall(&unsure);
+    found.accept_older(&id(1), &room("person"), &page([])).unwrap();
+    found.recall(&unsure);
+    assert_eq!(found.older_cursor(), None);
+    assert!(!found.finish().unwrap().omitted);
+
     let mut long = start(&page(601..=1200), 1200);
     long.accept_older(&id(601), &room("person"), &page(1..=600)).unwrap();
     let kept = long.remember().unwrap();
