@@ -35,23 +35,55 @@ fn count(child: &DeadChat, op: &str) -> usize {
 
 /// One run holds the only slot with an expired ask, a second one waits for the slot.
 async fn expired_and_queued(directory: &std::path::Path, child: &Arc<DeadChat>) -> (Arc<WorkflowApplication>, String, String) {
+    let runs = queued_behind(directory, child, "async function main() { return await ask('expired', { model: 'sol', maxMs: 20000 }); }").await;
+    set(&runs.0, &runs.1, "started_at", json!(1));
+    runs
+}
+
+async fn queued_behind(directory: &std::path::Path, child: &Arc<DeadChat>, source: &str) -> (Arc<WorkflowApplication>, String, String) {
     let mut application = hosted(directory, child.clone());
     Arc::get_mut(Arc::get_mut(&mut application).unwrap().host.as_mut().unwrap()).unwrap().reader = child.clone();
     application.slots.lock().unwrap().limits.insert(("test-instance".into(), "sol".into()), 1);
-    let start = |id: &str, options: &str| {
-        let source = format!("async function main() {{ return await ask('{id}', {{ model: 'sol'{options} }}); }}");
-        application.start_run(id.into(), source, Value::Null).unwrap().id
-    };
-    let first = start("expired", ", maxMs: 20000");
+    let first = application.start_run("expired".into(), source.into(), Value::Null).unwrap().id;
     wait_for_dispatch(&application, &first, "dispatched").await;
-    let second = start("queued", "");
+    let second = application.start_run("queued".into(),
+        "async function main() { return await ask('queued', { model: 'sol' }); }".into(), Value::Null).unwrap().id;
     wait_for_dispatch(&application, &second, "queued_for_slot").await;
-    set(&application, &first, "started_at", json!(1));
     (application, first, second)
 }
 
 fn set(application: &WorkflowApplication, id: &str, field: &str, value: Value) {
     application.jobs.update(id, |job| job.result.as_mut().unwrap()["dispatch"][FIRST][field] = value.clone()).unwrap();
+}
+
+#[tokio::test]
+async fn an_abandoned_predecessor_releases_its_slot_while_the_run_keeps_waiting() {
+    let directory = tempfile::tempdir().unwrap();
+    let child = Arc::new(DeadChat::default());
+    let source = "async function main() {
+        try { return await ask('first', { model: 'sol', maxMs: 20000, retries: 1 }); }
+        catch (error) { if (!String(error).includes('outcome unknown')) throw error; await sleep(60000); }
+    }";
+    let (application, first, second) = queued_behind(directory.path(), &child, source).await;
+
+    let result = application.jobs.get(&first).unwrap().unwrap().result.unwrap();
+    let journal = serde_json::from_value(result["journal"].clone()).unwrap();
+    let call = serde_json::from_value(result["pending"][0].clone()).unwrap();
+    application.fail_ask(&first, source, &journal, &call, "quota");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let result = application.jobs.get(&first).unwrap().unwrap().result.unwrap();
+            if result["pending"][0]["args"]["continue_key"] == FIRST { break; }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }).await.expect("retry is pending before it takes over the slot");
+    assert!(first_dispatch(&application, &first)["slot"].is_array());
+    set(&application, &first, "started_at", json!(1));
+    set(&application, &first, "expiry_seen_at", json!(1));
+    application.tick();
+    assert!(first_dispatch(&application, &first)["slot"].is_null());
+    wait_for_dispatch(&application, &second, "dispatched").await;
+    assert_eq!(count(&child, "deliver"), 2);
 }
 
 #[tokio::test]
