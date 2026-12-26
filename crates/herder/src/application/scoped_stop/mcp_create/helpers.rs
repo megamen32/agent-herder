@@ -34,6 +34,15 @@ pub(super) fn valid_owner_model(model: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-/:$".contains(&b))
 }
+/// A model as a page shows it in its picker, name and level: `6.2 Sol Instant`.
+fn valid_model_label(model: &str) -> bool {
+    !model.trim().is_empty() && model.len() <= 200 && !model.contains(char::is_control)
+}
+/// Whether this create may name `model`: a trusted owner takes a model id, and an adapter that selects a model on every
+/// send (`per_send`) takes a picker label with the first message.
+pub(super) fn model_accepted(owner: bool, per_send: bool, model: &str) -> bool {
+    owner && valid_owner_model(model) || per_send && valid_model_label(model)
+}
 pub(super) fn first_message_settings(
     settings: Option<crate::domain::turn_settings::TurnSettings>,
     model_at_create: bool,

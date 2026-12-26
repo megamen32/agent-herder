@@ -34,6 +34,9 @@ pub struct Account {
     /// The app the executor works through; every correction names it (`prompts::with_mention`).
     #[serde(default)]
     pub mention: Option<String>,
+    /// The model every message of the autopilot to a browser chat names, and a chat the task moves to. None is herder's own default.
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 impl Account {
@@ -277,7 +280,7 @@ mod tests {
     fn autopilot_tick_loop_chats_of_an_account_have_their_own_worker() {
         let account = Account {
             profile: "p".into(), account: "a".into(), worker: "w".into(), summarizer: "sum".into(), leader: "lead".into(),
-            callback: None, instance: None, mention: None,
+            callback: None, instance: None, mention: None, model: None,
         };
         assert_eq!(account.chat_reservation("chat"), reservation("chat"));
     }

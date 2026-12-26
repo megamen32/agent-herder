@@ -70,6 +70,10 @@ The goal is kept: its run begins with the first answer in that session. A turn a
   without `@`: every new correction then starts with «Продолжай через @name.» (a pause notice does not, and a
   repeated delivery keeps the text it was created with). Users name their app differently, so there is no default, and
   without the setting nothing is added. The file is read on every sweep.
+- `model` of an account with a ChatGPT browser profile is a label of the model picker, model and level, for example
+  `6.2 Sol Instant`. Every message of the autopilot to a work chat names it, a pause notice and the first message of a chat the
+  task moves to as well. Without it they go out on herder's default, the free Instant, whatever the first message used. The
+  questions to the summarizer and the leader do not take it. A level above Instant spends the account's paid limits.
 - Every chat with an open run is read every minute, up to 5 chats a tick; of the other chats one is read a minute.
 - A work chat whose tab is closed is opened again, one chat a minute. Until then its run is
   kept by the stored record: a correction that is already decided is sent, and the time limit still counts. An answer of
