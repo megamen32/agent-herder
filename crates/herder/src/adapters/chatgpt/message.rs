@@ -18,6 +18,6 @@ pub struct NormalizedMessage {
     #[serde(rename = "endTurn", skip_serializing_if = "Option::is_none")]
     pub end_turn: Option<bool>,
     /// Whether the turn this answer ends called a tool. `None`: the read does not know.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "super::turn_calls::from_row")]
     pub tools: Option<bool>,
 }

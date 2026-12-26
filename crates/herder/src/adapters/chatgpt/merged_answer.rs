@@ -54,7 +54,7 @@ mod tests {
     }
     fn turn(prompt: &str, answer: &str) -> Confirmed {
         let part = |id: &str| Answer { message_id: id.into(), text: format!("part {id}") };
-        Confirmed { prompt: Some(part(prompt)), answer: part(answer), at_ms: Some(2_000) }
+        Confirmed { prompt: Some(part(prompt)), answer: part(answer), tools: None, at_ms: Some(2_000) }
     }
 
     #[test]
