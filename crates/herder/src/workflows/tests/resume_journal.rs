@@ -471,7 +471,7 @@ fn named_step_replay_preserves_undefined_separately_from_null() {
     assert_eq!(first[0].args, json!({"undefined": true})); let mut journal = Journal::new();
     journal.insert(first[0].key.clone(), workflows_core::journal::step_journal_value(&first[0].args));
     let StepResult::Suspended(second) = run_step(source, &journal, &Value::Null) else { panic!("null step must be journaled"); };
-    assert_eq!(second[0].args, json!({"value": null, "undefined": false}));
+    assert_eq!(second[0].args, json!({"value": null}));
     journal.insert(second[0].key.clone(), workflows_core::journal::step_journal_value(&second[0].args));
     assert_eq!(run_step(source, &journal, &Value::Null), StepResult::Completed(json!(["undefined", "null"])));
 }

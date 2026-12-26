@@ -176,7 +176,7 @@ const __step = async (parentCall, name, options, fn) => {
     return replay.ok === false ? Promise.reject(replay.error) : replay.undefined === true ? undefined : replay.value;
   }
   const value = await fn(makeFacade(scopedCall));
-  return scopedCall("step", { value, undefined: value === undefined }, stepKey).then(() => value);
+  return scopedCall("step", value === undefined ? { undefined: true } : { value }, stepKey).then(() => value);
 };
 const __global = makeFacade(__c);
 const { agent, sleep, wait, mcp, exec, git, herder, http, browser, state, deliver, callback, now, decide, log, report, phase, artifact, ask, autopilot, autopilotRun } = __global;

@@ -157,7 +157,7 @@ pub fn receipt_to_read<'a>(answer: &'a JournalValue, args: &Value) -> Option<&'a
     }
 }
 
-/// Builds the guest response. `loaded` is what the host observed for `receipt_to_read`, if anything.
+/// Legacy entries with no marker retain their JSON null fallback.
 pub fn step_journal_value(args: &Value) -> JournalValue {
     if args["undefined"] == true {
         JournalValue::Undefined { undefined: true, rev: 0, issued_rev: 0 }
