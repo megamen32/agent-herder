@@ -25,7 +25,8 @@ pub fn plan(chat: ChatRecord, observation: Observation<'_>, now_ms: u64) -> (Cha
 /// callback past the limit is dropped (`exhausted_keys` names it for the sweep warning).
 /// A correction made by this tick names the app `mention`; the record keeps that text, so a repeat is the same message.
 pub fn plan_with(chat: ChatRecord, observation: Observation<'_>, now_ms: u64, redeliver: bool, mention: Option<&str>) -> (ChatRecord, Vec<Step>) {
-    let chat = drop_exhausted(chat);
+    let mut chat = drop_exhausted(chat);
+    chat.runtime.app = mention.is_some();
     let known: HashSet<String> = chat.runtime.pending.iter().chain(&chat.runtime.callbacks).map(|intent| intent.key.clone()).collect();
     let owed: Vec<Step> = stop_receipt::owed_steps(&chat.runtime.pending)
         .into_iter()

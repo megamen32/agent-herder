@@ -29,7 +29,7 @@ fn table_the_wait_counts_from_the_first_idle_look_and_ends_with_the_turn() {
     use crate::adapters::chatgpt::Role;
     let row = |status: Option<&str>| NormalizedMessage {
         id: "a".into(), role: Role::Assistant, text: "t".into(), attachments: vec![], create_time: None, model: None, phase: None,
-        completion_status: status.map(str::to_owned), end_turn: None,
+        completion_status: status.map(str::to_owned), end_turn: None, tools: None,
     };
     for (name, rows, known, expected) in [
         ("the first idle look", vec![row(Some(BROKE_OFF))], None, Some(900)),

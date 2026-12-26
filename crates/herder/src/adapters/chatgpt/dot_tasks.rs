@@ -96,7 +96,7 @@ pub fn transcript(answer: &Value) -> Option<(Vec<NormalizedMessage>, bool)> {
                 model: None,
                 phase: None,
                 completion_status: None,
-                end_turn: None,
+                end_turn: None, tools: None,
             })
         })
         .collect();
@@ -117,7 +117,7 @@ pub fn card(id: &str, title: Option<&str>, at_ms: Option<i64>, task: &Task) -> N
         model: None,
         phase: None,
         completion_status: None,
-        end_turn: None,
+        end_turn: None, tools: None,
     }
 }
 

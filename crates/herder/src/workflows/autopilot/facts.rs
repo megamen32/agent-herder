@@ -275,7 +275,7 @@ fi
     fn message(id: &str, role: Role, text: &str) -> crate::adapters::chatgpt::NormalizedMessage {
         crate::adapters::chatgpt::NormalizedMessage {
             id: id.into(), role, text: text.into(), attachments: vec![], create_time: None, model: None,
-            phase: None, completion_status: None, end_turn: None,
+            phase: None, completion_status: None, end_turn: None, tools: None,
         }
     }
 

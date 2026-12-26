@@ -116,7 +116,7 @@ fn message_row(item: &Value, own: &str) -> Option<NormalizedMessage> {
         model: None,
         phase: None,
         completion_status: None,
-        end_turn: None,
+        end_turn: None, tools: None,
     })
 }
 
@@ -265,7 +265,7 @@ pub fn rendered(rows: &Value) -> Vec<NormalizedMessage> {
                 model: None,
                 phase: None,
                 completion_status: None,
-                end_turn: None,
+                end_turn: None, tools: None,
             })
         })
         .collect()

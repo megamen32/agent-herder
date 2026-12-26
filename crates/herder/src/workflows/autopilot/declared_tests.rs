@@ -58,7 +58,7 @@ fn a_goal_of_an_earlier_task_is_not_shown() {
             model: None,
             phase: None,
             completion_status: None,
-            end_turn: None,
+            end_turn: None, tools: None,
         }]
     };
     let earlier = goal(None, "1970-01-01T00:01:40Z", GoalState::Done);

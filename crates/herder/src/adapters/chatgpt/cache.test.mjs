@@ -310,7 +310,7 @@ test('a page that does not name its account still asks the site, as before', asy
 test('a final message with end_turn before the tool calls of its turn is not the end of the turn', async () => {
   const dataset={themeAccountId:'fixture',themeUserId:'user'};
   const location={origin:'https://chatgpt.com',pathname:'/c/abc',href:'https://chatgpt.com/c/abc'};
-  const node=(id,parent,author,extra={})=>({id,parent,message:{id,author:{role:author},content:{content_type:'text',parts:[extra.text??'']},status:'finished_successfully',end_turn:extra.end??null,channel:extra.channel??null,recipient:extra.recipient??'all',create_time:extra.t??1,...(extra.sources&&{metadata:{is_merged_message:true,source_message_ids:extra.sources}})}});
+  const node=(id,parent,author,extra={})=>({id,parent,message:{id,author:{role:author},content:{content_type:extra.kind??'text',parts:[extra.text??'']},status:'finished_successfully',end_turn:extra.end??null,channel:extra.channel??null,recipient:extra.recipient??'all',create_time:extra.t??1,...(extra.sources&&{metadata:{is_merged_message:true,source_message_ids:extra.sources}})}});
   const mapping={
     u0:node('u0',null,'user',{text:'first prompt'}),f0:node('f0','u0','assistant',{text:'old answer',end:true,channel:'final',t:2,sources:['p1','p2']}),
     u1:node('u1','f0','user',{text:'second prompt',t:3}),
@@ -318,6 +318,7 @@ test('a final message with end_turn before the tool calls of its turn is not the
     c1:node('c1','f1','assistant',{recipient:'api_tool.call_tool',t:5}),
     t1:node('t1','c1','tool',{t:6}),
     f2:node('f2','t1','assistant',{text:'the real end',end:true,channel:'final',t:7}),
+    u3:node('u3','f2','user',{text:'third prompt',t:8}),h3:node('h3','u3','assistant',{kind:'thoughts',t:9}),f3:node('f3','h3','assistant',{text:'thought about it',end:true,channel:'final',t:10}),
   };
   const read=async tip=>{
     let calls=0;
@@ -334,10 +335,13 @@ test('a final message with end_turn before the tool calls of its turn is not the
     if(!result.value) throw new Error(JSON.stringify(result));
     // The site joined two finals of the older turn into one: the reading names the parts.
     assert.equal(JSON.stringify(result.value.merged),'[{"id":"f0","sources":["p1","p2"]}]');
-    return Object.fromEntries(result.value.messages.filter(m=>m.role==='assistant').map(m=>[m.id,m.endTurn]));
+    return Object.fromEntries(result.value.messages.filter(m=>m.role==='assistant').map(m=>[m.id,[m.endTurn,m.tools]]));
   };
   // In the middle of the turn: the tool result is the tip of the branch.
-  assert.deepEqual(await read('t1'),{f0:true,f1:false});
+  assert.deepEqual(await read('t1'),{f0:[true,false],f1:[false,undefined]});
   // Ended: only the last final message ends the turn; the earlier answers of the turn do not, the older turn keeps its own end.
-  assert.deepEqual(await read('f2'),{f0:true,f1:false,f2:true});
+  // Live 26.12.2026: a chat answered turn after turn without one tool call; the end of a turn says whether it had any.
+  assert.deepEqual(await read('f2'),{f0:[true,false],f1:[false,undefined],f2:[true,true]});
+  // A reasoning model hides its calls in its thoughts: nobody can say there was none.
+  assert.deepEqual((await read('f3')).f3,[true,undefined]);
 });
