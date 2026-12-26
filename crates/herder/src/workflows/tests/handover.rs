@@ -48,7 +48,6 @@ fn recorded_refusal_starts_one_deputy_then_returns_one_report_after_restart() {
     ]});
     let mut rows = json!([]);
     let mut sends = vec![];
-    let mut letters = vec![];
     let mut asks = 0;
     for time in [reset - 720000, reset, reset + 60000] {
         let mut journal = Journal::new();
@@ -81,7 +80,6 @@ fn recorded_refusal_starts_one_deputy_then_returns_one_report_after_restart() {
                     "herder" => match args["tool"].as_str().unwrap() {
                         "session_status" => json!({"limit":crate::adapters::claude::limit_observation(&events, time as i64)}),
                         "workflow_status" => json!({"run":{"child_session_ref":"session:worker"}}),
-                        "mailbox_post" => { letters.push(args["args"].clone()); json!({"seq":1}) },
                         "goal_list" | "mailbox_read" => json!({}),
                         _ => panic!("{args}"),
                     },
@@ -93,9 +91,9 @@ fn recorded_refusal_starts_one_deputy_then_returns_one_report_after_restart() {
             journal = serde_json::from_slice(&serde_json::to_vec(&journal).unwrap()).unwrap();
         }
     }
-    assert_eq!((asks, sends.len(), letters.len()), (1,1,1));
+    assert_eq!((asks, sends.len()), (1,1));
     assert_eq!(sends[0]["session_ref"], channel);
-    assert_eq!(sends[0]["request_key"], letters[0]["nonce"]);
+    assert_eq!(sends[0]["request_key"], rows[0]["key"]);
     assert!(sends[0]["message"].as_str().unwrap().contains("done: repaired"));
 }
 

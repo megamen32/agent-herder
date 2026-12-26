@@ -104,8 +104,16 @@ test('two ticks, restart, archived session, new current session and one report',
   assert.equal(f.deliveries.length,2);
   assert.equal(f.deliveries[0].session_ref,channel);
   assert.deepEqual(f.deliveries[0],f.deliveries[1]);
-  assert.equal(f.letters.length,1);
-  assert.equal(f.letters[0].nonce,f.deliveries[0].request_key);
+  assert.equal(f.letters.length,0);
+});
+
+test('the letter is only a fallback: one hand-back wakes the coordinator once', async () => {
+  for (const [error,letters] of [[null,0],[{effect:'none'},0],[{effect:'unknown'},1]]) {
+    const f=setup(); await main(); f.time=reset; f.error=error;
+    await main();
+    assert.equal(f.letters.length,letters);
+    if(letters) assert.equal(f.letters[0].nonce,f.deliveries[0].request_key);
+  }
 });
 
 test('early clearance, ambiguous delivery and mailbox failure never repeat the channel send', async () => {
@@ -113,7 +121,7 @@ test('early clearance, ambiguous delivery and mailbox failure never repeat the c
     const f=setup(); await main(); f.reading={status:'ok'}; f.mailError=true; f.error=error;
     await main(); await main();
     assert.equal(f.deliveries.length,1);
-    assert.ok(f.warnings.length);
+    assert.equal(f.warnings.length>0,error!==null);
   }
 });
 
@@ -146,10 +154,10 @@ test('a lost delivery reply freezes this reset only; another reset can still sta
   await main(); assert.equal(f.asks.length,2);
 });
 
-test('two return ticks share one admission and a rejected mail copy only warns', async () => {
-  const f=setup(); await main(); f.time=reset; f.mailError=true;
+test('two return ticks share one admission and a rejected fallback letter only warns', async () => {
+  const f=setup(); await main(); f.time=reset; f.mailError=true; f.error={effect:'unknown'};
   await Promise.all([main(),main()]);
-  assert.equal(f.rows[0].value.phase,'done');
+  assert.equal(f.rows[0].value.phase,'unknown');
   assert.equal(f.deliveries.length,1);
   assert.equal(f.letters.length,1);
   assert.equal(f.letters[0].to[0],'coordinator@project');

@@ -49,6 +49,7 @@ closes an unstarted handover without a report. A refused continuation restores
 instance and saved workflow. Only an explicit no-effect refusal enters `retry`;
 the next tick resolves the channel again. `unknown` and interrupted `returning`
 records require checking the run and recipient history before taking action.
-`done` records a successful channel return. A failed mailbox copy logs a warning
-and never reopens delivery. Keep the records while their reset can recur. They
+`done` records a successful channel return and posts no letter, so the
+coordinator wakes once. Only an `unknown` send also posts the report to the
+mailbox; if that fails it logs a warning and never reopens delivery. Keep the records while their reset can recur. They
 contain project context and reports; use the same access controls as the project.

@@ -67,7 +67,8 @@ async function handBack(c: Config, key: string, item: Item, revision: number) {
     phase = deliveryFailure(error);
     await log({ warning: String(error), phase });
   }
-  if (phase !== "retry") {
+  // The letter wakes the coordinator too, so it only stands in for an unconfirmed channel send.
+  if (phase === "unknown") {
     await read("mailbox_post", { topic: c.project, me: "limit-deputy", to: [`coordinator@${c.project}`],
       text: message, nonce: key, tag: "report" });
   }
