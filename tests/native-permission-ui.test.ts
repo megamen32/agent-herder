@@ -1,25 +1,32 @@
 import {expect,it,vi} from 'vitest';
 import {createElement} from 'react';
 import {renderToStaticMarkup} from 'react-dom/server';
-import {createNativePermissionApproval,nativePermissionActionability,decodeReadonlyPermissionMode,ReadonlyPermissionModeFacts} from '../src/web-ui/native-permission.js';
-const target={hostId:'host-a',harness:'zcode',sessionId:'native/id',requestId:'permission/id'};
+import {createNativePermissionApproval,nativePermissionActionability,nativePermissionRequestId,decodeReadonlyPermissionMode,ReadonlyPermissionModeFacts} from '../src/web-ui/native-permission.js';
+const target={hostId:'host-a',harness:'zcode',sessionId:'native/id',requestId:'permission/id',detailHash:'a'.repeat(64)};
 
 it('requires an exact fresh native request that the harness says is answerable',()=>{
- const state={target:{hostId:'host-a',harness:'zcode',sessionId:target.sessionId},pendingRequests:[{id:target.requestId,canRespond:true}]};
+ const state={target:{hostId:'host-a',harness:'zcode',sessionId:target.sessionId},permissionId:target.requestId,state:'actionable',detailHash:target.detailHash,detail:{toolName:'Fixture tool',command:'printf fixture'}};
  expect(nativePermissionActionability(state,target)).toBe('actionable');
- expect(nativePermissionActionability({...state,pendingRequests:[{id:target.requestId,canRespond:false,unsupportedReason:'native subset required'}]},target)).toBe('unsupported');
+ expect(nativePermissionActionability({...state,detail:undefined},target)).toBe('unavailable');
+ expect(nativePermissionActionability({...state,detail:{toolName:'',reason:'  '}},target)).toBe('unavailable');
+ expect(nativePermissionActionability({...state,detail:{command:'x'.repeat(8193)}},target)).toBe('unavailable');
+ expect(nativePermissionActionability({...state,detail:{command:'a, b',resources:['a','b']}},target)).toBe('actionable');
+ expect(nativePermissionActionability({...state,detail:{command:'a, b',resources:['a',7]}},target)).toBe('unavailable');
+ expect(nativePermissionActionability({...state,detail:{resources:Array(65).fill('a')}},target)).toBe('unavailable');
+ expect(nativePermissionActionability({...state,state:'unsupported'},target)).toBe('unsupported');
  expect(nativePermissionActionability({...state,target:{...state.target,hostId:'host-b'}},target)).toBe('stale');
- expect(nativePermissionActionability({...state,pendingRequests:[{id:'different-request',canRespond:true}]},target)).toBe('stale');
+ expect(nativePermissionActionability({...state,permissionId:'different-request'},target)).toBe('stale');
+ expect(nativePermissionActionability({...state,state:'unknown'},target)).toBe('unavailable');
  expect(nativePermissionActionability(null,target)).toBe('unavailable');
 });
 
 it('answers the captured exact request once, without granting persistent rights',async()=>{
- const fetcher=vi.fn(async()=>new Response(JSON.stringify({ok:true}),{status:200}));
+ const fetcher=vi.fn(async()=>new Response(JSON.stringify({ok:true,target:{hostId:target.hostId,harness:target.harness,sessionId:target.sessionId},permissionId:target.requestId,state:'request_gone',response:'allow',detailHash:target.detailHash}),{status:200}));
  const approve=createNativePermissionApproval(fetcher as typeof fetch);
  const [first,second]=await Promise.all([approve(target),approve(target)]);
  expect(first.state).toBe('sent');expect(second.state).toBe('sent');
  expect(fetcher).toHaveBeenCalledTimes(1);
- expect(fetcher).toHaveBeenCalledWith('/api/sessions/zcode/native%2Fid/permissions/permission%2Fid',expect.objectContaining({method:'POST',body:JSON.stringify({hostId:'host-a',response:'allow',remember:false})}));
+ expect(fetcher).toHaveBeenCalledWith('/api/sessions/zcode/native%2Fid/permissions/permission%2Fid',expect.objectContaining({method:'POST',body:JSON.stringify({hostId:'host-a',response:'allow',remember:false,detailHash:target.detailHash})}));
 });
 
 it('does not replay a lost reply, including after the UI is remounted',async()=>{
@@ -33,11 +40,11 @@ it('does not replay a lost reply, including after the UI is remounted',async()=>
 });
 
 it('can send one exact denial and will not admit the opposite answer afterwards',async()=>{
- const fetcher=vi.fn(async()=>new Response(JSON.stringify({ok:true}),{status:200}));
+ const fetcher=vi.fn(async()=>new Response(JSON.stringify({ok:true,target:{hostId:target.hostId,harness:target.harness,sessionId:target.sessionId},permissionId:target.requestId,state:'request_gone',response:'deny',detailHash:target.detailHash}),{status:200}));
  const approve=createNativePermissionApproval(fetcher as typeof fetch);
  expect((await approve(target,'deny')).state).toBe('sent');
  expect(fetcher).toHaveBeenCalledTimes(1);
- expect(fetcher).toHaveBeenCalledWith('/api/sessions/zcode/native%2Fid/permissions/permission%2Fid',expect.objectContaining({body:JSON.stringify({hostId:'host-a',response:'deny',remember:false})}));
+ expect(fetcher).toHaveBeenCalledWith('/api/sessions/zcode/native%2Fid/permissions/permission%2Fid',expect.objectContaining({body:JSON.stringify({hostId:'host-a',response:'deny',remember:false,detailHash:target.detailHash})}));
  expect((await approve(target,'allow')).response).toBe('deny');
  expect(fetcher).toHaveBeenCalledTimes(1);
 });
@@ -67,4 +74,33 @@ it('reads the exact mode and pending count without enabling any permission mutat
   expect(decodeReadonlyPermissionMode({available:true,permissionState:invalid},exact).available).toBe(false);
  }
  expect(decodeReadonlyPermissionMode({available:false,reason:'unsupported'},exact)).toEqual({available:false,reason:'unsupported'});
+});
+
+it('never calls a bare transport acknowledgement or a foreign receipt sent',async()=>{
+ for(const body of [{ok:true},{ok:true,target:{hostId:'other',harness:target.harness,sessionId:target.sessionId},permissionId:target.requestId,state:'request_gone',response:'allow',detailHash:target.detailHash}]){
+  const fetcher=vi.fn(async()=>new Response(JSON.stringify(body),{status:200}));
+  expect((await createNativePermissionApproval(fetcher as typeof fetch)(target)).state).toBe('unknown');
+ }
+});
+
+it('selects an ID only from an exact selected-session actionable receipt',()=>{
+ const exact={hostId:'host-a',harness:'opencode',sessionId:'native'};
+ const state={target:exact,permissionId:'native-pending',state:'actionable',detailHash:'a'.repeat(64),detail:{toolName:'Fixture tool',command:'printf fixture'}};
+ expect(nativePermissionRequestId(state,exact)).toBe('native-pending');
+ expect(nativePermissionRequestId({...state,target:{...exact,hostId:'foreign'}},exact)).toBeUndefined();
+ expect(nativePermissionRequestId({...state,state:'unknown'},exact)).toBeUndefined();
+ expect(nativePermissionRequestId({...state,permissionId:'../x'},exact)).toBeUndefined();
+ expect(nativePermissionRequestId({...state,permissionId:''},exact)).toBeUndefined();
+});
+
+it('only exact preclaim detail_changed releases the local click fence for fresh explicit approval',async()=>{
+ const response=(hash:string)=>({ok:false,state:'detail_changed',nonRetryable:false,target:{hostId:target.hostId,harness:target.harness,sessionId:target.sessionId},permissionId:target.requestId,response:'allow',detailHash:hash});
+ const values=new Map<string,string>(),storage={getItem:(key:string)=>values.get(key)??null,setItem:(key:string,value:string)=>{values.set(key,value);}};
+ const fetcher=vi.fn(async()=>new Response(JSON.stringify(response(target.detailHash)),{status:200}));
+ const approve=createNativePermissionApproval(fetcher as typeof fetch,storage);
+ expect((await approve(target)).state).toBe('not_attempted');
+ expect((await approve({...target,detailHash:'b'.repeat(64)})).state).toBe('unknown');
+ expect(fetcher).toHaveBeenCalledTimes(2);
+ await approve({...target,detailHash:'c'.repeat(64)});
+ expect(fetcher).toHaveBeenCalledTimes(2);
 });

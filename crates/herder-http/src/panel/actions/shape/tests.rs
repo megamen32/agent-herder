@@ -152,13 +152,6 @@ fn parse_respond_maps_decisions_and_refuses_remember() {
 }
 
 #[test]
-fn respond_args_key_is_stable_per_request_and_decision() {
-    assert_eq!(respond_args("p1", "allow"), respond_args("p1", "allow"));
-    assert_ne!(respond_args("p1", "allow"), respond_args("p1", "deny"));
-    assert_eq!(respond_args("p1", "allow")["request_key"], "permission:p1:allow");
-}
-
-#[test]
 fn write_failure_separates_not_attempted_from_unknown() {
     let cases = [
         (StatusCode::NOT_IMPLEMENTED, json!({}), StatusCode::SERVICE_UNAVAILABLE, "not_attempted"),

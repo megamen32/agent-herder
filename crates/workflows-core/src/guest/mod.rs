@@ -19,11 +19,24 @@ use std::sync::atomic::{AtomicBool, AtomicU64};
 /// Host port: reads the bounded result of a saved execution receipt.
 pub type ReplayLoader = Arc<dyn Fn(&ExecJournal) -> LoadedReceipt + Send + Sync>;
 
+/// How a run spells the journal keys of its calls. A run keeps the scheme it was admitted
+/// with: under another spelling its finished calls are not found and run a second time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyScheme {
+    pub stable_asks: bool,
+    /// Step names are percent-encoded, so that a `/`, `#` or `@` in a name is no separator.
+    pub encoded_step_names: bool,
+}
+
+impl KeyScheme {
+    pub const CURRENT: Self = Self { stable_asks: true, encoded_step_names: true };
+}
+
 pub struct ReplayInput<'a> {
     pub source: &'a str,
     pub journal: &'a Journal,
     pub args: &'a Value,
-    pub stable_ask_keys: bool,
+    pub key_scheme: KeyScheme,
     /// Harnesses whose `ask` with tools or a final schema is journaled as `agent.ask`.
     pub tool_owners: &'a [&'a str],
 }

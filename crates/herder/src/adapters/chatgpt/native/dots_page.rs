@@ -98,10 +98,12 @@ async function chatGptDots(request, {get, fail, sameAccount, visible}) {
     return test();
   };
   const closeTask = async () => { closer()?.click(); return !!await until(() => !closer() && !opened(), 3000); };
+  // The browser skips the rows off the screen (`content-visibility: auto`), and a skipped row has no innerText.
+  const words = element => (element?.innerText || element?.textContent || '').trim();
   const rows = () => Array.from(document.querySelectorAll('article.message-row[data-message-id]')).filter(wanted).map(row => ({
     id: row.getAttribute('data-message-id'), own: row.classList.contains('self'),
     // The body also holds a screen-reader sender heading ("You"); the words are in .message-text.
-    text: ((row.querySelector('.message-text') ?? row.querySelector('.message-body'))?.innerText ?? '').trim(),
+    text: words(row.querySelector('.message-text') ?? row.querySelector('.message-body')),
   }));
   const editors = () => Array.from(document.querySelectorAll('[contenteditable="true"][role="textbox"]')).filter(visible).filter(wanted);
   const sends = () => Array.from(document.querySelectorAll('button[aria-label="Send"],button[aria-label="Отправить"]')).filter(visible).filter(wanted);

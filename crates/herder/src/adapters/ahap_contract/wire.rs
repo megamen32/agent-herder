@@ -92,7 +92,7 @@ dto!(Catalog {;force_refresh:bool});
 dto!(Stop {id:String;input_id:String});
 dto!(Cancel {id:String;input_id:String,input_message_id:String});
 dto!(Recover {id:String;message:String});
-dto!(RespondPermission {#[serde(alias="sessionId")] id:String,permission_id:String,response:PermissionResponse;remember:bool});
+dto!(RespondPermission {#[serde(alias="sessionId")] id:String,permission_id:String,response:PermissionResponse;remember:bool,expected_detail:PermissionReplyDetail});
 dto!(SetTier {id:String,tier:ServiceTier;});
 dto!(ChangeModel {id:String,model:String;});
 dto!(Pin {id:String,pinned:bool;});
@@ -241,7 +241,35 @@ dto!(NativeWorkspaceDirectory {host_id:String,harness:String,session_id:String,c
 dto!(Target {host_id:String,harness:String,session_id:String;});
 choices!(Scope, "lowercase", Session, Workspace, Runtime);
 dto!(PendingRequest {id:String;turn_id:String,item_id:String,tool_name:String,command:String,
-    reason:String,can_respond:bool,unsupported_reason:String,native_method:String});
+    reason:String,can_respond:bool,unsupported_reason:String,native_method:String,resources:Vec<String>});
+/// The exact bounded plain-text facts shown before an owner approves one request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all="camelCase",deny_unknown_fields)]
+pub struct PermissionReplyDetail {
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub tool_name: Option<String>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub resources: Option<Vec<String>>,
+}
+impl PermissionReplyDetail {
+    pub fn from_pending(request: &PendingRequest) -> Option<Self> {
+        let detail=Self {tool_name:request.tool_name.clone(),reason:request.reason.clone(),command:request.command.clone(),resources:request.resources.clone()};
+        detail.valid().then_some(detail)
+    }
+    pub fn valid(&self) -> bool {
+        let text_valid=|text:&str,max:usize|text.len()<=max && !text.chars().any(|c| (c.is_control()&&!matches!(c,'\n'|'\t')) || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'));
+        let fields=[(&self.tool_name,256),(&self.reason,4096),(&self.command,8192)];
+        let resources_valid=self.resources.as_ref().is_none_or(|rows|rows.len()<=64 && rows.iter().all(|s|text_valid(s,8192))
+            && rows.iter().map(|s|s.len()).sum::<usize>()<=8192);
+        resources_valid && fields.iter().all(|(field,max)|field.as_ref().is_none_or(|text|text_valid(text,*max)))
+            && (fields.iter().any(|(field,_)|field.as_ref().is_some_and(|text|!text.trim().is_empty()))
+                || self.resources.as_ref().is_some_and(|rows|rows.iter().any(|text|!text.trim().is_empty())))
+    }
+}
 dto!(HarnessPermissionState {target:Target,scope:Scope,can_set_mode:bool,pending_requests:Vec<PendingRequest>,
     observed_at:String;current_mode:String,supported_modes:Vec<String>});
 dto!(NativeSessionSettings {model:Nullable<String>,reasoning_effort:Nullable<String>,

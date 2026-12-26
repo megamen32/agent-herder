@@ -11,7 +11,7 @@ use serde_json::json;
 use std::sync::Mutex;
 
 fn replay_with(source: &str, journal: &Journal, native_loader: Option<ReplayLoader>) -> StepResult {
-    let input = ReplayInput { source, journal, args: &Value::Null, stable_ask_keys: true, tool_owners: &[] };
+    let input = ReplayInput { source, journal, args: &Value::Null, key_scheme: super::KeyScheme::CURRENT, tool_owners: &[] };
     run_replay(input, ReplayControls { native_loader, ..Default::default() })
 }
 fn replay(source: &str, journal: &Journal) -> StepResult {

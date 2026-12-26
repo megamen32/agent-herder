@@ -42,7 +42,7 @@ fn handoff_delivery_pending_then_ack_or_timeout() {
         let mut creates = Vec::new();
         let mut clock = 40;
         let mut done = false;
-        for _ in 0..16 {
+        for _ in 0..32 {
             let step = run_step(&source, &journal, &args);
             let StepResult::Suspended(calls) = step else {
                 assert_eq!(
@@ -55,6 +55,7 @@ fn handoff_delivery_pending_then_ack_or_timeout() {
             let call = &calls[0];
             let value = match call.kind.as_str() {
                 "state.get" => json!({"target":"owner","instance_ref":"i"}),
+                "decide" => herder::workflows::native_decision(&call.args).unwrap(),
                 "now" => json!(clock),
                 "state.set" => Value::Null,
                 "sleep" => {

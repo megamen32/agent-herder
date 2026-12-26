@@ -15,13 +15,51 @@ fn encode_step_name(name: &str) -> String {
     encoded
 }
 
+/// The step name for a person to read. Text that is no valid escape stays as it is.
+pub fn decode_step_name(encoded: &str) -> String {
+    let bytes = encoded.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match escaped_byte(&bytes[index..]) {
+            Some(byte) => {
+                decoded.push(byte);
+                index += 3;
+            }
+            None => {
+                decoded.push(bytes[index]);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8(decoded).unwrap_or_else(|_| encoded.to_owned())
+}
+
+fn escaped_byte(bytes: &[u8]) -> Option<u8> {
+    match bytes {
+        [b'%', high, low, ..] => {
+            let digit = |byte: u8| char::from(byte).to_digit(16);
+            Some((digit(*high)? * 16 + digit(*low)?) as u8)
+        }
+        _ => None,
+    }
+}
+
+/// How the journal may spell a step: encoded, or plain in a run older than the encoding.
+/// A plain name that is itself the encoding of another step is left out.
+fn step_spellings(name: &str) -> Vec<String> {
+    let encoded = encode_step_name(name);
+    let is_other_step = encode_step_name(&decode_step_name(name)) == name;
+    if encoded == name || is_other_step { vec![encoded] } else { vec![encoded, name.to_owned()] }
+}
+
 pub fn resume_journal(journal: &Journal, source_changed: bool, rerun: &[String]) -> Journal {
     let rerun_step = |key: &str| {
         key.split('/').any(|part| {
             rerun.iter().any(|name| {
-                let encoded_name = encode_step_name(name);
-                part.strip_prefix("step:")
-                    .is_some_and(|path| path.starts_with(&format!("{encoded_name}#")))
+                part.strip_prefix("step:").is_some_and(|path| {
+                    step_spellings(name).iter().any(|spelling| path.starts_with(&format!("{spelling}#")))
+                })
             })
         })
     };
@@ -181,6 +219,29 @@ mod tests {
         ]);
         let resumed = resume_journal(&journal, false, &["two".into()]);
         assert_eq!(keys(&resumed), ["step:one#1"]);
+    }
+
+    #[test]
+    fn step_names_decode_and_keep_their_old_spelling() {
+        for (name, spellings) in [
+            ("plain name", vec!["plain name"]),
+            ("a/b", vec!["a%2Fb", "a/b"]),
+            ("100% done", vec!["100%25 done", "100% done"]),
+            ("сбор", vec!["%D1%81%D0%B1%D0%BE%D1%80", "сбор"]),
+            ("a%2Fb", vec!["a%252Fb"]),
+        ] {
+            assert_eq!(step_spellings(name), spellings, "{name}");
+            assert_eq!(decode_step_name(&encode_step_name(name)), name);
+        }
+        for text in ["100% done", "сбор", "%", "%D1", "%zz"] {
+            assert_eq!(decode_step_name(text), text);
+        }
+    }
+
+    #[test]
+    fn rerun_finds_a_step_of_a_run_older_than_the_encoding() {
+        let journal = Journal::from([("step:сбор#1@-".into(), ok(0, 0)), ("step:b#1@-".into(), ok(0, 0))]);
+        assert_eq!(keys(&resume_journal(&journal, false, &["сбор".into()])), ["step:b#1@-"]);
     }
 
     #[test]

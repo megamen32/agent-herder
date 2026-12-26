@@ -214,6 +214,9 @@ impl ApplicationPort for App {
             ) {
                 return Some(result);
             }
+            if let catalog::Request::Session(catalog::Session::PermissionReplyForPanel { .. }) = &request {
+                return Some(super::permission_reply::call(self, identity, &request));
+            }
             if let Some(result) = super::super::owner_reads::call(
                 identity,
                 self.authority.caller_session(),

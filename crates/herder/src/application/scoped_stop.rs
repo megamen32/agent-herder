@@ -4,6 +4,7 @@
 compile_error!("scoped HumanStop gate requires supported Unix inode semantics");
 
 pub mod archive;
+pub mod permission_reply;
 pub mod attribution;
 pub mod automation;
 pub mod automation_driver;

@@ -550,6 +550,8 @@ pub struct Params {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remember: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_detail: Option<PermissionReplyDetail>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,

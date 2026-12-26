@@ -156,3 +156,120 @@ fn native_lifecycle_checks_lineage_and_never_replays_unknown() {
     drop(TcpStream::connect(addr).unwrap());
     assert_eq!(server.join().unwrap(), (2, 1));
 }
+
+#[test]
+fn one_shot_permission_receipt_requires_exact_post_readback() {
+    use std::collections::BTreeMap;
+    let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr=listener.local_addr().unwrap();
+    let server=thread::spawn(move||{
+        let mut posts=BTreeMap::<String,usize>::new();
+        for socket in listener.incoming() {
+            let mut socket=socket.unwrap();
+            let mut reader=BufReader::new(&socket);
+            let mut line=String::new();
+            if reader.read_line(&mut line).unwrap()==0 {break;}
+            let mut len=0;
+            for header in reader.by_ref().lines(){
+                let header=header.unwrap().to_lowercase();
+                if header.is_empty(){break;}
+                if let Some(n)=header.strip_prefix("content-length: "){len=n.parse().unwrap();}
+            }
+            let mut bytes=vec![0;len];reader.read_exact(&mut bytes).unwrap();
+            let pieces=line.split_whitespace().take(2).collect::<Vec<_>>();
+            let (method,path)=(pieces[0],pieces[1]);
+            let reply=if path=="/openapi.json" {
+                json!({"openapi":"3.1.0","paths":{"/api/session":{"get":{},"post":{}},"/api/event":{"get":{}}}})
+            }else{
+                let parts=path.trim_start_matches("/api/session/").split('/').collect::<Vec<_>>();
+                let id=parts[0];
+                let submitted=posts.contains_key(id);
+                match(method,parts.as_slice()){
+                    ("GET",[_])=>json!({"id":if id=="ses_foreign"&&submitted {"ses_other"}else{id}}),
+                    ("GET",[_, "permission"])=>{
+                        if !submitted {
+                            if id.starts_with("ses_bound_"){
+                                let resources=match id {"ses_bound_collision"=>json!(["a","b"]),"ses_bound_single"=>json!(["a, b"]),"ses_bound_changed"=>json!(["printf changed"]),_=>json!(["printf fixture"])};
+                                json!([{"id":"req_a","sessionID":id,"action":"Fixture tool","message":"Fixture reason","resources":resources}])
+                            }
+                            else{json!([{"id":"req_a","sessionID":id}])}
+                        }
+                        else{ match id {
+                            "ses_still"=>json!([{"id":"req_a","sessionID":id}]),
+                            "ses_partial"=>json!({"data":[],"cursor":{"next":"next"}}),
+                            "ses_malformed"=>json!([{"id":"req_other","sessionID":"ses_other"}]),
+                            "ses_wrapper_foreign"=>json!({"sessionID":"ses_other","data":[],"complete":true}),
+                            "ses_wrapper_malformed"=>json!({"sessionId":7,"data":[]}),
+                            "ses_wrapper_match"=>json!({"sessionId":id,"sessionID":id,"data":[],"complete":true}),
+                            _=>json!([]),
+                        }}
+                    }
+                    ("POST",[_, "permission","req_a","reply"])=>{
+                        let body:Value=serde_json::from_slice(&bytes).unwrap();
+                        assert_eq!(body["decision"],if id=="ses_deny"{"reject"}else{"once"});
+                        *posts.entry(id.into()).or_default()+=1;
+                        if id=="ses_lost"{continue;} // no transport acknowledgement
+                        json!({})
+                    }
+                    _=>panic!("unexpected {line}"),
+                }
+            }.to_string();
+            write!(socket,"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{reply}",reply.len()).unwrap();
+        }
+        posts
+    });
+    let mut process=Command::new(env!("CARGO_BIN_EXE_herder_ahap_opencode"))
+        .env_clear().env("PATH","/usr/bin:/bin").env("OPENCODE_URL",format!("http://{addr}"))
+        .env("AHAP_HOST_ID","local").env("AHAP_INSTANCE_ID","fixture")
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut input=process.stdin.take().unwrap();
+    let mut lines=BufReader::new(process.stdout.take().unwrap()).lines();
+    let mut call=|method:&str,params:Value|{
+        writeln!(input,"{}",json!({"jsonrpc":"2.0","method":method,"params":params,"id":method})).unwrap();
+        let value:Value=serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+        assert!(value.get("error").is_none(),"{value}");
+        value["result"].clone()
+    };
+    let caps=call("initialize",json!({"ahapVersion":"0.1","harness":"opencode"}));
+    call("init",json!({}));
+    let mut outcomes=vec![];
+    for (id,choice,expected,ack) in [
+        ("ses_gone","allow","request_gone",true),("ses_deny","deny","request_gone",true),
+        ("ses_still","allow","unknown",true),("ses_foreign","allow","unknown",true),
+        ("ses_partial","allow","unknown",true),("ses_malformed","allow","unknown",true),
+        ("ses_lost","allow","unknown",false),
+        ("ses_wrapper_foreign","allow","unknown",true),
+        ("ses_wrapper_malformed","allow","unknown",true),
+        ("ses_wrapper_match","allow","request_gone",true),
+    ]{
+        let reply=call("respondPermission",json!({"id":id,"permissionId":"req_a","response":choice,"remember":false}));
+        outcomes.push((id,choice,expected,ack,reply));
+    }
+    let separate=call("getPermissionState",json!({"id":"ses_bound_collision"}));
+    let joined=call("getPermissionState",json!({"id":"ses_bound_single"}));
+    assert_eq!(separate["pendingRequests"][0]["command"],joined["pendingRequests"][0]["command"]);
+    assert_eq!(separate["pendingRequests"][0]["resources"],json!(["a","b"]));
+    assert_eq!(joined["pendingRequests"][0]["resources"],json!(["a, b"]));
+    let expected_detail=json!({"toolName":"Fixture tool","reason":"Fixture reason","command":"printf fixture","resources":["printf fixture"]});
+    let matched=call("respondPermission",json!({"id":"ses_bound_match","permissionId":"req_a","response":"allow","remember":false,"expectedDetail":expected_detail}));
+    assert_eq!(matched["permissionReplyReceipt"]["state"],"request_gone");
+    drop(call);
+    writeln!(input,"{}",json!({"jsonrpc":"2.0","method":"respondPermission","params":{"id":"ses_bound_changed","permissionId":"req_a","response":"allow","remember":false,"expectedDetail":expected_detail},"id":"changed"})).unwrap();
+    let changed:Value=serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+    assert!(changed.get("error").is_some(),"changed same-ID native detail must be refused: {changed}");
+    writeln!(input,"{}",json!({"jsonrpc":"2.0","method":"respondPermission","params":{"id":"ses_bound_collision","permissionId":"req_a","response":"allow","remember":false,"expectedDetail":{"toolName":"Fixture tool","reason":"Fixture reason","command":"a, b","resources":["a, b"]}},"id":"collision"})).unwrap();
+    let collision:Value=serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+    assert!(collision.get("error").is_some(),"a different resource list must not pass just because the joined text matches: {collision}");
+    drop(input);assert!(process.wait().unwrap().success());
+    drop(TcpStream::connect(addr).unwrap());
+    let posts=server.join().unwrap();
+    assert_eq!(posts.len(),11);assert!(!posts.contains_key("ses_bound_changed"));assert!(!posts.contains_key("ses_bound_collision"));assert!(posts.values().all(|n|*n==1),"{posts:?}");
+    for (id,choice,expected,ack,reply) in outcomes {
+        assert_eq!(reply["permissionReplyReceipt"],json!({"receiptType":"permission-reply-readback-v1","sessionId":id,
+            "permissionId":"req_a","response":choice,"acknowledged":ack,"state":expected}),"{id}: {reply}");
+        assert_eq!(reply["ok"],ack,"preserve legacy acknowledgement meaning");
+        if expected=="unknown"{assert_eq!(reply["nonRetryable"],true);}
+    }
+    assert_eq!(caps["capabilities"]["permissionReplyReadbackV1"],true);
+    assert_eq!(caps["capabilities"]["permissionReplyDetailV1"],true);
+}

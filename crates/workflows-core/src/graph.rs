@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 const GRAPH_OPERATIONS: &[&str] = &[
     "agent", "ask", "browser", "callback", "deliver", "fallback", "git", "herder", "http", "log",
-    "mcp", "now", "phase", "retry", "review", "sleep", "wait",
+    "mcp", "now", "decide", "phase", "retry", "review", "sleep", "wait",
 ];
 
 /// A conservative inspection graph. Unknown TypeScript remains one generic
