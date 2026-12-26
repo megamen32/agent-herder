@@ -117,20 +117,13 @@ fn remote_answer_bound(
         return Ok(None);
     }
     let (last_user_index, end) = window.unwrap_or((last_user_index, list.len()));
-    // The turn ends with a message that is proven final (`phase: stop`, the status gate above) and says nothing: the model
-    // answered with an empty text, which is not "no answer yet". An intermediate empty message (a tool call, a running
-    // turn) has no `stop`, and the DOM of a background chat tab (no phase) is no proof either.
-    if let Some(last) = list.iter().take(end).skip(last_user_index + 1).last()
-        && last["role"] == "assistant" && last["phase"] == "stop" && last["partial"] != true && last["delivery"] != "async"
-        && last["text"].as_str().is_none_or(|text| text.trim().is_empty())
-    {
-        return Err("model answered with an empty text".into());
-    }
-    let Some(message) = list.iter().take(end).skip(last_user_index + 1).rev().find(|message| {
-        normalized || message["role"] != "assistant"
+    // Only a stop at the end of this prompt's window can supply an empty answer.
+    let Some(message) = list.iter().take(end).skip(last_user_index + 1).rev().enumerate().find_map(|(index, message)| {
+        (normalized || message["role"] != "assistant"
+            || (index == 0 && message["phase"] == "stop")
             || message["text"]
                 .as_str()
-                .is_some_and(|text| !text.trim().is_empty())
+                .is_some_and(|text| !text.trim().is_empty())).then_some(message)
     }) else {
         return Ok(None);
     };
@@ -149,7 +142,7 @@ fn remote_answer_bound(
         || message["id"].as_str().is_some_and(|id| {
             messages["page"]["ended_message_ids"].as_array().is_some_and(|ids| ids.iter().any(|ended| ended == id))
         });
-    if text.is_empty()
+    if (text.is_empty() && message["phase"] != "stop")
         || needs_evidence && !reply_ended
         || message["role"] != "assistant"
         || matches!(
