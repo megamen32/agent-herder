@@ -491,6 +491,15 @@ async fn create_wire(scenarios: &[&'static str]) {
 
 #[tokio::test]
 async fn native_create_attribution_uses_authenticated_parent_session() {
+    check_native_create_attribution(false).await;
+}
+
+#[tokio::test]
+async fn native_create_preserves_bound_creator_and_explicit_cloud_parent() {
+    check_native_create_attribution(true).await;
+}
+
+async fn check_native_create_attribution(explicit: bool) {
     use herder::application::scoped_stop::{
         create_prompt::NoAdditionalGrant, mcp_create::ScopedCreateApplication,
     };
@@ -534,9 +543,14 @@ async fn native_create_attribution_uses_authenticated_parent_session() {
         native_session_id: "lead-session".into(),
     };
     let identity = identity().with_caller_session(Some(parent.clone()));
+    let cloud = catalog::DeliveryPeer {
+        host_id: "claude-web".into(),
+        harness: "claude".into(),
+        native_session_id: "session_01abc".into(),
+    };
     let request = catalog::Request::Create(catalog::Create::Create {
         on_complete: None,
-        sender: None,
+        sender: explicit.then(|| cloud.clone()),
         settings: None,
         instance_ref: "isolated".into(),
         project_ref: None,
@@ -550,6 +564,15 @@ async fn native_create_attribution_uses_authenticated_parent_session() {
     let result = app.call(&identity, request).await.unwrap();
     assert_eq!(result.is_error, Some(false));
     let db = Connection::open(&f.db).unwrap();
+    let raw: String = db.query_row(
+        "SELECT value_json FROM settings WHERE scope=?1 AND setting_key=?2",
+        rusqlite::params![serde_json::json!(["attribution", "issued"]).to_string(), "created_by"],
+        |row| row.get(0),
+    ).unwrap();
+    let record: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(record["created_by_session"], serde_json::to_value(&parent).unwrap());
+    assert_eq!(record["parent_session"], serde_json::to_value(if explicit { &cloud } else { &parent }).unwrap());
+    if explicit { return; }
     let callback =
         herder::application::completion::callback_descriptor(&db, "issued", None).unwrap();
     assert_eq!(callback["parent"], serde_json::to_value(parent).unwrap());

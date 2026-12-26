@@ -42,11 +42,23 @@ pub(super) fn tracked_children_at(binding: &BoundOwner, now_ms: u64) -> Result<V
             },
         )
         .map_err(|_| "callback_store_unavailable")?;
+    let rows = rows
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| "callback_store_unavailable")?;
+    let enrolled_cloud_parents = rows
+        .iter()
+        .filter_map(|(reference, raw, _, explicit)| {
+            if !explicit {
+                return None;
+            }
+            let callback = serde_json::from_str::<CloudCompletion>(raw).ok()?;
+            is_claude_web(&callback.sender).then(|| enrollment_key(reference, &callback.sender))
+        })
+        .collect::<HashSet<_>>();
     let mut result = Vec::new();
     let mut inputs = HashSet::new();
-    for row in rows {
-        let (reference, raw, native_session_id, explicit) =
-            row.map_err(|_| "callback_store_unavailable")?;
+    for (reference, raw, native_session_id, explicit) in rows {
+
         let (parent, completion) = if explicit {
             let Ok(mut callback) = serde_json::from_str::<CloudCompletion>(&raw) else { continue };
             if !is_claude_web(&callback.sender) || !readiness::ready(callback.not_before_ms, now_ms) { continue; }
@@ -58,13 +70,14 @@ pub(super) fn tracked_children_at(binding: &BoundOwner, now_ms: u64) -> Result<V
             }
             (Some(callback.sender.clone()), Some(callback))
         } else {
-            (
-                serde_json::from_str::<AttributionRecord>(&raw)
-                    .ok()
-                    .filter(|record| !record.callback_disabled)
-                    .and_then(|record| record.created_by_session),
-                None,
-            )
+            let creator = serde_json::from_str::<AttributionRecord>(&raw)
+                .ok()
+                .filter(|record| !record.callback_disabled)
+                .and_then(|record| record.created_by_session);
+            let creator = creator.filter(|parent| {
+                !creator_has_enrolled_cloud_parent(&reference, parent, &enrolled_cloud_parents)
+            });
+            (creator, None)
         };
         if let Some(parent) = parent {
             result.push(TrackedChild {
@@ -77,6 +90,47 @@ pub(super) fn tracked_children_at(binding: &BoundOwner, now_ms: u64) -> Result<V
         }
     }
     Ok(result)
+}
+
+type EnrolledCloudParentKey = (String, String, String, String);
+
+fn enrollment_key(reference: &str, parent: &herder::mcp::catalog::DeliveryPeer) -> EnrolledCloudParentKey {
+    (
+        reference.to_owned(),
+        parent.host_id.clone(),
+        parent.harness.clone(),
+        parent.native_session_id.clone(),
+    )
+}
+
+fn creator_has_enrolled_cloud_parent(
+    reference: &str,
+    creator: &herder::mcp::catalog::DeliveryPeer,
+    enrolled: &HashSet<EnrolledCloudParentKey>,
+) -> bool {
+    enrolled.contains(&enrollment_key(reference, creator))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn creator_scan_skips_only_the_same_enrolled_cloud_parent() {
+        let cloud = herder::mcp::catalog::DeliveryPeer {
+            host_id: "claude-web".into(),
+            harness: "claude".into(),
+            native_session_id: "session_01abc".into(),
+        };
+        let enrolled = HashSet::from([enrollment_key("child-a", &cloud)]);
+        assert!(creator_has_enrolled_cloud_parent("child-a", &cloud, &enrolled));
+        assert!(!creator_has_enrolled_cloud_parent("child-b", &cloud, &enrolled));
+        let other_turn = herder::mcp::catalog::DeliveryPeer {
+            native_session_id: "session_other".into(),
+            ..cloud.clone()
+        };
+        assert!(!creator_has_enrolled_cloud_parent("child-a", &other_turn, &enrolled));
+    }
 }
 
 pub(super) fn cyclic<T: Eq + std::hash::Hash>(root: &T, parents: &std::collections::HashMap<T, T>) -> bool {
