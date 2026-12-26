@@ -98,7 +98,7 @@ export interface WorkflowClient {
   getDefinition(name: string): Promise<WorkflowDefinition>;
   createDefinition(input: { name: string; source: string }): Promise<WorkflowDefinition>;
   updateDefinition(name: string, input: { source: string; expectedRevision: number }): Promise<WorkflowDefinition>;
-  deleteDefinition(name: string, expectedRevision: number): Promise<void>;
+  deleteDefinition(name: string, expectedRevision: number): Promise<WorkflowDefinition>;
   setAutomationEnabled(id: string, input: { enabled: boolean; expectedRevision: number }): Promise<WorkflowAutomation>;
   run(name: string, args: unknown, requestKey?: string, onAccepted?: (receipt: WorkflowStartReceipt) => void): Promise<WorkflowExecution>;
 }
@@ -214,9 +214,9 @@ export function createWorkflowClient(fetchImpl: typeof fetch = fetch): WorkflowC
       body: JSON.stringify(input),
     })).workflow),
     deleteDefinition: async (name, expectedRevision) => {
-      await request(`${definitionPath(name)}?revision=${expectedRevision}`, {
+      return definitionView((await request<{ workflow: RuntimeDefinition }>(`${definitionPath(name)}?revision=${expectedRevision}`, {
         method: "DELETE",
-      });
+      })).workflow);
     },
     setAutomationEnabled: async (id, input) => automationView((await request<{ automation: RuntimeAutomation }>(
       `/api/workflow-automations/${encodeURIComponent(id)}`,

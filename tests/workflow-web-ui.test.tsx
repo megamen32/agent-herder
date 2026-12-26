@@ -316,7 +316,7 @@ describe("workflow API contract", () => {
     await client.getDefinition("review/release");
     await client.createDefinition({ name: "review-release", source: "phase('Review')" });
     await client.updateDefinition("review-release", { source: "phase('Ship')", expectedRevision: 4 });
-    await client.deleteDefinition("review-release", 4);
+    expect(await client.deleteDefinition("review-release", 4)).toMatchObject({name:"review-release",revision:4});
     expect((await client.setAutomationEnabled("automation-review", { enabled: true, expectedRevision: 2 })).diagnostic).toBe("invalid cron");
     await client.run("review-release", { branch: "main" }, "attempt-1");
 
@@ -333,6 +333,29 @@ describe("workflow API contract", () => {
       { url: "/api/workflows/review-release/runs", method: "POST", body: JSON.stringify({ args: { branch: "main" }, requestKey: "attempt-1" }) },
       { url: "/api/workflow-runs/run", method: "GET", body: undefined },
     ]);
+  });
+});
+
+describe("confirmed workflow write projection", () => {
+  it("verifies exact saved, removed and automation receipts without replacing unrelated state", async () => {
+    const {matchesWorkflowSave, matchesWorkflowDelete, matchesWorkflowAutomation, projectWorkflowWrite}=await import("../src/web-ui/workflow-screen.js");
+    const saved={...definition,source:"new source",revision:5};
+    expect(matchesWorkflowSave(saved,definition.name,"new source",definition)).toBe(true);
+    expect(matchesWorkflowSave(definition,definition.name,definition.source,definition)).toBe(true);
+    expect(matchesWorkflowSave({...saved,name:"recreated",revision:8},"recreated","new source")).toBe(true);
+    for(const wrong of [{...saved,name:"foreign"},{...saved,source:"foreign"},{...saved,revision:4},{...saved,revision:0}])expect(matchesWorkflowSave(wrong,definition.name,"new source",definition)).toBe(false);
+    expect(matchesWorkflowDelete(definition,definition)).toBe(true);
+    expect(matchesWorkflowDelete({...definition,revision:5},definition)).toBe(false);
+    expect(matchesWorkflowDelete({...definition,name:"other"},definition)).toBe(false);
+    const automation=overview.automations[0], updated={...automation,enabled:true,revision:automation.revision+1};
+    expect(matchesWorkflowAutomation(updated,automation,true)).toBe(true);
+    for(const wrong of [{...updated,id:"other"},{...updated,workflowName:"foreign"},{...updated,revision:automation.revision},{...updated,enabled:false}])expect(matchesWorkflowAutomation(wrong,automation,true)).toBe(false);
+    const other={...definition,name:"other"}, base={...overview,definitions:[...overview.definitions,other]};
+    const withSaved=projectWorkflowWrite(base,{kind:"saved",value:saved});expect(withSaved.definitions.map(row=>[row.name,row.revision])).toEqual([["other",4],[definition.name,5]]);
+    const created=projectWorkflowWrite(withSaved,{kind:"saved",value:{...saved,name:"another",revision:8}});expect(created.definitions.map(row=>row.name)).toEqual(["another","other",definition.name]);
+    const toggled=projectWorkflowWrite(base,{kind:"automation",value:updated});expect(toggled.automations).toEqual([updated,overview.automations[1]]);
+    const removed=projectWorkflowWrite(base,{kind:"deleted",value:definition});expect(removed.definitions).toEqual([other]);expect(removed.automations).toEqual([]);expect(removed.activeRuns).toBe(base.activeRuns);
+    expect(projectWorkflowWrite(withSaved,{kind:"deleted",value:definition})).toEqual(withSaved);
   });
 });
 
