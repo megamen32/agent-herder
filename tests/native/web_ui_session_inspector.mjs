@@ -136,6 +136,7 @@ try {
     assert.equal(renames.length,2);
     assert.equal(await rename.getByRole('button',{name:'Подготовить переименование'}).count(),0);
     assert.equal(await rename.getByRole('button',{name:'Переименовать сессию',exact:true}).count(),0);
+    console.log('native rename fixture: saved-label-only proposal, one explicit confirmed write, unsupported and uncertain fences');
     console.log('label fixture: verified host, deferred read retained typed project, one partial mock save');
   } catch(error){console.error((await page.locator("body").innerText()).slice(-1500));throw error;} finally {await page.close();}
 } finally { await browser.close(); }
