@@ -8,9 +8,10 @@ use serde_json::{Value, json};
 
 /// Name of the admitted run definition; its request key is `{CHAT_RUN}:manual:{digest(start key)}`.
 pub const CHAT_RUN: &str = "autopilot-chat-run";
-/// Guest body: poll the chat until its active start is no longer this run. Each wait is a
-/// 15-second timer, the same bound the design doc sets for every wait of the run.
-pub const CHAT_RUN_SOURCE: &str = "export default async function main(args: unknown) {\n  for (;;) {\n    const state = await autopilotRun(args);\n    if (!state.active) return state;\n    await sleep(15000);\n  }\n}\n";
+/// Guest body: rest until the tick that ends the run cancels this job (`StopRun`, kept until its receipt). It looks at the
+/// chat once an hour, for a job that nobody cancelled. Every look stays in the journal of the job, and herder rewrites that
+/// with the file of all jobs: at one look in 15 seconds six paused chats made most of its disk writes (live 26.12.2026).
+pub const CHAT_RUN_SOURCE: &str = "export default async function main(args: unknown) {\n  for (;;) {\n    const state = await autopilotRun(args);\n    if (!state.active) return state;\n    await sleep(3600000);\n  }\n}\n";
 
 /// Args of the admitted run: the chat identity and the claimed start itself.
 pub fn args(profile: &str, chat: &str, start: &Start) -> Value {
