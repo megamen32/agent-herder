@@ -130,3 +130,105 @@ export function ScheduledTasksPanel() {
     </div>
   </section>;
 }
+
+type HerderJobState = "queued" | "running" | "waiting" | "cancelling" | "completed" | "failed" | "cancelled" | "interrupted";
+export type HerderJob = { id: string; kind: string; state: HerderJobState; createdAt: string; updatedAt: string; ownerSessionId?: string; progress?: number; statusMessage?: string; result?: unknown; error?: string; resultRef: string };
+const formatSessionAge = (value: string, now: number) => {
+  const timestamp = Date.parse(value);
+  if (!Number.isFinite(timestamp)) return "";
+  const ageMs = Math.max(0, now - timestamp);
+  const minute = 60_000;
+  const hour = 60 * minute;
+  const day = 24 * hour;
+  if (ageMs < minute) return "только что";
+  if (ageMs < hour) return `${Math.floor(ageMs / minute)} мин`;
+  if (ageMs < day) return `${Math.floor(ageMs / hour)} ч`;
+  if (ageMs < 2 * day) return "вчера";
+  return `${Math.max(1, Math.floor(ageMs / (30 * day)))} мес`;
+};
+const jobStateLabel = (state: HerderJobState) => ({
+  queued: "В очереди",
+  running: "Выполняется",
+  waiting: "Ожидание",
+  cancelling: "Отмена",
+  completed: "Завершена",
+  failed: "Ошибка",
+  cancelled: "Отменена",
+  interrupted: "Прервана",
+}[state] ?? state);
+
+export function backgroundJobSummary(jobs: readonly Pick<HerderJob, "state">[]) {
+  return {
+    active: jobs.filter(job => job.state === "queued" || job.state === "running" || job.state === "waiting" || job.state === "cancelling").length,
+    failed: jobs.filter(job => job.state === "failed" || job.state === "interrupted").length,
+  };
+}
+
+type JobsApi = <T>(path: string, init?: RequestInit) => Promise<T>;
+
+/** The background operation list remains independent of the selected session and outbox receipts. */
+export function useJobs(api: JobsApi) {
+  const [jobs, setJobs] = React.useState<HerderJob[]>([]);
+  const [jobsLoading, setJobsLoading] = React.useState(false);
+  const [jobsError, setJobsError] = React.useState<string>();
+  const [cancellingJobIds, setCancellingJobIds] = React.useState<ReadonlySet<string>>(() => new Set());
+  const pendingCancels = React.useRef(new Set<string>()), request = React.useRef(0);
+  const loadJobs = React.useCallback(async () => {
+    const id = ++request.current;
+    setJobsLoading(true);
+    try {
+      const result = await api<{ jobs: HerderJob[] }>("/api/jobs?limit=100");
+      if (request.current !== id) return;
+      setJobs(result.jobs);
+      setJobsError(undefined);
+    } catch (error) {
+      if (request.current === id) setJobsError(error instanceof Error ? error.message : String(error));
+    } finally {
+      if (request.current === id) setJobsLoading(false);
+    }
+  }, [api]);
+  React.useEffect(() => {
+    void loadJobs();
+    const timer = window.setInterval(() => void loadJobs(), 30_000);
+    return () => { window.clearInterval(timer); request.current++; };
+  }, [loadJobs]);
+  const cancelJob = async (jobId: string) => {
+    if (pendingCancels.current.has(jobId)) return;
+    pendingCancels.current.add(jobId);
+    setCancellingJobIds(new Set(pendingCancels.current));
+    try { await api(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, { method: "POST", body: JSON.stringify({}) }); await loadJobs(); }
+    finally { pendingCancels.current.delete(jobId); setCancellingJobIds(new Set(pendingCancels.current)); }
+  };
+  return {jobs, jobsLoading, jobsError, cancellingJobIds, loadJobs, cancelJob, activeJobsCount: backgroundJobSummary(jobs).active};
+}
+
+export function JobsView({ jobs, loading, error, cancellingJobIds, onRefresh, onCancel }: {
+  jobs: HerderJob[]; loading: boolean; error?: string; cancellingJobIds: ReadonlySet<string>; onRefresh: () => void; onCancel: (jobId: string) => void;
+}) {
+  const {active, failed} = backgroundJobSummary(jobs);
+  return <div className="jobs-scroll"><div className="jobs-page">
+    <ScheduledTasksPanel />
+    <section className="background-jobs-panel" aria-labelledby="background-jobs-title">
+    <div className="jobs-hero">
+      <div><h3 id="background-jobs-title">В фоне</h3><p>Операции BezHarness: текущее состояние, история и результат.</p></div>
+      <div className="jobs-summary"><span><b>{active}</b> активных</span><span><b>{jobs.length}</b> в истории</span>{failed > 0 && <span className="jobs-failed-count"><b>{failed}</b> с ошибками</span>}<button className="quiet-button" disabled={loading} onClick={onRefresh} aria-label="Обновить фоновые операции">{loading ? "Обновляю…" : "Обновить"}</button></div>
+    </div>
+    {error && <div className="statistics-warning">Не удалось обновить задачи: {error}</div>}
+    {loading && jobs.length === 0 && <div className="statistics-loading"><div className="session-loading-orbit"><span /><span /><span /></div><strong>Загружаю задачи…</strong></div>}
+    {!loading && jobs.length === 0 && <div className="jobs-empty">Задач пока нет. Здесь появятся фоновые экспорты, конвертации, браузерная работа и сверка.</div>}
+    <div className="jobs-list">{jobs.map((job) => {
+      const cancellable = job.state === "queued" || job.state === "running" || job.state === "waiting";
+      const progress = Math.max(0, Math.min(1, job.progress ?? (job.state === "completed" ? 1 : 0)));
+      return <article className={`job-card job-${job.state}`} key={job.id}>
+        <div className="job-head"><div><span className={`job-state job-state-${job.state}`}>{jobStateLabel(job.state)}</span><strong>{job.kind}</strong></div><time title={new Date(job.updatedAt).toLocaleString()}>{formatSessionAge(job.updatedAt, Date.now())}</time></div>
+        <div className="job-progress"><span style={{ width: `${progress * 100}%` }} /></div>
+        <div className="job-meta"><code>{job.id}</code>{job.ownerSessionId && <span>владелец · <code>{job.ownerSessionId}</code></span>}<span>обновлено · {new Date(job.updatedAt).toLocaleString()}</span></div>
+        {job.statusMessage && <p className="job-status-message">{job.statusMessage}</p>}
+        {job.error && <div className="job-error">{job.error}</div>}
+        {job.result !== undefined && <details className="job-result"><summary>Результат</summary><pre>{JSON.stringify(job.result, null, 2)}</pre></details>}
+        <div className="job-actions"><code>{job.resultRef}</code>{cancellable && <button className="danger-button" disabled={cancellingJobIds.has(job.id)} onClick={() => onCancel(job.id)}>{cancellingJobIds.has(job.id) ? "Отменяю…" : "Отмена"}</button>}</div>
+      </article>;
+    })}</div>
+    </section>
+  </div></div>;
+}

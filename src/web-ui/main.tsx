@@ -5,14 +5,13 @@ import { detailQuery, resolveDetailHost, verifiedDetailAttributes } from './sess
 import {type AutocontinueHarness} from "./autocontinue-harnesses.js";
 import * as React from "react";
 import { requestBrowserStop } from "./browser-stop.js";
-import type { AgentActivityStatistics } from "./quota-panel.js";
 import { createRoot } from "react-dom/client";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { SESSION_LIST_REFRESH_MS, sessionListRefreshDelay, sessionKey, sessionTurnLinkFromHash, selectionAfterSessionRefresh, type SessionListSession, type SessionListSettings } from "./session-list.js";
 import { CodexQuotaSettings } from "./codex-quota-settings.js";
-import { QuotaPanel, StatisticsView } from "./quota-panel.js";
-import { ScheduledTasksPanel } from "./scheduled-tasks.js";
+import { QuotaPanel, StatisticsView, useStatistics } from "./quota-panel.js";
+import { JobsView, useJobs, type HerderJob } from "./scheduled-tasks.js";
 import { SettingsScreen } from "./settings/settings-screen.js";
 import { AppErrorBoundary, detailsHostId, nextListSettings } from "./session-metadata.js"; import { AutopilotChoiceStatus } from "./state-separation-rows.js";
 import { useServiceTierControl } from "./service-tier-control.js";
@@ -71,8 +70,6 @@ type SessionMessage = SessionMessageView;
 type CabinetAdapter = { id: string; active?: boolean; capabilities?: Partial<HarnessCapabilities> | null };
 type SessionDetails = { session: HerderSession; attachmentDelivery?: unknown; lineage?: { kind?: string; parentId?: string; role?: string; task?: string }; children?: HerderSession[]; messages: SessionMessage[]; history?: { source: string; complete: boolean } };
 type PermissionModeRead = ReturnType<typeof decodeReadonlyPermissionMode>;
-type HerderJobState = "queued" | "running" | "waiting" | "cancelling" | "completed" | "failed" | "cancelled" | "interrupted";
-type HerderJob = { id: string; kind: string; state: HerderJobState; createdAt: string; updatedAt: string; ownerSessionId?: string; progress?: number; statusMessage?: string; result?: unknown; error?: string; resultRef: string };
 
 const api = async <T,>(path: string, init?: RequestInit): Promise<T> => {
   const response = await fetch(path, { ...init, headers: { "content-type": "application/json", ...(init?.headers || {}) } });
@@ -102,29 +99,6 @@ const formatTime = (value: string) => {
   const timestamp = Date.parse(value);
   return Number.isFinite(timestamp) ? new Intl.DateTimeFormat(undefined, { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }).format(timestamp) : "";
 };
-const formatSessionAge = (value: string, now = Date.now()) => {
-  const timestamp = Date.parse(value);
-  if (!Number.isFinite(timestamp)) return "";
-  const ageMs = Math.max(0, now - timestamp);
-  const minute = 60_000;
-  const hour = 60 * minute;
-  const day = 24 * hour;
-  if (ageMs < minute) return "только что";
-  if (ageMs < hour) return `${Math.floor(ageMs / minute)} мин`;
-  if (ageMs < day) return `${Math.floor(ageMs / hour)} ч`;
-  if (ageMs < 2 * day) return "вчера";
-  return `${Math.max(1, Math.floor(ageMs / (30 * day)))} мес`;
-};
-const jobStateLabel = (state: HerderJobState) => ({
-  queued: "В очереди",
-  running: "Выполняется",
-  waiting: "Ожидание",
-  cancelling: "Отмена",
-  completed: "Завершена",
-  failed: "Ошибка",
-  cancelled: "Отменена",
-  interrupted: "Прервана",
-}[state] ?? state);
 const SHOW_DEBUG_TIMINGS = new URLSearchParams(window.location.search).has("debug");
 /**
  * The window of the list of the sessions that the panel asks for.
@@ -149,38 +123,6 @@ const serviceNoteLabel = (message: SessionMessage): string | undefined => {
   const text = (message.parts.find((part) => part.type === "text")?.text || message.text || "").trimStart();
   return SERVICE_NOTE_PATTERNS.find(([pattern]) => pattern.test(text))?.[1];
 };
-
-function JobsView({ jobs, loading, error, cancellingJobId, onRefresh, onCancel }: {
-  jobs: HerderJob[]; loading: boolean; error?: string; cancellingJobId?: string; onRefresh: () => void; onCancel: (jobId: string) => void;
-}) {
-  const active = jobs.filter((job) => job.state === "queued" || job.state === "running" || job.state === "waiting" || job.state === "cancelling").length;
-  const failed = jobs.filter((job) => job.state === "failed" || job.state === "interrupted").length;
-  return <div className="jobs-scroll"><div className="jobs-page">
-    <ScheduledTasksPanel />
-    <section className="background-jobs-panel" aria-labelledby="background-jobs-title">
-    <div className="jobs-hero">
-      <div><h3 id="background-jobs-title">В фоне</h3><p>Операции BezHarness: текущее состояние, история и результат.</p></div>
-      <div className="jobs-summary"><span><b>{active}</b> активных</span><span><b>{jobs.length}</b> в истории</span>{failed > 0 && <span className="jobs-failed-count"><b>{failed}</b> с ошибками</span>}<button className="quiet-button" disabled={loading} onClick={onRefresh} aria-label="Обновить фоновые операции">{loading ? "Обновляю…" : "Обновить"}</button></div>
-    </div>
-    {error && <div className="statistics-warning">Не удалось обновить задачи: {error}</div>}
-    {loading && jobs.length === 0 && <div className="statistics-loading"><div className="session-loading-orbit"><span /><span /><span /></div><strong>Загружаю задачи…</strong></div>}
-    {!loading && jobs.length === 0 && <div className="jobs-empty">Задач пока нет. Здесь появятся фоновые экспорты, конвертации, браузерная работа и сверка.</div>}
-    <div className="jobs-list">{jobs.map((job) => {
-      const cancellable = job.state === "queued" || job.state === "running" || job.state === "waiting";
-      const progress = Math.max(0, Math.min(1, job.progress ?? (job.state === "completed" ? 1 : 0)));
-      return <article className={`job-card job-${job.state}`} key={job.id}>
-        <div className="job-head"><div><span className={`job-state job-state-${job.state}`}>{jobStateLabel(job.state)}</span><strong>{job.kind}</strong></div><time title={new Date(job.updatedAt).toLocaleString()}>{formatSessionAge(job.updatedAt)}</time></div>
-        <div className="job-progress"><span style={{ width: `${progress * 100}%` }} /></div>
-        <div className="job-meta"><code>{job.id}</code>{job.ownerSessionId && <span>владелец · <code>{job.ownerSessionId}</code></span>}<span>обновлено · {new Date(job.updatedAt).toLocaleString()}</span></div>
-        {job.statusMessage && <p className="job-status-message">{job.statusMessage}</p>}
-        {job.error && <div className="job-error">{job.error}</div>}
-        {job.result !== undefined && <details className="job-result"><summary>Результат</summary><pre>{JSON.stringify(job.result, null, 2)}</pre></details>}
-        <div className="job-actions"><code>{job.resultRef}</code>{cancellable && <button className="danger-button" disabled={cancellingJobId === job.id} onClick={() => onCancel(job.id)}>{cancellingJobId === job.id ? "Отменяю…" : "Отмена"}</button>}</div>
-      </article>;
-    })}</div>
-    </section>
-  </div></div>;
-}
 
 function Markdown({ children }: { children: string }) {
   return <ReactMarkdown remarkPlugins={[remarkGfm]}>{children}</ReactMarkdown>;
@@ -422,17 +364,6 @@ function App() {
   const [showFleet, setShowFleet] = React.useState(() => readPage() === "machines");
   const [selectedCreationHostId,setSelectedCreationHostId] = React.useState<string>();
   const [fleetCreationMode,setFleetCreationMode] = React.useState(false);
-  const [jobs, setJobs] = React.useState<HerderJob[]>([]);
-  const [jobsLoading, setJobsLoading] = React.useState(false);
-  const [jobsError, setJobsError] = React.useState<string>();
-  const [cancellingJobId, setCancellingJobId] = React.useState<string>();
-  const [statistics, setStatistics] = React.useState<AgentActivityStatistics>();
-  const [statisticsLoading, setStatisticsLoading] = React.useState(false);
-  const [statisticsError, setStatisticsError] = React.useState<string>();
-  const [statisticsDays, setStatisticsDays] = React.useState(30);
-  const statisticsRequest = React.useRef<AbortController | undefined>(undefined);
-  React.useEffect(() => () => statisticsRequest.current?.abort(), []);
-  React.useEffect(() => { if (!showStatistics) statisticsRequest.current?.abort(); }, [showStatistics]);
   const [showSessionSettings, setShowSessionSettings] = React.useState(false);
   const [showSessionSearch, setShowSessionSearch] = React.useState(false);
   const [sessionSearch, setSessionSearch] = React.useState(() => readSessionSearchPreferences(window.localStorage).query);
@@ -631,28 +562,7 @@ function App() {
     return ()=>{clearTimeout(timer);clearInterval(refresh);};
   },[query,loadSessions]);
   const loadMoreSessions=()=>loadSessions(true);
-  const loadJobs = React.useCallback(async () => {
-    setJobsLoading(true);
-    try {
-      const result = await api<{ jobs: HerderJob[] }>("/api/jobs?limit=100");
-      setJobs(result.jobs);
-      setJobsError(undefined);
-    } catch (error) {
-      setJobsError(error instanceof Error ? error.message : String(error));
-    } finally {
-      setJobsLoading(false);
-    }
-  }, []);
-  React.useEffect(() => {
-    void loadJobs();
-    const timer = window.setInterval(() => void loadJobs(), 30_000);
-    return () => window.clearInterval(timer);
-  }, [loadJobs]);
-  const cancelJob = async (jobId: string) => {
-    setCancellingJobId(jobId);
-    try { await api(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, { method: "POST", body: JSON.stringify({}) }); await loadJobs(); }
-    finally { setCancellingJobId(undefined); }
-  };
+  const {jobs, jobsLoading, jobsError, cancellingJobIds, loadJobs, cancelJob, activeJobsCount} = useJobs(api);
 
   const loadAutopilotOverview = React.useCallback(async () => {
     try {
@@ -978,41 +888,7 @@ function App() {
     void loadSessions();
   });
 
-  const loadStatistics = React.useCallback(async (days = statisticsDays, refresh = false) => {
-    statisticsRequest.current?.abort();
-    const controller = new AbortController();
-    statisticsRequest.current = controller;
-    setStatistics((previous) => previous?.windowDays === days ? previous : undefined);
-    setStatisticsLoading(true); setStatisticsError(undefined);
-    try {
-      const get = async (force = false): Promise<AgentActivityStatistics> => {
-        for (let attempt = 0; ; attempt++) {
-          try { return await api<AgentActivityStatistics>(`/api/statistics/activity?days=${days}${force ? "&refresh=1" : ""}`, { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]) }); }
-          catch (error) {
-            if (force || controller.signal.aborted || attempt >= 2 || !((error instanceof TypeError) || (error instanceof DOMException && ["TimeoutError","NetworkError"].includes(error.name)))) throw error;
-            await new Promise<void>(resolve => window.setTimeout(resolve, (attempt + 1) * 1000));
-            controller.signal.throwIfAborted();
-          }
-        }
-      };
-      let result = await get(refresh);
-      if (controller.signal.aborted) return;
-      setStatistics(result);
-      while (result.refreshing && !controller.signal.aborted) {
-        await new Promise<void>((resolve) => {
-          const done = () => { window.clearTimeout(timer); controller.signal.removeEventListener("abort", done); resolve(); };
-          const timer = window.setTimeout(done, 1000);
-          controller.signal.addEventListener("abort", done, { once: true });
-        });
-        if (controller.signal.aborted) return;
-        result = await get();
-        if (controller.signal.aborted) return;
-        setStatistics(result);
-      }
-    } catch (error) { if (!controller.signal.aborted) setStatisticsError((error as Error).message); }
-    finally { if (!controller.signal.aborted) setStatisticsLoading(false); }
-  }, [statisticsDays]);
-  React.useEffect(() => { if (showStatistics) void loadStatistics(statisticsDays); }, [showStatistics]);
+  const {statistics, statisticsLoading, statisticsError, statisticsDays, loadStatistics, changeStatisticsDays} = useStatistics(api, showStatistics);
   const page = showSearch ? "search" : showProjects ? settingsTab : showFleet ? "machines" : showWorkflows ? "workflows" : showJobs ? "jobs" : showStatistics ? "statistics" : showQuota ? "quota" : automationSettings || "chat";
   React.useEffect(()=>{
     if(!shouldRestoreSessionLink(page)){setRemoteSelection(undefined);return;}
@@ -1056,7 +932,6 @@ function App() {
     setShowProjects(false); setShowJobs(false); setShowStatistics(false); setShowQuota(false); setAutomationSettings(undefined);
     setShowCreateSession(false); setMobileView("chat"); setChatMenuOpen(false);
   };
-  const changeStatisticsDays = (days: number) => { setStatisticsDays(days); void loadStatistics(days); };
 
   const runAction = async (action: "resume" | "stop" | "recover") => {
     if(!detailsVerified||cachedDetails)return;
@@ -1162,7 +1037,6 @@ function App() {
   };
   React.useEffect(() => { setModelMenuOpen(false); setModelSwitchError(undefined); }, [activeKey]);
   React.useEffect(() => { setAttachmentMenuOpen(false); }, [activeKey]);
-  const activeJobsCount = jobs.filter((job) => job.state === "queued" || job.state === "running" || job.state === "waiting" || job.state === "cancelling").length;
   const readOnlySession = !detailsVerified || cachedDetails || activeSession?.meta?.readOnly === true;
   const archivedSession = activeSession?.status === "archived" || activeSession?.meta?.archived === true;
   const visualizationUrl = activeSession
@@ -1629,7 +1503,7 @@ function App() {
       {activeSession?.needsPermission && !remoteSelection && !showCreateSession && !showWorkflows && !showJobs && !showStatistics && !showQuota && <NativePermissionStrip key={JSON.stringify([activeSession.hostId,activeSession.harness,activeSession.id,activeSession.permissionDetails?.id])} session={activeSession} onRefresh={()=>{void loadSessions();if(activeKey)void loadDetails(activeKey,false);}}/>}
 
       {showWorkflows && <WorkflowScreen />}
-      {showJobs && <JobsView jobs={jobs} loading={jobsLoading} error={jobsError} cancellingJobId={cancellingJobId} onRefresh={() => void loadJobs()} onCancel={(jobId) => void cancelJob(jobId)} />}
+      {showJobs && <JobsView jobs={jobs} loading={jobsLoading} error={jobsError} cancellingJobIds={cancellingJobIds} onRefresh={() => void loadJobs()} onCancel={(jobId) => void cancelJob(jobId)} />}
       {showQuota && <><CodexQuotaSettings /><QuotaPanel /></>}
       {showStatistics && <StatisticsView statistics={statistics} loading={statisticsLoading} error={statisticsError} days={statisticsDays} onDays={changeStatisticsDays} onRefresh={() => void loadStatistics(statisticsDays, true)} />}
       {!showWorkflows && !showStatistics && !showJobs && !showQuota && automationSettings && <AutomationSettingsDialog data={{automationSettings, automationDialogRef, setAutomationSettings, setShowProjects, sessionAutostart, autopilotSession, activeSession, activeHarnessSupportsAutocontinue, activeHarnessSupportsAutopilot, openSessionInspector, settings: {...automation, saveAutopilotPolicy, toggleGlobalContinuation, toggleContinuationHarness}}} />}
