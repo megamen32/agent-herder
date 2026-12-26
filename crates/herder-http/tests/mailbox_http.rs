@@ -321,6 +321,62 @@ async fn put_off_work_returns_to_its_author_and_then_to_a_newcomer() {
     assert!(letter["freeWork"].is_null(), "taken work is offered to nobody: {letter}");
 }
 
+/// A plan is items that name what goes before them: whoever waits is woken
+/// once, when the work can really start.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_item_wakes_its_assignee_when_the_items_before_it_are_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ChannelStore::new(dir.path());
+    let context = Context::now("mcp:test".into()).unwrap();
+    let call = |name: &str, mut args: serde_json::Value| {
+        args["topic"] = "herder".into();
+        mailbox::call(&store, name, args, &context).unwrap()
+    };
+    call("mailbox_join", serde_json::json!({"me":"ui-agent","session":"session:ui"}));
+    call("goal_set", serde_json::json!({"me":"lead","id":"api","text":"write the api","size":"L"}));
+    let ui = serde_json::json!({"me":"lead","id":"ui","text":"draw the page","size":"S","after":["api"],"assignee":"ui-agent"});
+    let filed = call("goal_set", ui);
+    assert_eq!((&filed["task"]["standing"], &filed["asked"]), (&"after".into(), &serde_json::Value::Null), "{filed}");
+
+    // Whoever hands out the work sees which models the project allows.
+    let own = serde_json::json!({"projects":{"herder":{"sizes":{"S":["Dot","GPT Mini"]},"without":["gpt"],"folder":"/srv/herder"}},"places":{"Dot":{"instance":"pro100"},"GPT Mini":{"instance":"oc"}}});
+    std::fs::write(dir.path().join("worker-models.json"), own.to_string()).unwrap();
+    let listed = call("goal_list", serde_json::json!({}));
+    let models = |id: &str| listed["tasks"].as_array().unwrap().iter().find(|task| task["id"] == id).unwrap()["models"].clone();
+    assert_eq!(models("ui"), serde_json::json!(["Dot"]), "{listed}");
+    let ui = listed["tasks"].as_array().unwrap().iter().find(|task| task["id"] == "ui").unwrap();
+    assert_eq!((&ui["route"], &ui["folder"]), (&serde_json::json!([{"instance":"pro100"}]), &"/srv/herder".into()), "{ui}");
+    assert_eq!(models("api"), serde_json::json!(["MiniMax M4", "Claude Sonnet"]), "{listed}");
+    // What the hand-out workflow does: start, take, answer.
+    call("goal_set", serde_json::json!({"me":"lead","id":"docs","text":"describe it","size":"S"}));
+    let start = call("goal_list", serde_json::json!({"start":4}))["start"].clone();
+    assert_eq!((start.as_array().unwrap().len(), &start[0]["id"]), (1, &"docs".into()), "{start}");
+    let me = start[0]["me"].as_str().unwrap();
+    assert!(call("goal_set", serde_json::json!({"me":me,"id":"docs","state":"active"}))["heldBy"].is_null());
+    let late = call("goal_set", serde_json::json!({"me":"herder-hands-late","id":"docs","state":"active"}));
+    assert_eq!(late["heldBy"], me, "{late}");
+    let answer = serde_json::json!({"outcome":"not_done","result":"too hard"});
+    call("goal_set", serde_json::json!({"me":me,"id":"docs","answer":answer}));
+    // Sent again after a lost reply: still one size up, not two.
+    let harder = call("goal_set", serde_json::json!({"me":me,"id":"docs","answer":answer}));
+    assert_eq!((&harder["task"]["size"], &harder["task"]["standing"]), (&"M".into(), &"free".into()), "{harder}");
+
+    let sent = std::sync::Mutex::new(Vec::new());
+    let deliver = |args: serde_json::Value| {
+        sent.lock().unwrap().push(args["message"].as_str().unwrap().to_owned());
+        async { Ok(()) }
+    };
+    wake(&mut Waker::default(), &store, true, deliver).await;
+    assert!(sent.lock().unwrap().is_empty(), "nobody is woken for work that cannot start");
+    let closed = call("goal_set", serde_json::json!({"me":"coder","id":"api","state":"done","note":"PR 7, GET /items"}));
+    assert_eq!(closed["released"], serde_json::json!(["ui"]), "{closed}");
+    wake(&mut Waker::default(), &store, true, deliver).await;
+    wake(&mut Waker::default(), &store, true, deliver).await;
+    let sent = sent.lock().unwrap();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].contains("draw the page") && sent[0].contains("PR 7, GET /items"), "{sent:?}");
+}
+
 /// Seen live on 25.12: a ChatGPT chat took 2.5 minutes to accept a letter, and
 /// every other member waited for it.
 #[tokio::test(flavor = "multi_thread")]
@@ -482,4 +538,49 @@ async fn every_waiter_is_woken_when_its_turn_comes_whatever_it_calls_itself() {
     let mut sent = sent.into_inner().unwrap();
     sent.sort();
     assert_eq!(sent, ["claude-web:session_1", "codex:01a", "opencode:ses_bare", "session:known"], "each once");
+}
+
+/// Owner's rule of 25.12: waking a chat gone cold makes the model read all of
+/// its context again, so a report waits for a letter that is worth it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_report_waits_for_a_cold_chat_and_comes_with_the_next_question() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ChannelStore::new(dir.path());
+    let context = Context::now("mcp:test".into()).unwrap();
+    let call = |name: &str, args| mailbox::call(&store, name, args, &context).unwrap();
+    for me in ["cold", "warm"] {
+        call("mailbox_join", serde_json::json!({"topic":"t","me":me,"session":format!("session:{me}")}));
+    }
+    let letter = |tag: &str, text: &str| {
+        call("mailbox_post", serde_json::json!({"topic":"t","me":"c","text":text,"to":["cold","warm"],"tag":tag}))
+    };
+    let sent: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>> = Default::default();
+    let deliver = |args: serde_json::Value| {
+        let sent = sent.clone();
+        let text = |name: &str| args[name].as_str().unwrap().to_owned();
+        let letter = (text("session_ref"), text("message"));
+        async move {
+            sent.lock().unwrap().push(letter);
+            Ok(())
+        }
+    };
+    let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = asked.clone();
+    let mut waker = Waker::holding(std::sync::Arc::new(move |session, _| {
+        count.fetch_add(usize::from(session == "session:cold"), std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move { session == "session:cold" })
+    }));
+    assert!(letter("report", "rolled out")["mayWait"].is_string());
+    for _ in 0..3 {
+        wake(&mut waker, &store, true, deliver).await;
+    }
+    let sessions = || sent.lock().unwrap().iter().map(|(session, _)| session.clone()).collect::<Vec<_>>();
+    assert_eq!(sessions(), ["session:warm"], "the warm one has it, the cold one sleeps on");
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1, "not asked on every round");
+    sent.lock().unwrap().clear();
+    assert!(letter("question", "which port?")["mayWait"].is_null());
+    wake(&mut waker, &store, false, deliver).await;
+    let sent = sent.lock().unwrap();
+    let (_, cold) = sent.iter().find(|(session, _)| session == "session:cold").expect("a question wakes");
+    assert!(cold.contains("rolled out") && cold.contains("which port?"), "{cold}");
 }

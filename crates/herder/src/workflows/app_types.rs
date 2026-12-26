@@ -1,5 +1,7 @@
 use super::*;
 
+pub use crate::application::fleet::relay::{RelayLink, RelayOffReason};
+
 pub struct WorkflowApplication {
     pub(crate) workflows: WorkflowRepository,
     pub(crate) blocks: BlockRepository,
@@ -110,7 +112,8 @@ pub struct WorkflowHost {
     pub create: Arc<dyn ApplicationPort>,
     pub create_resolver: Option<Arc<dyn WorkflowCreateResolver>>,
     pub deliver: Arc<dyn ApplicationPort>,
-    pub mcp: Option<Arc<crate::application::fleet::relay::Relay>>,
+    /// The GPTAdmin relay link: on, or off with the reason the step reports.
+    pub mcp: RelayLink,
     pub callback: Option<Arc<dyn WorkflowCallback>>,
     pub reader: Arc<dyn WorkflowCompletionReader>,
     pub instance_ref: String,

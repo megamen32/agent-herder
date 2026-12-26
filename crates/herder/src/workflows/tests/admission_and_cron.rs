@@ -195,6 +195,31 @@ async fn admitted_workflow_without_snapshot_recovers_after_restart() {
     assert_eq!(result.result, Some(json!(42)));
 }
 
+/// A run admitted before step names were encoded in journal keys keeps its finished steps.
+#[tokio::test]
+async fn a_run_from_before_encoded_step_names_does_not_repeat_its_steps() {
+    let directory = tempfile::tempdir().unwrap();
+    let app = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+    let source = compile_workflow("async function main() { return step('Сбор: a/b', async () => 'done again'); }").unwrap();
+    let mut journal = Journal::new();
+    add(&mut journal, "step:Сбор: a/b#1@-", json!("done before"));
+    let run = app.jobs.admit("workflow", "old", None, Some(json!({"workflow":"sample","source":&source,"args":null,"stable_ask_keys":true})), |_| false).unwrap().0;
+    app.advance_with_cursor(run.id.clone(), source, journal, None).await;
+    let result = app.jobs.get(&run.id).unwrap().unwrap();
+    assert_eq!((result.state, result.result), (JobState::Completed, Some(json!("done before"))));
+}
+
+/// The title a person sees names the step as its author wrote it.
+#[tokio::test]
+async fn a_child_chat_title_shows_the_step_name_as_written() {
+    let directory = tempfile::tempdir().unwrap();
+    let app = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+    let source = "async function main() { return step('Сбор: a/b', async s => s.ask('x')); }";
+    let StepResult::Suspended(calls) = run_step(source, &Journal::new(), &Value::Null) else { panic!("the step must ask") };
+    let title = app.child_session_title("none", &calls[0].key, &Value::Null);
+    assert!(title.contains("Сбор: a/b · #1"), "{title}");
+}
+
 #[tokio::test]
 async fn redaction_handles_many_occurrences_with_absent_patterns() {
     let text = "a".repeat(262_144);

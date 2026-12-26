@@ -62,10 +62,10 @@ describe("the panel tells the truth about a saved session label", () => {
     expect(html).not.toContain("settings-hint");
   });
 
-  it("keeps the previous error text when the server says nothing about the failure", () => {
+  it("reports label storage failure when the server says nothing about the failure", () => {
     const outcome = sessionLabelSaveOutcome({}, 400);
     expect(outcome.failed).toBe(true);
-    expect(outcome.message).toBe("Нативное переименование не удалось (400).");
+    expect(outcome.message).toBe("Не удалось сохранить метку (400).");
   });
 
   it("tells the outcomes apart by the field renamed, not by the presence of an error", () => {
@@ -74,4 +74,17 @@ describe("the panel tells the truth about a saved session label", () => {
     expect(component).toContain("Сохранено. Название сессии");
     expect(component).toContain('className={failed ? "autopilot-error" : "settings-hint"}');
   });
+});
+
+it("requires an explicit verified host and prevents an old read from replacing typed draft", async () => {
+  const module = await import("../src/web-ui/session-metadata.js");
+  const target = { hostId: "host A", harness: "codex", sessionId: "same" };
+  const path = module.sessionLabelPath(target);
+  expect(new URL(path,"http://fixture").searchParams.get("hostId")).toBe("host A");
+  const draft = {project:"typed draft",goal:"",stage:""};
+  let receive!: (label: {project:string;goal:string}) => void;
+  const pending = new Promise<{project:string;goal:string}>(resolve => {receive=resolve;});
+  const loaded = pending.then(label => module.mergeLoadedLabel(draft,label,new Set(["project"])));
+  receive({project:"old server value",goal:"stored"});
+  expect(await loaded).toEqual({project:"typed draft",goal:"stored",stage:""});
 });

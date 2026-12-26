@@ -37,6 +37,37 @@ pub fn record(key: &str, now_ms: u64) -> Option<String> {
     CENSUS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get_or_insert_with(Census::default).note(key, now_ms)
 }
 
+/// Internal adapter-read origins are bounded static labels; never include a session ID or text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InternalOrigin {
+    CallbackRunning,
+    CallbackHistory,
+    WatchdogObserve,
+    WatchdogHistory,
+}
+
+impl InternalOrigin {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::CallbackRunning => "callback:running",
+            Self::CallbackHistory => "callback:history",
+            Self::WatchdogObserve => "watchdog:observe",
+            Self::WatchdogHistory => "watchdog:history",
+        }
+    }
+}
+
+/// Record one attempted read at the admitted adapter boundary. A failed
+/// read still costs an attempt; callers must not invoke this for a cache
+/// hit, skipped discovery candidate, or refusal before the reader call.
+pub fn record_internal(origin: InternalOrigin) {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+    if let Some(line) = record(origin.key(), now) {
+        crate::application::log_queue::line(line);
+    }
+}
+
 /// Pure: the census key of a caller: harness, the start of its session id, and the kind of read. No text of any chat.
 pub fn key(harness: &str, session: &str, kind: &str) -> String {
     let clean = |text: &str, n: usize| text.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(n).collect::<String>();
@@ -57,6 +88,19 @@ mod tests {
         let ended = census.note("codex:abc:messages", 60_000 * 6 + 1).expect("the minute ended");
         assert_eq!(ended, "reads: 4 session reads in a minute from 2 callers: codex:abc:messages=3 web:def:recent=1");
         assert_eq!(census.note("x:y:messages", 60_000 * 6 + 2), None, "the new minute is still running");
+    }
+
+    #[test]
+    fn internal_origins_are_static_distinct_and_do_not_merge_public_counts() {
+        let mut census = Census::default();
+        census.note(InternalOrigin::CallbackRunning.key(), 60_001);
+        census.note(InternalOrigin::CallbackHistory.key(), 60_002);
+        census.note(InternalOrigin::CallbackHistory.key(), 60_003);
+        census.note(&key("codex", "synthetic", "messages"), 60_004);
+        census.note(InternalOrigin::WatchdogObserve.key(), 60_005);
+        census.note(InternalOrigin::WatchdogHistory.key(), 60_006);
+        assert_eq!(census.note("next", 120_000).unwrap(),
+            "reads: 6 session reads in a minute from 5 callers: callback:history=2 callback:running=1 codex:syntheti:messages=1 watchdog:history=1 watchdog:observe=1");
     }
 
     #[test]

@@ -16,6 +16,7 @@ impl Sessions {
             foreign_warning: None,
             foreign_copy: None, model: None,
             writer: None,
+            at_tools: Default::default(),
             reserved: Default::default(),
             answer_ready: None,
             retired_releases: Vec::new(),
@@ -28,17 +29,23 @@ impl Sessions {
         if let Some((_, page)) = self.writer {
             page.release().await;
         }
+        for (_, page) in self.at_tools { page.release().await; }
         if matches!(&self.anchor, Page::ChatGpt(_)) && self.anchor.connection().reusable() { self.anchor.release().await; } else { self.anchor.close_created().await; }
     }
 
     pub(super) async fn release_writer(&mut self) {
-        if let Some((_, page)) = self.writer.take() {
+        if let Some((chat, page)) = self.writer.take() {
             if let Some(hint) = &mut self.answer_ready
                 && hint.binding.target == page.target()
                 && let Some(active) = &hint.active
             {
                 active.stop();
                 hint.retired.push(page);
+            } else if page.tools_run() {
+                // One tab per chat: an older one had left the chat, else it would have been the writer.
+                if let Some(old) = self.at_tools.insert(chat, page) {
+                    old.release().await;
+                }
             } else {
                 page.release().await;
             }

@@ -27,8 +27,8 @@ type TranscriptRouteResponse={session:{id:string;harness:string;status:string;la
 type DisplayMessage={message:SessionMessageView;attribution:string;visualRole:string};
 type NativeQueueProcessingState={autoDrain:boolean;baseRevision:number;pendingCount:number;oldestQueueItemId:string|null;nativeState:string;loaded:true;capability:'setAutoDrain'};
 type QueueProcessingReadPayload={target:QueueProcessingTarget;state:NativeQueueProcessingState|null;canResume:boolean;humanStopHeld:boolean;error?:string};
-type QueueResumeSubmissionPayload={target:QueueProcessingTarget;inputId:string;state:'queued'|'unknown'|'not_attempted';nonRetryable:boolean;job?:{id:string;state:string;resultRef:string};error?:string};
-type QueueResumeJobResult={ok:boolean;status:'accepted'|'stale-no-write'|'unknown'|'not-submitted';inputId:string;state?:NativeQueueProcessingState;error?:string;nonRetryable?:boolean};
+type QueueResumeSubmissionPayload={target:QueueProcessingTarget;inputId:string;state:'queued'|'unknown'|'not_attempted'|'accepted';outcome?:string;status?:string;ok?:boolean;nativeState?:unknown;nonRetryable?:boolean;job?:{id:string;state:string;resultRef:string};error?:string};
+type QueueResumeJobResult={ok:boolean;status:'accepted'|'stale-no-write'|'unknown'|'not-submitted';inputId:string;target?:QueueProcessingTarget;state?:unknown;outcome?:string;error?:string;nonRetryable?:boolean};
 type QueueJobRead={job:{id:string;state:string;result?:unknown;error?:string}};
 const sameQueueTarget=(left:QueueProcessingTarget|undefined,right:QueueProcessingTarget):boolean=>Boolean(left&&left.hostId===right.hostId&&left.harness===right.harness&&left.sessionId===right.sessionId);
 const queueTargetPath=(target:QueueProcessingTarget):string=>`/api/sessions/zcode/${encodeURIComponent(target.sessionId)}/queue-processing?hostId=${encodeURIComponent(target.hostId)}`;
@@ -52,6 +52,55 @@ export async function readSessionQueueProcessing(target:QueueProcessingTarget,fe
   throw new Error('Состояние native-очереди неполное; команда не отправлена.');
  return{available:true,state:queueStateForUi(target,state,value.canResume===true,value.error)};
 }
+/** The receipt's native readback must be a real, safe-integer session snapshot. */
+function queueReceiptState(target:QueueProcessingTarget,value:unknown):QueueProcessingState|undefined{
+ const state=value as NativeQueueProcessingState|undefined;
+ if(!state||typeof state.autoDrain!=='boolean'||!Number.isSafeInteger(state.baseRevision)||state.baseRevision<0
+  ||!Number.isSafeInteger(state.pendingCount)||state.pendingCount<0||state.loaded!==true||state.capability!=='setAutoDrain'
+  ||typeof state.nativeState!=='string'||!state.nativeState||!(state.oldestQueueItemId==null||typeof state.oldestQueueItemId==='string'))return undefined;
+ return queueStateForUi(target,state,true);
+}
+const receiptReason=(reason:unknown,fallback:string):string=>typeof reason==='string'&&reason.trim()?reason:fallback;
+const unknownQueueReceipt=(inputId:string,reason?:unknown):QueueProcessingResumeResult=>({inputId,status:'unknown',reason:receiptReason(reason,'Исход команды неизвестен; повтор не выполняется.')});
+const acceptedQueueReadback=(state:QueueProcessingState|undefined,expectedRevision:number):boolean=>Boolean(state?.autoDrain&&state.revision>=expectedRevision);
+
+/** A present malformed flag or conflicting decision is never evidence of no write. */
+function coherentQueueReceiptFields(value:{outcome?:unknown;status?:unknown;nonRetryable?:unknown;ok?:unknown}):boolean{
+ const flag=(v:unknown)=>v===undefined||typeof v==='boolean';
+ const text=(v:unknown)=>v===undefined||(typeof v==='string'&&v.length>0);
+ return flag(value.nonRetryable)&&flag(value.ok)&&text(value.outcome)&&text(value.status)
+  &&(value.outcome===undefined||value.status===undefined||value.outcome===value.status);
+}
+
+/** Pure decoder: a synchronous receipt is final, a 202 job alone can be polled. */
+export function decodeQueueResumeSubmission(status:number,payload:unknown,target:QueueProcessingTarget,request:{inputId:string;expectedRevision:number}):QueueProcessingResumeResult|{jobId:string}{
+ const value=payload as QueueResumeSubmissionPayload|undefined,{inputId,expectedRevision}=request;
+ if(!value||!sameQueueTarget(value.target,target)||value.inputId!==inputId||!coherentQueueReceiptFields(value))return unknownQueueReceipt(inputId);
+ const outcome=value.outcome??value.status;
+ if(status===202&&value.state==='queued'&&(outcome===undefined||outcome==='queued')&&value.nonRetryable!==true&&value.ok!==false&&typeof value.job?.id==='string'&&value.job.id)return{jobId:value.job.id};
+ if(status!==200||value.job)return unknownQueueReceipt(inputId,value.error);
+ if(value.state==='unknown')return unknownQueueReceipt(inputId,value.error);
+ const state=queueReceiptState(target,value.nativeState);
+ if(value.state==='accepted'&&(outcome===undefined||outcome==='accepted')&&value.ok!==false&&acceptedQueueReadback(state,expectedRevision))
+  return{inputId,status:'accepted',state,reason:'Настройка очереди подтверждена; запуск конкретного сообщения ещё не подтверждён.'};
+ if(value.state==='not_attempted'&&value.nonRetryable===false&&value.ok!==true){
+  if(outcome==='stale-no-write')return{inputId,status:'stale',state,reason:receiptReason(value.error,'Состояние очереди изменилось; обновите очередь перед новым действием.')};
+  if(outcome===undefined||outcome==='not-submitted')return{inputId,status:'unsupported',state,reason:receiptReason(value.error,'Native-команда не была отправлена.')};
+ }
+ return unknownQueueReceipt(inputId);
+}
+
+/** A legacy job may omit its target only because its polling route is scoped to this exact command. */
+export function decodeQueueResumeJob(payload:unknown,target:QueueProcessingTarget,request:{inputId:string;expectedRevision:number}):QueueProcessingResumeResult{
+ const result=payload as QueueResumeJobResult|undefined,{inputId,expectedRevision}=request;
+ if(!result||result.inputId!==inputId||(result.target!==undefined&&!sameQueueTarget(result.target,target))||!coherentQueueReceiptFields(result))return unknownQueueReceipt(inputId);
+ const state=queueReceiptState(target,result.state);
+ if(result.status==='accepted'&&result.ok===true&&acceptedQueueReadback(state,expectedRevision))return{inputId,status:'accepted',state,reason:'Настройка очереди подтверждена; запуск конкретного сообщения ещё не подтверждён.'};
+ if(result.status==='stale-no-write'&&result.ok===false&&(result.nonRetryable===undefined||result.nonRetryable===false))return{inputId,status:'stale',state,reason:receiptReason(result.error,'Состояние очереди изменилось; обновите очередь перед новым действием.')};
+ if(result.status==='not-submitted'&&result.ok===false&&(result.nonRetryable===undefined||result.nonRetryable===false))return{inputId,status:'unsupported',state,reason:receiptReason(result.error,'Native-команда не была отправлена.')};
+ return unknownQueueReceipt(inputId,result.error);
+}
+
 export async function submitSessionQueueProcessing(
  target:QueueProcessingTarget,
  request:{inputId:string;expectedRevision:number},
@@ -60,30 +109,16 @@ export async function submitSessionQueueProcessing(
  if(target.harness!=='zcode')throw new Error('Эта среда не поддерживает управление native-очередью.');
  const fetcher=options.fetcher??fetch,pause=options.pause??(ms=>new Promise(resolve=>setTimeout(resolve,ms))),now=options.now??Date.now,maxWaitMs=options.maxWaitMs??12_000;
  const post=await fetcher(queueTargetPath(target),{method:'POST',credentials:'same-origin',cache:'no-store',headers:{'content-type':'application/json'},body:JSON.stringify({hostId:target.hostId,inputId:request.inputId,expectedRevision:request.expectedRevision}),signal:AbortSignal.timeout(10_000)});
- const accepted=await post.json().catch(()=>undefined) as QueueResumeSubmissionPayload|{error?:string}|undefined;
- if(!accepted||!sameQueueTarget((accepted as QueueResumeSubmissionPayload).target,target)||(accepted as QueueResumeSubmissionPayload).inputId!==request.inputId)
-  throw new Error((accepted as {error?:string}|undefined)?.error||'Результат команды неизвестен; повтор не выполняется.');
- const submission=accepted as QueueResumeSubmissionPayload;
- if(post.status===200&&submission.state==='unknown')return{inputId:request.inputId,status:'unknown',reason:submission.error||'Владелец не подтвердил исход; повтор не выполняется.'};
- if(post.status===200&&submission.state==='not_attempted')return{inputId:request.inputId,status:'unsupported',reason:submission.error||'Native-команда не была отправлена.'};
- if(post.status!==202||submission.state!=='queued'||typeof submission.job?.id!=='string'||!submission.job.id)
-  throw new Error(submission.error||'Результат команды неизвестен; повтор не выполняется.');
- const jobId=submission.job.id,deadline=now()+maxWaitMs;
+ const submission=decodeQueueResumeSubmission(post.status,await post.json().catch(()=>undefined),target,request);
+ if(!('jobId' in submission))return submission;
+ const jobId=submission.jobId,deadline=now()+maxWaitMs;
  for(let attempt=0;attempt<40&&now()<deadline;attempt++){
   const query=new URLSearchParams({hostId:target.hostId,harness:target.harness,sessionId:target.sessionId,inputId:request.inputId});
   const response=await fetcher(`/api/jobs/${encodeURIComponent(jobId)}?${query}`,{credentials:'same-origin',cache:'no-store',signal:AbortSignal.timeout(5_000)});
   const jobPayload=await response.json().catch(()=>undefined) as QueueJobRead|undefined;
   const job=jobPayload?.job;
   if(!response.ok||!job||job.id!==jobId)throw new Error('Исход фоновой команды неизвестен; повтор не выполняется.');
-  if(job.state==='completed'){
-   const result=job.result as QueueResumeJobResult|undefined;
-   if(!result||result.inputId!==request.inputId)throw new Error('Квитанция очереди не подтверждает эту команду; повтор не выполняется.');
-   const state=result.state?queueStateForUi(target,result.state,result.state.loaded===true):undefined;
-   if(result.status==='accepted')return{inputId:request.inputId,status:'accepted',state,reason:'Настройка очереди подтверждена; запуск конкретного сообщения ещё не подтверждён.'};
-   if(result.status==='stale-no-write')return{inputId:request.inputId,status:'stale',state,reason:result.error||'Состояние очереди изменилось; обновите очередь перед новым действием.'};
-   if(result.status==='unknown')return{inputId:request.inputId,status:'unknown',state,reason:result.error||'Исход команды неизвестен; повтор не выполняется.'};
-   return{inputId:request.inputId,status:'unsupported',state,reason:result.error||'Native-команда не была отправлена.'};
-  }
+  if(job.state==='completed')return decodeQueueResumeJob(job.result,target,request);
   if(['failed','cancelled','interrupted'].includes(job.state))throw new Error(job.error||'Исход фоновой команды неизвестен; повтор не выполняется.');
   await pause(300);
  }

@@ -9,6 +9,7 @@ const MAX_DETAIL: usize = 160;
 pub fn describe(error: &PassiveError, detail: Option<&str>) -> String {
     let kind = match error {
         PassiveError::Transport => "Transport".to_owned(),
+        PassiveError::NoData => "the page has not loaded the chat".to_owned(),
         PassiveError::Duplicate => "Duplicate".to_owned(),
         PassiveError::AccountChanged => "AccountChanged".to_owned(),
         PassiveError::RateLimited(None) => "RateLimited".to_owned(),
@@ -176,6 +177,7 @@ mod tests {
     fn autopilot_failure_text_describe_names_each_error_kind_with_its_detail() {
         let cases: Vec<(PassiveError, Option<&str>, &str)> = vec![
             (PassiveError::Transport, None, "Transport"),
+            (PassiveError::NoData, Some("InvalidResponse"), "the page has not loaded the chat: InvalidResponse"),
             (PassiveError::Transport, Some(""), "Transport"),
             (PassiveError::Transport, Some("   "), "Transport"),
             (PassiveError::Transport, Some("browser_chat_unreachable"), "Transport: browser_chat_unreachable"),

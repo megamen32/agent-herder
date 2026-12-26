@@ -11,6 +11,8 @@ use super::{NormalizedMessage, Role};
 use serde_json::Value;
 
 const SESSION: &str = "dot_";
+#[path = "dots/history.rs"]
+pub mod history;
 
 fn lower_hex(s: &str, n: usize) -> bool {
     s.len() == n && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
@@ -96,26 +98,64 @@ pub fn room_id(tbo: &Value) -> Option<&str> {
 /// rows and rows without text or id are skipped; unknown shapes never fail the read.
 pub fn messages(page: &Value, own: &str) -> Vec<NormalizedMessage> {
     let Some(items) = page["items"].as_array() else { return Vec::new() };
-    items
-        .iter()
-        .filter(|item| item["deleted_at"].is_null())
-        .filter_map(|item| {
-            let (id, text) = (item["id"].as_str()?, item["content"]["text"].as_str()?);
-            let role = if item["account_user_id"].as_str() == Some(own) { Role::User } else { Role::Assistant };
-            Some(NormalizedMessage {
-                id: id.to_owned(),
-                role,
-                text: text.to_owned(),
-                attachments: Vec::new(),
-                create_time: item["created_at"].as_str().and_then(seconds),
-                model: None,
-                phase: None,
-                completion_status: None,
-                end_turn: None,
-            })
-        })
-        .collect()
+    let mut seen = std::collections::HashSet::new();
+    items.iter().filter_map(|item| message_row(item, own))
+        .filter(|row| seen.insert(row.id.clone())).collect()
 }
+
+fn message_row(item: &Value, own: &str) -> Option<NormalizedMessage> {
+    if !item["deleted_at"].is_null() { return None; }
+    let (id, text) = (item["id"].as_str().filter(|id| !id.is_empty())?, item["content"]["text"].as_str()?);
+    let role = if item["account_user_id"].as_str() == Some(own) { Role::User } else { Role::Assistant };
+    Some(NormalizedMessage {
+        id: id.to_owned(),
+        role,
+        text: text.to_owned(),
+        attachments: Vec::new(),
+        create_time: item["created_at"].as_str().and_then(seconds),
+        model: None,
+        phase: None,
+        completion_status: None,
+        end_turn: None,
+    })
+}
+
+/// First-page decision in the bounded history reader; no network effects.
+pub enum FirstHistory {
+    Page(history::RoomHistory),
+    Legacy(Vec<NormalizedMessage>),
+}
+
+pub fn first_history(requested: &str, doc: &Value, page: &Value, limit: usize) -> Result<FirstHistory, history::HistoryError> {
+    use history::HistoryError::{ForeignRoom, MalformedPage};
+    // The exact requested tbo URI and pinned account permit the former first
+    // page projection when the document omits id, but never when it contradicts it.
+    tbo_parts(requested).ok_or(ForeignRoom)?;
+    let room=room_id(doc).filter(|room|lower_hex(room,32)).ok_or(ForeignRoom)?;
+    let own=owner(doc).filter(|id|id.len()<=512 && !id.chars().any(char::is_control)).ok_or(ForeignRoom)?;
+    if doc.get("id").is_some_and(|id|id.as_str()!=Some(requested)) { return Err(ForeignRoom); }
+    for (key,expected) in [("room_id",room),("messaging_room_id",room),("tbo_id",requested),("owner_account_user_id",own)] {
+        if page.get(key).is_some_and(|value|value.as_str()!=Some(expected)) { return Err(ForeignRoom); }
+    }
+    if limit==0 { return Err(MalformedPage); }
+    if let Some(binding)=history::RoomBinding::from_tbo(requested,doc) {
+        match history::RoomHistory::start_before(binding,page,limit) {
+            Ok(history)=>return Ok(FirstHistory::Page(history)),
+            Err(history::HistoryError::MalformedPage | history::HistoryError::ConflictingOverlap)=>{},
+            Err(error)=>return Err(error),
+        }
+    }
+    // A strict first-page failure disables pagination rather than erasing
+    // readable legacy rows. Do not fetch a second first page or sort/merge
+    // ambiguous observations. The legacy projection deduplicates in wire order.
+    let rows=messages(page,own);
+    let skip=rows.len().saturating_sub(limit);
+    Ok(FirstHistory::Legacy(rows.into_iter().skip(skip).collect()))
+}
+
+#[cfg(test)]
+#[path = "dots/first_history_tests.rs"]
+mod first_history_tests;
 
 /// What the Dot composer (`{editors, text}` as the page reports it) needs before a send.
 #[derive(Debug, PartialEq, Eq)]
@@ -164,20 +204,48 @@ fn squash(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Pure: what is left to see of `text` once a room has drawn it as markdown: no marks, no list numbers, no language of a
+/// code block, no address behind a named link, no white space. Every word and every other sign stays.
+fn seen(text: &str) -> String {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with("```"))
+        // The number of a list item, also inside a quote ("> 1. ").
+        .map(|line| {
+            let item = line.trim_start_matches(|c: char| c.is_whitespace() || ">-*+".contains(c));
+            let rest = item.trim_start_matches(|c: char| c.is_ascii_digit());
+            let end = rest.strip_prefix(". ").or_else(|| rest.strip_prefix(") "));
+            end.filter(|_| rest.len() < item.len()).unwrap_or(line)
+        })
+        .map(|line| {
+            let mut parts = line.split("](");
+            let first = parts.next().unwrap_or_default().to_owned();
+            parts.fold(first, |shown, part| shown + part.split_once(')').map_or(part, |(_, after)| after))
+        })
+        .flat_map(|line| line.chars().collect::<Vec<_>>())
+        .filter(|c| !c.is_whitespace() && !"*_`#>-+~|[]()\\•".contains(*c))
+        .collect()
+}
+
 /// The id of the message a send put into the room: the first own row of `rows` (`[{id, own, text}]`,
-/// as the page renders them, oldest first) that was not there `before` and says `text` (whitespace
-/// aside). `None` while it has not shown up, and while it still carries the page's client UUID: the
+/// as the page renders them, oldest first) that was not there `before` and says `text` (whitespace and
+/// markdown aside, the exact words first). `None` while it has not shown up, and while it still carries the page's client UUID: the
 /// room renames the row to its own message id once stored, and only that id is found by later reads.
 pub fn receipt(before: &Value, rows: &Value, text: &str) -> Option<String> {
     let known: std::collections::HashSet<&str> =
         before.as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     let wanted = squash(text);
-    rows.as_array()?
+    let new: Vec<_> = rows
+        .as_array()?
         .iter()
         .filter(|row| row["own"] == true)
         .filter_map(|row| Some((row["id"].as_str()?, row["text"].as_str()?)))
-        .find(|(id, said)| !id.is_empty() && !uuid(id) && !known.contains(id) && squash(said) == wanted)
-        .map(|(id, _)| id.to_owned())
+        .filter(|(id, _)| !id.is_empty() && !uuid(id) && !known.contains(id))
+        .collect();
+    new.iter()
+        .find(|(_, said)| squash(said) == wanted)
+        .or_else(|| new.iter().find(|(_, said)| !seen(said).is_empty() && seen(said) == seen(text)))
+        .map(|(id, _)| (*id).to_owned())
 }
 
 /// The rows the Dot page renders (`[{id, own, text}]`, oldest first) as transcript rows: the read that
@@ -375,6 +443,13 @@ mod tests {
         ] {
             assert_eq!(receipt(&before, &rows, text).as_deref(), expected, "{before} {text}");
         }
+        // The room draws markdown (live 26.12, pro100): the marks are not in the row; another message is still not ours.
+        let sent = "**PR 12** is `red`, not `x != 1`:\n1. see [the log](https://a.example/x)\n- fix *.rs\n```sh\nls\n```\n> 2. take 3. again";
+        let drawn = json!([{"id": "a", "own": true, "text": "PR 12 is red, `x = 1`: see the log fix *.rs ls"}, {"id": "b", "own": true, "text": "PR 12 is red, not x != 1:see the logfix *.rslstake 3. again"}]);
+        assert_eq!(receipt(&json!([]), &drawn, sent).as_deref(), Some("b"));
+        assert_eq!(receipt(&json!(["b"]), &drawn, sent), None);
+        assert_eq!(receipt(&json!([]), &json!([{"id": "c", "own": true, "text": "PR"}, {"id": "d", "own": true, "text": "**"}]), sent), None);
+        assert_eq!(receipt(&json!([]), &json!([{"id": "e", "own": true, "text": "do deploy"}]), "do not deploy"), None);
         // A row still under the page's client UUID is not the room's message yet.
         let pending = json!([{"id": "c00f2df6-5cf8-46ff-813b-81c88feb7d70", "own": true, "text": "x"}]);
         assert_eq!(receipt(&json!([]), &pending, "x"), None);
@@ -394,6 +469,19 @@ mod tests {
     fn item(id: &str, author: &str, text: &str) -> Value {
         json!({"id": id, "created_at": "2026-12-19T14:00:01.500000Z", "role": "user", "account_user_id": author,
                "content": {"text": text, "attachments": []}, "deleted_at": null})
+    }
+
+    #[test]
+    fn overlapping_room_pages_keep_native_ids_once_in_oldest_first_order() {
+        // Two adjacent older/newer pages overlap at the boundary. The public
+        // projection must not present that native room message twice.
+        let older = vec![item("m1","person","first"), item("m2","dot","second"), item("m3","person","boundary")];
+        let newer = vec![item("m3","person","boundary"), item("m4","dot","last")];
+        let page = json!({"items":older.into_iter().chain(newer).collect::<Vec<_>>(),
+            "prev_cursor":null,"next_cursor":null});
+        let rows = messages(&page,"person");
+        let ids: Vec<_> = rows.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(ids,["m1","m2","m3","m4"],"overlap must not duplicate native message IDs");
     }
 
     #[test]

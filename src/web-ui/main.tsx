@@ -19,11 +19,11 @@ import { ScheduledTasksPanel } from "./scheduled-tasks.js";
 import { LaunchPolicySettings } from "./launch-policy-settings.js";
 import { FallbackModelsSettings } from "./fallback-models-controls.js";
 import { SettingsScreen } from "./settings/settings-screen.js";
-import { SessionMetadata, AppErrorBoundary, hasModelSource, detailsHostId, nextListSettings } from "./session-metadata.js";
+import { SessionMetadata, AppErrorBoundary, hasModelSource, detailsHostId, nextListSettings } from "./session-metadata.js"; import { NamedSessionStopStatus } from "./state-separation-rows.js";
 import { ServiceTierControl, ServiceTierPanel, useServiceTierControl } from "./service-tier-control.js";
-import { AutopilotGoalPanel, parseComposerGoal } from "./autopilot-goal-panel.js";
-import { NativePermissionStrip } from "./native-permission.js";
-import { ComposerQueue, canEditQueuedEntry, continuationEntries, deliveryHost, draftKey, hostOutbox, UnaddressedQueue, useHostDraft, pinnedHost, type DetailPin } from "./composer-queue.js";
+import { AutopilotGoalPanel, UnfinishedGoalLink, parseComposerGoal, supportsComposerGoal, composerGoalDecision, prefillComposerGoal } from "./autopilot-goal-panel.js";
+import { NativePermissionStrip, decodeReadonlyPermissionMode, ReadonlyPermissionModeFacts } from "./native-permission.js";
+import { ComposerQueue, canEditQueuedEntry, continuationEntries, deliveryHost, draftKey, hostOutbox, UnaddressedQueue, useHostDraft, pinnedHost, attachmentControls, attachmentsBlocked, attachmentUnavailable, attachmentBudgetLabel, sameAttachmentOwner, uploadComposerAttachments, type AttachmentControls, type DetailPin } from "./composer-queue.js";
 import {useHistoryUpdates,useHistoryScroll} from "./use-history-scroll.js";
 import { emptyInspectorText, pausesDetailPolling, sessionDetailsErrorText } from "./session-error-text.js";
 import { HarnessAutomationSettings, withAutopilotHarness } from "./harness-automation-settings.js";
@@ -37,7 +37,7 @@ import { CodexNavigation, standalonePage, LOGS_PAGE_HREF, LOGS_NEW_TAB_LABEL } f
 import "./chat-empty.css";
 import {useFleetDirectory} from './fleet/use-directory.js';
 import {isFleetSessionLink,localSessionReadKey} from './session-list.js';
-import {mergeActiveActivity} from './active-activity.js';
+import {mergeActiveActivity, type ActiveActivityRow} from './active-activity.js';
 import {useActiveActivity} from './use-active-activity.js';
 import {SessionWorkTarget, SessionInspectBlock, type SessionInspectFacts} from './session-work-target.js';
 import {SessionQuickFilters, type SessionStatusFilter, type SessionQuickFilterCounts} from './session-list-quick-filters.js';
@@ -70,7 +70,7 @@ import { currentModelOption, modelSwitchSupported, requestModelChange, shortMode
 import { readSessionListSettings, writeSessionListSettings, SESSION_LIST_SHOW_COMPLETED_ARIA, SESSION_LIST_SHOW_COMPLETED_HINT, SESSION_LIST_SHOW_COMPLETED_LABEL } from "./session-list-preferences.js";
 import { readModelTimeline, writeModelTimeline, recordModelAt, modelAt, latestModel, type ModelTimelineEntry } from "./session-model-timeline.js";
 import type { UploadedImage } from "../session-images.js";
-import type { HarnessCapabilities, HarnessPermissionState, SessionMessageView } from "../types/index.js";
+import type { HarnessCapabilities, SessionMessageView } from "../types/index.js";
 import "./workspace.css";
 import "./session-inspector.css";
 import "./composer-goal.css";
@@ -87,8 +87,8 @@ type HerderSession = SessionListSession & {
 };
 type SessionMessage = SessionMessageView;
 type CabinetAdapter = { id: string; active?: boolean; capabilities?: Partial<HarnessCapabilities> | null };
-type SessionDetails = { session: HerderSession; lineage?: { kind?: string; parentId?: string; role?: string; task?: string }; children?: HerderSession[]; messages: SessionMessage[]; history?: { source: string; complete: boolean } };
-type PermissionModeRead = { available: boolean; permissionState?: HarnessPermissionState; reason?: string };
+type SessionDetails = { session: HerderSession; attachmentDelivery?: unknown; lineage?: { kind?: string; parentId?: string; role?: string; task?: string }; children?: HerderSession[]; messages: SessionMessage[]; history?: { source: string; complete: boolean } };
+type PermissionModeRead = ReturnType<typeof decodeReadonlyPermissionMode>;
 type PermissionModeAttempt = { inputId: string; expectedCurrentMode: string; mode: string; status: "unknown" | "accepted"; at: string };
 type MinimaxExecPolicyMode = "unset" | "smart" | "full" | "off";
 type MinimaxExecPolicy = { target: { hostId: string; harness: "minimax-code"; sessionId: string }; scope: "next_herder_cli_exec"; mode: MinimaxExecPolicyMode; revision: number; updatedAt: string };
@@ -612,8 +612,8 @@ function EmptyChatActions({ onCreate, onShowAll, filtered }: { onCreate: () => v
   return <div className="empty-chat-actions"><button type="button" className="quiet-button" onClick={onCreate}>Новый чат</button>{filtered && <button type="button" className="quiet-button" onClick={onShowAll}>Показать все чаты</button>}</div>;
 }
 
-function SessionList({ scope,onScope,onClearFilters,onCreate,error,pending,entries, pins, pinScope, onPin, pinError, activeKey, activeHost, loading, refreshing, settings, settingsOpen, searchOpen, searchQuery, options, choicesBySession, choosingRequestId, choiceError, collapsedChildren, onSearchChange, onSettingsChange, onSettingsToggle, onToggleChildren, onSelect, onChoose, onAdvancedSearch, cacheSettings, onCacheSettings, onCacheClear, directoryStatus, onLoadMore, loadedCount, total, onLoadMoreSessions, quickCounts, quickStatus, onQuickStatusChange, isSessionOnAutopilot, }: {
-  entries: SessionListEntry[];
+function SessionList({ scope,onScope,onClearFilters,onCreate,error,pending,entries, activityRows, pins, pinScope, onPin, pinError, activeKey, activeHost, loading, refreshing, settings, settingsOpen, searchOpen, searchQuery, options, choicesBySession, choosingRequestId, choiceError, collapsedChildren, onSearchChange, onSettingsChange, onSettingsToggle, onToggleChildren, onSelect, onChoose, onAdvancedSearch, cacheSettings, onCacheSettings, onCacheClear, directoryStatus, onLoadMore, loadedCount, total, onLoadMoreSessions, quickCounts, quickStatus, onQuickStatusChange, isSessionOnAutopilot, }: {
+  entries: SessionListEntry[]; activityRows: readonly ActiveActivityRow[];
   pins:readonly string[]; pinScope:string; onPin:(key:string)=>void; pinError:string;
   activeKey?: string;
   activeHost?: string;
@@ -686,7 +686,7 @@ function SessionList({ scope,onScope,onClearFilters,onCreate,error,pending,entri
         return <div className="session-row-wrap" role="listitem" style={{ "--depth": depth } as React.CSSProperties} key={draftKey(key, session.hostId)}>
           {hasChildren ? <button className="session-fold" aria-label={`Дочерние сессии: ${title}`} onClick={() => onToggleChildren(key)}>{collapsedChildren.has(key) ? "›" : "⌄"}</button> : <span className="session-fold-placeholder" />}
           <div className="session-card">
-            <SessionSidebarRow session={session} title={title} selected={key === activeKey && session.hostId === activeHost} pinned={pins.includes(sessionPinKey(session) ?? '')}
+            <SessionSidebarRow activityRows={activityRows} activityNowMs={Date.now()} session={session} title={title} selected={key === activeKey && session.hostId === activeHost} pinned={pins.includes(sessionPinKey(session) ?? '')}
               canPin={!!pinScope && !!sessionPinKey(session)} canMoveToProject={session.harness === "chatgpt" || session.harness === "zai"} onMoveToProject={() => { /* move-to-project: выбор проекта + ChatGPT API — готовится */ }} statusClass={statusClassValue} statusOverride={decision || awaitingPermission ? label : undefined}
               autopilotOn={isSessionOnAutopilot ? isSessionOnAutopilot(session.harness, session.id) : false}
               onSelect={() => onSelect(key, session)} onPin={() => {const pin = sessionPinKey(session); if (pin) onPin(pin);}} />
@@ -884,7 +884,6 @@ function App() {
   const [collapsedChildren, setCollapsedChildren] = React.useState<Set<string>>(new Set());
   const draftHost = details?.session && keyOf(details.session) === activeKey ? details.session.hostId : undefined;
   const [composer, setComposer] = useHostDraft(activeKey, draftHost, "");
-  const [goalOpenRequest, setGoalOpenRequest] = React.useState<{ scope: string; seed: string }>();
   const [goalCommandIssue, setGoalCommandIssue] = React.useState<string>();
 
   const [composerImages, setComposerImages] = useHostDraft<UploadedImage[]>(activeKey, draftHost, []);
@@ -1301,12 +1300,9 @@ function App() {
   // status of the catalog, so a working session is not read as idle.
   const activeSession = React.useMemo(()=>{
     if(!activeSessionBase) return activeSessionBase;
-    const merged=mergeActiveActivity([activeSessionBase],activity.snapshot.confirmed,{hostId:directory.localHostId,goals:activity.goals})[0];
+    const merged=mergeActiveActivity([activeSessionBase],activity.snapshot.confirmed,{hostId:directory.localHostId})[0];
     return (merged??activeSessionBase) as HerderSession;
-  },[activeSessionBase,activity.snapshot.confirmed,activity.goals,directory.localHostId]);
-  const activeSessionIdentity = activeSession ? JSON.stringify([activeSession.harness, activeSession.id, activeSession.cwd]) : "";
-  const activeSessionIdentityRef = React.useRef(activeSessionIdentity);
-  activeSessionIdentityRef.current = activeSessionIdentity;
+  },[activeSessionBase,activity.snapshot.confirmed,directory.localHostId]);
   const refreshPermissionModeState = React.useCallback(async () => {
     const session = activeSession;
     if (!showInspector || !session?.hostId) {
@@ -1324,12 +1320,9 @@ function App() {
     setPermissionModeError(undefined);
     setPermissionModeAttempts(readPermissionModeAttempts(session.hostId, session.harness, session.id));
     try {
-      const result = await api<PermissionModeRead>(`/api/sessions/${encodeURIComponent(session.harness)}/${encodeURIComponent(session.id)}/permissions?hostId=${encodeURIComponent(session.hostId)}`);
+      const raw = await api<unknown>(`/api/sessions/${encodeURIComponent(session.harness)}/${encodeURIComponent(session.id)}/permissions?hostId=${encodeURIComponent(session.hostId)}`);
       if (permissionModeReadOwner.current !== owner) return;
-      if (result.available && result.permissionState
-        && (result.permissionState.target.hostId !== session.hostId || result.permissionState.target.harness !== session.harness || result.permissionState.target.sessionId !== session.id)) {
-        throw new Error("Состояние разрешений относится к другой сессии.");
-      }
+      const result = decodeReadonlyPermissionMode(raw, {hostId:session.hostId,harness:session.harness,sessionId:session.id});
       setPermissionModeRead(result);
       setPermissionModeChoice(result.permissionState?.currentMode || "");
     } catch (error) {
@@ -1553,18 +1546,6 @@ function App() {
     } finally {
       setAutopilotSessionSaving(false);
     }
-  };
-  const refreshAutopilotSessionAfterGoalChange = (target: { harness: string; id: string; cwd?: string }) => {
-    const targetIdentity = JSON.stringify([target.harness, target.id, target.cwd]);
-    if (activeSessionIdentityRef.current !== targetIdentity) return;
-    const path = `/api/autopilot/sessions/${encodeURIComponent(target.harness)}/${encodeURIComponent(target.id)}?cwd=${encodeURIComponent(target.cwd ?? "")}`;
-    void api<WebAutopilotSession>(path).then((state) => {
-      if (activeSessionIdentityRef.current !== targetIdentity || state.harness !== target.harness || state.sessionId !== target.id || (state.cwd !== undefined && state.cwd !== target.cwd)) return;
-      setAutopilotSession(state);
-      setAutopilotSessionError(undefined);
-    }).catch((error) => {
-      if (activeSessionIdentityRef.current === targetIdentity) setAutopilotSessionError((error as Error).message);
-    });
   };
   const toggleSessionAutostart = async () => {
     if (!activeSession || !sessionAutostart || sessionAutostartSaving) return;
@@ -2007,21 +1988,15 @@ function App() {
   const activeOutbox = chatDelivery.pending.slice().sort((left, right) => right.createdAt - left.createdAt);
   const nativeCapabilities = harnessAdapters.find(adapter => adapter.id === activeSession?.harness)?.capabilities;
   const supportsSteer = activeSession?.harness === "codex" || nativeCapabilities?.steer === true;
-  const supportsImages = nativeCapabilities?.imageInput === true;
-  const supportsFiles = nativeCapabilities?.fileInput === true;
+  const attachmentTarget = {hostId:activeSession?.hostId,harness:activeSession?.harness,sessionId:activeSession?.id};
+  const attachmentControlRef = React.useRef<AttachmentControls>({imageInput:false,fileInput:false});
+  const {imageInput:supportsImages,fileInput:supportsFiles} = attachmentControlRef.current = attachmentControls(details?.attachmentDelivery, attachmentTarget, Boolean(!readOnlySession && details?.session && details.session.hostId === attachmentTarget.hostId && keyOf(details.session) === activeKey));
   const uploadImages = async (files: FileList | null, kind: "image" | "file" = "image") => {
-    if (!files?.length || !activeKey || imageUploading) return;
-    const targetKey = activeKey, { harness, id } = splitKey(targetKey);
+    if (!files?.length || !activeKey || imageUploading || attachmentsBlocked(attachmentControlRef.current, attachmentTarget, [{kind}])) return;
+    const targetKey = activeKey, { harness, id } = splitKey(targetKey), selected = attachmentControlRef.current;
     setImageUploading(true); setImageError(undefined);
-    try {
-      if (composerImages.length + files.length > 4) throw new Error("Можно прикрепить до четырёх файлов.");
-      for (const file of Array.from(files)) {
-        if (file.size > (kind === "image" ? 5 : 16) * 1024 * 1024) throw new Error(kind === "image" ? "Изображение должно быть не больше 5 МБ." : "Файл должен быть не больше 16 МБ.");
-        const dataBase64 = await new Promise<string>((resolve, reject) => { const reader = new FileReader(); reader.onload = () => resolve(String(reader.result).split(",")[1]); reader.onerror = () => reject(new Error("Не удалось прочитать файл.")); reader.readAsDataURL(file); });
-        const image = await api<UploadedImage>(kind === "image" ? "/api/session-images" : "/api/session-files", { method: "POST", body: JSON.stringify({ harness, sessionId: id, fileName: file.name, mimeType: file.type || "application/octet-stream", dataBase64 }) });
-        if (activeKeyRef.current === targetKey) setComposerImages(current => current.some(item => item.id === image.id) ? current : [...current, image]);
-      }
-    } catch (error) { if (activeKeyRef.current === targetKey) setImageError((error as Error).message); }
+    try { await uploadComposerAttachments(files, selected, composerImages, (file, dataBase64) => { if(!sameAttachmentOwner(selected,attachmentControlRef.current) || attachmentsBlocked(attachmentControlRef.current,attachmentTarget,[{kind}])) throw new Error(attachmentUnavailable); return api<UploadedImage>(kind === "image" ? "/api/session-images" : "/api/session-files", { method: "POST", body: JSON.stringify({ harness, sessionId: id, hostId:selected.target?.hostId, instanceRef:selected.instanceRef, sessionRef:selected.sessionRef, fileName: file.name, mimeType: file.type || "application/octet-stream", dataBase64 }) }); }, image => setComposerImages(current => current.some(item => item.id === image.id) ? current : [...current, image])); }
+    catch (error) { if (activeKeyRef.current === targetKey) setImageError((error as Error).message); }
     finally { setImageUploading(false); if (imageInputRef.current) imageInputRef.current.value = ""; if (fileInputRef.current) fileInputRef.current.value = ""; }
   };
   // пока режим не выбран вручную — steer там, где харнесс его понимает (codex), иначе очередь
@@ -2061,6 +2036,7 @@ function App() {
     const selectedHost = detailsVerified && details?.session?.harness === harness && details.session.id === id ? details.session.hostId : undefined;
     const hostId = deliveryHost(prior, selectedHost, resolveDetailHost(sessionCatalogRef.current, harness, id));
     if (prior && !hostId) return setOutbox(current => updateOutboxEntry(current, inputId, { status: "failed", nonRetryable: true, error: "В сохранённой записи нет адреса машины. Откройте нужный чат и создайте новое сообщение." }));
+    if (attachmentsBlocked(attachmentControlRef.current, {hostId,harness,sessionId:id}, images)) return setOutbox(current => prior ? updateOutboxEntry(current, prior.inputId, {status:prior.status,note:attachmentUnavailable}) : current);
     const next = appendOutboxEntry(outboxRef.current, { inputId, sessionKey, ...(hostId && { hostId }), text, images, mode, createdAt: Date.now(), status: "ready" });
     setOutbox(next);
     if (!writeStoredOutbox(window.localStorage, next)) {
@@ -2072,6 +2048,7 @@ function App() {
     await messageDispatcherRef.current.run(draftKey(sessionKey, hostId), async () => {
     const latestEntry=outboxRef.current.find(item=>item.inputId===inputId);
     if(latestEntry){text=latestEntry.text;images=latestEntry.images;}
+    if (attachmentsBlocked(attachmentControlRef.current, {hostId,harness,sessionId:id}, images)) return setOutbox(current => updateOutboxEntry(current,inputId,{status:"ready",note:attachmentUnavailable}));
     const attempted = beginOutboxAttempt(window.localStorage, outboxRef.current, inputId);
     if (!attempted) {
       setOutbox((current) => updateOutboxEntry(current, inputId, { status: "ready", note: "Не удалось сохранить состояние отправки. Сообщение не отправлено; повторите после освобождения места." }));
@@ -2097,6 +2074,7 @@ function App() {
   const sendMessage = async (mode: DeliveryMode = effectiveDeliveryMode) => {
     if (!activeKey || !draftHost || draftHost !== activeSession?.hostId || readOnlySession || imageUploading || (!composer.trim() && !composerImages.length)) return;
     if(queueEdit){await saveQueueEdit();return;}
+    if (attachmentsBlocked(attachmentControlRef.current, attachmentTarget, composerImages)) return setImageError(attachmentUnavailable);
     const draft = composer;
     const text = draft.trim() || (activeSession?.harness === "chatgpt" && nativeCapabilities?.stableInputIdRequired ? "" : "Посмотрите прикреплённый файл.");
     const images = composerImages; setComposerImages([]);
@@ -2122,6 +2100,7 @@ function App() {
     void sendMessage(mode);
   };
   const clickSendButton = (mode?: DeliveryMode) => {
+    if (submitComposerGoal(mode)) return;
     if (isResumeMode && !queueEdit) void runAction("resume");
     else if (mode) chooseSendMode(mode);
     else void sendMessage();
@@ -2248,6 +2227,7 @@ function App() {
   const steerOutboxEntry = async (inputId: string) => {
     const entry = outboxRef.current.find((item) => item.inputId === inputId);
     if (entry && !deliveryHost(entry)) return setOutbox(current => updateOutboxEntry(current, inputId, { status: entry.status, note: "Нет адреса исходной машины. Очередь не изменена." }));
+    if (entry && attachmentsBlocked(attachmentControlRef.current, {hostId:entry.hostId,harness:splitKey(entry.sessionKey).harness,sessionId:splitKey(entry.sessionKey).id}, entry.images)) return setOutbox(current => updateOutboxEntry(current,inputId,{status:entry.status,note:attachmentUnavailable}));
     if (!entry || !canSteerOutboxEntry(entry, splitKey(entry.sessionKey).harness, harnessAdapters.find(adapter => adapter.id === splitKey(entry.sessionKey).harness)?.capabilities?.steer === true) || !beginOutboxCancel(inputId)) return;
     messageDispatcherRef.current.cancelInput(draftKey(entry.sessionKey, entry.hostId), inputId);
     try {
@@ -2260,6 +2240,7 @@ function App() {
         setOutbox((current) => updateOutboxEntry(current, inputId, outcome === "no-job" && entry.status === "ready" ? { status: entry.status, note: "Сообщение ещё не отправлялось — просто отправляю его в текущий ход." } : { status: entry.status, note: "Не удалось отменить очередь — режим доставки не изменён." }));
         if (outcome !== "no-job" || entry.status !== "ready") return;
       }
+      if (attachmentsBlocked(attachmentControlRef.current, {hostId:entry.hostId,harness:splitKey(entry.sessionKey).harness,sessionId:splitKey(entry.sessionKey).id}, entry.images)) return setOutbox(current=>updateOutboxEntry(current,inputId,{status:"ready",note:attachmentUnavailable}));
       dismissOutboxEntry(inputId);
       await submitOutboxEntry(entry.sessionKey, entry.text, "steer", newInputId(), entry.images, entry);
     } finally {
@@ -2399,29 +2380,32 @@ function App() {
   };
   const goalScope = activeKey && activeSession ? draftKey(activeKey, activeSession.hostId ?? draftHost) : undefined;
   React.useEffect(() => {
-    setGoalOpenRequest(current => current?.scope === goalScope ? current : undefined);
     setGoalCommandIssue(undefined);
   }, [goalScope]);
   const goalAllowed = !!goalScope && !showCreateSession && !readOnlySession && !archivedSession && !remoteSelection
     && (!activeSession?.hostId || activeSession.hostId === directory.localHostId);
-  const openComposerGoal = (seed = "") => {
-    if (!goalAllowed || !goalScope) return;
-    setAttachmentMenuOpen(false);
-    setGoalCommandIssue(undefined);
-    setGoalOpenRequest({ scope: goalScope, seed });
-  };
-  const submitComposerGoal = () => {
+  const nativeGoalAllowed = goalAllowed && supportsComposerGoal(activeSession?.harness);
+  const submitComposerGoal = (mode?: DeliveryMode) => {
     if (queueEdit) return false;
-    const seed = parseComposerGoal(composer);
-    if (seed === null) return false;
-    if (!goalAllowed) {
-      setGoalCommandIssue(goalScope ?? activeKey);
-      return true;
-    }
-    openComposerGoal(seed);
-    setComposer("");
+    const decision = composerGoalDecision(composer, activeSession?.harness, goalAllowed);
+    if (decision === "ordinary") return false;
+    if (decision === "send") {
+      setGoalCommandIssue(undefined);
+      if (mode) chooseSendMode(mode);
+      else void sendMessage();
+    } else setGoalCommandIssue(goalScope ?? activeKey);
     return true;
   };
+  const openNativeGoal = () => {
+    if (!nativeGoalAllowed || queueEdit) return;
+    setAttachmentMenuOpen(false);
+    setComposer(prefillComposerGoal);
+    window.requestAnimationFrame(() => {
+      const input = composerTextareaRef.current;
+      if (input) { input.focus(); input.setSelectionRange(input.value.length, input.value.length); }
+    });
+  };
+  const goalCommandUnavailable = !!goalCommandIssue && goalCommandIssue === (goalScope ?? activeKey) && parseComposerGoal(composer) !== null;
 
   const dedicatedSection = page !== "chat";
   const showSessionList = (toggle = false) => {
@@ -2451,7 +2435,7 @@ function App() {
       onProjects={() => { setShowWorkflows(false); setShowSearch(false); setShowFleet(false); setShowJobs(false); setShowStatistics(false); setShowQuota(false); setAutomationSettings(undefined); setSettingsTab("projects"); setShowProjects(true); setMobileView("chat"); }}
       onMenu={() => setChatMenuOpen((value) => !value)} menuOpen={chatMenuOpen} />
     {chatMenuOpen && <div className="chat-menu nav-flyout" aria-label="Меню разделов"><button type="button" className="chat-menu-close" aria-label="Закрыть меню" title="Закрыть меню" onClick={() => setChatMenuOpen(false)}>×</button>{chatMenuContent}</div>}
-    {!dedicatedSection && <SessionList scope={scope} onScope={setScope} onClearFilters={clearSessionFilters} onCreate={openCreateSession} error={chatError} pending={!currentPage || currentPage.warming && !currentPage.total} pins={sessionPins.pins} pinScope={directory.scope} onPin={sessionPins.toggle} pinError={sessionPins.error} onAdvancedSearch={(query) => { setAdvancedSearchQuery(query || undefined); setShowSessionSearch(false); setShowSearch(true); setMobileView("chat"); }} cacheSettings={viewCacheSettings} onCacheSettings={changeCacheSettings} onCacheClear={()=>{void viewCache.clear();if(cachedDetails)setDetails(null);setCacheEpoch(n=>n+1);}} directoryStatus={directory.error || (currentPage?.partial?"Показаны сессии доступных машин.":"") ||(directory.pending?"Обновляются названия сессий…":directory.stale?"Показаны сохранённые сессии — обновляю список в фоне.":directory.partial?"Часть машин ещё не передала полный список.":"")} onLoadMore={directory.more&&!directory.pending?()=>void directory.load(true):undefined} entries={visibleSessionEntries} activeKey={remoteSelection?`mesh:${JSON.stringify([remoteSelection.hostId,remoteSelection.harness,remoteSelection.nativeSessionId])}`:activeKey} loading={loading} refreshing={sessionsRefreshing && !loading} settings={effectiveListSettings} settingsOpen={showSessionSettings} searchOpen={showSessionSearch} searchQuery={sessionSearch} options={listOptions} choicesBySession={choicesBySession} choosingRequestId={choosingRequestId} choiceError={choiceError} collapsedChildren={collapsedChildren} onSearchChange={setSessionSearch} onSettingsToggle={() => setShowSessionSettings((value) => !value)} onSettingsChange={(patch) => setListSettings((current) => ({ ...current, ...patch }))} onToggleChildren={(key) => setCollapsedChildren((current) => { const next = new Set(current); if (next.has(key)) next.delete(key); else next.add(key); return next; })} loadedCount={currentPage?.sessions.length??0} total={currentPage?.total} onLoadMoreSessions={currentPage?.nextCursor?()=>{void loadMoreSessions();}:undefined} quickCounts={quickFilterCounts} quickStatus={listStatusFilter} onQuickStatusChange={setListStatusFilter} onChoose={(requestId, choiceId) => void chooseAutopilot(requestId, choiceId)}
+    {!dedicatedSection && <SessionList activityRows={activity.error ? [] : activity.snapshot.confirmed} scope={scope} onScope={setScope} onClearFilters={clearSessionFilters} onCreate={openCreateSession} error={chatError} pending={!currentPage || currentPage.warming && !currentPage.total} pins={sessionPins.pins} pinScope={directory.scope} onPin={sessionPins.toggle} pinError={sessionPins.error} onAdvancedSearch={(query) => { setAdvancedSearchQuery(query || undefined); setShowSessionSearch(false); setShowSearch(true); setMobileView("chat"); }} cacheSettings={viewCacheSettings} onCacheSettings={changeCacheSettings} onCacheClear={()=>{void viewCache.clear();if(cachedDetails)setDetails(null);setCacheEpoch(n=>n+1);}} directoryStatus={directory.error || (currentPage?.partial?"Показаны сессии доступных машин.":"") ||(directory.pending?"Обновляются названия сессий…":directory.stale?"Показаны сохранённые сессии — обновляю список в фоне.":directory.partial?"Часть машин ещё не передала полный список.":"")} onLoadMore={directory.more&&!directory.pending?()=>void directory.load(true):undefined} entries={visibleSessionEntries} activeKey={remoteSelection?`mesh:${JSON.stringify([remoteSelection.hostId,remoteSelection.harness,remoteSelection.nativeSessionId])}`:activeKey} loading={loading} refreshing={sessionsRefreshing && !loading} settings={effectiveListSettings} settingsOpen={showSessionSettings} searchOpen={showSessionSearch} searchQuery={sessionSearch} options={listOptions} choicesBySession={choicesBySession} choosingRequestId={choosingRequestId} choiceError={choiceError} collapsedChildren={collapsedChildren} onSearchChange={setSessionSearch} onSettingsToggle={() => setShowSessionSettings((value) => !value)} onSettingsChange={(patch) => setListSettings((current) => ({ ...current, ...patch }))} onToggleChildren={(key) => setCollapsedChildren((current) => { const next = new Set(current); if (next.has(key)) next.delete(key); else next.add(key); return next; })} loadedCount={currentPage?.sessions.length??0} total={currentPage?.total} onLoadMoreSessions={currentPage?.nextCursor?()=>{void loadMoreSessions();}:undefined} quickCounts={quickFilterCounts} quickStatus={listStatusFilter} onQuickStatusChange={setListStatusFilter} onChoose={(requestId, choiceId) => void chooseAutopilot(requestId, choiceId)}
       activeHost={remoteSelection?.hostId ?? draftHost} isSessionOnAutopilot={isSessionOnAutopilot} onSelect={(key, selected) => { setShowWorkflows(false); setShowProjects(false); setAutomationSettings(undefined); setShowSearch(false); setShowFleet(false); if(selected.remote&&selected.hostId){setRemoteSelection({hostId:selected.hostId,harness:selected.harness,nativeSessionId:selected.id});setMobileView("chat");return;}setRemoteSelection(undefined);shouldFollowRef.current = true; setShowScrollToLatest(false); setShowStatistics(false); setShowJobs(false); selectSession(key, selected.hostId); setMobileView("chat"); }} />}
     {showProjects && <SettingsScreen onOpenAutomationSettings={(section) => { setShowProjects(false); setAutomationSettings(section); }} tab={settingsTab} onTabChange={setSettingsTab} onOpenLaunchSettings={() => { setShowProjects(false); setAutomationSettings("launch-policy"); }} />}
 {showSearch && <RagSearchView initialQuery={advancedSearchQuery} onInitialQueryApplied={consumeAdvancedSearchInitialQuery} onOpenSession={(harness, id) => { setShowSearch(false); setShowFleet(false); setShowJobs(false); setShowStatistics(false); setShowQuota(false); selectSession(`${harness}:${id}`); setMobileView("chat"); }} />}
@@ -2482,7 +2466,7 @@ function App() {
           {activeKey && !dedicatedSection && <button className={`icon-button session-inspector-button ${showInspector ? "selected-icon" : ""}`} aria-label="Панель сессии" aria-controls={showInspector ? "session-inspector" : undefined} title="Сводка, файлы и настройки сессии" aria-pressed={showInspector} onClick={() => { setSessionSettingsReturn(undefined); setShowInspector((value) => !value); }}><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.6"><path d="M4 6h16M4 12h16M4 18h16"/><circle cx="9" cy="6" r="2"/><circle cx="15" cy="12" r="2"/><circle cx="9" cy="18" r="2"/></svg></button>}
         </div>
       </header>
-      {activeSession?.needsPermission && !remoteSelection && !showCreateSession && !showWorkflows && !showJobs && !showStatistics && !showQuota && <NativePermissionStrip key={`${activeSession.harness}:${activeSession.id}:${activeSession.permissionDetails?.id}`} session={activeSession} onRefresh={()=>{void loadSessions();if(activeKey)void loadDetails(activeKey,false);}}/>}
+      {activeSession?.needsPermission && !remoteSelection && !showCreateSession && !showWorkflows && !showJobs && !showStatistics && !showQuota && <NativePermissionStrip key={JSON.stringify([activeSession.hostId,activeSession.harness,activeSession.id,activeSession.permissionDetails?.id])} session={activeSession} onRefresh={()=>{void loadSessions();if(activeKey)void loadDetails(activeKey,false);}}/>}
 
       {showWorkflows && <WorkflowScreen />}
       {showJobs && <JobsView jobs={jobs} loading={jobsLoading} error={jobsError} cancellingJobId={cancellingJobId} onRefresh={() => void loadJobs()} onCancel={(jobId) => void cancelJob(jobId)} />}
@@ -2527,9 +2511,7 @@ function App() {
       </div>}
       {!showCreateSession && !showWorkflows && !showStatistics && !showJobs && !showQuota && showScrollToLatest && <button className="scroll-latest" aria-label="Прокрутить к последним" onClick={scrollToBottom}>↓</button>}
       {!dedicatedSection && <div className="composer-stack">
-      {goalAllowed && activeSession && <AutopilotGoalPanel key={goalScope} session={{ harness:activeSession.harness,id:activeSession.id,cwd:activeSession.cwd }} request={api} supported={goalAllowed}
-        onChanged={refreshAutopilotSessionAfterGoalChange} openRequest={goalOpenRequest?.scope === goalScope ? goalOpenRequest : undefined} />}
-      {goalCommandIssue && goalCommandIssue === (goalScope ?? activeKey) && parseComposerGoal(composer) !== null && <p className="composer-goal-error" role="status">В этой сессии цель недоступна.</p>}
+      {(goalAllowed || goalCommandUnavailable) && <AutopilotGoalPanel commandUnavailable={goalCommandUnavailable} />}
 
       <UnaddressedQueue entries={outbox} onReviewed={dismissOutboxEntry} onCheck={checkOutboxEntry}/>
       <div className="activity-slot">{!showCreateSession && sessionActivity && <div className={`activity-line activity-${sessionActivity.kind}`} role="status" aria-live="polite"><span className="pulse-dot" aria-hidden="true" />{activeSession?.status === "running" && !sending ? <span><ActivityElapsed sinceMs={runningSince} />{sessionActivity.label ? <em className="activity-detail"> · {sessionActivity.label}</em> : null}</span> : <span>{sessionActivity.label}</span>}</div>}</div>
@@ -2551,12 +2533,13 @@ function App() {
           {createSessionError && <div className="create-session-error">{createSessionError}</div>}
         </div>}
         {!showCreateSession && <><div className="composer-left">{supportsImages && !readOnlySession ? <input ref={imageInputRef} className="composer-file-input" type="file" disabled={Boolean(queueEdit)} accept="image/png,image/jpeg,image/webp" multiple aria-label="Прикрепить изображение" onChange={event => { setAttachmentMenuOpen(false); void uploadImages(event.target.files, "image"); }} /> : null}{supportsFiles && !readOnlySession ? <input ref={fileInputRef} className="composer-file-input" type="file" disabled={Boolean(queueEdit)} multiple aria-label="Прикрепить файл" onChange={event => { setAttachmentMenuOpen(false); void uploadImages(event.target.files, "file"); }} /> : null}{(goalAllowed || supportsImages || supportsFiles) && !readOnlySession ? <>
-          <button type="button" className="composer-plus" aria-label="Добавить" title="Цель и вложения" aria-haspopup="menu" aria-expanded={attachmentMenuOpen}
+          <button type="button" className="composer-plus" aria-label="Добавить" title="Незавершённая работа и вложения" aria-haspopup="menu" aria-expanded={attachmentMenuOpen}
             disabled={imageUploading || !activeKey || Boolean(queueEdit)} onClick={() => setAttachmentMenuOpen(current => !current)}>+</button>
           {attachmentMenuOpen && <div className="composer-attachment-menu" role="menu" aria-label="Действия с сообщением">
-            {goalAllowed && <button type="button" role="menuitem" onClick={() => openComposerGoal()}>Цель <small>/goal</small></button>}
-            {supportsImages && <button type="button" role="menuitem" onClick={() => { setAttachmentMenuOpen(false); imageInputRef.current?.click(); }}>Изображение <small>до 5 МБ</small></button>}
-            {supportsFiles && <button type="button" role="menuitem" onClick={() => { setAttachmentMenuOpen(false); fileInputRef.current?.click(); }}>Файл <small>до 16 МБ</small></button>}
+            {nativeGoalAllowed && <button type="button" role="menuitem" onClick={openNativeGoal}>Цель <small>/goal</small></button>}
+            {goalAllowed && <UnfinishedGoalLink menuItem onClick={() => setAttachmentMenuOpen(false)} />}
+            {supportsImages && <button type="button" role="menuitem" onClick={() => { setAttachmentMenuOpen(false); imageInputRef.current?.click(); }}>Изображение <small>{attachmentBudgetLabel(attachmentControlRef.current)}</small></button>}
+            {supportsFiles && <button type="button" role="menuitem" onClick={() => { setAttachmentMenuOpen(false); fileInputRef.current?.click(); }}>Файл <small>{attachmentBudgetLabel(attachmentControlRef.current)}</small></button>}
           </div>}
         </> : <button type="button" className={`composer-plus ${showCreateSession ? "active" : ""}`} aria-label="Новая сессия" title="Новая сессия агента" onClick={() => { if (showCreateSession) setShowCreateSession(false); else void openCreateSession(); }}>+</button>}{activeKey && !readOnlySession && <button type="button" className="composer-delivery-mode" aria-label="Режим отправки" title={effectiveDeliveryMode === "queue" ? "Поставить сообщение в очередь после ответа" : "Передать в текущий ход агента"} aria-expanded={deliveryMenuOpen} onClick={() => setDeliveryMenuOpen(current => !current)}><span aria-hidden="true">{effectiveDeliveryMode === "queue" ? "↳" : "↪"}</span><span className="composer-delivery-mode-chevron" aria-hidden="true">▾</span></button>}</div>
         {deliveryMenuOpen && <div className="composer-delivery-menu" role="dialog" aria-label="Когда отправлять сообщение">{deliveryModeChoice}</div>}
@@ -2592,8 +2575,8 @@ function App() {
     </section>}
     {!dedicatedSection && activeKey && showInspector && !showCreateSession && !showWorkflows && !showStatistics && !showJobs && <aside className="inspector-pane" id="session-inspector" aria-labelledby="session-inspector-title"><div className="inspector-heading"><h2 id="session-inspector-title">Сводка сессии</h2><button className={sessionSettingsReturn ? "quiet-button" : "icon-button"} onClick={closeSessionInspector} aria-label={sessionSettingsReturn ? "Вернуться к общим настройкам" : "Закрыть сводку сессии"}>{sessionSettingsReturn ? "← К общим настройкам" : "×"}</button></div>{activeSession ? <><div className="inspector-overview"><div className="inspector-title">{cleanSessionTitle(activeSession.title) || activeSession.title || activeSession.id}</div><div className="inspector-status"><span className={`status-dot status-${statusClass(activeSession.status)}`} /><span className={`status-label status-${statusClass(activeSession.status)}`}>{activeSession.meta?.humanStopHeld === true ? "Явная остановка — автоматика приостановлена" : statusLabel(activeSession.status)}</span></div><dl><dt>Агент</dt><dd>{activeSession.harness}</dd><dt>Папка</dt><dd title={activeSession.cwd}>{lastSegment(activeSession.cwd)}</dd>{activeSession.messageCount !== undefined && <><dt>Сообщения</dt><dd>{activeSession.messageCount}</dd></>}{activeSession.durationSec !== undefined && <><dt>Длительность</dt><dd>{formatDuration(activeSession.durationSec)}</dd></>}{hasModelSource(activeSession.model) && <><dt>Источник</dt><dd title={activeSession.model}>{modelSourceLabel(activeSession.model)}</dd></>}{metaNumber(activeSession, ["total_tokens", "totalTokens", "tokens"]) !== undefined && <><dt>Токены</dt><dd>{metaNumber(activeSession, ["total_tokens", "totalTokens", "tokens"])}</dd></>}<><dt>Траты</dt><dd>{typeof activeSession.costUsd === "number" ? `$${activeSession.costUsd.toFixed(4)}` : "среда не сообщает"}</dd></></dl></div>
       <details className="inspector-section"><summary>Управление и автопилот</summary><div className="inspector-section-body">{sessionAutostart && <div className="autopilot-control session-autostart-control"><div><span className="eyebrow">АВТОПРОДОЛЖЕНИЕ</span><strong>{sessionAutostart.enabled ? "Включено" : "Выключено"}</strong><small>{sessionAutostart.source === "session" ? "Отдельная настройка этой сессии. Переключатель применяется сразу только здесь." : sessionAutostart.source === "harness" ? `Сейчас наследуется общая настройка для ${activeSession.harness}. Нажатие создаст исключение только для этой сессии и применится сразу.` : sessionAutostart.source === "global" ? "Сейчас наследуется общий переключатель. Нажатие создаст исключение только для этой сессии и применится сразу." : "Используется значение по умолчанию. Нажатие создаст отдельную настройку только для этой сессии и применится сразу."}</small>{sessionAutostart.source === "session" && <button className="inherit-button" disabled={sessionAutostartSaving} onClick={() => void inheritSessionAutostart()}>Использовать общую настройку {activeSession.harness}</button>}</div><button className={`switch-control ${sessionAutostart.enabled ? "enabled" : ""}`} role="switch" aria-checked={sessionAutostart.enabled} aria-label="Автопродолжение для текущей сессии" disabled={sessionAutostartSaving} onClick={() => void toggleSessionAutostart()}><span /></button></div>}{sessionAutostartError && <small className="autopilot-error">{sessionAutostartError}</small>}{["opencode", "zcode"].includes(activeSession.harness) && <QuotaRecoveryControls session={{harness: activeSession.harness, id: activeSession.id, cwd: activeSession.cwd}} />}{autopilotSession && <div className="autopilot-control"><div><span className="eyebrow">АВТОПИЛОТ</span><strong>{autopilotSession.enabled ? "Включён" : "Выключен"}</strong><small>{autopilotSession.source === "session" ? "Отдельная настройка этой сессии. Переключатель применяется сразу только здесь." : autopilotSession.source === "policy" ? (autopilotPolicyDraft?.enabled && !autopilotPolicyDraft.harnesses.includes(activeSession.harness as AutopilotHarness) ? `${AUTOPILOT_HARNESS_LABELS[activeSession.harness as AutopilotHarness]} выключен в общих настройках сред. Нажатие включит автопилот только для этой сессии и применится сразу.` : "Сейчас наследуется общая настройка автопилота. Нажатие создаст исключение только для этой сессии и применится сразу.") : autopilotSession.source === "plugin-default" ? "Сейчас наследуется настройка среды. Нажатие создаст исключение только для этой сессии и применится сразу." : "По умолчанию выключен. Нажатие включит автопилот только для этой сессии и применится сразу."}</small>{autopilotSession.source === "session" && <button className="inherit-button" disabled={autopilotSessionSaving} onClick={() => void inheritAutopilotSession()}>Использовать общую настройку</button>}</div><button className={`switch-control ${autopilotSession.enabled ? "enabled" : ""}`} role="switch" aria-checked={autopilotSession.enabled} aria-label="Автопилот для текущей сессии" disabled={autopilotSessionSaving} onClick={() => void toggleAutopilotSession()}><span /></button></div>}{autopilotSessionError && <small className="autopilot-error">{autopilotSessionError}</small>}{!AUTOCONTINUE_HARNESSES.has(activeSession.harness) && <p className="settings-help">Автопродолжение после сбоя в этой среде пока недоступно. Можно продолжить сессию вручную.</p>}</div></details>
-      <details className="inspector-section"><summary>Разрешения и диагностика</summary><div className="inspector-section-body"><section className="permission-mode-control" aria-label="Режим разрешений сессии"><div className="permission-mode-heading"><span className="eyebrow">РЕЖИМ РАЗРЕШЕНИЙ</span><button className="quiet-button" disabled={permissionModeLoading || permissionModeSaving} onClick={() => void refreshPermissionModeState()}>{permissionModeLoading ? "Читаю…" : "Обновить"}</button></div>{permissionModeLoading && !permissionModeRead ? <small>Читаю состояние выбранной сессии…</small> : permissionModeRead?.available && permissionModeRead.permissionState ? <><div className="permission-mode-facts"><span>Текущий режим</span><strong>{permissionModeRead.permissionState.currentMode || "не сообщён средой"}</strong><span>Область</span><strong>{permissionModeRead.permissionState.scope}</strong><span>Ожидают решения</span><strong>{permissionModeRead.permissionState.pendingRequests.length}</strong></div>{permissionModeRead.permissionState.pendingRequests.map((pending) => <small className="permission-mode-pending-reason" key={pending.id}>{pending.toolName || pending.reason || pending.unsupportedReason || "Ожидает решения"}{pending.canRespond === false ? " — среда не позволяет ответить через этот интерфейс." : ""}</small>)}{permissionModeRead.permissionState.scope === "session" && permissionModeRead.permissionState.canSetMode && (permissionModeRead.permissionState.supportedModes?.length ?? 0) > 0 ? <div className="permission-mode-editor"><label>Выбрать режим<select aria-label="Режим разрешений сессии" value={permissionModeChoice} onChange={(event) => setPermissionModeChoice(event.target.value)} disabled={permissionModeSaving || permissionModeRead.permissionState.pendingRequests.length > 0}><option value="" disabled>Выберите режим</option>{permissionModeRead.permissionState.supportedModes!.map((mode) => <option key={mode} value={mode}>{mode}</option>)}</select></label><button className="quiet-button" disabled={permissionModeSaving || permissionModeLoading || permissionModeRead.permissionState.pendingRequests.length > 0 || !permissionModeRead.permissionState.currentMode || permissionModeChoice === permissionModeRead.permissionState.currentMode} onClick={() => void applyPermissionMode()}>{permissionModeSaving ? "Применяю…" : "Применить к этой сессии"}</button>{permissionModeRead.permissionState.pendingRequests.length > 0 && <small>Сначала обработайте ожидающие запросы разрешений.</small>}</div> : <small>{permissionModeRead.permissionState.scope !== "session" ? `Среда сообщает область «${permissionModeRead.permissionState.scope}»; менять общий режим из панели сессии нельзя.` : permissionModeRead.permissionState.canSetMode ? "Среда не сообщила доступные режимы для этой сессии." : "Нативное управление режимом для этой сессии недоступно."}</small>}</> : <small>{permissionModeRead?.reason || "Нативное состояние режима недоступно для этой среды."}</small>}{permissionModeError && <small className="permission-mode-error">{permissionModeError}</small>}{permissionModeAttempts.some((attempt) => attempt.status === "unknown") && <small>Есть попытка с неизвестным исходом. Её inputId сохранён; автоматического повтора не будет.</small>}</section>{activeSession?.harness === "minimax-code" && activeSession.hostId && <MinimaxExecPolicyPanel key={`${activeSession.hostId}/${activeSession.id}`} session={activeSession} />}<SessionInspectBlock facts={sessionFacts} pendingModel={selectedModel} /></div></details>
-      <SessionActivityPanel messages={details?.messages} /><SessionMetadata sessionId={activeSession.id} harness={activeSession.harness} />{activeSession.messageCount === 0 && <div className="inspector-empty-metrics">Пока нет сообщений. Отправьте сообщение или продолжите сессию.</div>}<div className="inspector-actions">{visualizationUrl && <a className="quiet-button" href={visualizationUrl} target="_blank" rel="noreferrer" title="История сообщений и изменений файлов — в новой вкладке">Визуализация ↗</a>}{(["chatgpt","zai"].includes(activeSession.harness)
+      <details className="inspector-section"><summary>Разрешения и диагностика</summary><div className="inspector-section-body"><section className="permission-mode-control" aria-label="Режим разрешений сессии"><div className="permission-mode-heading"><span className="eyebrow">РЕЖИМ РАЗРЕШЕНИЙ</span><button className="quiet-button" disabled={permissionModeLoading || permissionModeSaving} onClick={() => void refreshPermissionModeState()}>{permissionModeLoading ? "Читаю…" : "Обновить"}</button></div>{permissionModeLoading && !permissionModeRead ? <small>Читаю состояние выбранной сессии…</small> : permissionModeRead?.available && permissionModeRead.permissionState ? <><ReadonlyPermissionModeFacts state={permissionModeRead.permissionState}/>{permissionModeRead.permissionState.scope === "session" && permissionModeRead.permissionState.canSetMode && (permissionModeRead.permissionState.supportedModes?.length ?? 0) > 0 ? <div className="permission-mode-editor"><label>Выбрать режим<select aria-label="Режим разрешений сессии" value={permissionModeChoice} onChange={(event) => setPermissionModeChoice(event.target.value)} disabled={permissionModeSaving || permissionModeRead.permissionState.pendingRequests.length > 0}><option value="" disabled>Выберите режим</option>{permissionModeRead.permissionState.supportedModes!.map((mode) => <option key={mode} value={mode}>{mode}</option>)}</select></label><button className="quiet-button" disabled={permissionModeSaving || permissionModeLoading || permissionModeRead.permissionState.pendingRequests.length > 0 || !permissionModeRead.permissionState.currentMode || permissionModeChoice === permissionModeRead.permissionState.currentMode} onClick={() => void applyPermissionMode()}>{permissionModeSaving ? "Применяю…" : "Применить к этой сессии"}</button>{permissionModeRead.permissionState.pendingRequests.length > 0 && <small>Сначала обработайте ожидающие запросы разрешений.</small>}</div> : <small>{permissionModeRead.permissionState.scope !== "session" ? `Среда сообщает область «${permissionModeRead.permissionState.scope}»; менять общий режим из панели сессии нельзя.` : permissionModeRead.permissionState.canSetMode ? "Среда не сообщила доступные режимы для этой сессии." : "Нативное управление режимом для этой сессии недоступно."}</small>}</> : <small>{permissionModeRead?.reason || "Нативное состояние режима недоступно для этой среды."}</small>}{permissionModeError && <small className="permission-mode-error">{permissionModeError}</small>}{permissionModeAttempts.some((attempt) => attempt.status === "unknown") && <small>Есть попытка с неизвестным исходом. Её inputId сохранён; автоматического повтора не будет.</small>}</section>{activeSession?.harness === "minimax-code" && activeSession.hostId && <MinimaxExecPolicyPanel key={`${activeSession.hostId}/${activeSession.id}`} session={activeSession} />}<SessionInspectBlock facts={sessionFacts} pendingModel={selectedModel} /></div></details>
+      <SessionActivityPanel messages={details?.messages} />{activeSession.hostId && !remoteSelection && !activeSession.remote && <NamedSessionStopStatus target={{hostId:activeSession.hostId,harness:activeSession.harness,sessionId:activeSession.id}} verified={Boolean(detailAttributes["data-details-verified"]==="true" && detailAttributes["data-host-id"]===activeSession.hostId && detailAttributes["data-harness"]===activeSession.harness && detailAttributes["data-native-session-id"]===activeSession.id)} />}{activeSession.hostId && <SessionMetadata sessionId={activeSession.id} harness={activeSession.harness} hostId={activeSession.hostId} verified={Boolean(detailsVerified && !cachedDetails && details?.session && keyOf(details.session)===activeKey && details.session.hostId===activeSession.hostId)} />}{activeSession.messageCount === 0 && <div className="inspector-empty-metrics">Пока нет сообщений. Отправьте сообщение или продолжите сессию.</div>}<div className="inspector-actions">{visualizationUrl && <a className="quiet-button" href={visualizationUrl} target="_blank" rel="noreferrer" title="История сообщений и изменений файлов — в новой вкладке">Визуализация ↗</a>}{(["chatgpt","zai"].includes(activeSession.harness)
   ? activeSession.meta?.stopVisible === true
   : (activeSession.status === "running" || sending))
   && <button className="stop-button" onClick={() => void runAction("stop")}>Остановить</button>}{(!sending && activeSession.status !== "running" && (activeSession.status === "stopped" || activeSession.status === "error" || activeSession.meta?.humanStopHeld === true)) && <button className="primary-button" onClick={() => void runAction("resume")}>Возобновить работу</button>}{activeSession.status === "error" && <button className="quiet-button" onClick={() => void runAction("recover")}>Восстановить</button>}</div></> : <div className="empty-inspector">{emptyInspectorText(activeKey, detailsError)}</div>}</aside>}

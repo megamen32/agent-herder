@@ -1,5 +1,8 @@
 //! Trusted Rust owner composition for one native OpenCode HTTP instance.
 //!
+#[path = "owner_native_opencode/archive.rs"]
+mod archive;
+
 #[path = "owner_native_opencode/inbox.rs"]
 mod inbox;
 
@@ -289,8 +292,9 @@ pub async fn build(
         waits: waits.clone(),
         workflows: workflows.clone(),
     });
-    let _ = workflows.attach_reads(app.clone());
     let app = super::owner_coordination::mount(app, &instance.node.0, authority.caller_session());
+    // After the mount, so that `herder()` in a workflow reaches mail and goals too.
+    let _ = workflows.attach_reads(app.clone());
     let server = ScopedTaskServer::new(identity.clone(), grants, authority, app)
         .with_request_limit(opened.owner.request_limit)
         .with_owner_label(instance.instance_id.clone())

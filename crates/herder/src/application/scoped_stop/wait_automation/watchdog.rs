@@ -392,7 +392,7 @@ impl WaitAutomationApplication {
         if idle_only && !enabled { return Ok(()); }
         if questions.has_outstanding(&human)? { return Ok(()); } // an open question holds the session: no chat read for it
         let control = w.control.clone();
-        let observation = tokio::task::spawn_blocking(move || control.watchdog_observe(&address))
+        let observation = tokio::task::spawn_blocking(move || sample::observe(control.as_ref(), &address))
             .await
             .map_err(|_| "observation_failed")?;
         // Native history can take tens of seconds to read, so it is never read while the

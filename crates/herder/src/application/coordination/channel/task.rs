@@ -8,12 +8,14 @@ use super::decide::{Code, PostDecision, PostInput, decide_post, validate_member}
 use super::goal::{Goal, GoalLine, GoalState, check_goal_line, next_goal};
 use super::model::{Channel, Entry, Kind};
 use super::parse::{line_id, render_entry};
+use super::plan::{Size, released, results, starter, waited_for};
 use super::tag::Tag;
 use serde::{Deserialize, Serialize};
 
 /// The member with this area gets whatever nobody else has declared.
 pub const ANY_AREA: &str = "*";
 pub const MAX_AREAS: usize = 32;
+pub const MAX_AFTER: usize = 32;
 const MAX_AREA_BYTES: usize = 64;
 /// How much of an item's text and check a letter repeats.
 const MAX_QUOTED_BYTES: usize = 4096;
@@ -34,6 +36,11 @@ pub struct TaskLine {
     /// Not before this time: until then nobody is asked to do it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub due: Option<String>,
+    /// The items to close first; an empty list clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<Size>,
     #[serde(flatten)]
     pub goal: GoalLine,
 }
@@ -51,6 +58,10 @@ pub struct Task {
     pub needs_owner: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub due: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub after: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<Size>,
     #[serde(flatten)]
     pub goal: Goal,
 }
@@ -86,6 +97,10 @@ pub fn check_task_line(line: &TaskLine) -> Result<(), Code> {
     }
     if given(&line.due).is_some_and(|due| parse_due(due).is_none()) {
         return Err("invalid_due");
+    }
+    let after = line.after.as_deref().unwrap_or_default();
+    if after.len() > MAX_AFTER || after.iter().any(|id| validate_member(id).is_err()) {
+        return Err("invalid_after");
     }
     given(&line.area).map_or(Ok(()), |area| check_areas(&[area.into()]))
 }
@@ -139,6 +154,8 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
         area: kept(&line.area, current.and_then(|task| task.area.clone())),
         assignee,
         due: kept(&line.due, current.and_then(|task| task.due.clone())),
+        after: line.after.unwrap_or_else(|| current.map_or(vec![], |task| task.after.clone())),
+        size: line.size.or(current.and_then(|task| task.size)),
         needs_owner: goal.state.open()
             && line
                 .needs_owner
@@ -163,8 +180,8 @@ pub fn member_for(channel: &Channel, area: Option<&str>) -> Option<String> {
 }
 
 /// Who works on it now; taking it away or freeing it needs an explicit `assignee`.
-fn held_by<'a>(current: Option<&'a Task>, line: &TaskLine, now_ms: i64) -> Option<&'a str> {
-    let task = current.filter(|task| standing(task, now_ms) != Standing::Free)?;
+fn held_by<'a>(channel: &Channel, current: Option<&'a Task>, line: &TaskLine, now_ms: i64) -> Option<&'a str> {
+    let task = current.filter(|task| standing(channel, task, now_ms) != Standing::Free)?;
     let working = matches!(task.goal.state, GoalState::Active | GoalState::Blocked);
     let moves = matches!(line.goal.state, Some(GoalState::Active | GoalState::Open));
     let taking = moves && line.assignee.is_none();
@@ -180,6 +197,8 @@ pub struct TaskDecision {
     pub held_by: Option<String>,
     /// Who gets a letter about it.
     pub asked: Option<String>,
+    /// The items that waited only for this one and may start now.
+    pub released: Vec<String>,
     /// The lines to append.
     pub line: Option<String>,
 }
@@ -255,11 +274,12 @@ pub fn decide_task(
             task: task.clone(),
             held_by: held_by.map(Into::into),
             asked: None,
+            released: vec![],
             line: None,
         })
     };
     let refiled = filed && current.is_some_and(|task| task.goal.state.open());
-    let holder = held_by(current, &line, clock.now_ms);
+    let holder = held_by(channel, current, &line, clock.now_ms);
     if (refiled || holder.is_some())
         && let Some(answer) = unchanged(holder)
     {
@@ -290,22 +310,31 @@ pub fn decide_task(
     if same && !renews && let Some(answer) = unchanged(None) {
         return Ok(answer);
     }
+    // An edit may free an item whose assignee was not told of it yet.
+    let held = known.is_some_and(|task| standing(channel, task, clock.now_ms) == Standing::After);
     let asked = next
         .assignee
         .clone()
         .filter(|to| *to != from && next.goal.state.open())
-        // Its letter comes when it is due.
-        .filter(|_| standing(&next, clock.now_ms) != Standing::Later)
-        .filter(|to| known.and_then(|task| task.assignee.as_ref()) != Some(to));
+        // Its letter comes when it is due, or when the items before it are closed.
+        .filter(|_| !matches!(standing(channel, &next, clock.now_ms), Standing::Later | Standing::After))
+        .filter(|to| held || known.and_then(|task| task.assignee.as_ref()) != Some(to));
     let closed = known.is_some() && next.goal.state == GoalState::Done && next.goal.from != from;
+    // Whoever builds on it will see whether it holds; the author hears of the
+    // end of the chain, not of every step.
+    let closed = closed && !waited_for(channel, &next.id);
     let mail = match &asked {
         Some(to) => Some((to.clone(), letter(topic, &next, to))),
         None => closed.then(|| (next.goal.from.clone(), check_letter(topic, &next, &from))),
     };
-    let post = mail.and_then(|(to, text)| {
+    let free = match known.filter(|_| !next.goal.state.open()) {
+        Some(task) => released(channel, &task.id, clock.now_ms),
+        None => vec![],
+    };
+    let write = |to: String, text: &str, new_id: &str| {
         let input = PostInput {
             from: &from,
-            text: &text,
+            text,
             kind: Kind::Message,
             tag: Some(Tag::Important),
             to: vec![to],
@@ -316,22 +345,29 @@ pub fn decide_task(
             via: line.goal.via.as_deref(),
             verified: false,
         };
-        match decide_post(channel, input, clock.now_ms, clock.at, clock.new_id) {
+        match decide_post(channel, input, clock.now_ms, clock.at, new_id) {
             Ok(PostDecision::Append { line, .. }) => Some(line),
             // The item matters more than the notice about it.
             _ => None,
         }
+    };
+    let post = mail.and_then(|(to, text)| write(to, &text, clock.new_id));
+    // Whoever closed the item reads in the answer what it released.
+    let starts = free.iter().enumerate().filter_map(|(n, task)| {
+        let to = starter(channel, task).filter(|to| *to != from)?;
+        let text = format!("{}{}", letter(topic, task, &to), results(channel, task, &next));
+        write(to, &text, &format!("{}-{n}", clock.new_id))
     });
+    let starts: Vec<String> = starts.collect();
     let asked = asked.filter(|_| post.is_some());
-    let written = render_entry(&Entry::Task(line));
+    let written = render_entry(&Entry::Task(line.clone()));
+    let released = free.iter().map(|task| task.id.clone()).collect();
     Ok(TaskDecision {
         task: next,
         held_by: None,
         asked,
-        line: Some(match post {
-            Some(post) => format!("{written}\n{post}"),
-            None => written,
-        }),
+        released,
+        line: Some([written].into_iter().chain(post).chain(starts).collect::<Vec<_>>().join("\n")),
     })
 }
 

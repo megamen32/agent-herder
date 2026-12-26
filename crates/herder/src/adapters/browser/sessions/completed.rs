@@ -140,6 +140,7 @@ impl Sessions {
         session: &str,
         limit: usize,
     ) -> Result<Value, RpcError> {
+        self.take_up(config, remote).await;
         let writing = writer_owns_route(self.writer.as_ref().map(|(route, _)| route.as_str()), remote);
         let rows = if writing {
             self.writer
@@ -212,8 +213,8 @@ pub(in crate::adapters::browser) async fn mounted_page(config: &Config, remote: 
         &config.scope,
     ).await.map(|page| page.map(|reader| Page::ChatGpt(reader.into_reader())))
         .map_err(|error| match error {
-            PassiveError::Transport | PassiveError::RateLimited(_) => {
-                crate::adapters::chatgpt::diag_emit(&format!("chatgpt read refused: the passive read of the mounted tab failed ({})", if matches!(error, PassiveError::Transport) { "transport" } else { "rate limited" }));
+            PassiveError::Transport | PassiveError::NoData | PassiveError::RateLimited(_) => {
+                crate::adapters::chatgpt::diag_emit(&format!("chatgpt read refused: the passive read of the mounted tab failed ({})", match error { PassiveError::Transport => "transport", PassiveError::NoData => "no data on the page", _ => "rate limited" }));
                 RpcError::Unavailable
             }
             PassiveError::AccountChanged | PassiveError::Duplicate => RpcError::Identity,
@@ -361,12 +362,10 @@ pub(super) async fn with_opened_tab<T: Send + 'static>(
     if let Some(left) = config.browser_id.as_deref().and_then(cooldown_remaining) {
         return Err(RpcError::RateLimited(Some(left.saturating_mul(1000))));
     }
-    // Every such read is a request of ours: spread them over the profile and over the chats.
+    // Every such read is a request of ours: spread them over the profile and over the chats. Our own spacing names itself.
     let now = chrono::Utc::now().timestamp_millis().max(0) as u64;
-    if let Err(wait) = super::read_gap::book(config.browser_id.as_deref().unwrap_or_default(), remote, now) {
-        // Our own spacing of reads, not an answer of the provider: it names itself.
-        return Err(RpcError::Paused("local_read_pause", wait));
-    }
+    super::read_gap::book(config.browser_id.as_deref().unwrap_or_default(), remote, now).map_err(|wait| RpcError::Paused("local_read_pause", wait))?;
+    diag_emit(&super::read_gap::asked_line(remote));
     let remote = remote.to_owned();
     let (chat, shown) = (remote.clone(), remote.clone());
     // Where a tab created for this read enters (the chat itself), and the provider, for the closure that outlives `config`.
@@ -374,6 +373,7 @@ pub(super) async fn with_opened_tab<T: Send + 'static>(
     let provider = config.provider;
     let started = std::time::Instant::now();
     let owner = config.browser_id.clone();
+    let profile = owner.clone().unwrap_or_default();
     let read_fine = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let flag = read_fine.clone();
     let reused = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -419,10 +419,13 @@ pub(super) async fn with_opened_tab<T: Send + 'static>(
                 // earlier: a read before that finds no cache and fetches on its own, which is how the
                 // profile got its 429 cooldowns.
                 if let Page::ChatGpt(reader) = &mut *page && !crate::adapters::chatgpt::dots::is_session(&remote) { // a Dot has no such cache
+                    let mut loaded = false;
                     for _ in 0..WARM_POLLS {
-                        if reader.snapshot_mode(&remote, true, true).await.is_ok() { break; }
+                        loaded = reader.snapshot_mode(&remote, true, true).await.is_ok();
+                        if loaded { break; }
                         tokio::time::sleep(WARM_POLL).await;
                     }
+                    if !loaded { super::read_gap::note_page_limit(page, &profile, now).await; }
                 }
                 let out = op(page).await;
                 diag_emit(&stage_line(stage, started, out.as_ref().map(|_| ())));

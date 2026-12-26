@@ -46,6 +46,23 @@ pub(crate) fn wall_timeout(call: &PendingCall, dispatch: &Value) -> Option<Strin
         .then(|| format!("wall clock limit: ask reached {max} ms"))
 }
 
+/// How long an expired ask waits for proof that its turn has stopped.
+pub(crate) const STOP_PROOF_GRACE_MS: u64 = 5 * 60 * 1000;
+
+/// An expired ask whose turn never proved its end: the stop stayed without an
+/// answer, the delivery without a receipt, or the chat is gone. The clock starts
+/// when a tick first saw the expiry, so an ask that expired while the server was
+/// down still gets its stop. The run then ends with an unknown outcome instead of
+/// waiting for ever, and nothing is sent again. The old turn may still run beside
+/// the next one: a model slot limits load, it is no lock.
+pub(crate) fn abandoned(dispatch: &Value, now_ms: u64) -> bool {
+    dispatch["dispatched"] == true
+        && dispatch["terminal_turn"] != true
+        && dispatch["expiry_seen_at"]
+            .as_u64()
+            .is_some_and(|seen| now_ms >= seen.saturating_add(STOP_PROOF_GRACE_MS))
+}
+
 pub(crate) fn idle_delivery_pending(dispatch: &Value) -> bool {
     // Older runs marked the probe without recording its deterministic request key.
     dispatch["idle_probe"] == true
@@ -158,5 +175,33 @@ pub fn codex_ask_observation(
         }),
         outcome,
         read_error: None,
+    }
+}
+
+#[cfg(test)]
+mod abandoned_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_sent_ask_without_proof_is_abandoned_after_the_grace() {
+        let at = 1_000 + STOP_PROOF_GRACE_MS;
+        let ask = |extra: Value| {
+            let mut dispatch = json!({"dispatched": true, "started_at": 1, "expiry_seen_at": 1_000});
+            dispatch.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            dispatch
+        };
+        for (dispatch, now, expected) in [
+            (ask(json!({})), at, true),
+            (ask(json!({})), at - 1, false),
+            (ask(json!({"awaiting_receipt": true})), at, true),
+            (ask(json!({"stop_retry_at": at + 1})), at, true),
+            (ask(json!({"terminal_turn": true})), at, false),
+            (ask(json!({"dispatched": false})), at, false),
+            // The expiry of an old record is not noticed yet, however old it is.
+            (ask(json!({"expiry_seen_at": null})), u64::MAX, false),
+            (json!({}), at, false),
+        ] {
+            assert_eq!(abandoned(&dispatch, now), expected, "{dispatch}");
+        }
     }
 }

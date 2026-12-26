@@ -73,7 +73,7 @@ function fixture(state = {}) {
     if (selector === 'input[type="file"]') return state.files ?? [{files:[]}];
     if (selector === 'button') return state.stop ? [{
       hidden: state.stop === 'hidden' || state.stop === 'overridden-hidden',
-      getAttribute: name => name === 'data-testid' ? 'stop-button' : null,
+      getAttribute: name => state.stop === 'bare-label' ? (name === 'aria-label' ? 'Stop' : null) : name === 'data-testid' ? 'stop-button' : null,
       ...(state.stop === 'unknown-layout' ? {} : {getClientRects: () => state.stop === 'hidden' ? [] : [{}]}),
     }] : [];
     assert.match(selector, /#prompt-textarea/);
@@ -107,6 +107,7 @@ test('exact composer observes selected files, upload previews, text and ambiguou
 test('the whole page is not clear with an active or malformed stream or stop control', () => {
   for (const [state, streams, expected] of [
     [{}, undefined, true],
+    [{stop:'bare-label'}, 0, false],
     [{}, null, true],
     [{}, 0, true],
     [{}, 1, false],

@@ -18,11 +18,20 @@ mod message_serialize;
 mod project;
 mod reader;
 mod types;
+mod unanswered;
 mod wire;
 
 pub use types::*;
 use project::*;
 use wire::*;
+
+fn now_ms() -> f64 {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    since.map_or(0.0, |time| time.as_millis() as f64)
+}
+
+#[cfg(test)]
+mod unanswered_tests;
 
 
 #[test]

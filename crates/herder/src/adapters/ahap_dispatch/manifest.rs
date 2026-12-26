@@ -13,7 +13,7 @@ pub(crate) fn declarations(name: &str) -> Value {
         DEFAULT => json!({"turnReceipt":true,"scanWorkspaces":true,"exclusiveWriter":true,
             "nativeWorkflowTurns":true,"quotaProvider":"codex"}),
         CREATE_MODEL_OWNER => {
-            json!({"modelAtCreate":true,"noticeHold":true,"callbackAlias":"openchamber","idleContinuation":true,
+            json!({"modelAtCreate":true,"noticeHold":true,"callbackAlias":"openchamber","idleContinuation":true,"idleSessionCosts":true,
                 "extensions":{
                     "mcp":{"scopes":["global","project"],"transports":["stdio","http"],"actions":["list","add","remove","enable","disable"]},
                     "skill":{"scopes":["global","project"],"actions":["list","add","remove"]}}})

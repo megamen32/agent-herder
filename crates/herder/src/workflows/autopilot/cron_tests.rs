@@ -137,14 +137,14 @@ fn autopilot_cron_failing_sweep_keeps_the_chat_warning_and_names_the_pause_with_
     assert_eq!(
         paused_sweep_warnings("maha", &sweep),
         vec![
-            "chat a: read failed (Transport); not settled, retried on the next sweep".to_owned(),
-            "autopilot account maha: paused until 1970-01-01T00:01:00+00:00 after read failures (last: Transport at 1970-01-01T00:00:00+00:00); no reads"
+            "chat a: read failed (Transport: browser_tab_claim: browser_chat_tool_error); not settled, retried on the next sweep".to_owned(),
+            "autopilot account maha: paused until 1970-01-01T00:01:00+00:00 after read failures (last: Transport: browser_tab_claim: browser_chat_tool_error at 1970-01-01T00:00:00+00:00); no reads"
                 .to_owned(),
         ]
     );
     assert_eq!(
         store.paces.borrow()["maha"].last_failure,
-        Some(FailureNote { reason: "Transport".into(), at_ms: 0, chats: 1 }),
+        Some(FailureNote { reason: "Transport: browser_tab_claim: browser_chat_tool_error".into(), at_ms: 0, chats: 1 }),
         "the reason is stored in the account pace"
     );
 }
@@ -157,7 +157,7 @@ fn autopilot_cron_next_paused_sweep_warning_still_names_the_stored_reason() {
     let Outcome::Paused { until_ms, last_failure } = sweep_at(&store, &bridge, 30_000, "maha") else { panic!("the account is paused") };
     assert_eq!(
         pace::paused_warning("maha", until_ms, last_failure.as_ref()),
-        "autopilot account maha: paused until 1970-01-01T00:01:00+00:00 after read failures (last: Transport at 1970-01-01T00:00:00+00:00); no reads"
+        "autopilot account maha: paused until 1970-01-01T00:01:00+00:00 after read failures (last: Transport: browser_tab_claim: browser_chat_tool_error at 1970-01-01T00:00:00+00:00); no reads"
     );
 }
 
@@ -297,7 +297,7 @@ fn autopilot_cron_sweep_is_stamped_with_the_last_clock_read_of_the_tick() {
 #[test]
 fn autopilot_cron_reading_table() {
     let snapshot = ConversationSnapshot { messages: Vec::new(), omitted: None, contiguous_tail_start: None };
-    let cases: [(Result<Option<ConversationSnapshot>, PassiveError>, Reading); 8] = [
+    let cases: [(Result<Option<ConversationSnapshot>, PassiveError>, Reading); 9] = [
         (Ok(Some(snapshot)), Reading::Read),
         (Ok(None), Reading::Absent),
         (Err(PassiveError::RateLimited(None)), Reading::Pressure),
@@ -305,6 +305,7 @@ fn autopilot_cron_reading_table() {
         (Err(PassiveError::Transport), Reading::Unread),
         (Err(PassiveError::Duplicate), Reading::Neutral),
         (Err(PassiveError::AccountChanged), Reading::Failed),
+        (Err(PassiveError::NoData), Reading::Neutral),
         (Err(PassiveError::Duplicate), Reading::Neutral),
     ];
     for (result, expected) in cases {

@@ -2,14 +2,14 @@
 //! is left. Goals live in the topic file next to the letters but are read
 //! separately.
 
-use super::channel::{Channel, Goal, GoalState, Task, TodoState, standing};
+use super::channel::{Channel, Goal, GoalState, Task, TodoState, plan_hint, standing};
 #[cfg(unix)]
 use super::harness_lists::lists_json;
 use super::harness_lists::lists_text;
 use crate::domain::unfinished::Listing;
 #[cfg(unix)]
 use super::channel::{
-    Clock, Code, GoalLine, Outcome, TaskLine, Todo, decide_goal, decide_task, topic_for_workspace,
+    Clock, Code, GoalLine, Outcome, Size, TaskLine, Todo, decide_goal, decide_task, topic_for_workspace,
     validate_topic,
 };
 #[cfg(unix)]
@@ -18,6 +18,10 @@ use super::channel_store::ChannelStore;
 use super::mailbox::Context;
 #[cfg(unix)]
 use super::offers::missing_context;
+#[cfg(unix)]
+use super::worker_models::{self, WorkerModels};
+#[cfg(unix)]
+use super::hand_out;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -42,6 +46,9 @@ struct SetArgs {
     assignee: Option<String>,
     needs_owner: Option<bool>,
     due: Option<String>,
+    after: Option<Vec<String>>,
+    size: Option<Size>,
+    answer: Option<hand_out::Answer>,
 }
 
 #[cfg(unix)]
@@ -52,6 +59,7 @@ struct ListArgs {
     cwd: Option<String>,
     #[serde(default)]
     all: bool,
+    start: Option<usize>,
 }
 
 /// The named topic, else the one of the working folder.
@@ -78,12 +86,38 @@ fn goal_json(topic: &str, goal: &Goal) -> Value {
     value
 }
 
-fn task_json(topic: &str, task: &Task, now_ms: i64) -> Value {
+fn task_json(channel: &Channel, topic: &str, task: &Task, now_ms: i64) -> Value {
     let mut value = serde_json::to_value(task).expect("task serializes");
     value["topic"] = json!(topic);
     value["left"] = json!(left(&task.goal));
-    value["standing"] = json!(standing(task, now_ms));
+    value["standing"] = json!(standing(channel, task, now_ms));
     value
+}
+
+/// An open item with its size also says which models to give it to, where they
+/// can be started and in which folder.
+#[cfg(unix)]
+fn with_models(mut value: Value, models: &WorkerModels, topic: &str, task: &Task) -> Value {
+    if let Some(size) = task.size.filter(|_| task.goal.state.open()) {
+        let names = worker_models::for_item(models, topic, size);
+        value["route"] = json!(worker_models::route(models, &names));
+        value["models"] = json!(names);
+        value["folder"] = json!(models.projects.get(topic).and_then(|project| project.folder.as_deref()));
+    }
+    value
+}
+
+/// The answer of a started worker, as a change of its item. Only while the
+/// worker holds it: a repeated answer must not raise the size twice.
+#[cfg(unix)]
+fn answered(channel: &Channel, line: TaskLine, answer: Option<&hand_out::Answer>) -> TaskLine {
+    let mine = |task: &&Task| task.assignee.as_deref() == Some(line.goal.from.as_str());
+    let task = channel.tasks.get(&line.id.trim().to_lowercase()).filter(mine);
+    let Some(change) = task.zip(answer).map(|(task, answer)| hand_out::change(task, answer)) else {
+        return line;
+    };
+    let goal = GoalLine { state: Some(change.state), note: Some(change.note), ..line.goal };
+    TaskLine { size: change.size, assignee: change.assignee, goal, ..line }
 }
 
 /// Shared items: what waits for the owner, then what nobody works on, then the
@@ -131,7 +165,7 @@ pub fn all_tasks(store: &ChannelStore, now_ms: i64, closed_after_ms: i64) -> std
                 .filter(|task| {
                     task.goal.state.open() || changed_since(task.goal.at.as_deref(), closed_after_ms)
                 })
-                .map(|task| task_json(&topic, task, now_ms)),
+                .map(|task| task_json(&channel, &topic, task, now_ms)),
         );
     }
     Ok(json!({"tasks": tasks, "failed": failed}))
@@ -198,7 +232,8 @@ pub fn goals_text(topic: &str, link: &str, channel: &Channel, all: bool, harness
             let who = task.assignee.as_deref().unwrap_or("nobody");
             let waits = if task.needs_owner { ", waits for the owner" } else { "" };
             let due = task.due.as_ref().map_or(String::new(), |due| format!(", not before {}", due.replace('\n', " ")));
-            entry(&format!("{} ({who}{waits}{due})", task.id), &task.goal)
+            let after = if task.after.is_empty() { String::new() } else { format!(", after {}", task.after.join(", ")) };
+            entry(&format!("{} ({who}{waits}{due}{after})", task.id), &task.goal)
         })
         .collect();
     let tasks = if tasks.is_empty() {
@@ -263,6 +298,8 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
                     assignee: args.assignee,
                     needs_owner: args.needs_owner,
                     due: args.due,
+                    after: args.after,
+                    size: args.size,
                     goal: line,
                 };
                 let clock = Clock {
@@ -270,12 +307,13 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
                     at: &ctx.at,
                     new_id: &ctx.new_id,
                 };
-                let decided = store
+                let (task, plan, decided) = store
                     .transact(&path, |channel| {
-                        match decide_task(channel, &topic, line.clone(), &clock) {
+                        let line = answered(channel, line.clone(), args.answer.as_ref());
+                        match decide_task(channel, &topic, line, &clock) {
                             Ok(decision) => Outcome {
                                 line: decision.line.clone(),
-                                result: Ok(decision),
+                                result: Ok((task_json(channel, &topic, &decision.task, ctx.now_ms), plan_hint(channel, &decision.task), decision)),
                             },
                             Err(code) => Outcome {
                                 line: None,
@@ -285,15 +323,16 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
                     })
                     .map_err(io)??;
                 return Ok(json!({
-                    "task": task_json(&topic, &decided.task, ctx.now_ms),
-                    "hint": missing_context(&decided.task),
+                    "task": task,
+                    "hint": plan.or_else(|| missing_context(&decided.task).map(Into::into)),
                     "changed": decided.line.is_some(),
                     "heldBy": decided.held_by,
                     "asked": decided.asked,
+                    "released": decided.released,
                     "file": path,
                 }));
             }
-            if args.area.is_some() || args.assignee.is_some() || args.needs_owner.is_some() || args.due.is_some() {
+            if args.answer.is_some() || args.area.is_some() || args.assignee.is_some() || args.needs_owner.is_some() || args.due.is_some() || args.after.is_some() || args.size.is_some() {
                 return Err("id_required");
             }
             let (goal, changed) = store
@@ -313,6 +352,12 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
         "goal_list" => {
             let args: ListArgs = decode(args)?;
             let picked = pick_topic(args.topic.as_deref(), args.cwd.as_deref())?;
+            if let (Some(parallel), Some(topic)) = (args.start, &picked) {
+                let channel = store.read(&store.topic_path(topic).ok_or("invalid_topic")?).map_err(io)?;
+                let (models, _) = worker_models::file::read(store);
+                let start = hand_out::startable(&channel, topic, &models, parallel, ctx.now_ms, &ctx.new_id);
+                return Ok(json!({"start": start}));
+            }
             let harnesses = lists_json(&(ctx.harnesses)(), picked.as_deref());
             let topics = match picked {
                 Some(topic) => vec![topic],
@@ -322,13 +367,16 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
             let mut tasks = Vec::new();
             let mut areas = Vec::new();
             let mut closed = 0;
+            let (models, _) = worker_models::file::read(store);
             for topic in &topics {
                 let path = store.topic_path(topic).ok_or("invalid_topic")?;
                 let channel = store.read(&path).map_err(io)?;
                 let shown = shown(&channel, args.all);
                 let items = shown_tasks(&channel, args.all);
                 closed += channel.goals.len() - shown.len() + channel.tasks.len() - items.len();
-                tasks.extend(items.into_iter().map(|task| task_json(topic, task, ctx.now_ms)));
+                tasks.extend(items.into_iter().map(|task| {
+                    with_models(task_json(&channel, topic, task, ctx.now_ms), &models, topic, task)
+                }));
                 areas.extend(areas_json(topic, &channel));
                 goals.extend(shown.into_iter().map(|goal| goal_json(topic, goal)));
             }
@@ -381,6 +429,17 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_counts_only_from_the_worker_that_holds_the_item() {
+        let answer = hand_out::Answer { outcome: hand_out::Ended::NotDone, result: "why".into() };
+        for (assignee, raised) in [(r#","assignee":"w1""#, true), (r#","assignee":"w2""#, false), ("", false)] {
+            let channel = fold(&format!(r#"{{"type":"task","id":"a","from":"lead","text":"do","size":"S"{assignee}}}"#));
+            let line: TaskLine = serde_json::from_value(json!({"id":"a","from":"w1"})).unwrap();
+            let got = answered(&channel, line, Some(&answer));
+            assert_eq!((got.size, got.goal.state.is_some()), (raised.then_some(Size::M), raised), "{assignee}");
+        }
+    }
+
+    #[test]
     fn items_that_need_somebody_come_first() {
         let channel = fold(concat!(
             r#"{"type":"join","from":"dot","areas":["*"]}"#,
@@ -402,7 +461,7 @@ mod tests {
         assert_eq!(ids(false), ["pay", "old", "new", "work"]);
         assert_eq!(ids(true).last(), Some(&"shut"));
         assert_eq!(areas_json("t", &channel), [json!({"topic": "t", "member": "dot", "areas": ["*"]})]);
-        let item = task_json("t", &channel.tasks["pay"], 0);
+        let item = task_json(&channel, "t", &channel.tasks["pay"], 0);
         assert_eq!((&item["needsOwner"], &item["state"]), (&json!(true), &json!("open")));
         let page = goals_text("t", "L", &channel, false, &Listing::default());
         for part in ["pay (nobody, waits for the owner) [open]", "work (a) [active]", "Closed: 1."] {

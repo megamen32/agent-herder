@@ -80,7 +80,7 @@ async fn assert_mixed_capacity_progress(release_model_first: bool) {
     let app = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap()
         .with_host(WorkflowHost {
             identity: principal(), create: child.clone(), create_resolver: None,
-            deliver: child.clone(), mcp: None, callback: None, reader: turns.clone(),
+            deliver: child.clone(), mcp: RelayLink::off(RelayOffReason::NoPin), callback: None, reader: turns.clone(),
             instance_ref: "test-instance".into(),
             cwd: directory.path().to_string_lossy().into_owned(), reads: OnceLock::new(),
         }).with_native_exec(executor.clone());

@@ -14,11 +14,11 @@ pub const MAX_CORRECTIONS: usize = 20;
 pub const MAX_SAME_RESULTS: usize = 3;
 /// Done or blocked claims of the executor the leader returns before the run pauses and asks.
 pub const MAX_RETURNED_CLAIMS: usize = 5;
-/// Minutes the run waits for a tool that is down before the executor tries again, wait after wait: two hours in all.
+/// Minutes the run waits for a tool that is down or a check that runs before the executor tries again, wait after wait: two hours in all.
 /// Then the run pauses and asks.
 pub const OUTAGE_WAITS_MIN: [u64; 6] = [2, 5, 10, 20, 30, 60];
-/// What a run that waits for a tool says about itself.
-pub const OUTAGE: &str = "инструмент временно не отвечает, автопилот продолжит сам";
+/// What a run that waits for a tool or a check says about itself.
+pub const OUTAGE: &str = "ждёт инструмент или проверку, автопилот продолжит сам";
 /// The stop reason of a run the owner ended with a message in the session.
 pub const OWNER_STOP: &str = "остановлено владельцем";
 /// The stop reason of a run whose task goes on in a new chat.
@@ -153,7 +153,7 @@ fn correct(mut state: State, result_id: String, text: String, at: u64) -> (State
 /// Holds the run until the tool may be back. Nobody is told: the run goes on by itself.
 fn hold(state: State, result_id: String, text: String, at: u64) -> (State, Action) {
     let Some(minutes) = OUTAGE_WAITS_MIN.get(state.outage_waits) else {
-        return pause(state, format!("инструмент не отвечает после {} ожиданий подряд; последнее: {text}", OUTAGE_WAITS_MIN.len()), at);
+        return pause(state, format!("инструмент или проверка не готовы после {} ожиданий подряд; последнее: {text}", OUTAGE_WAITS_MIN.len()), at);
     };
     let (mut state, _) = pause(state, OUTAGE.into(), at);
     state.outage_waits += 1;

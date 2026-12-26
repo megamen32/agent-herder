@@ -39,7 +39,7 @@ pub enum Reading {
     Cooldown { retry_after_ms: u64 },
     /// A failure that is not pressure (account changed, wrong origin).
     Failed,
-    /// Not a read failure (a duplicate tab is skipped by the sweep itself).
+    /// Says nothing of the account: a duplicate tab the sweep skips, or a page that has not loaded its conversation.
     Neutral,
 }
 

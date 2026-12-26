@@ -1,5 +1,5 @@
 use super::{AhapError, State};
-use crate::domain::adapter::ReadError;
+use crate::{adapters::ahap_contract::may_retry, domain::adapter::ReadError};
 use serde_json::{Value, json};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,6 +30,9 @@ impl State {
         self.poison();
         let exited = matches!(self.child.try_wait(), Ok(Some(_)));
         self.timeout_reaped = exited && !matches!(method, "initialize" | "init");
+        // A read submits nothing, so a write that waited behind it may go to a new runner. After a write that ran out of
+        // time the outcome is unknown and only a read may start one.
+        self.write_restart_safe = exited && may_retry(method);
         crate::application::log_queue::line(format!(
             "ahap: rpc_timeout method={method} pid={} exited={exited} outcome=unknown",
             self.child.id()

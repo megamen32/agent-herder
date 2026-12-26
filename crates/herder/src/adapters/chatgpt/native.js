@@ -341,7 +341,7 @@ async function chatGptNative(operation, request) {
     const editor = editors.length === 1 ? editors[0] : null;
     const buttons = Array.from(document.querySelectorAll('button')).filter(visible);
     const stops = buttons.filter(b => b.getAttribute('data-testid') === 'stop-button' ||
-      /^(Stop generating|Stop response|Остановить генерацию|Остановить ответ|Остановить)$/i.test(b.getAttribute('aria-label') || ''));
+      /^(Stop|Stop generating|Stop response|Остановить генерацию|Остановить ответ|Остановить)$/i.test(b.getAttribute('aria-label') || ''));
     return {editor, busy: stops.length > 0, buttons, stops};
   };
   const nativeActivity = entry => {

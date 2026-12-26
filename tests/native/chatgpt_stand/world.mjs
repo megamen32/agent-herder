@@ -62,7 +62,7 @@ function conversation(id) {
 const inventory = () => ({ offset: 0, total: chats.size, items: [...chats].map(([id, rows]) => ({ id, title: "Fixture " + id.slice(0, 4), create_time: rows[0].time, update_time: rows.at(-1).time, async_status: 0 })).reverse() });
 
 // ---- the page (runs in Chrome)
-function pageMain(initial, sidebar, account, hydrate, newMarkup) {
+function pageMain(initial, sidebar, account, hydrate, newMarkup, rendered) {
   const form = document.querySelector("form"), main = document.querySelector("main");
   let box = document.querySelector("#prompt-textarea");
   const send = form.querySelector("[data-testid=send-button]"), stop = form.querySelector("[data-stop]");
@@ -80,8 +80,9 @@ function pageMain(initial, sidebar, account, hydrate, newMarkup) {
     if (!newMarkup) { el.dataset.messageAuthorRole = role; el.dataset.messageId = id; }
     else if (role === "user") el.dataset.messageId = id; else el.dataset.chatgptAssistantResponse = "";
     if (role === "user") {
+      // With `rendered-prompt` the bubble shows the prompt as markup: a word in angle brackets is taken for a tag and is gone.
       // Like the site: a long prompt is folded under a button, whose label is part of the bubble's text.
-      const bubble = document.createElement("div"); bubble.dataset.userMessageBubble = ""; bubble.style.whiteSpace = "pre-wrap"; bubble.append(text);
+      const bubble = document.createElement("div"); bubble.dataset.userMessageBubble = ""; bubble.style.whiteSpace = "pre-wrap"; bubble.append(rendered ? text.replace(/<[^<>]+>/g, "") : text);
       if (text.length > 300) { const more = document.createElement("button"); more.type = "button"; more.style.display = "block"; more.textContent = "Показать ещё"; bubble.append(more); }
       el.append(bubble);
     } else {
@@ -96,10 +97,17 @@ function pageMain(initial, sidebar, account, hydrate, newMarkup) {
   // Like the site's editor: one paragraph per line.
   document.execCommand("defaultParagraphSeparator", false, "p");
   const blank = () => { box.innerHTML = "<p><br></p>"; }; blank();
-  const typed = () => [...box.childNodes].map(n => n.textContent).join("\n").trim();
+  // The site sends what was typed as markdown: marks are escaped and an address is written twice. Only a text it took as
+  // pasted literally (its own `span[data-prompt-literal-paste]`) is sent as it is. Measured on pro100 25.12.
+  let taken = "";
+  const literal = "span[data-prompt-literal-paste]";
+  const markdown = t => t.replace(/[\\*_`#<|~](?!\w)|[*_`#<|~]{2,}|^([-#]|\d+\.)(?= )|`|<|\|/gm, m => [...m].map(c => "\\" + c).join(""))
+    .replace(/https?:\/\/[^\s\\]+/g, u => `[${u}](${u})`);
+  const typed = () => box.querySelector(literal) ? taken.trim() : markdown([...box.childNodes].map(n => n.textContent).join("\n").trim());
   const controls = () => { send.disabled = !box.innerText.trim(); };
   // The site's editor redraws whatever the browser inserted as its own paragraphs.
   const normalize = () => {
+    if (box.querySelector(literal)) return;
     const nodes = [...box.childNodes]; const plain = n => n.tagName === "P" && [...n.childNodes].every(c => c.nodeType === 3 || c.tagName === "BR" && n.childNodes.length === 1);
     if (nodes.length && nodes.every(plain)) return;
     const lines = [[]]; const walk = n => { if (n.nodeType === 3) lines.at(-1).push(n.data); else if (n.tagName === "BR") lines.push([]); else { const block = n.tagName !== "SPAN"; if (block && lines.at(-1).length) lines.push([]); [...n.childNodes].forEach(walk); } };
@@ -107,7 +115,24 @@ function pageMain(initial, sidebar, account, hydrate, newMarkup) {
     box.replaceChildren(...lines.map(l => { const p = document.createElement("p"); const t = l.join(""); t ? p.append(t) : p.append(document.createElement("br")); return p; }));
     const sel = getSelection(); sel.selectAllChildren(box.lastChild); sel.collapseToEnd();
   };
-  const wire = el => { el.addEventListener("input", normalize, { capture: true }); el.oninput = controls; };
+  // What is pasted the site takes itself, as literal text in one paragraph, its lines divided by breaks and with no input
+  // event; a paste of 5,000 characters or more it turns into a file. Measured on pro100 25.12.
+  const literally = (...parts) => { const span = document.createElement("span"); span.setAttribute("data-prompt-literal-paste", ""); span.append(...parts); return span; };
+  // An address gets the site's own link around it, with an icon in front that is not text. DOM of maha, 26.12.
+  const linked = url => {
+    const link = document.createElement("span"), inner = document.createElement("span"), icon = document.createElement("span");
+    link.setAttribute("text-link-href", url); link.setAttribute("data-rich-text-generated-autolink", "");
+    icon.className = "ProseMirror-widget"; icon.setAttribute("data-inline-url-icon", ""); icon.setAttribute("aria-hidden", "true"); icon.contentEditable = "false"; icon.append(document.createElement("span"));
+    inner.append(literally(icon, url)); link.append(inner); return link;
+  };
+  const pasted = event => {
+    event.preventDefault(); const text = event.clipboardData.getData("text/plain"); if (text.length >= 5000) return;
+    const p = document.createElement("p"); const whole = (box.querySelector(literal) ? taken : "") + text; taken = whole;
+    whole.split("\n").forEach((line, i) => { if (i) p.append(document.createElement("br")); for (const part of line.split(/(https?:\/\/\S+)/)) if (part) p.append(/^https?:/.test(part) ? linked(part) : literally(part)); });
+    if (whole.endsWith("\n")) { const last = document.createElement("br"); last.className = "ProseMirror-trailingBreak"; p.append(last); }
+    box.replaceChildren(p); const sel = getSelection(); sel.selectAllChildren(p); sel.collapseToEnd(); controls();
+  };
+  const wire = el => { el.addEventListener("input", normalize, { capture: true }); el.addEventListener("paste", pasted); el.oninput = controls; };
   wire(box); controls();
   // The model picker is part of the page. With the flag `hydrate` (ms) the page is still loading from the first thing the
   // runner asks it (`window.__hydrate()`, called by the bridge): until then the page draws its message box again at the first
@@ -142,11 +167,11 @@ function pageMain(initial, sidebar, account, hydrate, newMarkup) {
   };
 }
 function render(id) {
-  const args = JSON.stringify([id && chats.has(id) ? conversation(id) : null, inventory(), account, flag("hydrate") ? Number(readFileSync(join(dir, "hydrate"), "utf8")) || 3000 : 0, flag("new-markup")]).replaceAll("<", "\\u003c");
+  const args = JSON.stringify([id && chats.has(id) ? conversation(id) : null, inventory(), account, flag("hydrate") ? Number(readFileSync(join(dir, "hydrate"), "utf8")) || 3000 : 0, flag("new-markup"), flag("rendered-prompt")]).replaceAll("<", "\\u003c");
   return `<!doctype html><html data-theme-account-id="${account}" data-theme-user-id="${user}"><meta charset="utf-8"><title>Fixture</title><main></main>
   <form><div id="prompt-textarea" contenteditable="true" role="textbox" data-composer-markdown style="min-height:20px;white-space:pre-wrap"></div>
   <input id="upload-files" type="file" multiple hidden><button id="composer-submit-button" data-testid="send-button" aria-label="Send message" type="submit">Send</button>
-  <button type="button" data-stop data-testid="stop-button" aria-label="Stop generating" hidden>Stop</button></form><script>(${pageMain})(...${args})</script></html>`;
+  <button type="button" data-stop data-composer-primary-action="" aria-label="Stop" hidden>Stop</button></form><script>(${pageMain})(...${args})</script></html>`;
 }
 const requests = {};
 // A reply Chrome refuses (it repeats a dropped connection by itself).
@@ -173,7 +198,7 @@ async function serve(q, s) {
     const id = body.conversation_id ?? randomUUID(); sends++;
     if (!chats.has(id)) chats.set(id, []);
     const answer = { id: randomUUID(), text: reply(text) };
-    log("send", { chat: id, message: m.id, answer: answer.id, text: text.slice(0, 90), reply: answer.text.slice(0, 90) });
+    log("send", { chat: id, message: m.id, answer: answer.id, text: text.slice(0, 600), reply: answer.text.slice(0, 90) });
     chats.get(id).push({ id: m.id, role: "user", text, time: Date.now() / 1000 });
     if (flag("lost-reply")) {
       chats.get(id).push({ id: answer.id, role: "assistant", text: answer.text, time: Date.now() / 1000 });
@@ -268,6 +293,8 @@ function claim(t, a, client) {
   return ok({ lease: { leaseId: t.lease.leaseId, owner: t.lease.owner, tabId: t.id, fence: t.fence }, sessionId: "s-" + client, tab: row(t) });
 }
 async function call(name, a, client) {
+  // `slow-offline` (seconds): a loaded machine, where even the refusal of the browser takes its time.
+  if (flag("slow-offline")) { log("slow-call", { name }); await new Promise(r => setTimeout(r, Number(readFileSync(join(dir, "slow-offline"), "utf8")) * 1000)); return bad("BROWSER_OFFLINE", "The requested browser is not connected.", { browserId: BROWSER_ID }); }
   if (flag("offline")) return bad("BROWSER_OFFLINE", "The requested browser is not connected.", { browserId: BROWSER_ID });
   if (a.browserId !== undefined && a.browserId !== BROWSER_ID) return bad("BROWSER_OFFLINE", "The requested browser is not connected.", { browserId: a.browserId });
   if (name === "browser_status") return ok({ browsers: [{ browserId: BROWSER_ID, connected: true, userScripts: "available" }] });

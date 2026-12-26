@@ -238,6 +238,25 @@ async fn exported_cpu_budget_stops_spinning_workflow() {
 }
 
 #[tokio::test]
+async fn exported_cpu_budget_survives_prior_global_this_assignment() {
+    let directory = tempfile::tempdir().unwrap();
+    let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+    // The global assignment must not hide a later exported limits declaration.
+    // A finite CPU loop keeps the negative case bounded even without a budget.
+    let source = r#"globalThis.Math = Math;
+        export const limits = { cpuMs: 30 };
+        export default async function main() {
+            let sum = 0;
+            for (let i = 0; i < 30000000; i++) sum += i;
+            return sum;
+        }"#;
+    let job = application.start_run("exported-budget-global-this".into(), source.into(), Value::Null).unwrap();
+    let done = terminal(&application, &job.id).await;
+    assert_eq!(done.state, JobState::Failed, "{done:?}");
+    assert!(done.error.unwrap().starts_with("cpu_budget_exceeded:"));
+}
+
+#[tokio::test]
 async fn exported_cpu_budget_interrupts_top_level_loop() {
     let directory = tempfile::tempdir().unwrap();
     let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();

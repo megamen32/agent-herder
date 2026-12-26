@@ -54,14 +54,14 @@ the workflow checks the same create with the same key every thirty seconds.
 A relay deadline (`gptadmin_deadline`, or `owner_read_timeout`) does not fail the run: the create may
 already be admitted, so the workflow logs a warning and retries the same keyed create until the create
 deadline. Unsettled retries back off: 30s, 60s, 120s, 240s, then 300s, each wait clipped to the deadline
-(`createRetryDelay` in the recipe, `create_retry_delay` in `decide.rs`). The backoff counts consecutive
+(`create_retry_delay` in `decide.rs`). The backoff counts consecutive
 unsettled replies; a queued reply keeps the thirty-second step. `human_request_create` is retried the same way.
 An admitted create that is still starting (`gptadmin_create_pending`, `retry: safe_same_key`) is retried
 the same way, and so is a create that certainly sent nothing (`gptadmin_create_not_sent`, `effect: none`). An unknown outcome (`gptadmin_outcome_unknown`, `retry: forbidden`) is never repeated: the
 workflow escalates at once through the keyed human request, asking a person to confirm manually whether the
 new chat exists. The relay keeps these structured codes in its error text (`unwrap` in `fleet/relay/helpers.rs`).
 Callback status reads that fail back off with the same schedule until the callback deadline.
-The classification is `classifyRelayError` in the recipe and `classify_relay_error` in `decide.rs`.
+`classify_relay_error` in `decide.rs` classifies both create and escalation errors.
 If still pending fifteen minutes after reset (or the first pending response
 when reset is unknown), it requests human review without assuming a child exists.
 If the relay is unavailable at that point, the escalation is first written to
@@ -89,10 +89,14 @@ run reference, leaving STOP in place.
 
 The retry, deadline and escalation rules are pure data-in, decision-out functions
 in `crates/herder/src/application/claude_web_parent/limit_handoff/decide.rs`,
-with table-driven tests. The workflow guest cannot call native code, so the recipe
-carries the same rules in its helpers. `e2e_tests.rs` drives the recipe from the event
-through a fake relay: create, reset, callback ack, and the relay-down paths with recovery
-by key. Keep the two in step when changing a rule.
+with table-driven tests. The recipe calls `await decide(name, args)` with JSON data.
+The engine accepts only `limit.model`, `limit.carry`, `limit.create`, `limit.reset`,
+`limit.callback` and `limit.escalation`. The guest supplies clock readings and relay
+observations. Decisions have no I/O or runtime registration. Replay uses the saved
+answer or error even if a rule changes. `e2e_tests.rs` drives the recipe through a fake relay.
+
+Save the updated recipe for new runs. Resume older runs with their saved source:
+the old helpers still work there and the original journal positions stay unchanged.
 
 For an unknown external effect inspect the original run and task receipt.
 After independently verifying success, pass `reconciliation` in `workflow_resume`

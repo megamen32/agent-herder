@@ -1,0 +1,218 @@
+//! Which models get an item of each size: one list for all projects, and what
+//! a project changes in it. People edit it while herder runs, so it is read
+//! again on every use. The names are for whoever hands out the work; nothing
+//! here refuses an item.
+
+use super::channel::{Size, topic_for_workspace};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+type Lists = BTreeMap<Size, Vec<String>>;
+
+/// The first model of a list is asked first.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerModels {
+    #[serde(default)]
+    pub sizes: Lists,
+    #[serde(default)]
+    pub projects: BTreeMap<String, Project>,
+    /// Where each name of the lists runs. A name without a place is only
+    /// advice: herder cannot start it.
+    #[serde(default)]
+    pub places: BTreeMap<String, Place>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Place {
+    pub instance: String,
+    /// A model id of that instance; without it the instance picks its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Project {
+    /// Lists that replace the common ones.
+    #[serde(default)]
+    pub sizes: Lists,
+    /// Parts of model names this project does not use, e.g. `GPT`.
+    #[serde(default)]
+    pub without: Vec<String>,
+    /// The folder its workers start in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+}
+
+impl Default for WorkerModels {
+    /// The owner's lists of 25.12.2026: those without limits first, the
+    /// scarce GLM last.
+    fn default() -> Self {
+        let list = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        let sizes = [
+            (Size::S, list(&["ChatGPT Dot", "ChatGPT Instant", "MiniMax M3.1 Flash", "Claude Haiku", "GLM 5.3 Flash"])),
+            (Size::M, list(&["ChatGPT Dot", "ChatGPT Instant", "GPT Terra", "GLM 5.4"])),
+            (Size::L, list(&["MiniMax M4", "Claude Sonnet", "GPT Astra"])),
+        ];
+        Self { sizes: sizes.into(), projects: BTreeMap::new(), places: BTreeMap::new() }
+    }
+}
+
+fn one_line(name: &str) -> String {
+    name.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn filled(text: Option<String>) -> Option<String> {
+    text.map(|text| text.trim().to_owned()).filter(|text| !text.is_empty())
+}
+
+fn names(list: Vec<String>) -> Vec<String> {
+    let mut kept: Vec<String> = Vec::new();
+    for name in list {
+        let name = one_line(&name);
+        if !name.is_empty() && !kept.contains(&name) {
+            kept.push(name);
+        }
+    }
+    kept
+}
+
+fn lists(lists: Lists) -> Lists {
+    let kept = lists.into_iter().map(|(size, list)| (size, names(list)));
+    kept.filter(|(_, list)| !list.is_empty()).collect()
+}
+
+/// The setting as it is kept: no blanks, no project that changes nothing, and
+/// a project under the name of its topic. An empty list means the usual one.
+pub fn tidy(models: WorkerModels) -> WorkerModels {
+    let mut sizes = WorkerModels::default().sizes;
+    sizes.extend(lists(models.sizes));
+    let projects = models.projects.into_iter().filter_map(|(name, project)| {
+        let project = Project { sizes: lists(project.sizes), without: names(project.without), folder: filled(project.folder) };
+        (project != Project::default()).then_some((topic_for_workspace(&name)?, project))
+    });
+    let places = models.places.into_iter().filter_map(|(name, place)| {
+        let place = Place { instance: filled(Some(place.instance))?, model: filled(place.model) };
+        Some((one_line(&name), place)).filter(|(name, _)| !name.is_empty())
+    });
+    WorkerModels { sizes, projects: projects.collect(), places: places.collect() }
+}
+
+/// Where herder can start an item given to these models, in their order.
+pub fn route<'a>(models: &'a WorkerModels, names: &[String]) -> Vec<&'a Place> {
+    names.iter().filter_map(|name| models.places.get(name)).collect()
+}
+
+/// Who may do an item of this size in the project, the first choice first.
+pub fn for_item(models: &WorkerModels, topic: &str, size: Size) -> Vec<String> {
+    let project = models.projects.get(topic);
+    let own = project.and_then(|project| project.sizes.get(&size));
+    let list = own.or_else(|| models.sizes.get(&size)).cloned().unwrap_or_default();
+    let without = project.map_or(&[][..], |project| &project.without);
+    let banned = |name: &String| {
+        let name = name.to_lowercase();
+        without.iter().any(|part| name.contains(&part.to_lowercase()))
+    };
+    list.into_iter().filter(|name| !banned(name)).collect()
+}
+
+#[cfg(unix)]
+pub mod file {
+    use super::{WorkerModels, tidy};
+    use crate::application::coordination::channel_store::ChannelStore;
+    use std::{
+        fs::{self, DirBuilder, OpenOptions},
+        io::{self, Write},
+        os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+        path::PathBuf,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    fn path(store: &ChannelStore) -> PathBuf {
+        store.root().join("worker-models.json")
+    }
+
+    /// The setting, and what is wrong with the file when the usual lists had
+    /// to stand in for it.
+    pub fn read(store: &ChannelStore) -> (WorkerModels, Option<String>) {
+        let parsed = match fs::read(path(store)) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Default::default(),
+            Err(error) => Err(error.to_string()),
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| error.to_string()),
+        };
+        match parsed {
+            Ok(models) => (tidy(models), None),
+            Err(error) => (WorkerModels::default(), Some(error)),
+        }
+    }
+
+    pub fn write(store: &ChannelStore, models: WorkerModels) -> io::Result<WorkerModels> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let models = tidy(models);
+        DirBuilder::new().recursive(true).mode(0o700).create(store.root())?;
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let fresh = store.root().join(format!(".worker-models-{}-{n}.tmp", std::process::id()));
+        let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&fresh)?;
+        let text = serde_json::to_string_pretty(&models).map_err(io::Error::other)?;
+        let done = writeln!(file, "{text}").and_then(|()| fs::rename(&fresh, path(store)));
+        if done.is_err() {
+            let _ = fs::remove_file(&fresh);
+        }
+        done.map(|()| models)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn models(value: Value) -> WorkerModels {
+        tidy(serde_json::from_value(value).unwrap())
+    }
+
+    #[test]
+    fn a_project_changes_only_what_it_names() {
+        let set = models(json!({
+            "sizes": {"S": ["Dot", "GPT Mini"], "L": ["GPT Astra", "Claude Sonnet"]},
+            "projects": {
+                "no-gpt": {"without": ["gpt"]},
+                "/home/x/Own": {"sizes": {"S": ["GLM"]}},
+            }
+        }));
+        for (topic, size, expected) in [
+            ("other", Size::S, &["Dot", "GPT Mini"][..]),
+            ("no-gpt", Size::S, &["Dot"]),
+            ("no-gpt", Size::L, &["Claude Sonnet"]),
+            ("no-gpt", Size::M, &["GLM 5.4"]),
+            ("own", Size::S, &["GLM"]),
+            ("own", Size::L, &["GPT Astra", "Claude Sonnet"]),
+        ] {
+            assert_eq!(for_item(&set, topic, size), expected, "{topic} {size:?}");
+        }
+    }
+
+    #[test]
+    fn a_route_keeps_the_order_and_leaves_out_names_without_a_place() {
+        let set = models(json!({
+            "sizes": {"S": ["Dot", "Advice only", "GLM"]},
+            "projects": {"p": {"folder": " /srv/p "}, "q": {"folder": " "}},
+            "places": {" GLM ": {"instance": "oc", "model": "zai/glm"}, "Dot": {"instance": "pro100", "model": ""}, "X": {"instance": ""}}
+        }));
+        let route = route(&set, &for_item(&set, "p", Size::S));
+        assert_eq!(json!(route), json!([{"instance": "pro100"}, {"instance": "oc", "model": "zai/glm"}]));
+        assert_eq!(set.projects["p"].folder.as_deref(), Some("/srv/p"));
+        assert!(!set.projects.contains_key("q") && !set.places.contains_key("X"));
+    }
+
+    #[test]
+    fn blanks_mean_the_usual_lists() {
+        assert_eq!(models(json!({})), WorkerModels::default());
+        let set = models(json!({"sizes": {"S": [" "], "M": [" a  b ", "a b"]}, "projects": {"p": {"without": [""]}}}));
+        assert_eq!(set.sizes[&Size::S], WorkerModels::default().sizes[&Size::S]);
+        assert_eq!(set.sizes[&Size::M], ["a b"]);
+        assert!(set.projects.is_empty());
+    }
+}

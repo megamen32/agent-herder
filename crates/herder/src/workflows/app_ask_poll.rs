@@ -131,6 +131,21 @@ impl WorkflowApplication {
         })
     }
 
+    /// Remember once when a sent ask was first seen past its wall clock limit.
+    pub(super) fn note_expiry(&self, id: &str, key: &str, dispatch: &Value) {
+        if dispatch["dispatched"] != true || dispatch["terminal_turn"] == true || dispatch["expiry_seen_at"].is_u64() {
+            return;
+        }
+        let _ = self.jobs.update(id, |job| {
+            if let Some(dispatch) = job.result.as_mut().and_then(|result| result["dispatch"].get_mut(key))
+                && dispatch.is_object()
+                && !dispatch["expiry_seen_at"].is_u64()
+            {
+                dispatch["expiry_seen_at"] = json!(unix_ms());
+            }
+        });
+    }
+
     pub(super) fn stop_expired_ask(
         &self,
         id: &str,
@@ -171,6 +186,10 @@ impl WorkflowApplication {
         let request_key = dispatch["delivery_key"]
             .as_str()
             .map_or_else(|| format!("{id}:{}", call.key), str::to_owned);
+        // Name the delivery: a late stop must not reach a newer turn of the same chat.
+        let expected_delivery_key = dispatch["idle_delivery_key"]
+            .as_str()
+            .map_or_else(|| request_key.clone(), str::to_owned);
         let key = format!("stop:{id}:{}", call.key);
         if !self.claim_ask_task(&key, id) {
             return;
@@ -180,7 +199,7 @@ impl WorkflowApplication {
         let request = catalog::Request::Stop(catalog::Stop::Stop {
             session_ref: session_ref.into(),
             request_key,
-            expected_delivery_key: None,
+            expected_delivery_key: Some(expected_delivery_key),
         });
         let (id, source, journal, call, expected) = (
             id.to_owned(),

@@ -141,16 +141,27 @@ pub fn delivery(
     Some((args, given))
 }
 
+/// What an address is needed for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Use {
+    /// `deliver_message` takes the address of a claude.ai session as it is.
+    Deliver,
+    /// Reading tools know every session by herder's reference alone.
+    Read,
+}
+
 /// A session named by its own harness or by the instance that serves it, as
-/// `name:native id`; `None` when the address is already a herder reference.
+/// `name:native id`; `None` when the address serves its use as it is.
 /// `names` are the harnesses and instances served here.
 pub fn native_address<'a>(
     session: &'a str,
+    needed: Use,
     mut names: impl Iterator<Item = &'a str>,
 ) -> Option<(&'a str, &'a str)> {
     let (name, native) = session.split_once(':')?;
     let cloud = crate::application::claude_web_parent::cloud_wait_session(session).is_some();
-    (!cloud && !native.is_empty() && names.any(|known| known == name))
+    let ready = cloud && needed == Use::Deliver;
+    (!ready && !native.is_empty() && names.any(|known| known == name))
         .then_some((name, native))
 }
 
@@ -210,7 +221,7 @@ mod tests {
     fn the_longest_waiting_letter_goes_first_and_busy_sessions_wait() {
         let due = |topic: &str, session: &str, at: &str| {
             let letter = Post { at: Some(at.into()), ..Post::default() };
-            let wake = Wake { member: "m".into(), session: session.into(), up_to: 1, letters: vec![letter], lapsed: vec![], roles: vec![] };
+            let wake = Wake { member: "m".into(), session: session.into(), up_to: 1, letters: vec![letter], lapsed: vec![], roles: vec![], waits_since: None, asks: vec![] };
             TopicWake { topic: topic.into(), wake }
         };
         let all = vec![due("a", "1", "T3"), due("b", "1", "T1"), due("c", "2", "T0"), due("later", "3", "T0")];
@@ -221,12 +232,15 @@ mod tests {
 
     #[test]
     fn only_a_served_name_makes_a_native_address() {
-        let native = |session| native_address(session, ["codex", "claude-web"].into_iter());
+        let native = |session| native_address(session, Use::Deliver, ["codex", "claude-web"].into_iter());
         assert_eq!(native("codex:01a2"), Some(("codex", "01a2")));
         assert_eq!(native("claude-web:chan_1"), Some(("claude-web", "chan_1")));
         for other in ["session:abc", "opencode:ses_1", "claude-web:session_1", "codex:", "plain"] {
             assert_eq!(native(other), None, "{other}");
         }
+        let read = |session| native_address(session, Use::Read, ["claude-web"].into_iter());
+        assert_eq!(read("claude-web:session_1"), Some(("claude-web", "session_1")));
+        assert_eq!(read("session:abc"), None);
     }
 
     #[test]
@@ -247,7 +261,7 @@ mod tests {
     fn the_key_depends_only_on_the_letters() {
         let due = TopicWake {
             topic: "k3s".into(),
-            wake: Wake { member: "b".into(), session: "s".into(), up_to: 4, letters: vec![], lapsed: vec![], roles: vec![] },
+            wake: Wake { member: "b".into(), session: "s".into(), up_to: 4, letters: vec![], lapsed: vec![], roles: vec![], waits_since: None, asks: vec![] },
         };
         let mut other = due.clone();
         assert_eq!(request_key(&due, 0), request_key(&other, 0));

@@ -140,3 +140,21 @@ fn a_retry_waits_for_its_time() {
     assert!(!may_try(pending, 9));
     assert!(may_try(pending, 10));
 }
+
+#[test]
+fn only_letters_nobody_waits_for_can_wait() {
+    let since = |lines: &[&str]| due_wakes(&fold(&lines.join("\n")), 0)[0].waits_since;
+    let letter = |tag: &str, at: &str| {
+        format!(r#"{{"from":"a","text":"x","to":["b"],"tag":"{tag}","at":"1970-01-01T00:00:0{at}Z"}}"#)
+    };
+    for (tag, waits) in [("report", true), ("plan", true), ("log", true), ("question", false), ("important", false), ("", false)] {
+        assert_eq!(since(&[JOIN, &letter(tag, "2")]).is_some(), waits, "{tag}");
+    }
+    assert_eq!(since(&[JOIN, &letter("plan", "3"), &letter("report", "2")]), Some(2000), "the oldest counts");
+    assert_eq!(since(&[JOIN, &letter("report", "2"), &letter("question", "3")]), None, "all go with the question");
+    assert_eq!(since(&[JOIN, &letter("report", "2").replace("at", "when")]), None, "of unknown age");
+    let asked = |tag: &str| format!(r#"{{"from":"b","text":"?","to":["a"],"tag":"{tag}"}}"#);
+    let answer = letter("report", "2").replace("\"text\"", "\"replyTo\":1,\"text\"");
+    assert_eq!(since(&[JOIN, &asked("question"), &answer]), None, "b waits for the answer");
+    assert_eq!(since(&[JOIN, &asked("report"), &answer]), Some(2000));
+}

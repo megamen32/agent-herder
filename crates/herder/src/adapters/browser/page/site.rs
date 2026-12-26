@@ -78,6 +78,20 @@ impl PageConnection {
         if text.is_empty() {
             return Ok(());
         }
+        let typed = self
+            .command(
+                "Runtime.evaluate",
+                json!({
+                    "expression": literal::paste(&ticket, text),
+                    "returnByValue": true,
+                    "userGesture": false,
+                }),
+            )
+            .await?;
+        if typed.as_bool() == Some(true) {
+            return Ok(());
+        }
+        // An editor that takes no paste (a plain text box) is typed into as before.
         self.command("Input.insertText", json!({"text": text}))
             .await
             .map(|_| ())

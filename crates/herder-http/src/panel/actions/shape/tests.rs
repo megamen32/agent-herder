@@ -152,13 +152,6 @@ fn parse_respond_maps_decisions_and_refuses_remember() {
 }
 
 #[test]
-fn respond_args_key_is_stable_per_request_and_decision() {
-    assert_eq!(respond_args("p1", "allow"), respond_args("p1", "allow"));
-    assert_ne!(respond_args("p1", "allow"), respond_args("p1", "deny"));
-    assert_eq!(respond_args("p1", "allow")["request_key"], "permission:p1:allow");
-}
-
-#[test]
 fn write_failure_separates_not_attempted_from_unknown() {
     let cases = [
         (StatusCode::NOT_IMPLEMENTED, json!({}), StatusCode::SERVICE_UNAVAILABLE, "not_attempted"),
@@ -204,20 +197,39 @@ fn parse_queue_resume_requires_safe_revision() {
 
 #[test]
 fn queue_resume_answer_maps_owner_status() {
+    let request = QueueResume { host_id: "h".into(), input_id: "i1".into(), expected_revision: 7 };
+    let target = queue_get_args("h", "s");
+    let native = json!({"autoDrain":true,"baseRevision":8,"pendingCount":0,"loaded":true,"capability":"setAutoDrain","nativeState":"completedSuccess","oldestQueueItemId":null});
     let cases = [
-        (json!({"state": "unknown"}), "unknown"),
-        (json!({"status": "accepted", "state": {}}), "accepted"),
-        (json!({"status": "stale-no-write"}), "not_attempted"),
-        (json!({"status": "not-submitted"}), "not_attempted"),
-        (json!({"status": "other"}), "unknown"),
+        (json!({"state":"unknown"}), "unknown"),
+        (json!({"state":"queued","outcome":"accepted","nativeState":native}), "accepted"),
+        (json!({"state":"not_attempted","outcome":"stale-no-write","nonRetryable":false}), "not_attempted"),
+        (json!({"state":"not_attempted","outcome":"stale-no-write"}), "unknown"),
+        (json!({"state":"not_attempted","outcome":"not-submitted","nonRetryable":false}), "not_attempted"),
+        (json!({"state":"not_attempted","outcome":"not-submitted","nonRetryable":"true"}), "unknown"),
+        (json!({"state":"not_attempted","nonRetryable":false}), "not_attempted"),
+        (json!({"status":"accepted","state":native}), "accepted"),
+        (json!({"status":"accepted","state":{}}), "unknown"),
+        (json!({"status":"stale-no-write"}), "unknown"),
+        (json!({"status":"stale-no-write","ok":false}), "not_attempted"),
+        (json!({"status":"not-submitted","ok":true}), "unknown"),
+        (json!({"status":"not-submitted","outcome":{},"ok":false}), "unknown"),
+        (json!({"status":"accepted","outcome":"not-submitted","state":native,"ok":false}), "unknown"),
+        (json!({"status":"other"}), "unknown"),
         (json!({}), "unknown"),
     ];
-    for (core, state) in cases {
-        let (status, answer) = queue_resume_answer(&core, "i1");
+    for (mut core, state) in cases {
+        core["target"] = target.clone(); core["inputId"] = json!("i1");
+        let (status, answer) = queue_resume_answer(&core, &request, "s");
         assert_eq!(status, StatusCode::OK);
         assert_eq!(answer["state"], state, "{core}");
         assert_eq!(answer["inputId"], "i1");
+        assert_eq!(answer["target"], target);
+        assert!(answer.get("job").is_none());
     }
+    let (_, no_identity) = queue_resume_answer(&json!({"state":"queued","outcome":"accepted","nativeState":native}), &request, "s");
+    assert_eq!(no_identity["state"],"unknown");
+    assert!(no_identity.get("nativeState").is_none());
 }
 
 #[test]

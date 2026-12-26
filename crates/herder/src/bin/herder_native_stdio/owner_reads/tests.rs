@@ -238,6 +238,8 @@ use super::*;
 mod index_budget_tests;
 #[path = "tests/observation_tests.rs"]
 mod observation_tests;
+#[path = "tests/permission_state_tests.rs"]
+mod permission_state_tests;
 #[path = "tests/authorization_tests.rs"]
 mod authorization_tests;
 #[path = "tests/search_tests.rs"]

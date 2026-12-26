@@ -196,6 +196,10 @@ impl JobRegistry {
         }
         let before = job.clone();
         change(job);
+        // A tick may confirm the same facts for hours; the store is written whole.
+        if *job == before {
+            return Ok(Some(before));
+        }
         job.updated_at_ms = now_ms();
         let result = job.clone();
         let archived = self.publish(&store)?;

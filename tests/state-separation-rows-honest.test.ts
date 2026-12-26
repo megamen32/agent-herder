@@ -240,3 +240,24 @@ describe("the mark of the reading does not lie", () => {
     expect(source).toContain("setReadAt(new Date())");
   });
 });
+
+describe("named HumanStop evidence",()=>{
+  it("encodes explicit host, harness and session without a global fallback",async()=>{
+    const {namedStopPath}=await import("../src/web-ui/state-separation-rows.js");
+    const target={hostId:"h/1",harness:"codex",sessionId:"x:y&z"};
+    const url=new URL(namedStopPath(target)!,"https://fixture.test");
+    expect(url.pathname).toBe("/api/state-separation");
+    expect(Object.fromEntries(url.searchParams)).toEqual(target);
+    expect(namedStopPath({...target,hostId:""})).toBeUndefined();
+    expect(namedStopPath({...target,sessionId:" bad"})).toBeUndefined();
+  });
+  it("requires a unique exact typed consistent dimension, never infers inactive",async()=>{
+    const {decodeNamedStop}=await import("../src/web-ui/state-separation-rows.js");
+    const active={key:"session_stop",known:true,state:"active",active:true,source:"session_context (human_stop.held)",facts:{held:true}};
+    const inactive={...active,state:"inactive",active:false,facts:{held:false}};
+    for(const [dimensions,expected] of [[ [active],"held"],[[inactive],"clear"],[[{...inactive,known:false}],"unknown"],[[{...inactive,facts:{held:"false"}}],"unknown"],[[{...active,state:"inactive"}],"unknown"],[[{...inactive,source:"other"}],"unknown"],[[active,inactive],"unknown"],[[],"unknown"]]){
+      expect(decodeNamedStop({ok:true,dimensions})).toBe(expected);
+    }
+    expect(decodeNamedStop({ok:false,dimensions:[inactive]})).toBe("unknown");
+  });
+});

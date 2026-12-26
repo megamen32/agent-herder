@@ -47,8 +47,9 @@ pub(super) async fn control(
                 .transpose()?
                 .unwrap_or(100) as usize;
             let start = messages.len().saturating_sub(limit);
+            let shown: Vec<_> = messages[start..].iter().map(history::displayed).collect();
             Ok(Json(
-                json!({"session":session,"messages":messages[start..],"history":{"complete":start==0 && value["page"]["complete"]==true,"nextCursor":value["page"]["next_cursor"]}}),
+                json!({"session":session,"messages":shown,"history":{"complete":start==0 && value["page"]["complete"]==true,"nextCursor":value["page"]["next_cursor"]}}),
             ))
         }
         "message-status" => {

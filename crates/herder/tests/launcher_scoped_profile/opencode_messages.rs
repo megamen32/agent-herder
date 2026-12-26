@@ -401,3 +401,36 @@ fn native_opencode_message_cursor_rejects_changed_snapshot() {
     );
     assert_eq!(changed["code"], "unsupported_cursor", "{changed}");
 }
+
+/// A workflow reads the answer of its turn together with the prompt. A turn of
+/// many steps does not fit on one native page.
+#[test]
+fn a_workflow_reads_a_turn_longer_than_one_page_back_to_its_prompt() {
+    use serde_json::json;
+    // Newest first: 60 steps, 50 rows a page, so the prompt is on the second.
+    let step = |i: i64| json!({"type":"assistant","id":format!("msg_Step{i}"),"time":{"created":1000 + i,"completed":1000 + i},
+        "content":[{"type":"text","text":format!("step {i}")}],"finish":if i == 60 { "stop" } else { "tool-calls" }});
+    let mut newest: Vec<_> = (1..=60).rev().map(step).collect();
+    let mut oldest = newest.split_off(50);
+    oldest.push(json!({"type":"user","id":"msg_Prompt","text":"long work","time":{"created":1000}}));
+    let port = fake_opencode::start(move |request| {
+        request.target.contains("/message").then(|| {
+            let second = request.target.contains("cursor=second");
+            let (rows, next) = if second { (&oldest, None) } else { (&newest, Some("second")) };
+            (200, json!({"data":rows,"cursor":{"next":next}}))
+        })
+    });
+    let f = Fixture::new();
+    let (mut owner, session) = start_opencode_owner(&f, fake_opencode::SESSION, port);
+    for cursor in ["workflow-turn:msg_Prompt", "workflow-turn"] {
+        let read = call_opencode_fixture(
+            &mut owner.0,
+            "session_messages",
+            json!({"session_ref":session,"cursor":cursor}),
+        );
+        let messages = read["page"]["messages"].as_array().unwrap();
+        assert_eq!(messages[0]["text"], "step 60", "{cursor}");
+        assert_eq!(messages.last().unwrap()["id"], "msg_Prompt", "{cursor}: {} rows", messages.len());
+        assert_eq!(read["page"]["complete"], true, "{cursor}");
+    }
+}

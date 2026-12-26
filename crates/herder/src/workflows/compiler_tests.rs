@@ -49,3 +49,11 @@ fn named_step_callback_without_proven_body_is_diagnosed() {
         assert!(error.contains("cannot verify named step callback"), "{error}");
     }
 }
+
+#[test]
+fn the_hand_out_workflow_compiles_and_asks_to_run_every_minute() {
+    let source = include_str!("../../workflows/hand-out.ts");
+    compile_workflow(source).unwrap();
+    let triggers = workflow_triggers_from_source(source).unwrap();
+    assert_eq!(triggers[0].cron.as_deref(), Some("* * * * *"));
+}

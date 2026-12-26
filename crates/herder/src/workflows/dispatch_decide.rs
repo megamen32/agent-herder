@@ -3,6 +3,7 @@ use serde_json::Value;
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Dispatch {
     Now,
+    Decide,
     Event,
     Step,
     Artifact,
@@ -15,6 +16,7 @@ pub(super) enum Dispatch {
 pub(super) fn dispatch(kind: &str, args: &Value) -> Dispatch {
     match kind {
         "now" => Dispatch::Now,
+        "decide" => Dispatch::Decide,
         "log" | "phase" | "report" => Dispatch::Event,
         "step" => Dispatch::Step,
         "artifact" => Dispatch::Artifact,
@@ -54,6 +56,7 @@ mod tests {
     fn dispatch_table() {
         for (kind, args, expected) in [
             ("now", json!({}), Dispatch::Now),
+            ("decide", json!({}), Dispatch::Decide),
             ("log", json!({}), Dispatch::Event),
             ("phase", json!({}), Dispatch::Event),
             ("report", json!({}), Dispatch::Event),

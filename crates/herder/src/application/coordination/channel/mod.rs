@@ -17,6 +17,7 @@ mod goal;
 mod memory;
 mod model;
 mod parse;
+mod plan;
 pub mod session;
 mod tag;
 mod task;
@@ -35,6 +36,7 @@ pub use model::{
 };
 pub use address::{AddressKind, AddressLine, RoleStatus, TERM_MS, decide_aliases, decide_role, find_project, renewal};
 pub use tag::{TAGS, Tag};
+pub use plan::{Size, chains, plan_hint};
 pub use task::{Clock, Task, TaskLine, decide_task};
 pub use parse::{Parsed, fold, line_id, parse_line, render_entry};
 pub use wake::{

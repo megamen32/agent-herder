@@ -11,11 +11,15 @@ pub mod channel;
 #[cfg(unix)]
 pub mod channel_store;
 pub mod coordinator;
+#[cfg(unix)]
+pub mod first_answer;
 pub mod goals;
+pub mod hand_out;
 pub mod harness_lists;
 pub mod mailbox;
 #[cfg(unix)]
 pub mod mailbox_address;
+pub mod mailbox_cold;
 pub mod mailbox_home;
 #[cfg(unix)]
 pub mod mailbox_page;
@@ -23,6 +27,8 @@ pub mod mailbox_page;
 pub(crate) mod mailbox_marks;
 #[cfg(unix)]
 mod mailbox_notice;
+#[cfg(unix)]
+pub mod mailbox_said;
 pub mod mailbox_session;
 pub mod mailbox_view;
 #[cfg(unix)]
@@ -34,6 +40,7 @@ pub mod memory_check;
 pub mod notes;
 #[cfg(unix)]
 pub mod project_memory;
+pub mod worker_models;
 
 pub type Result<T> = std::result::Result<T, Error>;
 

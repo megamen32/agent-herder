@@ -1,6 +1,6 @@
 //! Host side of the guest: herder's harness list and controls over `workflows_core::guest`.
 use super::*;
-use workflows_core::guest::{ReplayControls, ReplayInput, run_replay};
+use workflows_core::guest::{KeyScheme, ReplayControls, ReplayInput, run_replay};
 #[cfg(test)]
 pub(super) use workflows_core::guest::PRELUDE;
 
@@ -15,14 +15,15 @@ pub(super) fn run_step_with_ask_keys(
     args: &Value,
     stable_ask_keys: bool,
 ) -> StepResult {
-    run_replay(replay_input(source, journal, args, stable_ask_keys), ReplayControls::default())
+    let scheme = KeyScheme { stable_asks: stable_ask_keys, ..KeyScheme::CURRENT };
+    run_replay(replay_input(source, journal, args, scheme), ReplayControls::default())
 }
 
 pub(super) fn run_step_interruptible(
     source: &str,
     journal: &Journal,
     args: &Value,
-    stable_ask_keys: bool,
+    key_scheme: KeyScheme,
     cancelled: Arc<AtomicBool>,
     cpu: Option<(u64, Arc<AtomicU64>)>,
     native_loader: Option<native_exec::ReplayLoader>,
@@ -36,9 +37,28 @@ pub(super) fn run_step_interruptible(
         synchronous_test_gate,
         ..Default::default()
     };
-    run_replay(replay_input(source, journal, args, stable_ask_keys), controls)
+    run_replay(replay_input(source, journal, args, key_scheme), controls)
 }
 
-fn replay_input<'a>(source: &'a str, journal: &'a Journal, args: &'a Value, stable_ask_keys: bool) -> ReplayInput<'a> {
-    ReplayInput { source, journal, args, stable_ask_keys, tool_owners: crate::adapters::profiles::TOOL_OWNERS }
+fn replay_input<'a>(source: &'a str, journal: &'a Journal, args: &'a Value, key_scheme: KeyScheme) -> ReplayInput<'a> {
+    ReplayInput { source, journal, args, key_scheme, tool_owners: crate::adapters::profiles::TOOL_OWNERS }
+}
+
+/// Pure: the journal key scheme of a stored run. A mark it was admitted without is the old scheme.
+pub(super) fn key_scheme(metadata: Option<&Value>) -> KeyScheme {
+    let marked = |name: &str| metadata.is_some_and(|metadata| metadata[name] == true);
+    KeyScheme { stable_asks: marked("stable_ask_keys"), encoded_step_names: marked("encoded_step_names") }
+}
+
+#[test]
+fn key_scheme_table() {
+    let json = |text: &str| serde_json::from_str::<Value>(text).unwrap();
+    for (metadata, stable_asks, encoded_step_names) in [
+        (None, false, false),
+        (Some(json("{}")), false, false),
+        (Some(json(r#"{"stable_ask_keys":true}"#)), true, false),
+        (Some(json(r#"{"stable_ask_keys":true,"encoded_step_names":true}"#)), true, true),
+    ] {
+        assert_eq!(key_scheme(metadata.as_ref()), KeyScheme { stable_asks, encoded_step_names });
+    }
 }

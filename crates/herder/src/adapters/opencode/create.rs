@@ -161,7 +161,7 @@ fn decode_created(value: Value) -> Result<CreatedSession, serde_json::Error> {
     serde_json::from_value(value.get("data").cloned().unwrap_or(value))
 }
 
-fn valid_native_session_id(value: &str) -> bool {
+pub(super) fn valid_native_session_id(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= MAX_NATIVE_ID_BYTES
         && value.starts_with("ses")

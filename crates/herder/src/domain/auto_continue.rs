@@ -59,7 +59,7 @@ pub fn parse_max(raw: Option<&str>) -> u32 {
         .unwrap_or(DEFAULT_MAX_CONTINUES)
 }
 
-/// `notify_parent` is whether the session was created with `on_complete=notify_parent`.
+/// `notify_parent` describes a usable callback. All continues independently of enrollment.
 pub fn enabled(mode: Mode, notify_parent: Option<bool>) -> bool {
     match mode {
         Mode::Off => false,
@@ -286,6 +286,15 @@ pub fn plan(
     next.continued = history.continued + 1;
     next.finished = Some(head(current.answer, 3000).to_owned());
     (Plan::Continue, next)
+}
+
+/// A chat last sent to a day ago or more is not set to work again when its page can finally be read (live 26.12: a test
+/// chat of 18.12 went on and opened a PR). Its parent hears the answer it ended with.
+pub fn unless_old(plan: Plan, history: History, old: bool) -> (Plan, History) {
+    match plan {
+        Plan::Continue if old => (Plan::Stop, History { order: history.order, ..History::default() }),
+        plan => (plan, history),
+    }
 }
 
 /// Whether the watchdog remembers the newest input at its start, so that a later input is

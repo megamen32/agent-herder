@@ -288,13 +288,11 @@ where
             };
             match create {
                 CreateResult::Created(session) => {
-                    let caller = explicit_parent
-                        .cloned()
-                        .or_else(|| authority.caller_session().cloned());
+                    let caller = authority.caller_session().cloned();
                     let _ = authority.record_attribution(
                         &session.0,
                         caller.as_ref(),
-                        explicit_parent.is_some(),
+                        explicit_parent,
                         None,
                         callback_disabled,
                     );

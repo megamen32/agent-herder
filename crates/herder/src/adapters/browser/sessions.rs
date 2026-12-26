@@ -4,7 +4,7 @@ mod first_send;
 pub(in crate::adapters::browser) mod lease_wait;
 mod text_binding;
 mod bounded_read;
-mod read_gap; pub(in crate::adapters::browser) mod tasks;
+pub(in crate::adapters::browser) mod read_gap; pub(in crate::adapters::browser) mod tasks;
 mod read_step;
 mod anchor_pause;
 pub(super) mod reread;
@@ -21,6 +21,7 @@ mod activity;
 mod lifecycle;
 mod messages;
 mod send;
+mod tool_pages;
 #[cfg(test)]
 mod branch_tests;
 #[cfg(test)]
@@ -118,6 +119,7 @@ fn session(
     if let Some(route) = remote {
         meta["sourceRoute"] = json!(format!("{}{}", config.provider.origin(), config.provider.route_path(route)));
     }
+    let title = if config.provider == Provider::ChatGpt && remote.is_some_and(crate::adapters::chatgpt::dots::is_session) { "Dot" } else { title };
     json!({"id":id,"harness":config.provider.name(),"title":title,"cwd":config.cwd,
         "hostId":config.identity.node_id,"status":status,"needsPermission":false,
         "meta":meta})
@@ -179,6 +181,8 @@ pub(super) struct Sessions {
     anchor: Page,
     anchor_slot: anchor::Slot,
     writer: Option<(String, Page)>,
+    /// Former writers whose model still works with tools.
+    at_tools: std::collections::HashMap<String, Page>,
     reserved: std::collections::HashMap<String, Page>,
     drafts: DraftStore,
     foreign_warning: Option<Value>,

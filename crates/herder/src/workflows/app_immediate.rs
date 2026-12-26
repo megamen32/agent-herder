@@ -28,10 +28,7 @@ impl WorkflowApplication {
                     .as_str()
                     .ok_or_else(|| "mcp tool is required".to_owned())?;
                 let args = call.args.get("args").cloned().unwrap_or(Value::Null);
-                let relay = host
-                    .mcp
-                    .as_ref()
-                    .ok_or_else(|| "gptadmin relay is unavailable".to_owned())?;
+                let relay = host.mcp.relay()?;
                 relay.call(target, tool, args).await.map_err(str::to_owned)
             }
             "deliver" => {
@@ -135,9 +132,11 @@ impl WorkflowApplication {
                     }
                     Err(_) => return Err(format!("herder {tool} is not a known read")),
                 };
-                if dispatched.access != catalog::Access::Read {
+                // The shared list is the one thing a workflow changes here: it needs no
+                // session and no model, and a relay to ourselves only adds a queue.
+                if dispatched.access != catalog::Access::Read && tool != "goal_set" {
                     return Err(format!(
-                        "herder() only reads: {tool} is not a read operation"
+                        "herder() only reads: {tool} is not a read operation or goal_set"
                     ));
                 }
                 let reads = host
@@ -206,10 +205,7 @@ impl WorkflowApplication {
                 if !args.is_object() {
                     return Err("browser args must be an object".into());
                 }
-                let relay = host
-                    .mcp
-                    .as_ref()
-                    .ok_or_else(|| "gptadmin relay is unavailable".to_owned())?;
+                let relay = host.mcp.relay()?;
                 let (relay_tool, relay_args) = browser_mcp_request(tool, args);
                 browser_relay_outcome(relay.call_with_admission(target, relay_tool, relay_args).await)
             }

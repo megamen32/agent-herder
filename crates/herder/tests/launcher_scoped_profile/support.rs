@@ -197,14 +197,25 @@ pub(super) fn launch_recovery_owner_with_config(
     f: &Fixture,
     config: Option<&std::path::Path>,
 ) -> std::process::Child {
+    launch_owners(f, config, &[])
+}
+
+/// One process with the owner of `f` and those of `others`.
+pub(super) fn launch_owners(
+    f: &Fixture,
+    config: Option<&std::path::Path>,
+    others: &[&Fixture],
+) -> std::process::Child {
     use std::io::{BufRead, BufReader, Write};
     let mut command = Command::new(env!("CARGO_BIN_EXE_herder_native_stdio"));
     if let Some(config) = config {
         command.env("HERDER_PROCESS_CONFIG", config);
     }
+    for owner in std::iter::once(&f).chain(others) {
+        command.arg("--trusted-owner-profile").arg(&owner.profile);
+    }
     let mut child = command
-        .arg("--trusted-owner-profile")
-        .arg(&f.profile)
+        .env("AGENT_HERDER_CHANNEL_DIR", f.root.join("channels"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -383,11 +394,6 @@ pub(super) fn start_opencode_fixture_with_id(
     f: &Fixture,
     native_session_id: &str,
 ) -> (FixtureChild, FixtureChild, serde_json::Value) {
-    use herder::{
-        domain::address::NodeRef,
-        ownership::manifest::{AuthorityRoute, StorageAuthority, StorageId, StorageMarker},
-    };
-    use serde_json::json;
     use std::io::{BufRead, BufReader};
 
     let mut server = FixtureChild(
@@ -406,13 +412,33 @@ pub(super) fn start_opencode_fixture_with_id(
     BufReader::new(server.0.stdout.take().unwrap())
         .read_line(&mut port)
         .unwrap();
-    fs::write(&f.profile, json!({"database":f.db,"gate":f.gate,"generation":"generation","owner":{
-        "principal":"owner","node":"local","instance":"native-opencode","kind":"opencode",
+    let (owner, session) = start_opencode_owner(f, native_session_id, port.trim().parse().unwrap());
+    (server, owner, session)
+}
+
+pub(super) fn write_opencode_profile(f: &Fixture, instance: &str, native_session_id: &str, port: u16) {
+    fs::write(&f.profile, serde_json::json!({"database":f.db,"gate":f.gate,"generation":"generation","owner":{
+        "principal":"owner","node":"local","instance":instance,"kind":"opencode",
         "executable":fs::canonicalize("/usr/bin/python3").unwrap(), "code_home":f.root, "cwd":f.root,
-        "ahap_base_url":format!("http://127.0.0.1:{}", port.trim()),
+        "ahap_base_url":format!("http://127.0.0.1:{port}"),
         "ahap_env":{"AHAP_OPENCODE_PASSWORD":"fixture-only"},
         "caller_session":{"hostId":"local","harness":"opencode","nativeSessionId":native_session_id}
     }}).to_string()).unwrap();
+}
+
+/// The native OpenCode owner over a server that listens already.
+pub(super) fn start_opencode_owner(
+    f: &Fixture,
+    native_session_id: &str,
+    port: u16,
+) -> (FixtureChild, serde_json::Value) {
+    use herder::{
+        domain::address::NodeRef,
+        ownership::manifest::{AuthorityRoute, StorageAuthority, StorageId, StorageMarker},
+    };
+    use serde_json::json;
+
+    write_opencode_profile(f, "native-opencode", native_session_id, port);
 
     let resources = f.root.join("resources");
     fs::create_dir(&resources).unwrap();
@@ -444,7 +470,7 @@ pub(super) fn start_opencode_fixture_with_id(
         "native_session_id":native_session_id,"request_key":"register-fixture"}),
     );
     assert!(session["session_ref"].is_string(), "{session}");
-    (server, owner, session["session_ref"].clone())
+    (owner, session["session_ref"].clone())
 }
 
 pub(super) fn stop_opencode_fixture_owner(mut owner: FixtureChild) {
