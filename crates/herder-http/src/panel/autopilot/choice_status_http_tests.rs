@@ -177,6 +177,16 @@ async fn selected_modern_choice_status_is_exact_and_read_only() {
         .send().await.unwrap().status();
     assert_eq!((retired_get, retired_post), (reqwest::StatusCode::NOT_FOUND, reqwest::StatusCode::NOT_FOUND));
     assert_eq!((fixture.reads.load(Ordering::SeqCst), fixture.contexts.load(Ordering::SeqCst)), before);
+    // Retired goals were static unavailable responses, with no owner or store I/O.
+    let before = (fixture.reads.load(Ordering::SeqCst), fixture.contexts.load(Ordering::SeqCst));
+    let goal = format!("{base}/api/autopilot/goals/codex/fixture-session");
+    let goal_get = client.get(&goal).send().await.unwrap().status();
+    let goal_put = client.put(&goal).json(&json!({})).send().await.unwrap().status();
+    let activity_goals = client.get(format!("{base}/api/sessions/activity/goals"))
+        .send().await.unwrap().status();
+    assert_eq!((fixture.reads.load(Ordering::SeqCst), fixture.contexts.load(Ordering::SeqCst)), before);
+    assert_eq!((goal_get, goal_put, activity_goals),
+        (reqwest::StatusCode::NOT_FOUND, reqwest::StatusCode::NOT_FOUND, reqwest::StatusCode::NOT_FOUND));
     for variant in 1..=14 {
         fixture.variant.store(variant, Ordering::SeqCst);
         let reply = client.get(&url).send().await.unwrap();
