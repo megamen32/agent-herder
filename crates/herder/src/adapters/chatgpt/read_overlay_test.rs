@@ -80,6 +80,9 @@ impl BrowserMcp for Unfinished {
                     json!({"origin": "https://chatgpt.com", "scope": self.scope, "value": {"id": CHAT, "omitted": false, "contiguous_tail_start": null,
                         "messages": [{"id": "u1", "role": "user", "text": "go on", "attachments": [], "create_time": 1.0, "model": null}, self.last]}})
                 } else if expression.contains("data-final-response") {
+                    // A prompt without its final answer: the page is never "every prompt answered".
+                    json!(false)
+                } else if expression.contains("reloadPageClear") {
                     json!(self.calm)
                 } else {
                     json!(true)

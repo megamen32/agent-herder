@@ -67,7 +67,7 @@ impl ChatGptReader {
         Self::opened(chat);
         let Some(prompt) = missing else {
             // The data of a turn that broke off look like those of one that still runs: only the page tells them apart.
-            if turn_open(&first.messages) && self.cdp.calm().await && let Some(last) = first.messages.last_mut() {
+            if turn_open(&first.messages) && self.cdp.idle().await && let Some(last) = first.messages.last_mut() {
                 last.completion_status = Some(BROKE_OFF.into());
             }
             return Ok(first);
@@ -96,10 +96,25 @@ impl ChatGptReader {
 
 #[cfg(test)]
 mod tests {
-    use super::{super::Role, *};
+    use super::*;
 
     fn row(id: &str) -> NormalizedMessage {
         NormalizedMessage { id: id.into(), role: Role::User, text: id.into(), attachments: vec![], create_time: None, model: None, phase: None, completion_status: None, end_turn: None }
+    }
+
+    #[test]
+    fn table_a_turn_is_open_until_its_last_message_is_the_final_answer() {
+        let last = |role, status: Option<&str>, end_turn| NormalizedMessage { role, completion_status: status.map(str::to_owned), end_turn, ..row("m") };
+        for (name, rows, expected) in [
+            ("no messages", vec![], false),
+            ("the prompt", vec![last(Role::User, None, None)], true),
+            ("a sentence without an end", vec![last(Role::Assistant, None, None)], true),
+            ("a note between two calls", vec![last(Role::Assistant, Some("finished_successfully"), Some(false))], true),
+            ("an answer that failed", vec![last(Role::Assistant, Some("finished_error"), Some(true))], true),
+            ("the final answer", vec![last(Role::User, None, None), last(Role::Assistant, Some("finished_successfully"), Some(true))], false),
+        ] {
+            assert_eq!(turn_open(&rows), expected, "{name}");
+        }
     }
 
     #[test]

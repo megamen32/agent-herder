@@ -428,6 +428,11 @@ impl PageConnection {
         self.evaluate(&expression).await.ok().and_then(|value| value.as_bool()).unwrap_or(false)
     }
 
+    /// Whether the page writes no answer and its box is empty; a prompt may be without its final answer.
+    pub(crate) async fn idle(&mut self) -> bool {
+        self.evaluate(&crate::adapters::chatgpt::reload::page_clear_js()).await.ok().and_then(|value| value.as_bool()).unwrap_or(false)
+    }
+
     /// When the loaded document began (epoch ms); 0 when the page cannot say.
     async fn document_start_ms(&mut self) -> u64 {
         self.evaluate("Math.round(performance.timeOrigin)").await.ok().and_then(|value| value.as_u64().or_else(|| value.as_f64().map(|ms| ms as u64))).unwrap_or(0)
