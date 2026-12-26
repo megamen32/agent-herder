@@ -115,13 +115,67 @@ impl Change<'_> {
         v
     }
 }
+// Both prefixes and the task binding are generated internally, never from a
+// caller-supplied delivery key. A real dispatch row always wins over metadata.
+pub(super) const RENAME_METADATA: &str = "CASE WHEN substr(i.intent_id,1,7)='rename:' THEN COALESCE((length(i.intent_id)=71 AND substr(i.intent_id,8) NOT GLOB '*[^0-9a-f]*' AND i.task_id='task:'||i.intent_id AND substr(i.payload_hash,1,10)='rename-v1:' AND length(i.payload_hash)=74 AND substr(i.payload_hash,11) NOT GLOB '*[^0-9a-f]*' AND substr(i.request_key,1,16)='panel-rename-v1:' AND length(i.request_key)=52 AND NOT EXISTS(SELECT 1 FROM humanstop_dispatches rd WHERE rd.intent_id=i.intent_id)),0) ELSE 0 END";
+
 fn prior_unknown(
     c: &rusqlite::Connection,
     principal: &str,
     session: &str,
 ) -> Result<bool, GateError> {
-    c.query_row("SELECT EXISTS(SELECT 1 FROM intents WHERE principal=?1 AND target=?2 AND request_key LIKE 'panel-rename-v1:%' AND state IN ('prepared','dispatching','unknown','admitted'))",
-        params![principal,session],|row|row.get(0)).map_err(|_|GateError::Store)
+    // The original typed unknown receipt remains evidence even if another
+    // journal consumer has settled the intent state. No time cutoff applies.
+    let sql="SELECT EXISTS(SELECT 1 FROM intents i LEFT JOIN tasks t ON t.task_id=i.task_id WHERE i.principal=?1 AND i.target=?2 AND {RENAME_METADATA} AND (i.state IN ('prepared','dispatching','unknown','admitted') OR CASE WHEN json_valid(t.result_json) THEN json_extract(t.result_json,'$.state')='unknown' ELSE 0 END))".replace("{RENAME_METADATA}",RENAME_METADATA);
+    c.query_row(&sql, params![principal, session], |row| row.get(0))
+        .map_err(|_| GateError::Store)
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum Retained {
+    Fresh,
+    Conflict,
+    Replay(&'static str),
+}
+fn decide_retained(previous: Option<(&str, Option<&str>)>, payload: &str) -> Retained {
+    let Some((hash, result)) = previous else {
+        return Retained::Fresh;
+    };
+    if hash != payload {
+        return Retained::Conflict;
+    }
+    let state = result
+        .and_then(|v| serde_json::from_str::<Value>(v).ok())
+        .and_then(|v| match v["state"].as_str() {
+            Some("confirmed") => Some("confirmed"),
+            Some("not_attempted") => Some("not_attempted"),
+            _ => None,
+        })
+        .unwrap_or("unknown");
+    Retained::Replay(state)
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum BeforeTitle {
+    Refuse,
+    CheckWarning,
+    ReadTitle,
+}
+fn decide_before_title(held: bool, prior_unknown: Option<bool>, acknowledged: bool) -> BeforeTitle {
+    if held {
+        return BeforeTitle::Refuse;
+    }
+    if acknowledged {
+        return BeforeTitle::ReadTitle;
+    }
+    match prior_unknown {
+        Some(true) => BeforeTitle::Refuse,
+        Some(false) => BeforeTitle::ReadTitle,
+        None => BeforeTitle::CheckWarning,
+    }
+}
+fn prior_title_matches(observed: Option<&str>, expected: &str) -> bool {
+    observed == Some(expected)
 }
 impl ScopedAuthority {
     pub fn session_rename(
@@ -227,33 +281,29 @@ impl ScopedAuthority {
         let previous:Option<(String,Option<String>)>=writer.connection().query_row(
             "SELECT i.payload_hash,t.result_json FROM intents i JOIN tasks t ON t.task_id=i.task_id WHERE i.principal=?1 AND i.target=?2 AND i.request_key=?3",
             params![principal.id.0,session.0,key],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(|_|GateError::Store)?;
-        if let Some((hash, result)) = previous {
-            if hash != payload {
-                return Ok(answer("not_attempted"));
-            }
-            let state = result
-                .and_then(|v| serde_json::from_str::<Value>(&v).ok())
-                .and_then(|v| match v["state"].as_str() {
-                    Some("confirmed") => Some("confirmed"),
-                    Some("not_attempted") => Some("not_attempted"),
-                    _ => None,
-                })
-                .unwrap_or("unknown");
-            return Ok(answer(state));
+        match decide_retained(
+            previous.as_ref().map(|(h, r)| (h.as_str(), r.as_deref())),
+            &payload,
+        ) {
+            Retained::Conflict => return Ok(answer("not_attempted")),
+            Retained::Replay(state) => return Ok(answer(state)),
+            Retained::Fresh => {}
         }
-        if scope_held(writer.connection(), &binding)? {
-            return Ok(answer("not_attempted"));
+        let held = scope_held(writer.connection(), &binding)?;
+        let mut decision = decide_before_title(held, None, change.prior_unknown_acknowledged);
+        if decision == BeforeTitle::CheckWarning {
+            let observed = prior_unknown(writer.connection(), &principal.id.0, &session.0)?;
+            decision = decide_before_title(held, Some(observed), change.prior_unknown_acknowledged);
         }
-        // A second browser may have produced a new unknown after this caller
-        // previewed the same title. The warning must be acknowledged before
-        // any new claim; an existing operation replay was already handled.
-        if !change.prior_unknown_acknowledged
-            && prior_unknown(writer.connection(), &principal.id.0, &session.0)?
-        {
+        // Scope and warning checks precede native I/O and durable claim.
+        if decision != BeforeTitle::ReadTitle {
             return Ok(answer("not_attempted"));
         }
         let observed = read().ok();
-        if observed.as_ref().and_then(|v| observed_title(v, target)) != Some(change.previous) {
+        if !prior_title_matches(
+            observed.as_ref().and_then(|v| observed_title(v, target)),
+            change.previous,
+        ) {
             return Ok(answer("not_attempted"));
         }
         verify(&writer)?;
@@ -309,45 +359,95 @@ mod tests {
     #[test]
     fn retained_rename_decision_is_pure_and_conflict_precedes_replay() {
         use super::Retained::*;
-        let cases=[
-            (None,"hash",Fresh),
-            (Some(("hash",None)),"hash",Replay("unknown")),
-            (Some(("hash",Some("not-json"))),"hash",Replay("unknown")),
-            (Some(("hash",Some(r#"{"state":"unknown"}"#))),"hash",Replay("unknown")),
-            (Some(("hash",Some(r#"{"state":"confirmed"}"#))),"hash",Replay("confirmed")),
-            (Some(("hash",Some(r#"{"state":"not_attempted"}"#))),"hash",Replay("not_attempted")),
-            (Some(("hash",Some(r#"{"state":"other"}"#))),"hash",Replay("unknown")),
-            (Some(("other",Some(r#"{"state":"confirmed"}"#))),"hash",Conflict),
-            (Some(("other",None)),"hash",Conflict),
+        let cases = [
+            (None, "hash", Fresh),
+            (Some(("hash", None)), "hash", Replay("unknown")),
+            (Some(("hash", Some("not-json"))), "hash", Replay("unknown")),
+            (
+                Some(("hash", Some(r#"{"state":"unknown"}"#))),
+                "hash",
+                Replay("unknown"),
+            ),
+            (
+                Some(("hash", Some(r#"{"state":"confirmed"}"#))),
+                "hash",
+                Replay("confirmed"),
+            ),
+            (
+                Some(("hash", Some(r#"{"state":"not_attempted"}"#))),
+                "hash",
+                Replay("not_attempted"),
+            ),
+            (
+                Some(("hash", Some(r#"{"state":"other"}"#))),
+                "hash",
+                Replay("unknown"),
+            ),
+            (
+                Some(("other", Some(r#"{"state":"confirmed"}"#))),
+                "hash",
+                Conflict,
+            ),
+            (Some(("other", None)), "hash", Conflict),
         ];
-        for (previous,payload,want) in cases{assert_eq!(decide_retained(previous,payload),want)}
+        for (previous, payload, want) in cases {
+            assert_eq!(decide_retained(previous, payload), want)
+        }
     }
     #[test]
     fn before_title_and_prior_title_admission_are_pure() {
         use super::BeforeTitle::*;
-        for (held,observed,ack,want) in [
-            (true,None,false,Refuse), (true,Some(false),true,Refuse),
-            (false,None,false,CheckWarning), (false,None,true,ReadTitle),
-            (false,Some(true),false,Refuse), (false,Some(true),true,ReadTitle),
-            (false,Some(false),false,ReadTitle), (false,Some(false),true,ReadTitle)
-        ]{assert_eq!(decide_before_title(held,observed,ack),want)}
-        for (observed,want) in [(None,false),(Some("different"),false),(Some(" prior "),false),(Some("prior"),true)] {
-            assert_eq!(prior_title_matches(observed,"prior"),want)
+        for (held, observed, ack, want) in [
+            (true, None, false, Refuse),
+            (true, Some(false), true, Refuse),
+            (false, None, false, CheckWarning),
+            (false, None, true, ReadTitle),
+            (false, Some(true), false, Refuse),
+            (false, Some(true), true, ReadTitle),
+            (false, Some(false), false, ReadTitle),
+            (false, Some(false), true, ReadTitle),
+        ] {
+            assert_eq!(decide_before_title(held, observed, ack), want)
+        }
+        for (observed, want) in [
+            (None, false),
+            (Some("different"), false),
+            (Some(" prior "), false),
+            (Some("prior"), true),
+        ] {
+            assert_eq!(prior_title_matches(observed, "prior"), want)
         }
     }
     #[test]
     fn prior_warning_requires_internal_rename_and_survives_state_settlement() {
-        let c=crate::store::unfenced_schema();
-        let id=format!("rename:{}","a".repeat(64));
-        let task=format!("task:{id}");
-        c.execute("INSERT INTO tasks VALUES(?1,'p','completed','now','now',NULL,?2)",params![task,r#"{"state":"unknown"}"#]).unwrap();
+        let c = crate::store::unfenced_schema();
+        let id = format!("rename:{}", "a".repeat(64));
+        let task = format!("task:{id}");
+        c.execute(
+            "INSERT INTO tasks VALUES(?1,'p','completed','now','now',NULL,?2)",
+            params![task, r#"{"state":"unknown"}"#],
+        )
+        .unwrap();
         c.execute("INSERT INTO intents VALUES(?1,?2,'p','s','panel-rename-v1:11111111-2222-4333-8444-555555555555',?3,'rejected',NULL,'now','now','later')",
             params![id,task,format!("rename-v1:{}","b".repeat(64))]).unwrap();
         c.execute("INSERT INTO intents VALUES('mcp-delivery-intent:spoof','spoof','p','other','panel-rename-v1:aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee','sha256-dispatch-v1:spoof','unknown',NULL,'now','now','later')",[]).unwrap();
-        assert!(prior_unknown(&c,"p","s").unwrap(),"retained unknown result remains authoritative for warning even after generic state settlement");
-        assert!(!prior_unknown(&c,"p","other").unwrap(),"caller key cannot create a rename warning");
-        c.execute("UPDATE tasks SET result_json=?2 WHERE task_id=?1",params![task,r#"{"state":"not_attempted"}"#]).unwrap();
-        assert!(!prior_unknown(&c,"p","s").unwrap(),"proven pre-write refusal has no uncertainty");
+        assert!(
+            prior_unknown(&c, "p", "s").unwrap(),
+            "retained unknown result remains authoritative for warning even after generic state settlement"
+        );
+        assert!(
+            !prior_unknown(&c, "p", "other").unwrap(),
+            "caller key cannot create a rename warning"
+        );
+        c.execute(
+            "UPDATE tasks SET result_json=?2 WHERE task_id=?1",
+            params![task, r#"{"state":"not_attempted"}"#],
+        )
+        .unwrap();
+        assert!(
+            !prior_unknown(&c, "p", "s").unwrap(),
+            "proven pre-write refusal has no uncertainty"
+        );
     }
     #[test]
     fn typed_prior_and_title_and_exact_receipt() {

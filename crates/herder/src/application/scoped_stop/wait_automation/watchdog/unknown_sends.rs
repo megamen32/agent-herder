@@ -45,7 +45,7 @@ const RECENT_UNKNOWN: &str = "SELECT i.task_id, i.target FROM intents i
      JOIN session_bindings b ON b.session_ref=i.target
      WHERE i.rowid > COALESCE((SELECT rowid FROM intents WHERE created_at<?6 AND created_at GLOB '[0-9][0-9][0-9][0-9]-*' ORDER BY rowid DESC LIMIT 1), 0)
        AND i.principal=?1 AND b.node_ref=?2 AND b.instance_id=?3
-       AND i.state IN ('admitted','unknown')
+       AND i.state IN ('admitted','unknown') AND NOT ({RENAME_METADATA})
        AND i.created_at>=?4 AND i.created_at<=?5
      ORDER BY i.created_at DESC LIMIT 256";
 
@@ -57,7 +57,7 @@ fn recent_unknown(
     newest: &str,
     stop: &str,
 ) -> rusqlite::Result<Vec<(String, String)>> {
-    let mut stmt = connection.prepare(RECENT_UNKNOWN)?;
+    let mut stmt = connection.prepare(&RECENT_UNKNOWN.replace("{RENAME_METADATA}",crate::application::scoped_stop::session_rename::RENAME_METADATA))?;
     stmt.query_map(
         rusqlite::params![principal, instance.node.0, instance.instance_id, oldest, newest, stop],
         |r| Ok((r.get(0)?, r.get(1)?)),
@@ -71,12 +71,13 @@ fn recent_unknown(
 fn the_search_for_unknown_sends_does_not_read_the_old_ones() {
     let db = rusqlite::Connection::open_in_memory().unwrap();
     db.execute_batch(
-        "CREATE TABLE intents (intent_id TEXT PRIMARY KEY, task_id TEXT, principal TEXT, target TEXT, state TEXT, created_at TEXT) STRICT;
+        "CREATE TABLE intents (intent_id TEXT PRIMARY KEY, task_id TEXT, principal TEXT, target TEXT, state TEXT, created_at TEXT,request_key TEXT,payload_hash TEXT) STRICT;
+         CREATE TABLE humanstop_dispatches(intent_id TEXT);
          CREATE TABLE session_bindings (session_ref TEXT PRIMARY KEY, node_ref TEXT, instance_id TEXT) STRICT;
          INSERT INTO session_bindings VALUES('s','n','i'),('other','n','j');
          WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<20000)
-         INSERT INTO intents SELECT 'old'||x,'old'||x,'p','s','unknown','2026-12-01T00:00:00Z' FROM n;
-         INSERT INTO intents VALUES
+         INSERT INTO intents(intent_id,task_id,principal,target,state,created_at) SELECT 'old'||x,'old'||x,'p','s','unknown','2026-12-01T00:00:00Z' FROM n;
+         INSERT INTO intents(intent_id,task_id,principal,target,state,created_at) VALUES
            ('a','a','p','s','unknown','2026-12-16T10:20:00Z'),
            ('b','b','p','s','confirmed','2026-12-16T10:21:00Z'),
            ('c','c','p','other','unknown','2026-12-16T10:22:00Z'),

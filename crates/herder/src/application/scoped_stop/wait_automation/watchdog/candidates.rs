@@ -5,7 +5,7 @@ use rusqlite::Connection;
 /// `intents(principal, target, request_key)`, where `IN (SELECT target ...)`
 /// would read everything that was ever sent.
 const SENT: &str = "EXISTS(SELECT 1 FROM intents i WHERE i.principal=?1 AND i.target=b.session_ref
-       AND i.state IN ('dispatching','admitted','confirmed','unknown')";
+       AND i.state IN ('dispatching','admitted','confirmed','unknown') AND NOT ({RENAME_METADATA})";
 /// Sessions of one owner whose next look is due, with whether a delivery of
 /// theirs is pending.
 const DUE: &str = "SELECT b.session_ref, json_extract(s.value_json,'$.pending') IS NOT NULL
@@ -23,8 +23,8 @@ const RECENT: &str = "SELECT b.session_ref
        AND (COALESCE(json_extract(s.value_json,'$.due'),0)<=?6 OR {WOKEN})";
 /// A session parked until a later `due` is due at once when something was sent to it after its state was saved: a new send
 /// wakes a parked session (the state's `updated_at` is epoch seconds, the intent's is RFC 3339).
-const WOKEN: &str = "EXISTS(SELECT 1 FROM intents n WHERE n.principal=?1 AND n.target=b.session_ref
-       AND CAST(strftime('%s', n.updated_at) AS INTEGER) > CAST(s.updated_at AS INTEGER))";
+const WOKEN: &str = "EXISTS(SELECT 1 FROM intents i WHERE i.principal=?1 AND i.target=b.session_ref
+       AND CAST(strftime('%s', i.updated_at) AS INTEGER) > CAST(s.updated_at AS INTEGER) AND NOT ({RENAME_METADATA}))";
 
 pub(super) struct Owner<'a> {
     pub(super) principal: &'a str,
@@ -34,7 +34,7 @@ pub(super) struct Owner<'a> {
 }
 
 pub(super) fn due(db: &Connection, owner: &Owner<'_>, scope: &str, now: i64) -> rusqlite::Result<Vec<(String, bool)>> {
-    db.prepare(&format!("{DUE} AND {SENT}) ORDER BY b.session_ref").replace("{WOKEN}", WOKEN))?
+    db.prepare(&format!("{DUE} AND {SENT}) ORDER BY b.session_ref").replace("{WOKEN}", WOKEN).replace("{RENAME_METADATA}",crate::application::scoped_stop::session_rename::RENAME_METADATA))?
         .query_map(
             rusqlite::params![owner.principal, owner.node, owner.instance, owner.generation, scope, now],
             |row| Ok((row.get(0)?, row.get(1)?)),
@@ -43,7 +43,7 @@ pub(super) fn due(db: &Connection, owner: &Owner<'_>, scope: &str, now: i64) -> 
 }
 
 pub(super) fn recent(db: &Connection, owner: &Owner<'_>, scope: &str, now: i64, since: &str) -> rusqlite::Result<Vec<String>> {
-    db.prepare(&format!("{RECENT} AND {SENT} AND i.updated_at>=?7) ORDER BY b.session_ref").replace("{WOKEN}", WOKEN))?
+    db.prepare(&format!("{RECENT} AND {SENT} AND i.updated_at>=?7) ORDER BY b.session_ref").replace("{WOKEN}", WOKEN).replace("{RENAME_METADATA}",crate::application::scoped_stop::session_rename::RENAME_METADATA))?
         .query_map(
             rusqlite::params![owner.principal, owner.node, owner.instance, owner.generation, scope, now, since],
             |row| row.get(0),

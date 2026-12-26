@@ -119,7 +119,7 @@ fn delivery_snapshot(
     generation: &str,
 ) -> Result<Option<DeliverySnapshot>, GateError> {
     connection.query_row(
-        "SELECT i.intent_id,i.task_id,i.principal,i.target,i.request_key,i.payload_hash,i.state,\
+        &"SELECT i.intent_id,i.task_id,i.principal,i.target,i.request_key,i.payload_hash,i.state,\
          i.native_receipt,i.created_at,i.updated_at,i.retain_until,\
          t.status,t.created_at,t.updated_at,t.expires_at,t.result_json,\
          b.node_ref,b.instance_id,b.native_session_id,\
@@ -131,7 +131,7 @@ fn delivery_snapshot(
          WHERE t.task_id=?1 AND t.principal=?2 AND i.principal=?2 \
          AND s.authority_generation=?3 \
          AND EXISTS(SELECT 1 FROM humanstop_scopes WHERE session_ref=s.session_ref AND scope_ref='global') \
-         AND EXISTS(SELECT 1 FROM humanstop_scopes WHERE session_ref=s.session_ref AND scope_ref='session:'||s.session_ref)",
+         AND EXISTS(SELECT 1 FROM humanstop_scopes WHERE session_ref=s.session_ref AND scope_ref='session:'||s.session_ref) AND NOT ({RENAME_METADATA})".replace("{RENAME_METADATA}",super::session_rename::RENAME_METADATA),
         params![task_id, principal, generation],
         |row| Ok(DeliverySnapshot {
             intent: row.get(0)?, task: row.get(1)?, principal: row.get(2)?,

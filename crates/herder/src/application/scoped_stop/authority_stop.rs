@@ -43,7 +43,7 @@ impl ScopedAuthority {
         tx.execute("INSERT INTO humanstop_holds(scope_ref,reason,created_at,released_at) VALUES (?1,?2,?3,NULL) ON CONFLICT(scope_ref) DO UPDATE SET reason=excluded.reason,created_at=excluded.created_at,released_at=NULL",params![scope,reason,now]).map_err(|_|GateError::Store)?;
         process_automation::cancel_for_stop(&tx, scope, now)?;
         wait_automation::cancel_for_stop(&tx, scope, now)?;
-        let possible: bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM intents i JOIN humanstop_scopes s ON s.session_ref=i.target WHERE s.scope_ref=?1 AND i.state IN ('dispatching','admitted','unknown','confirmed'))", [scope], |r|r.get(0)).map_err(|_|GateError::Store)?;
+        let possible: bool=tx.query_row(&"SELECT EXISTS(SELECT 1 FROM intents i JOIN humanstop_scopes s ON s.session_ref=i.target WHERE s.scope_ref=?1 AND i.state IN ('dispatching','admitted','unknown','confirmed') AND NOT ({RENAME_METADATA}))".replace("{RENAME_METADATA}",session_rename::RENAME_METADATA), [scope], |r|r.get(0)).map_err(|_|GateError::Store)?;
         tx.commit().map_err(|_| GateError::Store)?;
         Ok(if possible {
             StopDisposition::InterruptOrReconcileRequired

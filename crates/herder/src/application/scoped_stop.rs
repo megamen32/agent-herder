@@ -120,14 +120,15 @@ fn stale_cutoff(now: chrono::DateTime<chrono::Utc>) -> String {
     (now - chrono::Duration::seconds(UNSETTLED_STALE_SECS)).format("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
 
-const UNSETTLED_WHERE: &str = "i.target=?1 AND (i.state='unknown' OR d.phase='handing_off' OR (d.phase='claimed' AND i.intent_id<>?2))";
+const UNSETTLED_WHERE: &str = "i.target=?1 AND ((i.state='unknown' AND NOT ({RENAME_METADATA})) OR d.phase='handing_off' OR (d.phase='claimed' AND i.intent_id<>?2))";
 
 fn scope_unsettled(c: &rusqlite::Connection, b: &ReceiptBinding<'_>) -> Result<bool, GateError> {
     let cutoff = stale_cutoff(chrono::Utc::now());
+    let unsettled_where=UNSETTLED_WHERE.replace("{RENAME_METADATA}",session_rename::RENAME_METADATA);
     let count = |fresh: bool| -> Result<i64, GateError> {
         let age = if fresh { ">" } else { "<=" };
         c.query_row(
-            &format!("SELECT COUNT(*) FROM intents i LEFT JOIN humanstop_dispatches d ON d.intent_id=i.intent_id WHERE {UNSETTLED_WHERE} AND COALESCE(d.updated_at,i.updated_at) {age} ?3"),
+            &format!("SELECT COUNT(*) FROM intents i LEFT JOIN humanstop_dispatches d ON d.intent_id=i.intent_id WHERE {unsettled_where} AND COALESCE(d.updated_at,i.updated_at) {age} ?3"),
             params![b.target_ref, b.intent_id, cutoff],
             |r| r.get(0),
         )
