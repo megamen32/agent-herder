@@ -96,8 +96,9 @@ fn latest_terminal(messages: &[Value], waiting: &Waiting) -> bool {
 /// cannot confirm the boundary.
 fn message_for_page(page: &Value, waiting: &Waiting) -> Option<String> {
     let messages = page["messages"].as_array()?;
-    if page["_herder_quota_complete_ascending"] == true {
-        if page.get("next_cursor") != Some(&Value::Null) || page.get("backwards_cursor") != Some(&Value::Null) {
+    if let Some(raw_tail_turn) = page.get("_herder_quota_complete_ascending") {
+        if raw_tail_turn.as_str() != Some(waiting.turn.as_str())
+            || page.get("next_cursor") != Some(&Value::Null) || page.get("backwards_cursor") != Some(&Value::Null) {
             return None;
         }
         let mut ids = std::collections::HashSet::new();
@@ -107,7 +108,8 @@ fn message_for_page(page: &Value, waiting: &Waiting) -> Option<String> {
                 || !matches!(row["role"].as_str(), Some("user" | "assistant"))
         }) { return None; }
         let last = messages.last()?;
-        return (last["role"] == "user" && last["id"] == waiting.input && last["turn_id"] == waiting.turn)
+        return (last["role"] == "user" && last["id"] == waiting.input && last["turn_id"] == waiting.turn
+            && messages.iter().filter(|row| row["turn_id"] == waiting.turn).count() == 1)
             .then(|| waiting.input.clone());
     }
     (page["complete"] == true && latest_terminal(messages, waiting)).then(|| waiting.turn.clone())
@@ -118,7 +120,7 @@ fn message_for_page(page: &Value, waiting: &Waiting) -> Option<String> {
 /// removes the visible assertion. The cached observation never admits work.
 pub(in crate::application::scoped_stop) fn project(authority: &ScopedAuthority, identity: &ConnectionIdentity, grants: &[Grant], session: &SessionRef, address: &SessionAddress, scope: &str, page: &Value) -> Option<Value> {
     let Caller::Principal(principal) = identity.caller() else { return None; };
-    if page["complete"] != true && page["_herder_quota_complete_ascending"] != true { return None; }
+    if page["complete"] != true && page["_herder_quota_complete_ascending"].as_str().is_none() { return None; }
     let now = now_ms()?;
     let key = Key::new(authority, &principal.id, session, address, scope);
     let waiting = {
@@ -249,13 +251,13 @@ for line in sys.stdin:
         assert p['sortDirection']=='asc' and p['cursor'] is None
         mode=p['threadId']
         user={'turnId':'failed-turn','item':{'type':'userMessage','id':'input','content':[{'type':'text','text':'fixture'}]}}
-        error={'turnId':'failed-turn','item':{'type':'error','id':'failure'}}
-        rows=[user,error]
+        # The failed turn's error is in its turn record, not a message item.
+        rows=[user]
         if mode=='wrong-turn':user['turnId']='old-turn'
         if mode=='newer':rows.append({'turnId':'new-turn','item':{'type':'userMessage','id':'new','content':[]}})
         if mode=='assistant':rows.append({'turnId':'failed-turn','item':{'type':'agentMessage','id':'answer','text':'partial'}})
         if mode=='assistant-before':rows.insert(0,{'turnId':'failed-turn','item':{'type':'agentMessage','id':'answer','text':'partial'}})
-        if mode=='newer-error':rows.append({'turnId':'new-turn','item':{'type':'error','id':'new-failure'}})
+        if mode=='newer-filtered':rows.append({'turnId':'new-turn','item':{'type':'reasoning','id':'new-reasoning'}})
         if mode=='duplicate':rows.append(user)
         result={'data':rows,'nextCursor':None,'backwardsCursor':None}
         if mode=='missing-end':del result['nextCursor']
@@ -272,7 +274,7 @@ for line in sys.stdin:
         for (mode, expected) in [
             ("complete",Some("input")), ("missing-end",None), ("older-page",None), ("backwards-page",None),
             ("wrong-turn",None), ("newer",None), ("assistant",None), ("assistant-before",None),
-            ("newer-error",None), ("duplicate",None),
+            ("newer-filtered",None), ("duplicate",None),
         ] {
             let address=SessionAddress{instance:InstanceRef{node:NodeRef("fixture-host".into()),instance_id:"fixture".into()},native_session_id:mode.into()};
             let page=ScopedMessageReader::read_messages(&mut reader,&address).unwrap();
