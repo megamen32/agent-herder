@@ -231,11 +231,10 @@ impl WorkflowApplication {
         {
             return Err("workflow_run_changed");
         }
+        // The accepted plan is the committed reopen snapshot, not later
+        // scheduler progress. Keep the existing wake without rereading it.
         self.tick();
-        self.jobs
-            .get(id)
-            .map_err(|_| "workflow_store_unavailable")?
-            .ok_or("workflow_run_not_found")
+        Ok(reopened)
     }
 
     pub(super) fn tick_finding(&self, job: &JobRecord, jobs: &[JobRecord]) {
