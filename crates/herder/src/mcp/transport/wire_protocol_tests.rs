@@ -425,6 +425,7 @@ async fn coordination_write_receipts_are_short_at_the_wire_boundary() {
         ("mailbox_post", json!({"topic":"fixture","me":"alice","text":long,"nonce":"same","tag":"report"})),
         ("goal_set", json!({"topic":"fixture","me":"alice","text":long,"check":long,"todos":[{"text":todo,"state":"pending"}]})),
         ("goal_list", json!({"topic":"fixture"})),
+        ("mailbox_read", json!({"topic":"fixture","all":true})),
     ];
     let mut first = None;
     let mut receipts = Vec::new();
@@ -435,6 +436,10 @@ async fn coordination_write_receipts_are_short_at_the_wire_boundary() {
         let receipt = &result["structuredContent"];
         if i == 4 {
             assert!(receipt["goals"].as_array().unwrap().iter().any(|goal| goal["text"] == long && goal["check"] == long && goal["todos"][0]["text"] == todo), "read keeps the full saved goal");
+            continue;
+        }
+        if i == 5 {
+            assert!(receipt["posts"].as_array().unwrap().iter().any(|post| post["text"] == long), "read retains the full saved letter");
             continue;
         }
         let text_mirror: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
@@ -448,6 +453,7 @@ async fn coordination_write_receipts_are_short_at_the_wire_boundary() {
             assert!(receipt["wakes"].is_array());
             assert_eq!(receipt["duplicate"], false);
             assert_eq!(receipt["freeWork"]["total"], 1);
+            assert_eq!(receipt["freeWork"]["ids"], json!(["free-item"]));
             first = Some(receipt["post"]["seq"].clone());
         }
         if i == 2 {

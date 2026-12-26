@@ -178,6 +178,7 @@ impl WorkflowApplication {
                     return Err(format!("herder {tool} was refused: {code}"));
                 }
                 let result = crate::mcp::transport::trim_message_result(result,last);
+                let result = crate::mcp::transport::compact_coordination_receipt(result, tool);
                 let mut value = result.structured_content.unwrap_or(Value::Null);
                 if let Some(deprecated) = deprecated
                     && let Some(object) = value.as_object_mut()
