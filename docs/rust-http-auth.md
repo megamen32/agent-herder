@@ -122,10 +122,12 @@ Inventory from `src/web-ui/main.tsx`, panel components, settings clients and `fl
 | L | events/stream (SSE), transcript cursors and older history; session-images[/:id], session-files[/:id], composer/transcription. |
 | L | fleet/{hosts,inventory,sessions,session,control,create}, session-target remote routing, jobs[/:id[/cancel]], scheduled-tasks[/:kind/:id]. |
 | M | adapters, models, model-launch-verdict, fs/dirs, harness-runtime, statistics/activity, logs, resources/s21-lease, state-separation. |
-| L | autopilot/{choices,choices/select,overview,policy,goals/:h/:id,sessions/:h/:id}, automation/{launch-policy,project-launch}, session-autostart[/{harnesses/:h,sessions/:h/:id}]. |
+| L | autopilot/{overview,policy,goals/:h/:id,sessions/:h/:id,sessions/:h/:id/choice-status}, automation/{launch-policy,project-launch}, session-autostart[/{harnesses/:h,sessions/:h/:id}]. |
 | M | quota-lens/{codex,forecast,status,timeline,keys,rows,summary}, codex-quota-guard, hooks, hooks/prohibitions. |
 | L | settings (including audit, rollback, common/{opt-in,sync,restore}, background-indexing, connections/{check,revoke}, fleet-confirmation and automation/{disarm,stop-current}), mcp-connection, rag/{index,search/stream,settings}. |
 | M | Browser authorization-code login with PKCE, state, callback, protected session cookie and logout. Use local or forward-auth mode for the interactive panel today. |
+
+The retired panel `GET /api/autopilot/choices` and `POST /api/autopilot/choices/select` routes are no longer served. This does not remove legacy choice holds or their state files. Modern choice waits continue through ordinary human input to the selected session.
 
 ## Isolated acceptance
 

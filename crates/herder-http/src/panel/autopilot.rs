@@ -1,9 +1,8 @@
 //! `/api/autopilot/*`: the autopilot switches the web UI reads on every page load.
 //! The durable state is the files the Rust judge already reads (`autopilot-policy.json`,
-//! `sessions.json`, `choices.json` in the autopilot state directory). The decisions are
+//! `sessions.json` in the autopilot state directory). The decisions are
 //! in the pure sibling modules; these handlers read, decide, write and respond.
-//! Goal control and choice resume have no Rust backend yet and answer as unavailable.
-mod choices;
+//! Goal control has no Rust backend yet and answers as unavailable.
 mod choice_status;
 #[cfg(test)]
 mod choice_status_http_tests;
@@ -12,7 +11,7 @@ mod sessions;
 mod store;
 
 use super::*;
-use axum::routing::{get, post};
+use axum::routing::get;
 use std::{
     sync::Mutex,
     time::{SystemTime, UNIX_EPOCH},
@@ -23,10 +22,6 @@ type Reply = Result<Json<Value>, Error>;
 pub(super) fn routes() -> Router<Panel> {
     Router::new()
         .route("/api/autopilot/overview", get(overview))
-        .route("/api/autopilot/choices", get(choices))
-        // Compatibility: legacy choices may still hold sessions; no selector
-        // may clear them through this obsolete, unported mutation.
-        .route("/api/autopilot/choices/select", post(select_choice))
         .route("/api/autopilot/sessions/{harness}/{id}/choice-status", get(choice_status::get))
         .route("/api/autopilot/policy", get(get_policy).put(put_policy))
         .route("/api/autopilot/goals/{harness}/{id}", get(goal).put(put_goal))
@@ -77,26 +72,6 @@ fn sessions_file() -> Result<Value, Error> {
 
 async fn overview() -> Reply {
     Ok(Json(sessions::overview(&effective(), &sessions_file()?)))
-}
-
-#[derive(Deserialize)]
-struct ChoiceQuery {
-    status: Option<String>,
-}
-
-async fn choices(Query(query): Query<ChoiceQuery>) -> Reply {
-    if query.status.as_deref().is_some_and(|status| status != "pending") {
-        return Err(bad("status must be pending"));
-    }
-    let empty = choices::empty_file();
-    let file = store::load(&store::choices_path(), empty, choices::valid_file).map_err(|()| unavailable())?;
-    Ok(Json(choices::view(&file, now().1)))
-}
-
-async fn select_choice(Json(body): Json<Value>) -> Reply {
-    choices::select_request(&body).map_err(bad)?;
-    // Resuming the agent on the selected goal has no Rust backend yet.
-    Err(error(StatusCode::SERVICE_UNAVAILABLE, "autopilot_choice_resume_unavailable"))
 }
 
 async fn get_policy() -> Reply {
