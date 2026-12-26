@@ -17,7 +17,7 @@ async fn owned_unconfirmed_legacy_draft_has_a_local_empty_history() {
         release_gate: None,
         observe_gate: None,
     });
-    let config = activity_config(home.path(), browser.clone());
+    let mut config = activity_config(home.path(), browser.clone());
     let mut sessions = Sessions::open(&config).await.unwrap();
     let key = sessions.drafts.create("local fixture").unwrap().id;
     let reference = format!("chatgpt::{key}");
@@ -44,5 +44,11 @@ async fn owned_unconfirmed_legacy_draft_has_a_local_empty_history() {
         assert!(args["params"]["expression"].as_str().unwrap_or("").contains("chatGptAccount"));
     }
     assert_eq!(result.unwrap(), json!([]));
+    // Empty local history is not a fallback for an unknown draft or a
+    // mismatched account pin.
+    let missing = "chatgpt::draft:11111111-1111-4111-8111-111111111111";
+    assert!(sessions.messages(&config, missing, 10).await.is_err());
+    config.scope = "b".repeat(64);
+    assert!(matches!(sessions.messages(&config, &reference, 10).await, Err(RpcError::Identity)));
     sessions.close().await;
 }
