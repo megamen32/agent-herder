@@ -48,6 +48,11 @@ function displayedDetail(state:unknown):{detail:PermissionDetail;detailHash:stri
 function shortText(text:string,limit=120):string{
   const chars=Array.from(text);return chars.length<=limit?text:chars.slice(0,limit).join('')+'…';
 }
+function previewTruncated(detail:PermissionDetail):boolean{
+  return [detail.toolName,detail.reason,detail.command,detail.resources&&JSON.stringify(detail.resources)]
+    .some(text=>typeof text==='string'&&Array.from(text).length>120);
+}
+
 
 export function nativePermissionActionability(state:unknown,target:NativePermissionActionTarget):NativePermissionActionability{
   if(!target.hostId||!state||typeof state!=='object'||Array.isArray(state))return 'unavailable';
@@ -142,6 +147,13 @@ export function NativePermissionStrip({session,onRefresh}:{session:{id:string;ha
   const exactTarget=evidence?.target?.hostId===session.hostId&&evidence?.target?.harness===session.harness&&evidence?.target?.sessionId===session.id;
   const requestId=permission?.id||(session.hostId?nativePermissionRequestId(permissionState,{hostId:session.hostId,harness:session.harness,sessionId:session.id}):undefined);
   const detail=exactTarget&&requestId&&evidence?.permissionId===requestId?displayedDetail(permissionState):undefined;
+  const detailRevision=React.useRef({hash:detail?.detailHash,revision:0});
+  if(detailRevision.current.hash!==detail?.detailHash)detailRevision.current={hash:detail?.detailHash,revision:detailRevision.current.revision+1};
+  const [inspectedRevision,setInspectedRevision]=React.useState<number>();
+  const needsInspection=Boolean(detail&&previewTruncated(detail.detail));
+  const canAllow=Boolean(detail&&(!needsInspection||expanded&&inspectedRevision===detailRevision.current.revision));
+  const openDetails=()=>{setExpanded(true);setInspectedRevision(detailRevision.current.revision);};
+  const toggleDetails=()=>{if(expanded){setExpanded(false);setInspectedRevision(undefined);}else openDetails();};
   const selectedTarget=requestId&&session.hostId&&detail?{hostId:session.hostId,harness:session.harness,sessionId:session.id,requestId,detailHash:detail.detailHash}:undefined;
   const selectedKey=requestId&&session.hostId?targetKey({hostId:session.hostId,harness:session.harness,sessionId:session.id,requestId}):undefined;
   const selectedKeyRef=React.useRef(selectedKey);selectedKeyRef.current=selectedKey;
@@ -155,7 +167,7 @@ export function NativePermissionStrip({session,onRefresh}:{session:{id:string;ha
     :actionability==='stale'?'Нативный запрос больше не ожидает ответа или его точная сессия изменилась.'
       :actionability==='unavailable'?(readError||'Не удалось подтвердить точный запрос. Ответьте в нативном окне.'):'Однократное разрешение выбранного запроса. Постоянные права не меняются.';
   const respond=async(response:NativePermissionResponse)=>{
-    if(!selectedTarget||!selectedKey||actionability!=='actionable'||checking||attempt)return;
+    if(!selectedTarget||!selectedKey||actionability!=='actionable'||checking||attempt||response==='allow'&&!canAllow)return;
     const capturedKey=selectedKey,capturedTarget=selectedTarget;
     setAttempts(previous=>({...previous,[capturedKey]:{requestId:capturedTarget.requestId,detailHash:capturedTarget.detailHash}}));
     const outcome=await approveOnce(capturedTarget,response);
@@ -166,14 +178,16 @@ export function NativePermissionStrip({session,onRefresh}:{session:{id:string;ha
   };
   return <div className="native-permission-strip" role="region" aria-label="Запрос разрешения">
     <div className="native-permission-row">
-      <button type="button" className="native-permission-toggle" aria-expanded={expanded} onClick={()=>setExpanded(!expanded)}><span aria-hidden="true">{expanded?'▾':'▸'}</span> Нужно разрешение</button>
+      <button type="button" className="native-permission-toggle" aria-expanded={expanded} onClick={toggleDetails}><span aria-hidden="true">{expanded?'▾':'▸'}</span> Нужно разрешение</button>
       {detail&&<span className="native-permission-tool">
         {detail.detail.toolName&&<span>{shortText(detail.detail.toolName)}</span>}
         {detail.detail.command&&<code style={{whiteSpace:'pre-wrap'}}>{shortText(detail.detail.command)}</code>}
         {detail.detail.resources&&<code aria-label="Точные ресурсы" style={{whiteSpace:'pre-wrap'}}>{shortText(JSON.stringify(detail.detail.resources))}</code>}
         {detail.detail.reason&&<span>{shortText(detail.detail.reason)}</span>}
       </span>}
-      {actionability==='actionable'&&!checking&&!result&&<><button type="button" className="native-permission-allow" disabled={sending} onClick={()=>void respond('allow')}>{sending?'Отправляю…':'Разрешить'}</button>
+      {actionability==='actionable'&&!checking&&!result&&<>
+      {canAllow?<button type="button" className="native-permission-allow" disabled={sending} onClick={()=>void respond('allow')}>{sending?'Отправляю…':'Разрешить'}</button>
+        :<button type="button" className="native-permission-refresh" disabled={sending} onClick={openDetails}>Показать полное описание перед разрешением</button>}
       <button type="button" className="native-permission-deny" disabled={sending} onClick={()=>void respond('deny')}>{sending?'Отправляю…':'Запретить'}</button></>}
       {!checking&&!result&&actionability!=='actionable'&&<span role="status">{actionability==='stale'?'Проверьте нативный запрос':'Ответьте в нативном окне'}</span>}
       {result&&<span role="status">{!requestId&&attempt?.requestId?`Запрос ${attempt.requestId}: `:''}{result.state==='sent'?'Ответ принят; запрос больше не ожидает ответа':result.state==='not_attempted'?'Описание изменилось; ответ не отправлен':'Исход не подтверждён; повтор не выполняется'}</span>}
