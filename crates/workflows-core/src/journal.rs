@@ -58,16 +58,23 @@ pub enum JournalValue {
         #[serde(default)]
         issued_rev: u64,
     },
-    Ok {
+    // Ahead of Ok with an Ok-shaped envelope (ok + value): a binary rolled back
+    // before this variant reads the record as Ok { value: null } instead of
+    // failing the whole journal, and this decoder prefers the marker over Ok.
+    Undefined {
+        undefined: bool,
+        #[serde(default)]
         ok: bool,
+        #[serde(default)]
         value: Value,
         #[serde(default)]
         rev: u64,
         #[serde(default)]
         issued_rev: u64,
     },
-    Undefined {
-        undefined: bool,
+    Ok {
+        ok: bool,
+        value: Value,
         #[serde(default)]
         rev: u64,
         #[serde(default)]
@@ -160,7 +167,7 @@ pub fn receipt_to_read<'a>(answer: &'a JournalValue, args: &Value) -> Option<&'a
 /// Legacy entries with no marker retain their JSON null fallback.
 pub fn step_journal_value(args: &Value) -> JournalValue {
     if args["undefined"] == true {
-        JournalValue::Undefined { undefined: true, rev: 0, issued_rev: 0 }
+        JournalValue::Undefined { undefined: true, ok: true, value: Value::Null, rev: 0, issued_rev: 0 }
     } else {
         JournalValue::Ok { ok: true, value: args.get("value").cloned().unwrap_or(Value::Null), rev: 0, issued_rev: 0 }
     }
@@ -214,8 +221,10 @@ pub fn stamp_journal(journal: &mut Journal, call: &PendingCall, value: JournalVa
             rev,
             issued_rev: call.issued_rev,
         },
-        JournalValue::Undefined { undefined, .. } => JournalValue::Undefined {
+        JournalValue::Undefined { undefined, ok, value, .. } => JournalValue::Undefined {
             undefined,
+            ok,
+            value,
             rev,
             issued_rev: call.issued_rev,
         },
