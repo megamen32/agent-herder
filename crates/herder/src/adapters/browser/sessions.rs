@@ -19,6 +19,7 @@ mod tab_regression;
 mod dot_tab_regression;
 mod activity;
 mod lifecycle;
+pub(super) use lifecycle::CloseProgress;
 mod messages;
 mod send;
 mod tool_pages;

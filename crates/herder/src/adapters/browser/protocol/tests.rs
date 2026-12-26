@@ -532,7 +532,7 @@ async fn a_send_overtakes_the_reads_that_wait_and_a_shutdown_does_not() {
 
 #[tokio::test]
 async fn exact_session_attachment_metadata_read_does_not_open_a_browser() {
-    let mut runner = Runner { config:config(Provider::ChatGpt), initialized:true, ready:true, sessions:None };
+    let mut runner = Runner { config:config(Provider::ChatGpt), initialized:true, ready:true, sessions:None, closing:Default::default() };
     let id = "chatgpt::c0010000-0000-4000-8000-000000000001";
     let metadata = runner.dispatch_once("getSession", &json!({"id":id,"options":{"attachmentDeliveryOnly":true}})).await.unwrap();
     assert_eq!(metadata["id"], id);
