@@ -28,35 +28,71 @@ fn semantic_refusal(options: &Value, harness: &str) -> Option<&'static str> {
 /// semantic search of the other harnesses still works.
 const NOT_INDEXED: &str = "no semantic index for this harness";
 
+fn scoped_filter(
+    owner_scope: &str,
+    harness: &str,
+    ids: &[&str],
+    project: Option<&str>,
+    window: Option<Window>,
+) -> Vec<Value> {
+    let mut must = vec![
+        json!({"key":"owner_scope","match":{"value":owner_scope}}),
+        json!({"key":"harness","match":{"value":harness}}),
+        json!({"key":"session_id","match":{"any":ids}}),
+        json!({"key":"embedding_model","match":{"value":rag::MODEL}}),
+        json!({"key":"embedding_dimensions","match":{"value":rag::DIMENSIONS}}),
+    ];
+    if let Some(project) = project {
+        must.push(json!({"key":"project","match":{"value":project}}));
+    }
+    if let Some(window) = window {
+        must.push(json!({"key":"timestamp_ms","range":{"gte":window.from_ms,"lt":window.to_ms}}));
+    }
+    must
+}
+
+fn matching_owner(hits: Vec<rag::Hit>, owner_scope: &str) -> Vec<rag::Hit> {
+    hits.into_iter()
+        .filter(|hit| hit.payload["owner_scope"].as_str() == Some(owner_scope)
+            && rag::payload_matches_embedding(&hit.payload))
+        .collect()
+}
+
 impl Stages {
     pub(super) const MAX_LIMIT: usize = 20;
 
     pub(super) fn fetch(
         input: &IndexedSearch,
-        harness: &str,
+        policy: &super::owner_policy::OwnerPolicy,
         ids: Vec<&str>,
         window: Option<Window>,
         limit: usize,
     ) -> Result<Self, &'static str> {
+        let harness = policy.harness.as_str();
+        let owner_scope = rag::scope::owner_scope(
+            &policy.principal.0,
+            &policy.instance,
+            &policy.generation,
+            harness,
+        );
         if !(1..=Self::MAX_LIMIT).contains(&limit) {
             return Err("invalid_limit");
         }
         if input.query.chars().count() > QUERY_LIMIT {
             return Err("search_query_limit_exceeded");
         }
-        let mut must = vec![
-            json!({"key":"harness","match":{"value":harness}}),
-            json!({"key":"session_id","match":{"any":ids}}),
-        ];
-        if let Some(project) = &input.project {
-            must.push(json!({"key":"project","match":{"value":project}}));
-        }
-        if let Some(window) = window {
-            must.push(json!({"key":"timestamp_ms","range":{"gte":window.from_ms,"lt":window.to_ms}}));
-        }
+        let must = scoped_filter(
+            &owner_scope,
+            harness,
+            &ids,
+            input.project.as_deref(),
+            window,
+        );
         let settings = rag::settings();
         let semantic = if input.mode == SearchMode::Exact || ids.is_empty() {
             Ok(vec![])
+        } else if !rag::migration_active(&settings) {
+            Err("Qwen migration not activated".into())
         } else if let Some(reason) = semantic_refusal(&settings["options"], harness) {
             Err(reason.into())
         } else {
@@ -81,6 +117,7 @@ impl Stages {
                     .join()
                     .unwrap_or_else(|_| Err("semantic worker unavailable".into()))
             })
+            .map(|hits| matching_owner(hits, &owner_scope))
         };
         Ok(Self {
             mode: input.mode,
@@ -128,7 +165,8 @@ impl Stages {
             let Some(reference) = allowed.get(id.as_str()) else {
                 continue;
             };
-            if row["harness"] != harness || seen.contains(&id) || !verify(&id, &mut row) {
+            if row["harness"] != harness || !rag::payload_matches_embedding(&row)
+                || seen.contains(&id) || !verify(&id, &mut row) {
                 continue;
             }
             seen.insert(id);
@@ -220,6 +258,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn owner_filter_preserves_main_date_range_and_rejects_foreign_or_legacy_hits() {
+        let filter = scoped_filter(
+            "owner-a",
+            "fixture",
+            &["native"],
+            Some("project"),
+            Some(Window {
+                from_ms: 10,
+                to_ms: 20,
+            }),
+        );
+        assert_eq!(
+            filter,
+            vec![
+                json!({"key":"owner_scope","match":{"value":"owner-a"}}),
+                json!({"key":"harness","match":{"value":"fixture"}}),
+                json!({"key":"session_id","match":{"any":["native"]}}),
+                json!({"key":"embedding_model","match":{"value":"qwen3-embedding-fast-1024-v1"}}),
+                json!({"key":"embedding_dimensions","match":{"value":1024}}),
+                json!({"key":"project","match":{"value":"project"}}),
+                json!({"key":"timestamp_ms","range":{"gte":10,"lt":20}}),
+            ]
+        );
+        let hits = [
+            json!({"owner_scope":"owner-a","embedding_model":"qwen3-embedding-fast-1024-v1","embedding_dimensions":1024}),
+            json!({"owner_scope":"owner-b","embedding_model":"qwen3-embedding-fast-1024-v1","embedding_dimensions":1024}),
+            json!({"owner_scope":"owner-a","embedding_model":"different-1024","embedding_dimensions":1024}),
+            json!({"owner_scope":"owner-a","embedding_dimensions":1024}),
+            json!({"owner_scope":"owner-a","embedding_model":"qwen3-embedding-fast-1024-v1"}),
+            json!({"owner_scope":"owner-a","embedding_model":"qwen3-embedding-fast-1024-v1","embedding_dimensions":3840}),
+            json!({}),
+        ]
+        .into_iter()
+        .map(|payload| rag::Hit {
+            score: 0.9,
+            payload,
+        })
+        .collect();
+        let scoped = matching_owner(hits, "owner-a");
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(scoped[0].payload["owner_scope"], "owner-a");
+    }
+    #[test]
     fn outages_use_only_exact_hits_and_semantic_rechecks_acl() {
         let base = json!({"hits":[{"session_ref":"allowed","excerpt":"needle"}],"coverage":"partial","total_hits":1});
         let allowed = BTreeMap::from([("local", "allowed")]);
@@ -232,10 +313,13 @@ mod tests {
         .combine(&mut exact, allowed.clone(), "codex", 1, 2, |_, _| true);
         assert_eq!(exact["semantic"], "unavailable");
         assert_eq!(exact["hits"], base["hits"]);
-        let hits = ["revoked", "local", "local"].map(|id| rag::Hit {
-            score: 0.9,
-            payload: json!({"harness":"codex","session_id":id,"text":"chunk"}),
-        });
+        let hits = [
+            json!({"harness":"codex","session_id":"local","text":"wrong model","embedding_model":"different-1024","embedding_dimensions":1024}),
+            json!({"harness":"codex","session_id":"local","text":"missing model","embedding_dimensions":1024}),
+            json!({"harness":"codex","session_id":"revoked","text":"chunk","embedding_model":"qwen3-embedding-fast-1024-v1","embedding_dimensions":1024}),
+            json!({"harness":"codex","session_id":"local","text":"chunk","embedding_model":"qwen3-embedding-fast-1024-v1","embedding_dimensions":1024}),
+            json!({"harness":"codex","session_id":"local","text":"chunk","embedding_model":"qwen3-embedding-fast-1024-v1","embedding_dimensions":1024}),
+        ].map(|payload|rag::Hit {score:0.9,payload});
         let mut semantic = base;
         Stages {
             mode: SearchMode::Semantic,
@@ -246,6 +330,7 @@ mod tests {
         assert_eq!(semantic["results"].as_array().unwrap().len(), 1);
         assert_eq!(semantic["results"][0]["session_id"], "local");
         assert_eq!(semantic["results"][0]["source"], "semantic");
+        assert_eq!(semantic["results"][0]["text"], "chunk");
     }
 
     #[test]

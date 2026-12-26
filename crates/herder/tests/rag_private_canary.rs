@@ -6,9 +6,19 @@ use std::{
 
 #[tokio::test]
 async fn real_client_reads_synthetic_canary_over_private_gateway() {
-    if std::env::var("HERDER_QDRANT_CANARY").as_deref() != Ok("1") {
+    // The old KaLM canary must never authorize this new collection.
+    if std::env::var("HERDER_QDRANT_QWEN1024_CANARY").as_deref() != Ok("1") {
         return;
     }
+    assert_eq!(
+        std::env::var("HERDER_QDRANT_CANARY_COLLECTION").as_deref(),
+        Ok(herder::rag::COLLECTION),
+        "explicit verified Qwen canary collection required"
+    );
+    assert!(
+        herder::rag::migration_active(&herder::rag::settings()),
+        "explicit verified Qwen activation required before canary network access"
+    );
     let url = reqwest::Url::parse(&std::env::var("AGENT_HERDER_QDRANT_URL").unwrap()).unwrap();
     assert_eq!(url.scheme(), "https");
     assert!(
@@ -37,7 +47,7 @@ async fn real_client_reads_synthetic_canary_over_private_gateway() {
         std::env::set_var("NO_PROXY", "127.0.0.1");
         std::env::set_var(
             "AGENT_HERDER_EMBEDDING_URL",
-            format!("http://{}", embeddings.local_addr().unwrap()),
+            format!("http://{}/v1/embeddings", embeddings.local_addr().unwrap()),
         );
         std::env::set_var("AGENT_HERDER_EMBEDDING_TOKEN", "synthetic-embedding-token");
     }
@@ -46,14 +56,14 @@ async fn real_client_reads_synthetic_canary_over_private_gateway() {
         let mut buf = [0; 65536];
         stream.read(&mut buf).unwrap();
         let body = format!(
-            "{{\"data\":[{{\"embedding\":[{}]}}]}}",
-            vec!["0"; 3840].join(",")
+            "{{\"model\":\"qwen3-embedding-fast-1024-v1\",\"data\":[{{\"index\":0,\"embedding\":[{}]}}]}}",
+            vec!["0"; 1024].join(",")
         );
         write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n{body}", body.len()).unwrap();
     });
     let hits = herder::rag::VectorIndex::configured().unwrap().search(
         "synthetic gateway canary",
-        vec![serde_json::json!({"key":"session_id","match":{"value":"herder-qdrant-gateway-canary-2026-12-15"}}), serde_json::json!({"key":"harness","match":{"value":"__gateway_canary__"}})],
+        vec![serde_json::json!({"key":"session_id","match":{"value":"herder-qdrant-gateway-canary-qwen1024-v1"}}), serde_json::json!({"key":"harness","match":{"value":"__gateway_canary__"}})],
         1,
     ).await.expect("private gateway search failed");
     server.join().unwrap();

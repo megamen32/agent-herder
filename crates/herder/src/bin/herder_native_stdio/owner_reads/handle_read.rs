@@ -321,7 +321,7 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
                 .map(|input| {
                     super::super::owner_rag::Stages::fetch(
                         input,
-                        &policy.harness,
+                        policy,
                         allowed_rows
                             .iter()
                             .map(|(_, a)| a.native_session_id.as_str())
