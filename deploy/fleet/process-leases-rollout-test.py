@@ -741,14 +741,14 @@ class ComponentAncestry(unittest.TestCase):
         (native / "fix.rs").write_text("// Native-only change\n")
         self.git(["add", "crates"])
         self.git(["commit", "-q", "-m", "native fix"])
-        native_source = self.git(["rev-parse", "HEAD"])
         tooling = self.repo / "deploy" / "fleet"
         tooling.mkdir(parents=True)
         (self.repo / "AGENTS.md").write_text("Operator instructions\n")
         skill = self.repo / "skills" / "native-recovery" / "SKILL.md"
         skill.parent.mkdir(parents=True)
         skill.write_text("Native recovery instructions\n")
-        (tooling / "rollout-recovery").write_text("operator command\n")
+        for name in ("rollout-recovery", "process-leases-browser-registration.py", "process-leases-browser-registration-contracts.py"):
+            (tooling / name).write_text("operator command\n")
         subprocess.run(["git", "add", "."], cwd=self.repo, check=True)
         subprocess.run(["git", "commit", "-qm", "operator tooling"], cwd=self.repo, check=True)
         native_source = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.repo, text=True).strip()

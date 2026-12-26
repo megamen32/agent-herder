@@ -237,7 +237,7 @@ pub(super) async fn submit_first(
     };
     let submitted = timeout_at(deadline, async {
         let prior = drafts.baseline_proof(deadline);
-        let mut result = page.submit_first(text, files, input, prior, &mut arm).await;
+        let mut result = page.submit_first(text, files, prior, &mut arm).await;
         // A foreign draft was refused before the submission ticket was armed.
         // Do not run a second send after any possible click.
         if should_prepare_foreign(&result, armed.get()) {
@@ -246,7 +246,6 @@ pub(super) async fn submit_first(
                 .submit_first(
                     text,
                     files,
-                    input,
                     drafts.baseline_proof(deadline),
                     &mut arm,
                 )

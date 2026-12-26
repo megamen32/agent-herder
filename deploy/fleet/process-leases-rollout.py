@@ -842,11 +842,11 @@ def scheduler_source(git_dir, proposed, migration, receipt):
     git = ["git", "--git-dir", str(git_dir)]
     # A Rust-only rollout can retain the separately pinned, running scheduler.
     # Require identical inputs outside native code, its release tools and tests.
-    excluded = ["crates/herder", "tests", "docs", "bugs.md", "AGENTS.md",
-                "skills/native-recovery/SKILL.md",
-                "deploy/fleet/process-leases-candidate.py", "deploy/fleet/process-leases-rollout.py",
-                "deploy/fleet/rollout-node.py", "deploy/fleet/process-leases-ts-runtime.py",
-                "deploy/fleet/process-leases-adapters-test.py", "deploy/fleet/process-leases-rollout-test.py",
+    excluded = ["crates/herder", "tests", "docs", "bugs.md", "AGENTS.md", "skills/native-recovery/SKILL.md",
+                "deploy/fleet/process-leases-candidate.py", "deploy/fleet/process-leases-browser-registration.py",
+                "deploy/fleet/process-leases-rollout.py", "deploy/fleet/rollout-node.py",
+                "deploy/fleet/process-leases-ts-runtime.py", "deploy/fleet/process-leases-adapters-test.py",
+                "deploy/fleet/process-leases-browser-registration-contracts.py", "deploy/fleet/process-leases-rollout-test.py",
                 # Operator tools added by #118 are outside the scheduler build.
                 "deploy/fleet/rollout-recovery", "deploy/fleet/recovery_owner_update.py",
                 "deploy/fleet/test_recovery_owner_update.py", "deploy/fleet/README.md"]

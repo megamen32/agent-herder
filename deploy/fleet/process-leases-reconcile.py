@@ -42,7 +42,7 @@ FAILED_PAIRED_KIND = "herder-paired-rollout-failed-reconciliation-v1"
 EFFECTS_KIND = "herder-controlled-rollout-effects-terminal-v1"
 FAILED_PLAN_KIND = "herder-canonical-failed-reconciliation-plan-v1"
 SOURCE_FILES = ("process-leases-reconcile.py", "process-leases-rollout.py",
-                "process-leases-scheduler-readiness.py", "process-leases-candidate.py",
+                "process-leases-scheduler-readiness.py", "process-leases-candidate.py", "process-leases-browser-registration.py",
                 "launch-v1-core.py", "release_gate.py", "main_guard.py")
 
 

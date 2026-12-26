@@ -63,6 +63,16 @@ class Contracts(unittest.TestCase):
             consumer_receipt=self.root/'unused-consumer',scheduler_proof=self.root/'unused-scheduler')
         self.native_calls, self.native_effects = 0, 0
 
+    def test_registration_helper_changes_validator_source_pins(self):
+        helper = "process-leases-browser-registration.py"
+        for name in set(r.SOURCE_FILES) | {helper}:
+            c.create(self.root / name, b"synthetic source")
+        with patch.object(r, "HERE", self.root):
+            before = r.source_pins()
+            (self.root / helper).write_bytes(b"changed synthetic source")
+            after = r.source_pins()
+        self.assertNotEqual(before, after)
+
     def test_interrupted_install_rejects_occupancy_from_another_directory(self):
         self.state.update(error_type='FileExistsError',
                           recovery_evidence={'outcome': 'baseline', 'runtime': self.state['baseline_runtime']})

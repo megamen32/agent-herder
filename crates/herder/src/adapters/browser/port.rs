@@ -469,7 +469,6 @@ impl Page {
         text: &str,
         files: &[BrowserAttachment],
         recovery: Option<&RecoveryInput>,
-        _input: &str,
     ) -> Result<(String, String), BrowserSubmitError> {
         match self {
             Self::ChatGpt(page) => {
@@ -489,7 +488,6 @@ impl Page {
         &mut self,
         text: &str,
         files: &[BrowserAttachment],
-        _input: &str,
         prior_home: Option<(Vec<String>, i64)>,
         arm_attempt: F,
     ) -> Result<(String, String), BrowserSubmitError>
