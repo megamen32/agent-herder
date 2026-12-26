@@ -70,13 +70,14 @@ pub(super) fn tracked_children_at(binding: &BoundOwner, now_ms: u64) -> Result<V
             }
             (Some(callback.sender.clone()), Some(callback))
         } else {
-            (
-                serde_json::from_str::<AttributionRecord>(&raw)
-                    .ok()
-                    .filter(|record| !record.callback_disabled)
-                    .and_then(|record| record.created_by_session),
-                None,
-            )
+            let creator = serde_json::from_str::<AttributionRecord>(&raw)
+                .ok()
+                .filter(|record| !record.callback_disabled)
+                .and_then(|record| record.created_by_session);
+            let creator = creator.filter(|parent| {
+                !creator_has_enrolled_cloud_parent(&reference, parent, &enrolled_cloud_parents)
+            });
+            (creator, None)
         };
         if let Some(parent) = parent {
             result.push(TrackedChild {
