@@ -426,12 +426,19 @@ fn workflow_owner_response(result: Result<(), crate::oauth::Denied>) -> Option<R
     result.err().map(crate::oauth::oauth_error)
 }
 
+/// The one sign-in besides the owner's that may look at the panel, and only look.
+fn panel_reader<'a>(method: &axum::http::Method, configured: Option<&'a str>) -> Option<&'a str> {
+    configured.filter(|name| !name.trim().is_empty() && method.is_safe())
+}
+
 async fn workflow_owner(
     State(oauth): State<Arc<crate::oauth::OAuthService>>,
     request: Request,
     next: Next,
 ) -> Response {
-    if let Some(response) = workflow_owner_response(oauth.check_owner(request.headers()).await) {
+    let reader = std::env::var("AGENT_HERDER_SSO_READER").ok();
+    let admitted = oauth.check_panel(request.headers(), panel_reader(request.method(), reader.as_deref()));
+    if let Some(response) = workflow_owner_response(admitted.await) {
         return response;
     }
     next.run(request).await
@@ -533,6 +540,21 @@ mod workflow_access_tests {
                 serde_json::from_slice::<Value>(&body).unwrap(),
                 json!({"error": code})
             );
+        }
+    }
+
+    #[test]
+    fn panel_reader_is_named_and_only_reads() {
+        use axum::http::Method;
+        for (method, configured, expected) in [
+            (Method::GET, Some("agent-qa"), Some("agent-qa")),
+            (Method::HEAD, Some("agent-qa"), Some("agent-qa")),
+            (Method::POST, Some("agent-qa"), None),
+            (Method::DELETE, Some("agent-qa"), None),
+            (Method::GET, None, None),
+            (Method::GET, Some(" "), None),
+        ] {
+            assert_eq!(panel_reader(&method, configured), expected, "{method} {configured:?}");
         }
     }
 
