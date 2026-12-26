@@ -9,6 +9,7 @@ const key = 'chatgpt:chatgpt::11111111-2222-4333-8444-555555555555';
 const browser = await chromium.launch({executablePath:process.env.HERDER_FIXTURE_CHROMIUM});
 try {
   const settingsPage=await browser.newPage({viewport:{width:1363,height:820}});
+  settingsPage.on("pageerror", error=>console.error(error.message));
   try {
     const calls=[];
     const record={state:'revoked',centerUrl:'https://center.fixture',purpose:'noticeplace.health-analysis',permissions:[],connectedAt:'2026-12-01T00:00:00Z',revokedAt:'2026-12-02T00:00:00Z'};
@@ -22,6 +23,10 @@ try {
         calls.push([method,url.pathname]);
         return route.fulfill({json:{ok:true,connection:record}});
       }
+      if(url.pathname==='/api/settings/audit')return route.fulfill({json:{records:[]}});
+      if(url.pathname==='/api/mcp-connection')return route.fulfill({status:503,json:{available:false,error:'mcp_oauth_managed_at_edge'}});
+      if(url.pathname.startsWith('/api/settings/'))return route.fulfill({status:503,json:{error:'fixture unavailable'}});
+      if(url.pathname==='/api/models')return route.fulfill({json:{models:[]}});
       if(url.pathname==='/api/automation/project-launch'){
         calls.push([method,url.pathname]);
         return route.fulfill({status:503,json:{ok:false,error:'owner_capability_unavailable'}});
@@ -40,7 +45,7 @@ try {
     assert.equal(await section.getByRole('textbox',{name:'Адрес центра уведомлений'}).inputValue(),'https://unsaved.fixture','recheck does not overwrite unsaved draft');
     assert.ok((await section.innerText()).includes('Разрешение ключа для запуска не проверено'));
     console.log('Notice Place revocation fixture: GET-only saved-record check; actual key unknown; draft retained');
-  } finally {await settingsPage.close();}
+  } catch(error){console.error((await settingsPage.locator("body").innerText()).slice(0,1800));throw error;} finally {await settingsPage.close();}
   for (const width of [1440, 1180, 1024, 901, 900, 390, 314]) {
     const page = await browser.newPage({viewport:{width,height:820}});
     try {
