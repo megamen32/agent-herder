@@ -4,7 +4,7 @@ import path from 'node:path';
 
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || 'playwright-core');
 const root = path.resolve(process.env.BUILD_DIR || 'dist/web-static');
-const origin = 'http://bezharness-inspector-fixture.test';
+const origin = 'https://bezharness-inspector-fixture.test';
 const key = 'chatgpt:chatgpt::11111111-2222-4333-8444-555555555555';
 const browser = await chromium.launch({executablePath:process.env.HERDER_FIXTURE_CHROMIUM});
 try {
@@ -54,4 +54,47 @@ try {
       console.log(width+'px: '+JSON.stringify(layout));
     } finally { await page.close(); }
   }
+  // Label editor uses only mock HTTP: deferred read must not erase a typed draft.
+  const page=await browser.newPage({viewport:{width:1363,height:820}});
+  try {
+    const hostId='fixture-host', id='chatgpt::11111111-2222-4333-8444-555555555555';
+    const session={id,harness:'chatgpt',hostId,title:'Label fixture',cwd:'/fixture',status:'idle',messageCount:0,meta:{}};
+    let releaseRead, seenRead;
+    const delayed=new Promise(resolve=>{releaseRead=resolve});
+    const readStarted=new Promise(resolve=>{seenRead=resolve});
+    const writes=[];
+    await page.route('**/*',async route=>{
+      const url=new URL(route.request().url()),method=route.request().method();
+      if(url.origin!==origin)return route.abort();
+      if(url.pathname==='/')return route.fulfill({contentType:'text/html',body:await fs.readFile(path.join(root,'index.html'))});
+      if(url.pathname.startsWith('/assets/'))return route.fulfill({path:path.join(root,url.pathname)});
+      if(url.pathname==='/api/sessions/label'){
+        if(method==='GET'){
+          assert.equal(url.searchParams.get('hostId'),hostId);assert.equal(url.searchParams.get('sessionId'),id);
+          seenRead();await delayed;return route.fulfill({json:{label:{project:'prior',goal:'stored goal'}}});
+        }
+        const body=route.request().postDataJSON();writes.push(body);
+        return route.fulfill({json:{ok:true,renamed:false,label:{project:body.project,goal:'stored goal'}}});
+      }
+      if(method!=='GET')return route.abort();
+      if(url.pathname==='/api/fleet/hosts')return route.fulfill({json:{hosts:[],complete:true,defaultHostId:hostId,scopeKey:'fixture'}});
+      if(url.pathname==='/api/fleet/inventory')return route.fulfill({json:{hosts:[],pages:[],scopeKey:'fixture'}});
+      if(url.pathname.endsWith('/inspect'))return route.fulfill({status:503,json:{error:'fixture unavailable'}});
+      if(url.pathname.startsWith('/api/sessions/')&&url.pathname.endsWith('/details'))return route.fulfill({json:{session,messages:[]}});
+      return route.fulfill({json:{sessions:[session],total:1,applied:{},hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
+    });
+    await page.goto(origin+'/#/session/'+encodeURIComponent(key));
+    await page.getByRole('button',{name:'Панель сессии'}).click();
+    const labels=page.locator('.session-metadata');
+    await labels.waitFor({timeout:8000});
+    await readStarted;
+    await labels.getByLabel('Проект',{exact:true}).fill('typed draft');
+    releaseRead();
+    await page.waitForFunction(()=>document.querySelector('.session-metadata input[placeholder="цель"]')?.value==='stored goal');
+    assert.equal(await labels.getByLabel('Проект',{exact:true}).inputValue(),'typed draft');
+    await labels.getByRole('button',{name:'Сохранить',exact:true}).click();
+    await labels.getByText(/Метка сохранена/).waitFor();
+    assert.deepEqual(writes,[{sessionId:id,harness:'chatgpt',hostId,project:'typed draft'}]);
+    console.log('label fixture: verified host, deferred read retained typed project, one partial mock save');
+  } catch(error){console.error((await page.locator("body").innerText()).slice(-1500));throw error;} finally {await page.close();}
 } finally { await browser.close(); }

@@ -247,15 +247,6 @@ pub(super) fn write_failure(status: StatusCode, body: &Value) -> (StatusCode, Va
     )
 }
 
-/// The label store is not ported. Reads and writes answer explicitly so the
-/// panel shows that nothing was stored.
-pub(super) fn label_unavailable() -> (StatusCode, Value) {
-    (
-        StatusCode::SERVICE_UNAVAILABLE,
-        json!({"ok": false, "error": "Метаданные сессии ещё не перенесены на Rust-сервер; ничего не сохранено."}),
-    )
-}
-
 pub(super) fn label_query(session_id: Option<&str>, harness: Option<&str>) -> Result<(String, String), String> {
     Ok((required("sessionId", session_id)?, required("harness", harness)?))
 }
