@@ -217,7 +217,7 @@ async fn an_unanswered_capability_lookup_does_not_hold_the_opened_chat() {
         .await
         .unwrap();
     assert_eq!(page["messages"], json!([]));
-    assert_eq!(page["attachmentDelivery"]["available"], false);
+    assert_eq!(page["attachmentDelivery"]["available"], true);
     assert_eq!(page["attachmentDelivery"]["reason"], "attachment_capabilities_unknown");
     server.abort();
 }

@@ -34,21 +34,15 @@ async fn capabilities(panel: &Panel, scope: &Scope) -> Capabilities {
         .unwrap_or_default()
 }
 /// An opened chat must not wait for a slow machine: past this the page says the
-/// capabilities are not known yet, and its next refresh asks again.
+/// capabilities are not known yet; upload and send ask the owner again.
 const DETAIL_LOOKUP: std::time::Duration = std::time::Duration::from_secs(2);
 
 pub(super) async fn detail_view(panel: &Panel, harness: &str, id: &str, mapping: &Value) -> Value {
     let Some(scope) = Scope::verified(&panel.host, harness, id, mapping) else {
         return json!({"available":false,"reason":"unverified_owner"});
     };
-    match tokio::time::timeout(DETAIL_LOOKUP, capabilities(panel, &scope)).await {
-        Ok(known) => known.view(&scope),
-        Err(_) => {
-            let mut view = Capabilities::default().view(&scope);
-            view["reason"] = json!("attachment_capabilities_unknown");
-            view
-        }
-    }
+    let known = tokio::time::timeout(DETAIL_LOOKUP, capabilities(panel, &scope)).await;
+    owner::detail(&scope, known.ok())
 }
 fn refused(code: &str, message: &str) -> Error {
     (
