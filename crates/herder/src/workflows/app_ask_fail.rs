@@ -48,6 +48,13 @@ impl WorkflowApplication {
         allow_retry: bool,
         expected: Option<&Value>,
     ) {
+        self.finish_ask_failure(id, source, journal, call, error, allow_retry, expected, false);
+    }
+
+    pub(super) fn finish_ask_failure(
+        &self, id: &str, source: &str, journal: &Journal, call: &PendingCall,
+        error: &str, allow_retry: bool, expected: Option<&Value>, proven_unsent: bool,
+    ) {
         let allow_retry = allow_retry && call.args["mutating"] != true && super::ask_accepted::may_resend(expected);
         let class = classify(error);
         let now = unix_ms();
@@ -71,6 +78,7 @@ impl WorkflowApplication {
             AskError::Permanent => "permanent",
         };
         let mut active = false;
+        let mut unsent = false;
         let saved = self.jobs.update(id, |job| {
             if expected.is_none_or(|expected| poll_matches(job, &call.key, expected))
                 && job.state == JobState::Waiting
@@ -78,6 +86,11 @@ impl WorkflowApplication {
             {
                 active = true;
                 let dispatch = &mut result["dispatch"][&call.key];
+                unsent = proven_unsent && dispatch["dispatched"] != true
+                    && dispatch["attempts"] == 1
+                    && dispatch["create_check_at"].is_null()
+                    && !super::ask_accepted::reconcile::armed(dispatch)
+                    && (dispatch["session_ref"].is_null() || call.args["session"] == dispatch["session_ref"]);
                 if has_status(error, "429")
                     && let Ok(key) = serde_json::from_value::<SlotKey>(dispatch["slot"].clone())
                 {
@@ -109,7 +122,7 @@ impl WorkflowApplication {
             call,
             JournalValue::Err {
                 ok: false,
-                error: format!("workflow_ask:{}", json!({"action":action,"error":error})),
+                error: format!("workflow_ask:{}", json!({"action":action,"error":error,"unsent":unsent})),
                 rev: 0,
                 issued_rev: 0,
             },

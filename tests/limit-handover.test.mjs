@@ -19,6 +19,34 @@ test('time boundaries, clearance and continuation cap', () => {
   ]) assert.equal(nextMove(prior, reading, reset - remaining * minute), expected);
 });
 
+test('only proven unsent starts retry, with capped delays and one winning tick', async () => {
+  const f=setup(); f.time=reset-60*minute;
+  f.failure=Object.assign(Error('opaque'),{unsent:true});
+  await main();
+  for(const [index,delay] of [1,2,5,10,10].entries()) {
+    f.time+=delay*minute-1; await main(); assert.equal(f.asks.length,index+1);
+    f.time++; await Promise.all([main(),main()]); assert.equal(f.asks.length,index+2);
+    assert.equal(f.asks.at(-1).options.session,undefined);
+  }
+  f.time=reset-9*minute; await main(); assert.equal(f.asks.length,6);
+  f.time=reset; await main(); assert.equal(f.rows[0].value.phase,'done');
+  assert.equal(f.deliveries.length,0);
+});
+
+test('ambiguous start stays claimed even with a busy error', async () => {
+  const f=setup(); f.failure=Error('busy 502'); await main();
+  f.time+=10*minute; await main(); assert.equal(f.asks.length,1);
+});
+
+test('unsent continuation restores report, original session and round budget', async () => {
+  const f=setup(); await main(); f.failure={unsent:true}; await main();
+  assert.equal(f.rows[0].value.phase,'answered');
+  assert.equal(f.rows[0].value.rounds,0);
+  f.time+=minute; f.failure=null; await main();
+  assert.equal(f.asks.length,3); assert.match(f.asks[2].prompt,/done: sent/);
+  assert.equal(f.asks[2].options.session,'session:deputy');
+});
+
 function setup() {
   const f = { time:reset-30*minute, reading:limited, asks:[], deliveries:[], letters:[], rows:[], warnings:[] };
   globalThis.now = async () => f.time;
@@ -43,8 +71,10 @@ function setup() {
     throw Error(tool);
   };
   globalThis.ask = async (prompt, options) => {
+    assert.equal(options.onlyUnsent,true);
     assert.equal(f.rows[0].value.phase,'asking');
     f.asks.push({prompt,options});
+    if(f.failure) throw f.failure;
     return f.answer ?? 'done: sent';
   };
   globalThis.deliver = async args => {
