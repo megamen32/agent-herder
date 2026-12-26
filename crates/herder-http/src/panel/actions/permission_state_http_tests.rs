@@ -8,12 +8,13 @@ use herder::{
 use rmcp::model::CallToolResult;
 use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
 
-struct PermissionOwner { calls: AtomicUsize, reply: std::sync::Mutex<Value> }
+struct PermissionOwner { resolves: AtomicUsize, calls: AtomicUsize, reply: std::sync::Mutex<Value> }
 impl ApplicationPort for PermissionOwner {
     fn call<'a>(&'a self, identity: &'a ConnectionIdentity, request: catalog::Request) -> ApplicationFuture<'a> {
         Box::pin(async move {
             assert!(matches!(identity.caller(), Caller::Principal(p) if p.id.0 == "fixture-owner"));
             if let catalog::Request::Session(catalog::Session::Resolve { harness, native_session_id, node_ref }) = request {
+                self.resolves.fetch_add(1, Ordering::SeqCst);
                 if harness != "zcode" || native_session_id != "fixture-session" || node_ref.as_deref() != Some("fixture-host") {
                     return Some(CallToolResult::structured_error(json!({"code":"native_session_not_registered","effect":"none"})));
                 }
@@ -47,7 +48,7 @@ fn summary() -> Value {
 async fn exact_permission_state_get_is_read_only_and_never_exposes_pending_details() {
     let dir = tempfile::tempdir().unwrap();
     let authority = Arc::new(ScopedAuthority::new(dir.path().join("db"),dir.path().join("gate"),"fixture".into()).unwrap());
-    let fixture = Arc::new(PermissionOwner { calls: AtomicUsize::new(0), reply: std::sync::Mutex::new(summary()) });
+    let fixture = Arc::new(PermissionOwner { resolves: AtomicUsize::new(0), calls: AtomicUsize::new(0), reply: std::sync::Mutex::new(summary()) });
     let owner = Arc::new(ScopedTaskServer::new(ConnectionIdentity::new(Caller::Principal(VerifiedPrincipal { id: PrincipalId("fixture-owner".into()) }),None),vec![],authority,fixture.clone()));
     let panel = Panel { sources: crate::panel::fixed_sources(vec![crate::panel::Source::new("fixture-instance","fixture-host","zcode",owner.clone())]),server:owner.into(),harness:"zcode".into(),host:"fixture-host".into() };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -80,8 +81,11 @@ async fn exact_permission_state_get_is_read_only_and_never_exposes_pending_detai
         let response=client.get(format!("{base}/api/sessions/{h}/{id}/permissions?hostId={host}")).send().await.unwrap();
         assert!(!response.status().is_success());
     }
+    let reads_before_post=fixture.calls.load(Ordering::SeqCst);
+    let resolves_before_post=fixture.resolves.load(Ordering::SeqCst);
     let mode=client.post(&url).json(&json!({"hostId":"fixture-host","inputId":"never","expectedCurrentMode":"yolo","mode":"yolo"})).send().await.unwrap();
-    assert_eq!(mode.status(),reqwest::StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(fixture.calls.load(Ordering::SeqCst),4);
+    assert_eq!(mode.status(),reqwest::StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(fixture.resolves.load(Ordering::SeqCst),resolves_before_post);
+    assert_eq!(fixture.calls.load(Ordering::SeqCst),reads_before_post);
     server.abort();
 }

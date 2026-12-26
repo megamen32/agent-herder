@@ -42,7 +42,7 @@ pub(super) fn routes() -> Router<Panel> {
         )
         .route(
             "/api/sessions/{harness}/{id}/permissions",
-            get(permissions_get).post(permissions_mode_set),
+            get(permissions_get),
         )
         .route(
             "/api/sessions/{harness}/{id}/permissions/{request_id}",
@@ -162,17 +162,6 @@ async fn permissions_get(
         session_ref.to_owned(), instance_ref.to_owned(), host.clone(), harness.clone(), id.clone(),
     ).await;
     Ok(ok(permission_state_answer(&host, &harness, &id, result)))
-}
-
-async fn permissions_mode_set(
-    State(panel): State<Panel>,
-    Path((harness, id)): Path<(String, String)>,
-    Json(body): Json<Value>,
-) -> Result<Answer, Error> {
-    parse_mode_change(&body).map_err(|e| bad(&e))?;
-    let host = body["hostId"].as_str();
-    let _ = panel.target(&harness, host, &id).await?;
-    Ok(shaped((StatusCode::SERVICE_UNAVAILABLE, mode_change_not_attempted())))
 }
 
 async fn permission_discovery(

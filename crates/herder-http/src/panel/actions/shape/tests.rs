@@ -126,17 +126,6 @@ fn tier_state_shows_only_known_tiers() {
 }
 
 #[test]
-fn mode_change_validation_requires_every_field() {
-    let full = json!({"hostId": "h", "inputId": "i", "expectedCurrentMode": "a", "mode": "b"});
-    assert!(parse_mode_change(&full).is_ok());
-    for field in ["hostId", "inputId", "expectedCurrentMode", "mode"] {
-        let mut body = full.clone();
-        body[field] = json!("");
-        assert!(parse_mode_change(&body).is_err(), "{field}");
-    }
-}
-
-#[test]
 fn parse_respond_maps_decisions_and_refuses_remember() {
     let cases = [
         (json!({"hostId": "h", "response": "allow", "remember": false}), Some("allow")),

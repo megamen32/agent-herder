@@ -7,22 +7,41 @@ const root = path.resolve(process.env.BUILD_DIR || 'dist/web-static');
 const origin='https://bezharness-permission-fixture.test';
 const browser=await chromium.launch({executablePath:process.env.HERDER_FIXTURE_CHROMIUM,args:['--no-sandbox']});
 try {
-  for (const outcomeA of ['request_gone','unknown','detail_changed','missing_detail','long_detail','resource_detail','long_resources','ordered','ordered_all','stale_metadata']) {
+  for (const outcomeA of ['mode_readonly','request_gone','unknown','detail_changed','missing_detail','long_detail','resource_detail','long_resources','ordered','ordered_all','stale_metadata']) {
     const hostId='fixture-host',harness='opencode',id='ses_fixture';
     const target={hostId,harness,sessionId:id};
     const session={id,harness,hostId,title:'Synthetic permission',cwd:'/workspace/fixture',status:'needs_input',needsPermission:true,meta:{}};
     let pending='permission_A',finishA,changed=false,blocked=true;
     if(outcomeA==='stale_metadata')session.permissionDetails={id:'permission_B',toolName:'Stale metadata'};
     const holdA=new Promise(resolve=>{finishA=resolve});
-    const posts=[];
+    const posts=[],modeRequests=[];
+    let modeReads=0;
     const page=await browser.newPage({viewport:{width:1280,height:850}});
     page.setDefaultTimeout(5000);
     try {
+      if(outcomeA==='mode_readonly')await page.addInitScript(()=>{
+        localStorage.setItem('agent-herder.layout',JSON.stringify({chatListOpen:true,inspectorOpen:true,headerOpen:true,listFilter:'all'}));
+        const key='agent-herder.permission-mode-attempts:'+JSON.stringify(['fixture-host','opencode','ses_fixture']);
+        localStorage.setItem(key,'[]');
+        window.fixtureModeStorageCalls=[];
+        for(const method of ['getItem','setItem','removeItem']){
+          const original=Storage.prototype[method];
+          Storage.prototype[method]=function(k,...args){
+            if(k===key)window.fixtureModeStorageCalls.push(method);
+            return original.call(this,k,...args);
+          };
+        }
+      });
       await page.route('**/*',async route=>{
         const req=route.request(),url=new URL(req.url()),method=req.method(),p=url.pathname;
         if(url.origin!==origin)return route.abort();
         if(p==='/')return route.fulfill({contentType:'text/html',body:await fs.readFile(path.join(root,'index.html'))});
         if(p.startsWith('/assets/'))return route.fulfill({path:path.join(root,p)});
+        if(p.endsWith('/permissions')){
+          modeRequests.push(method);
+          if(method!=='GET')return route.fulfill({status:405,json:{ok:false}});
+          return route.fulfill({json:{available:true,permissionState:{target,scope:'session',currentMode:++modeReads===1?'default':'plan',canSetMode:false,pendingCount:2,observedAt:'2026-12-25T00:00:00Z'}}});
+        }
         if(method==='POST'&&p.includes('/permissions/')){
           const permissionId=p.split('/').at(-1),body=req.postDataJSON();
           posts.push([permissionId,body]);
@@ -46,12 +65,33 @@ try {
           const detail=outcomeA==='long_resources'?{toolName:'Fixture tool',command:'resource list',resources:['x'.repeat(150)+pending,'suffix-resource']}:outcomeA==='resource_detail'?{toolName:'Fixture tool',command:'a, b',resources:['a','b']}:outcomeA==='missing_detail'?{}:{toolName:'Fixture tool',reason:'Fixture reason',command:outcomeA==='long_detail'?'printf '+'x'.repeat(150)+pending:'printf '+pending+(changed&&pending==='permission_A'?' changed':'')};
           return route.fulfill({json:{target,permissionId:pending,state:'actionable',detail,detailHash:pending==='permission_A'?(changed?'c':'a').repeat(64):'b'.repeat(64),...(['ordered','ordered_all'].includes(outcomeA)?{pendingCount:outcomeA==='ordered'?(pending==='permission_A'?3:2):(pending==='permission_A'?2:1),position:outcomeA==='ordered'?2:1}:{})}});
         }
+        if(p.endsWith('/inspect'))return route.fulfill({status:503,json:{error:'fixture unavailable'}});
         if(p==='/api/fleet/hosts')return route.fulfill({json:{hosts:[],complete:true,defaultHostId:hostId,scopeKey:'fixture'}});
         if(p==='/api/fleet/inventory')return route.fulfill({json:{hosts:[],pages:[],scopeKey:'fixture'}});
         if(p.startsWith('/api/sessions/')&&p.endsWith('/details'))return route.fulfill({json:{session,messages:[]}});
         return route.fulfill({json:{sessions:[session],total:1,applied:{},hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
       });
       await page.goto(origin+'/#/session/'+encodeURIComponent(harness+':'+id));
+      if(outcomeA==='mode_readonly'){
+        await page.getByRole('region',{name:'Запрос разрешения'}).waitFor();
+        const inspector=page.getByRole('complementary',{name:'Сводка сессии'});
+        const toggle=page.getByRole('button',{name:'Панель сессии',exact:true});
+        await toggle.waitFor();
+        if(await toggle.getAttribute('aria-pressed')!=='true')await toggle.click();
+        await inspector.waitFor();
+        await inspector.getByText('Разрешения и диагностика',{exact:true}).click();
+        const mode=inspector.getByRole('region',{name:'Режим разрешений сессии'});
+        await mode.getByText('default',{exact:true}).waitFor();
+        await mode.getByText('2',{exact:true}).waitFor();
+        await mode.getByRole('button',{name:'Обновить',exact:true}).click();
+        await mode.getByText('plan',{exact:true}).waitFor();
+        assert.equal(await mode.locator('select').count(),0);
+        assert.equal(await mode.getByText('Применить к этой сессии',{exact:true}).count(),0);
+        assert.deepEqual(modeRequests,['GET','GET']);
+        assert.deepEqual(await page.evaluate(()=>window.fixtureModeStorageCalls),[],'retired mode attempt storage is untouched');
+        assert.equal(posts.length,0);
+        console.log('PASS read-only permission mode and refresh, no mode mutation or retired storage access');continue;
+      }
       const strip=page.getByRole('region',{name:'Запрос разрешения'});
       const allow=strip.getByRole('button',{name:'Разрешить',exact:true});
       if(outcomeA==='stale_metadata'){
@@ -144,6 +184,6 @@ try {
       assert.equal(await allow.count(),0,'old A must remain fenced even if a stale actionability read repeats A');
       assert.deepEqual(posts,[['permission_A',{hostId,response:'allow',remember:false,detailHash:'a'.repeat(64)}],['permission_B',{hostId,response:'deny',remember:false,detailHash:'b'.repeat(64)}]]);
       console.log('PASS exact A→B→stale A '+outcomeA);
-    } finally {finishA();await page.close();}
+    } catch(error){if(outcomeA==='mode_readonly')console.error((await page.locator('body').innerText()).slice(-4000));throw error;} finally {finishA();await page.close();}
   }
 } finally {await browser.close();}

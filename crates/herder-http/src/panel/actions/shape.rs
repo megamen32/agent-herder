@@ -5,7 +5,6 @@ use serde_json::{Value, json};
 
 pub(super) const MAX_KEY: usize = 512;
 pub(super) const MAX_HOST: usize = 255;
-pub(super) const MAX_MODE: usize = 128;
 const MAX_SAFE: u64 = (1 << 53) - 1;
 const PERMISSION_MODES_EXEC: [&str; 4] = ["unset", "smart", "full", "off"];
 
@@ -162,24 +161,6 @@ pub(super) fn permission_state_answer(
         .and_then(|value| verify_summary(value,&target));
     summary.map_or_else(|| permission_state_unavailable(host),
         |value| json!({"available":true,"hostId":host,"permissionState":value}))
-}
-
-/// Validates a permission-mode change. The change itself is not ported, so a
-/// valid request is answered as not attempted.
-pub(super) fn parse_mode_change(body: &Value) -> Result<(), String> {
-    bounded("hostId", &body["hostId"], MAX_HOST)?;
-    bounded("inputId", &body["inputId"], MAX_KEY)?;
-    bounded("expectedCurrentMode", &body["expectedCurrentMode"], MAX_MODE)?;
-    bounded("mode", &body["mode"], MAX_MODE)?;
-    Ok(())
-}
-
-pub(super) fn mode_change_not_attempted() -> Value {
-    json!({
-        "ok": false,
-        "state": "not_attempted",
-        "error": "Смена режима разрешений ещё не перенесена на Rust-сервер; ничего не отправлено.",
-    })
 }
 
 #[derive(Debug, PartialEq)]
