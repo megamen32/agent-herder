@@ -15,9 +15,8 @@ import React from "react";
  * promises a compatibility it did not see.
  *
  * The revocation is shown as it is: the record of the herder says that the
- * connection is revoked, and the probe of the revocation asks the route of
- * the launch whether it refuses the center now. The probe cannot authorize
- * anything and starts nothing.
+ * connection is revoked. That record is not proof that the launch authority
+ * rejects the original key; no read-only verification of that key exists.
  */
 
 export type ConnectionRecord = {
@@ -46,8 +45,6 @@ export type ConnectionCheck = {
 export const CONNECTIONS_ENDPOINT = "/api/settings/connections";
 export const CONNECTION_CHECK_ENDPOINT = "/api/settings/connections/check";
 export const CONNECTION_REVOKE_ENDPOINT = "/api/settings/connections/revoke";
-/** The route of the launch: the probe of the revocation asks it and nothing else. */
-export const LAUNCH_ENDPOINT = "/api/automation/project-launch";
 /** The purpose of the analysis of an incident: the route of the launch takes it and nothing else. */
 export const CONNECTION_PURPOSE = "noticeplace.health-analysis";
 
@@ -55,9 +52,9 @@ export const CONNECTION_PURPOSE = "noticeplace.health-analysis";
 export function connectionStateText(connection: ConnectionRecord | null): string {
   if (!connection) return "Подключение к центру уведомлений не настроено.";
   if (connection.state === "revoked") {
-    return `Подключение отозвано${connection.revokedAt ? ` ${connection.revokedAt}` : ""}. BezHarness больше не проверяет связь с центром.`;
+    return `Сохранённое состояние: подключение отозвано${connection.revokedAt ? ` ${connection.revokedAt}` : ""}.`;
   }
-  return `Подключено к ${connection.centerUrl ?? "центру уведомлений"}, цель — ${connection.purpose ?? "не названа"}.`;
+  return `Сохранённая запись подключения к ${connection.centerUrl ?? "центру уведомлений"}, цель — ${connection.purpose ?? "не названа"}.`;
 }
 
 /** The color of the state line, by the meaning of the state in both themes. */
@@ -89,48 +86,44 @@ export function checkEvidenceText(check: ConnectionCheck | null): string {
   return parts.join(" · ");
 }
 
-/** What the route of the launch answered to the probe of the revocation. */
-export type RevokeProbe = { status: number; code?: string; error?: string };
+/** The local saved record is distinct from proof of the launch key's authority. */
+export type SavedConnectionRead = { kind: "record"; connection: ConnectionRecord | null } | { kind: "unknown"; status: number };
 
-/**
- * The probe that shows whether the revocation is in force.
- *
- * The probe asks the herder's own route of the launch with a bearer that can
- * never authorize and with a body that the route refuses before any dispatch:
- * no executor starts, no session opens and nothing is created in the center.
- * The answer says whether the route refuses by the revoked connection or only
- * by the token.
- */
-export async function probeRevokedLaunch(fetchImpl: typeof fetch = fetch): Promise<RevokeProbe> {
+export function classifySavedConnectionRead(status: number, redirected: boolean, body: unknown): SavedConnectionRead {
+  const unknown: SavedConnectionRead = { kind: "unknown", status };
+  if (status !== 200 || redirected || !body || typeof body !== "object") return unknown;
+  const envelope = body as { ok?: unknown; connection?: unknown };
+  if (envelope.ok !== true) return unknown;
+  if (envelope.connection === null) return { kind: "record", connection: null };
+  if (!envelope.connection || typeof envelope.connection !== "object") return unknown;
+  const c = envelope.connection as ConnectionRecord;
+  if ((c.state !== "revoked" && c.state !== "connected") || typeof c.centerUrl !== "string" ||
+    typeof c.purpose !== "string" || typeof c.connectedAt !== "string" || !Array.isArray(c.permissions) ||
+    !c.permissions.every(value => typeof value === "string") ||
+    (c.state === "revoked" ? typeof c.revokedAt !== "string" || !c.revokedAt : c.revokedAt !== null) ||
+    (c.tokenFingerprint !== undefined && typeof c.tokenFingerprint !== "string")) return unknown;
+  return { kind: "record", connection: { centerUrl: c.centerUrl, purpose: c.purpose, permissions: c.permissions,
+    state: c.state, connectedAt: c.connectedAt, revokedAt: c.revokedAt, tokenFingerprint: c.tokenFingerprint } };
+}
+
+/** Read the saved record only. Never submit a launch, even with a dummy key. */
+export async function readSavedConnection(fetchImpl: typeof fetch = fetch): Promise<SavedConnectionRead> {
   try {
-    const response = await fetchImpl(LAUNCH_ENDPOINT, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        authorization: "Bearer herder-panel-revocation-probe",
-      },
-      body: JSON.stringify({ purpose: CONNECTION_PURPOSE }),
-    });
-    let body: { code?: string; error?: string } = {};
-    try {
-      body = (await response.json()) as { code?: string; error?: string };
-    } catch {
-      body = {};
-    }
-    return { status: response.status, code: body.code, error: body.error };
-  } catch (cause) {
-    return { status: 0, error: (cause as Error).message };
+    const response = await fetchImpl(CONNECTIONS_ENDPOINT, { method: "GET", cache: "no-store", redirect: "manual" });
+    return classifySavedConnectionRead(response.status, response.redirected, await response.json().catch(() => undefined));
+  } catch {
+    return { kind: "unknown", status: 0 };
   }
 }
 
-/** What the probe of the revocation says, in words. */
-export function revokeEffectText(probe: RevokeProbe | null): string {
-  if (!probe) return "";
-  if (probe.status === 0) return "Маршрут запуска не ответил на пробу отзыва.";
-  if (probe.code === "connection_revoked") {
-    return "Отзыв действует: маршрут запуска отказал центру по отозванному подключению — центр больше не получает разрешение на анализ инцидента.";
-  }
-  return "Отзыв записан в herder, но маршрут запуска анализа инцидента не смотрит на состояние подключения: центр ещё получает разрешение. Маршрут должен отказывать по состоянию подключения.";
+export function revokeEffectText(read: SavedConnectionRead | null): string {
+  if (!read) return "";
+  const local = read.kind === "unknown"
+    ? `Не удалось подтвердить сохранённую запись${read.status ? ` (HTTP ${read.status})` : ""}.`
+    : read.connection?.state === "revoked" ? "В herder сохранена запись об отзыве."
+      : read.connection?.state === "connected" ? "В herder подключение записано как действующее."
+        : "В herder нет сохранённой записи о подключении.";
+  return `${local} Разрешение ключа для запуска не проверено: нет доступной проверки этого ключа без запуска.`;
 }
 
 export function ConnectionsSection(): React.ReactElement {
@@ -140,7 +133,8 @@ export function ConnectionsSection(): React.ReactElement {
   const [permissions, setPermissions] = React.useState("");
   const [token, setToken] = React.useState("");
   const [check, setCheck] = React.useState<ConnectionCheck | null>(null);
-  const [revokeProbe, setRevokeProbe] = React.useState<RevokeProbe | null>(null);
+  const [savedRead, setSavedRead] = React.useState<SavedConnectionRead | null>(null);
+  const [connectionKnown, setConnectionKnown] = React.useState(false);
   const [confirming, setConfirming] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
   const [busy, setBusy] = React.useState(false);
@@ -150,10 +144,12 @@ export function ConnectionsSection(): React.ReactElement {
 
   const read = React.useCallback(async (): Promise<void> => {
     try {
-      const response = await fetch(CONNECTIONS_ENDPOINT);
-      const body = await response.json() as { ok?: boolean; connection?: ConnectionRecord | null };
-      const current = body.connection ?? null;
+      const result = await readSavedConnection();
+      if (result.kind === "unknown") { setSavedRead(result); return; }
+      const current = result.connection;
       setConnection(current);
+      setConnectionKnown(true);
+      if (current?.state === "revoked") setSavedRead(result);
       // The form shows the connection that is in effect, and the owner edits
       // the fields of that connection instead of writing them again.
       setCenterUrl(current?.centerUrl ?? "");
@@ -189,7 +185,8 @@ export function ConnectionsSection(): React.ReactElement {
       // The token is write-only: it is gone from the browser right away.
       setToken("");
       setCheck(null);
-      setRevokeProbe(null);
+      setSavedRead(null);
+      setConnectionKnown(true);
       setConfirming(false);
     } catch (cause) {
       setError((cause as Error).message);
@@ -216,13 +213,17 @@ export function ConnectionsSection(): React.ReactElement {
     }
   };
 
-  const runRevokeProbe = async (): Promise<void> => {
+  const runSavedRead = async (): Promise<void> => {
     setBusy(true);
     setError(null);
     try {
-      setRevokeProbe(await probeRevokedLaunch());
-    } catch (cause) {
-      setError((cause as Error).message);
+      const result = await readSavedConnection();
+      setSavedRead(result);
+      if (result.kind === "record") {
+        setConnection(result.connection);
+        setConnectionKnown(true);
+        setCheck(null);
+      }
     } finally {
       setBusy(false);
     }
@@ -232,21 +233,20 @@ export function ConnectionsSection(): React.ReactElement {
     setBusy(true);
     setError(null);
     try {
-      const response = await fetch(CONNECTION_REVOKE_ENDPOINT, { method: "POST" });
-      const body = await response.json() as { ok?: boolean; connection?: ConnectionRecord; error?: string };
-      if (!response.ok) {
-        setError(body.error ?? `сервер ответил ${response.status}`);
+      const response = await fetch(CONNECTION_REVOKE_ENDPOINT, { method: "POST", redirect: "manual" });
+      const result = classifySavedConnectionRead(response.status, response.redirected, await response.json().catch(() => undefined));
+      setSavedRead(result);
+      if (result.kind !== "record" || result.connection?.state !== "revoked") {
+        setError("Не удалось подтвердить запись об отзыве. Проверьте сохранённую запись.");
         return;
       }
-      setConnection(body.connection ?? null);
+      setConnection(result.connection);
+      setConnectionKnown(true);
       setCheck(null);
       setConfirming(false);
-      // The record says that the connection is revoked. The probe of the
-      // revocation asks the route of the launch whether it refuses the center
-      // now: the panel shows what is true, not what should be.
-      setRevokeProbe(await probeRevokedLaunch());
-    } catch (cause) {
-      setError((cause as Error).message);
+    } catch {
+      setSavedRead({ kind: "unknown", status: 0 });
+      setError("Не удалось подтвердить запись об отзыве. Проверьте сохранённую запись.");
     } finally {
       setBusy(false);
     }
@@ -255,7 +255,7 @@ export function ConnectionsSection(): React.ReactElement {
   return (
     <section className="herder-settings-block" aria-label="Подключение к центру уведомлений">
       <h2>Подключение к центру уведомлений</h2>
-      <p className={connectionStateClass(connection)} role="status">{connectionStateText(connection)}</p>
+      <p className={connectionStateClass(connection)} role="status">{connectionKnown ? `${savedRead?.kind === "unknown" ? "Последняя прочитанная запись: " : ""}${connectionStateText(connection)}` : "Сохранённое состояние подключения не подтверждено."}</p>
       <p className="herder-settings-hint">
         Подключение изолировано: herder хранит свою часть подключения в своём хранилище, общего env-файла нет.
         Проверка соединения подтверждает авторизацию и совместимость и не запускает исполнителя.
@@ -270,7 +270,7 @@ export function ConnectionsSection(): React.ReactElement {
         <p className="herder-settings-hint">Разрешения, выданные владельцем: {connection.permissions.join(", ")}.</p>
       ) : null}
       {connection?.connectedAt ? (
-        <p className="herder-settings-hint">Подключение подтверждено {connection.connectedAt}.</p>
+        <p className="herder-settings-hint">Запись подключения создана {connection.connectedAt}.</p>
       ) : null}
 
       <div className="herder-settings-row">
@@ -335,9 +335,9 @@ export function ConnectionsSection(): React.ReactElement {
             Отозвать
           </button>
         )}
-        {revoked ? (
-          <button type="button" className="herder-settings-button" onClick={() => { void runRevokeProbe(); }} disabled={busy}>
-            Проверить отзыв
+        {revoked || savedRead ? (
+          <button type="button" className="herder-settings-button" onClick={() => { void runSavedRead(); }} disabled={busy}>
+            Проверить сохранённую запись
           </button>
         ) : null}
       </div>
@@ -352,8 +352,8 @@ export function ConnectionsSection(): React.ReactElement {
           {checkEvidenceText(check) ? <p className="herder-settings-hint">{checkEvidenceText(check)}</p> : null}
         </>
       ) : null}
-      {revoked ? (
-        <p className="herder-settings-notice" role="status">{revokeEffectText(revokeProbe)}</p>
+      {savedRead ? (
+        <p className="herder-settings-notice" role="status">{revokeEffectText(savedRead)}</p>
       ) : null}
     </section>
   );

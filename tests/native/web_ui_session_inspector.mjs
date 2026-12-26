@@ -8,6 +8,58 @@ const origin = 'https://bezharness-inspector-fixture.test';
 const key = 'chatgpt:chatgpt::11111111-2222-4333-8444-555555555555';
 const browser = await chromium.launch({executablePath:process.env.HERDER_FIXTURE_CHROMIUM});
 try {
+  const settingsPage=await browser.newPage({viewport:{width:1363,height:820}});
+  settingsPage.on("pageerror", error=>console.error(error.message));
+  try {
+    const calls=[];
+    let record={state:'revoked',centerUrl:'https://center.fixture',purpose:'noticeplace.health-analysis',permissions:[],connectedAt:'2026-12-01T00:00:00Z',revokedAt:'2026-12-02T00:00:00Z'};
+    await settingsPage.route('**/*',async route=>{
+      const url=new URL(route.request().url()),method=route.request().method();
+      if(url.origin!==origin)return route.abort();
+      if(url.pathname==='/')return route.fulfill({contentType:'text/html',body:await fs.readFile(path.join(root,'index.html'))});
+      if(url.pathname.startsWith('/assets/'))return route.fulfill({path:path.join(root,url.pathname)});
+      if(url.pathname==='/api/settings')return route.fulfill({json:{ok:true,etag:'fixture',records:[],profiles:[],projects:[],secrets:[],environment:{present:false,values:{}},fleetNode:{hostId:'fixture',managedKeys:[],config:null},launchPolicy:{state:'missing'},audit:[]}});
+      if(url.pathname==='/api/settings/connections'){
+        calls.push([method,url.pathname]);
+        return route.fulfill({json:{ok:true,connection:record}});
+      }
+      if(url.pathname==='/api/settings/connections/revoke'){
+        calls.push([method,url.pathname]);
+        assert.equal(method,'POST');
+        record={...record,state:'revoked',revokedAt:'2026-12-03T00:00:00Z'};
+        return route.fulfill({json:{ok:true,connection:record}});
+      }
+      if(url.pathname==='/api/settings/audit')return route.fulfill({json:{records:[]}});
+      if(url.pathname==='/api/mcp-connection')return route.fulfill({status:503,json:{available:false,error:'mcp_oauth_managed_at_edge'}});
+      if(url.pathname.startsWith('/api/settings/'))return route.fulfill({status:503,json:{error:'fixture unavailable'}});
+      if(url.pathname==='/api/models')return route.fulfill({json:{models:[]}});
+      if(url.pathname==='/api/automation/project-launch'){
+        calls.push([method,url.pathname]);
+        return route.fulfill({status:503,json:{ok:false,error:'owner_capability_unavailable'}});
+      }
+      if(method!=='GET')return route.abort();
+      return route.fulfill({json:{sessions:[],total:0,applied:{},hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[],records:[]}});
+    });
+    await settingsPage.goto(origin+'/?page=settings');
+    const section=settingsPage.getByRole('region',{name:'Подключение к центру уведомлений'});
+    const button=section.getByRole('button',{name:/Проверить (сохранённую запись|отзыв)/});
+    await button.waitFor({timeout:8000});
+    await section.getByRole('textbox',{name:'Адрес центра уведомлений'}).fill('https://unsaved.fixture');
+    await button.click();
+    await settingsPage.waitForFunction(()=>[...document.querySelectorAll('button')].some(b=>/Проверить (сохранённую запись|отзыв)/.test(b.textContent)&&!b.disabled));
+    assert.deepEqual(calls,[['GET','/api/settings/connections'],['GET','/api/settings/connections']],'repeat checks only the saved record, never launch');
+    assert.equal(await section.getByRole('textbox',{name:'Адрес центра уведомлений'}).inputValue(),'https://unsaved.fixture','recheck does not overwrite unsaved draft');
+    assert.ok((await section.innerText()).includes('Разрешение ключа для запуска не проверено'));
+    record={...record,state:'connected',revokedAt:null};
+    await button.click();
+    await section.getByText(/В herder подключение записано как действующее/).waitFor();
+    await section.getByRole('button',{name:'Отозвать',exact:true}).click();
+    await section.getByRole('button',{name:'Точно отозвать',exact:true}).click();
+    await section.getByText(/В herder сохранена запись об отзыве/).waitFor();
+    assert.deepEqual(calls,[['GET','/api/settings/connections'],['GET','/api/settings/connections'],['GET','/api/settings/connections'],['POST','/api/settings/connections/revoke']], 'only explicit mocked local revoke writes; no launch probe');
+    assert.ok((await section.innerText()).includes('Разрешение ключа для запуска не проверено'));
+    console.log('Notice Place revocation fixture: GET-only saved-record check; actual key unknown; draft retained; one explicit local revoke');
+  } catch(error){console.error((await settingsPage.locator("body").innerText()).slice(0,1800));throw error;} finally {await settingsPage.close();}
   // Recovery is still available, but the retired Herder compaction settings never request their old endpoint.
   const recoveryPage=await browser.newPage({viewport:{width:1363,height:820}});
   try {
