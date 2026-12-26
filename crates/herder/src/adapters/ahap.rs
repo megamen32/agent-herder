@@ -137,8 +137,7 @@ impl State {
     /// UNKNOWN even after the runner exits.
     fn poison(&mut self) {
         self.usable = false;
-        // A runner that was sent away is finishing its work; what is left of it ends with the unit.
-        if farewell::leaving() {
+        if !farewell::kills(farewell::leaving()) {
             return;
         }
         #[cfg(unix)]
@@ -152,11 +151,13 @@ impl State {
                 let _ = self.child.kill();
                 let _ = self.child.wait();
             }
+            self.side.end();
         }
         #[cfg(not(unix))]
         {
             let _ = self.child.kill();
             let _ = self.child.wait();
+            self.side.end();
         }
     }
 }

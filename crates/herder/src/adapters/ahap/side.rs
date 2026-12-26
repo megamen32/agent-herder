@@ -11,7 +11,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     time::{Duration, Instant},
@@ -33,6 +33,8 @@ pub(super) struct Side {
     waiters: Mutex<HashMap<u64, mpsc::SyncSender<Value>>>,
     next: AtomicU64,
     instance: String,
+    // Set once herder has ended the runner itself.
+    ended: AtomicBool,
     // Side reads started and not yet finished; a runner swap waits for this to drain.
     active: AtomicUsize,
 }
@@ -53,6 +55,7 @@ impl Side {
             waiters: Mutex::new(HashMap::new()),
             next: AtomicU64::new(BASE),
             instance: instance.to_owned(),
+            ended: AtomicBool::new(false),
             active: AtomicUsize::new(0),
         })
     }
@@ -77,6 +80,14 @@ impl Side {
         if let Ok(mut writer) = self.writer.lock() {
             *writer = None;
         }
+    }
+
+    pub(super) fn end(&self) {
+        self.ended.store(true, Ordering::SeqCst);
+    }
+
+    pub(super) fn ended(&self) -> bool {
+        self.ended.load(Ordering::SeqCst)
     }
 
     /// Closes the runner's stdin after what was already queued, whoever else still holds a writer: also while a call is in

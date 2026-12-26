@@ -18,11 +18,30 @@ pub fn patience(left: Duration) -> Duration {
     PATIENCE.min(left)
 }
 
+/// Pure: whether a runner whose connection failed is killed. Once herder is leaving, it is finishing its work instead, and
+/// whatever is left of it ends with the unit.
+pub(super) fn kills(leaving: bool) -> bool {
+    !leaving
+}
+
+/// Pure: whether a runner is waited for: not when it left by itself (`eof`) or herder had ended it before (`ended`; the
+/// end of its output is then not always seen).
+fn awaited(eof: bool, ended: bool) -> bool {
+    !eof && !ended
+}
+
 struct Runner {
     instance: String,
     side: Weak<Side>,
-    /// Set when the runner closed its stdout: it has left.
-    gone: Arc<AtomicBool>,
+    /// Set when the runner closed its stdout.
+    eof: Arc<AtomicBool>,
+}
+
+impl Runner {
+    fn awaited(&self) -> bool {
+        // Without its side nobody holds the connection any more: it was ended with it.
+        awaited(self.eof.load(Ordering::Acquire), self.side.upgrade().is_none_or(|side| side.ended()))
+    }
 }
 
 static RUNNERS: Mutex<Vec<Runner>> = Mutex::new(Vec::new());
@@ -34,10 +53,10 @@ pub(super) fn leaving() -> bool {
 }
 
 /// Remembers a runner that was just started.
-pub(super) fn remember(instance: &str, side: &Arc<Side>, gone: &Arc<AtomicBool>) {
+pub(super) fn remember(instance: &str, side: &Arc<Side>, eof: &Arc<AtomicBool>) {
     let mut runners = RUNNERS.lock().unwrap_or_else(PoisonError::into_inner);
-    runners.retain(|runner| !runner.gone.load(Ordering::Acquire));
-    runners.push(Runner { instance: instance.to_owned(), side: Arc::downgrade(side), gone: gone.clone() });
+    runners.retain(Runner::awaited);
+    runners.push(Runner { instance: instance.to_owned(), side: Arc::downgrade(side), eof: eof.clone() });
     // One that started while the others were already sent away goes with them.
     if leaving() {
         side.hang_up();
@@ -52,9 +71,16 @@ pub fn dismiss_all(patience: Duration) -> Vec<String> {
     for side in runners.iter().filter_map(|runner| runner.side.upgrade()) {
         side.hang_up();
     }
-    let gone = |runner: &Runner| runner.gone.load(Ordering::Acquire);
-    wait_until(patience, || runners.iter().all(gone));
-    runners.into_iter().filter(|runner| !gone(runner)).map(|runner| runner.instance).collect()
+    wait_until(patience, || !runners.iter().any(Runner::awaited));
+    runners.into_iter().filter(Runner::awaited).map(|runner| runner.instance).collect()
+}
+
+#[test]
+fn table_a_leaving_herder_kills_nobody_and_waits_only_for_the_living() {
+    assert!(kills(false) && !kills(true));
+    for (eof, ended, expected) in [(false, false, true), (true, false, false), (false, true, false), (true, true, false)] {
+        assert_eq!(awaited(eof, ended), expected, "eof={eof} ended={ended}");
+    }
 }
 
 #[test]
