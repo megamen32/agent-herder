@@ -166,8 +166,11 @@ fn pid_of(root: &Path, instance: &str) -> Option<u32> {
 
 /// One MCP tool call, as a 2025 client sends it.
 async fn tool(base: &str, name: &str, arguments: Value) -> Value {
-    let answer = reqwest::Client::new()
-        .post(format!("{base}/mcp"))
+    call(reqwest::Client::new().post(format!("{base}/mcp")), name, arguments).await
+}
+
+async fn call(request: reqwest::RequestBuilder, name: &str, arguments: Value) -> Value {
+    let answer = request
         .header("accept", "application/json, text/event-stream")
         .header("mcp-protocol-version", "2025-06-18")
         .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
@@ -180,6 +183,51 @@ async fn tool(base: &str, name: &str, arguments: Value) -> Value {
     assert_eq!(status, 200, "{body}");
     let body: Value = serde_json::from_str(&body).unwrap();
     body["result"]["structuredContent"].clone()
+}
+
+async fn caller(base: &str, me: &str) -> Value {
+    let request = reqwest::Client::new()
+        .post(format!("{base}/mcp"))
+        .header("x-opencode-session", "ses_Late");
+    let read = call(request, "mailbox_read", json!({"topic":"wake", "me":me})).await;
+    assert!(read["wake"].is_object(), "{read}");
+    read["wake"]["session"].clone()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn caller_follows_the_owner_list_without_restart() {
+    let dir = tempfile::Builder::new().prefix("caller-")
+        .tempdir_in(std::env::var_os("HOME").unwrap()).unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let (db, gate) = seed(&root);
+    let first = profile(&root, &db, &gate, "a", "a", "local", &runner(&root, "a", None));
+    let script = include_str!("fixtures/refresh_adapter.py")
+        .replace("chatgpt", "opencode")
+        .replace("os.environ[\"AHAP_BROWSER_PAGE_ID\"]", "'late'");
+    let late = runner(&root, "late", Some(&script));
+    let path = root.join("late.json");
+    private(&path, &json!({
+        "database": db, "gate": gate, "generation": "generation",
+        "owner": {"kind":"opencode", "principal":"owner", "node":"local", "instance":"late",
+            "code_home":root, "cwd":root, "executable":late.0, "ahap_script":late.1,
+            "ahap_base_url":"http://127.0.0.1:1"}
+    }).to_string());
+    let list = write_list(&root, &[&first]);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sso = format!("http://{}/check", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let check = || async { (StatusCode::NO_CONTENT, [("X-GPTAdmin-User", "owner")]) };
+        axum::serve(listener, Router::new().fallback(check)).await.unwrap();
+    });
+    let herder = spawn(&root, &[&first], &list, &sso);
+    tool(&herder.base, "mailbox_post", json!({"topic":"wake","me":"seed","text":"hello"})).await;
+    assert_eq!(caller(&herder.base, "before").await, Value::Null);
+    write_list(&root, &[&first, &path]);
+    wait_for(&root, "late current", || is_current(&root, "late", &late.0).then_some(()));
+    assert_eq!(caller(&herder.base, "during").await, "opencode:ses_Late");
+    write_list(&root, &[&first]);
+    wait_for(&root, "late removed", || row(&root, "late").filter(|r| r["state"] == "needs_restart"));
+    assert_eq!(caller(&herder.base, "after").await, Value::Null);
 }
 
 /// The runner executable each instance reports through discover_instances.

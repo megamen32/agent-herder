@@ -4,8 +4,9 @@
 //! be read is unknown, never inactive.
 use super::quota_guard;
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Query, State},
+    http::HeaderMap,
 };
 use serde_json::{Value, json};
 use std::{collections::HashMap, path::PathBuf};
@@ -48,8 +49,9 @@ fn unknown(source: &'static str, reason: &str, facts: Value) -> Reading {
     }
 }
 
-fn trimmed(value: Option<&str>) -> Option<&str> {
-    value.map(str::trim).filter(|s| !s.is_empty())
+fn explicit_identifier(value: Option<&String>) -> Option<&str> {
+    value.map(String::as_str).filter(|s| !s.is_empty() && s.trim() == *s
+        && s.len() <= 4096 && !s.chars().any(char::is_control))
 }
 
 /// One dimension per key, in the owner's order; `known` and `active` stay apart.
@@ -92,22 +94,20 @@ pub(super) fn separate(readings: [Reading; 5]) -> Value {
     })
 }
 
-const SESSION_SOURCE: &str = "human-stops (Rust не читает остановку сессии)";
+const SESSION_SOURCE: &str = "session_context (human_stop.held)";
 
-/// The stop of one session needs `harness` and `sessionId`; Rust has no reader
-/// for the human-stop store yet, so a named session is still unknown.
-pub(super) fn session_stop(harness: Option<&str>, session: Option<&str>) -> Reading {
-    match (trimmed(harness), trimmed(session)) {
-        (Some(harness), Some(session)) => unknown(
-            SESSION_SOURCE,
-            "Остановка сессии не перенесена в Rust: состояние не прочитано",
-            json!({"harness": harness, "sessionId": session}),
-        ),
-        _ => unknown(
-            SESSION_SOURCE,
-            "Для остановки конкретной сессии нужны harness и sessionId",
-            json!({}),
-        ),
+fn named_target(query: &HashMap<String,String>) -> Option<(&str,&str,&str)> {
+    Some((explicit_identifier(query.get("hostId"))?, explicit_identifier(query.get("harness"))?,
+        explicit_identifier(query.get("sessionId"))?))
+}
+
+fn session_stop(named: bool, held: Option<bool>) -> Reading {
+    match held {
+        Some(held) => Reading { known:true, active:held, source:SESSION_SOURCE,
+            reason: if held {"Явная остановка сессии действует"} else {"Явная остановка сессии не действует"}.into(),
+            facts:json!({"held":held}) },
+        None => unknown(SESSION_SOURCE, if named {"Состояние остановки сессии не подтверждено"}
+            else {"Для остановки конкретной сессии нужны hostId, harness и sessionId"}, json!({})),
     }
 }
 
@@ -243,16 +243,20 @@ fn probe_unit() -> Option<(Option<i32>, String)> {
 pub(super) async fn read(
     State(home): State<PathBuf>,
     Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    reader: Option<Extension<crate::panel::SessionStopRead>>,
 ) -> Json<Value> {
+    let target = named_target(&query);
+    let held = match (target, reader) {
+        (Some((host,harness,id)), Some(Extension(reader))) => reader.held(&headers,host,harness,id).await,
+        _ => None,
+    };
     let dir = quota_guard::policy_dir(&home);
     let (hooks_state, failure) = crate::operator::hooks::store::state(&dir);
     let probe = tokio::task::spawn_blocking(probe_unit).await.ok().flatten();
     let probe_ref = probe.as_ref().map(|(code, out)| (*code, out.as_str()));
     Json(separate([
-        session_stop(
-            query.get("harness").map(String::as_str),
-            query.get("sessionId").map(String::as_str),
-        ),
+        session_stop(target.is_some(), held),
         prohibitions(&hooks_state, failure),
         hooks(&hooks_state, failure),
         quota_policy(quota_guard::load(&dir).as_ref()),
@@ -265,18 +269,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn session_stop_needs_both_identifiers() {
-        assert_eq!(
-            session_stop(None, Some("s")).reason,
-            "Для остановки конкретной сессии нужны harness и sessionId"
-        );
-        assert_eq!(
-            session_stop(Some("  "), Some("s")).reason,
-            "Для остановки конкретной сессии нужны harness и sessionId"
-        );
-        let named = session_stop(Some("codex"), Some("s1"));
-        assert!(!named.known && !named.active);
-        assert_eq!(named.facts, json!({"harness":"codex","sessionId":"s1"}));
+    fn session_stop_needs_three_explicit_identifiers() {
+        let mut query=HashMap::from([("harness".into(),"codex".into()),("sessionId".into(),"s".into())]);
+        assert_eq!(named_target(&query),None);
+        query.insert("hostId".into()," h ".into());
+        assert_eq!(named_target(&query),None);
+        query.insert("hostId".into(),"h".into());
+        assert_eq!(named_target(&query),Some(("h","codex","s")));
+        assert!(!session_stop(true,None).known);
+        assert!(session_stop(true,Some(false)).known && !session_stop(true,Some(false)).active);
+        assert!(session_stop(true,Some(true)).active);
     }
 
     #[test]
@@ -334,7 +336,7 @@ mod tests {
     #[test]
     fn separate_keeps_five_dimensions_and_lists_unknown_keys() {
         let readings = [
-            session_stop(None, None),
+            session_stop(false, None),
             prohibitions(&json!({"prohibitionsEnabled": false}), None),
             hooks(&json!({"hooksEnabled": true}), None),
             quota_policy(None),
@@ -352,3 +354,6 @@ mod tests {
         assert_eq!(view["unknown"], json!(["session_stop", "quota_policy"]));
     }
 }
+
+#[cfg(test)]
+mod http_tests;

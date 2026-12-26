@@ -222,8 +222,6 @@ async fn run(ownership: &mut production::Ownership) -> Result<(), Box<dyn std::e
         .ok_or("--trusted-owner-profile required")?
         .owner
         .clone();
-    let accepts_opencode_caller =
-        has_local_opencode_caller(&owner, profiles.iter().map(|profile| &profile.owner));
     oauth
         .set_owner_subject(sso_owner_subject(
             &owner.principal,
@@ -258,7 +256,7 @@ async fn run(ownership: &mut production::Ownership) -> Result<(), Box<dyn std::e
             cfg,
             insecure,
             owner,
-            accepts_opencode_caller,
+            None,
             move || handler.clone(),
             server.into(),
             no_readers,
@@ -284,7 +282,7 @@ async fn run(ownership: &mut production::Ownership) -> Result<(), Box<dyn std::e
         cfg,
         insecure,
         owner,
-        accepts_opencode_caller,
+        Some(live),
         move || handler.server_handler(),
         server,
         readers,
@@ -340,7 +338,7 @@ async fn serve_http<S: ServerHandler + 'static>(
     cfg: access::Config,
     insecure: bool,
     owner: herder::local_owner::scoped_profile::OwnerProfile,
-    accepts_opencode_caller: bool,
+    live: Option<local_owner::owner_multi::LiveOwners>,
     make_handler: impl Fn() -> S + Send + Sync + 'static,
     server: herder_http::primary::Primary,
     readers: preflight::Readers,
@@ -419,6 +417,12 @@ async fn serve_http<S: ServerHandler + 'static>(
     );
     let production = ownership.bind(&fleet.peers[0], &readers()).await?;
     let guard_sessions = guards_sessions(auth_mode, readers().len());
+    let panel = panel::Panel {
+        sources,
+        server: server.clone(),
+        harness: harness.clone(),
+        host: node.clone(),
+    };
     let mut routes = Router::new()
         .nest_service("/mcp", service)
         .merge(preflight::routes(fleet.clone(), readers, production))
@@ -427,15 +431,10 @@ async fn serve_http<S: ServerHandler + 'static>(
             home,
             node.clone(),
             server.clone(),
-            harness.clone(),
-        ))
+            harness,
+        ).layer(axum::Extension(panel::SessionStopRead::new(panel.clone(),guard_sessions,workflow_sso.clone()))))
         .merge(panel::routes(
-            panel::Panel {
-                sources,
-                server: server.clone(),
-                harness,
-                host: node,
-            },
+            panel,
             workflow_sso,
             guard_sessions,
             auth_mode == "oauth",
@@ -459,6 +458,14 @@ async fn serve_http<S: ServerHandler + 'static>(
                     .iter()
                     .all(|s| s == middleware_origin.as_str());
             let caller_node = caller_node.clone();
+            let accepts_opencode_caller = allowed
+                && request.headers().contains_key("x-opencode-session")
+                && live.as_ref().map_or_else(
+                    || owner.kind == "opencode",
+                    |owners| owners.any_caller_owner(|kind, node, principal| {
+                        has_local_opencode_caller(&owner, kind, node, principal)
+                    }),
+                );
             async move {
                 if allowed {
                     let mut request = request;

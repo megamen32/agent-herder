@@ -42,8 +42,21 @@ fn a_parent_attribution_continues_and_a_muted_or_root_session_does_not() {
 
 #[test]
 fn a_claude_web_enrollment_is_a_parent_unless_callbacks_are_off() {
-    // session_create from a claude.ai thread attributes no session parent;
-    // the thread is only the sender of its cloud-completion enrollment.
+    let mut chat = record(Some(("claude", "claude-web")), false);
+    chat.created_by_session = None;
+    for (disabled, enrolled, notify) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, true),
+        (true, true, false),
+    ] {
+        chat.callback_disabled = disabled;
+        let audience = notify_parent(&chat, enrolled);
+        assert_eq!(audience, notify);
+        assert!(crate::domain::auto_continue::enabled(
+            crate::domain::auto_continue::Mode::All, Some(audience),
+        ));
+    }
     assert!(notify_parent(&record(None, false), true));
     assert!(!notify_parent(&record(None, true), true));
     assert!(!notify_parent(&record(None, false), false));

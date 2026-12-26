@@ -2,7 +2,7 @@
 use crate::mcp::catalog::DeliveryPeer;
 use serde_json::{Value, json};
 
-mod decide;
+pub(crate) mod decide;
 #[cfg(test)]
 mod e2e_tests;
 
@@ -177,13 +177,14 @@ mod tests {
         let args = json!({"create":{"request_key":"limit-handoff:0:a"},"reset_at_ms":0});
         let mut journal = Journal::new();
         let mut warned = false;
-        for _ in 0..9 {
+        for _ in 0..24 {
             let StepResult::Suspended(calls) = run_step(&source, &journal, &args) else {
                 panic!("expected a pending check")
             };
             let call = &calls[0];
             let value = match call.kind.as_str() {
                 "state.get" => json!({"target":"owner","instance_ref":"instance"}),
+                "decide" => crate::workflows::native_decision(&call.args).unwrap(),
                 "now" => json!(1_000_000),
                 "log" => {
                     warned = true;
@@ -230,7 +231,7 @@ mod tests {
         ] {
             let mut journal = Journal::new();
             let mut effects = Vec::new();
-            for _ in 0..10 {
+            for _ in 0..24 {
                 let step = run_step(&source, &journal, &args);
                 let StepResult::Suspended(calls) = step else {
                     assert_eq!(step, StepResult::Completed(json!(expected)));
@@ -240,6 +241,7 @@ mod tests {
                 let call = &calls[0];
                 let value = match call.kind.as_str() {
                     "state.get" => json!({"target":"owner","instance_ref":"instance"}),
+                    "decide" => crate::workflows::native_decision(&call.args).unwrap(),
                     "now" => json!(if effects.len() < 2 { 40 } else { 900042 }),
                     "sleep" => {
                         assert_eq!(call.args["value"], 2);

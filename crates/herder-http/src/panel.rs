@@ -6,9 +6,13 @@ mod autostart;
 mod busy;
 mod actions;
 mod attachments;
+#[cfg(test)]
+mod attachment_delivery_tests;
 mod chats;
 mod listing;
 mod session_filter;
+mod session_stop_read;
+pub(crate) use session_stop_read::SessionStopRead;
 mod neighbour_rows;
 #[cfg(test)]
 mod listing_integration;
@@ -308,12 +312,11 @@ async fn details(
         })
         .ok_or_else(|| error(StatusCode::CONFLICT, "unverified session"))?;
     let session = panel.row(row)?;
-    let result = panel
-        .call(
-            "session_messages",
-            json!({"session_ref":context["session_ref"]}),
-        )
-        .await?;
+    let (result, attachment_delivery) = tokio::join!(
+        panel.call("session_messages", json!({"session_ref":context["session_ref"]})),
+        attachments::detail_view(&panel, &harness, &id, &context),
+    );
+    let result = result?;
     let messages = result
         .pointer("/page/messages")
         .or_else(|| result.get("messages"))
@@ -322,7 +325,7 @@ async fn details(
     let start = messages.len().saturating_sub(query.limit.unwrap_or(200));
     let messages: Vec<_> = messages[start..].iter().map(herder_http::history::displayed).collect();
     Ok(Json(
-        json!({"session":session,"messages":messages,"history":{"source":"native","complete":start==0 && result.pointer("/page/complete")==Some(&Value::Bool(true))}}),
+        json!({"session":session,"messages":messages,"attachmentDelivery":attachment_delivery,"history":{"source":"native","complete":start==0 && result.pointer("/page/complete")==Some(&Value::Bool(true))}}),
     ))
 }
 #[derive(Deserialize)]
@@ -333,6 +336,7 @@ struct Message {
     input_id: String,
     host_id: Option<String>,
     human_requested: bool,
+    attachment_ids: Option<Vec<String>>,
 }
 fn missing_message_host(sources: usize, host: Option<&str>) -> bool {
     sources > 1 && host.is_none_or(|value| value.trim().is_empty())
@@ -354,28 +358,33 @@ async fn message(
     State(panel): State<Panel>,
     Path((harness, id)): Path<(String, String)>,
     axum::Extension(events): axum::Extension<events::Journal>,
+    axum::Extension(dir): axum::Extension<attachments::Directory>,
     Json(input): Json<Message>,
 ) -> Result<Json<Value>, Error> {
     if !input.human_requested || input.input_id.trim().is_empty() {
         return Err(error(StatusCode::BAD_REQUEST, "explicit input required"));
     }
+    let ids = attachments::validate_ids(input.attachment_ids.as_deref())?;
     let mode = match input.mode.as_str() {
         "steer" => "current",
         "queue" => "queue",
         _ => return Err(error(StatusCode::BAD_REQUEST, "unknown delivery mode")),
     };
-    if missing_message_host(panel.sources().len(), input.host_id.as_deref()) {
+    if missing_message_host(panel.sources().len(), input.host_id.as_deref()) || (ids.is_some() && input.host_id.as_deref().is_none_or(|host|host.trim().is_empty())) {
         return Err(error(StatusCode::BAD_REQUEST, "explicit host required"));
     }
     let (panel, target) = panel
         .target(&harness, input.host_id.as_deref(), &id)
         .await?;
-    let args = json!({
+    let mut args = json!({
         "session_ref": target["session_ref"],
         "message": input.message,
         "request_key": input.input_id,
         "mode": mode
     });
+    if let Some(ids) = ids {
+        args["attachments"] = json!(attachments::resolve_files(&panel,&harness,&id,&target,dir,ids).await?);
+    }
     let result = panel.call("deliver_message", args).await?;
     if result["outcome"] == "confirmed" {
         events.changed("herder://sessions");
@@ -434,6 +443,9 @@ pub fn routes(
     guard_sessions: bool,
     service_grants: bool,
 ) -> Router {
+    routes_with_store(panel,workflow_sso,guard_sessions,service_grants,attachments::directory())
+}
+fn routes_with_store(panel:Panel,workflow_sso:Option<Arc<crate::oauth::OAuthService>>,guard_sessions:bool,service_grants:bool,dir:attachments::Directory) -> Router {
     let sessions = Router::new()
         .route("/api/events", get(events::list))
         .route("/api/events/stream", get(events::subscribe))
@@ -497,6 +509,7 @@ pub fn routes(
         .route("/api/models", get(models))
         .merge(workflows)
         .layer(axum::Extension(events::Journal::new()))
+        .layer(axum::Extension(dir))
         .with_state(panel)
 }
 

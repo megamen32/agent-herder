@@ -54,8 +54,12 @@ function installDot(initial, draft, mountMs, ackMs, tbo, room, twin) {
     sender.style.cssText = "position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0)";
     sender.textContent = row.own ? "You" : "dot";
     text.className = "message-text";
-    text.textContent = row.text;
+    // The room draws a message as markdown: its marks are not in the text of the row (a word in `code`, a list, bold).
+    text.innerText = row.text.replace(/\*\*|`/g, "").replace(/^(?:> )?(?:- |#+ |\d+\. )?/gm, "");
     body.append(sender, text);
+    // Live 26.12: a row has `content-visibility: auto`, so the browser skips what is off the screen, and the innerText of
+    // a skipped row is empty. The own rows are always skipped here.
+    if (row.own) article.style.contentVisibility = "hidden";
     article.append(body);
     return article;
   });

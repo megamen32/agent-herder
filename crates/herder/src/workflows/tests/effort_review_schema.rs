@@ -191,7 +191,7 @@ async fn completion_cursor_is_forwarded_after_schema_correction() {
                 create: child.clone(),
                 create_resolver: None,
                 deliver: child,
-                mcp: None,
+                mcp: RelayLink::off(RelayOffReason::NoPin),
                 callback: None,
                 reader: Arc::new(CursorAwareCompletion(Arc::clone(&cursors))),
                 instance_ref: "test-instance".into(),

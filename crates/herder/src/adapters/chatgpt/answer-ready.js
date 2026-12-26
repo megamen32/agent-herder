@@ -94,7 +94,7 @@
           }
           const busy = [...document.querySelectorAll('button')].some(button =>
             button.getAttribute('data-testid') === 'stop-button' ||
-            /^(Stop generating|Stop response|Остановить генерацию|Остановить ответ|Остановить)$/i.test(button.getAttribute('aria-label') || ''));
+            /^(Stop|Stop generating|Stop response|Остановить генерацию|Остановить ответ|Остановить)$/i.test(button.getAttribute('aria-label') || ''));
           const messages = document.querySelectorAll('__ASSISTANT_TURN__');
           const idOf = node => node?.getAttribute('data-message-id') ?? node?.getAttribute('data-dil-message-id') ??
             node?.querySelector?.('__ID_HOLDER__')?.getAttribute('data-message-id') ??

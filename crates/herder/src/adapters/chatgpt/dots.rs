@@ -204,20 +204,48 @@ fn squash(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Pure: what is left to see of `text` once a room has drawn it as markdown: no marks, no list numbers, no language of a
+/// code block, no address behind a named link, no white space. Every word and every other sign stays.
+fn seen(text: &str) -> String {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with("```"))
+        // The number of a list item, also inside a quote ("> 1. ").
+        .map(|line| {
+            let item = line.trim_start_matches(|c: char| c.is_whitespace() || ">-*+".contains(c));
+            let rest = item.trim_start_matches(|c: char| c.is_ascii_digit());
+            let end = rest.strip_prefix(". ").or_else(|| rest.strip_prefix(") "));
+            end.filter(|_| rest.len() < item.len()).unwrap_or(line)
+        })
+        .map(|line| {
+            let mut parts = line.split("](");
+            let first = parts.next().unwrap_or_default().to_owned();
+            parts.fold(first, |shown, part| shown + part.split_once(')').map_or(part, |(_, after)| after))
+        })
+        .flat_map(|line| line.chars().collect::<Vec<_>>())
+        .filter(|c| !c.is_whitespace() && !"*_`#>-+~|[]()\\•".contains(*c))
+        .collect()
+}
+
 /// The id of the message a send put into the room: the first own row of `rows` (`[{id, own, text}]`,
-/// as the page renders them, oldest first) that was not there `before` and says `text` (whitespace
-/// aside). `None` while it has not shown up, and while it still carries the page's client UUID: the
+/// as the page renders them, oldest first) that was not there `before` and says `text` (whitespace and
+/// markdown aside, the exact words first). `None` while it has not shown up, and while it still carries the page's client UUID: the
 /// room renames the row to its own message id once stored, and only that id is found by later reads.
 pub fn receipt(before: &Value, rows: &Value, text: &str) -> Option<String> {
     let known: std::collections::HashSet<&str> =
         before.as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     let wanted = squash(text);
-    rows.as_array()?
+    let new: Vec<_> = rows
+        .as_array()?
         .iter()
         .filter(|row| row["own"] == true)
         .filter_map(|row| Some((row["id"].as_str()?, row["text"].as_str()?)))
-        .find(|(id, said)| !id.is_empty() && !uuid(id) && !known.contains(id) && squash(said) == wanted)
-        .map(|(id, _)| id.to_owned())
+        .filter(|(id, _)| !id.is_empty() && !uuid(id) && !known.contains(id))
+        .collect();
+    new.iter()
+        .find(|(_, said)| squash(said) == wanted)
+        .or_else(|| new.iter().find(|(_, said)| !seen(said).is_empty() && seen(said) == seen(text)))
+        .map(|(id, _)| (*id).to_owned())
 }
 
 /// The rows the Dot page renders (`[{id, own, text}]`, oldest first) as transcript rows: the read that
@@ -415,6 +443,13 @@ mod tests {
         ] {
             assert_eq!(receipt(&before, &rows, text).as_deref(), expected, "{before} {text}");
         }
+        // The room draws markdown (live 26.12, pro100): the marks are not in the row; another message is still not ours.
+        let sent = "**PR 12** is `red`, not `x != 1`:\n1. see [the log](https://a.example/x)\n- fix *.rs\n```sh\nls\n```\n> 2. take 3. again";
+        let drawn = json!([{"id": "a", "own": true, "text": "PR 12 is red, `x = 1`: see the log fix *.rs ls"}, {"id": "b", "own": true, "text": "PR 12 is red, not x != 1:see the logfix *.rslstake 3. again"}]);
+        assert_eq!(receipt(&json!([]), &drawn, sent).as_deref(), Some("b"));
+        assert_eq!(receipt(&json!(["b"]), &drawn, sent), None);
+        assert_eq!(receipt(&json!([]), &json!([{"id": "c", "own": true, "text": "PR"}, {"id": "d", "own": true, "text": "**"}]), sent), None);
+        assert_eq!(receipt(&json!([]), &json!([{"id": "e", "own": true, "text": "do deploy"}]), "do not deploy"), None);
         // A row still under the page's client UUID is not the room's message yet.
         let pending = json!([{"id": "c00f2df6-5cf8-46ff-813b-81c88feb7d70", "own": true, "text": "x"}]);
         assert_eq!(receipt(&json!([]), &pending, "x"), None);

@@ -12,10 +12,7 @@ impl WorkflowApplication {
     ) {
         let stored = self.jobs.get(&id).ok().flatten();
         // Existing runs need the scheme that generated their journal keys.
-        let stable_ask_keys = stored
-            .as_ref()
-            .and_then(|job| job.metadata.as_ref())
-            .is_some_and(|metadata| metadata["stable_ask_keys"] == true);
+        let key_scheme = key_scheme(stored.as_ref().and_then(|job| job.metadata.as_ref()));
         let stable_exec_order = stored
             .as_ref()
             .and_then(|job| job.metadata.as_ref())
@@ -93,7 +90,7 @@ impl WorkflowApplication {
                     &step_source,
                     &step_journal,
                     &step_args,
-                    stable_ask_keys,
+                    key_scheme,
                     abort,
                     Some((used, step_limit)),
                     Some(native_loader),
@@ -187,6 +184,18 @@ impl WorkflowApplication {
                     for call in &pending {
                         let before = journal.len();
                         match dispatch_decide::dispatch(&call.kind, &call.args) {
+                            Dispatch::Decide => {
+                                let entry = match native_decision(&call.args) {
+                                    Ok(value) => JournalValue::Ok {
+                                        ok: true, value, rev: 0, issued_rev: 0,
+                                    },
+                                    Err(error) => JournalValue::Err {
+                                        ok: false, error: error.into(), rev: 0, issued_rev: 0,
+                                    },
+                                };
+                                stamp_journal(&mut journal, call, entry);
+                                changed = true;
+                            }
                             Dispatch::Now => {
                                 stamp_journal(
                                     &mut journal,

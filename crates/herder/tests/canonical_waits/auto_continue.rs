@@ -33,6 +33,11 @@ async fn auto_continue_reports_a_finished_opencode_answer_at_once() {
 }
 
 #[tokio::test]
+async fn auto_continue_leaves_a_chat_sent_to_a_week_ago_alone_and_reports_its_answer() {
+    run(Case::Old).await;
+}
+
+#[tokio::test]
 async fn auto_continue_queues_behind_a_busy_gate_instead_of_missing_every_check() {
     run(Case::Starved).await;
 }

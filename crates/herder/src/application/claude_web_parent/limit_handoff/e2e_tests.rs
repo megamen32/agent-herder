@@ -103,6 +103,7 @@ impl Relay {
                 );
                 ok(Value::Null)
             }
+            "decide" => ok(crate::workflows::native_decision(&call.args).unwrap()),
             "now" => ok(json!(self.now)),
             "sleep" => {
                 self.now += call.args["value"].as_u64().unwrap();

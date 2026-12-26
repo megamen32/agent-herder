@@ -3,10 +3,13 @@
 //! the MiniMax execution policy. Handlers only read, call a herder tool, and
 //! shape the answer; the decisions live in `shape`.
 mod shape;
+mod labels;
 #[cfg(test)]
 mod queue_resume_http_tests;
 #[cfg(test)]
 mod permission_state_http_tests;
+#[cfg(test)]
+mod label_http_tests;
 
 use super::*;
 use axum::routing::{get, post};
@@ -25,6 +28,7 @@ struct HostQuery {
 struct LabelQuery {
     session_id: Option<String>,
     harness: Option<String>,
+    host_id: Option<String>,
 }
 
 pub(super) fn routes() -> Router<Panel> {
@@ -41,8 +45,9 @@ pub(super) fn routes() -> Router<Panel> {
         )
         .route(
             "/api/sessions/{harness}/{id}/permissions/{request_id}",
-            post(permission_respond),
+            get(permission_actionability).post(permission_respond),
         )
+        .route("/api/sessions/{harness}/{id}/permissions-actionable", get(permission_discovery))
         .route("/api/sessions/label", get(label_get).post(label_set))
         .route(
             "/api/sessions/{harness}/{id}/message-queue/{input_id}",
@@ -172,33 +177,94 @@ async fn permissions_mode_set(
     Ok(shaped((StatusCode::SERVICE_UNAVAILABLE, mode_change_not_attempted())))
 }
 
+async fn permission_discovery(
+    State(panel): State<Panel>,
+    Path((harness,id)): Path<(String,String)>,
+    Query(query): Query<HostQuery>,
+) -> Result<Answer, Error> {
+    let host=required("hostId",query.host_id.as_deref()).map_err(|e|bad(&e))?;
+    permission_reply(panel,harness,id,String::new(),host,None,None).await
+}
+
+async fn permission_actionability(
+    State(panel): State<Panel>,
+    Path((harness,id,request_id)): Path<(String,String,String)>,
+    Query(query): Query<HostQuery>,
+) -> Result<Answer, Error> {
+    let host=required("hostId",query.host_id.as_deref()).map_err(|e|bad(&e))?;
+    permission_reply(panel,harness,id,request_id,host,None,None).await
+}
+
 async fn permission_respond(
     State(panel): State<Panel>,
-    Path((harness, id, request_id)): Path<(String, String, String)>,
+    Path((harness,id,request_id)): Path<(String,String,String)>,
     Json(body): Json<Value>,
 ) -> Result<Answer, Error> {
-    let respond = parse_respond(&body).map_err(|e| bad(&e))?;
-    let (panel, _target) = panel
-        .target(&harness, Some(&respond.host_id), &id)
-        .await?;
-    let args = respond_args(&request_id, respond.decision);
-    match panel.call("permission_respond", args).await {
-        Ok(_) => Ok(ok(respond_answer(respond.decision))),
-        Err(e) => Ok(failed(e)),
+    let respond=parse_respond(&body).map_err(|e|bad(&e))?;
+    let detail_hash=body["detailHash"].as_str().filter(|h|herder::application::scoped_stop::permission_reply::valid_detail_hash(h)).map(str::to_owned);
+    permission_reply(panel,harness,id,request_id,respond.host_id,Some(respond.decision.into()),detail_hash).await
+}
+
+async fn permission_reply(panel:Panel,harness:String,id:String,request_id:String,host:String,decision:Option<String>,detail_hash:Option<String>) -> Result<Answer,Error> {
+    let discovery=request_id.is_empty()&&decision.is_none();
+    if !discovery&&!herder::application::scoped_stop::permission_reply::valid_id(&request_id) { return Err(bad("invalid permission request id")); }
+    let (panel,mapping)=panel.target(&harness,Some(&host),&id).await?;
+    let target=json!({"hostId":host,"harness":harness,"sessionId":id});
+    let unknown=||json!({"target":target,"permissionId":request_id,"state":"unknown","ok":false});
+    let (Some(session_ref),Some(instance_ref))=(mapping["session_ref"].as_str(),mapping["owner"]["instance_ref"].as_str()) else{return Ok(ok(unknown()))};
+    let result=panel.server.now().panel_permission_reply(session_ref.into(),instance_ref.into(),host,harness,id,request_id.clone(),decision.clone(),detail_hash.clone()).await;
+    let value=result.filter(|r|r.is_error!=Some(true)).and_then(|r|r.structured_content).filter(|v|v["target"]==target && if discovery {
+        if v["state"]=="actionable" {
+            v["permissionId"].as_str().is_some_and(herder::application::scoped_stop::permission_reply::valid_id)
+        } else {v["permissionId"]==""}
+    } else {v["permissionId"]==request_id});
+    let Some(value)=value else{return Ok(ok(unknown()))};
+    let state=value["state"].as_str().unwrap_or("unknown");
+    let mut projected=json!({"target":target,"permissionId":value["permissionId"],"state":state,"ok":false});
+    // Read receipts may expose a verified count, not a list. Malformed count
+    // is unknown; an actionable ordinal must belong to that exact total.
+    if decision.is_none() {
+        if let Some(raw)=value.get("pendingCount") {
+            let Some(count)=raw.as_u64().filter(|n|*n<=u32::MAX as u64) else{return Ok(ok(unknown()))};
+            projected["pendingCount"]=json!(count);
+        }
     }
+
+    match state {
+        "actionable" if decision.is_none() => {
+            use herder::adapters::ahap_contract::PermissionReplyDetail;
+            let Some(detail)=serde_json::from_value::<PermissionReplyDetail>(value["detail"].clone()).ok().filter(|d|d.valid()) else{return Ok(ok(unknown()))};
+            let Some(hash)=value["detailHash"].as_str().filter(|h|herder::application::scoped_stop::permission_reply::valid_detail_hash(h)) else{return Ok(ok(unknown()))};
+            let Some(count)=projected["pendingCount"].as_u64() else{return Ok(ok(unknown()))};
+            let Some(position)=value["position"].as_u64().filter(|n|*n>=1&&*n<=count) else{return Ok(ok(unknown()))};
+            projected["position"]=json!(position);
+            projected["detail"]=json!(detail);projected["detailHash"]=json!(hash);
+        }
+        "detail_changed" | "request_gone" if decision.as_ref().is_some_and(|d|value["response"]==*d)
+            && detail_hash.as_ref().is_some_and(|h|value["detailHash"]==*h) => {
+            projected["response"]=value["response"].clone();
+            projected["detailHash"]=value["detailHash"].clone();
+            if state=="request_gone" {projected["ok"]=json!(true);}
+            else if value["nonRetryable"]==false {projected["nonRetryable"]=json!(false);}
+            else {return Ok(ok(unknown()));}
+        }
+        "unknown" | "not_attempted" | "stale" | "unsupported" | "unavailable" => {}
+        _=>return Ok(ok(unknown())),
+    }
+    Ok(ok(projected))
 }
 
-async fn label_get(Query(query): Query<LabelQuery>) -> Result<Answer, Error> {
-    label_query(query.session_id.as_deref(), query.harness.as_deref())
-        .map_err(|e| bad(&e))?;
-    Ok(shaped(label_unavailable()))
+async fn label_get(
+    State(panel): State<Panel>, Query(query): Query<LabelQuery>, dir: Option<axum::Extension<labels::LabelDirectory>>,
+) -> Result<Answer, Error> {
+    labels::handle(&panel, dir.map(|d|d.0.0), query.session_id.as_deref(), query.harness.as_deref(), query.host_id.as_deref(), None).await
 }
 
-async fn label_set(Json(body): Json<Value>) -> Result<Answer, Error> {
-    let sid = body["sessionId"].as_str();
-    let harness = body["harness"].as_str();
-    label_query(sid, harness).map_err(|e| bad(&e))?;
-    Ok(shaped(label_unavailable()))
+async fn label_set(
+    State(panel): State<Panel>, dir: Option<axum::Extension<labels::LabelDirectory>>, Json(body): Json<Value>,
+) -> Result<Answer, Error> {
+    let patch=labels::patch(&body).map_err(bad)?;
+    labels::handle(&panel,dir.map(|d|d.0.0),body["sessionId"].as_str(),body["harness"].as_str(),body["hostId"].as_str(),Some(patch)).await
 }
 
 async fn queued_get(Path((_harness, _id, input_id)): Path<(String, String, String)>) -> Answer {

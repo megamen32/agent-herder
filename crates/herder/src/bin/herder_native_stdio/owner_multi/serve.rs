@@ -228,6 +228,7 @@ async fn assemble(
 #[derive(Clone)]
 pub struct LiveOwners {
     roster: Arc<Roster<BoundOwner>>,
+    caller_instances: Arc<std::sync::RwLock<Option<std::collections::HashSet<String>>>>,
     registry: Arc<DependencyRegistry>,
     driver: Arc<GrowableDriver>,
     waker: super::super::owner_callbacks::CallbackWaker,
@@ -236,7 +237,31 @@ pub struct LiveOwners {
     runtime: tokio::runtime::Handle,
 }
 
+/// Pure: an owner counts as a caller when no owner list was loaded yet, or when
+/// the list names its instance. A removed runner is not in the list any more.
+fn caller_owner_counts(
+    caller_instances: Option<&std::collections::HashSet<String>>,
+    instance_id: &str,
+) -> bool {
+    caller_instances.is_none_or(|ids| ids.contains(instance_id))
+}
+
 impl LiveOwners {
+    // Removed runners stay alive until restart, but cannot vouch for new callers.
+    pub(crate) fn set_caller_instances(&self, instances: std::collections::HashSet<String>) {
+        *self.caller_instances.write().unwrap_or_else(|e| e.into_inner()) = Some(instances);
+    }
+
+    /// Match the harness, node and principal of an admitted, still configured owner.
+    pub fn any_caller_owner(&self, matches: impl Fn(&str, &str, &str) -> bool) -> bool {
+        let owners = self.roster.owners();
+        let configured = self.caller_instances.read().unwrap_or_else(|e| e.into_inner());
+        owners.iter().any(|b| {
+            caller_owner_counts(configured.as_ref(), &b.instance.instance_id)
+                && matches(&b.harness, &b.instance.node.0, &b.policy.principal.0)
+        })
+    }
+
     /// A handler over the owners as they are now.
     pub fn server_handler(&self) -> impl ServerHandler + use<> {
         MultiOwner {
@@ -417,6 +442,7 @@ pub async fn build_http(
     super::port::FleetPort::attach(&roster);
     Ok(LiveOwners {
         roster,
+        caller_instances: Arc::new(std::sync::RwLock::new(None)),
         registry,
         driver: Arc::new(driver),
         waker,
@@ -490,6 +516,24 @@ mod admission_tests {
         ];
         for (name, existing, new, want) in cases {
             assert_eq!(admissible(&existing, new), want, "{name}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod caller_owner_tests {
+    use super::*;
+
+    #[test]
+    fn caller_owner_counts_table() {
+        let listed = std::collections::HashSet::from(["kept".to_owned()]);
+        let cases: Vec<(&str, Option<&std::collections::HashSet<String>>, &str, bool)> = vec![
+            ("no list loaded yet", None, "kept", true),
+            ("instance in the list", Some(&listed), "kept", true),
+            ("instance removed from the list", Some(&listed), "removed", false),
+        ];
+        for (name, list, instance, want) in cases {
+            assert_eq!(caller_owner_counts(list, instance), want, "{name}");
         }
     }
 }

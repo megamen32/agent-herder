@@ -2,6 +2,7 @@
 //! The decisions are in `coordination::mailbox_said`.
 
 use crate::mailbox::Owners;
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use herder::application::coordination::{
     channel_store::ChannelStore,
     mailbox::Context,
@@ -16,8 +17,9 @@ use std::{
 };
 
 const TICK: Duration = Duration::from_secs(30);
-/// One slow session must not hold the answers of the others for long.
-const READ: Duration = Duration::from_secs(30);
+/// For all reads of one session. A long claude.ai chat takes up to 40 seconds
+/// for each of two; it holds nobody else's answer, only the next round.
+const READ: Duration = Duration::from_secs(90);
 
 /// Pages of a finished turn that are read; the last words come separately.
 const PAGES: usize = 20;
@@ -60,13 +62,17 @@ impl Listener {
                 due.push(listen);
             }
         }
-        let shown = futures_util::future::join_all(due.iter().map(|listen| read(listen.clone()))).await;
-        for (listen, shown) in due.iter().zip(shown) {
+        let reads = due.into_iter().map(|listen| {
+            let shown = read(listen.clone());
+            async move { (listen, shown.await) }
+        });
+        let mut reads = reads.collect::<FuturesUnordered<_>>();
+        while let Some((listen, shown)) = reads.next().await {
             let shown = shown.unwrap_or_default();
             let over = is_over(&shown.status, listen.woken_at_ms);
             let mut words = finished_words(&shown.page, over);
             words.extend(shown.last.as_deref());
-            let sent = tokio::task::block_in_place(|| send(store, listen, &words));
+            let sent = tokio::task::block_in_place(|| send(store, &listen, &words));
             match &sent {
                 Ok(seqs) if !seqs.is_empty() => {
                     herder::qlog!("mailbox answer taken topic={} member={} letters={seqs:?}", listen.topic, listen.member);
@@ -104,12 +110,11 @@ fn open_letters(
 /// `session_status`, then `session_messages`, through the session's owner. A
 /// long session starts with its oldest page: while it works only its newest
 /// finished answer is added, and all pages are read once, when its turn is over.
-async fn shown(owners: Arc<Owners>, listen: Listen) -> Option<Shown> {
-    let session = listen.session.as_str();
-    let ask = |tool: &'static str, more: Value| {
-        let owners = owners.clone();
-        async move { owners.read(tool, session, more).await }
-    };
+async fn shown<F, R>(listen: Listen, ask: F) -> Option<Shown>
+where
+    F: Fn(&'static str, Value) -> R,
+    R: Future<Output = Option<Value>>,
+{
     let read = async {
         let status = ask("session_status", json!({})).await?;
         let mut page = ask("session_messages", json!({})).await?["page"].take();
@@ -140,7 +145,16 @@ pub fn spawn(store: ChannelStore, owners: Arc<Owners>) {
         loop {
             tokio::time::sleep(TICK).await;
             let round = match Context::now("said".into()) {
-                Ok(now) => listener.round(&store, now.now_ms, |listen| shown(owners.clone(), listen)).await,
+                Ok(now) => {
+                    let read = |listen: Listen| {
+                        let (owners, session) = (owners.clone(), listen.session.clone());
+                        shown(listen, move |tool, more| {
+                            let (owners, session) = (owners.clone(), session.clone());
+                            async move { owners.read(tool, &session, more).await }
+                        })
+                    };
+                    listener.round(&store, now.now_ms, read).await
+                }
                 Err(error) => Err(error),
             };
             if let Err(error) = round {

@@ -30,6 +30,7 @@ const __canonical = value => {
   return JSON.stringify(value);
 };
 const __stepOccurrences = new Map();
+const __encodeStepName = name => !__encodedStepNames ? String(name) : encodeURIComponent(name).replace(/%20/g, " ").replace(/[!'()*~]/g, character => "%" + character.charCodeAt(0).toString(16).toUpperCase());
 globalThis.REVIEW_SCHEMA = {
   type: "object",
   additionalProperties: false,
@@ -147,6 +148,7 @@ const makeFacade = call => {
   facade.deliver = value => call("deliver", value);
   facade.callback = (sessionId, text) => call("callback", { sessionId, text });
   facade.now = () => call("now", {});
+  facade.decide = (name, args) => call("decide", { name, args });
   facade.autopilot = () => call("autopilot.tick", {});
   facade.autopilotRun = args => call("autopilot.run", args);
   facade.log = value => call("log", { value });
@@ -158,11 +160,12 @@ const makeFacade = call => {
 };
 const __step = async (parentCall, name, options, fn) => {
   if (typeof options === "function") { fn = options; options = {}; }
-  const occurrenceScope = `${parentCall.__stepKey ?? ""}/${name}`;
+  const encodedName = __encodeStepName(name);
+  const occurrenceScope = `${parentCall.__stepKey ?? ""}/${encodedName}`;
   const occurrence = (__stepOccurrences.get(occurrenceScope) ?? 0) + 1;
   __stepOccurrences.set(occurrenceScope, occurrence);
   const hash = options && Object.prototype.hasOwnProperty.call(options, "deps") ? __hash(__canonical(options.deps)) : "-";
-  const stepKey = `${parentCall.__stepKey ? parentCall.__stepKey + "/" : ""}step:${name}#${occurrence}@${hash}`;
+  const stepKey = `${parentCall.__stepKey ? parentCall.__stepKey + "/" : ""}step:${encodedName}#${occurrence}@${hash}`;
   let sequence = 0;
   const scopedCall = (kind, args, key = `${stepKey}/${sequence++}:${kind}`) => parentCall(kind, args, key);
   scopedCall.__key = kind => `${stepKey}/${sequence++}:${kind}`;
@@ -176,7 +179,7 @@ const __step = async (parentCall, name, options, fn) => {
   return scopedCall("step", { value, undefined: value === undefined }, stepKey).then(() => value);
 };
 const __global = makeFacade(__c);
-const { agent, sleep, wait, mcp, exec, git, herder, http, browser, state, deliver, callback, now, log, report, phase, artifact, ask, autopilot, autopilotRun } = __global;
+const { agent, sleep, wait, mcp, exec, git, herder, http, browser, state, deliver, callback, now, decide, log, report, phase, artifact, ask, autopilot, autopilotRun } = __global;
 const step = (name, options, fn) => __step(__c, name, options, fn);
 const mergeReviews = reviews => {
   const findings = reviews.flatMap(review => review.findings || []);
