@@ -97,8 +97,11 @@ fn permission_reply_readback_is_complete_and_never_claims_applied_decision() {
         json!({"data":[],"cursor":{"next":"page"}}),json!({"data":[],"cursor":{}}),
         json!({"data":[],"hasMore":true}),json!({"data":[],"nextCursor":"next"}),
         json!([{"id":"foreign","sessionID":"ses_other"}]),
+        json!({"sessionID":"ses_other","data":[]}),
+        json!({"sessionId":7,"data":[]}),
+        json!({"sessionID":"ses_a","sessionId":"ses_other","data":[]}),
     ] {assert!(requests(&bad,"ses_a").is_err(),"{bad}");}
-    let empty=requests(&json!({"data":[],"complete":true,"cursor":{"next":null}}),"ses_a").unwrap();
+    let empty=requests(&json!({"data":[],"complete":true,"cursor":{"next":null},"sessionID":"ses_a","sessionId":"ses_a"}),"ses_a").unwrap();
     let pending=requests(&json!([{"id":"req_a","sessionID":"ses_a"}]),"ses_a").unwrap();
     for (ack,after,want) in [(true,Some(empty.as_slice()),"request_gone"),
         (true,Some(pending.as_slice()),"unknown"),(true,None,"unknown"),

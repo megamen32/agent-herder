@@ -75,6 +75,12 @@ fn permission_supported(status: u16) -> Result<bool, Fault> {
 }
 
 fn requests(raw: &Value, id: &str) -> Result<Vec<Value>, Fault> {
+    // A native untagged array/wrapper is addressed by the exact endpoint;
+    // a wrapper that explicitly names a session must agree with that address.
+    if ["sessionID", "sessionId"].iter().any(|field|
+        raw.get(*field).is_some_and(|value| value.as_str()!=Some(id))) {
+        return Err(FAILED);
+    }
     // An absent request is evidence only in a complete collection.
     if raw.get("complete").is_some_and(|v| v != true)
         || raw.get("partial").is_some_and(|v| v != false)
