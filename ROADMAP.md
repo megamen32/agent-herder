@@ -261,7 +261,3 @@ TS-адаптер `ZcodeAdapter` и раннер `src/ahap-zcode-runner.ts` уд
 - [ ] `deploy/fleet/adapter_refresh.py` и `owner_list.py` написаны на Python рядом с `rollout-rust-http.py`, потому что делят с ним код. По AGENTS.md новый код должен быть на Rust: перенести вместе со скриптами выката.
 - [ ] Автопилот (`workflows/autopilot/bezbrowser.rs`) берёт профили только из аргументов запуска: новый аккаунт ChatGPT, подключённый через список, он увидит после перезапуска.
 - [ ] Встроенный Codex или OpenCode (URL), который не поднялся при запуске, без перезапуска не пересобирается: права на восстановление (production claim) добавляются в профиль только в памяти при старте.
-
-# Recovered create with a stored opt-out (2026-12-26, PR #1275)
-
-- [ ] A create that is repeated with a claude.ai sender after an interrupted attempt with `on_complete=none` enrolls the sender, but `notify_parent` still follows the stored opt-out, so in mode `all` no readiness callback is sent. A failed enrollment (`callback_store_busy`) is only in the log, not in the answer of the create.
