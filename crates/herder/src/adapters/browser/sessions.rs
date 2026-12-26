@@ -49,6 +49,12 @@ const CLEANUP_BUDGET: Duration = Duration::from_secs(10);
 const DRAFT_CLEANUP_BUDGET: Duration = Duration::from_secs(20);
 const DRAFT_CLOSE_RESERVE: Duration = Duration::from_secs(1);
 const REPLY_MARGIN: Duration = Duration::from_secs(2);
+/// How long one recovery read may look for the receipt of an unconfirmed send. The profile has one runner, so every other
+/// chat waits for it; the caller asks again for as long as the send is unconfirmed, and the page keeps what it shows.
+const RECEIPT_READ_BUDGET: Duration = Duration::from_secs(8);
+fn receipt_read_deadline(now: Instant) -> Instant {
+    now + RECEIPT_READ_BUDGET
+}
 fn poll_deadline() -> Instant {
     Instant::now() + super::BROWSER_RPC_TIMEOUT - CLEANUP_BUDGET - REPLY_MARGIN
 }
