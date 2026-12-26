@@ -92,6 +92,7 @@ try {
         const second=page.waitForRequest(r=>r.method()==='POST'&&r.url().endsWith('/permission_B'));
         await strip.getByRole('button',{name:'Запретить',exact:true}).click();await second;
         await strip.getByText(outcomeA==='ordered'?'Всего ожидают: 1':'Всего ожидают: 0',{exact:true}).waitFor();
+        if(outcomeA==='ordered')await strip.getByText('Ответьте в нативном окне',{exact:true}).waitFor();
         assert.equal(await allow.count(),0);assert.equal(posts.length,2);
         assert.deepEqual(posts.map(p=>p[0]),['permission_A','permission_B']);
         console.log('PASS native-order sequence with honest pending total '+outcomeA);continue;
