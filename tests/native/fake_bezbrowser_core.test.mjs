@@ -69,18 +69,20 @@ describe("claimTab and releaseTab", () => {
       overrides: { owner: "someone-else", newLeaseId: "L2" },
       code: "TAB_LEASED",
     },
-    {
-      name: "live lease, same owner, wrong lease id",
-      state: () => claim(base()).state,
-      overrides: { requestedLeaseId: "stale" },
-      code: "TAB_LEASED",
-    },
   ];
   for (const { name, state, overrides, code } of refusals) {
     it(`refuses: ${name}`, () => {
       assert.deepEqual(claim(state(), overrides), { ok: false, code });
     });
   }
+
+  it("gives a restarted herder its own tab back under a new lease, the old one is void", () => {
+    for (const requestedLeaseId of [undefined, "stale"]) {
+      const again = claim(claim(base()).state, { requestedLeaseId, newLeaseId: "L2", now: 500 });
+      assert.deepEqual(again.lease, { leaseId: "L2", owner: "herder-chatgpt", expiresAt: 1500 });
+      assert.equal(commandGate(again.state, { tabId: 1, leaseId: "L1", now: 500 }).ok, false);
+    }
+  });
 
   it("renews a live lease held with its own id and owner", () => {
     const first = claim(base());
@@ -220,6 +222,12 @@ describe("themeScript", () => {
     assert.ok(script.includes(JSON.stringify('local-"x"')));
     assert.ok(script.includes(JSON.stringify("fixture-user")));
   });
+  it("does not overwrite the actual fixture page's account identity", async () => {
+    const { runInNewContext } = await import("node:vm");
+    const dataset = {themeAccountId:"other-account",themeUserId:"other-user"};
+    runInNewContext(themeScript("a","b"),{document:{documentElement:{dataset}}});
+    assert.deepEqual(dataset,{themeAccountId:"other-account",themeUserId:"other-user"});
+  });
   it("defers to DOMContentLoaded when the document root is not there yet", () => {
     assert.ok(themeScript("a", "b").includes('"DOMContentLoaded"'));
   });
@@ -303,5 +311,60 @@ describe("busyRefusal (scope held by another tenant)", () => {
   it("refuses every claim only while the scope is busy", () => {
     assert.deepEqual(busyRefusal(true), { ok: false, code: "TAB_LEASED" });
     assert.deepEqual(busyRefusal(false), { ok: true });
+  });
+});
+
+describe("synthetic file input", () => {
+  it("passes the literal filename, MIME type and original bytes to the selected input once", async () => {
+    const { uploadScript } = await import("./fake_bezbrowser_core.mjs");
+    const { runInNewContext } = await import("node:vm");
+    const selected = { type: "file", files: [], events: [], dispatchEvent(event) { this.events.push(event.type); } };
+    const other = { type: "file", files: [] };
+    const context = {
+      document: { querySelector: selector => selector === "#selected" ? selected : other },
+      File, Uint8Array, atob, Event,
+      DataTransfer: class { constructor() { this.files = []; this.items = { add: file => this.files.push(file) }; } },
+    };
+    const files = [{name: 'fixture-"binary".bin', mimeType:"application/octet-stream", data:"AAH/gA=="}];
+    assert.equal(runInNewContext(uploadScript("#selected", files), context), 1);
+    assert.equal(selected.files.length, 1);
+    assert.equal(selected.files[0].name, files[0].name);
+    assert.equal(selected.files[0].type, files[0].mimeType);
+    assert.deepEqual([...new Uint8Array(await selected.files[0].arrayBuffer())], [0, 1, 255, 128]);
+    assert.deepEqual(selected.events, ["change"]);
+    assert.deepEqual(other.files, []);
+    const absent = { ...context, document: { querySelector: () => null } };
+    assert.throws(() => runInNewContext(uploadScript("#missing", files), absent), /FIXTURE_FILE_INPUT_NOT_FOUND/);
+    const invalid = [{ ...files[0], data: "!" }];
+    assert.throws(() => runInNewContext(uploadScript("#selected", invalid), context));
+    assert.deepEqual(selected.events, ["change"], "failure must not replace or dispatch again");
+    assert.equal(selected.files.length, 1);
+  });
+});
+
+describe("one lost click acknowledgement", () => {
+  it("selects only an executed successful synthetic click", async () => {
+    const { loseClickAck } = await import("./fake_bezbrowser_core.mjs");
+    const click={method:"Runtime.evaluate",params:{expression:"/* herder.chatgpt.click */\nfixture"}};
+    const success={result:{value:{origin:"https://chatgpt.com",value:true}}};
+    for(const [armed,args,result,want] of [
+      [true,click,success,true], [false,click,success,false],
+      [true,click,{result:{value:{value:false}}},false],
+      [true,{...click,params:{expression:"/* herder.chatgpt.receipt */"}},success,false],
+      [true,{...click,method:"Page.navigate"},success,false],
+    ]) assert.equal(loseClickAck(armed,args,result),want);
+  });
+});
+
+describe("recovery observation audit", () => {
+  it("records only the typed activity or failure, without native message text", async () => {
+    const { recoveryObservation }=await import("./fake_bezbrowser_core.mjs");
+    const args=op=>({method:"Runtime.evaluate",params:{expression:`/* herder.chatgpt.${op} */\nfixture`}});
+    const wrap=value=>({structuredContent:{result:{value}}});
+    assert.deepEqual(recoveryObservation(args("activity"),wrap({value:{id:"fixture-a",activity:"unknown",text:"not logged"}})),{op:"activity",activity:"unknown"});
+    assert.deepEqual(recoveryObservation(args("recovery"),wrap({value:{status:"failed",turnId:"t",inputItemId:"u",text:"not logged"}})),{op:"recovery",status:"failed"});
+    assert.deepEqual(recoveryObservation(args("recovery"),wrap({value:null})),{op:"recovery",status:"none"});
+    assert.deepEqual(recoveryObservation(args("activity"),wrap({error:"cache_miss",text:"not logged"})),{op:"activity",error:"cache_miss"});
+    assert.equal(recoveryObservation(args("read"),wrap({value:{text:"not logged"}})),undefined);
   });
 });

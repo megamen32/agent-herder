@@ -52,7 +52,7 @@ def start_fixture(stack, home, case):
     return fixture, setup
 
 
-def write_bezbrowser_config(protected, setup, audit, hold):
+def write_bezbrowser_config(protected, setup, audit, hold, flag_dir=None):
     cdp = setup["env"]["AHAP_BROWSER_CDP_WS_URL"]
     context = setup["env"]["AHAP_BROWSER_CDP_CONTEXT_ID"]
     config = protected / "bezbrowser.json"
@@ -61,7 +61,8 @@ def write_bezbrowser_config(protected, setup, audit, hold):
         "client_id": "herder-browser",
         "stdio_command": [shutil.which("node"), str(HERE / "fake_bezbrowser.mjs"),
                           "--cdp", cdp, "--context", context, "--browser-id", BROWSER_ID,
-                          "--account-id", ACCOUNT_ID, "--audit", str(audit), "--hold", str(hold)],
+                          "--account-id", ACCOUNT_ID, "--audit", str(audit), "--hold", str(hold),
+                          *(["--flag-dir", str(flag_dir)] if flag_dir else [])],
     })
     return config
 

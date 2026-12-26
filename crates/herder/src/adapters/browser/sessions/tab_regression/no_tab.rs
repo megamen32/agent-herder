@@ -29,6 +29,7 @@ struct NoTab {
     anchor_closed: AtomicUsize,
     /// A script was evaluated in the other tab of the chat.
     asked_777: std::sync::atomic::AtomicBool,
+    released_777: AtomicBool,
 }
 
 impl BrowserMcp for NoTab {
@@ -40,6 +41,7 @@ impl BrowserMcp for NoTab {
             return Err(ParentSinkError { code: "browser_chat_tool_error", message: "TAB_NOT_FOUND".into(), retry_at: None, retry_after_ms: None });
         }
         self.asked_777.fetch_or(tool == "browser_cdp" && tab == 777, Ordering::SeqCst);
+        self.released_777.fetch_or(tool == "browser_tab_release" && tab == 777, Ordering::SeqCst);
         Ok(match tool {
             // The one tab the profile has: a blank home page (the anchor).
             "browser_tabs" if args["action"] == "list" => json!({"browserId":args["browserId"],"routeLabelsVersion":1,"leases":[],
@@ -106,6 +108,14 @@ impl BrowserMcp for NoTab {
                     else if expr.contains("herder.chatgpt.activity") {
                         json!({"id":REMOTE,"activity": if on_chat && !self.unreadable.load(Ordering::SeqCst) { "idle" } else { "unknown" }})
                     }
+                    else if expr.starts_with("/* herder.chatgpt.recovery */") {
+                        json!({"id":REMOTE,"status":"failed","turnId":"failed-turn","inputItemId":"recovery-input","startedAtMs":1000})
+                    }
+                    else if expr.starts_with("/* herder.chatgpt.read */") && on_chat
+                        && self.chat_tab_says.lock().unwrap().as_ref().is_some_and(|s| s.starts_with("fixture-recovery-")) {
+                        let exact=self.chat_tab_says.lock().unwrap().as_deref()==Some("fixture-recovery-parent");
+                        json!({"id":REMOTE,"messages":[{"id":if exact {"recovery-input"} else {"other-input"},"role":"user","text":"synthetic","create_time":null,"model":null}]})
+                    }
                     else if expr.contains("herder.chatgpt.baseline") { json!([]) }
                     else if expr.contains("herder.chatgpt.click") { self.clicks.fetch_add(1, Ordering::SeqCst); json!(true) }
                     else if expr.contains("herder.chatgpt.receipt") { json!({"id":REMOTE,"messageId":"receipt"}) }
@@ -123,7 +133,7 @@ fn no_tab_config(home: &std::path::Path, name: &str) -> (Config, Arc<NoTab>) {
     let mut config = config(home, Arc::new(Browser::default()));
     config.browser_id = Some(name.into());
     let route = DraftStore::target_binding("chatgpt", &config.scope, "fixture", "node", "instance", "anchor");
-    let browser = Arc::new(NoTab { created: AtomicUsize::new(0), navigated: Default::default(), clicks: AtomicUsize::new(0), anchor_key: format!("chatgpt:{route}"), loading_probes: AtomicUsize::new(0), probes: AtomicUsize::new(0), chat_tab_says: Default::default(), needs_reload: Default::default(), limited: Default::default(), not_opened: Default::default(), reload_fails: Default::default(), keep_broken: Default::default(), unreadable: Default::default(), reloads: AtomicUsize::new(0), anchor_closed: AtomicUsize::new(0), asked_777: Default::default() });
+    let browser = Arc::new(NoTab { created: AtomicUsize::new(0), navigated: Default::default(), clicks: AtomicUsize::new(0), anchor_key: format!("chatgpt:{route}"), loading_probes: AtomicUsize::new(0), probes: AtomicUsize::new(0), chat_tab_says: Default::default(), needs_reload: Default::default(), limited: Default::default(), not_opened: Default::default(), reload_fails: Default::default(), keep_broken: Default::default(), unreadable: Default::default(), reloads: AtomicUsize::new(0), anchor_closed: AtomicUsize::new(0), asked_777: Default::default(), released_777:Default::default() });
     config.bezbrowser = Some(browser.clone());
     (config, browser)
 }
@@ -523,4 +533,29 @@ async fn a_read_after_the_kept_tab_was_closed_goes_to_another_tab_of_the_chat() 
     assert!(sessions.writer.is_none(), "the closed tab is let go");
     assert!(browser.asked_777.load(Ordering::SeqCst), "the tab that shows the chat is asked");
     sessions.close().await;
+}
+
+
+#[tokio::test]
+async fn recovery_reads_failed_boundary_and_exact_parent_only_in_the_mounted_chat() {
+    for (name, shown) in [("recovery-mounted",Some("fixture-recovery-parent")),("recovery-wrong-parent",Some("fixture-recovery-other")),("recovery-closed",None)] {
+        let home = tempfile::tempdir().unwrap();
+        let (config, browser) = no_tab_config(home.path(), name);
+        let id = format!("chatgpt::{REMOTE}");
+        let mut sessions = Sessions::open_read_only(&config).await.unwrap();
+        *browser.chat_tab_says.lock().unwrap() = shown.map(str::to_owned);
+        let boundary = sessions.recovery_boundary(&config, &id).await;
+        match shown {
+            Some("fixture-recovery-parent") => {
+                assert_eq!(boundary.unwrap(), json!({"id":id,"status":"failed","turnId":"failed-turn","inputItemId":"recovery-input","startedAtMs":1000}));
+                assert!(browser.asked_777.load(Ordering::SeqCst), "recovery must read the mounted chat");
+            }
+            Some(_) => assert!(matches!(boundary,Err(RpcError::Unavailable)), "a different parent cannot prove recovery"),
+            None => assert_eq!(boundary.unwrap(), Value::Null),
+        }
+        assert_eq!(browser.released_777.load(Ordering::SeqCst),shown.is_some(),"a temporary lease is released even on a wrong parent");
+        assert_eq!(browser.created.load(Ordering::SeqCst), 0, "recovery never creates a tab");
+        assert_eq!(browser.clicks.load(Ordering::SeqCst), 0, "boundary read never clicks");
+        sessions.close().await;
+    }
 }

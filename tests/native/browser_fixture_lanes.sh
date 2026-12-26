@@ -16,19 +16,14 @@ smoke() { # <script> <receipt name> [args...]
 
 lane_recovery() {
   node --test crates/herder/src/adapters/chatgpt/native.test.mjs crates/herder/src/adapters/chatgpt/reload-guard.test.mjs
-  local harness
-  for harness in chatgpt zai; do
-    smoke browser_adapter_smoke.py "browser-delivery-$harness" --extension \
-      --harness "$harness" --surface mcp --content text --iterations 1
-  done
-  # The only run of the scoped stop through the extension.
-  smoke browser_adapter_smoke.py browser-stop-chatgpt --extension --harness chatgpt --surface mcp --content attachments --iterations 1
-  # The attachment is sent, the receipt is lost: the repeat neither clicks nor uploads again.
-  smoke browser_adapter_smoke.py browser-attachment-chatgpt-unknown --extension --harness chatgpt --surface mcp --content attachments --lost-receipt deliver --iterations 1
+  smoke browser_adapter_smoke.py browser-delivery-zai --extension --harness zai --surface mcp --content text --iterations 1
+  # Exercise exact attachments and scoped stop on the same bridge as production.
+  smoke browser_adapter_smoke.py browser-stop-chatgpt --bezbrowser --harness chatgpt --surface mcp --content attachments --iterations 1
   # Mostly a wait for a recovery scan, so three run at once.
-  printf '%s\n' success failed-retry lost-receipt lost-ack stale zai-refusal | xargs -P 3 -I{} \
-    /usr/bin/python3 -uB "$native/browser_adapter_smoke.py" --bin-dir "$BIN_DIR" --extension --recovery {} \
+  printf '%s\n' success failed-retry lost-receipt lost-ack stale | xargs -P 3 -I{} \
+    /usr/bin/python3 -uB "$native/browser_adapter_smoke.py" --bin-dir "$BIN_DIR" --bezbrowser --recovery {} \
       --output "$OUT/browser-recovery-{}"
+  smoke browser_adapter_smoke.py browser-recovery-zai-refusal --extension --recovery zai-refusal
 }
 
 lane_sends() {
