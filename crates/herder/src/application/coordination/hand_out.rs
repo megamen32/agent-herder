@@ -53,7 +53,7 @@ fn prompt(channel: &Channel, topic: &str, task: &Task) -> String {
         .collect();
     let part = |title: &str, text: Option<&str>| text.filter(|text| !text.is_empty()).map(|text| format!("{title}{text}"));
     let parts = [
-        Some(format!("You do one item of the shared list \"{topic}\": {}.\n\n{}", task.id, task.goal.text)),
+        Some(format!("{}: you do this one item of the shared list \"{topic}\".\n\n{}", task.id, task.goal.text)),
         part("Done when: ", task.goal.check.as_deref()),
         part("Results of the items before it:", Some(&left)),
         part("Said about this item earlier: ", task.goal.note.as_deref()),
@@ -108,6 +108,7 @@ pub fn change(task: &Task, answer: &Answer) -> Change {
 mod tests {
     use super::super::channel::fold;
     use super::*;
+    use crate::workflows::child_title;
     use serde_json::json;
 
     fn item(id: &str, more: &str) -> String {
@@ -157,6 +158,18 @@ mod tests {
             assert!(start.prompt.contains(part), "{part}: {}", start.prompt);
         }
         assert!(!start.prompt.contains("not yours"));
+    }
+
+    #[test]
+    fn the_first_line_names_the_item_so_the_sessions_tell_themselves_apart() {
+        let file = item("relay-off-reason", r#","size":"S""#);
+        let start = &startable(&fold(&file), "p", &models(), 1, 0, "r1")[0];
+        let first = start.prompt.lines().next().unwrap();
+        assert!(first.starts_with("relay-off-reason:"), "{first}");
+        let title = child_title("hand-out", None, &start.prompt);
+        for word in ["relay", "off", "reason"] {
+            assert!(title.contains(word), "{title}: {word}");
+        }
     }
 
     #[test]
