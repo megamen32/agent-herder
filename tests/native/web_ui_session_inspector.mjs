@@ -136,6 +136,8 @@ try {
   } catch(error){console.error((await miniPage.locator('body').innerText()).slice(-2200));throw error;} finally {await miniPage.close();}
   // Exact synthetic local and server-backed queue rows. Only the never-sent local row is editable.
   const queuePage=await browser.newPage({viewport:{width:1363,height:820}});
+  let releaseQueueStatus;
+  const verifiedQueueStatus=new Promise(resolve=>{releaseQueueStatus=resolve;});
   try {
     const hostId='queue-fixture',id='chatgpt::11111111-2222-4333-8444-555555555555',harness='chatgpt';
     const session={id,harness,hostId,title:'Queue fixture',cwd:'/fixture',status:'idle',messageCount:0,meta:{}};
@@ -150,7 +152,12 @@ try {
       if(url.pathname==='/')return route.fulfill({contentType:'text/html',body:await fs.readFile(path.join(root,'index.html'))});
       if(url.pathname.startsWith('/assets/'))return route.fulfill({path:path.join(root,url.pathname)});
       if(url.pathname.includes('/message-queue/')){edits.push(method);return route.fulfill({status:503,json:{ok:false}});}
-      if(url.pathname.endsWith('/message-status'))return route.fulfill({json:{inputId:url.searchParams.get('inputId'),delivery:'deferred',job:{id:'fixture-job'}}});
+      if(url.pathname.endsWith('/message-status')){
+        // An initial hydration request can be aborted when the exact host becomes verified.
+        // Do not complete its synthetic JSON body across that boundary.
+        await verifiedQueueStatus;
+        return route.fulfill({json:{inputId:url.searchParams.get('inputId'),delivery:'deferred',job:{id:'fixture-job'}}}).catch(()=>{});
+      }
       if(url.pathname.endsWith('/message')&&method==='POST'){const body=route.request().postDataJSON();writes.push(body);return route.fulfill({json:{ok:true,admitted:true,inputId:body.inputId,receipt:{outcome:'confirmed'}}});}
       if(method!=='GET')return route.abort();
       if(url.pathname==='/api/fleet/hosts')return route.fulfill({json:{hosts:[],complete:true,defaultHostId:hostId,scopeKey:'fixture'}});
@@ -160,6 +167,17 @@ try {
       return route.fulfill({json:{sessions:[session],total:1,applied:{},hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
     });
     await queuePage.goto(origin+'/#/session/'+encodeURIComponent(key));
+    await queuePage.waitForFunction(({hostId,harness,id})=>{
+      const pane=document.querySelector('.chat-pane');
+      return pane?.dataset.detailsVerified==='true'&&pane.dataset.hostId===hostId&&pane.dataset.harness===harness&&pane.dataset.nativeSessionId===id;
+    },{hostId,harness,id});
+    const waitingRead=queuePage.waitForResponse(response=>{
+      const url=new URL(response.url());
+      return response.status()===200&&url.pathname.endsWith('/message-status')&&url.searchParams.get('inputId')==='waiting-input'&&url.searchParams.get('hostId')===hostId;
+    },{timeout:10000});
+    releaseQueueStatus();
+    await waitingRead;
+    await queuePage.waitForFunction(()=>JSON.parse(localStorage.getItem('agent-herder.outbox')||'[]').some(entry=>entry.inputId==='waiting-input'&&entry.status==='deferred'&&entry.note?.includes('Сообщение в очереди')));
     const row=queuePage.locator('.composer-queue-item').filter({hasText:'Server waiting text'});
     const local=queuePage.locator('.composer-queue-item').filter({hasText:'Local unsent text'});
     await row.waitFor();await local.waitFor();
@@ -180,7 +198,7 @@ try {
     assert.equal(writes[0].inputId,'local-input');assert.equal(writes[0].message,'Edited local text');
     assert.deepEqual(edits,[],'no server queue edit or read request');
     console.log('queue edit fixture: waiting text preserved; local unsent edit sends edited text once');
-  } catch(error){console.error((await queuePage.locator('body').innerText()).slice(-1800));throw error;} finally {await queuePage.close();}
+  } catch(error){console.error((await queuePage.locator('body').innerText()).slice(-1800));throw error;} finally {releaseQueueStatus?.();await queuePage.close();}
   const settingsPage=await browser.newPage({viewport:{width:1363,height:820}});
   settingsPage.on("pageerror", error=>console.error(error.message));
   try {
