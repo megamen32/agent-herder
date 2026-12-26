@@ -187,7 +187,10 @@ fn one_shot_permission_receipt_requires_exact_post_readback() {
                 match(method,parts.as_slice()){
                     ("GET",[_])=>json!({"id":if id=="ses_foreign"&&submitted {"ses_other"}else{id}}),
                     ("GET",[_, "permission"])=>{
-                        if !submitted {json!([{"id":"req_a","sessionID":id}])}
+                        if !submitted {
+                            if id.starts_with("ses_bound_"){json!([{"id":"req_a","sessionID":id,"action":"Fixture tool","message":"Fixture reason","resources":[if id=="ses_bound_changed"{"printf changed"}else{"printf fixture"}]}])}
+                            else{json!([{"id":"req_a","sessionID":id}])}
+                        }
                         else{ match id {
                             "ses_still"=>json!([{"id":"req_a","sessionID":id}]),
                             "ses_partial"=>json!({"data":[],"cursor":{"next":"next"}}),
@@ -239,10 +242,17 @@ fn one_shot_permission_receipt_requires_exact_post_readback() {
         let reply=call("respondPermission",json!({"id":id,"permissionId":"req_a","response":choice,"remember":false}));
         outcomes.push((id,choice,expected,ack,reply));
     }
+    let expected_detail=json!({"toolName":"Fixture tool","reason":"Fixture reason","command":"printf fixture"});
+    let matched=call("respondPermission",json!({"id":"ses_bound_match","permissionId":"req_a","response":"allow","remember":false,"expectedDetail":expected_detail}));
+    assert_eq!(matched["permissionReplyReceipt"]["state"],"request_gone");
+    drop(call);
+    writeln!(input,"{}",json!({"jsonrpc":"2.0","method":"respondPermission","params":{"id":"ses_bound_changed","permissionId":"req_a","response":"allow","remember":false,"expectedDetail":expected_detail},"id":"changed"})).unwrap();
+    let changed:Value=serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+    assert!(changed.get("error").is_some(),"changed same-ID native detail must be refused: {changed}");
     drop(input);assert!(process.wait().unwrap().success());
     drop(TcpStream::connect(addr).unwrap());
     let posts=server.join().unwrap();
-    assert_eq!(posts.len(),10);assert!(posts.values().all(|n|*n==1),"{posts:?}");
+    assert_eq!(posts.len(),11);assert!(!posts.contains_key("ses_bound_changed"));assert!(posts.values().all(|n|*n==1),"{posts:?}");
     for (id,choice,expected,ack,reply) in outcomes {
         assert_eq!(reply["permissionReplyReceipt"],json!({"receiptType":"permission-reply-readback-v1","sessionId":id,
             "permissionId":"req_a","response":choice,"acknowledged":ack,"state":expected}),"{id}: {reply}");

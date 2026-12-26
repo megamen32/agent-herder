@@ -15,7 +15,7 @@ impl Drop for Server {
         let _ = self.0.wait();
     }
 }
-fn seed(root: &Path, harness: &'static str) {
+fn seed(root: &Path, harness: &'static str) -> String {
     use herder::{
         application::{
             scoped_stop::{
@@ -100,7 +100,7 @@ fn seed(root: &Path, harness: &'static str) {
         None,
     );
     let authority = ScopedAuthority::new(db, gate, "generation".into()).unwrap();
-    for i in 0..1 {
+    {
         let native = "http-session".to_owned();
         authority
             .register_existing(
@@ -117,11 +117,12 @@ fn seed(root: &Path, harness: &'static str) {
                 RegistrationRequest {
                     native_session_id: &native,
                     workspace: None,
-                    request_key: &format!("register-fixture-{i}"),
+                    request_key: "register-fixture",
                     now: "now",
                 },
             )
-            .unwrap();
+            .unwrap()
+            .session_ref
     }
 }
 
@@ -141,7 +142,13 @@ for line in sys.stdin:
   assert params.get('id')=='http-session',params
   (home/'permission_read_marker').write_text('read')
   mode=(home/'mode').read_text() if (home/'mode').exists() else ''
-  pending=[] if (home/'synthetic_respond_marker').exists() and scenario in ('gone','deny') else [{'id':'synthetic-pending','canRespond':True}]
+  if mode=='hold':
+   import time
+   (home/'read_entered').write_text('entered')
+   while not (home/'release_read').exists():time.sleep(.005)
+  detail={'toolName':'Synthetic tool','reason':'Synthetic reason','command':'printf fixture'} if mode!='no_detail' else {}
+  if mode=='changed': detail['command']='printf changed'
+  pending=[] if (home/'synthetic_respond_marker').exists() and scenario in ('gone','deny') else [{'id':'synthetic-pending','canRespond':True,**detail}]
   if mode=='multiple':pending.append({'id':'synthetic-extra','canRespond':True})
   v={'target':{'hostId':'foreign' if mode=='foreign' else 'fixture-host','harness':'chatgpt','sessionId':'http-session'},'scope':'session','canSetMode':False,'pendingRequests':pending,'observedAt':'2026-12-25T00:00:00Z'}
  elif m=='respondPermission':
@@ -190,7 +197,7 @@ async fn run_case(scenario: &str) {
         .tempdir_in(std::env::var_os("HOME").unwrap())
         .unwrap();
     fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
-    seed(root.path(), "chatgpt");
+    let session_ref = seed(root.path(), "chatgpt");
     fs::write(root.path().join("scenario"), scenario).unwrap();
     fs::write(root.path().join("adapter.py"), ADAPTER).unwrap();
     // The cloud sandbox maps system executable ownership to overflow UID.
@@ -231,6 +238,79 @@ async fn run_case(scenario: &str) {
     let discovery = format!(
         "http://{addr}/api/sessions/chatgpt/http-session/permissions-actionable?hostId=fixture-host"
     );
+    if scenario == "read_gate" {
+        use herder::{
+            application::scoped_stop::ScopedAuthority, auth::identity::*, domain::address::*,
+        };
+        fs::write(root.path().join("mode"), "hold").unwrap();
+        let read_client = client.clone();
+        let url = discovery.clone();
+        let reading = tokio::spawn(async move {
+            read_client
+                .get(url)
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(4), async {
+            while !root.path().join("read_entered").exists() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("fake native read never entered");
+        let authority = ScopedAuthority::new(
+            root.path().join("state.db"),
+            root.path().join("gate"),
+            "generation".into(),
+        )
+        .unwrap();
+        let unlocked = authority
+            .lock_bounded(std::time::Duration::ZERO)
+            .map(|guard| drop(guard))
+            .is_ok();
+        let wrote = if unlocked {
+            let principal = PrincipalId("owner".into());
+            let identity = ConnectionIdentity::new(
+                Caller::Principal(VerifiedPrincipal {
+                    id: principal.clone(),
+                }),
+                None,
+            );
+            let session = SessionRef(session_ref);
+            let instance = InstanceRef {
+                node: NodeRef("fixture-host".into()),
+                instance_id: "fixture-instance".into(),
+            };
+            authority
+                .set_archived(
+                    &identity,
+                    &[Grant {
+                        principal,
+                        action: Action::Write,
+                        resource: PrivateResource::Session(session.clone()),
+                    }],
+                    &session,
+                    &instance,
+                    "unrelated-fixture-write",
+                    true,
+                    |id| Ok(json!({"ok":true,"sessionId":id})),
+                )
+                .is_ok_and(|v| v["effect"] == "confirmed")
+        } else {
+            false
+        };
+        fs::write(root.path().join("release_read"), "release").unwrap();
+        let _ = reading.await.unwrap();
+        assert!(
+            unlocked && wrote,
+            "slow permission discovery held the exclusive authority write gate"
+        );
+        return;
+    }
     let response = client.get(&discovery).send().await.unwrap();
     assert!(
         response.status().is_success(),
@@ -256,6 +336,15 @@ async fn run_case(scenario: &str) {
     }
     assert_eq!(action["state"], "actionable");
     assert_eq!(action["permissionId"], "synthetic-pending");
+    assert_eq!(
+        action["detail"],
+        json!({"toolName":"Synthetic tool","reason":"Synthetic reason","command":"printf fixture"}),
+        "exact owner actionability must show the actual synthetic request before Allow"
+    );
+    let detail_hash = action["detailHash"]
+        .as_str()
+        .expect("exact detail binding")
+        .to_owned();
     let targeted = client
         .get(format!("{endpoint}/synthetic-pending?hostId=fixture-host"))
         .send()
@@ -278,17 +367,31 @@ async fn run_case(scenario: &str) {
         assert_ne!(action["state"], "actionable");
         assert_eq!(action["permissionId"], "");
     }
+    fs::write(root.path().join("mode"), "no_detail").unwrap();
+    let hidden = client
+        .get(&discovery)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_ne!(hidden["state"], "actionable");
+    fs::write(root.path().join("mode"), "changed").unwrap();
+    let refused=client.post(format!("{endpoint}/synthetic-pending")).json(&json!({"hostId":"fixture-host","response":choice,"remember":false,"detailHash":detail_hash})).send().await.unwrap().json::<Value>().await.unwrap();
+    assert_eq!(refused["state"], "detail_changed");
+    assert!(!root.path().join("synthetic_respond_marker").exists());
     fs::remove_file(root.path().join("mode")).unwrap();
     let foreign = client
         .post(format!("{endpoint}/synthetic-pending"))
-        .json(&json!({"hostId":"foreign","response":choice,"remember":false}))
+        .json(&json!({"hostId":"foreign","response":choice,"remember":false,"detailHash":detail_hash}))
         .send()
         .await
         .unwrap();
     assert!(!foreign.status().is_success());
     let absent = client
         .post(format!("{endpoint}/foreign-request"))
-        .json(&json!({"hostId":"fixture-host","response":choice,"remember":false}))
+        .json(&json!({"hostId":"fixture-host","response":choice,"remember":false,"detailHash":detail_hash}))
         .send()
         .await
         .unwrap()
@@ -300,7 +403,7 @@ async fn run_case(scenario: &str) {
     for remember in [json!(true), json!("false"), Value::Null] {
         let refused = client
             .post(format!("{endpoint}/synthetic-pending"))
-            .json(&json!({"hostId":"fixture-host","response":choice,"remember":remember}))
+            .json(&json!({"hostId":"fixture-host","response":choice,"remember":remember,"detailHash":detail_hash}))
             .send()
             .await
             .unwrap();
@@ -309,7 +412,7 @@ async fn run_case(scenario: &str) {
     assert!(!root.path().join("synthetic_respond_marker").exists());
     let response = client
         .post(format!("{endpoint}/synthetic-pending"))
-        .json(&json!({"hostId":"fixture-host","response":choice,"remember":false}))
+        .json(&json!({"hostId":"fixture-host","response":choice,"remember":false,"detailHash":detail_hash}))
         .send()
         .await
         .unwrap();
@@ -330,7 +433,7 @@ async fn run_case(scenario: &str) {
     );
     let same = client
         .post(format!("{endpoint}/synthetic-pending"))
-        .json(&json!({"hostId":"fixture-host","response":choice,"remember":false}))
+        .json(&json!({"hostId":"fixture-host","response":choice,"remember":false,"detailHash":detail_hash}))
         .send()
         .await
         .unwrap()
@@ -340,7 +443,7 @@ async fn run_case(scenario: &str) {
     assert_eq!(same["state"], expected);
     let opposite = client
         .post(format!("{endpoint}/synthetic-pending"))
-        .json(&json!({"hostId":"fixture-host","response":other,"remember":false}))
+        .json(&json!({"hostId":"fixture-host","response":other,"remember":false,"detailHash":detail_hash}))
         .send()
         .await
         .unwrap()
@@ -389,7 +492,7 @@ async fn run_case(scenario: &str) {
         for (choice, expected) in [(choice, "unknown"), (other, "not_attempted")] {
             let body = client
                 .post(&endpoint)
-                .json(&json!({"hostId":"fixture-host","response":choice,"remember":false}))
+                .json(&json!({"hostId":"fixture-host","response":choice,"remember":false,"detailHash":detail_hash}))
                 .send()
                 .await
                 .unwrap()
@@ -424,4 +527,9 @@ async fn without_declared_capability_no_id_or_native_reply() {
 #[tokio::test]
 async fn explicit_deny_is_also_exact_and_nonremembered() {
     run_case("deny").await;
+}
+
+#[tokio::test]
+async fn slow_discovery_does_not_hold_the_authority_write_gate() {
+    run_case("read_gate").await;
 }

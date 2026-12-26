@@ -33,7 +33,7 @@ try {
           return route.fulfill({json:{target,permissionId,state,response:body.response,ok:state==='request_gone'}});
         }
         if(method!=='GET')throw Error('unexpected mutation '+method+' '+p);
-        if(p.endsWith('/permissions-actionable'))return route.fulfill({json:{target,permissionId:pending,state:'actionable'}});
+        if(p.endsWith('/permissions-actionable'))return route.fulfill({json:{target,permissionId:pending,state:'actionable',detail:{toolName:'Fixture tool',reason:'Fixture reason',command:'printf '+pending},detailHash:pending==='permission_A'?'a'.repeat(64):'b'.repeat(64)}});
         if(p==='/api/fleet/hosts')return route.fulfill({json:{hosts:[],complete:true,defaultHostId:hostId,scopeKey:'fixture'}});
         if(p==='/api/fleet/inventory')return route.fulfill({json:{hosts:[],pages:[],scopeKey:'fixture'}});
         if(p.startsWith('/api/sessions/')&&p.endsWith('/details'))return route.fulfill({json:{session,messages:[]}});
@@ -43,6 +43,9 @@ try {
       const strip=page.getByRole('region',{name:'Запрос разрешения'});
       const allow=strip.getByRole('button',{name:'Разрешить',exact:true});
       await allow.waitFor();
+      // Informed approval must show native details in the collapsed controls.
+      await strip.getByText('Fixture tool',{exact:true}).waitFor();
+      await strip.getByText('printf permission_A',{exact:true}).waitFor();
       await strip.getByRole('button',{name:/Нужно разрешение/}).click();
       await strip.getByText(/Запрос: permission_A/).waitFor();
       const sentA=page.waitForRequest(r=>r.method()==='POST'&&r.url().endsWith('/permission_A'));
@@ -59,7 +62,7 @@ try {
       await sentB;
       await strip.getByText(/Запрос: permission_A/).waitFor();
       assert.equal(await allow.count(),0,'old A must remain fenced even if a stale actionability read repeats A');
-      assert.deepEqual(posts,[['permission_A',{hostId,response:'allow',remember:false}],['permission_B',{hostId,response:'deny',remember:false}]]);
+      assert.deepEqual(posts,[['permission_A',{hostId,response:'allow',remember:false,detailHash:'a'.repeat(64)}],['permission_B',{hostId,response:'deny',remember:false,detailHash:'b'.repeat(64)}]]);
       console.log('PASS exact A→B→stale A '+outcomeA);
     } finally {finishA();await page.close();}
   }
