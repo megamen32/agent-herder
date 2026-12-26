@@ -554,10 +554,11 @@ try {
         assert.equal(record.text,text,'original text retained');
         assert.deepEqual(record.images,images,'original attachment identities retained');
         if(record.status==='unknown'){
+          assert.equal(record.nonRetryable,true);
           await cancelPage.reload();
           await row.waitFor();
           const revived=await cancelPage.evaluate(inputId=>JSON.parse(localStorage.getItem('agent-herder.outbox')||'[]').find(row=>row.inputId===inputId),inputId);
-          assert.equal(revived.status,'unknown');assert.equal(revived.text,text);assert.deepEqual(revived.images,images);
+          assert.equal(revived.status,'unknown');assert.equal(revived.nonRetryable,true);assert.equal(revived.text,text);assert.deepEqual(revived.images,images);
           assert.deepEqual(writes,[],'reload never repeats a delivery');
         }
       }
