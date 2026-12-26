@@ -571,4 +571,39 @@ try {
     {status:'deferred',lookup:503,action:'steer',actual:'unknown',retry:0,claimsNotSent:false},
   ],'no job identity or receipt does not prove non-delivery');
   console.log('cancel uncertainty fixture: no repeat and retained text on missing job identity');
+  // A proven local pre-submit refusal remains retryable (unlike a missing remote receipt).
+  const refusedPage=await browser.newPage({viewport:{width:1363,height:820}});
+  try {
+    const hostId='refusal-fixture',harness='chatgpt',id='chatgpt::11111111-2222-4333-8444-555555555555';
+    const session={id,harness,hostId,title:'Proven refusal fixture',cwd:'/fixture',status:'idle',messageCount:0,meta:{}};
+    const writes=[];
+    await refusedPage.addInitScript(()=>{
+      const original=Storage.prototype.setItem;
+      Storage.prototype.setItem=function(key,value){if(key==='agent-herder.outbox')throw new Error('fixture storage full');return original.call(this,key,value);};
+    });
+    await refusedPage.route('**/*',async route=>{
+      const url=new URL(route.request().url()),method=route.request().method();
+      if(url.origin!==origin)return route.abort();
+      if(url.pathname==='/')return route.fulfill({contentType:'text/html',body:await fs.readFile(path.join(root,'index.html'))});
+      if(url.pathname.startsWith('/assets/'))return route.fulfill({path:path.join(root,url.pathname)});
+      if(method!=='GET'){writes.push([method,url.pathname]);return route.abort();}
+      if(url.pathname==='/api/fleet/hosts')return route.fulfill({json:{hosts:[],complete:true,defaultHostId:hostId,scopeKey:'fixture'}});
+      if(url.pathname==='/api/fleet/inventory')return route.fulfill({json:{hosts:[],pages:[],scopeKey:'fixture'}});
+      if(url.pathname.endsWith('/details'))return route.fulfill({json:{session,messages:[],history:{complete:true}}});
+      if(url.pathname==='/api/adapters')return route.fulfill({json:{adapters:[{id:harness,active:true,capabilities:{}}]}});
+      return route.fulfill({json:{sessions:[session],total:1,applied:{},hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
+    });
+    await refusedPage.goto(origin+'/#/session/'+encodeURIComponent(harness+':'+id));
+    const composer=refusedPage.locator('form.composer textarea').first();
+    await refusedPage.waitForFunction(id=>document.querySelector('.chat-pane')?.dataset.nativeSessionId===id,id);
+    await composer.fill('Proven local refusal text');
+    await refusedPage.getByRole('button',{name:'Отправить сообщение',exact:true}).click();
+    const row=refusedPage.locator('.composer-queue-item').filter({hasText:'Proven local refusal text'});
+    await row.waitFor();
+    await row.getByRole('button',{name:'Подробнее о сообщении очереди'}).click();
+    await row.getByText(/Сообщение не отправлено; освободите место/).waitFor();
+    assert.equal(await row.getByRole('button',{name:'Повторить',exact:true}).count(),1,'proved local pre-send failure retains one explicit retry');
+    assert.deepEqual(writes,[],'persistence refusal happened before any message POST');
+    console.log('proven pre-submit refusal fixture: one visible retry, no attempted delivery');
+  } finally {await refusedPage.close();}
 } finally { await browser.close(); }
