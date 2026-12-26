@@ -562,7 +562,7 @@ try {
           assert.deepEqual(writes,[],'reload never repeats a delivery');
         }
       }
-    } finally {await cancelPage.close();}
+    } catch(error){console.error({action,status,lookup,lookups,writes},await cancelPage.evaluate(()=>localStorage.getItem("agent-herder.outbox")),await cancelPage.locator("body").innerText());throw error;} finally {await cancelPage.close();}
   }
   assert.deepEqual(uncertainCancelResults,[
     {status:'deferred',lookup:503,action:'cancel',actual:'unknown',retry:0,claimsNotSent:false},
