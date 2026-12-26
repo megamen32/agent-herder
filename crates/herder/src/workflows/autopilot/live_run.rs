@@ -32,8 +32,19 @@ pub enum Settled {
     Disabled,
     /// Every CAS attempt lost a race; the next cron tick starts again from the stored record.
     Conflict,
-    /// Saved; one result per executed Step, in order.
+    /// Saved, or nothing to save; one result per executed Step, in order.
     Ran(Vec<Result<(), String>>),
+}
+
+/// Pure: whether a planned tick has to be saved. The version moves on every plan, so it does not count as a
+/// change. With a step to perform the save is made anyway: its CAS lets only one of two ticks act.
+pub fn must_save(stored: Option<&ChatRecord>, next: &ChatRecord, steps: &[Step]) -> bool {
+    !steps.is_empty() || stored.is_none_or(|stored| changed(stored, next))
+}
+
+/// Pure: whether two records of a chat differ in anything but their version.
+pub fn changed(stored: &ChatRecord, next: &ChatRecord) -> bool {
+    *next != ChatRecord { version: next.version, ..stored.clone() }
 }
 
 /// Edge: `store` is the production WorkflowEdge (CAS on the chat record); `edges` performs Steps.
@@ -81,9 +92,13 @@ where
     }
     for attempt in 0..ATTEMPTS {
         let (record, token): (ChatRecord, CasToken) = store.load(profile, chat)?;
+        let stored = token.existed.then(|| record.clone());
         let record = work_tabs::first_seen(record, token.existed, now_ms);
         let observation = observe(&record);
         let (next, steps) = live::plan_with(record, observation, now_ms, redeliver, mention);
+        if !must_save(stored.as_ref(), &next, &steps) {
+            return Ok(Settled::Ran(vec![]));
+        }
         let saved = store.compare_and_set(&next, token)?;
         match commit_decision(saved, attempt) {
             Commit::Saved => {
@@ -164,6 +179,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn autopilot_must_save_table() {
+        let stored = ChatRecord::new("maha", "chat-1");
+        let moved = ChatRecord { version: stored.version + 1, ..stored.clone() };
+        let read = ChatRecord { cursor: Some("m1".into()), ..moved.clone() };
+        let step = [Step::Stop { run_key: "k1".into(), reason: "off".into() }];
+        for (stored, next, steps, expected) in [
+            (Some(&stored), &moved, &[][..], false),
+            (Some(&stored), &read, &[][..], true),
+            (Some(&stored), &moved, &step[..], true),
+            (None, &moved, &[][..], true),
+        ] {
+            assert_eq!(must_save(stored, next, steps), expected, "{next:?} {steps:?}");
+        }
+    }
+
     /// In-memory store with the same CAS rule as the workflow edge: the expected revision
     /// must match the stored one, and the new record must be exactly one revision ahead.
     struct Memory {
@@ -178,7 +209,8 @@ mod tests {
             self.loads.set(self.loads.get() + 1);
             let record = self.stored.borrow().clone();
             assert_eq!((record.profile.as_str(), record.chat.as_str()), (profile, chat));
-            let token = CasToken { revision: record.version, existed: true, lifetime: None };
+            // A chat that was never saved has no version yet.
+            let token = CasToken { revision: record.version, existed: record.version > 0, lifetime: None };
             Ok((record, token))
         }
         fn compare_and_set(&self, record: &ChatRecord, expected: CasToken) -> Result<bool, String> {
