@@ -252,6 +252,11 @@ export function SessionList({ scope,onScope,onClearFilters,onCreate,error,pendin
   </nav>;
 }
 
+/** A background first-page replacement cannot safely refresh an appended cursor window. */
+export function shouldRefreshSessionList(previous: {key:string;page:{sessions:readonly unknown[]}} | undefined, query:string, window:number): boolean {
+  return previous?.key !== query || previous.page.sessions.length <= window;
+}
+
 /** App-owned chat header state and callbacks, no additional state or effects. */
 type ChatHeaderData = {
   showCreateSession: boolean; showWorkflows: boolean; showJobs: boolean; showStatistics: boolean; showQuota: boolean;

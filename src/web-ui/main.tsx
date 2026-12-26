@@ -50,7 +50,7 @@ import { groupSessionMessages, joinAssistantTurnMessages } from "./message-group
 import { normalizeSessionMessages } from "./session-message-normalize.js";
 import { projectDeliveredChat, resolveDeliveredImages } from "./delivered-chat.js";
 import { sessionPinKey} from './session-pins.js';
-import {SessionList, EmptyChatActions, ChatHeader, useSessionPins, sessionAddress, restoreAddress, resolveAddressLink, selectedTurn} from './session-sidebar.js';
+import {SessionList, EmptyChatActions, ChatHeader, shouldRefreshSessionList, useSessionPins, sessionAddress, restoreAddress, resolveAddressLink, selectedTurn} from './session-sidebar.js';
 import { MessageAdmissionDispatcher, appendOutboxEntry, beginOutboxAttempt, canDeleteOutboxEntry, canSteerOutboxEntry, cancelOutcomeOfJob, classifyMessageDelivery, deliveryConnectionFailure, deliveryModeLabel, isOutboxUnfinished, isTerminalJobState, newInputId, outboxStatusLabel, planContinuation, readDefaultDeliveryMode, readDeliveryModePinned, readOutboxJobId, readStoredOutbox, reconcileMessageStatus, removeOutboxEntry, updateOutboxEntry, withOutboxJobId, writeDefaultDeliveryMode, writeDeliveryModePinned, writeStoredOutbox, type CancelOutcome, type DeliveryMode, type OutboxEntry } from "./composer-delivery.js";
 import { formatJsonPayload, readJsonRenderingOptOut, splitSystemBlocks, writeJsonRenderingOptOut } from "./json-rendering.js";
 import { applyTheme, readTheme, writeTheme, type HerderTheme } from "./theme.js";
@@ -557,7 +557,7 @@ function App() {
   },[]);
   React.useEffect(()=>{
     const timer=setTimeout(()=>{void loadSessions();},100);
-    const refresh=setInterval(()=>{if(!document.hidden && (chatPageRef.current?.page.sessions.length??0)<=SESSION_LIST_WINDOW)void loadSessions();},SESSION_LIST_REFRESH_MS);
+    const refresh=setInterval(()=>{if(!document.hidden && shouldRefreshSessionList(chatPageRef.current,question.current,SESSION_LIST_WINDOW))void loadSessions();},SESSION_LIST_REFRESH_MS);
     return ()=>{clearTimeout(timer);clearInterval(refresh);};
   },[query,loadSessions]);
   const loadMoreSessions=()=>loadSessions(true);
@@ -675,7 +675,7 @@ function App() {
       if (sessionTimer) window.clearTimeout(sessionTimer);
       const refresh = () => {
         sessionTimer = 0;
-        if (document.hidden) return;
+        if (document.hidden || !shouldRefreshSessionList(chatPageRef.current,question.current,SESSION_LIST_WINDOW)) return;
         const delay = immediate ? 0 : sessionListRefreshDelay(sessionsLastReadRef.current, Date.now());
         if (delay > 0) { sessionTimer = window.setTimeout(refresh, delay); return; }
         void loadSessions().catch(() => {});
