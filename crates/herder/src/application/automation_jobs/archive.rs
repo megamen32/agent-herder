@@ -153,6 +153,14 @@ impl Newest {
     }
 }
 
+/// The places of the archived jobs that are not in `live`, newest first; of two
+/// equally new ones, the one archived later.
+fn newest_places(at: &HashMap<String, Place>, by: Newest, live: &HashSet<&str>) -> Vec<Place> {
+    let mut places: Vec<_> = at.iter().filter(|(id, _)| !live.contains(id.as_str())).map(|(_, place)| place.clone()).collect();
+    places.sort_by_key(|place| std::cmp::Reverse((by.of(place.created_at_ms, place.updated_at_ms), place.offset)));
+    places
+}
+
 /// The first `limit` kept items, newest first, of a listing whose items are costly to read.
 fn first_kept<T>(mut read: impl Iterator<Item = io::Result<Option<T>>>, limit: usize) -> io::Result<Vec<T>> {
     let mut kept = Vec::new();
@@ -211,9 +219,7 @@ impl Index {
     /// Where the archived jobs are, newest first, without those of `live`.
     pub(super) fn newest(&mut self, store: &Path, by: Newest, live: &HashSet<&str>) -> io::Result<Option<Places>> {
         let Some(file) = self.refresh(store)? else { return Ok(None) };
-        let mut places: Vec<_> = self.at.iter().filter(|(id, _)| !live.contains(id.as_str())).map(|(_, place)| place.clone()).collect();
-        places.sort_by_key(|place| std::cmp::Reverse((by.of(place.created_at_ms, place.updated_at_ms), place.offset)));
-        Ok(Some(Places { file, places }))
+        Ok(Some(Places { file, places: newest_places(&self.at, by, live) }))
     }
 }
 
@@ -262,6 +268,26 @@ mod tests {
             (JobState::Completed, 0, |_| false, false),
         ] {
             assert_eq!(cold(&job("a", state.clone(), updated), now, archivable), expected, "{state:?} {updated}");
+        }
+    }
+
+    #[test]
+    fn archived_places_go_newest_first_without_live_jobs() {
+        // (id, offset, created, updated)
+        let at: HashMap<_, _> = [("a", 0, 3, 5), ("b", 10, 1, 9), ("c", 20, 3, 5), ("d", 30, 2, 7)]
+            .into_iter()
+            .map(|(id, offset, created_at_ms, updated_at_ms)| {
+                (id.to_owned(), Place { offset, length: 1, request_key: id.into(), created_at_ms, updated_at_ms })
+            })
+            .collect();
+        for (by, live, expected) in [
+            (Newest::Created, vec![], vec![20, 0, 30, 10]),
+            (Newest::Updated, vec![], vec![10, 30, 20, 0]),
+            (Newest::Created, vec!["c", "x"], vec![0, 30, 10]),
+            (Newest::Updated, vec!["a", "b", "c", "d"], vec![]),
+        ] {
+            let places = newest_places(&at, by, &live.iter().copied().collect());
+            assert_eq!(places.iter().map(|place| place.offset).collect::<Vec<_>>(), expected, "{by:?} {live:?}");
         }
     }
 

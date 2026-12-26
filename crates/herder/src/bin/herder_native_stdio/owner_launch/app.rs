@@ -113,7 +113,7 @@ impl ApplicationPort for OwnerApp {
                     &self.instance.instance_id,
                 );
                 let list_limit = match &request {
-                    catalog::Request::JobList(input) => Some(input.limit),
+                    catalog::Request::JobList(input) => Some(herder::application::automation_jobs::listed(input.limit)),
                     _ => None,
                 };
                 let workflow_response = self

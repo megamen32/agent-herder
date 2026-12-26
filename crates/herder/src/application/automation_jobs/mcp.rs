@@ -4,7 +4,7 @@ use rmcp::model::CallToolResult;
 
 /// How many jobs `job_list` answers. The history is kept for good (14 000 runs
 /// after a month), so a caller that names no limit gets the newest ones.
-pub(crate) fn listed(limit: Option<u32>) -> usize {
+pub fn listed(limit: Option<u32>) -> usize {
     limit.unwrap_or(100).min(500) as usize
 }
 
