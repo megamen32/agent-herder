@@ -419,6 +419,12 @@ async fn serve_http<S: ServerHandler + 'static>(
     );
     let production = ownership.bind(&fleet.peers[0], &readers()).await?;
     let guard_sessions = guards_sessions(auth_mode, readers().len());
+    let panel = panel::Panel {
+        sources,
+        server: server.clone(),
+        harness: harness.clone(),
+        host: node.clone(),
+    };
     let mut routes = Router::new()
         .nest_service("/mcp", service)
         .merge(preflight::routes(fleet.clone(), readers, production))
@@ -427,15 +433,10 @@ async fn serve_http<S: ServerHandler + 'static>(
             home,
             node.clone(),
             server.clone(),
-            harness.clone(),
-        ))
+            harness,
+        ).layer(axum::Extension(panel::SessionStopRead::new(panel.clone(),guard_sessions,workflow_sso.clone()))))
         .merge(panel::routes(
-            panel::Panel {
-                sources,
-                server: server.clone(),
-                harness,
-                host: node,
-            },
+            panel,
             workflow_sso,
             guard_sessions,
             auth_mode == "oauth",

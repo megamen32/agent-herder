@@ -17,7 +17,7 @@
 - [ ] #761 attachment budget follow-up: a typical phone photo can exceed the 2 MiB aggregate inline limit; design a larger bounded transport without weakening owner binding.
 - #761 attachment guard source/fixture: the composer needs the verified selected owner/host/session's explicit delivery capability, preserves unsupported attachment drafts/outbox entries and refuses before sending. The Rust message route now carries verified owner-bound uploads through the existing inline delivery contract (up to 16 files, 2 MiB total); unbound old uploads require reattachment. Synthetic acceptance is separate from live rollout.
 
-- #761 narrow source/fixture follow-up: the held-session list in the UI filters the already scoped session list before the result limit, and reports partial/unknown coverage instead of a false empty list. The separate operator `state-separation` named-session row remains unported; live acceptance is still pending.
+- #761 narrow source/fixture follow-up: the held-session list in the UI filters the already scoped session list before the result limit, and reports partial/unknown coverage instead of a false empty list. The operator `state-separation` named-session row now reads only the exact verified owner human-stop hold (host, harness and native session ID required; absent/unknown evidence is unknown); live acceptance is still pending.
 
 - [ ] #504: [Move authority storage to PostgreSQL](docs/authority-storage.md) when a second writer host or sustained queue saturation justifies it. Move SQL behind domain operations before switching adapters.
 
