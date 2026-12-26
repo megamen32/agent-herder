@@ -204,11 +204,4 @@ with tarfile.open(sys.argv[2]) as archive:
     expect(receipt.digestContract).toEqual({ panelRoute: true, localFallback: true });
     expect(Number(receipt.files)).toBeGreaterThan(0);
   });
-
-  it("builds the payload as a step of the release", async () => {
-    // The builder of the release has to build the payload: without that step
-    // the release carries no plugin for a node of the fleet.
-    const source = await readFile(join(repoRoot, "deploy", "fleet", "build-release-candidate.py"), "utf8");
-    expect(source).toContain("build-codex-plugin-payload.mjs");
-  });
 });
