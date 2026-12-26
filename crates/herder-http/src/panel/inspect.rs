@@ -1,10 +1,10 @@
 //! Session inspector and its neighbours in the web UI: the facts the inspector
-//! shows, the visualization page, the conversion answer, the model launch
+//! shows, the visualization page, the model launch
 //! verdict of the Projects page and the directory picker of a new chat.
 //! Decisions are pure functions in the submodules; handlers only read, call
 //! and answer.
 use super::*;
-use axum::{body::Bytes, http::header, response::IntoResponse};
+use axum::{http::header, response::IntoResponse};
 
 mod dirs;
 mod facts;
@@ -20,7 +20,6 @@ pub(super) fn routes() -> Router<Panel> {
             "/api/sessions/{harness}/{id}/visualization",
             get(visualization),
         )
-        .route("/api/sessions/{harness}/{id}/convert", post(convert))
 }
 
 #[derive(Deserialize)]
@@ -166,53 +165,41 @@ async fn visualization(
         .into_response())
 }
 
-/// Why a conversion request is refused before anything is attempted: only
-/// Codex sessions move, and only into OpenCode.
-pub(super) fn convert_refusal(harness: &str, to: Option<&str>) -> Option<&'static str> {
-    if to != Some("opencode") {
-        return Some("Доступен перевод только в OpenCode.");
-    }
-    if harness != "codex" {
-        return Some("Перевод в OpenCode доступен только для сессий Codex.");
-    }
-    None
-}
-
-/// Conversion has no Rust backend yet, so an allowed request answers 501 with
-/// the code the UI shows, and nothing is changed.
-async fn convert(Path((harness, _id)): Path<(String, String)>, body: Bytes) -> Response {
-    let to = serde_json::from_slice::<Value>(&body)
-        .ok()
-        .and_then(|value| value["to"].as_str().map(str::to_owned));
-    if let Some(message) = convert_refusal(&harness, to.as_deref()) {
-        return error(StatusCode::BAD_REQUEST, message).into_response();
-    }
-    (
-        StatusCode::NOT_IMPLEMENTED,
-        Json(json!({"error": "conversion_not_ported"})),
-    )
-        .into_response()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn conversion_is_only_offered_from_codex_to_opencode() {
-        assert_eq!(convert_refusal("codex", Some("opencode")), None);
-        assert_eq!(
-            convert_refusal("codex", Some("claude")),
-            Some("Доступен перевод только в OpenCode.")
-        );
-        assert_eq!(
-            convert_refusal("codex", None),
-            Some("Доступен перевод только в OpenCode.")
-        );
-        assert_eq!(
-            convert_refusal("claude", Some("opencode")),
-            Some("Перевод в OpenCode доступен только для сессий Codex.")
-        );
+    #[tokio::test]
+    async fn retired_conversion_post_does_not_call_owner() {
+        use herder::{
+            application::scoped_stop::{ScopedAuthority, mcp_task_server::ScopedTaskServer},
+            auth::identity::{Caller, ConnectionIdentity, PrincipalId, VerifiedPrincipal},
+            mcp::transport::{ApplicationFuture, ApplicationPort},
+        };
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        struct NoConversionOwner(AtomicUsize);
+        impl ApplicationPort for NoConversionOwner {
+            fn call<'a>(&'a self, _identity: &'a ConnectionIdentity, _request: catalog::Request) -> ApplicationFuture<'a> {
+                Box::pin(async move {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                    None
+                })
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let authority = Arc::new(ScopedAuthority::new(dir.path().join("db"),dir.path().join("gate"),"fixture".into()).unwrap());
+        let fixture = Arc::new(NoConversionOwner(AtomicUsize::new(0)));
+        let owner = Arc::new(ScopedTaskServer::new(ConnectionIdentity::new(Caller::Principal(VerifiedPrincipal {id:PrincipalId("fixture-owner".into())}),None),vec![],authority,fixture.clone()));
+        let panel = Panel {sources:crate::panel::fixed_sources(vec![crate::panel::Source::new("fixture-instance","fixture-host","codex",owner.clone())]),server:owner.into(),harness:"codex".into(),host:"fixture-host".into()};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}",listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {axum::serve(listener,crate::panel::routes(panel,None,false,false)).await.unwrap()});
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let response = client.post(format!("{base}/api/sessions/codex/fixture-session/convert"))
+            .json(&json!({"to":"opencode"})).send().await.unwrap();
+        assert_eq!(response.status(),reqwest::StatusCode::NOT_FOUND);
+        assert_eq!(fixture.0.load(Ordering::SeqCst),0);
+        server.abort();
     }
 
     #[test]
