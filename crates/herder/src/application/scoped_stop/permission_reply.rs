@@ -78,27 +78,28 @@ fn select(raw: Value, target: &Target, exact: Option<&str>) -> Result<Selection,
             pending_count,
         })
     };
-    if let Some(id) = exact {
-        let (index, row) = state
-            .pending_requests
-            .iter()
-            .enumerate()
-            .find(|(_, r)| r.id == id)
-            .ok_or_else(|| miss("stale"))?;
-        return replyable(index, row).ok_or_else(|| miss("unsupported"));
-    }
-    state
+    let first = state
         .pending_requests
         .iter()
         .enumerate()
-        .find_map(|(i, row)| replyable(i, row))
-        .ok_or_else(|| {
-            miss(if pending_count == 0 {
-                "stale"
-            } else {
-                "unsupported"
-            })
+        .find_map(|(i, row)| replyable(i, row));
+    if let Some(id) = exact {
+        // A stale explicit target cannot skip earlier replyable work, and
+        // never silently retargets to the first row.
+        if !state.pending_requests.iter().any(|row| row.id == id) {
+            return Err(miss("stale"));
+        }
+        return first
+            .filter(|selection| selection.id == id)
+            .ok_or_else(|| miss("unsupported"));
+    }
+    first.ok_or_else(|| {
+        miss(if pending_count == 0 {
+            "stale"
+        } else {
+            "unsupported"
         })
+    })
 }
 
 pub fn valid_detail_hash(value: &str) -> bool {
@@ -437,10 +438,19 @@ mod tests {
             (first.id.as_str(), first.position, first.pending_count),
             ("b", 2, 3)
         );
-        let exact = select(raw.clone(), &target, Some("a")).unwrap();
+        assert_eq!(
+            select(raw.clone(), &target, Some("a")).unwrap_err(),
+            NoSelection {
+                state: "unsupported",
+                pending_count: Some(3)
+            }
+        );
+        let mut after = raw.clone();
+        after["pendingRequests"].as_array_mut().unwrap().remove(1);
+        let exact = select(after, &target, Some("a")).unwrap();
         assert_eq!(
             (exact.id.as_str(), exact.position, exact.pending_count),
-            ("a", 3, 3)
+            ("a", 2, 2)
         );
         let missing = select(raw.clone(), &target, Some("missing")).unwrap_err();
         assert_eq!(
