@@ -8,6 +8,7 @@ mod resume_journal;
 mod undefined_step;
 mod latest_resume_source;
 mod resume_recovery;
+mod positional_resume_dispatch;
 mod artifacts_and_definitions;
 mod admission_and_cron;
 mod cron_state_receipts;
