@@ -385,6 +385,42 @@ impl ScopedAuthority {
 mod tests {
     use super::*;
     #[test]
+    fn retained_decision_table_preserves_replay_precedence() {
+        let cases = [
+            (None, Some("admitted"), RetainedDecision::Fresh),
+            (None, None, RetainedDecision::Fresh),
+            (Some(("old", Some("{\"state\":\"request_gone\"}"))), Some("different"), RetainedDecision::Refuse("not_attempted")),
+            (Some(("old", Some("not JSON"))), Some("different"), RetainedDecision::Refuse("not_attempted")),
+            (Some(("old", Some("{\"state\":\"request_gone\"}"))), None, RetainedDecision::Refuse("unknown")),
+            (Some(("old", Some("{\"state\":\"request_gone\"}"))), Some("old"), RetainedDecision::Replay(json!({"state":"request_gone"}))),
+            (Some(("old", Some("{\"state\":\"unknown\"}"))), Some("old"), RetainedDecision::Replay(json!({"state":"unknown"}))),
+            (Some(("old", None)), Some("old"), RetainedDecision::Refuse("unknown")),
+            (Some(("old", Some("not JSON"))), Some("old"), RetainedDecision::Refuse("unknown")),
+            (Some(("old", Some("null"))), Some("old"), RetainedDecision::Replay(Value::Null)),
+        ];
+        for (previous,payload,expected) in cases {
+            assert_eq!(decide_retained(previous,payload),expected);
+        }
+    }
+
+    #[test]
+    fn pending_decision_table_preserves_before_claim_outcomes() {
+        let cases = [
+            (true, false, None, None, PendingDecision::Refuse("unsupported")),
+            (true, true, Some("same"), Some("same"), PendingDecision::Refuse("unsupported")),
+            (false, true, Some("old"), None, PendingDecision::Refuse("not_attempted")),
+            (false, false, None, Some("current"), PendingDecision::Show),
+            (false, false, Some("old"), Some("current"), PendingDecision::Show),
+            (false, true, Some("old"), Some("current"), PendingDecision::Changed),
+            (false, true, None, Some("current"), PendingDecision::Changed),
+            (false, true, Some("current"), Some("current"), PendingDecision::Send),
+        ];
+        for (held,has_payload,expected_hash,observed_hash,expected) in cases {
+            assert_eq!(decide_pending(held,has_payload,expected_hash,observed_hash),expected);
+        }
+    }
+
+    #[test]
     fn native_actionability_only_exact_unique_pending() {
         let target = Target {
             host_id: "h".into(),
