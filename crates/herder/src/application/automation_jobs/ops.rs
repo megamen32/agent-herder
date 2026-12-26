@@ -1,4 +1,4 @@
-use super::{archive, registry::{JobRegistry, job_id}, types::{JobRecord, JobState}, helpers::{lock_error, must_reach_disk, now_ms}};
+use super::{archive, registry::{JobRegistry, job_id}, types::{JobRecord, JobState}, helpers::{lock_error, must_reach_disk, now_ms, stamped_if_changed}};
 use std::{fs::TryLockError, io};
 
 impl JobRegistry {
@@ -196,13 +196,10 @@ impl JobRegistry {
         }
         let before = job.clone();
         change(job);
-        // A tick may repeat what it already recorded. Every write replaces the
-        // whole job file, so a record that stays the same is not written.
-        if *job == before {
+        let Some(result) = stamped_if_changed(&before, job, now_ms()) else {
             return Ok(Some(before));
-        }
-        job.updated_at_ms = now_ms();
-        let result = job.clone();
+        };
+        *job = result.clone();
         let archived = self.publish(&store)?;
         // Whoever reopens the finished job next must find its lease free.
         if result.state.terminal() {
@@ -293,13 +290,10 @@ impl JobRegistry {
         }
         let before = job.clone();
         change(job);
-        // A tick may repeat what it already recorded. Every write replaces the
-        // whole job file, so a record that stays the same is not written.
-        if *job == before {
+        let Some(result) = stamped_if_changed(&before, job, now_ms()) else {
             return Ok(Some(before));
-        }
-        job.updated_at_ms = now_ms();
-        let result = job.clone();
+        };
+        *job = result.clone();
         self.persist(guard, &store, must_reach_disk(&before, &result))?;
         Ok(Some(result))
     }

@@ -26,6 +26,13 @@ pub(super) fn lock_error<T>(_: std::sync::PoisonError<T>) -> io::Error {
     io::Error::other("job registry unavailable")
 }
 
+/// The record to write after a change, or nothing when it stayed the same. A
+/// tick may repeat what it already recorded, and every write replaces the whole
+/// job file.
+pub(super) fn stamped_if_changed(before: &JobRecord, after: &JobRecord, now_ms: u64) -> Option<JobRecord> {
+    (before != after).then(|| JobRecord { updated_at_ms: now_ms, ..after.clone() })
+}
+
 /// Whether a change must survive a power cut before its author goes on. How far
 /// a run got and how long it computed is only told; everything else decides
 /// what happens next.
@@ -67,4 +74,15 @@ fn table_only_progress_may_be_lost_in_a_power_cut() {
         change(&mut after);
         assert_eq!(must_reach_disk(&job, &after), expected, "{name}");
     }
+}
+
+#[test]
+fn only_a_changed_record_is_stamped_for_writing() {
+    let before: JobRecord = serde_json::from_value(serde_json::json!({
+        "id":"job-1","kind":"workflow","request_key":"k","state":"cancelling","created_at_ms":1,"updated_at_ms":1,
+        "owner_session_id":null,"progress":0,"status_message":null,"result":null,"error":null
+    })).unwrap();
+    assert_eq!(stamped_if_changed(&before, &before.clone(), 9), None);
+    let after = JobRecord { progress: 5, ..before.clone() };
+    assert_eq!(stamped_if_changed(&before, &after, 9), Some(JobRecord { updated_at_ms: 9, ..after }));
 }
