@@ -186,6 +186,18 @@ impl WorkflowApplication {
                     for call in &pending {
                         let before = journal.len();
                         match dispatch_decide::dispatch(&call.kind, &call.args) {
+                            Dispatch::Decide => {
+                                let entry = match native_decision(&call.args) {
+                                    Ok(value) => JournalValue::Ok {
+                                        ok: true, value, rev: 0, issued_rev: 0,
+                                    },
+                                    Err(error) => JournalValue::Err {
+                                        ok: false, error: error.into(), rev: 0, issued_rev: 0,
+                                    },
+                                };
+                                stamp_journal(&mut journal, call, entry);
+                                changed = true;
+                            }
                             Dispatch::Now => {
                                 stamp_journal(
                                     &mut journal,
