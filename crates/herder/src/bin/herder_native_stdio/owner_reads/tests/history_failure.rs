@@ -51,6 +51,7 @@ fn history_failure_keeps_authorized_owner_and_native_delay() {
     let request = catalog::Request::Session(catalog::Session::Messages {
         session_ref: "owned".into(),
         cursor: None,
+        last: None,
     });
     let result = handle(
         &identity("alice"),

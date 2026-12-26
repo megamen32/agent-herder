@@ -513,7 +513,7 @@ impl ApplicationPort for MissingReceiptChat {
                     assert!(reconcile);
                     Some(CallToolResult::structured(json!({"found":false})))
                 }
-                catalog::Request::Session(catalog::Session::Messages { session_ref, cursor }) => {
+                catalog::Request::Session(catalog::Session::Messages { session_ref, cursor, .. }) => {
                     assert_eq!(session_ref, SESSION);
                     if cursor.is_some() {
                         return Some(CallToolResult::structured_error(json!({"code":"unsupported_cursor","effect":"none"})));

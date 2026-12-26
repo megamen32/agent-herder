@@ -44,7 +44,7 @@ pub fn status_request(session_ref: &str) -> catalog::Request {
 
 /// Pure: the messages request of one page of a session: the first page, or the page `cursor` names.
 pub fn messages_request(session_ref: &str, cursor: Option<&str>) -> catalog::Request {
-    catalog::Request::Session(catalog::Session::Messages { session_ref: session_ref.to_owned(), cursor: cursor.map(str::to_owned) })
+    catalog::Request::Session(catalog::Session::Messages { session_ref: session_ref.to_owned(), cursor: cursor.map(str::to_owned), last: None })
 }
 
 /// Pure: the deliver request of one message. The key makes a repeated send the same delivery.

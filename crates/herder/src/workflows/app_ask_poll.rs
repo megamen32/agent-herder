@@ -310,6 +310,7 @@ impl WorkflowApplication {
             let messages = if observed_only {
                 read(catalog::Request::Session(catalog::Session::Messages {
                     session_ref:session_ref.clone(),cursor:None,
+                    last: None,
                 })).await
             } else {
                 read_remote_workflow_messages(&read, &session_ref, cursor).await

@@ -44,6 +44,7 @@ use super::*;
             catalog::Session::Messages {
                 session_ref: fixture.session.0.clone(),
                 cursor: Some(format!("{}:turn", crate::workflows::WORKFLOW_TURN_CURSOR)),
+                last: None,
             },
         )).await.unwrap();
         assert_ne!(result.is_error, Some(true));
@@ -93,6 +94,7 @@ use super::*;
                 catalog::Request::Session(catalog::Session::Messages {
                     session_ref: fixture.session.0.clone(),
                     cursor: None,
+                    last: None,
                 }),
             )
             .await
@@ -154,6 +156,7 @@ use super::*;
             catalog::Request::Session(catalog::Session::Messages {
                 session_ref: fixture.session.0.clone(),
                 cursor,
+                last: None,
             })
         };
         let first = payload(app.call(&fixture.identity, request(None)).await.unwrap());
@@ -245,6 +248,7 @@ use super::*;
             catalog::Request::Session(catalog::Session::Messages {
                 session_ref: fixture.session.0.clone(),
                 cursor: None,
+                last: None,
             })
         };
         let observed = payload(app.call(&fixture.identity, read()).await.unwrap());

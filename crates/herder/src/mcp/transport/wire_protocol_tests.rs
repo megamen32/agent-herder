@@ -333,3 +333,51 @@ async fn legacy_initialize_handshake_negotiates_a_revision_and_serves_without_in
     drop(lines);
     task.await.unwrap();
 }
+
+#[tokio::test]
+async fn session_messages_last_keeps_only_the_newest_rows_at_the_wire_boundary() {
+    struct HistoryPage { page: Value, calls: AtomicUsize }
+    impl ApplicationPort for HistoryPage {
+        fn call<'a>(&'a self, _: &'a ConnectionIdentity, request: catalog::Request) -> ApplicationFuture<'a> {
+            Box::pin(async move {
+                assert!(matches!(request, catalog::Request::Session(catalog::Session::Messages { last: None, .. })));
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Some(CallToolResult::structured(self.page.clone()))
+            })
+        }
+    }
+    let rows: Vec<_> = (1..=200).map(|id| json!({"id":id,"role":"user","text":format!("synthetic message {id}")})).collect();
+    let page = json!({"session_ref":"fixture","page":{"messages":rows,"complete":true,"next_cursor":null,"limitations":["Existing adapter limitation"]}});
+    let app = Arc::new(HistoryPage {page:page.clone(),calls:AtomicUsize::new(0)});
+    let caller = Caller::Principal(VerifiedPrincipal { id: PrincipalId("alice".into()) });
+    let server = NativeServer::with_application(caller, app.clone());
+    let (client, io) = tokio::io::duplex(65536);
+    let task = tokio::spawn(async move { server.serve(io).await.unwrap().waiting().await.unwrap() });
+    let (read, mut write) = tokio::io::split(client);
+    let mut lines = BufReader::new(read).lines();
+    let meta = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"fixture","version":"1"}});
+    for (id, last) in [(1,None),(2,Some(20)),(3,Some(200)),(4,Some(1)),(5,Some(0)),(6,Some(201))] {
+        let mut args = json!({"session_ref":"fixture"});
+        if let Some(n) = last { args["last"] = json!(n); }
+        let response = wire_exchange(&mut write, &mut lines, &json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"_meta":meta,"name":"session_messages","arguments":args}})).await;
+        let result = &response["result"];
+        if matches!(last, Some(0 | 201)) {
+            assert_eq!(result["structuredContent"]["code"], "invalid_arguments", "{response}");
+            continue;
+        }
+        let content = &result["structuredContent"];
+        if matches!(last,None|Some(200)) { assert_eq!(content, &page); }
+        else {
+            let n = last.unwrap() as usize;
+            assert_eq!(content["page"]["messages"], json!(&rows[200-n..]), "newest rows must preserve adapter order");
+            assert_eq!(content["page"]["complete"], false);
+            let limits = content["page"]["limitations"].as_array().unwrap();
+            assert!(limits.contains(&json!("Existing adapter limitation")) && limits.len() > 1, "must report the cut without losing prior limitations");
+        }
+        // MCP duplicates structured content in text; neither representation may retain the dropped history.
+        let returned_text: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(&returned_text, content);
+    }
+    assert_eq!(app.calls.load(Ordering::SeqCst), 4, "invalid requests never reach the adapter");
+    drop(write); drop(lines); task.await.unwrap();
+}

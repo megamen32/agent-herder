@@ -136,6 +136,7 @@ impl ApplicationPort for App {
                 catalog::Request::Session(catalog::Session::Messages {
                     session_ref,
                     cursor,
+                    ..
                 }),
             ) = (&self.messages, &request)
             {

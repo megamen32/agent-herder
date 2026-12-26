@@ -28,6 +28,7 @@ impl ApplicationPort for OwnerApp {
             if let catalog::Request::Session(catalog::Session::Messages {
                 session_ref,
                 cursor: Some(cursor),
+                ..
             }) = &request
                 && cursor == "last_assistant"
             {

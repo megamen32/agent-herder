@@ -4,6 +4,16 @@ impl NativeServer {
     pub(super) async fn call_application_with_method(
         &self,
         application: &Arc<dyn ApplicationPort>,
+        mut request: catalog::Dispatched,
+        method: Option<&str>,
+    ) -> Option<CallToolResult> {
+        let last = take_message_last(&mut request.request);
+        self.call_application_inner(application, request, method).await.map(|result| trim_message_result(result, last))
+    }
+
+    async fn call_application_inner(
+        &self,
+        application: &Arc<dyn ApplicationPort>,
         request: catalog::Dispatched,
         method: Option<&str>,
     ) -> Option<CallToolResult> {

@@ -151,7 +151,7 @@ impl Herder {
                 let entry = sessions.get(&session_ref)?;
                 Some(CallToolResult::structured(json!({"session_ref": session_ref, "status": entry.status, "complete": true})))
             }
-            catalog::Request::Session(catalog::Session::Messages { session_ref, cursor }) => {
+            catalog::Request::Session(catalog::Session::Messages { session_ref, cursor, .. }) => {
                 if session_ref == WORK && self.fail_messages.swap(false, Ordering::SeqCst) {
                     return Some(timeout_answer());
                 }
