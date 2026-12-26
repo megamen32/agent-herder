@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { createElement } from 'react';
 import { sessionAddress, restoreAddress, resolveAddressLink, selectedTurn } from '../src/web-ui/session-sidebar.js';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { continuationEntries, deliveryHost, hostOutbox, UnaddressedQueue, draftKey, pinnedHost } from '../src/web-ui/composer-queue.js';
+import { continuationEntries, deliveryHost, hostOutbox, UnaddressedQueue, draftKey, pinnedHost, outboxStatusUrl } from '../src/web-ui/composer-queue.js';
 import {
   planContinuation,
   pruneOutbox,
@@ -407,4 +407,11 @@ it("converts a cancelled queue only with a verified pre-dispatch receipt", () =>
  expect(cancelOutcomeOfJob({ state: "cancelled", result: { admitted: true } })).toBe("delivered");
  expect(cancelOutcomeOfJob({ state: "cancelled", result: { admissionUnknown: true } })).toBe("failed");
  expect(cancelOutcomeOfJob({ state: "cancelled" })).toBe("failed");
+});
+
+
+it("preserves the exact session, input and optional original host in outbox status reads", () => {
+  expect(outboxStatusUrl("chatgpt:chatgpt::a/b", "input ?", "host&x")).toBe("/api/sessions/chatgpt/chatgpt%3A%3Aa%2Fb/message-status?inputId=input%20%3F&hostId=host%26x");
+  expect(outboxStatusUrl("codex:a", "input", undefined)).toBe("/api/sessions/codex/a/message-status?inputId=input");
+  expect(outboxStatusUrl("codex:a", "input", "")).toBe("/api/sessions/codex/a/message-status?inputId=input");
 });

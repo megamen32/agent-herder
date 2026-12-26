@@ -19,6 +19,7 @@ FORCE_LABEL = "full-ci"
 PERMISSION_FILES = (
     "src/web-ui/native-permission.tsx", "src/web-ui/native-permission.css", "src/web-ui/main.tsx",
     "src/web-ui/session-metadata.tsx", "tests/native/web_ui_session_inspector.mjs",
+    "src/web-ui/composer-delivery.ts", "src/web-ui/composer-queue.tsx", "tests/native/web_ui_outbox_poll.mjs",
     "src/web-ui/rag-search-view.tsx", "tests/native/web_ui_rag_search.mjs",
     "src/web-ui/scheduled-tasks.tsx", "src/web-ui/quota-panel.tsx",
     "tests/native/web_ui_jobs_statistics.mjs",

@@ -334,6 +334,11 @@ export const splitKey = (key: string) => {
   return { harness: key.slice(0, separator), id: key.slice(separator + 1) };
 };
 
+export function outboxStatusUrl(sessionKey: string, inputId: string, hostId?: string): string {
+  const {harness, id} = splitKey(sessionKey);
+  return `/api/sessions/${encodeURIComponent(harness)}/${encodeURIComponent(id)}/message-status?inputId=${encodeURIComponent(inputId)}${hostId ? "&hostId=" + encodeURIComponent(hostId) : ""}`;
+}
+
 /** «12 мин 26 с» — длительность без секундной каши. */
 const formatElapsed = (ms: number) => {
   const total = Math.max(0, Math.floor(ms / 1000));
