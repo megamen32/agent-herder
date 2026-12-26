@@ -23,7 +23,6 @@
 
 - [x] #496: Persist pending limit-handoff escalation if the relay is still down at the create or callback deadline. Reconcile the human request by its original key after recovery before retrying.
 - [x] #496: Extract the handoff recipe's retry, deadline and escalation decisions into pure functions with table-driven tests, keeping relay calls and clock reads at the edges. (PR #745)
-- [ ] #496 follow-up: the workflow guest cannot call native code, so the limit-handoff recipe repeats the rules of `limit_handoff/decide.rs`. Add a native pure-decision effect so the recipe calls the Rust functions and the duplicate helpers go away.
 
 - Set `AGENT_HERDER_STALL_WATCHDOG=auto` on each ChatGPT owner (maha and pro100) to discover registered sessions each tick. Only cached `running` sessions with a verified latest input qualify. Human stops and outstanding questions block recovery. Unset or `[]` disables monitoring; an explicit array limits it to the listed sessions.
 
