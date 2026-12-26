@@ -91,8 +91,10 @@ async fn callback_case(reject: bool, notify: bool, model_warning: bool) {
         native_session_id: "session_01abc".into(),
     };
     let db = Connection::open(&f.db).unwrap();
-    if reject {
-        db.execute_batch("CREATE TRIGGER reject_cloud_completion BEFORE INSERT ON settings WHEN NEW.scope LIKE '%cloud-completion%' BEGIN SELECT RAISE(ABORT, 'fixture callback failure'); END;").unwrap();
+    if reject && notify {
+        Writer::open_file(&f.db).unwrap().put_setting_once(
+            r#"["cloud-completion","issued"]"#, "turn-1", "{}", "now",
+        ).unwrap();
     }
     let app = Arc::new(app);
     let server = ScopedTaskServer::new(identity, grants(), authority, app.clone())
