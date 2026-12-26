@@ -293,6 +293,14 @@ fn verified(v: &Value, node: &str, id: &str, kind: &str) -> bool {
         && row.get("availability").is_none_or(|a| a == "available")
 }
 
+/// Effect: ends the runners of all owners within `left` and names the ones that did not leave.
+pub fn dismiss_runners(left: std::time::Duration) {
+    use herder::adapters::ahap;
+    let started = std::time::Instant::now();
+    let stuck = ahap::dismiss_all(ahap::patience(left));
+    herder::qlog!("herder-http: runners dismissed in {} ms, still there: {stuck:?}", started.elapsed().as_millis());
+}
+
 pub fn shutdown(enabled: bool) -> io::Result<impl Future<Output = ()>> {
     use tokio::signal::unix::{SignalKind, signal};
     let term = enabled

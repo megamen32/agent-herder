@@ -202,6 +202,16 @@ mod tests {
     }
 
     #[test]
+    fn autopilot_account_voice_carries_the_mention_and_the_model() {
+        for (mention, model) in [(None, None), (Some("gptadmin"), None), (None, Some("medium")), (Some("gptadmin"), Some("medium"))] {
+            let account: Account = serde_json::from_value(serde_json::json!({"profile": "p", "account": "a", "worker": "w",
+                "summarizer": "s", "leader": "l", "mention": mention, "model": model}))
+            .unwrap();
+            assert_eq!((account.voice().mention, account.voice().model), (mention, model));
+        }
+    }
+
+    #[test]
     fn autopilot_tick_loop_status_table() {
         let cases: [(&str, Vec<NormalizedMessage>, Status<'static>); 5] = [
             ("empty", vec![], Status::Ended),

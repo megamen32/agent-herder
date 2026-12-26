@@ -11,7 +11,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     time::{Duration, Instant},
@@ -25,7 +25,7 @@ pub(super) fn overtakes(method: &str) -> bool {
     matches!(method, "listSessions" | "getSession" | "getSessionMessages" | "watchdogObserve")
 }
 
-use super::writer::Writer;
+use super::writer::{Order, Writer};
 
 pub(super) struct Side {
     // Cleared by `close`: the runner then sees EOF once the connection's own writer is gone too.
@@ -33,6 +33,8 @@ pub(super) struct Side {
     waiters: Mutex<HashMap<u64, mpsc::SyncSender<Value>>>,
     next: AtomicU64,
     instance: String,
+    // Set once herder has ended the runner itself.
+    ended: AtomicBool,
     // Side reads started and not yet finished; a runner swap waits for this to drain.
     active: AtomicUsize,
 }
@@ -53,6 +55,7 @@ impl Side {
             waiters: Mutex::new(HashMap::new()),
             next: AtomicU64::new(BASE),
             instance: instance.to_owned(),
+            ended: AtomicBool::new(false),
             active: AtomicUsize::new(0),
         })
     }
@@ -77,6 +80,23 @@ impl Side {
         if let Ok(mut writer) = self.writer.lock() {
             *writer = None;
         }
+    }
+
+    pub(super) fn end(&self) {
+        self.ended.store(true, Ordering::SeqCst);
+    }
+
+    pub(super) fn ended(&self) -> bool {
+        self.ended.load(Ordering::SeqCst)
+    }
+
+    /// Closes the runner's stdin after what was already queued, whoever else still holds a writer: also while a call is in
+    /// flight, which the runner finishes first.
+    pub(super) fn hang_up(&self) {
+        if let Ok(writer) = self.writer() {
+            let _ = writer.send(Order::HangUp);
+        }
+        self.close();
     }
 
     fn writer(&self) -> Result<Writer, AhapError> {
@@ -119,7 +139,7 @@ impl Side {
     fn exchange(&self, data: Vec<u8>, answered: &mpsc::Receiver<Value>, deadline: Instant, method: &str, who: &str) -> Result<Value, AhapError> {
         let unavailable = || AhapError::Read(ReadFailure::Unavailable);
         let (ack, acked) = mpsc::sync_channel(1);
-        self.writer()?.send((data, ack)).map_err(|_| unavailable())?;
+        self.writer()?.send(Order::Write(data, ack)).map_err(|_| unavailable())?;
         match acked.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(Ok(())) => (),
             Err(mpsc::RecvTimeoutError::Timeout) => return Err(AhapError::Read(ReadFailure::RpcTimeout)),

@@ -427,3 +427,60 @@ async fn the_only_adapter_comes_up_later_and_serves_every_route() {
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
 }
+
+/// Live 26.12.2026: at every restart of herder all runners were killed two seconds after the stop began, because herder
+/// left without a word to them. A runner is told that its input has ended, finishes the call in hand and cleans up. One that
+/// herder itself had killed before (`c`, its answer was too long) is not waited for. At 23:07 an open page of herder held the
+/// stop for 22 s and the runners got what was left: they are told while such a page is still open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_runners_finish_their_work_before_herder_leaves() {
+    let dir = tempfile::Builder::new().prefix("farewell-").tempdir_in(std::env::var_os("HOME").unwrap()).unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let (db, gate) = seed(&root);
+    let cleaning = format!(
+        "{}\ntime.sleep(1)\n(home / f\"cleaned-{{instance}}\").write_text(\"yes\")\n",
+        include_str!("fixtures/refresh_adapter.py")
+    );
+    let tidy = runner(&root, "v1", Some(&cleaning));
+    let a = profile(&root, &db, &gate, "a", "a", "node-a", &tidy);
+    let b = profile(&root, &db, &gate, "b", "b", "node-b", &tidy);
+    let garbled = include_str!("fixtures/refresh_adapter.py")
+        .replace("        result = [session]\n", "        print(\"x\" * (5 << 20), flush=True)\n        continue\n");
+    let c = profile(&root, &db, &gate, "c", "c", "node-c", &runner(&root, "garbled", Some(&garbled)));
+    let list = write_list(&root, &[&a, &b, &c]);
+    let sso_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sso = format!("http://{}/check", sso_listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let check = || async { (StatusCode::NO_CONTENT, [("X-GPTAdmin-User", "owner")]) };
+        axum::serve(sso_listener, Router::new().fallback(check)).await.unwrap();
+    });
+    let mut herder = spawn(&root, &[&a, &b, &c], &list, &sso);
+    for instance in ["a", "b", "c"] {
+        wait_for(&root, "the runner", || pid_of(&root, instance));
+    }
+    let killed = pid_of(&root, "c").unwrap().to_string();
+    tool(&herder.base, "session_list", json!({"instance_ref": "c"})).await;
+    wait_for(&root, "the end of c", || {
+        let alive = Command::new("kill").args(["-0", &killed]).stderr(Stdio::null()).status().unwrap().success();
+        (!alive).then_some(())
+    });
+    let page = reqwest::Client::new()
+        .get(format!("{}/api/events/stream", herder.base))
+        .header(reqwest::header::COOKIE, "owner=test")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(page.status(), 200);
+    // The signal of the live unit (KillSignal=SIGINT, only to herder itself).
+    assert!(Command::new("kill").args(["-INT", &herder.child.id().to_string()]).status().unwrap().success());
+    let log = || fs::read_to_string(root.join("herder.log")).unwrap();
+    let cleaned = |instance: &str| root.join(format!("cleaned-{instance}")).exists();
+    wait_for(&root, "the end of the runners", || {
+        (cleaned("a") && cleaned("b") || herder.child.try_wait().unwrap().is_some()).then_some(())
+    });
+    assert!(cleaned("a") && cleaned("b"), "cut off:\n{}", log());
+    assert!(!log().contains("HTTP deadline"), "the runners waited for the page:\n{}", log());
+    drop(page);
+    wait_for(&root, "herder's exit", || herder.child.try_wait().unwrap());
+    assert!(log().contains("still there: []"), "{}", log());
+}

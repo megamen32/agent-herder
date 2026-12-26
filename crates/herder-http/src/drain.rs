@@ -21,6 +21,17 @@ use std::{
 };
 use tokio::{net::TcpListener, runtime::Handle, sync::oneshot};
 
+/// Pure: how long HTTP may go on before the runners are dismissed beside it. An open page can hold it to its own limit, and
+/// the runners need up to 12 s (`ahap::patience`) before `for_runners` ends.
+fn http_alone(elapsed: Duration) -> Duration {
+    Duration::from_secs(11).saturating_sub(elapsed)
+}
+
+/// Pure: what is left for the runners when they are dismissed: they are gone two seconds before the hard limit.
+fn for_runners(elapsed: Duration) -> Duration {
+    Duration::from_secs(23).saturating_sub(elapsed)
+}
+
 fn remaining(elapsed: Duration) -> (Duration, Duration) {
     // Keep five seconds for runtime teardown, then five more before systemd's SIGKILL.
     (
@@ -125,6 +136,7 @@ impl Drain {
         listener: TcpListener,
         app: Router,
         signal: impl Future<Output = ()>,
+        dismiss: impl FnOnce(Duration) + Send + 'static,
     ) -> io::Result<()> {
         let counts = Arc::new(Counts::default());
         let requests = counts.clone();
@@ -193,15 +205,30 @@ impl Drain {
                 }
             })?;
         counts.report("draining", Handle::current().metrics().num_alive_tasks());
-        match tokio::time::timeout(remaining(started.elapsed()).0, server).await {
-            Ok(result) => result,
-            Err(_) => {
-                counts.report(
-                    "HTTP deadline; cancelling runtime",
-                    Handle::current().metrics().num_alive_tasks(),
-                );
-                Ok(())
+        let http = async {
+            match tokio::time::timeout(remaining(started.elapsed()).0, &mut server).await {
+                Ok(result) => result,
+                Err(_) => {
+                    counts.report(
+                        "HTTP deadline; cancelling runtime",
+                        Handle::current().metrics().num_alive_tasks(),
+                    );
+                    Ok(())
+                }
             }
+        };
+        tokio::pin!(http);
+        let early = tokio::time::timeout(http_alone(started.elapsed()), &mut http).await.ok();
+        // While `server` still holds the owners: dropping an owner kills its runner.
+        self.phase("runners");
+        let left = for_runners(started.elapsed());
+        let runners = tokio::task::spawn_blocking(move || dismiss(left));
+        match early {
+            Some(served) => {
+                let _ = runners.await;
+                served
+            }
+            None => tokio::join!(runners, http).1,
         }
     }
 }
@@ -239,6 +266,22 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn the_runners_get_what_http_left_before_the_hard_limit() {
+        for (elapsed, left) in [(0, 23), (2, 21), (20, 3), (23, 0), (30, 0)] {
+            assert_eq!(for_runners(Duration::from_secs(elapsed)), Duration::from_secs(left));
+        }
+    }
+
+    #[test]
+    fn an_open_page_never_takes_the_time_of_the_runners() {
+        for (elapsed, alone) in [(0, 11), (4, 7), (11, 0), (30, 0)] {
+            assert_eq!(http_alone(Duration::from_secs(elapsed)), Duration::from_secs(alone));
+        }
+        let left = for_runners(http_alone(Duration::ZERO));
+        assert_eq!(herder::adapters::ahap::patience(left), herder::adapters::ahap::patience(Duration::MAX));
     }
 
     #[test]

@@ -564,7 +564,7 @@ async fn serve_http<S: ServerHandler + 'static>(
         herder_http::mailbox::spawn_waker(store, wake_owners);
     }
     herder::qlog!("herder-http: listening on {address}");
-    ownership.drain.serve(listener, app, shutdown).await?;
+    ownership.drain.serve(listener, app, shutdown, production::dismiss_runners).await?;
     Ok(())
 }
 
