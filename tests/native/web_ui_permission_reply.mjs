@@ -7,11 +7,11 @@ const root = path.resolve(process.env.BUILD_DIR || 'dist/web-static');
 const origin='https://bezharness-permission-fixture.test';
 const browser=await chromium.launch({executablePath:process.env.HERDER_FIXTURE_CHROMIUM,args:['--no-sandbox']});
 try {
-  for (const outcomeA of ['request_gone','unknown']) {
+  for (const outcomeA of ['request_gone','unknown','detail_changed','missing_detail','long_detail','resource_detail']) {
     const hostId='fixture-host',harness='opencode',id='ses_fixture';
     const target={hostId,harness,sessionId:id};
     const session={id,harness,hostId,title:'Synthetic permission',cwd:'/workspace/fixture',status:'needs_input',needsPermission:true,meta:{}};
-    let pending='permission_A',finishA;
+    let pending='permission_A',finishA,changed=false;
     const holdA=new Promise(resolve=>{finishA=resolve});
     const posts=[];
     const page=await browser.newPage({viewport:{width:1280,height:850}});
@@ -26,14 +26,21 @@ try {
           const permissionId=p.split('/').at(-1),body=req.postDataJSON();
           posts.push([permissionId,body]);
           if(permissionId==='permission_A')await holdA;
-          const state=permissionId==='permission_A'?outcomeA:'request_gone';
+          const state=permissionId==='permission_A'?(outcomeA==='detail_changed'&&changed?'request_gone':outcomeA):'request_gone';
+          if(state==='detail_changed'){
+            changed=true;
+            return route.fulfill({json:{target,permissionId,state,response:body.response,detailHash:body.detailHash,nonRetryable:false,ok:false}});
+          }
           // A finishes while the next exact request is pending; a stale A read
           // after B must not reactivate A's local or durable single-admission fence.
           pending=permissionId==='permission_A'?'permission_B':'permission_A';
-          return route.fulfill({json:{target,permissionId,state,response:body.response,ok:state==='request_gone'}});
+          return route.fulfill({json:{target,permissionId,state,response:body.response,detailHash:body.detailHash,ok:state==='request_gone'}});
         }
         if(method!=='GET')throw Error('unexpected mutation '+method+' '+p);
-        if(p.endsWith('/permissions-actionable'))return route.fulfill({json:{target,permissionId:pending,state:'actionable',detail:{toolName:'Fixture tool',reason:'Fixture reason',command:'printf '+pending},detailHash:pending==='permission_A'?'a'.repeat(64):'b'.repeat(64)}});
+        if(p.endsWith('/permissions-actionable')){
+          const detail=outcomeA==='resource_detail'?{toolName:'Fixture tool',command:'a, b',resources:['a','b']}:outcomeA==='missing_detail'?{}:{toolName:'Fixture tool',reason:'Fixture reason',command:outcomeA==='long_detail'?'printf '+'x'.repeat(200):'printf '+pending+(changed&&pending==='permission_A'?' changed':'')};
+          return route.fulfill({json:{target,permissionId:pending,state:'actionable',detail,detailHash:pending==='permission_A'?(changed?'c':'a').repeat(64):'b'.repeat(64)}});
+        }
         if(p==='/api/fleet/hosts')return route.fulfill({json:{hosts:[],complete:true,defaultHostId:hostId,scopeKey:'fixture'}});
         if(p==='/api/fleet/inventory')return route.fulfill({json:{hosts:[],pages:[],scopeKey:'fixture'}});
         if(p.startsWith('/api/sessions/')&&p.endsWith('/details'))return route.fulfill({json:{session,messages:[]}});
@@ -42,7 +49,25 @@ try {
       await page.goto(origin+'/#/session/'+encodeURIComponent(harness+':'+id));
       const strip=page.getByRole('region',{name:'Запрос разрешения'});
       const allow=strip.getByRole('button',{name:'Разрешить',exact:true});
+      if(outcomeA==='missing_detail'){
+        await strip.getByText('Ответьте в нативном окне',{exact:true}).waitFor();
+        assert.equal(await allow.count(),0);assert.equal(posts.length,0);
+        console.log('PASS missing meaningful detail native window');continue;
+      }
       await allow.waitFor();
+      if(outcomeA==='resource_detail'){
+        const shown=strip.locator('[aria-label="Точные ресурсы"]');await shown.waitFor();assert.equal(await shown.innerText(),'["a","b"]');
+        await strip.getByRole('button',{name:/Нужно разрешение/}).click();
+        assert.deepEqual(JSON.parse(await strip.locator('[aria-label="Точные ресурсы полностью"]').innerText()),['a','b']);
+        assert.equal(posts.length,0);console.log('PASS exact unjoined resource list visible');continue;
+      }
+      if(outcomeA==='long_detail'){
+        const command='printf '+'x'.repeat(200);
+        await strip.getByText(Array.from(command).slice(0,120).join('')+'…',{exact:true}).waitFor();
+        await strip.getByRole('button',{name:/Нужно разрешение/}).click();
+        await strip.getByText(command,{exact:true}).waitFor();
+        assert.equal(posts.length,0);console.log('PASS bounded summary and full literal detail');continue;
+      }
       // Informed approval must show native details in the collapsed controls.
       await strip.getByText('Fixture tool',{exact:true}).waitFor();
       await strip.getByText('printf permission_A',{exact:true}).waitFor();
@@ -53,6 +78,16 @@ try {
       await sentA;
       assert.equal(posts.length,1);
       finishA();
+      if(outcomeA==='detail_changed'){
+        await strip.getByText('printf permission_A changed',{exact:true}).first().waitFor();
+        await allow.waitFor();
+        assert.equal(posts.length,1,'detail_changed must never auto retry');
+        const changedSend=page.waitForResponse(r=>r.request().method()==='POST'&&r.url().endsWith('/permission_A'));
+        await allow.click();await changedSend;
+        await strip.getByText(/Запрос: permission_B/).waitFor();
+        assert.deepEqual(posts,[['permission_A',{hostId,response:'allow',remember:false,detailHash:'a'.repeat(64)}],['permission_A',{hostId,response:'allow',remember:false,detailHash:'c'.repeat(64)}]]);
+        console.log('PASS preclaim detail change needs fresh explicit click');continue;
+      }
       await strip.getByText(/Запрос: permission_B/).waitFor();
       // This is the P2 RED: an unkeyed result from A used to hide B forever.
       await allow.waitFor();

@@ -123,7 +123,7 @@ fn panel_permission_reply_is_not_a_public_tool_or_serializable_action() {
     assert!(serde_json::from_value::<Session>(internal.clone()).is_err());
     assert!(serde_json::to_value(Session::PermissionReplyForPanel{session_ref:"session:fixture".into(),
         instance_ref:"instance".into(),host_id:"host".into(),harness:"opencode".into(),native_session_id:"native".into(),
-        permission_id:"p".into(),decision:Some("allow".into())}).is_err());
+        permission_id:"p".into(),decision:Some("allow".into()),detail_hash:Some("a".repeat(64))}).is_err());
     assert!(dispatch("session",internal.clone()).is_err());
     assert!(dispatch("session_permission_reply_for_panel",internal).is_err());
     assert!(action_access("session","permission_reply_for_panel").is_none());

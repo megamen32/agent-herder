@@ -133,7 +133,7 @@ scenario=(home/'scenario').read_text()
 session={'id':'http-session','harness':'chatgpt','title':'Synthetic permission fixture','status':'idle','meta':{'nativeStateObserved':True},'cwd':os.getcwd(),'lastActivity':'2026-12-25T00:00:00Z'}
 for line in sys.stdin:
  r=json.loads(line); m=r['method']; params=r.get('params',{})
- if m=='initialize': v={'harness':'chatgpt','capabilities':{'methods':['init','listSessions','getSession','getSessionMessages','getPermissionState','respondPermission','sendMessage'],'deliveryModes':['queue'],'permissionReplyReadbackV1':scenario!='unsupported','controlCapabilities':{'permissionReply':True}}}
+ if m=='initialize': v={'harness':'chatgpt','capabilities':{'methods':['init','listSessions','getSession','getSessionMessages','getPermissionState','respondPermission','sendMessage'],'deliveryModes':['queue'],'permissionReplyReadbackV1':True,'permissionReplyDetailV1':scenario!='unsupported','controlCapabilities':{'permissionReply':True}}}
  elif m=='init':v=None
  elif m=='listSessions':v=[session]
  elif m=='getSession':v=session
@@ -153,7 +153,7 @@ for line in sys.stdin:
   v={'target':{'hostId':'foreign' if mode=='foreign' else 'fixture-host','harness':'chatgpt','sessionId':'http-session'},'scope':'session','canSetMode':False,'pendingRequests':pending,'observedAt':'2026-12-25T00:00:00Z'}
  elif m=='respondPermission':
   with (home/'synthetic_respond_marker').open('a') as marker:marker.write(json.dumps(params)+'\n')
-  assert params=={'id':'http-session','permissionId':'synthetic-pending','response':'deny' if scenario=='deny' else 'allow','remember':False},params
+  assert params=={'id':'http-session','permissionId':'synthetic-pending','response':'deny' if scenario=='deny' else 'allow','remember':False,'expectedDetail':{'toolName':'Synthetic tool','reason':'Synthetic reason','command':'printf fixture'}},params
   v={'ok':True,'sessionId':'http-session','permissionReplyReceipt':{'receiptType':'permission-reply-readback-v1','sessionId':'http-session','permissionId':'synthetic-pending','response':'deny' if scenario=='deny' else 'allow','acknowledged':True,'state':'request_gone' if scenario in ('gone','deny') else 'unknown'}}
  else:raise Exception(m)
  print(json.dumps({'jsonrpc':'2.0','id':r['id'],'result':v}),flush=True)
@@ -238,7 +238,7 @@ async fn run_case(scenario: &str) {
     let discovery = format!(
         "http://{addr}/api/sessions/chatgpt/http-session/permissions-actionable?hostId=fixture-host"
     );
-    if scenario == "read_gate" {
+    if scenario == "read_gate" || scenario == "read_hold" {
         use herder::{
             application::scoped_stop::ScopedAuthority, auth::identity::*, domain::address::*,
         };
@@ -285,6 +285,10 @@ async fn run_case(scenario: &str) {
                 node: NodeRef("fixture-host".into()),
                 instance_id: "fixture-instance".into(),
             };
+            if scenario=="read_hold" {
+                authority.stop(&identity,&[Grant{principal,action:Action::Write,resource:PrivateResource::Session(session.clone())}],
+                    &format!("session:{}",session.0),"synthetic held during read","now").is_ok()
+            }else{
             authority
                 .set_archived(
                     &identity,
@@ -300,11 +304,20 @@ async fn run_case(scenario: &str) {
                     |id| Ok(json!({"ok":true,"sessionId":id})),
                 )
                 .is_ok_and(|v| v["effect"] == "confirmed")
+            }
         } else {
             false
         };
         fs::write(root.path().join("release_read"), "release").unwrap();
-        let _ = reading.await.unwrap();
+        let reply=reading.await.unwrap();
+        if scenario=="read_hold" {
+            assert_ne!(reply["state"],"actionable");
+            assert!(reply.get("detail").is_none());
+            assert_eq!(reply["permissionId"],"");
+        }else{
+            assert_eq!(reply["state"],"actionable");
+            assert_eq!(reply["detail"]["command"],"printf fixture");
+        }
         assert!(
             unlocked && wrote,
             "slow permission discovery held the exclusive authority write gate"
@@ -377,6 +390,9 @@ async fn run_case(scenario: &str) {
         .await
         .unwrap();
     assert_ne!(hidden["state"], "actionable");
+    let unbound=client.post(format!("{endpoint}/synthetic-pending")).json(&json!({"hostId":"fixture-host","response":choice,"remember":false})).send().await.unwrap().json::<Value>().await.unwrap();
+    assert_eq!(unbound["state"],"not_attempted");
+    assert!(!root.path().join("synthetic_respond_marker").exists());
     fs::write(root.path().join("mode"), "changed").unwrap();
     let refused=client.post(format!("{endpoint}/synthetic-pending")).json(&json!({"hostId":"fixture-host","response":choice,"remember":false,"detailHash":detail_hash})).send().await.unwrap().json::<Value>().await.unwrap();
     assert_eq!(refused["state"], "detail_changed");
@@ -533,3 +549,6 @@ async fn explicit_deny_is_also_exact_and_nonremembered() {
 async fn slow_discovery_does_not_hold_the_authority_write_gate() {
     run_case("read_gate").await;
 }
+
+#[tokio::test]
+async fn a_hold_created_during_discovery_prevents_disclosure() { run_case("read_hold").await; }

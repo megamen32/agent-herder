@@ -33,7 +33,7 @@ generated/*
 # data bin/herder_ahap_opencode/lifecycle.rs: let mut out = json!({"target":{"hostId":host,"harness":"opencode","sessionId":row["id"]},
 # data bin/herder_ahap_opencode/main.rs: .map(|p| OpenCodeAuth::new(env::var("OPENCODE_SERVER_USERNAME").unwrap_or_else(|_| "opencode".into()), p));
 # data bin/herder_ahap_opencode/main.rs: let mut out = json!({"id":s.address.native_session_id,"hostId":s.address.instance.node.0,"harness":"opencode","cwd":s.directory,"title":s.title.unwrap_or_default(),"status":status,"lastActivity":updated.to_rfc3339(),"needsPermission":s.needs_permission.unwrap_or(false),"meta":meta});
-# data bin/herder_ahap_opencode/main.rs: let profile = Profile::new("opencode", METHODS).map_err(|e| e.message)?.with_local_manifest().with_launcher_caps(&["liveEmptyValid", "liveEmptyComplete", "coldErrorRecovery", "stopFence", "operatorQuestion", "suppressNonpersonalNotice", "quotaFallback", "inventory", "nativeInventory", "permissionReplyReadbackV1"]);
+# data bin/herder_ahap_opencode/main.rs: let profile = Profile::new("opencode", METHODS).map_err(|e| e.message)?.with_local_manifest().with_launcher_caps(&["liveEmptyValid", "liveEmptyComplete", "coldErrorRecovery", "stopFence", "operatorQuestion", "suppressNonpersonalNotice", "quotaFallback", "inventory", "nativeInventory", "permissionReplyReadbackV1", "permissionReplyDetailV1"]);
 # data bin/herder_codex.rs: json!({"adapter":"rust-codex","harness":"codex","readOnly":false,"protocol":"app-server","capabilities":{"create":true,"deliver":true,"read":true,"interrupt":true,"files":true}}),
 # data bin/herder_native_stdio/owner_native_opencode/native_control.rs: "opencode"
 # data bin/herder_native_stdio/owner_native_opencode/native_reader.rs: "opencode"

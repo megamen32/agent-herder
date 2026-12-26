@@ -29,6 +29,7 @@ pub(super) fn call(
         native_session_id,
         permission_id,
         decision,
+        detail_hash,
     }) = request
     else {
         return unavailable();
@@ -62,6 +63,7 @@ pub(super) fn call(
     };
     let caps = app.adapter.capabilities();
     if caps["permissionReplyReadbackV1"] != true
+        || caps["permissionReplyDetailV1"] != true
         || !caps["methods"].as_array().is_some_and(|m| {
             ["getPermissionState", "respondPermission"]
                 .iter()
@@ -72,11 +74,11 @@ pub(super) fn call(
             json!({"target":target,"permissionId":permission_id,"state":"unsupported"}),
         );
     }
-    let result=app.authority.permission_reply(identity,&[read,write],Reply{session:&session,instance:&app.instance,target:&target,permission_id,decision:decision.as_deref()},
+    let result=app.authority.permission_reply(identity,&[read,write],Reply{session:&session,instance:&app.instance,target:&target,permission_id,decision:decision.as_deref(),detail_hash:detail_hash.as_deref()},
         ||app.policy.session_read_grant(&principal.id,&app.instance,&session).is_ok_and(|g|g.is_some())
             && app.policy.session_write_grant(&principal.id,&app.instance,&session).is_ok_and(|g|g.is_some()),
         ||app.adapter.owner_read("getPermissionState",json!({"id":native_session_id})).map_err(|_|()),
-        |choice|app.adapter.raw_call("respondPermission",json!({"id":native_session_id,"permissionId":permission_id,"response":choice,"remember":false})).map_err(|_|()));
+        |choice,detail|app.adapter.raw_call("respondPermission",json!({"id":native_session_id,"permissionId":permission_id,"response":choice,"remember":false,"expectedDetail":detail})).map_err(|_|()));
     match result {
         Ok(value) => CallToolResult::structured(value),
         Err(_) => CallToolResult::structured_error(

@@ -107,9 +107,14 @@ fn requests(raw: &Value, id: &str) -> Result<Vec<Value>, Fault> {
                     item[dst] = json!(s);
                 }
             }
-            if let Some(a) = r["resources"].as_array().filter(|a| !a.is_empty()) {
+            if let Some(raw)=r.get("resources") {
+                let a=raw.as_array().ok_or(FAILED)?;
                 let parts = a.iter().map(Value::as_str).collect::<Option<Vec<_>>>().ok_or(FAILED)?;
-                item["command"] = json!(parts.join(", "));
+                // Keep the legacy command summary, but bind and expose the
+                // exact resource list separately so a join collision cannot
+                // approve a different native request.
+                item["resources"]=json!(parts);
+                if !parts.is_empty(){item["command"] = json!(parts.join(", "));}
             }
             Ok(item)
         })
@@ -174,8 +179,11 @@ fn patch(method: &str, opts: Value) -> Reply {
 
 fn decision(p: &wire::Params, pending: &[Value]) -> Result<(String, Value), Fault> {
     let key = p.permission_id.as_deref().filter(|s| valid(s)).ok_or(BAD)?;
-    if !pending.iter().any(|r| r["id"] == key) {
-        return Err(FAILED);
+    let row=pending.iter().find(|r|r["id"]==key).ok_or(FAILED)?;
+    if let Some(expected)=&p.expected_detail {
+        use wire::{PendingRequest,PermissionReplyDetail};
+        let pending:PendingRequest=serde_json::from_value(row.clone()).map_err(|_|FAILED)?;
+        if p.remember==Some(true) || PermissionReplyDetail::from_pending(&pending).as_ref()!=Some(expected) {return Err(FAILED);}
     }
     let choice = match p.response.ok_or(BAD)? {
         wire::PermissionResponse::Deny => "reject",

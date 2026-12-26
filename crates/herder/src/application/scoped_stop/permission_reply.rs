@@ -2,7 +2,7 @@
 //! intent/task journal. A native acknowledgement alone is not decision proof.
 use super::{GateError, ScopedAuthority, scope_held, scope_identity_valid};
 use crate::{
-    adapters::ahap_contract::{HarnessPermissionState, Scope, Target},
+    adapters::ahap_contract::{HarnessPermissionState, PermissionReplyDetail, Scope, Target},
     application::reconcile::ReceiptBinding,
     auth::identity::{Caller, ConnectionIdentity, Grant},
     domain::address::{InstanceRef, SessionRef},
@@ -39,26 +39,40 @@ fn native_state(raw: Value, target: &Target) -> Option<HarnessPermissionState> {
     Some(state)
 }
 
-pub fn actionability(raw: Value, target: &Target, id: &str) -> &'static str {
-    let Some(state) = native_state(raw, target) else {
-        return "unavailable";
-    };
+/// One exact answerable row and the meaningful, bounded, full native details.
+fn actionability(
+    raw: Value,
+    target: &Target,
+    id: &str,
+) -> Result<PermissionReplyDetail, &'static str> {
+    let state = native_state(raw, target).ok_or("unavailable")?;
     match state.pending_requests.iter().find(|r| r.id == id) {
-        Some(r) if r.can_respond == Some(true) => "actionable",
-        Some(_) => "unsupported",
-        None => "stale",
+        Some(r) if r.can_respond == Some(true) => {
+            PermissionReplyDetail::from_pending(r).ok_or("unsupported")
+        }
+        Some(_) => Err("unsupported"),
+        None => Err("stale"),
     }
 }
 
-/// The no-ID selected-session read exposes at most one answerable request;
-/// it never chooses among a list, and an unknown or unsupported source gives no ID.
-fn discover(raw: Value, target: &Target) -> Result<String, &'static str> {
+/// Select only one replyable row, never choose among several requests.
+fn discover(raw: Value, target: &Target) -> Result<(String, PermissionReplyDetail), &'static str> {
     let state = native_state(raw, target).ok_or("unavailable")?;
     match state.pending_requests.as_slice() {
-        [r] if r.can_respond == Some(true) => Ok(r.id.clone()),
+        [r] if r.can_respond == Some(true) => Ok((
+            r.id.clone(),
+            PermissionReplyDetail::from_pending(r).ok_or("unsupported")?,
+        )),
         [] => Err("stale"),
         _ => Err("unsupported"),
     }
+}
+
+pub fn valid_detail_hash(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
 }
 
 fn confirmed(raw: &Value, target: &Target, id: &str, decision: &str) -> bool {
@@ -87,6 +101,7 @@ pub struct Reply<'a> {
     pub target: &'a Target,
     pub permission_id: &'a str,
     pub decision: Option<&'a str>,
+    pub detail_hash: Option<&'a str>,
 }
 
 impl ScopedAuthority {
@@ -97,9 +112,9 @@ impl ScopedAuthority {
         identity: &ConnectionIdentity,
         grants: &[Grant],
         req: Reply<'_>,
-        fresh: impl FnOnce() -> bool,
+        fresh: impl Fn() -> bool,
         read: impl FnOnce() -> Result<Value, ()>,
-        respond: impl FnOnce(&str) -> Result<Value, ()>,
+        respond: impl FnOnce(&str, &PermissionReplyDetail) -> Result<Value, ()>,
     ) -> Result<Value, GateError> {
         let Reply {
             session,
@@ -107,12 +122,15 @@ impl ScopedAuthority {
             target,
             permission_id,
             decision,
+            detail_hash,
         } = req;
         let discovery = permission_id.is_empty() && decision.is_none();
         let original_answer =
             |state: &str| json!({"target":target,"permissionId":permission_id,"state":state});
         if (!discovery && !valid_id(permission_id))
-            || decision.is_some_and(|d| !matches!(d, "allow" | "deny"))
+            || decision.is_some_and(|d| {
+                !matches!(d, "allow" | "deny") || !detail_hash.is_some_and(valid_detail_hash)
+            })
         {
             return Ok(original_answer("not_attempted"));
         }
@@ -127,7 +145,6 @@ impl ScopedAuthority {
         {
             return Err(GateError::Invalid);
         }
-        let (_gate, mut writer) = self.lock_wait()?;
         let scope_binding = ReceiptBinding {
             intent_id: "",
             principal: &principal.id.0,
@@ -135,30 +152,49 @@ impl ScopedAuthority {
             request_key: "panel-permission-discovery",
             address: &address,
         };
-        if !scope_identity_valid(
-            writer.connection(),
-            &scope_binding,
-            &generation,
-            &self.generation,
-        )? || !fresh()
-        {
-            return Err(GateError::Invalid);
-        }
+        let verify = |writer: &crate::store::Writer| -> Result<(), GateError> {
+            if !scope_identity_valid(
+                writer.connection(),
+                &scope_binding,
+                &generation,
+                &self.generation,
+            )? || !fresh()
+            {
+                return Err(GateError::Invalid);
+            }
+            Ok(())
+        };
         let mut read = Some(read);
+        // Read-only discovery/targeted actionability performs native I/O
+        // outside the write gate; verify binding and dual grants before and
+        // after the read. A mutation keeps the shared admission fence.
+        let snapshot = if decision.is_none() {
+            {
+                let (_gate, writer) = self.lock_wait()?;
+                verify(&writer)?;
+                if scope_held(writer.connection(), &scope_binding)? {
+                    return Ok(original_answer("unsupported"));
+                }
+            }
+            read.take().and_then(|r| r().ok())
+        } else {
+            None
+        };
+        let (_gate, mut writer) = self.lock_wait()?;
+        verify(&writer)?;
         let discovered;
+        let mut projected = None;
         let permission_id = if discovery {
             if scope_held(writer.connection(), &scope_binding)? {
                 return Ok(original_answer("unsupported"));
             }
-            discovered = match read
-                .take()
-                .and_then(|r| r().ok())
-                .map(|v| discover(v, target))
-            {
-                Some(Ok(id)) => id,
+            let (id, detail) = match snapshot.clone().map(|v| discover(v, target)) {
+                Some(Ok(pair)) => pair,
                 Some(Err(state)) => return Ok(original_answer(state)),
                 None => return Ok(original_answer("unavailable")),
             };
+            discovered = id;
+            projected = Some(detail);
             discovered.as_str()
         } else {
             permission_id
@@ -179,6 +215,7 @@ impl ScopedAuthority {
                     generation,
                     target,
                     permission_id,
+                    detail_hash,
                     d
                 ]))
             )
@@ -209,19 +246,48 @@ impl ScopedAuthority {
         if scope_held(writer.connection(), &binding)? {
             return Ok(answer("unsupported"));
         }
-        let state = if discovery {
-            "actionable"
+        let detail = if let Some(detail) = projected {
+            Ok(detail)
         } else {
-            read.take()
-                .and_then(|r| r().ok())
-                .map(|raw| actionability(raw, target, permission_id))
-                .unwrap_or("unavailable")
+            let raw = if decision.is_none() {
+                snapshot
+            } else {
+                read.take().and_then(|r| r().ok())
+            };
+            raw.ok_or("unavailable")
+                .and_then(|v| actionability(v, target, permission_id))
         };
+        let detail = match detail {
+            Ok(detail) => detail,
+            Err(state) => {
+                return Ok(answer(if decision.is_some() {
+                    "not_attempted"
+                } else {
+                    state
+                }));
+            }
+        };
+        let displayed_hash = digest(json!([
+            address,
+            self.generation,
+            generation,
+            target,
+            permission_id,
+            detail
+        ]));
         let Some(payload) = payload else {
-            return Ok(answer(state));
+            let mut result = answer("actionable");
+            result["detail"] = json!(detail);
+            result["detailHash"] = json!(displayed_hash);
+            return Ok(result);
         };
-        if state != "actionable" {
-            return Ok(answer("not_attempted"));
+        if detail_hash != Some(displayed_hash.as_str()) {
+            // Only this before-claim receipt proves no native reply was sent.
+            let mut result = answer("detail_changed");
+            result["detailHash"] = json!(detail_hash);
+            result["response"] = json!(decision);
+            result["nonRetryable"] = json!(false);
+            return Ok(result);
         }
         let now = chrono::Utc::now().to_rfc3339();
         let prepared = writer
@@ -244,9 +310,11 @@ impl ScopedAuthority {
             return Err(GateError::Unavailable);
         }
         let choice = decision.expect("payload requires exact decision");
-        let gone = respond(choice).is_ok_and(|raw| confirmed(&raw, target, permission_id, choice));
+        let gone = respond(choice, &detail)
+            .is_ok_and(|raw| confirmed(&raw, target, permission_id, choice));
         let mut result = answer(if gone { "request_gone" } else { "unknown" });
         result["response"] = json!(choice);
+        result["detailHash"] = json!(detail_hash);
         let tx = writer
             .connection_mut()
             .transaction()
@@ -276,18 +344,35 @@ mod tests {
             harness: "opencode".into(),
             session_id: "s".into(),
         };
-        let raw = json!({"target":target,"scope":"session","canSetMode":true,"observedAt":"2026-12-25T00:00:00Z","pendingRequests":[{"id":"p","canRespond":true}]});
-        assert_eq!(actionability(raw.clone(), &target, "p"), "actionable");
-        assert_eq!(actionability(raw.clone(), &target, "q"), "stale");
+        let raw = json!({"target":target,"scope":"session","canSetMode":true,"observedAt":"2026-12-25T00:00:00Z","pendingRequests":[{"id":"p","canRespond":true,"toolName":"Fixture tool","command":"printf fixture"}]});
+        assert!(actionability(raw.clone(), &target, "p").is_ok());
+        assert_eq!(actionability(raw.clone(), &target, "q"), Err("stale"));
         let mut bad = raw.clone();
         bad["target"]["hostId"] = json!("other");
-        assert_eq!(actionability(bad, &target, "p"), "unavailable");
-        assert_eq!(discover(raw.clone(), &target), Ok("p".to_owned()));
+        assert_eq!(actionability(bad, &target, "p"), Err("unavailable"));
+        assert_eq!(discover(raw.clone(), &target).unwrap().0, "p");
         let mut bad = raw;
         bad["pendingRequests"] = json!([{"id":"p","canRespond":true},{"id":"p","canRespond":true}]);
-        assert_eq!(actionability(bad.clone(), &target, "p"), "unavailable");
+        assert_eq!(actionability(bad.clone(), &target, "p"), Err("unavailable"));
         assert_eq!(discover(bad, &target), Err("unavailable"));
         assert!(!valid_id("../x"));
+    }
+    #[test]
+    fn meaningful_plain_text_is_bounded_without_truncating_the_binding() {
+        for (detail, valid) in [
+            (
+                json!({"toolName":"Fixture","command":"printf \nfixture"}),
+                true,
+            ),
+            (json!({"reason":"  "}), false),
+            (json!({"command":"x".repeat(8193)}), false),
+            (json!({"command":"\u{202e}fixture"}), false),
+            (json!({"command":"a\u{0000}b"}), false),
+            (json!({"command":"<literal>"}), true),
+        ] {
+            let detail: PermissionReplyDetail = serde_json::from_value(detail).unwrap();
+            assert_eq!(detail.valid(), valid);
+        }
     }
     #[test]
     fn only_exact_typed_receipt_proves_disappearance() {

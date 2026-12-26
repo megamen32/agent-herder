@@ -10,6 +10,9 @@ it('requires an exact fresh native request that the harness says is answerable',
  expect(nativePermissionActionability({...state,detail:undefined},target)).toBe('unavailable');
  expect(nativePermissionActionability({...state,detail:{toolName:'',reason:'  '}},target)).toBe('unavailable');
  expect(nativePermissionActionability({...state,detail:{command:'x'.repeat(8193)}},target)).toBe('unavailable');
+ expect(nativePermissionActionability({...state,detail:{command:'a, b',resources:['a','b']}},target)).toBe('actionable');
+ expect(nativePermissionActionability({...state,detail:{command:'a, b',resources:['a',7]}},target)).toBe('unavailable');
+ expect(nativePermissionActionability({...state,detail:{resources:Array(65).fill('a')}},target)).toBe('unavailable');
  expect(nativePermissionActionability({...state,state:'unsupported'},target)).toBe('unsupported');
  expect(nativePermissionActionability({...state,target:{...state.target,hostId:'host-b'}},target)).toBe('stale');
  expect(nativePermissionActionability({...state,permissionId:'different-request'},target)).toBe('stale');
@@ -18,7 +21,7 @@ it('requires an exact fresh native request that the harness says is answerable',
 });
 
 it('answers the captured exact request once, without granting persistent rights',async()=>{
- const fetcher=vi.fn(async()=>new Response(JSON.stringify({ok:true,target:{hostId:target.hostId,harness:target.harness,sessionId:target.sessionId},permissionId:target.requestId,state:'request_gone',response:'allow'}),{status:200}));
+ const fetcher=vi.fn(async()=>new Response(JSON.stringify({ok:true,target:{hostId:target.hostId,harness:target.harness,sessionId:target.sessionId},permissionId:target.requestId,state:'request_gone',response:'allow',detailHash:target.detailHash}),{status:200}));
  const approve=createNativePermissionApproval(fetcher as typeof fetch);
  const [first,second]=await Promise.all([approve(target),approve(target)]);
  expect(first.state).toBe('sent');expect(second.state).toBe('sent');
@@ -37,7 +40,7 @@ it('does not replay a lost reply, including after the UI is remounted',async()=>
 });
 
 it('can send one exact denial and will not admit the opposite answer afterwards',async()=>{
- const fetcher=vi.fn(async()=>new Response(JSON.stringify({ok:true,target:{hostId:target.hostId,harness:target.harness,sessionId:target.sessionId},permissionId:target.requestId,state:'request_gone',response:'deny'}),{status:200}));
+ const fetcher=vi.fn(async()=>new Response(JSON.stringify({ok:true,target:{hostId:target.hostId,harness:target.harness,sessionId:target.sessionId},permissionId:target.requestId,state:'request_gone',response:'deny',detailHash:target.detailHash}),{status:200}));
  const approve=createNativePermissionApproval(fetcher as typeof fetch);
  expect((await approve(target,'deny')).state).toBe('sent');
  expect(fetcher).toHaveBeenCalledTimes(1);
@@ -74,7 +77,7 @@ it('reads the exact mode and pending count without enabling any permission mutat
 });
 
 it('never calls a bare transport acknowledgement or a foreign receipt sent',async()=>{
- for(const body of [{ok:true},{ok:true,target:{hostId:'other',harness:target.harness,sessionId:target.sessionId},permissionId:target.requestId,state:'request_gone',response:'allow'}]){
+ for(const body of [{ok:true},{ok:true,target:{hostId:'other',harness:target.harness,sessionId:target.sessionId},permissionId:target.requestId,state:'request_gone',response:'allow',detailHash:target.detailHash}]){
   const fetcher=vi.fn(async()=>new Response(JSON.stringify(body),{status:200}));
   expect((await createNativePermissionApproval(fetcher as typeof fetch)(target)).state).toBe('unknown');
  }
