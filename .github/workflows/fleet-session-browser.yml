@@ -124,6 +124,7 @@ jobs:
           node tests/native/web_ui_outbox_poll.mjs | tee "$RUNNER_TEMP/browser-fixture/outbox-poll.log"
           node tests/native/web_ui_rag_search.mjs | tee "$RUNNER_TEMP/browser-fixture/rag-search.log"
           node tests/native/web_ui_jobs_statistics.mjs | tee "$RUNNER_TEMP/browser-fixture/jobs-statistics.log"
+          node tests/native/web_ui_session_pagination.mjs | tee "$RUNNER_TEMP/browser-fixture/session-pagination.log"
           node tests/native/web_ui_quota_wait.mjs | tee "$RUNNER_TEMP/browser-fixture/quota-wait.log"
       - name: Deliveries, recovery, sends and pages at once
         if: steps.needed.outputs.run == 'true'

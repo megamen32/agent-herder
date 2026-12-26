@@ -520,7 +520,7 @@ function App() {
   const query=params.toString();
   const question=React.useRef(query);
   question.current=query;
-  const chatPageRef=React.useRef<{key:string;page:ChatPage}|undefined>(undefined);
+  const chatPageRef=React.useRef<{key:string;page:ChatPage;appended:boolean}|undefined>(undefined);
   const requestNumber=React.useRef(0);
   const pendingKey=React.useRef<string|undefined>(undefined);
   const sessionsLastReadRef = React.useRef(0);
@@ -541,7 +541,7 @@ function App() {
       catch {answer=await api<ChatPage>("/api/sessions?panel=1&"+query);}
       if(question.current!==key || requestNumber.current!==id)return false;
       const rows=append && previous ? [...new Map([...previous.sessions,...answer.sessions].map(row=>[draftKey(keyOf(row),row.hostId),row])).values()] : answer.sessions;
-      chatPageRef.current={key,page:{...answer,sessions:rows}};
+      chatPageRef.current={key,page:{...answer,sessions:rows},appended:append};
       setChatPage(chatPageRef.current.page);
       setSessions(rows);
       setChatError("");
@@ -557,7 +557,7 @@ function App() {
   },[]);
   React.useEffect(()=>{
     const timer=setTimeout(()=>{void loadSessions();},100);
-    const refresh=setInterval(()=>{if(!document.hidden && shouldRefreshSessionList(chatPageRef.current,question.current,SESSION_LIST_WINDOW))void loadSessions();},SESSION_LIST_REFRESH_MS);
+    const refresh=setInterval(()=>{if(!document.hidden && shouldRefreshSessionList(chatPageRef.current,question.current))void loadSessions();},SESSION_LIST_REFRESH_MS);
     return ()=>{clearTimeout(timer);clearInterval(refresh);};
   },[query,loadSessions]);
   const loadMoreSessions=()=>loadSessions(true);
@@ -675,7 +675,7 @@ function App() {
       if (sessionTimer) window.clearTimeout(sessionTimer);
       const refresh = () => {
         sessionTimer = 0;
-        if (document.hidden || !shouldRefreshSessionList(chatPageRef.current,question.current,SESSION_LIST_WINDOW)) return;
+        if (document.hidden || !shouldRefreshSessionList(chatPageRef.current,question.current)) return;
         const delay = immediate ? 0 : sessionListRefreshDelay(sessionsLastReadRef.current, Date.now());
         if (delay > 0) { sessionTimer = window.setTimeout(refresh, delay); return; }
         void loadSessions().catch(() => {});
