@@ -303,6 +303,8 @@ jobs:
               # Parity with the removed TS ZCode runner (zcode_ts_parity).
               cargo test --locked --manifest-path "$m" --test zcode_ts_parity
               cargo test --locked --manifest-path "$m" --test zcode_create_stdio
+              # Scoped durable owner + synthetic AHAP peer, loaded busy ZCode queue.
+              cargo test --locked --manifest-path "$m" --test scoped_stop_gate restricted_create::loaded_busy_zcode_queues_once_without_inventing_a_native_turn -- --exact
             elif [ "${{ matrix.part }}" = others ]; then
               echo "::group::$c"
               cargo check --locked --manifest-path "$m" --all-targets
