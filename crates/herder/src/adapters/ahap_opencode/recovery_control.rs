@@ -239,6 +239,10 @@ impl AhapOpenCode {
         self.client.call(method, params)
     }
 
+    pub fn owner_bounded_listing(&self, params: Value) -> Result<Value, AhapError> {
+        self.client.call_bounded_listing(params)
+    }
+
     pub fn raw_call(&self, method: &str, params: Value) -> Result<Value, ReadError> {
         self.owner_read(method, params).map_err(|err| match err {
             AhapError::Unsupported => ReadError(format!("AHAP method not advertised: {method}")),
