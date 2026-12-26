@@ -8,7 +8,7 @@
 //! In herder a Dot is the session `dot_<prefix>_<id>`: a `~` is not a valid route, `_` never occurs in
 //! either part. Every function here is pure: it decides over JSON the page already loaded.
 use super::{NormalizedMessage, Role};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 const SESSION: &str = "dot_";
 #[path = "dots/history.rs"]
@@ -246,6 +246,44 @@ pub fn receipt(before: &Value, rows: &Value, text: &str) -> Option<String> {
         .find(|(_, said)| squash(said) == wanted)
         .or_else(|| new.iter().find(|(_, said)| !seen(said).is_empty() && seen(said) == seen(text)))
         .map(|(id, _)| (*id).to_owned())
+}
+
+/// Evidence from the exact stored room row, never from the optimistic composer or the rendered caption.
+pub(crate) fn persisted_attachment_count(room: &Value, tbo: &str, id: &str) -> Option<usize> {
+    let doc = &room["tbo"];
+    let owner = owner(doc)?;
+    let native_room = room_id(doc)?;
+    if doc["id"] != tbo || !id.starts_with(&format!("{native_room}~")) { return None; }
+    let mut matching = room["page"]["items"].as_array()?.iter().filter(|row| row["id"] == id);
+    let row = matching.next()?;
+    if matching.next().is_some() || row["account_user_id"] != owner || !row["deleted_at"].is_null() { return None; }
+    let files = row["content"]["attachments"].as_array()?;
+    files.iter().all(Value::is_object).then_some(files.len())
+}
+
+#[test]
+fn exact_dot_attachment_receipt_uses_persisted_owner_and_count() {
+    let tbo = "synthetic";
+    let room = "0a1b2c3d4e5f60718293a4b5c6d7e8f9";
+    let id = format!("{room}~m123");
+    let baseline = json!({"tbo":{"id":tbo,"messaging_room_id":room,"owner_account_user_id":"owner"},"page":{"items":[{"id":id,"account_user_id":"owner","deleted_at":null,"content":{"attachments":[{}]}}]}});
+    for (key, value, expected) in [("attachments",json!([]),Some(0)),("attachments",json!([{},{}]),Some(2)),("attachments",json!([null]),None),("attachments",Value::Null,None)] {
+        let mut read = baseline.clone(); read["page"]["items"][0]["content"][key] = value;
+        assert_eq!(persisted_attachment_count(&read,tbo,&id), expected);
+    }
+    assert_eq!(persisted_attachment_count(&baseline,tbo,&id),Some(1));
+    assert_eq!(persisted_attachment_count(&baseline,"other",&id),None);
+    for (key,value) in [("account_user_id",json!("other")),("deleted_at",json!("removed")),("id",json!("other"))] {
+        let mut read = baseline.clone(); read["page"]["items"][0][key]=value;
+        assert_eq!(persisted_attachment_count(&read,tbo,&id),None);
+    }
+    assert!(attachment_warning(1,1).is_none());
+    assert_eq!(attachment_warning(2,1).unwrap()["observed"],1);
+}
+
+pub(crate) fn attachment_warning(expected: usize, observed: usize) -> Option<Value> {
+    (observed != expected).then(|| json!({"code":"chatgpt_dot_attachment_count_mismatch","expected":expected,"observed":observed,
+        "message":format!("Сообщение доставлено; в нём видно {observed} из {expected} вложений.")}))
 }
 
 /// The rows the Dot page renders (`[{id, own, text}]`, oldest first) as transcript rows: the read that

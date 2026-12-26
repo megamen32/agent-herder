@@ -99,13 +99,14 @@ impl Provider {
 }
 
 /// A declaration for an exact registered route, not a statement about the whole browser.
-fn attachment_delivery(provider: Provider, id: &str, draft: Option<&Draft>) -> Option<Value> {
+fn attachment_delivery(provider: Provider, id: &str, draft: Option<&Draft>, dot_upload: bool) -> Option<Value> {
     if provider != Provider::ChatGpt { return None; }
     use crate::adapters::chatgpt::{dot_tasks, dots};
     let ordinary = |remote: &str| valid_route(remote)
         && !dots::is_session(remote) && !dot_tasks::is_session(remote) && dot_tasks::placed(remote).is_none();
+    let room_or_ordinary = |remote: &str| ordinary(remote) || (dot_upload && dots::is_session(remote));
     let allowed = match provider.parse_id(id) {
-        Ok(SessionId::Remote(remote)) => ordinary(remote),
+        Ok(SessionId::Remote(remote)) => room_or_ordinary(remote),
         Ok(SessionId::Draft(key)) => draft.is_some_and(|row| row.id == key && row.state == DraftState::Admitted
             && row.remote_id.as_deref().is_some_and(ordinary)),
         Err(_) => false,
@@ -115,7 +116,7 @@ fn attachment_delivery(provider: Provider, id: &str, draft: Option<&Draft>) -> O
 }
 
 fn declare_draft_attachment(config: &Config, id: &str, draft: &Draft, row: &mut Value) {
-    if let Some(caps) = attachment_delivery(config.provider, id, Some(draft)) { row["meta"]["attachmentDelivery"] = caps; }
+    if let Some(caps) = attachment_delivery(config.provider, id, Some(draft), config.bezbrowser.is_some()) { row["meta"]["attachmentDelivery"] = caps; }
 }
 
 /// Only the existing account-scoped draft record may establish an admitted draft binding.
@@ -126,7 +127,7 @@ pub(in crate::adapters::browser) fn attachment_metadata(config: &Config, id: &st
         Ok(SessionId::Draft(key)) => Sessions::store(config).get(&key).ok(),
         _ => None,
     };
-    let caps = attachment_delivery(config.provider, id, draft.as_ref()).ok_or(RpcError::Unsupported)?;
+    let caps = attachment_delivery(config.provider, id, draft.as_ref(), config.bezbrowser.is_some()).ok_or(RpcError::Unsupported)?;
     Ok(json!({"id":id,"meta":{"attachmentDelivery":caps}}))
 }
 
@@ -151,7 +152,7 @@ fn session(
     if let Some(route) = remote {
         meta["sourceRoute"] = json!(format!("{}{}", config.provider.origin(), config.provider.route_path(route)));
     }
-    if let Some(caps) = attachment_delivery(config.provider, id, None) { meta["attachmentDelivery"] = caps; }
+    if let Some(caps) = attachment_delivery(config.provider, id, None, config.bezbrowser.is_some()) { meta["attachmentDelivery"] = caps; }
     let title = if config.provider == Provider::ChatGpt && remote.is_some_and(crate::adapters::chatgpt::dots::is_session) { "Dot" } else { title };
     json!({"id":id,"harness":config.provider.name(),"title":title,"cwd":config.cwd,
         "hostId":config.identity.node_id,"status":status,"needsPermission":false,

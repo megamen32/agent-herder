@@ -196,10 +196,49 @@ async function chatGptDots(request, {get, fail, sameAccount, visible}) {
     }
     return {tasks: listed ? Array.from(tasks.values()) : null, tasksComplete: tasksComplete && listReads === 1 && !pending && !refused, task};
   }
-  if (request.op === 'dotRows') return {rows: rows()};
+  // Scope is the room composer, never a placed task. A cleared input is not a completed upload.
+  const slots = () => Array.from(document.querySelectorAll('[data-composer-attachments]')).filter(wanted);
+  const slot = () => slots().length === 1 ? slots()[0] : null;
+  const chips = () => Array.from(slot()?.querySelectorAll('.group\\/composer-attachment') ?? []);
+  const chipName = chip => chip.querySelector('span.truncate')?.textContent;
+  const sameNames = (a, b) => a.length === b.length && [...a].sort().every((name, i) => name === [...b].sort()[i]);
+  const owner = () => memo.upload?.ticket === request.ticket ? memo.upload : null;
+  const ready = upload => !!upload && upload.state === 'captured' && slot() === upload.slot && !slot().querySelector('[data-loading-indicator]') && sameNames(chips().map(chipName), upload.names) && chips().every(chip => upload.seen.has(chip));
+  if (request.op === 'dotPicker') {
+    const inputs = Array.from(document.querySelectorAll('input[type="file"]'));
+    if (request.task || opened() || !slot() || slot().children.length || inputs.length !== 1 || inputs[0].disabled || !inputs[0].multiple || memo.upload) return null;
+    const input = inputs[0], upload = {ticket: request.ticket, slot: slot(), names: request.names, state: 'waiting', seen: new Set(), input};
+    const observe = () => {
+      if (upload.state !== 'captured') return;
+      const current = chips();
+      if ([...upload.seen].some(chip => !current.includes(chip)) || current.length > upload.names.length || current.some(chip => !upload.names.includes(chipName(chip)))) { upload.state = 'changed'; return; }
+      for (const chip of current) upload.seen.add(chip);
+    };
+    upload.change = () => { upload.state = upload.state === 'waiting' && sameNames(Array.from(input.files, f => f.name), upload.names) ? 'captured' : 'changed'; };
+    input.addEventListener('change', upload.change, true);
+    upload.observer = new MutationObserver(observe);
+    upload.observer.observe(upload.slot, {subtree:true, childList:true});
+    memo.upload = upload; input.setAttribute('data-herder-dot-upload', request.ticket);
+    return '[data-herder-dot-upload="' + request.ticket + '"]';
+  }
+  if (request.op === 'dotUploadReady') return !!ready(owner());
+  if (request.op === 'dotUploadRelease') {
+    const upload = owner();
+    if (!upload) return false;
+    upload.observer.disconnect(); upload.input.removeEventListener('change', upload.change, true);
+    upload.input.removeAttribute('data-herder-dot-upload'); delete memo.upload;
+    // Remove only tracked chips of this batch and never touch an ambiguous replacement or a pre-existing draft.
+    if (request.cleanup && upload.state === 'captured' && slot() === upload.slot && chips().every(chip => upload.seen.has(chip) && upload.names.includes(chipName(chip)))) {
+      for (const chip of chips()) {
+        const button = Array.from(chip.querySelectorAll('button')).find(b => b.getAttribute('aria-label') === 'Remove ' + chipName(chip)); button?.click();
+      }
+    }
+    return true;
+  }
+  if (request.op === 'dotRows') return {rows: rows(), attachmentSlotEmpty: !!slot() && !slot().children.length};
   if (request.op === 'dotComposer') {
     const editor = editors();
-    return {rows: rows().map(row => row.id), editors: editor.length, text: editor.length === 1 ? editor[0].innerText : null};
+    return {rows: rows().map(row => row.id), editors: editor.length, text: editor.length === 1 ? editor[0].innerText : null, foreignAttachments: !request.task && !!slot()?.children.length};
   }
   if (request.op === 'dotFill') {
     // The direct CDP transport has no Input.insertText step: type through the editing API.
@@ -223,6 +262,7 @@ async function chatGptDots(request, {get, fail, sameAccount, visible}) {
     if (editor.length !== 1 || send.length !== 1) fail('preflight', 'composer');
     const squash = text => text.split(/\s+/).filter(Boolean).join(' ');
     if (squash(editor[0].innerText || '') !== squash(request.text)) return {clicked: false, reason: 'text'};
+    if (!request.task && (request.ticket ? !ready(owner()) : !!slot()?.children.length)) return {clicked:false, reason:'attachments'};
     if (send[0].disabled || send[0].getAttribute('aria-disabled') === 'true') return {clicked: false, reason: 'disabled'};
     send[0].click();
     // The pages of the room read before this send do not hold it: the next read asks again.

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import type { NativeTranscriptEvent } from "../src/integrator-transcript.js";
+import type { NativeTranscriptEvent } from "../src/web-ui/fleet/RemoteSessionView.js";
 import { fallbackSessionAttribution, fetchIntegratorTranscriptPage, firstEventIndexForTurn, integratorEventDisplay, TranscriptRequestOwner, transcriptForAddress, type TranscriptView } from "../src/web-ui/fleet/RemoteSessionView.js";
 
 const address = { hostId: "roomhacker-server-100", harness: "codex", nativeSessionId: "thread/1" } as const;

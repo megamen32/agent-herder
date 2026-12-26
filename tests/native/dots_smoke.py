@@ -172,6 +172,10 @@ def run(bins, output):
             refused = attachment_send("fixture.txt", "", "dot-smoke-empty-caption")
             check(refused.get("notSubmitted") is True, f"file without text must be refused: {refused}")
             exact(fixture.call("snapshot")["dots"]["sends"], snapshot["dots"]["sends"], "no click for blank caption")
+            record["phase"] = "upload never completes"
+            failed = attachment_send("never-ready.txt", "Dot fixture pending", "dot-smoke-pending")
+            check(failed.get("notSubmitted") is True, f"upload failure must refuse before click: {failed}")
+            exact(fixture.call("snapshot")["dots"]["sends"], snapshot["dots"]["sends"], "no message on upload failure")
             record["phase"] = "caption appeared but own chip remained"
             unknown = attachment_send("retained.txt", "Dot fixture unknown", "dot-smoke-retained")
             check(unknown.get("admissionUnknown") is True, f"uncleared chip means unknown, not confirmed: {unknown}")

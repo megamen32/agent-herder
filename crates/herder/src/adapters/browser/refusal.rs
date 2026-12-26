@@ -68,6 +68,8 @@ pub enum Refusal {
     ForeignDraftConfirmationPending,
     ForeignDraftConfirmationUnavailable,
     Attachments,
+    DotAttachmentCaption,
+    DotTaskAttachments,
     Attempt,
     Mode,
     Recovery,
@@ -121,6 +123,8 @@ impl BrowserSubmitError {
                     "chatgpt_foreign_draft_confirmation_unavailable"
                 }
                 Attachments => "chatgpt_attachments_pending",
+                DotAttachmentCaption => "chatgpt_dot_attachment_requires_text",
+                DotTaskAttachments => "chatgpt_dot_task_attachments_unsupported",
                 Attempt => "chatgpt_attempt_pending",
                 Mode => "chatgpt_mode_unavailable",
                 Recovery => "chatgpt_recovery_changed",

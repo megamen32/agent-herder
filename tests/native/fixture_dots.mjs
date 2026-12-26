@@ -59,7 +59,7 @@ function installDot(initial, draft, mountMs, ackMs, tbo, room, twin) {
       remove.onclick = () => { pending = pending.filter(item => item !== entry); chip.remove(); if (!pending.length) uploads.remove(); };
       pending.push(entry); chip.append(name, loading, remove); row.append(chip); slot.append(uploads);
       entry.text = await file.text();
-      setTimeout(() => { entry.ready = true; loading.remove(); }, 750);
+      if (file.name !== "never-ready.txt") setTimeout(() => { entry.ready = true; loading.remove(); }, 750);
     }
   };
   // Like the live page, the composer mounts a while after the URL is already the Dot's.

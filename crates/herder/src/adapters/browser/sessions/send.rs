@@ -204,9 +204,14 @@ impl Sessions {
         if matches!(submitted, Ok(_) | Err(Unknown)) && config.provider.reports_turn_end(remote) {
             writer.connection().hold_for_turn(remote, sent_ms);
         }
+        let warning = writer.take_dot_warning();
         let (confirmed, message) = submitted?;
         if confirmed != place || !super::super::valid_label(&message) {
             return Err(Unknown);
+        }
+        if let Some(mut warning) = warning {
+            if let Some(previous) = self.foreign_warning.take() { warning["previous_warning"] = previous; }
+            self.foreign_warning = Some(warning);
         }
         observed::record(config, remote, BrowserActivity::Busy, observed::Kind::Sent); Ok(message)
     }
