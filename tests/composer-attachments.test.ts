@@ -1,5 +1,5 @@
 import {describe,it,expect,vi} from 'vitest';
-import {attachmentControls,attachmentsBlocked,attachmentBudgetError,sameAttachmentOwner,planComposerAttachments,photoDimensions,uploadComposerAttachments} from '../src/web-ui/composer-queue.js';
+import {attachmentControls,attachmentsBlocked,attachmentBudgetError,sameAttachmentOwner,planComposerAttachments,photoDimensions,uploadComposerAttachments,shrinkComposerPhoto} from '../src/web-ui/composer-queue.js';
 const target={hostId:'h',harness:'same-harness',sessionId:'s'};
 const declared={target,instanceRef:'i',sessionRef:'r',maxBytes:2*1024*1024,maxFiles:16,available:true,imageInput:true,fileInput:false};
 describe('composer attachment delivery is selected-owner evidence',()=>{
@@ -56,6 +56,10 @@ describe('photo resizing respects the existing owner budget',()=>{
     expect(photoDimensions(4000,3000,2000)).toEqual({width:2000,height:1500});
     expect(photoDimensions(3000,4000,2000)).toEqual({width:1500,height:2000});
     expect(photoDimensions(640,480,2000)).toEqual({width:640,height:480});
+  });
+  it('refuses a spoofed JPEG MIME type before decoding other bytes',async()=>{
+    const spoof=new File([new Uint8Array([137,80,78,71,13,10,26,10])],'not-jpeg.jpg',{type:'image/jpeg'});
+    await expect(shrinkComposerPhoto(spoof,M)).rejects.toThrow('Содержимое файла не соответствует формату JPEG.');
   });
   it('fails the entire preparation before upload on failed resize or stale owner',async()=>{
     const photos=[new File([new Uint8Array(5*M)],'oriented.jpg',{type:'image/jpeg'}),new File([new Uint8Array(4*M)],'other.jpg',{type:'image/jpeg'})] as unknown as FileList;
