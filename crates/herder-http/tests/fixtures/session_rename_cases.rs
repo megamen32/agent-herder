@@ -7,6 +7,7 @@ scenario=(home/'scenario').read_text()
 title='Fixture current'
 for line in sys.stdin:
  r=json.loads(line);m=r['method'];params=r.get('params',{})
+ if (home/'live_title').exists():title=(home/'live_title').read_text()
  session={'id':'http-session','hostId':'fixture-host','harness':'chatgpt','title':title,'status':'idle','cwd':os.getcwd(),'lastActivity':'2026-12-25T00:00:00Z'}
  if m=='initialize':v={'harness':'chatgpt','capabilities':{'methods':['init','listSessions','getSession','getSessionMessages','renameSession','sendMessage'],'deliveryModes':['queue'],'renameSessionExpectedTitleV1':scenario!='unsupported'}}
  elif m=='init':v=None
@@ -14,10 +15,14 @@ for line in sys.stdin:
  elif m=='getSession':v=session
  elif m=='getSessionMessages':v=[]
  elif m=='renameSession':
-  assert params=={'id':'http-session','options':{'title':'Explicit title','expectedPriorTitle':'Fixture current'}},params
+  first=not (home/'rename_marker').exists()
+  expected_title='Explicit title' if first else 'Later explicit title'
+  expected_prior='Fixture current' if first else 'Current native title'
+  assert params=={'id':'http-session','options':{'title':expected_title,'expectedPriorTitle':expected_prior}},params
   with (home/'rename_marker').open('a') as marker:marker.write(json.dumps(params)+'\n')
-  if scenario=='gone':title='Explicit title'
-  v={'ok':scenario=='gone','sessionId':'http-session','title':'Explicit title','previousTitle':'Fixture current','renameReceiptType':'rename-expected-title-v1','state':'confirmed' if scenario=='gone' else 'unknown'}
+  confirmed=scenario=='gone' or not first
+  if confirmed:title=expected_title
+  v={'ok':confirmed,'sessionId':'http-session','title':expected_title,'previousTitle':expected_prior,'renameReceiptType':'rename-expected-title-v1','state':'confirmed' if confirmed else 'unknown'}
  else:raise Exception(m)
  print(json.dumps({'jsonrpc':'2.0','id':r['id'],'result':v}),flush=True)
 "#;
@@ -59,17 +64,36 @@ async fn rename_case(scenario:&str) {
     assert_eq!(first["state"],expected);
     assert_eq!(send("Fixture current",first_id).await,first);
     assert_eq!(send("Changed prior",first_id).await["state"],"not_attempted");
-    if scenario!="gone"{assert_eq!(send("Fixture current","aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee").await["state"],"unknown");}
     drop(server);
     let (_restarted,addr)=launch(root.path(),&profile);
     let endpoint=format!("http://{addr}/api/sessions/chatgpt/http-session/rename");
     let replay=client.post(&endpoint).json(&json!({"hostId":"fixture-host","title":"Explicit title","expectedPriorTitle":"Fixture current","operationId":first_id})).send().await.unwrap().json::<Value>().await.unwrap();
     assert_eq!(replay,first);
     assert_eq!(fs::read_to_string(root.path().join("rename_marker")).unwrap().lines().count(),1);
+    if scenario=="unknown" {
+        fs::write(root.path().join("live_title"),"Current native title").unwrap();
+        let preview=client.get(format!("{endpoint}?hostId=fixture-host")).send().await.unwrap().json::<Value>().await.unwrap();
+        assert_eq!(preview,json!({"target":target,"state":"available","title":"Current native title","priorUnknown":true}));
+        assert_eq!(fs::read_to_string(root.path().join("rename_marker")).unwrap().lines().count(),1,"preview never dispatches");
+        let second_id="aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+        let second=json!({"hostId":"fixture-host","title":"Later explicit title","expectedPriorTitle":"Current native title","operationId":second_id});
+        fs::write(root.path().join("live_title"),"Changed after preview").unwrap();
+        let stale=client.post(&endpoint).json(&second).send().await.unwrap().json::<Value>().await.unwrap();
+        assert_eq!(stale["state"],"not_attempted");
+        assert_eq!(fs::read_to_string(root.path().join("rename_marker")).unwrap().lines().count(),1);
+        fs::write(root.path().join("live_title"),"Current native title").unwrap();
+        let fresh=client.get(format!("{endpoint}?hostId=fixture-host")).send().await.unwrap().json::<Value>().await.unwrap();
+        assert_eq!(fresh,preview);
+        let accepted=client.post(&endpoint).json(&second).send().await.unwrap().json::<Value>().await.unwrap();
+        assert_eq!(accepted,json!({"target":target,"operationId":second_id,"state":"confirmed","title":"Later explicit title","previousTitle":"Current native title"}));
+        assert_eq!(client.post(&endpoint).json(&second).send().await.unwrap().json::<Value>().await.unwrap(),accepted);
+        assert_eq!(client.post(&endpoint).json(&json!({"hostId":"fixture-host","title":"Explicit title","expectedPriorTitle":"Fixture current","operationId":first_id})).send().await.unwrap().json::<Value>().await.unwrap(),first);
+        assert_eq!(fs::read_to_string(root.path().join("rename_marker")).unwrap().lines().count(),2);
+    }
 }
 #[tokio::test]
 async fn named_rename_prior_and_exact_receipt_never_replay() {rename_case("gone").await;}
 #[tokio::test]
-async fn named_rename_unknown_blocks_a_new_operation_too() {rename_case("unknown").await;}
+async fn named_rename_unknown_allows_only_fresh_explicit_operation() {rename_case("unknown").await;}
 #[tokio::test]
 async fn named_rename_unsupported_has_no_native_effect() {rename_case("unsupported").await;}
