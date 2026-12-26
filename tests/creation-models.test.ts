@@ -11,3 +11,25 @@ describe("native new-session model choices", () => {
     expect(creationModels("zcode", models)).toEqual(["provider/model$high", "provider/other"]);
   });
 });
+
+describe("local session creation request", () => {
+  const now="2026-01-02T03:04:05.000Z", uuid="abcd1234-1111-2222-3333-444455556666";
+  it("preserves the native model, trimmed cwd, Codex tier and generated name", async () => {
+    const {creationPayload}=await import("../src/web-ui/composer-queue.js");
+    expect(creationPayload({harness:"codex",cwd:" /fixture ",model:" fixture/model ",serviceTier:"fast"},now,uuid)).toEqual({
+      harness:"codex",name:"codex-20260102030405-abcd1234",cwd:"/fixture",model:"fixture/model",serviceTier:"fast",
+    });
+    expect(creationPayload({harness:"fast-agent",cwd:"/a",model:"",serviceTier:"fast"},now,uuid)).toEqual({
+      harness:"fast-agent",name:"fast-agent-20260102030405-abcd1234",cwd:"/a",model:undefined,
+    });
+  });
+  it("keeps the browser draft contract and refuses a blank native cwd", async () => {
+    const {creationPayload}=await import("../src/web-ui/composer-queue.js");
+    for(const harness of ["chatgpt","zai"]){
+      expect(creationPayload({harness,cwd:"",model:"not-sent",serviceTier:"normal"},now,uuid)).toEqual({
+        harness,name:harness+"-20260102030405-abcd1234",cwd:"/",model:undefined,
+      });
+    }
+    expect(creationPayload({harness:"codex",cwd:" ",model:"m",serviceTier:"normal"},now,uuid)).toBeUndefined();
+  });
+});
