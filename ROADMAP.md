@@ -226,7 +226,7 @@ TS-адаптер `ZcodeAdapter` и раннер `src/ahap-zcode-runner.ts` уд
 - [ ] Rust уже отдаёт сверх TS: `cancelTurn`, `getMessageAdmission`, `listActiveSessions`, `getPermissionState`, `respondPermission`, `setPermissions`, `subscribeEvents`, `pollEvents`. Из перечня выше они не нужны.
 - [x] Паритет по объявленному TS-раннеру (`crates/herder/tests/zcode_ts_parity.rs`): режимы доставки `queue, sync, steer`, `quotaWait`, ответы `-32602` на неверную форму отправки и создания. Закрыто в #1000. `quotaWait` вживую не проверен.
 - [ ] `AHAP_ZCODE_TRANSPORT=custom-stdio` в Rust не портирован (`ahap_config.rs` отвергает); TS поддерживал его через `AHAP_ZCODE_SERVER_NODE/ENTRY`. Проверить, что прод на `official-server`.
-- [ ] `tests/native/zcode_candidate_local.py` (через `candidate_release_gate`) поднимает старый TS-сервер `dist/index.js`, исходника которого (`src/index.ts`) на main уже нет: перевести гейт на Rust-кандидат или удалить вместе с `build-release-candidate.py`. `process_lease_canary.py` ждёт от профиля zcode `ahap_script`, а Rust-профиль запускает адаптер напрямую. Проба проекта (`saveProject`) уже на Python: `zcode_host_client.py`.
+- [x] Removed the obsolete TypeScript server candidate gate; CI checks releases and `deploy/fleet/rollout-rust-http.py` rolls them out.
 
 # Каналы обновления (2026-12-24)
 - `scripts/install.sh` написан на shell, хотя новый код по правилу 1 пишется на Rust: первую установку запускают там, где бинарника ещё нет. Обновление, смену канала и откат уже установленной версии можно перенести в Rust, оставив в shell только скачивание и проверку.
