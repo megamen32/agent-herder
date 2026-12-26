@@ -204,9 +204,13 @@ try {
    await page.getByRole('button',{name:/Активные запуски/}).click();const active=page.getByRole('region',{name:'Активные запуски',exact:true}),aRow=active.locator('.workflow-run-row').filter({hasText:'Selected A'}),bRow=active.locator('.workflow-run-row').filter({hasText:'Other B'});
    await aRow.click();await page.waitForFunction(()=>!document.body.textContent.includes('Загружаю инспекцию…'));assert.equal(await aRow.getAttribute('aria-pressed'),'true');
    const inspector=page.getByRole('complementary',{name:'Инспекция workflow'}),before=await inspector.innerText(),readCount=reads;
-   await active.getByRole('button',{name:'Остановить запуск Other B (other-b)',exact:true}).click();await bRow.waitFor({state:'detached'});
-   for(let i=0;i<50&&reads===readCount;i++)await new Promise(r=>setTimeout(r,20));assert.ok(reads>readCount);
-   await page.waitForTimeout(100);
+   const refreshed=page.waitForResponse(response=>response.request().method()==='GET'&&new URL(response.url()).pathname==='/api/workflow-runs');
+   await active.getByRole('button',{name:'Остановить запуск Other B (other-b)',exact:true}).click();
+   const listResponse=await refreshed;await listResponse.finished();assert.equal(listResponse.status(),failRead?503:200);assert.ok(reads>readCount);
+   await bRow.waitFor({state:'detached'});
+   const warningLine=page.locator('.workflow-operation-error').filter({hasText:'Other B'});
+   if(failRead)await warningLine.filter({hasText:'Synthetic other list unavailable'}).waitFor({state:'visible'});
+   else await warningLine.waitFor({state:'hidden'});
    const text=await page.locator('.workflow-page').innerText();
    otherTerminal.push({state,failRead,visible:text.includes('Other B')&&text.includes('other-b')&&text.includes(state==='cancelled'?'Отменён':'Завершён'),warning:text.includes('Synthetic other list unavailable'),selected:await aRow.getAttribute('aria-pressed')==='true'&&(await inspector.innerText())===before,writes,dialogs:dialogs.length===1&&dialogs[0].includes('Other B')});
    await page.getByRole('button',{name:/История запусков/}).click();const history=page.getByRole('region',{name:'История запусков',exact:true});assert.ok((await history.locator('.workflow-run-row').filter({hasText:'Other B'}).innerText()).includes(state==='cancelled'?'Отменён':'Завершён'));
