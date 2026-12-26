@@ -355,3 +355,34 @@ impl ReleaseGate {
     }
 }
 
+
+#[test]
+fn exact_browser_session_rows_declare_attachment_delivery_without_opening_a_page() {
+    let home = tempfile::tempdir().unwrap();
+    let browser = Arc::new(ActivityBrowser {
+        calls: Mutex::new(vec![]), activities: Mutex::new(Default::default()),
+        available: false, matched: false, parallel_calls: false,
+        hint_tab: 1, next_tab: std::sync::atomic::AtomicU64::new(1),
+        anchor_activity_error: false, release_gate: None,
+    });
+    let config = activity_config(home.path(), browser.clone());
+    let dot = format!("dot_{}_{}", "0".repeat(64), "a".repeat(32));
+    let task = format!("dottask_{}", "b".repeat(32));
+    let placed = format!("{dot}#{}~TaskTopic_{}", "c".repeat(32), "b".repeat(32));
+    assert!(crate::adapters::chatgpt::dots::is_session(&dot));
+    assert!(crate::adapters::chatgpt::dot_tasks::is_session(&task));
+    assert!(crate::adapters::chatgpt::dot_tasks::placed(&placed).is_some());
+    let declaration = |remote: &str| {
+        let id = config.provider.public_route(remote);
+        // Exercise the actual native route classifier, not a harness-global capability.
+        let SessionId::Remote(parsed) = config.provider.parse_id(&id).unwrap() else { panic!("expected existing remote") };
+        session(&config, &id, "fixture", BrowserActivity::Unknown, Some(parsed))["meta"]["attachmentDelivery"].clone()
+    };
+    let caps = |allowed| json!({"imageInput":allowed,"fileInput":allowed,"maxFiles":16,"maxTotalBytes":2*1024*1024});
+    assert_eq!(declaration(TEST_REMOTE), caps(true));
+    assert_eq!(declaration(&dot), caps(false));
+    assert_eq!(declaration(&task), caps(false));
+    // A placed topic is not a normal native route. Its row uses the exact registered task id.
+    assert_eq!(session(&config, &config.provider.public_route(&task), "fixture", BrowserActivity::Unknown, Some(&placed))["meta"]["attachmentDelivery"], caps(false));
+    assert!(browser.calls.lock().unwrap().is_empty(), "metadata must not open a page");
+}
