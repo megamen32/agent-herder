@@ -1,5 +1,59 @@
 use super::*;
 
+#[test]
+fn unavailable_native_list_keeps_only_authorized_registry_rows_and_typed_reason() {
+    let mut f = Fixture::new();
+    f.policy.harness = "chatgpt".into();
+    f.own();
+    f.create("bob", "foreign", &f.policy.instance, "native-foreign");
+    let request = |project: Option<&str>, scope: Option<&str>, parent: Option<&str>| {
+        catalog::Request::Sessions(catalog::Sessions::List {
+            project_ref: project.map(str::to_owned), node_ref: None, instance_ref: None,
+            cursor: None, scope: scope.map(str::to_owned), archived: None,
+            parent: parent.map(str::to_owned), limit: None, status: None, panel_snapshot: false,
+        })
+    };
+    let read = |request, failure| {
+        let calls = Cell::new(0);
+        let result = handle(&identity("alice"), None, &request, &f.policy,
+            &f.policy.instance, &f.root, &|method, _| {
+                assert_eq!(method, "listSessions");
+                calls.set(calls.get() + 1);
+                Err::<Value, ReadFailure>(failure)
+            }).unwrap();
+        assert_eq!(calls.get(), 1);
+        result
+    };
+    let result = read(request(None, None, None), ReadFailure::QueueTimeout);
+    assert_ne!(result.is_error, Some(true), "known authorized rows should survive a native timeout");
+    let page = payload(result);
+    let rows = page["sessions"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["session_ref"], "owned");
+    assert_eq!(rows[0]["status"], "unknown");
+    assert_eq!(rows[0]["source"], "registered");
+    assert_eq!(page["complete"], false);
+    assert_eq!(page["native_coverage_complete"], false);
+    assert_eq!(page["native_list_error"]["stage"], "queue");
+    assert_eq!(page["native_list_error"]["error"], "timeout");
+    assert_eq!(page["native_list_error"]["retry_after_ms"], 250);
+    let notice = page["limitations"].to_string().to_lowercase();
+    assert!(notice.contains("native") && notice.contains("queue") && notice.contains("timeout"));
+    for filtered in [request(Some("/repo"), None, None), request(None, Some("tree"), None),
+        request(None, None, Some("parent"))] {
+        let result = read(filtered, ReadFailure::QueueTimeout);
+        assert_eq!(result.is_error, Some(true));
+        let error = payload(result);
+        assert_eq!(error["code"], "source_unavailable");
+        assert_eq!(error["stage"], "queue");
+        assert_eq!(error["error"], "timeout");
+        assert!(error.get("sessions").is_none());
+    }
+    let result = read(request(None, None, None), ReadFailure::Identity);
+    assert_eq!(result.is_error, Some(true));
+    assert_eq!(payload(result)["error"], "identity_mismatch");
+}
+
     #[test]
     fn sessions_list_parent_filter_selects_the_senders_children_only() {
         let f = Fixture::new();
