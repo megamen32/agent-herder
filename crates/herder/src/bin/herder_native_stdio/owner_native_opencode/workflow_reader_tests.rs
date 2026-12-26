@@ -1,4 +1,75 @@
 use super::*;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ask_waits_for_opencode_background_result_without_sending_a_correction() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let stage = Arc::new(AtomicUsize::new(0));
+    let state = stage.clone();
+    let writes = Arc::new(AtomicUsize::new(0));
+    let sent = writes.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut lines = BufReader::new(&mut socket).lines();
+            let request = lines.next_line().await.unwrap().unwrap();
+            while lines.next_line().await.unwrap().is_some_and(|s| !s.is_empty()) {}
+            if !request.starts_with("GET ") {
+                sent.fetch_add(1, SeqCst);
+            }
+            let step = state.load(SeqCst);
+            let mut status = "200 OK";
+            let body = match request.split_whitespace().nth(1).unwrap() {
+                "/openapi.json" => json!({"openapi":"3.1.0","paths":{"/api/session":{"get":{},"post":{}},"/api/event":{"get":{}}}}),
+                "/api/experimental/job?sessionID=ses_fixture" if step == 1 => json!({"data":[]}),
+                "/api/experimental/job?sessionID=ses_fixture" if step != 4 => {
+                    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+                    let started = if step == 3 { now - 61 * 60_000 } else { now };
+                    json!({"data":[{"kind":"shell","id":"sh_test","sessionID":"ses_fixture","status":"running",
+                        "time":{"started":started},"shellID":"sh_test","command":"bash wait.sh","persistent":step == 2}]})
+                }
+                path if path.starts_with("/api/session/ses_fixture/message") => {
+                    let answer = |id: &str, time: u64, text: &str| json!({"id":id,"type":"assistant",
+                        "time":{"created":time,"completed":time+1},"finish":"stop","content":[{"type":"text","text":text}]});
+                    let mut rows = vec![answer("msg_plain", 2, "Waiting"),
+                        json!({"id":"msg_user","type":"user","text":"Work","time":{"created":1}})];
+                    if step == 1 {
+                        rows.insert(0, json!({"id":"msg_result","type":"synthetic","text":"<background-result />","time":{"created":4}}));
+                        rows.insert(0, answer("msg_final", 5, r#"{"ok":true}"#));
+                    }
+                    json!({"data":rows})
+                }
+                _ => { status = "404 Not Found"; json!({}) }
+            }.to_string();
+            let response = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+            let _ = socket.write_all(response.as_bytes()).await;
+        }
+    });
+    let instance = InstanceRef { node: NodeRef("server-88".into()), instance_id: "opencode-88".into() };
+    let profile = herder::config::Profile { runtime_cwd: "/".into(), worktree_root: "/".into(), endpoint: Some(endpoint), secret_ref: None };
+    let connection = OpenCodeConnection::open_read_only(instance, &profile, None).await.unwrap();
+    let reader = NativeReader {
+        recovery: OpenCodeSessionControl::new(connection.clone()),
+        reader: OpenCodeSessionReader::new(connection),
+        index_owner: None,
+    };
+    let observe = |step| {
+        stage.store(step, SeqCst);
+        WorkflowCompletionReader::observe(&reader, "ses_fixture", Some("msg_user"), None)
+    };
+    for step in [2, 3, 4] {
+        assert_eq!(observe(step).outcome.unwrap().unwrap().text, "Waiting");
+    }
+    let pending = observe(0);
+    assert!(!pending.terminal_turn, "a background job still owns the turn");
+    assert!(pending.last_assistant.is_none() && pending.outcome.unwrap().is_none());
+    assert_eq!(observe(1).outcome.unwrap().unwrap().text, r#"{"ok":true}"#);
+    assert_eq!(writes.load(SeqCst), 0);
+    server.abort();
+}
 use herder::{adapters::opencode::read::OpenCodeMessage, workflows::WorkflowReadError};
 
 fn message(
