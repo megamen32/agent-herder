@@ -346,7 +346,7 @@ export function WorkflowWorkspace({
       </section><WorkflowInspection definition={definition?.name === inspectedExecution?.workflowName ? definition : undefined} execution={inspectedExecution} onRetry={onRetryInspection} />
     </div>}
 
-    {section === "active" && Array.from(cancelFacts?.values() ?? []).map(fact => fact.kind === "accepted" && !ACTIVE_RUN.includes(fact.receipt.status) &&
+    {section === "active" && Array.from(cancelFacts?.values() ?? []).map(fact => fact.kind === "accepted" && fact.message && !ACTIVE_RUN.includes(fact.receipt.status) &&
       <p className="workflow-operation-error" key={fact.receipt.id} role={fact.message ? "alert" : "status"}>Запуск «{fact.receipt.workflowName}» ({fact.receipt.id}): {statusLabel[fact.receipt.status]}{fact.message && `. ${fact.message}`}</p>)}
     {section === "active" && <div className="workflow-runs-layout">
       <section className="workflow-run-list" aria-label="Активные запуски"><div className="workflow-section-heading"><div><span className="eyebrow">ACTIVE RUNS</span><h3>Активные запуски</h3></div><p>Сейчас выполняются или ждут внешнего события.</p></div>
