@@ -1,9 +1,7 @@
 import { sessionUrl } from "./session-list.js";
-
 export type WorkflowRunStatus = "queued" | "running" | "waiting" | "cancelling" | "completed" | "failed" | "cancelled" | "interrupted";
 export type WorkflowStepStatus = "pending" | "running" | "waiting" | "completed" | "failed" | "skipped" | "unknown";
 export type WorkflowStepKind = "trigger" | "phase" | "agent" | "branch" | "wait" | "retry" | "receipt" | "code";
-
 export interface WorkflowDefinitionSummary {
   name: string;
   revision: number;
@@ -94,7 +92,7 @@ export interface WorkflowOverview {
   executions: WorkflowExecution[];
   activeRuns: WorkflowExecution[];
 }
-
+export type WorkflowStartReceipt = { run_id: string; status: WorkflowRunStatus };
 export interface WorkflowClient {
   list(selectedRunId?: string): Promise<WorkflowOverview>;
   getDefinition(name: string): Promise<WorkflowDefinition>;
@@ -102,11 +100,10 @@ export interface WorkflowClient {
   updateDefinition(name: string, input: { source: string; expectedRevision: number }): Promise<WorkflowDefinition>;
   deleteDefinition(name: string, expectedRevision: number): Promise<void>;
   setAutomationEnabled(id: string, input: { enabled: boolean; expectedRevision: number }): Promise<WorkflowAutomation>;
-  run(name: string, args: unknown, requestKey?: string): Promise<WorkflowExecution>;
+  run(name: string, args: unknown, requestKey?: string, onAccepted?: (receipt: WorkflowStartReceipt) => void): Promise<WorkflowExecution>;
 }
 
 type ApiFailure = { error?: string; message?: string };
-
 type RuntimeDefinition = { name: string; source: string; revision: number; updated_at_ms: number };
 type RuntimeAutomation = { automation_ref: string; workflow: string; enabled: boolean; revision: number; trigger: { cron?: string | null; webhook?: unknown; kind?: string; label?: string; resource?: WorkflowResourceTriggerState }; updated_at_ms: number; next_fire_at_ms?: number | null; diagnostic?: string | null };
 type RuntimeRun = { id: string; state: WorkflowRunStatus; created_at_ms: number; updated_at_ms: number; metadata?: { workflow?: string } | null; error?: string | null };
@@ -225,12 +222,15 @@ export function createWorkflowClient(fetchImpl: typeof fetch = fetch): WorkflowC
       `/api/workflow-automations/${encodeURIComponent(id)}`,
       { method: "PATCH", body: JSON.stringify({ enabled: input.enabled, revision: input.expectedRevision }) },
     )).automation),
-    run: async (name, args, requestKey) => {
-      const started = await request<{ run_id: string; status: WorkflowRunStatus }>(`${definitionPath(name)}/runs`, {
+    run: async (name, args, requestKey, onAccepted) => {
+      const started = await request<WorkflowStartReceipt>(`${definitionPath(name)}/runs`, {
       method: "POST",
       body: JSON.stringify({ args, requestKey }),
       });
+      if (typeof started?.run_id !== "string" || !started.run_id.trim() || [".", ".."].includes(started.run_id) || !["queued", "running", "waiting", "cancelling", "completed", "failed", "cancelled", "interrupted"].includes(started.status)) throw new Error("Не удалось подтвердить квитанцию запуска");
+      onAccepted?.({ run_id: started.run_id, status: started.status });
       const current = await request<{ run: RuntimeRun }>(`/api/workflow-runs/${encodeURIComponent(started.run_id)}`);
+      if (current.run.id !== started.run_id || current.run.metadata?.workflow && current.run.metadata.workflow !== name) throw new Error("Получены сведения о другом запуске");
       return runView(current.run);
     },
   };

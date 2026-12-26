@@ -22,6 +22,7 @@ PERMISSION_FILES = (
     "tests/native/web_ui_unfinished_empty.mjs", "tests/web-ui-unfinished.test.ts",
     "src/web-ui/composer-delivery.ts", "src/web-ui/composer-queue.tsx", "tests/native/web_ui_outbox_poll.mjs",
     "src/web-ui/rag-search-view.tsx", "tests/native/web_ui_rag_search.mjs",
+    "src/web-ui/workflow-api.ts", "src/web-ui/workflow-screen.tsx", "tests/native/web_ui_workflow_run_receipt.mjs", "tests/workflow-web-ui.test.tsx",
     "src/web-ui/scheduled-tasks.tsx", "src/web-ui/quota-panel.tsx",
     "tests/native/web_ui_jobs_statistics.mjs",
     "src/web-ui/session-sidebar.tsx", "tests/native/web_ui_session_pagination.mjs",

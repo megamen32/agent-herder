@@ -120,6 +120,7 @@ jobs:
           export HERDER_FIXTURE_CHROMIUM="$(node --input-type=module -e 'const {chromium}=await import(process.env.PLAYWRIGHT_MODULE); console.log(chromium.executablePath())')"
           mkdir -p "$RUNNER_TEMP/browser-fixture"
           node tests/native/web_ui_permission_reply.mjs | tee "$RUNNER_TEMP/browser-fixture/permission-panel.log"
+          node tests/native/web_ui_workflow_run_receipt.mjs | tee "$RUNNER_TEMP/browser-fixture/workflow-run-receipt.log"
           node tests/native/web_ui_session_inspector.mjs | tee "$RUNNER_TEMP/browser-fixture/session-inspector.log"
           node tests/native/web_ui_outbox_poll.mjs | tee "$RUNNER_TEMP/browser-fixture/outbox-poll.log"
           node tests/native/web_ui_rag_search.mjs | tee "$RUNNER_TEMP/browser-fixture/rag-search.log"
