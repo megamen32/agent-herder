@@ -12,6 +12,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use crate::adapters::browser::{BrowserActivity, BrowserAttachment, BrowserSubmitError, Refusal};
 
+#[path = "dot_receipt.rs"]
+mod dot_receipt;
 const DOTS: &str = super::dots_page::PAGE;
 /// How long a clicked message may take to show up in the room before the send is unknown.
 const RECEIPT_WINDOW: Duration = Duration::from_secs(20);
@@ -327,17 +329,25 @@ impl ChatGptReader {
         }
         ends.push(("clicked", started.elapsed().as_millis()));
         let deadline = Instant::now() + RECEIPT_WINDOW;
+        let mut next_read = Instant::now();
         while Instant::now() < deadline {
             sleep(RECEIPT_POLL).await;
             if let Ok(rows) = self.dots_op("dotRows", room.args(json!({})), None).await
                 && let Some(id) = dots::receipt(before, &rows["rows"], text)
             {
                 if upload.is_some() {
-                    if rows["attachmentSlotEmpty"] != true { continue; }
-                    let file = gate(self).await.map_err(|_| Unknown)?;
-                    let persisted = tokio::time::timeout_at(deadline, self.dots_op("dotRead", room.args(json!({"history":true,"limit":20})), file)).await.map_err(|_| Unknown)?.map_err(|_| Unknown)?;
-                    let count = dots::persisted_attachment_count(&persisted, &room.tbo, &id).ok_or(Unknown)?;
-                    self.dot_warning = dots::attachment_warning(files.len(), count);
+                    if rows["attachmentSlotEmpty"] != true || Instant::now() < next_read { continue; }
+                    let count = tokio::time::timeout_at(deadline, async {
+                        let file = gate(self).await.ok()?;
+                        let persisted = self.dots_op("dotRead", room.args(json!({"history":true,"limit":20,"receiptRead":true})), file).await.ok()?;
+                        dots::persisted_attachment_count(&persisted, &room.tbo, &id)
+                    }).await.ok().flatten();
+                    next_read = Instant::now() + Duration::from_secs(2);
+                    match dot_receipt::step(count, Instant::now() < deadline) {
+                        dot_receipt::Step::Known(count) => self.dot_warning = dots::attachment_warning(files.len(), count),
+                        dot_receipt::Step::Retry => continue,
+                        dot_receipt::Step::Unknown => return Err(Unknown),
+                    }
                 }
                 ends.push(("receipt", started.elapsed().as_millis()));
                 return Ok(id);

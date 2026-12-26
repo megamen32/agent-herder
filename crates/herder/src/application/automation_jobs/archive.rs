@@ -101,6 +101,7 @@ fn open(store: &Path) -> io::Result<Option<File>> {
     }
 }
 
+#[cfg(test)]
 pub(super) fn read_all(store: &Path) -> io::Result<Vec<JobRecord>> {
     let mut jobs = Vec::new();
     if let Some(file) = open(store)? {
@@ -117,16 +118,57 @@ pub(super) struct Index {
     at: HashMap<String, Place>,
 }
 
+#[derive(Clone)]
 struct Place {
     offset: u64,
     length: usize,
     request_key: String,
+    created_at_ms: u64,
+    updated_at_ms: u64,
 }
 
 #[derive(serde::Deserialize)]
 struct Identity {
     id: String,
     request_key: String,
+    #[serde(default)]
+    created_at_ms: u64,
+    #[serde(default)]
+    updated_at_ms: u64,
+}
+
+/// Which time makes a job the newest.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Newest {
+    Created,
+    Updated,
+}
+
+impl Newest {
+    pub(super) fn of(self, created_at_ms: u64, updated_at_ms: u64) -> u64 {
+        match self {
+            Self::Created => created_at_ms,
+            Self::Updated => updated_at_ms,
+        }
+    }
+}
+
+/// The places of the archived jobs that are not in `live`, newest first; of two
+/// equally new ones, the one archived later.
+fn newest_places(at: &HashMap<String, Place>, by: Newest, live: &HashSet<&str>) -> Vec<Place> {
+    let mut places: Vec<_> = at.iter().filter(|(id, _)| !live.contains(id.as_str())).map(|(_, place)| place.clone()).collect();
+    places.sort_by_key(|place| std::cmp::Reverse((by.of(place.created_at_ms, place.updated_at_ms), place.offset)));
+    places
+}
+
+/// The first `limit` kept items, newest first, of a listing whose items are costly to read.
+fn first_kept<T>(mut read: impl Iterator<Item = io::Result<Option<T>>>, limit: usize) -> io::Result<Vec<T>> {
+    let mut kept = Vec::new();
+    while kept.len() < limit {
+        let Some(item) = read.next() else { break };
+        kept.extend(item?);
+    }
+    Ok(kept)
 }
 
 fn read_line(file: &mut File, place: &Place) -> io::Result<Vec<u8>> {
@@ -147,8 +189,8 @@ impl Index {
         if length > self.end {
             let at = &mut self.at;
             self.end = lines(file.try_clone()?, self.end, |offset, line| {
-                if let Ok(Identity { id, request_key }) = serde_json::from_slice(line) {
-                    at.insert(id, Place { offset, length: line.len(), request_key });
+                if let Ok(Identity { id, request_key, created_at_ms, updated_at_ms }) = serde_json::from_slice(line) {
+                    at.insert(id, Place { offset, length: line.len(), request_key, created_at_ms, updated_at_ms });
                 }
             })?;
         }
@@ -161,10 +203,10 @@ impl Index {
         serde_json::from_slice(&read_line(&mut file, place)?).map(Some).map_err(super::helpers::invalid_store)
     }
 
-    /// The archived jobs whose request key starts with `prefix`, in the order of the file.
-    pub(super) fn with_prefix(&mut self, store: &Path, prefix: &str) -> io::Result<Vec<JobRecord>> {
+    /// The archived jobs whose request key is `wanted`, in the order of the file.
+    pub(super) fn keyed(&mut self, store: &Path, wanted: impl Fn(&str) -> bool) -> io::Result<Vec<JobRecord>> {
         let Some(mut file) = self.refresh(store)? else { return Ok(Vec::new()) };
-        let mut places: Vec<_> = self.at.values().filter(|place| place.request_key.starts_with(prefix)).collect();
+        let mut places: Vec<_> = self.at.values().filter(|place| wanted(&place.request_key)).collect();
         places.sort_by_key(|place| place.offset);
         let mut jobs = Vec::new();
         for place in places {
@@ -172,6 +214,31 @@ impl Index {
             jobs.extend(serde_json::from_slice::<JobRecord>(&read_line(&mut file, place)?));
         }
         Ok(jobs)
+    }
+
+    /// Where the archived jobs are, newest first, without those of `live`.
+    pub(super) fn newest(&mut self, store: &Path, by: Newest, live: &HashSet<&str>) -> io::Result<Option<Places>> {
+        let Some(file) = self.refresh(store)? else { return Ok(None) };
+        Ok(Some(Places { file, places: newest_places(&self.at, by, live) }))
+    }
+}
+
+/// Archived jobs to read one by one, so that a listing holds only what it returns.
+pub(super) struct Places {
+    file: File,
+    places: Vec<Place>,
+}
+
+impl Places {
+    pub(super) fn read(self, limit: usize, keep: impl Fn(&JobRecord) -> bool) -> io::Result<Vec<JobRecord>> {
+        let Self { mut file, places } = self;
+        first_kept(
+            places.iter().map(|place| {
+                let line = read_line(&mut file, place)?;
+                Ok(serde_json::from_slice::<JobRecord>(&line).ok().filter(|job| keep(job)))
+            }),
+            limit,
+        )
     }
 }
 
@@ -202,6 +269,39 @@ mod tests {
         ] {
             assert_eq!(cold(&job("a", state.clone(), updated), now, archivable), expected, "{state:?} {updated}");
         }
+    }
+
+    #[test]
+    fn archived_places_go_newest_first_without_live_jobs() {
+        // (id, offset, created, updated)
+        let at: HashMap<_, _> = [("a", 0, 3, 5), ("b", 10, 1, 9), ("c", 20, 3, 5), ("d", 30, 2, 7)]
+            .into_iter()
+            .map(|(id, offset, created_at_ms, updated_at_ms)| {
+                (id.to_owned(), Place { offset, length: 1, request_key: id.into(), created_at_ms, updated_at_ms })
+            })
+            .collect();
+        for (by, live, expected) in [
+            (Newest::Created, vec![], vec![20, 0, 30, 10]),
+            (Newest::Updated, vec![], vec![10, 30, 20, 0]),
+            (Newest::Created, vec!["c", "x"], vec![0, 30, 10]),
+            (Newest::Updated, vec!["a", "b", "c", "d"], vec![]),
+        ] {
+            let places = newest_places(&at, by, &live.iter().copied().collect());
+            assert_eq!(places.iter().map(|place| place.offset).collect::<Vec<_>>(), expected, "{by:?} {live:?}");
+        }
+    }
+
+    #[test]
+    fn a_listing_reads_no_further_than_its_limit() {
+        let items = |read: &std::cell::Cell<usize>, limit| {
+            first_kept([Some(1), None, Some(3), Some(4)].into_iter().map(|item| { read.set(read.get() + 1); Ok(item) }), limit).unwrap()
+        };
+        for (limit, kept, reads) in [(0, vec![], 0), (1, vec![1], 1), (2, vec![1, 3], 3), (9, vec![1, 3, 4], 4)] {
+            let read = std::cell::Cell::new(0);
+            assert_eq!(items(&read, limit), kept);
+            assert_eq!(read.get(), reads, "limit {limit}");
+        }
+        assert!(first_kept([Err::<Option<u8>, _>(io::Error::other("disk"))].into_iter(), 1).is_err());
     }
 
     #[test]

@@ -49,6 +49,8 @@ async function chatGptDots(request, {get, fail, sameAccount, visible}) {
     if (request.before !== undefined && (typeof request.before !== 'string' ||
         request.before.length > 4096 || !/^[0-9a-f]{32}~.+$/.test(request.before))) fail('invalid');
     const query = request.before === undefined ? '?limit=20' : '?before=' + encodeURIComponent(request.before) + '&limit=20';
+    // A post-click receipt may be absent from the first saved page; only refresh this exact read.
+    if (request.receiptRead === true) window[Symbol.for('agent-herder.chatgpt.read-cache')]?.entries.delete(path + query);
     const page = await get(path + query);
     if (!await sameAccount()) fail('account');
     const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -200,10 +202,10 @@ async function chatGptDots(request, {get, fail, sameAccount, visible}) {
   const slots = () => Array.from(document.querySelectorAll('[data-composer-attachments]')).filter(wanted);
   const slot = () => slots().length === 1 ? slots()[0] : null;
   const chips = () => Array.from(slot()?.querySelectorAll('.group\\/composer-attachment') ?? []);
-  const chipName = chip => chip.querySelector('span.truncate')?.textContent;
+  const chipName = chip => chip.querySelector('span.truncate')?.textContent ?? chip.querySelector('img[alt]')?.getAttribute('alt');
   const sameNames = (a, b) => a.length === b.length && [...a].sort().every((name, i) => name === [...b].sort()[i]);
   const owner = () => memo.upload?.ticket === request.ticket ? memo.upload : null;
-  const ready = upload => !!upload && upload.state === 'captured' && slot() === upload.slot && !slot().querySelector('[data-loading-indicator]') && sameNames(chips().map(chipName), upload.names) && chips().every(chip => upload.seen.has(chip));
+  const ready = upload => !!upload && upload.state === 'captured' && slot() === upload.slot && !slot().querySelector('[data-loading-indicator],[role="progressbar"]') && sameNames(chips().map(chipName), upload.names) && chips().every(chip => upload.seen.has(chip));
   if (request.op === 'dotPicker') {
     const inputs = Array.from(document.querySelectorAll('input[type="file"]'));
     if (request.task || opened() || !slot() || slot().children.length || inputs.length !== 1 || inputs[0].disabled || !inputs[0].multiple || memo.upload) return null;

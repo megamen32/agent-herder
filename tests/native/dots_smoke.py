@@ -24,7 +24,7 @@ sys.path.insert(0, str(HERE))
 
 from ahap_opencode_stand import persist_evidence
 from bezbrowser_smoke import PLAYWRIGHT_KEYS, write_bezbrowser_config
-from browser_adapter_smoke import INSTANCE, NODE, JsonLines, check, exact, private_env
+from browser_adapter_smoke import INSTANCE, NODE, JsonLines, check, exact, private_env, input_files
 
 TASK_SESSION = "chatgpt::dottask_" + "13579bdf02468ace" * 2  # DOT_TOPIC in fixture_dots.mjs
 TASK_TEXT = "a word for the task"
@@ -161,6 +161,23 @@ def run(bins, output):
             exact(snapshot["dots"]["sentFiles"][-1], [{"name": "fixture.txt", "ready": True, "text": "hello"}],
                   "the file arrived once, after its upload completed")
             exact(snapshot["dots"]["savedAttachmentCounts"][-1], 1, "one persisted attachment")
+            record["phase"] = "persisted row absent on first receipt read"
+            previous_reads = len(snapshot["dots"]["historyReads"])
+            delayed = attachment_send("fixture.txt", "Dot fixture delayed history", "dot-smoke-delayed")
+            check(delayed.get("ok") is True and delayed.get("nativeInputMessageId"), f"delayed persisted row must be found: {delayed}")
+            snapshot = fixture.call("snapshot")
+            exact(snapshot["dots"]["delayedHistoryReads"], 1, "one history read omitted the exact stored row")
+            check(len(snapshot["dots"]["historyReads"]) >= previous_reads + 2, "receipt must perform another real history read")
+            exact(snapshot["dots"]["sends"].count("Dot fixture delayed history"), 1, "never repeat the click")
+            record["phase"] = "mixed text and image upload"
+            attachment = {"name":"fixture.txt","mime_type":"text/plain","data_base64":"aGVsbG8="}
+            mixed = rpc.call("sendMessage", {"id":session,"options":{"queue":True,"activeTurnOnly":False,
+                "message":"Dot fixture mixed","inputId":"dot-smoke-mixed","attachments":[attachment,input_files(0)[0]]}})
+            check(mixed.get("ok") is True and mixed.get("nativeInputMessageId"), f"mixed attachment delivery was not confirmed: {mixed}")
+            snapshot = fixture.call("snapshot")
+            exact([(f["name"], f["ready"]) for f in snapshot["dots"]["sentFiles"][-1]], [("fixture.txt",True),("inline.png",True)], "both chips are ready at the click")
+            exact(snapshot["dots"]["savedAttachmentCounts"][-1], 2, "both attachments persisted")
+            exact(snapshot["dots"]["sends"].count("Dot fixture mixed"), 1, "one click for the mixed batch")
             record["phase"] = "caption persisted but server did not retain file"
             partial = attachment_send("dropped.txt", "Dot fixture partial", "dot-smoke-partial")
             check(partial.get("ok") is True and partial.get("nativeInputMessageId") and partial.get("warning"),

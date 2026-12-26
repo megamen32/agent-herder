@@ -8,7 +8,7 @@
 use crate::{
     adapters::ahap_dispatch::manifest,
     domain::harness_caps::{leader_model, workflow_target},
-    application::automation_jobs::{JobRecord, JobRegistry, JobState},
+    application::automation_jobs::{JobRecord, JobRegistry, JobState, Newest, listed},
     auth::identity::ConnectionIdentity,
     mcp::{
         catalog,

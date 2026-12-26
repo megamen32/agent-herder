@@ -427,15 +427,16 @@ impl ChatGptReader {
         }
         // Every remaining operation is read-only, including after an
         // ambiguous acknowledgment. Never issue a second click.
-        self.confirm_submission(conversation_id, conversation_id, &ticket, text, &before).await
+        let deadline = Instant::now() + Duration::from_secs(receipt_step::WAIT_SECS);
+        self.confirm_submission(conversation_id, conversation_id, &ticket, text, &before, deadline).await
     }
 
     pub(crate) async fn confirm_submission(
         &mut self, conversation_id: Option<&str>, candidate: Option<&str>, ticket: &str,
-        text: &str, before: &[String],
+        text: &str, before: &[String], deadline: Instant,
     ) -> Result<(String, String), BrowserSubmitError> {
         use BrowserSubmitError::Unknown;
-        timeout(Duration::from_secs(receipt_step::WAIT_SECS), async {
+        timeout_at(deadline, async {
             let mut observed = candidate.map(str::to_owned);
             let mut feed = network_step::Feed::new(chrono::Utc::now().timestamp_millis().max(0) as u64);
             for attempt in 0..receipt_step::ATTEMPTS {

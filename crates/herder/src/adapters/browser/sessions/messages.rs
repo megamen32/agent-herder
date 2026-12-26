@@ -196,7 +196,7 @@ impl Sessions {
         id: &str,
         input: &str,
     ) -> Result<Value, RpcError> {
-        let deadline = poll_deadline();
+        let deadline = receipt_read_deadline(Instant::now());
         if let SessionId::Draft(key) = config.provider.parse_id(id)? {
             if self.drafts.get(&key).is_ok_and(|d| foreign_draft::receipt_input_matches(d.chatgpt_attempt.as_ref().map(|a| a.input.as_str()), input)) { self.recover_foreign_on_access(config, &key).await; }
         }
@@ -256,11 +256,8 @@ impl Sessions {
                     page.release().await;
                 }
                 if let Some(route) = remote.as_deref()
-                    && let Ok(Ok(rows)) = timeout_at(
-                        deadline,
-                        self.chatgpt_attempt_messages(config, route, id, &attempt, ticket),
-                    )
-                    .await
+                    // It ends by itself at the deadline, so a tab it attached is released, not dropped with its lease.
+                    && let Ok(rows) = self.chatgpt_attempt_messages(config, route, id, &attempt, ticket, deadline).await
                     && let Some(mut row) =
                         Self::exact_chatgpt_row(&rows, &attempt.text, &attempt.boundary)
                 {
@@ -321,21 +318,22 @@ impl Sessions {
         id: &str,
         attempt: &ChatGptAttempt,
         ticket: &str,
+        deadline: Instant,
     ) -> Result<Value, RpcError> {
         let target = attempt.target.as_str();
         if self.anchor.target() == target && self.anchor.on_route(config.provider, remote).await? {
-            return Self::confirmed_history(&mut self.anchor, remote, id, attempt, ticket).await;
+            return Self::confirmed_history(&mut self.anchor, remote, id, attempt, ticket, deadline).await;
         }
         if let Some((route, page)) = self.writer.as_mut()
             && route == remote
             && page.target() == target
             && page.on_route(config.provider, remote).await?
         {
-            return Self::confirmed_history(page, remote, id, attempt, ticket).await;
+            return Self::confirmed_history(page, remote, id, attempt, ticket, deadline).await;
         }
         let mut page = Page::attach(config, target).await?;
         let result = match page.on_route(config.provider, remote).await {
-            Ok(true) => Self::confirmed_history(&mut page, remote, id, attempt, ticket).await,
+            Ok(true) => Self::confirmed_history(&mut page, remote, id, attempt, ticket, deadline).await,
             Ok(false) => Err(RpcError::Identity),
             Err(error) => Err(error),
         };
@@ -344,10 +342,10 @@ impl Sessions {
     }
 
     pub(super) async fn confirmed_history(
-        page: &mut Page, remote: &str, session: &str, attempt: &ChatGptAttempt, ticket: &str,
+        page: &mut Page, remote: &str, session: &str, attempt: &ChatGptAttempt, ticket: &str, deadline: Instant,
     ) -> Result<Value, RpcError> {
         let Page::ChatGpt(reader) = page else { return Err(RpcError::Identity) };
-        let (_, message) = reader.confirm_submission(None, Some(remote), ticket, &attempt.text, &attempt.boundary)
+        let (_, message) = reader.confirm_submission(None, Some(remote), ticket, &attempt.text, &attempt.boundary, deadline)
             .await.map_err(|_| RpcError::Unavailable)?;
         let mut rows = page.messages(remote, session, 200).await?;
         rows.as_array_mut().ok_or(RpcError::Unavailable)?.retain(|row| row["id"] == message);

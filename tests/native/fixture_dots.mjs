@@ -51,15 +51,17 @@ function installDot(initial, draft, mountMs, ackMs, tbo, room, twin) {
   input.onchange = async () => {
     const files = [...input.files]; input.value = "";
     for (const file of files) {
-      const chip = document.createElement("span"), name = document.createElement("span"), loading = document.createElement("span"), remove = document.createElement("button");
-      chip.className = "group/composer-attachment"; name.className = "truncate"; name.textContent = file.name;
-      loading.setAttribute("data-loading-indicator", ""); loading.textContent = "Uploading";
+      const image = file.type.startsWith("image/");
+      const chip = document.createElement("span"), name = document.createElement(image ? "img" : "span"), loading = document.createElement("span"), remove = document.createElement("button");
+      chip.className = "group/composer-attachment";
+      if (image) { name.alt = file.name; loading.setAttribute("role", "progressbar"); loading.setAttribute("aria-label", "Uploading " + file.name); }
+      else { name.className = "truncate"; name.textContent = file.name; loading.setAttribute("data-loading-indicator", ""); loading.textContent = "Uploading"; }
       remove.setAttribute("aria-label", "Remove " + file.name);
       const entry = {file, chip, ready: false, text: null};
       remove.onclick = () => { pending = pending.filter(item => item !== entry); chip.remove(); if (!pending.length) uploads.remove(); };
       pending.push(entry); chip.append(name, loading, remove); row.append(chip); slot.append(uploads);
       entry.text = await file.text();
-      if (file.name !== "never-ready.txt") setTimeout(() => { entry.ready = true; loading.remove(); }, 750);
+      if (file.name !== "never-ready.txt") setTimeout(() => { entry.ready = true; loading.remove(); }, image ? 1200 : 750);
     }
   };
   // Like the live page, the composer mounts a while after the URL is already the Dot's.
@@ -176,7 +178,7 @@ export function createDots(enabled, getAccount) {
   const sends = [], taskSends = [], historyReads = [], sentFiles = [];
   const message = (n, speaker, text) => ({ id: DOT_ROOM + "~t" + String(n).padStart(4, "0"), at: Date.UTC(2026, 11, 24, 10, n) / 1000, speaker, text });
   let task = [message(1, "owner", "Please fix it"), message(2, "dot", "On it")];
-  let draft = "", editor = null;
+  let draft = "", editor = null, omitNext = null, delayedHistoryReads = 0;
   const doc = { id: DOT_TBO, is_primary: true, status: "active", messaging_room_id: DOT_ROOM, owner_account_user_id: DOT_OWNER };
   const rows = () => messages.map(m => ({ id: m.id, own: m.account_user_id === DOT_OWNER, text: m.content.text }));
   const page = () => `<!doctype html><html data-theme-account-id="${getAccount()}" data-theme-user-id="fixture-user">
@@ -194,7 +196,9 @@ export function createDots(enabled, getAccount) {
       const end = before === null ? messages.length : messages.findIndex(message => message.id === before);
       historyReads.push({ before, limit });
       if (!Number.isInteger(limit) || limit < 1 || limit > 20 || end < 0) return json({ error:"invalid history boundary" }, 400), true;
-      return json({ items:messages.slice(Math.max(0,end-limit),end),prev_cursor:null,next_cursor:null }), true;
+      let items = messages.slice(Math.max(0,end-limit),end);
+      if (before === null && omitNext) { items = items.filter(m => m.id !== omitNext); omitNext = null; delayedHistoryReads++; }
+      return json({ items,prev_cursor:null,next_cursor:null }), true;
     }
     if (method === "GET" && path === "/backend-api/tbo/" + DOT_TBO + "/activity/topics") return json({ data: [DOT_TWIN, DOT_TASK], next_cursor: null }), true;
     if (method === "GET" && path === "/backend-api/messaging/rooms/" + DOT_ROOM + "/activity/topics/" + DOT_TOPIC + "/messages") {
@@ -224,10 +228,11 @@ export function createDots(enabled, getAccount) {
       // The synthetic provider can store only the caption despite an apparently ready upload.
       const saved = files.filter(file => file.ready && file.name !== "dropped.txt" && file.name !== "retained.txt").map(file => ({name: file.name}));
       messages = said(messages, text, Date.now(), saved);
+      if (text === "Dot fixture delayed history") omitNext = messages.at(-2).id;
       return json(rows()), true;
     }
     return false;
   }
   // `draft`: what the composer holds when the Dot page next loads.
-  return { route, draft: text => (draft = text, true), snapshot: () => ({ sends: [...sends], sentFiles: [...sentFiles], savedAttachmentCounts: messages.filter(m => m.account_user_id === DOT_OWNER).map(m => m.content.attachments.length), taskSends: [...taskSends], messages: messages.length, historyReads: [...historyReads], editor }) };
+  return { route, draft: text => (draft = text, true), snapshot: () => ({ sends: [...sends], sentFiles: [...sentFiles], savedAttachmentCounts: messages.filter(m => m.account_user_id === DOT_OWNER).map(m => m.content.attachments.length), taskSends: [...taskSends], messages: messages.length, historyReads: [...historyReads], delayedHistoryReads, editor }) };
 }

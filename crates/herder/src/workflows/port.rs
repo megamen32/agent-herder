@@ -8,15 +8,9 @@ impl WorkflowApplication {
         state: Option<&str>,
         limit: Option<u64>,
     ) -> Result<Vec<Value>, &'static str> {
-        let mut runs: Vec<_> = self
-            .jobs
-            .list()
-            .map_err(|_| "workflow_store_unavailable")?
-            .into_iter()
-            .filter(|job| job.kind == "workflow")
-            .filter(|job| self.caller_owns_job(identity, job) && self.authorize_exec_job(job).is_ok())
-            .filter(|job| {
-                workflow.is_none_or(|name| {
+        let wanted = |job: &JobRecord| {
+            job.kind == "workflow"
+                && workflow.is_none_or(|name| {
                     job.metadata
                         .as_ref()
                         .and_then(|metadata| metadata["workflow"].as_str())
@@ -29,19 +23,20 @@ impl WorkflowApplication {
                             |saved| saved == name,
                         )
                 })
-            })
-            .filter(|job| {
-                state.is_none_or(|wanted| {
+                && state.is_none_or(|wanted| {
                     serde_json::to_value(&job.state)
                         .ok()
                         .and_then(|value| value.as_str().map(str::to_owned))
                         .as_deref()
                         == Some(wanted)
                 })
-            })
-            .collect();
-        runs.sort_by_key(|job| std::cmp::Reverse(job.updated_at_ms));
-        runs.truncate(limit.unwrap_or(100).min(500) as usize);
+                && self.caller_owns_job(identity, job)
+                && self.authorize_exec_job(job).is_ok()
+        };
+        let runs = self
+            .jobs
+            .newest(Newest::Updated, limit.unwrap_or(100).min(500) as usize, wanted)
+            .map_err(|_| "workflow_store_unavailable")?;
         Ok(runs.iter().map(run_view).collect())
     }
 }
