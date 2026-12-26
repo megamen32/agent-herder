@@ -1,5 +1,5 @@
 import {describe,it,expect} from 'vitest';
-import {attachmentControls,attachmentsBlocked,attachmentBudgetError,sameAttachmentOwner} from './composer-queue.js';
+import {attachmentControls,attachmentsBlocked,attachmentBudgetError,sameAttachmentOwner} from '../src/web-ui/composer-queue.js';
 const target={hostId:'h',harness:'same-harness',sessionId:'s'};
 const declared={target,instanceRef:'i',sessionRef:'r',maxBytes:2*1024*1024,maxFiles:16,available:true,imageInput:true,fileInput:false};
 describe('composer attachment delivery is selected-owner evidence',()=>{
