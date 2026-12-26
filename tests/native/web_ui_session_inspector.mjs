@@ -62,12 +62,22 @@ try {
     let releaseRead, seenRead;
     const delayed=new Promise(resolve=>{releaseRead=resolve});
     const readStarted=new Promise(resolve=>{seenRead=resolve});
-    const writes=[];
+    const writes=[], renames=[];
     await page.route('**/*',async route=>{
       const url=new URL(route.request().url()),method=route.request().method();
       if(url.origin!==origin)return route.abort();
       if(url.pathname==='/')return route.fulfill({contentType:'text/html',body:await fs.readFile(path.join(root,'index.html'))});
       if(url.pathname.startsWith('/assets/'))return route.fulfill({path:path.join(root,url.pathname)});
+      if(url.pathname.endsWith('/rename')){
+        assert.equal(url.pathname,'/api/sessions/chatgpt/'+encodeURIComponent(id)+'/rename');
+        const target={hostId,harness:'chatgpt',sessionId:id};
+        if(method==='GET'){
+          assert.equal(url.searchParams.get('hostId'),hostId);
+          return route.fulfill({json:{target,state:'available',title:'Label fixture'}});
+        }
+        const body=route.request().postDataJSON();renames.push(body);
+        return route.fulfill({json:{target,state:'confirmed',operationId:body.operationId,previousTitle:body.expectedPriorTitle,title:body.title}});
+      }
       if(url.pathname==='/api/sessions/label'){
         if(method==='GET'){
           assert.equal(url.searchParams.get('hostId'),hostId);assert.equal(url.searchParams.get('sessionId'),id);
@@ -95,6 +105,22 @@ try {
     await labels.getByRole('button',{name:'Сохранить',exact:true}).click();
     await labels.getByText(/Метка сохранена/).waitFor();
     assert.deepEqual(writes,[{sessionId:id,harness:'chatgpt',hostId,project:'typed draft'}]);
+    assert.equal(renames.length,0,'ordinary label Save must never rename');
+    const rename=page.getByRole('region',{name:'Нативное имя сессии'});
+    await rename.waitFor({timeout:3000});
+    await rename.getByRole('button',{name:'Подготовить переименование'}).click();
+    await rename.getByText('Label fixture',{exact:true}).waitFor();
+    const proposed=rename.getByLabel('Новое нативное имя',{exact:true});
+    assert.match(await proposed.inputValue(),/typed draft/);
+    await proposed.fill('Explicit new title');
+    assert.equal(renames.length,0);
+    await rename.getByRole('button',{name:'Переименовать сессию',exact:true}).click();
+    await rename.getByText('Нативное имя подтверждено: «Explicit new title»').waitFor();
+    assert.equal(renames.length,1);
+    assert.equal(renames[0].hostId,hostId);
+    assert.equal(renames[0].expectedPriorTitle,'Label fixture');
+    assert.equal(renames[0].title,'Explicit new title');
+    assert.match(renames[0].operationId,/^[a-f0-9-]{36}$/);
     console.log('label fixture: verified host, deferred read retained typed project, one partial mock save');
   } catch(error){console.error((await page.locator("body").innerText()).slice(-1500));throw error;} finally {await page.close();}
 } finally { await browser.close(); }

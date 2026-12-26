@@ -17,6 +17,7 @@ fn native_lifecycle_checks_lineage_and_never_replays_unknown() {
         child["parentID"] = json!("ses_root");
         let mut forks = 0;
         let mut prompts = 0;
+        let mut rename_patches = 0;
         for socket in listener.incoming() {
             let mut socket = socket.unwrap();
             let mut reader = BufReader::new(&socket);
@@ -65,6 +66,7 @@ fn native_lifecycle_checks_lineage_and_never_replays_unknown() {
                     child.clone()
                 }
                 ["PATCH", "/api/session/ses_root"] => {
+                    if body().get("title").is_some(){rename_patches+=1;}
                     row.as_object_mut().unwrap().extend(body().as_object().unwrap().clone());
                     write!(socket, "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n").unwrap();
                     continue;
@@ -96,7 +98,7 @@ fn native_lifecycle_checks_lineage_and_never_replays_unknown() {
             )
             .unwrap();
         }
-        (forks, prompts)
+        (forks, prompts, rename_patches)
     });
     let mut process = Command::new(env!("CARGO_BIN_EXE_herder_ahap_opencode"))
         .env("OPENCODE_URL", format!("http://{addr}"))
@@ -120,13 +122,20 @@ fn native_lifecycle_checks_lineage_and_never_replays_unknown() {
         assert!(v.get("error").is_none(), "{v}");
         v["result"].clone()
     };
-    call("initialize", json!({"ahapVersion":"0.1","harness":"opencode"}));
+    let caps=call("initialize", json!({"ahapVersion":"0.1","harness":"opencode"}));
     call("init", json!({}));
     let root = json!({"id":"ses_root"});
     assert_eq!(
         call("renameSession", json!({"id":"ses_root","options":{"title":"new"}}))["previousTitle"],
         "old"
     );
+    let stale=call("renameSession",json!({"id":"ses_root","options":{"title":"never-write","expectedPriorTitle":"old"}}));
+    assert_eq!(stale["state"],"not_attempted");
+    let guarded=call("renameSession",json!({"id":"ses_root","options":{"title":"guarded","expectedPriorTitle":"new"}}));
+    assert_eq!(guarded["ok"],true);
+    assert_eq!(guarded["previousTitle"],"new");
+    assert_eq!(guarded["title"],"guarded");
+    assert_eq!(caps["capabilities"]["renameSessionExpectedTitleV1"],true);
     assert_eq!(
         call("setPermissions", json!({"id":"ses_root","options":{"mode":"plan"}}))["ok"],
         true
@@ -154,7 +163,7 @@ fn native_lifecycle_checks_lineage_and_never_replays_unknown() {
     drop(input);
     assert!(process.wait().unwrap().success());
     drop(TcpStream::connect(addr).unwrap());
-    assert_eq!(server.join().unwrap(), (2, 1));
+    assert_eq!(server.join().unwrap(), (2, 1, 2));
 }
 
 #[test]
