@@ -20,14 +20,16 @@ for line in sys.stdin:
   value={'harness':harness,'capabilities':{'methods':['init','getSession','listSessions','getSessionMessages','sendMessage','createSession'],'deliveryModes':['queue']}}
   if profile in ('uploads','direct-only'): value['capabilities']['nativeProtocol']='direct-cdp'
   if profile in ('uploads','flag-only'): value['capabilities']['browserFeatures']={'attachments':True}
+  if profile=='model-switch': value['capabilities']['browserFeatures']={'modelSwitch':True}
  elif method=='init': value=None
  elif method=='getSession': value=session(p['id'])
  elif method=='listSessions': value=[session('existing-native')]
  elif method=='getSessionMessages': value=messages(p['id'])
  elif method=='sendMessage':
-  assert p['id']=='existing-native' or (profile=='uploads' and p['id']=='created-native')
+  assert p['id']=='existing-native' or (profile in ('uploads','model-switch') and p['id']=='created-native')
   assert p['options']['queue'] is True and p['options']['activeTurnOnly'] is False
   assert p['options']['inputId']
+  row['model']=p['options'].get('model')
   mid=profile+'-message-'+str(len(messages(p['id'])))
   row['message']={'id':mid,'role':'user','text':p['options']['message']}
   if 'attachments' in p['options']:
@@ -36,7 +38,8 @@ for line in sys.stdin:
   value={'ok':True,'admitted':True,'nativeInputMessageId':mid,
          'inputId':p['options']['inputId'],'sessionId':p['id'],'harness':harness}
  elif method=='createSession':
-  assert profile in ('uploads','tab-limit') and 'attachments' not in p['options']
+  row['model']=p['options'].get('model')
+  assert profile in ('uploads','tab-limit','model-switch') and 'attachments' not in p['options']
   if profile=='tab-limit':
    # Live 20.12: a full ChatGPT profile waits for a tab, then asks the owner.
    time.sleep(50)

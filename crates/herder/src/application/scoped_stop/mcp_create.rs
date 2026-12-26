@@ -10,7 +10,7 @@ mod port;
 #[cfg(test)]
 mod model_id_tests;
 #[cfg(test)]
-use helpers::{first_message_settings, valid_owner_model};
+use helpers::{first_message_settings, model_accepted, valid_owner_model};
 
 pub struct ScopedCreateApplication<C, I, G, R, D, P> {
     authority: Arc<ScopedAuthority>,
