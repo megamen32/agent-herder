@@ -411,7 +411,7 @@ fn observe_turn(
         return apply(chat, Event::Tick { at });
     }
     let start = &chat.active.as_ref().unwrap().start;
-    let source = if let Some(user) = run.expected_user.as_deref() {
+    let (source, own) = if let Some(user) = run.expected_user.as_deref() {
         let Some(i) = messages.iter().position(|m| m.id == user) else {
             return vec![];
         };
@@ -427,7 +427,7 @@ fn observe_turn(
                 run.state.last_progress_at = at;
             }
         }
-        &messages[..end]
+        (&messages[..end], end)
     } else {
         if status == Status::Running {
             return vec![];
@@ -450,7 +450,7 @@ fn observe_turn(
                 },
             );
         };
-        std::slice::from_ref(answer)
+        (std::slice::from_ref(answer), 0)
     };
     let turn = classify_turn(
         source,
@@ -461,7 +461,7 @@ fn observe_turn(
         Duration::from_secs(1800),
     );
     match turn {
-        Turn::Waiting => super::broken_turn::go_on(chat, messages, at),
+        Turn::Waiting => super::broken_turn::go_on(chat, &messages[..own], at),
         Turn::Failed(_) => fail(chat),
         Turn::TimedOut => apply(chat, Event::TimedOut),
         Turn::Completed {

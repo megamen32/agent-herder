@@ -6,36 +6,38 @@ use super::{
 };
 use crate::adapters::chatgpt::{BROKE_OFF, autopilot_loop::Event};
 
-/// How long such a turn stays without new text before the chat is told to go on. A page loaded in the middle of a turn may
-/// draw its stop button late.
-const BROKEN_S: u64 = 600;
+/// How long the page stays idle before the chat is told to go on. It may look idle for a moment while it connects again.
+const BROKEN_S: u64 = 300;
 
-/// Pure: whether the last message is one of a turn nothing works on, unchanged for `idle_s`.
-fn broken(messages: &[NormalizedMessage], idle_s: u64) -> bool {
-    idle_s >= BROKEN_S && messages.last().is_some_and(|last| last.completion_status.as_deref() == Some(BROKE_OFF))
+/// Pure: since when the turn of `messages` is without anybody who works on it, given what the last look knew.
+fn idle_since(messages: &[NormalizedMessage], known: Option<u64>, at: u64) -> Option<u64> {
+    let idle = messages.last().is_some_and(|last| last.completion_status.as_deref() == Some(BROKE_OFF));
+    idle.then(|| known.unwrap_or(at))
 }
 
-/// The step of a run that waits for its turn: nothing, or the word to go on when the turn broke off.
+/// The step of a run that waits for its turn, the last one of `messages`: nothing, or the word to go on when it broke off.
 pub(super) fn go_on(chat: &mut ChatRecord, messages: &[NormalizedMessage], at: u64) -> Vec<Effect> {
-    let Some(run) = chat.runtime.run.as_ref() else { return vec![] };
-    let Some(input) = run.expected_user.clone().filter(|_| broken(messages, at.saturating_sub(run.state.last_progress_at))) else { return vec![] };
+    let Some(run) = chat.runtime.run.as_mut() else { return vec![] };
+    run.state.idle_since = idle_since(messages, run.state.idle_since, at);
+    let due = run.state.idle_since.is_some_and(|since| at.saturating_sub(since) >= BROKEN_S);
+    let Some(input) = run.expected_user.clone().filter(|_| due) else { return vec![] };
     apply(chat, Event::TurnBrokeOff { input, at })
 }
 
 #[test]
-fn table_only_a_turn_nothing_works_on_for_ten_minutes_broke_off() {
+fn table_the_wait_counts_from_the_first_idle_look_and_ends_with_the_turn() {
     use crate::adapters::chatgpt::Role;
     let row = |status: Option<&str>| NormalizedMessage {
         id: "a".into(), role: Role::Assistant, text: "t".into(), attachments: vec![], create_time: None, model: None, phase: None,
         completion_status: status.map(str::to_owned), end_turn: None,
     };
-    for (name, rows, idle, expected) in [
-        ("ten minutes", vec![row(Some(BROKE_OFF))], BROKEN_S, true),
-        ("a moment ago", vec![row(Some(BROKE_OFF))], BROKEN_S - 1, false),
-        ("the page works on it", vec![row(None)], BROKEN_S, false),
-        ("an older one", vec![row(Some(BROKE_OFF)), row(Some("finished_successfully"))], BROKEN_S, false),
-        ("no messages", vec![], BROKEN_S, false),
+    for (name, rows, known, expected) in [
+        ("the first idle look", vec![row(Some(BROKE_OFF))], None, Some(900)),
+        ("still idle", vec![row(Some(BROKE_OFF))], Some(500), Some(500)),
+        ("the page works again", vec![row(None)], Some(500), None),
+        ("an older turn", vec![row(Some(BROKE_OFF)), row(Some("finished_successfully"))], Some(500), None),
+        ("no messages", vec![], Some(500), None),
     ] {
-        assert_eq!(broken(&rows, idle), expected, "{name}");
+        assert_eq!(idle_since(&rows, known, 900), expected, "{name}");
     }
 }

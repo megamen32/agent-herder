@@ -73,6 +73,9 @@ pub struct State {
     /// Turns in a row that ended without a final answer.
     #[serde(default)]
     pub broken_turns: usize,
+    /// Since when the page has not worked on the open turn.
+    #[serde(default)]
+    pub idle_since: Option<u64>,
     /// Waits for a tool in a row.
     #[serde(default)]
     pub outage_waits: usize,
@@ -87,7 +90,7 @@ pub struct State {
 impl State {
     pub fn new(run_key: String, at: u64) -> Self {
         Self { run_key, phase: Phase::Waiting, corrections: Vec::new(), results: Vec::new(),
-            correction_count: 0, repeats: 0, series_from: 0, returned_claims: 0, owner_stop_refused: false, outage_waits: 0, broken_turns: 0, resume: None, last_progress_at: at, pause_started_at: None, pause_deadline: None }
+            correction_count: 0, repeats: 0, series_from: 0, returned_claims: 0, owner_stop_refused: false, outage_waits: 0, broken_turns: 0, idle_since: None, resume: None, last_progress_at: at, pause_started_at: None, pause_deadline: None }
     }
 }
 
@@ -270,6 +273,7 @@ pub fn advance(mut state: State, event: Event) -> (State, Action) {
         }
         Event::TurnBrokeOff { input, at } if matches!(state.phase, Phase::Waiting) => {
             state.broken_turns += 1;
+            state.idle_since = None;
             state.last_progress_at = at;
             if state.broken_turns > MAX_BROKEN_TURNS {
                 return pause(state, format!("ответ обрывается {} раза подряд; напишите в сессию, что делать дальше", MAX_BROKEN_TURNS + 1), at);
