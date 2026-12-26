@@ -214,6 +214,8 @@ impl ChatGptReader {
         if self.cdp.href().await.ok().as_ref().and_then(Value::as_str) != Some(page.as_str()) {
             return Err(BeforeSend);
         }
+        let started = Instant::now();
+        let mut ends = Vec::new();
         // An opened task takes what is typed: it is the one meant, or it is closed before a send into the room.
         let ready = match topic {
             Some(_) => self.dot_tasks(&tbo, topic, true).await.is_ok_and(|answer| dot_tasks::transcript(&answer).is_some()),
@@ -222,7 +224,11 @@ impl ChatGptReader {
         if !ready {
             return Err(BeforeSend);
         }
-        let outcome = self.submit_opened_dot(&Room { tbo: tbo.clone(), task: topic.is_some() }, text).await;
+        ends.push(("task", started.elapsed().as_millis()));
+        let outcome = self.submit_opened_dot(&Room { tbo: tbo.clone(), task: topic.is_some() }, text, started, &mut ends).await;
+        ends.push(("end", started.elapsed().as_millis()));
+        let word = match &outcome { Ok(_) => "confirmed", Err(BrowserSubmitError::Unknown) => "unknown", Err(_) => "not_sent" };
+        super::diag::emit(&super::diag::dot_steps(&ends, word));
         if topic.is_some() && !self.close_dot_task(&tbo).await {
             crate::qlog!("warning: chatgpt Dot task was left open after a send");
         }
@@ -233,9 +239,10 @@ impl ChatGptReader {
         self.dots_op("dotTaskClose", json!({"tbo": tbo}), None).await.is_ok_and(|answer| answer["closed"] == true)
     }
 
-    async fn submit_opened_dot(&mut self, room: &Room, text: &str) -> Result<String, BrowserSubmitError> {
+    async fn submit_opened_dot(&mut self, room: &Room, text: &str, started: Instant, ends: &mut Vec<(&'static str, u128)>) -> Result<String, BrowserSubmitError> {
         use BrowserSubmitError::{BeforeSend, Refused};
         let before = self.mounted_composer(room).await.map_err(|_| BeforeSend)?;
+        ends.push(("composer", started.elapsed().as_millis()));
         let draft = match dots::composer_plan(&before) {
             dots::ComposerPlan::Ready => None,
             dots::ComposerPlan::Unavailable => return Err(Refused(Refusal::Editor)),
@@ -249,7 +256,7 @@ impl ChatGptReader {
                 Some(draft)
             }
         };
-        let outcome = self.type_and_send_dot(room, text, &before["rows"]).await;
+        let outcome = self.type_and_send_dot(room, text, &before["rows"], started, ends).await;
         if let Some(draft) = draft
             && !self.restore_dot_draft(room, &draft).await
         {
@@ -280,10 +287,11 @@ impl ChatGptReader {
         self.cdp.site("fill", args, || fill).await.map(|_| ()).map_err(ChatGptReadError::Cdp)
     }
 
-    async fn type_and_send_dot(&mut self, room: &Room, text: &str, before: &Value) -> Result<String, BrowserSubmitError> {
+    async fn type_and_send_dot(&mut self, room: &Room, text: &str, before: &Value, started: Instant, ends: &mut Vec<(&'static str, u128)>) -> Result<String, BrowserSubmitError> {
         use BrowserSubmitError::{BeforeSend, Refused, Unknown};
         let ticket = format!("dot-{}", before.as_array().map_or(0, Vec::len));
         self.type_dot(room, text, &ticket).await.map_err(|_| BeforeSend)?;
+        ends.push(("typed", started.elapsed().as_millis()));
         let click = self.dots_op("dotClick", room.args(json!({"text": text})), None).await.map_err(|error| match error {
             ChatGptReadError::ComposerPreflight(reason) => Refused(reason),
             _ => Unknown,
@@ -292,12 +300,14 @@ impl ChatGptReader {
             crate::qlog!("warning: chatgpt Dot send not clicked: {}", click["reason"]);
             return Err(BeforeSend);
         }
+        ends.push(("clicked", started.elapsed().as_millis()));
         let deadline = Instant::now() + RECEIPT_WINDOW;
         while Instant::now() < deadline {
             sleep(RECEIPT_POLL).await;
             if let Ok(rows) = self.dots_op("dotRows", room.args(json!({})), None).await
                 && let Some(id) = dots::receipt(before, &rows["rows"], text)
             {
+                ends.push(("receipt", started.elapsed().as_millis()));
                 return Ok(id);
             }
         }

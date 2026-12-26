@@ -56,6 +56,17 @@ fn kind(value: &serde_json::Value, key: &str) -> &'static str {
     }
 }
 
+/// Where the time of a send into a Dot went: how long each step took, from the moments it ended at (ms since the start).
+pub(super) fn dot_steps(ends: &[(&str, u128)], outcome: &str) -> String {
+    let mut from = 0;
+    let steps = ends.iter().map(|(step, end)| {
+        let took = end.saturating_sub(from);
+        from = *end;
+        format!(" {step}={took}")
+    });
+    format!("chatgpt Dot send steps ms:{} outcome={outcome}", steps.collect::<String>())
+}
+
 /// The shape (never the ids) of one first-send receipt read, for the steps that did not end the wait.
 pub(super) fn receipt(attempt: u64, read: Option<&serde_json::Value>) -> String {
     match read {
@@ -108,6 +119,8 @@ fn only_codes_and_short_messages_reach_the_journal() {
     ] {
         assert_eq!(receipt(attempt, read.as_ref()), expected);
     }
+    assert_eq!(dot_steps(&[("task", 90), ("composer", 2_090), ("typed", 2_500)], "unknown"), "chatgpt Dot send steps ms: task=90 composer=2000 typed=410 outcome=unknown");
+    assert_eq!(dot_steps(&[], "not_sent"), "chatgpt Dot send steps ms: outcome=not_sent");
     let long = "x".repeat(500);
     assert!(cdp("click", &long).is_some_and(|line| line.len() < 220));
     assert_eq!(cdp("read", &long), None);
