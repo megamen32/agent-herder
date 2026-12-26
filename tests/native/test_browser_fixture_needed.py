@@ -52,6 +52,17 @@ class Needed(unittest.TestCase):
         self.assertIn("node tests/native/web_ui_session_inspector.mjs | tee", workflow)
         self.assertEqual(workflow.count("npm run build:core"),1)
 
+    def test_split_rag_and_jobs_fixtures_use_same_static_browser_lane(self):
+        for f in ("tests/native/web_ui_rag_search.mjs", "tests/native/web_ui_jobs_statistics.mjs",
+                  "src/web-ui/rag-search-view.tsx", "src/web-ui/scheduled-tasks.tsx", "src/web-ui/quota-panel.tsx"):
+            self.assertTrue(m.permission_needed([f], []), f)
+        for f in ("src/web-ui/rag-search-view.tsx", "src/web-ui/scheduled-tasks.tsx", "src/web-ui/quota-panel.tsx"):
+            self.assertFalse(m.needed([f], []), f)
+        workflow=(ROOT / ".github/workflows/fleet-session-browser.yml").read_text()
+        for fixture in ("web_ui_rag_search.mjs", "web_ui_jobs_statistics.mjs"):
+            self.assertEqual(workflow.count(f"node tests/native/{fixture} | tee"),1)
+        self.assertEqual(workflow.count("npm run build:core"),1)
+
     def test_permission_browser_does_not_trigger_unrelated_heavy_changes(self):
         for f in ("docs/overview.md", "src/web-ui/unrelated.tsx",
                   "tests/native/other_fixture.py", "crates/herder/src/other.rs",
