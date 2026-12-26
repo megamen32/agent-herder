@@ -86,7 +86,7 @@ test('pending attachments preserve an empty draft and block navigation, input an
   await file.setInputFiles({name: 'draft.txt', mimeType: 'text/plain', buffer: Buffer.from('draft')});
   assert.deepEqual(await call('open', {id: 'old'}).then(r => [r.error, r.blocker]), ['preflight', 'open_unclean']);
   assert.equal((await call('baseline')).error, 'preflight');
-  assert.equal((await call('fill')).value, false);
+  assert.equal((await call('fill')).value, 'refused:before');
   assert.equal(page.url(), origin + '/');
   assert.deepEqual(await page.evaluate(() => [
     inputs, clicks, document.querySelector('textarea').value, document.querySelector('input').files[0].name, account,
@@ -116,7 +116,7 @@ test('ambiguous send controls and a changed account preserve the draft', async t
   const duplicate = () => page.locator('form').evaluate(form => form.append(form.querySelector('button').cloneNode(true)));
   await duplicate();
   assert.equal((await call('baseline')).error, 'preflight');
-  assert.equal((await call('fill')).value, false);
+  assert.equal((await call('fill')).value, 'refused:before');
   assert.equal(await page.evaluate(() => inputs), 0);
   await page.locator('button').last().evaluate(button => button.remove());
   assert.deepEqual((await call('baseline')).value, ['old-user']);
@@ -506,7 +506,7 @@ test('a missing attachment picker refuses before inserting text into an existing
     attachments: [{name: 'note.txt', mime_type: 'text/plain', data_base64: 'aGVsbG8K'}]});
   await page.waitForFunction(() => typeof window.releasePickerWait === 'function');
   await page.evaluate(() => releasePickerWait());
-  assert.equal((await filling).value, false);
+  assert.equal((await filling).value, 'refused:hydrated');
   assert.deepEqual(await page.evaluate(() => [document.querySelector('textarea').value, inputs, clicks]),
     ['', 0, 0]);
 });
@@ -547,7 +547,7 @@ test('a draft typed during picker hydration is preserved without automated inser
     document.querySelector('input').disabled = false;
     releasePickerWait();
   });
-  assert.equal((await filling).value, false);
+  assert.equal((await filling).value, 'refused:picker');
   assert.deepEqual(await page.evaluate(() => [document.querySelector('textarea').value, inputs, clicks]),
     ['a person is typing', 1, 0]);
 });
@@ -730,7 +730,7 @@ test('bezbrowser rejects missing files, changed names and same-size changed byte
       await page.waitForFunction(() => uploads.length === 1);
       await page.evaluate(() => finishUpload());
     }
-    assert.equal((await call('fill', args)).value, false);
+    assert.equal((await call('fill', args)).value, 'refused:before');
     assert.equal((await call('click', args)).value, false);
     assert.equal(await page.evaluate(() => clicks), 0);
   }
@@ -757,7 +757,7 @@ test('bezbrowser upload without a provider preview never reaches Send', async t 
   await call('baseline', args);
   const selector = (await call('picker', {...args, attachments: [uploadMetadata]})).value;
   await page.locator(selector).setInputFiles(uploadFile);
-  assert.equal((await call('fill', args)).value, false);
+  assert.equal((await call('fill', args)).value, 'refused:no_send_button');
   assert.equal((await call('click', args)).value, false);
   assert.equal(await page.evaluate(() => clicks), 0);
 });
