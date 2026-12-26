@@ -6,6 +6,7 @@ import {
   SessionLabelNotice,
   sessionLabelSaveOutcome,
 } from "../src/web-ui/session-metadata.js";
+import { requestBrowserStop } from "../src/web-ui/browser-stop.js";
 
 const component = readFileSync(new URL("../src/web-ui/session-metadata.tsx", import.meta.url), "utf8");
 
@@ -94,4 +95,14 @@ it("proposes native title only from the saved label's nonempty fields", async()=
   expect(nativeLabelTitle({project:" Project ",goal:" Goal ",stage:" Stage "})).toBe("Project · Goal · Stage");
   expect(nativeLabelTitle({project:"",stage:"next"})).toBe("next");
   expect(nativeLabelTitle({})).toBe("");
+});
+
+it("a stop that was not sent does not claim the turn still runs", async () => {
+  const saved = new Map<string, string>();
+  const storage = { getItem: (k: string) => saved.get(k) ?? null, setItem: (k: string, v: string) => void saved.set(k, v), removeItem: (k: string) => void saved.delete(k) };
+  const owner = (async (_url: string, init: RequestInit) => Response.json(
+    { ok: false, sessionId: "s", inputId: JSON.parse(String(init.body)).inputId, held: true, nativeInterrupt: "not_sent" }, { status: 409 })) as typeof fetch;
+  await expect(requestBrowserStop({ hostId: "h", harness: "codex", id: "s" }, undefined, storage, owner))
+    .rejects.toThrow("Продолжение заблокировано. Прерывание не отправлено: возможно, ход уже завершился.");
+  expect(saved.size).toBe(0);
 });
