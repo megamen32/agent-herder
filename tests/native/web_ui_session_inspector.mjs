@@ -18,7 +18,7 @@ try {
     let newest=20,holdFull=false,fullReads=0,quickReads=0,heldReads=0;
     const writes=[];
     const held=new Promise(resolve=>{releaseHistory=resolve;}),entered=new Promise(resolve=>{enteredHistory=resolve;});
-    const messages=()=>Array.from({length:newest},(_,i)=>({id:'history-'+(i+1),role:'user',timestamp:new Date(2026,0,1,0,i).toISOString(),parts:[{type:'text',text:'Fixture history item '+(i+1)}]}));
+    const messages=()=>Array.from({length:newest},(_,i)=>({id:'history-'+(i+1),role:'user',timestamp:new Date(2026,0,1,0,i).toISOString(),parts:i===1?[{type:'file',name:'only.txt'}]:[{type:'text',text:'Fixture history item '+(i+1)},...(i===0?[{type:'file',name:'fixture.txt'},{type:'image',name:'fixture.png'}]:[])]}));
     await historyPage.addInitScript(()=>{
       const streams=new Set();
       window.EventSource=class {constructor(){streams.add(this);}close(){streams.delete(this);}};
@@ -58,6 +58,7 @@ try {
     const warning=historyPage.getByText('История загружена не полностью.',{exact:false});
     await historyPage.goto(origin+'/#/session/'+encodeURIComponent(harness+':'+id)+'?hostId='+encodeURIComponent(hostId));
     await message(1).waitFor();const initial=await cached(20);
+    for(const name of ['fixture.txt','fixture.png','only.txt']) { const label=historyPage.getByText('📎 '+name,{exact:true});await label.waitFor();assert.equal(await label.evaluate(node=>!!node.closest('a')),false); }
     const fullBeforeEvent=fullReads;newest=21;await historyPage.evaluate(()=>window.emitHistoryFixture());await message(21).waitFor();
     const tail=await cached(21),eventFullReads=fullReads-fullBeforeEvent;
     holdFull=true;

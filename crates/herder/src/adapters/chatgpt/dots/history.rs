@@ -144,17 +144,19 @@ fn checked_row(item: &Value, own: &str) -> Result<CheckedRow,HistoryError> {
     let time=chrono::DateTime::parse_from_rfc3339(raw_time).map_err(|_|HistoryError::MalformedPage)?;
     let identity=TimedIdentity {author:author.into(),raw_time:raw_time.into(),time};
     let content=item["content"].as_object().ok_or(HistoryError::MalformedPage)?;
-    let kind=match content.get("text") {
-        Some(Value::String(_)) => RowKind::Text {message:message_row(item,own).ok_or(HistoryError::MalformedPage)?,identity},
-        // Keep attachment-only identity, not attachment contents. It can
-        // overlap another attachment observation, never an older text row.
-        None | Some(Value::Null) => {
-            let files=content.get("attachments").and_then(Value::as_array)
-                .filter(|files| !files.is_empty() && files.iter().all(Value::is_object))
-                .ok_or(HistoryError::MalformedPage)?;
-            RowKind::Attachment {identity,count:files.len()}
+    let kind=if let Some(message)=message_row(item,own) {
+        RowKind::Text {message,identity}
+    } else {
+        match content.get("text") {
+            // Unreadable attachment-only rows retain identity and count, not contents.
+            None | Some(Value::Null) => {
+                let files=content.get("attachments").and_then(Value::as_array)
+                    .filter(|files| !files.is_empty() && files.iter().all(Value::is_object))
+                    .ok_or(HistoryError::MalformedPage)?;
+                RowKind::Attachment {identity,count:files.len()}
+            }
+            _ => return Err(HistoryError::MalformedPage),
         }
-        _ => return Err(HistoryError::MalformedPage),
     };
     Ok(CheckedRow {id,kind})
 }

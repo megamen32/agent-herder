@@ -69,6 +69,10 @@ function installDot(initial, draft, mountMs, ackMs, tbo, room, twin, locale) {
   setTimeout(() => document.body.append(editor, slot, input, send), mountMs);
   // Somebody's unsent draft, and every change of the composer reported to the fixture.
   editor.textContent = draft;
+  // Under load the page loses its focus between herder's focus call and its typing: the first text typed back is lost
+  // though the typing itself succeeds (1 of 32 runs, 27.12).
+  let lose = draft;
+  editor.addEventListener("beforeinput", event => { if (lose && event.data === lose) { lose = ""; event.preventDefault(); } });
   // One after another: two reports on the way at once could arrive in the wrong order.
   let reported = Promise.resolve();
   const report = () => { reported = reported.then(() => fetch("/__fixture/dots/editor", { method: "POST", body: JSON.stringify({ text: editor.innerText, attachmentCount: slot.querySelectorAll('.group\\/composer-attachment').length }) })); };
@@ -228,7 +232,11 @@ export function createDots(enabled, getAccount, locale = "en") {
       const { text, files } = await body();
       sends.push(text); sentFiles.push(files);
       // The synthetic provider can store only the caption despite an apparently ready upload.
-      const saved = files.filter(file => file.ready && file.name !== "dropped.txt" && file.name !== "retained.txt").map(file => ({name: file.name}));
+      const saved = files.filter(file => file.ready && file.name !== "dropped.txt" && file.name !== "retained.txt").map((file,index) => ({
+        attachment_id: `fixture-private-attachment-${index}`, type: "file", file_id: `fixture-private-id-${index}`,
+        file: {id:`fixture-private-id-${index}`,file_id:`fixture-private-id-${index}`,status:"ROOM_PUBLISHED",
+          permission_set:{fixture:"private"},download_url:"https://fixture.invalid/private-file",mime_type:file.name.endsWith(".png")?"image/png":"text/plain",image_metadata:null,name:file.name}
+      }));
       messages = said(messages, text, Date.now(), saved);
       if (text === "Dot fixture delayed history") omitNext = messages.at(-2).id;
       return json(rows()), true;

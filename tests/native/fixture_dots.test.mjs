@@ -61,6 +61,10 @@ test("Dot history uses the observed before query and preserves only validation e
   const document = {id: DOT_TBO, messaging_room_id: DOT_ROOM, owner_account_user_id: DOT_OWNER};
   const rows = [
     {id: DOT_ROOM+"~attachment", account_user_id: DOT_OWNER, created_at:"2026-12-20T10:00:00Z", content:{attachments:[{id:"private"}]}},
+    {id: DOT_ROOM+"~named", account_user_id: DOT_OWNER, created_at:"2026-12-20T10:00:01Z", content:{text:"caption",attachments:[
+      {attachment_id:"private-attachment",type:"file",file_id:"private-id",file:{id:"private-id",file_id:"private-id",status:"ROOM_PUBLISHED",permission_set:{secret:"private-permission"},download_url:"https://fixture.invalid/private-address",mime_type:"text/plain",image_metadata:null,name:"fixture.txt"}},
+      {type:"file",file:{name:5,mime_type:"image/png",download_url:"private-url"}}, null
+    ]}},
     {id: DOT_ROOM+"~deleted", account_user_id: DOT_OWNER, deleted_at:"2026-12-20T10:01:00Z", content:{text:"must not cross CDP"}},
   ];
   const calls = [];
@@ -75,11 +79,15 @@ test("Dot history uses the observed before query and preserves only validation e
   assert.deepEqual(calls, ["/backend-api/tbo/"+DOT_TBO, roomPath+"?limit=20"]);
   assert.deepEqual(first.tbo,document);
   assert.deepEqual(first.page.items[0].content,{attachments:[{}]});
-  assert.equal(first.page.items[1].content, undefined);
+  assert.deepEqual(first.page.items[1].content,{text:"caption",attachments:[{file:{name:"fixture.txt",mime_type:"text/plain"}},{file:{mime_type:"image/png"}},null]});
+  assert.equal(first.page.items[2].content, undefined);
+  assert.ok(!JSON.stringify(first).includes("private-"), "provider identifiers, URLs and permissions must not cross CDP");
   assert.equal(first.page.room_id,DOT_ROOM);
   const older = await operation({op:"dotRead",tbo:DOT_TBO,scope,history:true,limit:20,before:anchor},context);
   assert.equal(calls.at(-1),roomPath+"?before="+encodeURIComponent(anchor)+"&limit=20");
   assert.deepEqual(older.tbo,document);
+  const quick = await operation({op:"dotRead",tbo:DOT_TBO,scope,history:false},context);
+  assert.deepEqual(quick.page.items[1].content,first.page.items[1].content,"quick read retains the same bounded file metadata");
   await assert.rejects(operation({op:"dotRead",tbo:DOT_TBO,scope:"wrong-document",history:true,limit:20}, {
     ...context,get:async()=>({...document,id:"different"})}), /identity|invalid/);
 });
