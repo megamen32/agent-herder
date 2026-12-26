@@ -164,14 +164,22 @@ describe("тексты сообщений", () => {
 });
 
 
-it("keeps background refresh scoped to the current query and protects appended pages", async()=>{
- const {shouldRefreshSessionList}=await import("../src/web-ui/session-sidebar.js");
- expect(shouldRefreshSessionList(undefined,"query")).toBe(true);
- for(const count of [0,99,100,101,150]){
-  for(const appended of [false,true]){
-   const page={key:"query",appended,page:{sessions:Array(count).fill({})}};
-   expect(shouldRefreshSessionList(page,"query")).toBe(!appended);
-   expect(shouldRefreshSessionList(page,"other-filter")).toBe(true);
-  }
+it("refreshes a loaded window on fresh bounded numeric cursor pages", async()=>{
+ const {readSessionListWindow}=await import("../src/web-ui/session-sidebar.js");
+ const calls: Array<[number,string|undefined]>=[];
+ const page=(offset:number,count:number,nextCursor:string|null)=>({sessions:Array.from({length:count},(_,i)=>({id:`row-${offset+i}`,harness:"codex",hostId:"fixture"})),nextCursor,total:110}) as import("../src/web/chat-query.js").ChatPage;
+ const answer=await readSessionListWindow(105,async(limit,cursor)=>{calls.push([limit,cursor]);return cursor?page(100,5,"105"):page(0,100,"100");},()=>true);
+ expect(calls).toEqual([[105,undefined],[5,"100"]]);expect(answer?.sessions.length).toBe(105);expect(answer?.nextCursor).toBe("105");
+ calls.length=0;
+ const short=await readSessionListWindow(45,async(limit,cursor)=>{calls.push([limit,cursor]);return cursor?page(40,4,null):page(0,40,"40");},()=>true);
+ expect(calls).toEqual([[100,undefined],[60,"40"]]);expect(short?.sessions.length).toBe(44);expect(short?.nextCursor).toBeNull();
+ calls.length=0;
+ const large=await readSessionListWindow(520,async(limit,cursor)=>{calls.push([limit,cursor]);return cursor?page(500,20,null):page(0,500,"500");},()=>true);
+ expect(calls).toEqual([[500,undefined],[20,"500"]]);expect(large?.sessions.length).toBe(520);
+ for(const bad of ["", "0", "bad", "1"]){
+  let n=0;await expect(readSessionListWindow(105,async()=>++n===1?page(0,1,"1"):page(1,1,bad),()=>true)).rejects.toThrow();expect(n).toBe(2);
  }
+ let n=0;await expect(readSessionListWindow(105,async()=>++n===1?page(0,1,"1"):page(1,0,"2"),()=>true)).rejects.toThrow();expect(n).toBe(2);
+ n=0;await expect(readSessionListWindow(105,async()=>{if(++n===1)return page(0,1,"1");throw Error("failed");},()=>true)).rejects.toThrow("failed");expect(n).toBe(2);
+ n=0;let current=true;const obsolete=await readSessionListWindow(105,async()=>{n++;current=false;return page(0,1,"1");},()=>current);expect(obsolete).toBeUndefined();expect(n).toBe(1);
 });
