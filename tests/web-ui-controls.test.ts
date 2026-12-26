@@ -384,7 +384,7 @@ describe("mobile chat and session controls", () => {
     const streamEnd = main.indexOf("React.useLayoutEffect", streamStart);
     const streamEffect = main.slice(streamStart, streamEnd);
 
-    expect(main).toContain("loadDetails(activeKey, false)");
+    expect(main).toContain("loadDetails(activeKey, false, false, true)");
     expect(streamEffect).not.toContain("?limit=50");
   });
 });

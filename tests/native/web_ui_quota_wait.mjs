@@ -12,7 +12,7 @@ const event=m=>({eventId:m.id,kind:'message',author:{kind:m.role==='user'?'human
 const label='Лимит исчерпан. Автопродолжение ждёт обновления лимита.';
 const browser=await chromium.launch({executablePath:process.env.HERDER_FIXTURE_CHROMIUM});
 try{
-  for(const mode of ['codex-error','codex-running','long-newer','long-held','confirmed','absent','stale','newer','held-refresh','hold-unknown','codex-confirmed','codex-newer']){
+  for(const mode of ['codex-error','codex-running','long-newer','long-held','confirmed','absent','stale','newer','held-refresh','held-busy','hold-unknown','codex-confirmed','codex-newer']){
     const page=await browser.newPage({viewport:{width:1363,height:820}});
     try{
       const long=mode.startsWith('long-'), codex=long||mode.startsWith('codex-'), fixtureHarness=codex?'codex':harness, fixtureId=codex?'thr_quota_fixture':id;
@@ -25,6 +25,7 @@ try{
       let rows=!long&&mode.endsWith('newer')?[...nativeRows,newer]:nativeRows;
       const writes=[], oldWaitReads=[], settingReads=[];
       let held=mode==='hold-unknown'?undefined:false, detailReads=0, transcriptReads=0;
+      let releaseBusy, busyStarted;const busyRelease=new Promise(resolve=>{releaseBusy=resolve;}), busyRead=new Promise(resolve=>{busyStarted=resolve;});
       await page.addInitScript(()=>{
         window.EventSource=class {
           constructor(url){if(String(url).includes('/api/events/stream'))window.fixtureEvents=this;}
@@ -43,20 +44,31 @@ try{
         if(url.pathname==='/api/quota-recovery/waits'){oldWaitReads.push(url.pathname);return route.fulfill({json:{available:false,reason:'not_ported',wait:null,waits:[]}});}
         if(url.pathname.startsWith('/api/session-autostart/sessions/')){settingReads.push(url.pathname);return route.fulfill({json:{enabled:true,source:'session',waitForQuota:true,waitForQuotaSource:'session',fallbackForQuota:false}});}
         if(url.pathname.endsWith('/inspect'))return route.fulfill({status:503,json:{available:false}});
-        if(url.pathname.endsWith('/details')){detailReads++;return route.fulfill({json:{session:{...fixtureSession,meta:{humanStopHeld:held}},messages:rows}});}
+        if(url.pathname.endsWith('/details')){
+          const json={session:{...fixtureSession,meta:{humanStopHeld:held}},messages:rows};
+          // held-busy: this read already took the old state, the event comes before its answer.
+          detailReads++;
+          if(mode==='held-busy'&&url.searchParams.get('limit')==='50'){busyStarted();await busyRelease;}
+          return route.fulfill({json});
+        }
         if(url.pathname.endsWith('/transcript')){transcriptReads++;return route.fulfill({json:{session:fixtureSession,transcript:{scope:{hostId,harness:fixtureHarness,nativeSessionId:fixtureId},events:(long?allRows.slice(0,100):rows).map(event),order:'latest',complete:!long,nativeComplete:!codex,nextCursor:long?'tail:100':null,totalEvents:long?300:rows.length,source:codex?'codex-rollout':'native-complete-export',quotaStop:proof},steerEndpoint:''}});}
         return route.fulfill({json:{sessions:[fixtureSession],total:1,applied:{},hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
       });
       await page.goto(origin+'/#/session/'+encodeURIComponent(fixtureHarness+':'+fixtureId));
       await page.getByText(long?'Fixture item 99':codex?'Fixture question':'Fixture failed answer',{exact:true}).first().waitFor({timeout:12000});
       if(long||mode==='confirmed'||mode==='held-refresh'||mode==='codex-confirmed'||mode==='codex-error')await page.getByText(label,{exact:true}).waitFor({timeout:10000});
-      if(long||mode==='held-refresh'){
+      if(long||mode==='held-refresh'||mode==='held-busy'){
+        if(mode==='held-busy')await busyRead;
         const previousDetails=detailReads, previousTranscripts=transcriptReads;
         if(mode==='long-newer')rows=[...rows,newer];else held=true;
-        const detailResponse=page.waitForResponse(r=>new URL(r.url()).pathname.endsWith('/details'),{timeout:10000});
+        // The page starts its jobs read later (120 ms) than its details read (90 ms) after an event,
+        // so this request shows that the event reached the read gate while the answer was still held.
+        const eventHandled=mode==='held-busy'&&page.waitForRequest(r=>new URL(r.url()).pathname==='/api/jobs',{timeout:10000});
         await page.evaluate(()=>window.fixtureEvents.onmessage({data:JSON.stringify({sequence:1,uri:'herder://sessions/fixture',action:'updated'})}));
-        await detailResponse;
-        assert.ok(detailReads>previousDetails);
+        if(mode==='held-busy'){await page.evaluate(()=>window.fixtureEvents.onmessage({data:JSON.stringify({sequence:2,uri:'herder://jobs/fixture',action:'updated'})}));await eventHandled;releaseBusy();}
+        // Count reads that began after the event: an answer seen now may belong to an earlier read.
+        for(const deadline=Date.now()+10000;detailReads<=previousDetails&&Date.now()<deadline;)await page.waitForTimeout(25);
+        assert.ok(detailReads>previousDetails,mode+': the event must cause a new details read');
         await page.getByText(label,{exact:true}).waitFor({state:'hidden',timeout:3000});
         if(mode!=='long-newer')assert.equal(transcriptReads,previousTranscripts,'hold-only details refresh must suppress old identical transcript');
       }
