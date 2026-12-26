@@ -45,7 +45,7 @@ import { RagSearchView } from "./rag-search-view.js";
 import { WorkflowScreen } from "./workflow-screen.js";
 import { shouldRestoreSessionLink } from "./workflow-policy.js";
 import { isLongVisibleMessage, readCollapseLongMessages, writeCollapseLongMessages } from "./message-collapse.js";
-import { MessageActivityRows, groupMessagePartSegments } from "./message-activity.js";
+import { MessageActivityRows, MessageAttachment, visibleMessageAttachment, groupMessagePartSegments } from "./message-activity.js";
 import { groupSessionMessages, joinAssistantTurnMessages } from "./message-groups.js";
 import { normalizeSessionMessages } from "./session-message-normalize.js";
 import { projectDeliveredChat, resolveDeliveredImages } from "./delivered-chat.js";
@@ -179,7 +179,7 @@ function MessageParts({ message, showReasoning, showTools, jsonRendering }: { me
       const partKey = `${message.id}:${index}`;
       if (part.type === "tool_call" || part.type === "tool_result") return null;
       if (part.type === "thinking") return showReasoning ? <details className="oc-disclosure" key={partKey}><summary>Размышления</summary><pre>{part.text}</pre></details> : null;
-      if (part.type === "image" && part.imageUrl) return <a href={part.imageUrl} target="_blank" rel="noreferrer" key={partKey}><img className="message-image" src={part.imageUrl} alt={part.fileName || "Прикреплённое изображение"} /></a>;
+      if (visibleMessageAttachment(part)) return <MessageAttachment part={part} key={partKey} />;
       if (part.type === "text") {
         const { text, blocks } = splitSystemBlocks(part.text || "");
         const jsonText = jsonRendering ? formatJsonPayload(text) : undefined;
@@ -200,7 +200,7 @@ function MessageParts({ message, showReasoning, showTools, jsonRendering }: { me
 
 function hasVisibleMessage(message: SessionMessage, showReasoning: boolean, showTools: boolean): boolean {
   const parts = message.parts.length > 0 ? message.parts : message.text ? [{ type: "text" as const, text: message.text }] : [];
-  return parts.some((part) => part.type === "image" && Boolean(part.imageUrl) || part.type === "text" && Boolean(part.text?.trim())
+  return parts.some((part) => visibleMessageAttachment(part) || part.type === "text" && Boolean(part.text?.trim())
     || part.type === "thinking" && showReasoning
     || (part.type === "tool_call" || part.type === "tool_result") && showTools);
 }

@@ -95,7 +95,7 @@ pub fn room_id(tbo: &Value) -> Option<&str> {
 
 /// Room messages (oldest first, as the endpoint answers) as transcript rows. `own` is the
 /// `account_user_id` of the person: their rows are `user`, the Dot's rows are `assistant`. Deleted
-/// rows and rows without text or id are skipped; unknown shapes never fail the read.
+/// rows and rows without readable text or file metadata or id are skipped; unknown shapes never fail the read.
 pub fn messages(page: &Value, own: &str) -> Vec<NormalizedMessage> {
     let Some(items) = page["items"].as_array() else { return Vec::new() };
     let mut seen = std::collections::HashSet::new();
@@ -125,13 +125,19 @@ fn attachment_metadata(content: &Value) -> Vec<BrowserFile> {
 
 fn message_row(item: &Value, own: &str) -> Option<NormalizedMessage> {
     if !item["deleted_at"].is_null() { return None; }
-    let (id, text) = (item["id"].as_str().filter(|id| !id.is_empty())?, item["content"]["text"].as_str()?);
+    let id = item["id"].as_str().filter(|id| !id.is_empty())?;
+    let attachments = attachment_metadata(&item["content"]);
+    let text = match item["content"]["text"].as_str() {
+        Some(text) => text,
+        None if !attachments.is_empty() => "",
+        None => return None,
+    };
     let role = if item["account_user_id"].as_str() == Some(own) { Role::User } else { Role::Assistant };
     Some(NormalizedMessage {
         id: id.to_owned(),
         role,
         text: text.to_owned(),
-        attachments: attachment_metadata(&item["content"]),
+        attachments,
         create_time: item["created_at"].as_str().and_then(seconds),
         model: None,
         phase: None,
