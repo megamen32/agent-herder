@@ -430,6 +430,7 @@ function App() {
         const response = await fetch(`/api/sessions/${encodeURIComponent(harness)}/${encodeURIComponent(id)}/message-status?inputId=${encodeURIComponent(item.inputId)}${item.hostId ? "&hostId=" + encodeURIComponent(item.hostId) : ""}`, { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]) });
         if (!response.ok) throw new Error(`status ${response.status}`);
         const payload: unknown = await response.json().catch(() => undefined);
+        if (controller.signal.aborted) return;
         const patch = reconcileMessageStatus(payload, response.ok);
         statusMissesRef.current.delete(item.inputId);
         if (patch.status !== item.status || (patch.error !== undefined && patch.error !== item.error) || (patch.note !== undefined && patch.note !== item.note)) {
