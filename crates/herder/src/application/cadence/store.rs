@@ -170,7 +170,7 @@ impl Store {
                 let value = operation(&mut rows)?;
                 let temp = if write {
                     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-                    serde_json::to_writer_pretty(&mut temp, &rows)?;
+                    temp.write_all(&serde_json::to_vec_pretty(&rows)?)?;
                     temp.write_all(b"\n")?;
                     temp.as_file().sync_all()?;
                     Some(temp)
