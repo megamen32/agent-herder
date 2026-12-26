@@ -17,6 +17,7 @@ import {
 import { readSessionQueueProcessing, submitSessionQueueProcessing } from "../src/web-ui/fleet/RemoteSessionView.js";
 
 const main = readFileSync(new URL("../src/web-ui/main.tsx", import.meta.url), "utf8");
+const sidebar = readFileSync(new URL("../src/web-ui/session-sidebar.tsx", import.meta.url), "utf8");
 const codexNavigation = readFileSync(new URL("../src/web-ui/codex-navigation.tsx", import.meta.url), "utf8");
 const composerControls = readFileSync(new URL("../src/web-ui/composer-controls.tsx", import.meta.url), "utf8");
 const serviceTier = readFileSync(new URL("../src/web-ui/service-tier-control.tsx", import.meta.url), "utf8");
@@ -66,7 +67,7 @@ describe("mobile chat and session controls", () => {
   });
 
   it("exposes the required mobile controls", () => {
-    expect(main).toContain('aria-label="Поиск по сессиям"');
+    expect(sidebar).toContain('aria-label="Поиск по сессиям"');
     expect(main).toContain('aria-label="Меню разделов"');
     expect(main).toContain('aria-label="Прокрутить к последним"');
     expect(main).toContain("scrollToBottom");
@@ -80,8 +81,8 @@ describe("mobile chat and session controls", () => {
     expect(main).toContain('className="send-open-icon"');
     expect(main).toContain('title={queueEdit?"Сохранить изменения в том же сообщении очереди":isResumeMode?"Возобновить работу в той же сессии"');
     expect(main).toContain("details?.children?.length");
-    expect(main).toContain("SESSION_LIST_SHOW_COMPLETED_ARIA");
-    expect(main).toContain("SESSION_LIST_SHOW_COMPLETED_LABEL");
+    expect(sidebar).toContain("SESSION_LIST_SHOW_COMPLETED_ARIA");
+    expect(sidebar).toContain("SESSION_LIST_SHOW_COMPLETED_LABEL");
     expect(main).not.toContain('/api/autopilot/choices?status=pending');
     expect(main).not.toContain('/api/autopilot/choices/select');
     expect(main).toContain('AutopilotChoiceStatus');
