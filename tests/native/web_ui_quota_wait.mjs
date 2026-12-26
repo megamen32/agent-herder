@@ -61,8 +61,11 @@ try{
         if(mode==='held-busy')await busyRead;
         const previousDetails=detailReads, previousTranscripts=transcriptReads;
         if(mode==='long-newer')rows=[...rows,newer];else held=true;
+        // The page starts its jobs read later (120 ms) than its details read (90 ms) after an event,
+        // so this request shows that the event reached the read gate while the answer was still held.
+        const eventHandled=mode==='held-busy'&&page.waitForRequest(r=>new URL(r.url()).pathname==='/api/jobs',{timeout:10000});
         await page.evaluate(()=>window.fixtureEvents.onmessage({data:JSON.stringify({sequence:1,uri:'herder://sessions/fixture',action:'updated'})}));
-        if(mode==='held-busy'){await page.waitForTimeout(300);releaseBusy();}
+        if(mode==='held-busy'){await page.evaluate(()=>window.fixtureEvents.onmessage({data:JSON.stringify({sequence:2,uri:'herder://jobs/fixture',action:'updated'})}));await eventHandled;releaseBusy();}
         // Count reads that began after the event: an answer seen now may belong to an earlier read.
         for(const deadline=Date.now()+10000;detailReads<=previousDetails&&Date.now()<deadline;)await page.waitForTimeout(25);
         assert.ok(detailReads>previousDetails,mode+': the event must cause a new details read');

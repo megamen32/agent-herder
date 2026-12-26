@@ -1,7 +1,7 @@
 // Fast unit: slow native history must survive a stream of refresh events.
 // Expected .1s, emergency 2s per case.
 import {expect,it} from 'vitest';
-import {DetailsReadGate} from '../src/web-ui/details-read-gate.js';
+import {DetailsReadGate} from '../src/web-ui/session-metadata.js';
 it('accepts the pending history after repeated background refreshes',async()=>{
  const gate=new DetailsReadGate();
  const first=gate.begin('zcode:original',true)!;
