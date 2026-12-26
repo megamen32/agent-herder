@@ -255,13 +255,15 @@ return Object.assign(async function useChatGptComposer(request, {list, firstInve
   if (request.op === 'opened') return exact(id);
   // The site keeps the home composer draft across tabs, and a Send from a
   // background tab can leave it behind. Clear it only when it is exactly the
-  // text Herder just sent, so a person's own draft is never touched.
+  // text Herder just sent, so a person's own draft is never touched. A refused fill leaves
+  // the same kind of text in the chat it was typed into, so `clearDraft` works on the chat it is asked for.
+  const cleared = request.op === 'clearDraft' ? id ?? null : null;
   const clearDraft = async (editor, form, prior) => {
     if (!editor || !form) return false;
     const unchanged = (account, focused = true, selected = true) => {
-      const current = controls(null);
+      const current = controls(cleared);
       return allowClear({editor: current.editor === editor, form: current.form === form,
-        clean: clean(form), settled: !unsettled(null, editor), account, focused, selected}, draft(editor), prior);
+        clean: clean(form), settled: !unsettled(cleared, editor), account, focused, selected}, draft(editor), prior);
     };
     if (!unchanged(true)) return false;
     // Explicit cleanup already passed native session validation; only baseline reuses old evidence.
@@ -285,11 +287,11 @@ return Object.assign(async function useChatGptComposer(request, {list, firstInve
     if (!empty(editor)) return false;
     // The site persists the draft asynchronously; keep the page alive for it.
     await pause(2000);
-    return request.op === 'clearDraft' || (controls(null).editor === editor && empty(editor) && clean(form));
+    return request.op === 'clearDraft' || (controls(cleared).editor === editor && empty(editor) && clean(form));
   };
   if (request.op === 'clearDraft') {
-    for (let i = 0; i < 120 && exact(null) && !surface().editor; ++i) await pause(100);
-    const {editor, form} = controls(null);
+    for (let i = 0; i < 120 && exact(cleared) && !surface().editor; ++i) await pause(100);
+    const {editor, form} = controls(cleared);
     return clearDraft(editor, form, text);
   }
   if (request.op === 'open' || request.op === 'baseline') {
