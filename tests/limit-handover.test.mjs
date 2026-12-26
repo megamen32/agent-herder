@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import main, { nextMove } from '../crates/herder/workflows/limit-handover.ts';
+import main, { needsLetter, nextMove } from '../crates/herder/workflows/limit-handover.ts';
 
 const channel = 'claude-web:chan_01Room';
 const reset = 1798260000000;
@@ -105,6 +105,11 @@ test('two ticks, restart, archived session, new current session and one report',
   assert.equal(f.deliveries[0].session_ref,channel);
   assert.deepEqual(f.deliveries[0],f.deliveries[1]);
   assert.equal(f.letters.length,0);
+});
+
+test('only an unconfirmed send needs a letter', () => {
+  for (const [phase,expected] of [['done',false],['retry',false],['unknown',true]])
+    assert.equal(needsLetter(phase),expected);
 });
 
 test('the letter is only a fallback: one hand-back wakes the coordinator once', async () => {
