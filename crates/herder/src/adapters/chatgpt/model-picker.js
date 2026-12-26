@@ -16,7 +16,8 @@ async function useChatGptModelPicker(request, {visible, exact}) {
   const route = location.pathname;
   for (let i = 0; step.kind === 'key' && slider() && location.pathname === route && i < Math.min(step.times ?? 1, 10); i++) { press(slider(), step.key); await pause(120); }
   if (step.kind === 'close' && menu()) { press(menu(), 'Escape'); await pause(200); }
-  const described = knob()?.getAttribute('aria-describedby');
+  // The site moved the description from the knob to the slider around it (seen 26.12.2026).
+  const described = knob()?.closest('[aria-describedby]')?.getAttribute('aria-describedby');
   return {
     picker: picker()?.innerText ?? null,
     open: Boolean(menu()),

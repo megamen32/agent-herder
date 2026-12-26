@@ -61,7 +61,8 @@ test('an open picker view shows heading, checked radio, slider and its descripti
   assert.match(view.menu, /^<div role="menu"><div data-model-picker-view><div>GPT-6\.2 Sol<\/div><div>Pro<\/div><\/div>/);
   assert.ok(view.menu.includes('<div role="menuitemradio" tabindex="0" aria-checked="true" data-action="radio" data-index="0">GPT-6.2 Sol</div>'));
   assert.ok(view.menu.includes('<div role="menuitemradio" tabindex="0" aria-checked="false" data-action="radio" data-index="1">GPT-6.3 Astra</div>'));
-  assert.ok(view.menu.includes('aria-valuenow="2" aria-describedby="model-picker-level"'));
+  assert.ok(view.menu.includes('data-reasoning-slider="true" aria-describedby="model-picker-level model-picker-hint">'));
+  assert.ok(view.menu.includes('aria-valuenow="2"></div>'), 'the knob itself has no description');
   assert.ok(view.menu.includes('<div id="model-picker-level">Pro, 3 из 3.</div>'));
 });
 
