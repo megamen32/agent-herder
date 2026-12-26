@@ -600,6 +600,18 @@ try {
         result = {inputId: input.id, turnId: failed.id, httpStatus: failed.httpStatus};
         break;
       }
+      case "mountChat": {
+        assert.ok(useBezbrowser && chats.has(params.id), "mount only an exact synthetic ChatGPT chat");
+        const url=origin+"/c/"+params.id, tabs=context.pages().filter(tab=>tab.url()===url);
+        assert.ok(tabs.length<=1, "ambiguous synthetic chat tab");
+        const mounted=tabs[0]??await context.newPage();
+        await mounted.goto(url);
+        result=await mounted.evaluate(()=>{
+          const data=document.querySelector("main")?.["__reactFiber$fixture"]?.memoizedProps?.client?.getQueryCache().getAll()[0]?.state?.data;
+          return {id:data?.conversation_id,head:data?.current_node};
+        });
+        break;
+      }
       case "withholdReceipt":
         assert.equal(typeof params.enabled, "boolean");
         withholdAfter = params.enabled ? sends.length : null;

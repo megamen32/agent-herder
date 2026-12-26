@@ -42,6 +42,10 @@ def recovery_case(fixture, setup, seed, refs, tool, rpc, start, activation, scen
         fixture.call("supersedeOnInput", {"id": route})
 
     rpc.close()
+    # Production recovery observes the failed turn on the chat's mounted tab,
+    # not a closed chat whose idle/failed boundary cannot be established.
+    exact(fixture.call("mountChat", {"id": route}), {"id": route, "head": failure["turnId"]},
+          "the mounted page holds the exact failed native turn")
     persist_evidence(activation, True)
     active = start()
 
