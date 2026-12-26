@@ -128,3 +128,43 @@ pub fn routes(home: PathBuf, host: String, server: Primary) -> Router {
             server,
         })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use herder::{
+        application::scoped_stop::{ScopedAuthority, mcp_task_server::ScopedTaskServer},
+        auth::identity::{Caller, ConnectionIdentity, PrincipalId, VerifiedPrincipal},
+        mcp::transport::{ApplicationFuture, ApplicationPort},
+    };
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+
+    struct NoIndexOwner(AtomicUsize);
+    impl ApplicationPort for NoIndexOwner {
+        fn call<'a>(&'a self, _identity: &'a ConnectionIdentity, _request: catalog::Request) -> ApplicationFuture<'a> {
+            Box::pin(async move {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                None
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn retired_manual_rag_index_methods_do_not_call_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let authority = Arc::new(ScopedAuthority::new(dir.path().join("db"),dir.path().join("gate"),"fixture".into()).unwrap());
+        let fixture = Arc::new(NoIndexOwner(AtomicUsize::new(0)));
+        let owner = Arc::new(ScopedTaskServer::new(ConnectionIdentity::new(Caller::Principal(VerifiedPrincipal {id:PrincipalId("fixture-owner".into())}),None),vec![],authority,fixture.clone()));
+        let router = routes(dir.path().to_path_buf(),"fixture-host".into(),owner.into());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}",listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {axum::serve(listener,router).await.unwrap()});
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for method in [reqwest::Method::POST,reqwest::Method::DELETE] {
+            let response = client.request(method, format!("{base}/api/rag/index")).json(&json!({})).send().await.unwrap();
+            assert_eq!(response.status(),reqwest::StatusCode::NOT_FOUND);
+        }
+        assert_eq!(fixture.0.load(Ordering::SeqCst),0);
+        server.abort();
+    }
+}

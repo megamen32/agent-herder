@@ -8,6 +8,51 @@ const origin = 'https://bezharness-inspector-fixture.test';
 const key = 'chatgpt:chatgpt::11111111-2222-4333-8444-555555555555';
 const browser = await chromium.launch({executablePath:process.env.HERDER_FIXTURE_CHROMIUM});
 try {
+  // Existing indexed conversation search remains available; manual index actions were never implemented.
+  for(const enabled of [true,false]){
+    const ragPage=await browser.newPage({viewport:{width:1363,height:820}});
+    ragPage.setDefaultTimeout(8000);
+    try {
+      const indexCalls=[],settingsCalls=[],searches=[];
+      const settings={enabled,qwenActivation:enabled,backgroundIndexing:enabled,harnesses:{codex:true,zcode:true,opencode:true},model:'fixture-model',dimensions:1024,run:{status:enabled?'complete':'paused',indexed:5,processed:2}};
+      await ragPage.route('**/*',async route=>{
+        const url=new URL(route.request().url()),method=route.request().method();
+        if(url.origin!==origin)return route.abort();
+        if(url.pathname==='/')return route.fulfill({contentType:'text/html',body:await fs.readFile(path.join(root,'index.html'))});
+        if(url.pathname.startsWith('/assets/'))return route.fulfill({path:path.join(root,url.pathname)});
+        if(url.pathname==='/api/rag/index'){indexCalls.push(method);return route.fulfill({status:503,json:{error:'owner_capability_unavailable'}});}
+        if(url.pathname==='/api/rag/settings'){settingsCalls.push(method);return route.fulfill({json:settings});}
+        if(url.pathname==='/api/rag/search/stream'&&method==='POST'){
+          searches.push(route.request().postDataJSON());
+          const hit={harness:'codex',session_id:'fixture-session',message_id:'fixture-message',role:'user',title:'Synthetic result',directory:'/fixture',project:'/fixture',timestamp:'2026-01-01T00:00:00Z',score:1,text:'Exact synthetic result'};
+          const events=[{type:'phase',stage:'exact'},{type:'results',source:'exact',results:[hit],elapsedMs:1},{type:'phase',stage:'semantic'},{type:'results',source:'semantic',results:[{...hit,message_id:'fixture-other',text:'Semantic synthetic result'}],elapsedMs:2},{type:'complete',exactMs:1,semanticMs:2,totalMs:3}];
+          return route.fulfill({contentType:'text/event-stream',body:events.map(event=>'data: '+JSON.stringify(event)+'\n\n').join('')});
+        }
+        if(method!=='GET')return route.abort();
+        return route.fulfill({json:{sessions:[],total:0,applied:{},hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
+      });
+      await ragPage.goto(origin+'/?page=search&q=fixture&harness=codex&project=%2Ffixture&from=2026-01-01&to=2026-01-02');
+      const view=ragPage.getByRole('region',{name:'Расширенный поиск'});
+      await view.getByText(/Векторная модель fixture-model/).waitFor();
+      if(enabled){
+        await view.getByText('Индекс готов · фрагментов: 5.',{exact:true}).waitFor();
+        await view.getByRole('button',{name:'Приостановить',exact:true}).waitFor();
+        await view.getByRole('textbox',{name:'Что ищем?'}).fill('fixture');
+        await view.getByRole('button',{name:'Найти',exact:true}).click();
+        await view.getByText('Exact synthetic result',{exact:true}).waitFor();
+        await view.getByText('Semantic synthetic result',{exact:true}).waitFor();
+        assert.deepEqual(searches,[{query:'fixture',harnesses:['codex'],from:'2026-01-01',to:'2026-01-02',project:'/fixture',limit:20}]);
+        const actions=await Promise.all(['Обновить индекс','Удалить индекс'].map(name=>view.getByRole('button',{name,exact:true}).count()));
+        assert.deepEqual(actions,[0,0],'unavailable manual index POST/DELETE actions must not be presented');
+      }else{
+        await view.getByRole('button',{name:'Включить и проиндексировать',exact:true}).waitFor();
+        assert.equal(await view.getByRole('button',{name:'Удалить сохранённый индекс',exact:true}).count(),0,'paused index must not offer unavailable delete');
+      }
+      assert.deepEqual(indexCalls,[]);
+      assert.deepEqual(settingsCalls,['GET']);
+      console.log('RAG fixture: '+(enabled?'enabled search and both result lanes retained, no manual index actions':'disabled state and existing settings control retained, no dead delete action'));
+    } catch(error){console.error((await ragPage.locator('body').innerText()).slice(-2300));throw error;} finally {await ragPage.close();}
+  }
   // Exact synthetic local and server-backed queue rows. Only the never-sent local row is editable.
   const queuePage=await browser.newPage({viewport:{width:1363,height:820}});
   try {
