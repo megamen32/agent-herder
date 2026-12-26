@@ -1,10 +1,12 @@
 //! Pure rules for composer attachments: the request body, file checks, content
 //! addressing and store capacity. Nothing here touches the disk or the clock.
+use super::owner::Scope;
 use base64::{
     Engine,
     alphabet::STANDARD,
     engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig},
 };
+use herder::domain::attachment::{InlineAttachment, MAX_ATTACHMENT_BYTES};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -40,12 +42,9 @@ impl Kind {
         }
     }
 
-    /// Largest JSON body accepted: the file limit as base64 plus the metadata.
+    /// Inline transport budget plus bounded JSON metadata.
     pub fn body_limit(self) -> usize {
-        match self {
-            Self::Image => 8 * MIB,
-            Self::File => 24 * MIB,
-        }
+        MAX_ATTACHMENT_BYTES.div_ceil(3) * 4 + 64 * 1024
     }
 
     pub fn invalid_body(self) -> &'static str {
@@ -83,6 +82,7 @@ pub struct UploadRequest {
 /// A validated upload, ready to be written. `bytes` is the decoded content.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Upload {
+    pub(super) scope: Option<Scope>,
     pub kind: Kind,
     pub harness: String,
     pub session_id: String,
@@ -154,7 +154,7 @@ pub fn file_extension(name: &str) -> Option<String> {
         .then(|| ext.to_ascii_lowercase())
 }
 
-fn extension_for(kind: Kind, mime: &str, name: &str) -> Option<String> {
+pub(super) fn extension_for(kind: Kind, mime: &str, name: &str) -> Option<String> {
     match kind {
         Kind::Image => image_extension(mime).map(str::to_owned),
         Kind::File => Some(file_extension(name).unwrap_or_else(|| "bin".to_owned())),
@@ -236,6 +236,7 @@ pub fn prepare(kind: Kind, request: UploadRequest) -> Result<Upload, &'static st
     let file_name = safe_file_name(&request.file_name, &extension);
     let id = content_id(&request.harness, &request.session_id, &file_name, &bytes);
     Ok(Upload {
+        scope: None,
         kind,
         harness: request.harness,
         session_id: request.session_id,
@@ -247,9 +248,54 @@ pub fn prepare(kind: Kind, request: UploadRequest) -> Result<Upload, &'static st
     })
 }
 
+/// V2 IDs include the full verified owner, MIME and kind; JSON encodes tuple
+/// boundaries unambiguously. The old ID algorithm remains only for old records.
+pub(super) fn bound_id(scope: &Scope, kind: Kind, name: &str, mime: &str, bytes: &[u8]) -> String {
+    let metadata = serde_json::to_vec(&("attachment-v2", scope, kind.name(), name, mime))
+        .expect("serializable binding");
+    let mut digest = Sha256::new();
+    digest.update(metadata);
+    digest.update([0]);
+    digest.update(bytes);
+    hex(&digest.finalize())
+}
+pub(super) fn inline(
+    name: &str,
+    mime: &str,
+    bytes: &[u8],
+) -> Result<InlineAttachment, &'static str> {
+    let result = InlineAttachment {
+        name: name.into(),
+        mime_type: mime.into(),
+        data_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+    };
+    result.validate()?;
+    Ok(result)
+}
+pub(super) fn prepare_bound(
+    kind: Kind,
+    request: UploadRequest,
+    scope: Scope,
+) -> Result<Upload, &'static str> {
+    let mut upload = prepare(kind, request)?;
+    if upload.bytes.len() > MAX_ATTACHMENT_BYTES {
+        return Err("Вложения: до 2 МБ суммарно.");
+    }
+    inline(&upload.file_name, &upload.mime_type, &upload.bytes)?;
+    upload.id = bound_id(
+        &scope,
+        kind,
+        &upload.file_name,
+        &upload.mime_type,
+        &upload.bytes,
+    );
+    upload.scope = Some(scope);
+    Ok(upload)
+}
+
 /// The metadata record stored beside the blob; field names match the old store.
 pub fn record(upload: &Upload, blob_path: &str) -> Value {
-    json!({
+    let mut value = json!({
         "id": upload.id,
         "harness": upload.harness,
         "sessionId": upload.session_id,
@@ -259,7 +305,11 @@ pub fn record(upload: &Upload, blob_path: &str) -> Value {
         "kind": upload.kind.name(),
         "url": format!("{}/{}", upload.kind.route(), upload.id),
         "path": blob_path,
-    })
+    });
+    if let Some(scope) = &upload.scope {
+        value["bindingV2"] = json!(scope);
+    }
+    value
 }
 
 /// What the composer keeps after an upload: no harness, session or path.
