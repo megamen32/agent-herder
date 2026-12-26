@@ -2,7 +2,7 @@
 """Stand-in lead for pro100-dot while Claude is silent. Workflow `dots-lead` calls `pick`, asks
 ChatGPT Instant, then calls `send` with its answer. Decisions are pure functions; I/O is at the end.
 Undo: disable the workflow's automation. Tests: python3 -m unittest test_lead."""
-import datetime, fcntl, json, os, re, sys, urllib.request
+import datetime, fcntl, json, os, re, subprocess, sys, urllib.request
 H = os.path.expanduser('~'); HOME = H + '/.local/share/agent-herder/dots-lead/'
 TOPIC = H + '/.local/state/agent-herder/channels/topics/roadmap.jsonl'
 REPO = 'megamen32/agent-herder'
@@ -101,7 +101,7 @@ def facts_of(text):
     out = []
     for n in pr_numbers(text):
         try:
-            p = json.loads(get('https://api.github.com/repos/%s/pulls/%d' % (REPO, n)))
+            p = json.loads(subprocess.run(['gh', 'api', 'repos/%s/pulls/%d' % (REPO, n)], capture_output=True, timeout=20, check=True).stdout)
             out.append('PR %d: %s%s%s' % (n, 'merged' if p.get('merged') else p['state'], ', draft' if p.get('draft') else '', ', conflict' if p.get('mergeable') is False else ''))
         except Exception as e: out.append('PR %d: not readable (%s)' % (n, type(e).__name__))
     return '\n'.join(out)
