@@ -28,6 +28,27 @@ class Needed(unittest.TestCase):
     def test_similar_prefixes_do_not_match(self):
         self.assertFalse(m.needed(["crates-notes.md", "tests/nativefoo/x.py", "integrations/chrome-extra/a"], []))
 
+    def test_permission_browser_relevance_is_independent_of_heavy_fixture(self):
+        for f in ("src/web-ui/native-permission.tsx", "src/web-ui/native-permission.css",
+                  "src/web-ui/main.tsx", "tests/native/web_ui_permission_reply.mjs",
+                  "tests/native-permission-ui.test.ts", "crates/herder-http/src/panel/actions.rs",
+                  "crates/herder/src/application/scoped_stop/permission_reply.rs",
+                  ".github/workflows/fleet-session-browser.yml", ".github/workflows/fleet-session.yml",
+                  "scripts/browser-fixture-needed.py", "tests/native/test_browser_fixture_needed.py",
+                  "package-lock.json", "vite.config.ts", "tsconfig.json"):
+            self.assertTrue(m.permission_needed([f], []), f)
+        self.assertFalse(m.needed(["src/web-ui/native-permission.tsx"], []),
+                         "permission-only UI changes must not start heavy native build")
+        self.assertTrue(m.permission_needed(["docs/x.md"], ["full-ci"]))
+
+    def test_permission_browser_does_not_trigger_unrelated_heavy_changes(self):
+        for f in ("docs/overview.md", "src/web-ui/unrelated.tsx",
+                  "tests/native/other_fixture.py", "crates/herder/src/other.rs",
+                  "src/web-ui/native-permission-example.tsx"):
+            self.assertFalse(m.permission_needed([f], []), f)
+        self.assertFalse(m.permission_needed([], []))
+        self.assertTrue(m.needed(["tests/native/other_fixture.py"], []))
+
 
 if __name__ == "__main__":
     unittest.main()

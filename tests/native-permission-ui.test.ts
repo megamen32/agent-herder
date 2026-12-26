@@ -1,7 +1,7 @@
 import {expect,it,vi} from 'vitest';
 import {createElement} from 'react';
 import {renderToStaticMarkup} from 'react-dom/server';
-import {createNativePermissionApproval,nativePermissionActionability,nativePermissionRequestId,decodeReadonlyPermissionMode,ReadonlyPermissionModeFacts} from '../src/web-ui/native-permission.js';
+import {createNativePermissionApproval,nativePermissionActionability,nativePermissionRequestId,nativePermissionProgress,decodeReadonlyPermissionMode,ReadonlyPermissionModeFacts} from '../src/web-ui/native-permission.js';
 const target={hostId:'host-a',harness:'zcode',sessionId:'native/id',requestId:'permission/id',detailHash:'a'.repeat(64)};
 
 it('requires an exact fresh native request that the harness says is answerable',()=>{
@@ -103,4 +103,19 @@ it('only exact preclaim detail_changed releases the local click fence for fresh 
  expect(fetcher).toHaveBeenCalledTimes(2);
  await approve({...target,detailHash:'c'.repeat(64)});
  expect(fetcher).toHaveBeenCalledTimes(2);
+});
+
+it('decodes honest exact ordered pending totals without inheriting a foreign or malformed ordinal',()=>{
+ const exact={hostId:'h',harness:'opencode',sessionId:'s'};
+ const action={target:exact,state:'actionable',permissionId:'a',detailHash:'a'.repeat(64),detail:{toolName:'Fixture'},position:2,pendingCount:3};
+ expect(nativePermissionProgress(action,exact)).toEqual({position:2,pendingCount:3});
+ expect(nativePermissionRequestId(action,exact)).toBe('a');
+ expect(nativePermissionActionability(action,{...exact,requestId:'a'})).toBe('actionable');
+ for(const bad of [{...action,position:4},{...action,pendingCount:-1},{...action,pendingCount:'3'},{...action,position:undefined},{...action,target:{...exact,hostId:'other'}}]){
+  expect(nativePermissionProgress(bad,exact)).toBeUndefined();
+  expect(nativePermissionRequestId(bad,exact)).toBeUndefined();
+ }
+ expect(nativePermissionProgress({target:exact,state:'unsupported',permissionId:'',pendingCount:1},exact)).toEqual({pendingCount:1});
+ expect(nativePermissionProgress({target:exact,state:'stale',permissionId:'',pendingCount:0},exact)).toEqual({pendingCount:0});
+ expect(nativePermissionProgress({target:exact,state:'unknown',permissionId:''},exact)).toBeUndefined();
 });

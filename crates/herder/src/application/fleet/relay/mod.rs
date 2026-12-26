@@ -4,6 +4,7 @@ mod configured;
 mod descriptor;
 mod headers;
 mod helpers;
+mod link;
 mod sse;
 mod transport;
 mod types;
@@ -11,18 +12,22 @@ mod workflow;
 
 use reqwest::{
     Client, Url,
-    header::{ACCEPT, HeaderMap, HeaderValue},
+    header::{ACCEPT, HeaderMap, HeaderName, HeaderValue},
     redirect::Policy,
 };
 use serde_json::{Value, json};
 use std::{
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc, atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use tokio::sync::Mutex;
 
 #[cfg(test)]
 mod inline_failure_tests;
+#[cfg(test)]
+mod link_tests;
 #[cfg(test)]
 mod managed_tests;
 #[cfg(test)]
@@ -33,5 +38,6 @@ use call_failure::*;
 use descriptor::*;
 use headers::*;
 use helpers::*;
+pub use link::{RelayLink, RelayOffReason};
 pub use transport::Relay;
 use types::*;

@@ -247,7 +247,10 @@ async fn watch(live: LiveOwners, options: Options) {
                 memory.failures.clear();
             }
             loaded = match reload(&options, &loaded) {
-                Some(next) => next,
+                Some(next) => {
+                    live.set_caller_instances(next.effective.iter().map(|(id, _, _)| id.clone()).collect());
+                    next
+                }
                 // A broken list keeps the set as it was, until the list is fixed.
                 None => Loaded { stamps: Some(now_stamps), retry_at: None, ..loaded },
             };
