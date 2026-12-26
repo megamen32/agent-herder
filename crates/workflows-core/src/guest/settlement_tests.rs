@@ -164,23 +164,26 @@ fn assert_step_replay_value(returned: &str, expected: &str, args: Value) {
     assert_eq!(first.len(), 1);
     assert_eq!(first[0].kind, "step");
     assert_eq!(first[0].args, args);
-    let mut journal = Journal::new();
-    // Exact current host Dispatch::Step behavior from dispatch.rs:220-235.
-    // Replace this with the reviewed production pure settlement helper once
-    // the representation and rollback compatibility are defined.
-    let value = first[0].args.get("value").cloned().unwrap_or(Value::Null);
-    settle(&mut journal, &first, &first[0].key, ok(value));
-    let persisted = serde_json::to_string(&journal).unwrap();
-    let restored: Journal = serde_json::from_str(&persisted).unwrap();
-    assert_eq!(replay(&source, &restored), StepResult::Completed(json!(expected)));
+    // The host settles step results as JSON. An absent value (undefined)
+    // becomes null, and a fresh guest sees that same value on continuation.
+    for ordered in [false, true] {
+        let mut journal = Journal::new();
+        let value = first[0].args.get("value").cloned().unwrap_or(Value::Null);
+        stamp_journal(&mut journal, &first[0], ok(value));
+        if ordered { sequence_journal(&mut journal); }
+        assert_eq!(replay(&source, &journal), StepResult::Completed(json!(expected)));
+        let persisted = serde_json::to_string(&journal).unwrap();
+        let restored: Journal = serde_json::from_str(&persisted).unwrap();
+        assert_eq!(replay(&source, &restored), StepResult::Completed(json!(expected)));
+    }
 }
 
 #[test]
-fn step_replay_preserves_undefined_distinct_from_explicit_null() {
-    assert_step_replay_value("undefined", "undefined", json!({}));
+fn step_undefined_normalizes_to_json_null_live_and_restored() {
+    assert_step_replay_value("undefined", "null", json!({}));
 }
 
 #[test]
-fn step_replay_preserves_legacy_explicit_null() {
+fn step_explicit_null_stays_null_live_and_restored() {
     assert_step_replay_value("null", "null", json!({"value": null}));
 }
