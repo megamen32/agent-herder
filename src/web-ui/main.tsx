@@ -72,7 +72,6 @@ type SessionMessage = SessionMessageView;
 type CabinetAdapter = { id: string; active?: boolean; capabilities?: Partial<HarnessCapabilities> | null };
 type SessionDetails = { session: HerderSession; attachmentDelivery?: unknown; lineage?: { kind?: string; parentId?: string; role?: string; task?: string }; children?: HerderSession[]; messages: SessionMessage[]; history?: { source: string; complete: boolean } };
 type PermissionModeRead = ReturnType<typeof decodeReadonlyPermissionMode>;
-type PermissionModeAttempt = { inputId: string; expectedCurrentMode: string; mode: string; status: "unknown" | "accepted"; at: string };
 type HerderJobState = "queued" | "running" | "waiting" | "cancelling" | "completed" | "failed" | "cancelled" | "interrupted";
 type HerderJob = { id: string; kind: string; state: HerderJobState; createdAt: string; updatedAt: string; ownerSessionId?: string; progress?: number; statusMessage?: string; result?: unknown; error?: string; resultRef: string };
 
@@ -94,22 +93,6 @@ const readPage = (): HerderPage => {
   return ["statistics","search","machines","projects","settings","harnesses","hooks","jobs","workflows","autopilot","autocontinue","launch-policy","logs","quota"].includes(page || "") ? page as HerderPage : "chat";
 };
 const readTurnFromHash = (): string | undefined => sessionTurnLinkFromHash(window.location.hash)?.turnId;
-const permissionModeAttemptsStorageKey = (hostId: string, harness: string, sessionId: string): string =>
-  `agent-herder.permission-mode-attempts:${JSON.stringify([hostId, harness, sessionId])}`;
-const readPermissionModeAttempts = (hostId: string, harness: string, sessionId: string): PermissionModeAttempt[] => {
-  try {
-    const parsed: unknown = JSON.parse(window.localStorage.getItem(permissionModeAttemptsStorageKey(hostId, harness, sessionId)) || "[]");
-    if (!Array.isArray(parsed)) return [];
-    return parsed.filter((entry): entry is PermissionModeAttempt => Boolean(entry && typeof entry === "object"
-      && typeof entry.inputId === "string" && typeof entry.expectedCurrentMode === "string"
-      && typeof entry.mode === "string" && (entry.status === "unknown" || entry.status === "accepted")
-      && typeof entry.at === "string"));
-  } catch { return []; }
-};
-const writePermissionModeAttempts = (hostId: string, harness: string, sessionId: string, attempts: PermissionModeAttempt[]): void => {
-  try { window.localStorage.setItem(permissionModeAttemptsStorageKey(hostId, harness, sessionId), JSON.stringify(attempts.slice(-20))); }
-  catch { /* The server ledger remains authoritative if browser storage is unavailable. */ }
-};
 const writeSessionToHash = (key?: string, hostId?: string) => {
   const target = key ? sessionAddress(key,hostId,selectedTurn(window.location.hash,key,hostId)) : `${window.location.pathname}${window.location.search}`;
   if (window.location.hash !== (key ? target : "")) {
@@ -463,10 +446,6 @@ function App() {
   const [sessionAutostartError, setSessionAutostartError] = React.useState<string>();
   const [permissionModeRead, setPermissionModeRead] = React.useState<PermissionModeRead>();
   const [permissionModeLoading, setPermissionModeLoading] = React.useState(false);
-  const [permissionModeChoice, setPermissionModeChoice] = React.useState("");
-  const [permissionModeSaving, setPermissionModeSaving] = React.useState(false);
-  const [permissionModeError, setPermissionModeError] = React.useState<string>();
-  const [permissionModeAttempts, setPermissionModeAttempts] = React.useState<PermissionModeAttempt[]>([]);
   const permissionModeReadOwner = React.useRef<string | undefined>(undefined);
   const [continuationHarnesses, setContinuationHarnesses] = React.useState<Partial<Record<AutocontinueHarness, WebSessionAutostartHarness>>>({});
   const [continuationHarnessSaving, setContinuationHarnessSaving] = React.useState<AutocontinueHarness>();
@@ -914,23 +893,17 @@ function App() {
     if (!showInspector || !session?.hostId) {
       permissionModeReadOwner.current = undefined;
       setPermissionModeRead(undefined);
-      setPermissionModeAttempts([]);
-      setPermissionModeChoice("");
       return;
     }
     const owner = JSON.stringify([session.hostId, session.harness, session.id]);
     permissionModeReadOwner.current = owner;
     setPermissionModeRead(undefined);
-    setPermissionModeChoice("");
     setPermissionModeLoading(true);
-    setPermissionModeError(undefined);
-    setPermissionModeAttempts(readPermissionModeAttempts(session.hostId, session.harness, session.id));
     try {
       const raw = await api<unknown>(`/api/sessions/${encodeURIComponent(session.harness)}/${encodeURIComponent(session.id)}/permissions?hostId=${encodeURIComponent(session.hostId)}`);
       if (permissionModeReadOwner.current !== owner) return;
       const result = decodeReadonlyPermissionMode(raw, {hostId:session.hostId,harness:session.harness,sessionId:session.id});
       setPermissionModeRead(result);
-      setPermissionModeChoice(result.permissionState?.currentMode || "");
     } catch (error) {
       if (permissionModeReadOwner.current !== owner) return;
       setPermissionModeRead({ available: false, reason: (error as Error).message });
@@ -939,47 +912,6 @@ function App() {
     }
   }, [activeSession?.hostId, activeSession?.harness, activeSession?.id, showInspector]);
   React.useEffect(() => { void refreshPermissionModeState(); }, [refreshPermissionModeState]);
-  const applyPermissionMode = React.useCallback(async () => {
-    const session = activeSession;
-    const state = permissionModeRead?.permissionState;
-    const mode = permissionModeChoice;
-    if (!session?.hostId || !state || !state.canSetMode || state.scope !== "session"
-      || !state.supportedModes?.includes(mode) || state.pendingRequests.length > 0
-      || !state.currentMode || mode === state.currentMode || permissionModeSaving) return;
-    const prior = permissionModeAttempts.find((attempt) => attempt.status === "unknown"
-      && attempt.mode === mode && attempt.expectedCurrentMode === state.currentMode);
-    const attempt: PermissionModeAttempt = prior || { inputId: newInputId(), expectedCurrentMode: state.currentMode, mode, status: "unknown", at: new Date().toISOString() };
-    const prepared = [...permissionModeAttempts.filter((item) => item.inputId !== attempt.inputId), attempt];
-    setPermissionModeAttempts(prepared);
-    writePermissionModeAttempts(session.hostId, session.harness, session.id, prepared);
-    setPermissionModeSaving(true);
-    setPermissionModeError(undefined);
-    try {
-      const response = await fetch(`/api/sessions/${encodeURIComponent(session.harness)}/${encodeURIComponent(session.id)}/permissions`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        signal: AbortSignal.timeout(15_000),
-        body: JSON.stringify({ hostId: session.hostId, inputId: attempt.inputId, expectedCurrentMode: attempt.expectedCurrentMode, mode: attempt.mode }),
-      });
-      const receipt = await response.json().catch(() => undefined) as { ok?: boolean; state?: "accepted" | "unknown" | "not_attempted"; error?: string } | undefined;
-      if (receipt?.ok && receipt.state === "accepted") {
-        const completed = prepared.map((item) => item.inputId === attempt.inputId ? { ...item, status: "accepted" as const } : item);
-        setPermissionModeAttempts(completed);
-        writePermissionModeAttempts(session.hostId, session.harness, session.id, completed);
-        await refreshPermissionModeState();
-      } else if (receipt?.state === "not_attempted") {
-        const remaining = prepared.filter((item) => item.inputId !== attempt.inputId);
-        setPermissionModeAttempts(remaining);
-        writePermissionModeAttempts(session.hostId, session.harness, session.id, remaining);
-        setPermissionModeError(receipt.error || "Режим не изменён.");
-        await refreshPermissionModeState();
-      } else {
-        setPermissionModeError(receipt?.error || "Исход смены режима неизвестен. Идентификатор попытки сохранён; автоматического повтора не будет.");
-      }
-    } catch (error) {
-      setPermissionModeError(`Исход смены режима неизвестен. Идентификатор попытки сохранён: ${(error as Error).message}`);
-    } finally { setPermissionModeSaving(false); }
-  }, [activeSession?.hostId, activeSession?.harness, activeSession?.id, permissionModeRead?.permissionState, permissionModeChoice, permissionModeAttempts, permissionModeSaving, refreshPermissionModeState]);
   // Факты работы сессии нужны только правой панели: пока её нет, панель их не читает.
   const sessionFacts = useSessionFacts(activeSession, showInspector, details?.messages.length ?? 0);
   // Машины флота для блока рабочего места: подпись машины и её точный идентификатор.
@@ -2072,7 +2004,7 @@ function App() {
         changeSessionModel, appendVoiceTranscript, stopError, stopSending, supportsSteer, canOfferSendMode, clickSendButton
       }} />}
     </section>}
-    {!dedicatedSection && activeKey && showInspector && !showCreateSession && !showWorkflows && !showStatistics && !showJobs && <SessionInspector data={{activeKey, activeSession, sessionSettingsReturn, closeSessionInspector, sessionAutostart, sessionAutostartSaving, sessionAutostartError, inheritSessionAutostart, toggleSessionAutostart, autopilotSession, autopilotSessionSaving, autopilotSessionError, autopilotPolicyDraft, inheritAutopilotSession, toggleAutopilotSession, permissionModeLoading, permissionModeSaving, permissionModeRead, permissionModeChoice, permissionModeError, permissionModeAttempts, refreshPermissionModeState, setPermissionModeChoice, applyPermissionMode, sessionFacts, selectedModel, details, remoteSelection, detailAttributes, detailsVerified, cachedDetails, visualizationUrl, sending, runAction, detailsError}} />}
+    {!dedicatedSection && activeKey && showInspector && !showCreateSession && !showWorkflows && !showStatistics && !showJobs && <SessionInspector data={{activeKey, activeSession, sessionSettingsReturn, closeSessionInspector, sessionAutostart, sessionAutostartSaving, sessionAutostartError, inheritSessionAutostart, toggleSessionAutostart, autopilotSession, autopilotSessionSaving, autopilotSessionError, autopilotPolicyDraft, inheritAutopilotSession, toggleAutopilotSession, permissionModeLoading, permissionModeRead, refreshPermissionModeState, sessionFacts, selectedModel, details, remoteSelection, detailAttributes, detailsVerified, cachedDetails, visualizationUrl, sending, runAction, detailsError}} />}
   </main>;
 }
 
