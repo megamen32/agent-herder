@@ -33,11 +33,25 @@ async function chatGptDots(request, {get, fail, sameAccount, visible}) {
     }
     if (request.history && request.before !== undefined && doc.id !== request.tbo) fail('identity');
     const path = '/backend-api/messaging/rooms/' + doc.messaging_room_id + '/messages';
+    const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+    // Keep count evidence even without a readable name. Only bounded name and MIME
+    // strings may cross CDP; never the provider IDs, addresses, grants or contents.
+    const attachmentMetadata = entries => Array.isArray(entries) ? entries.map(entry => {
+      if (!object(entry)) return null;
+      if (!object(entry.file)) return {};
+      const file = {};
+      for (const key of ['name','mime_type']) {
+        if (typeof entry.file[key] === 'string' && entry.file[key].length <= 255) file[key] = entry.file[key];
+      }
+      return {file};
+    }) : null;
     if (!request.history) {
       const page = await get(path);
       if (!await sameAccount()) fail('account');
       const items = Array.isArray(page?.items) ? page.items.map(item => ({
-        id: item?.id, account_user_id: item?.account_user_id, content: {text: item?.content?.text},
+        id: item?.id, account_user_id: item?.account_user_id, content: {text: item?.content?.text,
+          ...(item?.deleted_at == null && object(item?.content) && Object.hasOwn(item.content, 'attachments') ?
+            {attachments: attachmentMetadata(item.content.attachments)} : {})},
         created_at: item?.created_at, deleted_at: item?.deleted_at ?? null,
       })) : null;
       return {tbo: doc, page: {items, prev_cursor: page?.prev_cursor ?? null, next_cursor: page?.next_cursor ?? null}};
@@ -53,7 +67,6 @@ async function chatGptDots(request, {get, fail, sameAccount, visible}) {
     if (request.receiptRead === true) window[Symbol.for('agent-herder.chatgpt.read-cache')]?.entries.delete(path + query);
     const page = await get(path + query);
     if (!await sameAccount()) fail('account');
-    const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
     // Keep only the relevant scalar or an explicit invalid-type marker.
     const scalar = value => value === undefined || value === null || typeof value === 'string' ? value : false;
     const items = Array.isArray(page?.items) && page.items.length <= 1000 ? page.items.map(item => {
@@ -67,8 +80,7 @@ async function chatGptDots(request, {get, fail, sameAccount, visible}) {
         row.content = {};
         if (Object.hasOwn(item.content, 'text')) row.content.text = scalar(item.content.text);
         if (Object.hasOwn(item.content, 'attachments')) {
-          // Only count/type evidence crosses CDP; no attachment fields/contents.
-          row.content.attachments = Array.isArray(item.content.attachments) ? item.content.attachments.map(file => object(file) ? {} : null) : null;
+          row.content.attachments = attachmentMetadata(item.content.attachments);
         }
       }
       return row;

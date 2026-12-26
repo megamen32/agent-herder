@@ -7,7 +7,7 @@
 //!
 //! In herder a Dot is the session `dot_<prefix>_<id>`: a `~` is not a valid route, `_` never occurs in
 //! either part. Every function here is pure: it decides over JSON the page already loaded.
-use super::{NormalizedMessage, Role};
+use super::{BrowserAttachment, BrowserFile, NormalizedMessage, Role};
 use serde_json::{Value, json};
 
 const SESSION: &str = "dot_";
@@ -103,6 +103,26 @@ pub fn messages(page: &Value, own: &str) -> Vec<NormalizedMessage> {
         .filter(|row| seen.insert(row.id.clone())).collect()
 }
 
+/// Metadata-only display IDs cannot pass the native download ID validation.
+/// Each ordinal is scoped to its message, with no provider ID or URL exposed.
+fn attachment_metadata(content: &Value) -> Vec<BrowserFile> {
+    content["attachments"].as_array().into_iter().flatten().enumerate().filter_map(|(index, entry)| {
+        let file = &entry["file"];
+        let mut metadata = BrowserAttachment {
+            name: file["name"].as_str()?.to_owned(),
+            mime_type: file["mime_type"].as_str().unwrap_or("application/octet-stream").to_owned(),
+            data_base64: String::new(),
+        };
+        // An absent or invalid MIME is unknown; it must not hide a valid name.
+        if metadata.validate().is_err() {
+            metadata.mime_type = "application/octet-stream".into();
+            metadata.validate().ok()?;
+        }
+        Some(BrowserFile {id: format!("dot-display:{index}"), name: metadata.name,
+            mime_type: metadata.mime_type, image: false})
+    }).collect()
+}
+
 fn message_row(item: &Value, own: &str) -> Option<NormalizedMessage> {
     if !item["deleted_at"].is_null() { return None; }
     let (id, text) = (item["id"].as_str().filter(|id| !id.is_empty())?, item["content"]["text"].as_str()?);
@@ -111,7 +131,7 @@ fn message_row(item: &Value, own: &str) -> Option<NormalizedMessage> {
         id: id.to_owned(),
         role,
         text: text.to_owned(),
-        attachments: Vec::new(),
+        attachments: attachment_metadata(&item["content"]),
         create_time: item["created_at"].as_str().and_then(seconds),
         model: None,
         phase: None,
@@ -538,6 +558,7 @@ mod tests {
         assert!(rows[1].attachments.is_empty());
         assert!(!serde_json::to_string(&rows).unwrap().contains("private"));
         assert_eq!(rows[0].attachments.iter().map(|f|&f.id).collect::<std::collections::HashSet<_>>().len(),3);
+        assert!(rows[0].attachments.iter().all(|file| !super::super::native::native_id(&file.id)), "display IDs must never be downloadable native IDs");
     }
 
     #[test]

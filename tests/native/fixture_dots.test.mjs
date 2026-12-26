@@ -86,6 +86,8 @@ test("Dot history uses the observed before query and preserves only validation e
   const older = await operation({op:"dotRead",tbo:DOT_TBO,scope,history:true,limit:20,before:anchor},context);
   assert.equal(calls.at(-1),roomPath+"?before="+encodeURIComponent(anchor)+"&limit=20");
   assert.deepEqual(older.tbo,document);
+  const quick = await operation({op:"dotRead",tbo:DOT_TBO,scope,history:false},context);
+  assert.deepEqual(quick.page.items[1].content,first.page.items[1].content,"quick read retains the same bounded file metadata");
   await assert.rejects(operation({op:"dotRead",tbo:DOT_TBO,scope:"wrong-document",history:true,limit:20}, {
     ...context,get:async()=>({...document,id:"different"})}), /identity|invalid/);
 });
