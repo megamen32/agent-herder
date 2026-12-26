@@ -15,13 +15,14 @@ import {remoteReadQuery,remoteSessionStorage} from './session-control.js';
 import {fleetSessionStatus} from './session-labels.js';
 import {readStoredOutbox,writeStoredOutbox,appendOutboxEntry,updateOutboxEntry,newInputId,classifyMessageDelivery,reconcileMessageStatus,deliveryConnectionFailure,outboxStatusLabel,readDefaultDeliveryMode,type OutboxEntry,type DeliveryMode} from '../composer-delivery.js';
 import {projectDeliveredChat} from '../delivered-chat.js';
+import {QuotaStopLine} from '../quota-recovery-controls.js';
 type View={hostId:string;details:{session:{id:string;harness:string;hostId?:string;title?:string;cwd?:string;model?:string;status?:string};historyUnavailable?:boolean;readOnly?:boolean;messages?:SessionMessageView[]}};
 function matchesOwnerSession(address:MeshAddress,session:View['details']['session']|undefined):boolean {
  return session?.id===address.nativeSessionId&&session.harness===address.harness
   &&(session.hostId===undefined||session.hostId===address.hostId);
 }
 type DisplayTranscriptEvent = Omit<NativeTranscriptEvent,'sequence'> & {sequence?:number; displayMessage?:SessionMessageView};
-export type TranscriptView={scope:{hostId:string;harness:string;nativeSessionId:string};events:(DisplayTranscriptEvent|CodexHistoryEvent)[];totalEvents?:number;unknownRoleCount?:number;order?:'latest';nextCursor:string|null;complete:boolean;source:string};
+export type TranscriptView={scope:{hostId:string;harness:string;nativeSessionId:string};events:(DisplayTranscriptEvent|CodexHistoryEvent)[];totalEvents?:number;unknownRoleCount?:number;order?:'latest';nextCursor:string|null;complete:boolean;source:string;quotaStop?:{state:string;messageId:string;observedAtMs:number}};
 export type TranscriptUpdate = 'replace' | 'older' | 'refresh';
 type TranscriptRouteResponse={session:{id:string;harness:string;status:string;lastActivity:string};transcript:TranscriptView;steerEndpoint:string};
 type DisplayMessage={message:SessionMessageView;attribution:string;visualRole:string};
@@ -153,7 +154,7 @@ export function mergeTranscriptPageIfCurrent(current:TranscriptView|undefined,in
   const first=incoming.events[0]?.eventId;
   const boundary=current.events.findIndex(event=>event.eventId===first);
   if(incoming.source!==current.source||incoming.complete||boundary<=0)return incoming;
-  return {...current,events:[...current.events.slice(0,boundary),...incoming.events]};
+  return {...current,quotaStop:incoming.quotaStop,events:[...current.events.slice(0,boundary),...incoming.events]};
  }
  if(incoming.order==="latest")return {...incoming,events:prependHistory(current.events,incoming.events)};
  const seen=new Set(current.events.map(event=>event.eventId));
@@ -257,7 +258,7 @@ export async function fetchIntegratorTranscriptPage(input:{
    throw new Error('Машина не вернула запрошенную страницу последних событий.');
   }
   const events=eventPage?page.events:(page.items as CodexHistoryItem[]).map(codexHistoryEvent).reverse();
-  return {...value,transcript:{scope:page.scope,order:'latest',nextCursor:page.nextCursor,complete:page.complete,source:page.source,unknownRoleCount:page.unknownRoleCount,events}};
+  return {...value,transcript:{scope:page.scope,order:'latest',nextCursor:page.nextCursor,complete:page.complete,source:page.source,unknownRoleCount:page.unknownRoleCount,quotaStop:page.quotaStop,events}};
  }
  if(!Array.isArray(page.events))throw new Error('Машина вернула некорректную историю сессии.');
  return value;
@@ -356,6 +357,9 @@ export function RemoteSessionView({address,host,scope,cache,onClose,renderMessag
    onScroll={event=>{if(scrolledUp(event.currentTarget))readOlder(event.currentTarget.scrollTop);}}
    onWheel={event=>{if(event.deltaY<0&&event.currentTarget.scrollTop===0)readOlder();}}>
    {latest&&currentTranscript?.nextCursor&&<button type="button" className="quiet-button" disabled={loadingMore} onClick={()=>readOlder()}>Загрузить более ранние события</button>}{loading&&!currentView&&<div className="session-loading-chat" role="status" aria-live="polite"><div className="session-loading-orbit"><span /><span /><span /></div><strong>Загружаю историю сессии</strong><small>Читаю переписку выбранной машины; сохранённая история откроется сразу, свежие сообщения подтянутся сами.</small></div>}{displayMessages.length===0&&currentView?.details.historyUnavailable&&<p>История пока недоступна.</p>}<HistoryRoleWarning count={currentTranscript?.unknownRoleCount}/>{transcriptError&&<p role="alert" className="remote-chat-error">{transcriptError}</p>}{displayMessages.map(({message:m,attribution,visualRole},i)=>{const body=renderMessage?renderMessage(m):<div className="message-body"><pre>{m.text??payloadText(m.parts.map(part=>part.input??part.output).find(value=>value!==undefined)??'')??''}</pre></div>;if(body==null)return null;return <article className={`message ${visualRole}`} key={m.id??i} data-event-id={m.id} data-turn-id={m.turnId}><div className="message-meta"><strong>{attribution}</strong>{m.timestamp&&<time>{new Date(m.timestamp).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})}</time>}</div>{body}</article>;})}{!latest&&currentTranscript?.nextCursor&&<button type="button" className="quiet-button" disabled={loadingMore} onClick={()=>void readTranscript(currentTranscript.nextCursor??undefined)}>{loadingMore?'Загружаю…':'Загрузить следующую страницу истории'}</button>}</div>
+  {currentTranscript && freshHistory && session?.status === 'idle' && <QuotaStopLine proof={currentTranscript.quotaStop}
+    latestMessageId={currentTranscript.events.at(-1)?.eventId === currentView?.details.messages?.at(-1)?.id ? currentTranscript.events.at(-1)?.eventId : undefined}
+    pending={sending || !!action || actionUnknown || entries.some(entry => entry.createdAt >= (currentTranscript.quotaStop?.observedAtMs ?? 0))}/>}
   <div className="composer-stack">{captured.harness==='zcode'&&<QueueProcessingControl target={{hostId:captured.hostId,harness:captured.harness,sessionId:captured.nativeSessionId}} readState={readSessionQueueProcessing} resume={submitSessionQueueProcessing}/>}{projection.pending.map(entry=><article className={`composer-outbox-entry status-${entry.status}`} key={entry.inputId}><div className="composer-outbox-meta"><span>{outboxStatusLabel(entry.status)}</span>{entry.status==='unknown'&&<button type="button" onClick={()=>void check(entry)}>Проверить доставку</button>}</div><div className="composer-outbox-text">{entry.text}</div>{entry.error&&<small>{entry.error}</small>}</article>)}
   <form className="composer" onSubmit={e=>e.preventDefault()}><div className="composer-left"><select aria-label="Режим отправки" value={mode} onChange={e=>setMode(e.target.value as DeliveryMode)}><option value="queue">После ответа</option><option value="steer">В текущий ход</option></select></div><textarea aria-label="Сообщение удалённой сессии" placeholder={readOnly?'История доступна только для чтения':available?'Работайте с агентом':'Подключаю выбранную сессию…'} value={text} disabled={!available} onChange={e=>setText(e.target.value)} onKeyDown={e=>{if(isComposerSubmitShortcut(e)){e.preventDefault();void submit();}}}/><VoiceComposerControl key={key} sessionKey={key} disabled={!available||sending} onTranscript={transcript=>setText(current=>current?`${current}${current.endsWith('\n')?'':'\n'}${transcript}`:transcript)}/><ComposerSendControl disabled={!available||!text.trim()} busy={sending} onSend={nextMode=>{if(nextMode)setMode(nextMode);void submit(nextMode??mode);}} title={mode==='queue'?'Отправить после ответа агента':'Передать в текущий ход агента'}/></form></div>
  </section>;
