@@ -22,7 +22,7 @@ pub struct Start {
 
 /// Items to start now, at most `parallel` in work, the longest chain first.
 /// An item without a size, a folder or a place to run is left alone.
-pub fn startable(channel: &Channel, topic: &str, models: &WorkerModels, parallel: usize, now_ms: i64, run: &str) -> Vec<Start> {
+pub fn startable(channel: &Channel, topic: &str, models: &WorkerModels, parallel: usize, now_ms: i64, run: &str, follows_checks: bool) -> Vec<Start> {
     let folder = models.projects.get(topic).and_then(|project| project.folder.clone());
     let Some(folder) = folder else { return vec![] };
     let of = |wanted| move |task: &&Task| standing(channel, task, now_ms) == wanted;
@@ -37,7 +37,7 @@ pub fn startable(channel: &Channel, topic: &str, models: &WorkerModels, parallel
         (!route.is_empty()).then(|| Start {
             id: task.id.clone(),
             me: format!("{HANDS}{run}"),
-            prompt: prompt(channel, topic, task),
+            prompt: prompt(channel, topic, task, follows_checks),
             route,
             folder: folder.clone(),
         })
@@ -46,7 +46,8 @@ pub fn startable(channel: &Channel, topic: &str, models: &WorkerModels, parallel
 }
 
 /// What the worker needs and nothing else.
-fn prompt(channel: &Channel, topic: &str, task: &Task) -> String {
+fn prompt(channel: &Channel, topic: &str, task: &Task, follows_checks: bool) -> String {
+    let _ = follows_checks;
     let before = task.after.iter().filter_map(|id| channel.tasks.get(&id.trim().to_lowercase()));
     let left: String = before
         .filter_map(|task| Some(format!("\n- {}: {}", task.id, task.goal.note.as_deref()?)))
@@ -126,8 +127,18 @@ mod tests {
     }
 
     fn ids(file: &str, topic: &str, parallel: usize) -> Vec<String> {
-        let starts = startable(&fold(file), topic, &models(), parallel, 0, "r1");
+        let starts = startable(&fold(file), topic, &models(), parallel, 0, "r1", false);
         starts.into_iter().map(|start| start.id).collect()
+    }
+
+    #[test]
+    fn the_pr_instruction_waits_for_a_workflow_that_follows_checks() {
+        let file = item("ui", r#","size":"S""#);
+        for (follows_checks, wanted) in [(false, false), (true, true)] {
+            let start = &startable(&fold(&file), "p", &models(), 1, 0, "r1", follows_checks)[0];
+            let said = start.prompt.contains("with its address (https://github.com/OWNER/REPO/pull/N) in pr");
+            assert_eq!(said, wanted, "{follows_checks}: {}", start.prompt);
+        }
     }
 
     #[test]
@@ -153,7 +164,7 @@ mod tests {
         let file = item("api", r#","state":"done","note":"PR 7""#)
             + &item("other", r#","state":"done","note":"not yours""#)
             + &item("ui", r#","size":"S","after":["API"],"check":"page opens""#);
-        let start = &startable(&fold(&file), "p", &models(), 1, 0, "r1")[0];
+        let start = &startable(&fold(&file), "p", &models(), 1, 0, "r1", false)[0];
         assert_eq!((start.me.as_str(), start.folder.as_str()), ("herder-hands-r1", "/srv/p"));
         for part in ["do ui", "Done when: page opens", "- api: PR 7"] {
             assert!(start.prompt.contains(part), "{part}: {}", start.prompt);
@@ -164,7 +175,7 @@ mod tests {
     #[test]
     fn the_first_line_names_the_item_so_the_sessions_tell_themselves_apart() {
         let file = item("relay-off-reason", r#","size":"S""#);
-        let start = &startable(&fold(&file), "p", &models(), 1, 0, "r1")[0];
+        let start = &startable(&fold(&file), "p", &models(), 1, 0, "r1", false)[0];
         let first = start.prompt.lines().next().unwrap();
         assert!(first.starts_with("relay-off-reason:"), "{first}");
         let title = child_title("hand-out", None, &start.prompt);
