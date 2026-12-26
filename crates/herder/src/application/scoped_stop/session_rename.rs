@@ -336,6 +336,20 @@ mod tests {
         }
     }
     #[test]
+    fn prior_warning_requires_internal_rename_and_survives_state_settlement() {
+        let c=crate::store::unfenced_schema();
+        let id=format!("rename:{}","a".repeat(64));
+        let task=format!("task:{id}");
+        c.execute("INSERT INTO tasks VALUES(?1,'p','completed','now','now',NULL,?2)",params![task,r#"{"state":"unknown"}"#]).unwrap();
+        c.execute("INSERT INTO intents VALUES(?1,?2,'p','s','panel-rename-v1:11111111-2222-4333-8444-555555555555',?3,'rejected',NULL,'now','now','later')",
+            params![id,task,format!("rename-v1:{}","b".repeat(64))]).unwrap();
+        c.execute("INSERT INTO intents VALUES('mcp-delivery-intent:spoof','spoof','p','other','panel-rename-v1:aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee','sha256-dispatch-v1:spoof','unknown',NULL,'now','now','later')",[]).unwrap();
+        assert!(prior_unknown(&c,"p","s").unwrap(),"retained unknown result remains authoritative for warning even after generic state settlement");
+        assert!(!prior_unknown(&c,"p","other").unwrap(),"caller key cannot create a rename warning");
+        c.execute("UPDATE tasks SET result_json=?2 WHERE task_id=?1",params![task,r#"{"state":"not_attempted"}"#]).unwrap();
+        assert!(!prior_unknown(&c,"p","s").unwrap(),"proven pre-write refusal has no uncertainty");
+    }
+    #[test]
     fn typed_prior_and_title_and_exact_receipt() {
         let target = Target {
             host_id: "h".into(),

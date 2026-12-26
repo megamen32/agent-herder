@@ -436,6 +436,21 @@ mod retry_tests {
     }
 
     #[test]
+    fn rename_is_not_a_delivery_snapshot_even_after_interrupted_claim() {
+        let db=crate::store::unfenced_schema();
+        db.execute_batch("INSERT INTO session_bindings VALUES('s','n','i','native');
+           INSERT INTO humanstop_sessions VALUES('s','g','scope','now');
+           INSERT INTO humanstop_scopes VALUES('s','global'),('s','session:s');").unwrap();
+        let id=format!("rename:{}","a".repeat(64));
+        let task=format!("task:{id}");
+        db.execute("INSERT INTO tasks VALUES(?1,'p','working','now','now',NULL,NULL)",[&task]).unwrap();
+        db.execute("INSERT INTO intents VALUES(?1,?2,'p','s','panel-rename-v1:11111111-2222-4333-8444-555555555555',?3,'dispatching',NULL,'now','now','later')",
+            params![id,task,format!("rename-v1:{}","b".repeat(64))]).unwrap();
+        assert!(delivery_snapshot(&db,&task,"p","g").unwrap().is_none());
+        db.execute("INSERT INTO humanstop_dispatches VALUES(?1,'scope','handing_off','now')",[&id]).unwrap();
+        assert!(delivery_snapshot(&db,&task,"p","g").unwrap().is_some(),"actual delivery dispatch is never excluded by metadata");
+    }
+    #[test]
     fn retry_policy_distinguishes_transient_from_terminal_results() {
         let cases = [
             (Ok(Reconciliation::Unknown), true),
