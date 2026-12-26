@@ -26,9 +26,10 @@ impl PageConnection {
                 // The command was rejected before it ran: take the tab again (a new lease) and repeat it once.
                 crate::adapters::chatgpt::diag_emit("chatgpt command rejected for a lost lease: claimed again, repeated once");
                 reclaim_lease(mcp, browser_id, *tab, lease).await?;
-                let mut again = args;
+                let (mcp, mut again) = (mcp.clone(), args);
                 again["leaseId"] = json!(lease.id);
-                call_mcp(mcp.clone(), "browser_cdp", again).await?
+                self.rebind_network_script().await;
+                call_mcp(mcp, "browser_cdp", again).await?
             }
             other => other.map_err(super::super::refusal::map_mcp_error)?,
         };
