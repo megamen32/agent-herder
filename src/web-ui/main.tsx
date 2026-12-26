@@ -50,7 +50,7 @@ import { groupSessionMessages, joinAssistantTurnMessages } from "./message-group
 import { normalizeSessionMessages } from "./session-message-normalize.js";
 import { projectDeliveredChat, resolveDeliveredImages } from "./delivered-chat.js";
 import { sessionPinKey} from './session-pins.js';
-import {SessionList, EmptyChatActions, ChatHeader, useSessionPins, sessionAddress, restoreAddress, resolveAddressLink, selectedTurn} from './session-sidebar.js';
+import {SessionList, EmptyChatActions, ChatHeader, SESSION_LIST_WINDOW, readSessionListWindow, useSessionPins, sessionAddress, restoreAddress, resolveAddressLink, selectedTurn} from './session-sidebar.js';
 import { MessageAdmissionDispatcher, appendOutboxEntry, beginOutboxAttempt, canDeleteOutboxEntry, canSteerOutboxEntry, cancelOutcomeOfJob, classifyMessageDelivery, deliveryConnectionFailure, deliveryModeLabel, isOutboxUnfinished, isTerminalJobState, newInputId, outboxStatusLabel, planContinuation, readDefaultDeliveryMode, readDeliveryModePinned, readOutboxJobId, readStoredOutbox, reconcileMessageStatus, removeOutboxEntry, updateOutboxEntry, withOutboxJobId, writeDefaultDeliveryMode, writeDeliveryModePinned, writeStoredOutbox, type CancelOutcome, type DeliveryMode, type OutboxEntry } from "./composer-delivery.js";
 import { formatJsonPayload, readJsonRenderingOptOut, splitSystemBlocks, writeJsonRenderingOptOut } from "./json-rendering.js";
 import { applyTheme, readTheme, writeTheme, type HerderTheme } from "./theme.js";
@@ -106,7 +106,6 @@ const SHOW_DEBUG_TIMINGS = new URLSearchParams(window.location.search).has("debu
  * window and shows the counter of the whole list, so the owner knows that
  * the list is longer than the window and can load more.
  */
-const SESSION_LIST_WINDOW = 100;
 
 const shortModel = (value?: string) => (value ? value.split("/").pop() || value : "");
 
@@ -511,7 +510,6 @@ function App() {
   const [showScrollToLatest, setShowScrollToLatest] = React.useState(false);
   const chatScrollRef = React.useRef<HTMLDivElement>(null);
   const shouldFollowRef = React.useRef(true);
-
   const [chatPage,setChatPage]=React.useState<ChatPage>();
   const [chatError,setChatError]=React.useState("");
   const params=new URLSearchParams({scope,status:listStatusFilter,host:listSettings.hostId||"",folder:listSettings.cwd,project:listSettings.project,harness:listSettings.harness,sort:listSettings.sort,includeFinished:listSettings.showAll?"1":"0",search:sessionSearch});
@@ -531,14 +529,11 @@ function App() {
     const id=++requestNumber.current;
     sessionsLastReadRef.current=Date.now();
     setSessionsRefreshing(true);
-    const query=new URLSearchParams(key);
-    query.set("limit",String(SESSION_LIST_WINDOW));
-    if(append)query.set("cursor",previous!.nextCursor!);
+    const current=()=>question.current===key&&requestNumber.current===id;
+    const read=async(limit:number,cursor?:string):Promise<ChatPage>=>{const query=new URLSearchParams(key);query.set("limit",String(limit));if(cursor)query.set("cursor",cursor);try{return await api<ChatPage>("/api/fleet/chats?"+query);}catch(error){if(!current())throw error;return api<ChatPage>("/api/sessions?panel=1&"+query);}};
     try {
-      let answer:ChatPage;
-      try {answer=await api<ChatPage>("/api/fleet/chats?"+query);}
-      catch {answer=await api<ChatPage>("/api/sessions?panel=1&"+query);}
-      if(question.current!==key || requestNumber.current!==id)return false;
+      const answer=append?await read(SESSION_LIST_WINDOW,previous!.nextCursor!):await readSessionListWindow(previous?.sessions.length??0,read,current);
+      if(!current()||!answer)return false;
       const rows=append && previous ? [...new Map([...previous.sessions,...answer.sessions].map(row=>[draftKey(keyOf(row),row.hostId),row])).values()] : answer.sessions;
       chatPageRef.current={key,page:{...answer,sessions:rows}};
       setChatPage(chatPageRef.current.page);
@@ -556,7 +551,7 @@ function App() {
   },[]);
   React.useEffect(()=>{
     const timer=setTimeout(()=>{void loadSessions();},100);
-    const refresh=setInterval(()=>{if(!document.hidden && (chatPageRef.current?.page.sessions.length??0)<=SESSION_LIST_WINDOW)void loadSessions();},SESSION_LIST_REFRESH_MS);
+    const refresh=setInterval(()=>{if(!document.hidden)void loadSessions();},SESSION_LIST_REFRESH_MS);
     return ()=>{clearTimeout(timer);clearInterval(refresh);};
   },[query,loadSessions]);
   const loadMoreSessions=()=>loadSessions(true);

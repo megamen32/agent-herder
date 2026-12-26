@@ -24,6 +24,7 @@ PERMISSION_FILES = (
     "src/web-ui/workflow-api.ts", "src/web-ui/workflow-screen.tsx", "tests/native/web_ui_workflow_run_receipt.mjs", "tests/workflow-web-ui.test.tsx",
     "src/web-ui/scheduled-tasks.tsx", "src/web-ui/quota-panel.tsx",
     "tests/native/web_ui_jobs_statistics.mjs",
+    "src/web-ui/session-sidebar.tsx", "tests/native/web_ui_session_pagination.mjs",
     "src/web-ui/quota-recovery-controls.tsx", "src/web-ui/fleet/RemoteSessionView.tsx",
     "tests/quota-recovery-controls.test.ts", "tests/native/web_ui_quota_wait.mjs",
     "tests/l69-ui-label-hint.test.ts", "crates/herder-http/src/panel/actions/session_rename.rs",
