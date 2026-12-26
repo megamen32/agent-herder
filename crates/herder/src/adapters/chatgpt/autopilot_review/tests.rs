@@ -228,3 +228,15 @@ fn the_leader_waits_for_a_check_that_is_still_running() {
     }
     assert!(!prompt.contains("Непройденная проверка CI"), "a running check is not a failed one");
 }
+
+/// Live 26.12.2026 (PR #1305): the site refused one call of the executor, and from then on it reported 12 turns in a row that
+/// it had called nothing. Every review said continue, until the 20 corrections were spent. The recorded question was put to
+/// two new Instant chats: without this rule the answer was `continue` again, with it `new_chat`.
+#[test]
+fn the_leader_moves_a_task_out_of_a_chat_that_does_nothing() {
+    let result = "Не могу выполнить требуемую проверку в этом ходе. Нового результата GPT Admin нет.";
+    let prompt = review_context(Some("PR с зелёными проверками"), Some(result), &["Два последних хода не содержат вызовов GPT Admin."], None, &[], 9, None, None);
+    for rule in ["два хода подряд не сделал ни одного действия", "не проси повторить его или обойти отказ", "если без отклонённого шага цели не достичь, это blocked"] {
+        assert!(prompt.contains(rule), "{rule}");
+    }
+}
