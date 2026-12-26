@@ -6,6 +6,8 @@ mod autostart;
 mod busy;
 mod actions;
 mod attachments;
+#[cfg(test)]
+mod attachment_delivery_tests;
 mod chats;
 mod listing;
 mod session_filter;
@@ -322,7 +324,7 @@ async fn details(
     let start = messages.len().saturating_sub(query.limit.unwrap_or(200));
     let messages: Vec<_> = messages[start..].iter().map(herder_http::history::displayed).collect();
     Ok(Json(
-        json!({"session":session,"messages":messages,"history":{"source":"native","complete":start==0 && result.pointer("/page/complete")==Some(&Value::Bool(true))}}),
+        json!({"session":session,"messages":messages,"attachmentDelivery":{"target":{"hostId":panel.host,"harness":harness,"sessionId":id},"instanceRef":context["owner"]["instance_ref"],"available":false,"reason":"attachment_delivery_not_ported"},"history":{"source":"native","complete":start==0 && result.pointer("/page/complete")==Some(&Value::Bool(true))}}),
     ))
 }
 #[derive(Deserialize)]
@@ -333,6 +335,7 @@ struct Message {
     input_id: String,
     host_id: Option<String>,
     human_requested: bool,
+    attachment_ids: Option<Vec<String>>,
 }
 fn missing_message_host(sources: usize, host: Option<&str>) -> bool {
     sources > 1 && host.is_none_or(|value| value.trim().is_empty())
@@ -358,6 +361,9 @@ async fn message(
 ) -> Result<Json<Value>, Error> {
     if !input.human_requested || input.input_id.trim().is_empty() {
         return Err(error(StatusCode::BAD_REQUEST, "explicit input required"));
+    }
+    if input.attachment_ids.is_some_and(|ids| !ids.is_empty()) {
+        return Err((StatusCode::NOT_IMPLEMENTED, Json(json!({"error":"Передача вложений недоступна для выбранной сессии.","code":"attachment_delivery_not_ported","effect":"none"}))));
     }
     let mode = match input.mode.as_str() {
         "steer" => "current",
