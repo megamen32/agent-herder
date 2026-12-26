@@ -21,8 +21,13 @@ type ScheduledTask = {
 };
 type ScheduledTasksResponse = {
   tasks: ScheduledTask[];
-  errors?: Array<{ source: string; error: string }>;
+  errors: Array<{ source: string; error: string }>;
 };
+
+export function isScheduledTasksResponse(value: unknown): value is ScheduledTasksResponse {
+  const result = value as Partial<ScheduledTasksResponse> | null | undefined;
+  return Array.isArray(result?.tasks) && Array.isArray(result?.errors);
+}
 
 const stateLabels: Record<string, string> = {
   scheduled: "запланировано",
@@ -77,14 +82,14 @@ export function ScheduledTasksPanel() {
       const body = await response.json().catch(() => undefined) as ScheduledTasksResponse | { error?: string } | undefined;
       if (!response.ok) throw new Error((body && "error" in body && body.error) || "Не удалось прочитать расписания.");
       if (request !== readSequence.current) return;
-      const result = body as ScheduledTasksResponse;
-      const rows = Array.isArray(result.tasks) ? result.tasks : [];
+      if (!isScheduledTasksResponse(body)) throw new Error("Не удалось прочитать расписания: некорректный ответ.");
+      const rows = body.tasks;
       setTasks(rows);
       setCancelErrors(current => { const next = new Map(current); for (const task of rows) if (scheduledTerminal(task)) next.delete(scheduleKey(task)); return next; });
-      setErrors(Array.isArray(result.errors) ? result.errors : []);
+      setErrors(body.errors);
       setError(undefined);
     } catch (cause) {
-      if (request === readSequence.current) setError(cause instanceof Error ? cause.message : String(cause));
+      if (request === readSequence.current) setError((cause instanceof Error ? cause.message : String(cause)) || "Не удалось прочитать расписания.");
     } finally {
       if (request === readSequence.current) setLoading(false);
     }
@@ -136,7 +141,7 @@ export function ScheduledTasksPanel() {
     {visibleScheduledCancelWarnings(tasks,cancelErrors).map(warning => <div className="scheduled-tasks-warning" role="alert" key={warning}>{warning}</div>)}
     {errors?.map((item) => <div className="scheduled-tasks-warning" key={item.source}>Источник {item.source} недоступен: {item.error}</div>)}
     {loading && tasks.length === 0 && <div className="scheduled-tasks-empty">Загружаю расписание…</div>}
-    {!loading && tasks.length === 0 && !errors?.length && <div className="scheduled-tasks-empty">Запланированных задач нет.</div>}
+    {!loading && !error && tasks.length === 0 && !errors.length && <div className="scheduled-tasks-empty">Запланированных задач нет.</div>}
     <div className="scheduled-tasks-list">
       {tasks.map((task) => {
         const key = scheduleKey(task);
