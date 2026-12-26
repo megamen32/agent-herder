@@ -241,7 +241,9 @@ impl WorkflowApplication {
                             already_confirmed = true;
                             return;
                         }
-                        event["outcome"] = json!("started");
+                        // A repeated stop keeps the last answer until a new one
+                        // arrives: the record already proves that it was sent.
+                        if event["outcome"].is_null() { event["outcome"] = json!("started"); }
                     } else {
                         events.push(json!({"kind":"cancel", "key":key, "session_ref":session, "outcome":"started"}));
                     }

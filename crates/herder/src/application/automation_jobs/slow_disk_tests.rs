@@ -95,3 +95,29 @@ fn a_wait_for_the_disk_does_not_take_a_thread_of_the_server() {
     });
     assert!(seen.recv().unwrap(), "nothing else ran while the disk was slow");
 }
+
+/// A run stuck in `cancelling` recorded its 42 finished steps again on every
+/// tick and rewrote the whole job file each time: 40 MB/s without an end.
+#[test]
+fn a_change_that_changes_nothing_is_not_written() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("jobs.json");
+    let registry = JobRegistry::open(&path).unwrap();
+    let job = registry.start("workflow", "stuck", None).unwrap();
+    let saved = registry
+        .update(&job.id, |job| job.result = Some(serde_json::json!({"dispatch": {"0:exec": {"status": "completed"}}})))
+        .unwrap()
+        .unwrap();
+    let on_disk = || std::fs::File::open(&path).unwrap();
+    // The open handle keeps the old file, so a rewrite cannot reuse its inode.
+    let before = on_disk();
+    let same = registry
+        .update(&job.id, |job| job.result.as_mut().unwrap()["dispatch"]["0:exec"]["status"] = "completed".into())
+        .unwrap()
+        .unwrap();
+    assert_eq!(same, saved);
+    let inode = |file: &std::fs::File| std::os::unix::fs::MetadataExt::ino(&file.metadata().unwrap());
+    assert_eq!(inode(&before), inode(&on_disk()), "the job file was rewritten");
+    registry.update(&job.id, |job| job.progress = 1).unwrap();
+    assert_ne!(inode(&before), inode(&on_disk()), "a real change must be written");
+}

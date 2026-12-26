@@ -196,6 +196,11 @@ impl JobRegistry {
         }
         let before = job.clone();
         change(job);
+        // A tick may repeat what it already recorded. Every write replaces the
+        // whole job file, so a record that stays the same is not written.
+        if *job == before {
+            return Ok(Some(before));
+        }
         job.updated_at_ms = now_ms();
         let result = job.clone();
         let archived = self.publish(&store)?;
@@ -288,6 +293,11 @@ impl JobRegistry {
         }
         let before = job.clone();
         change(job);
+        // A tick may repeat what it already recorded. Every write replaces the
+        // whole job file, so a record that stays the same is not written.
+        if *job == before {
+            return Ok(Some(before));
+        }
         job.updated_at_ms = now_ms();
         let result = job.clone();
         self.persist(guard, &store, must_reach_disk(&before, &result))?;
