@@ -83,15 +83,16 @@ pub fn selected(
 /// not notify it twice. A bound caller session stays the creator.
 pub fn create_record(
     caller: Option<&DeliveryPeer>,
-    explicit_sender: bool,
+    explicit_parent: Option<&DeliveryPeer>,
     label: Option<&str>,
     callback_disabled: bool,
 ) -> AttributionRecord {
-    let cloud = explicit_sender && caller.is_some_and(crate::application::claude_web_parent::is_claude_web);
     AttributionRecord {
         callback_disabled,
-        created_by_session: caller.filter(|_| !cloud).cloned(),
-        parent_session: caller.cloned(),
+        created_by_session: caller
+            .or_else(|| explicit_parent.filter(|parent| !crate::application::claude_web_parent::is_claude_web(parent)))
+            .cloned(),
+        parent_session: explicit_parent.or(caller).cloned(),
         first_delivered_by_session: None,
         created_by_label: label.map(str::to_owned),
     }
@@ -173,7 +174,7 @@ impl ScopedAuthority {
         &self,
         session_ref: &str,
         caller: Option<&DeliveryPeer>,
-        explicit_sender: bool,
+        explicit_parent: Option<&DeliveryPeer>,
         fallback_label: Option<&str>,
         callback_disabled: bool,
     ) -> Result<(), ()> {
@@ -181,11 +182,12 @@ impl ScopedAuthority {
             || session_ref.len() > 4096
             || session_ref.chars().any(char::is_control)
             || caller.is_some_and(|peer| !valid_peer(peer))
+            || explicit_parent.is_some_and(|peer| !valid_peer(peer))
             || fallback_label.is_some_and(|label| !valid_label(label))
         {
             return Err(());
         }
-        let record = create_record(caller, explicit_sender, fallback_label, callback_disabled);
+        let record = create_record(caller, explicit_parent, fallback_label, callback_disabled);
         let scope = scope_key(session_ref);
         // The creator record decides whether the watchdog may continue the session at all, and the
         // caller drops this result: a gate that is merely busy right after a restart must not lose it.
@@ -415,13 +417,15 @@ mod tests {
         };
         let agent = peer("agent");
         let cases = [
-            (Some(&cloud), true, None, Some(&cloud)),
-            (Some(&cloud), false, Some(&cloud), Some(&cloud)),
-            (Some(&agent), true, Some(&agent), Some(&agent)),
-            (None, false, None, None),
+            (Some(&cloud), None, Some(&cloud), Some(&cloud)),
+            (Some(&agent), Some(&cloud), Some(&agent), Some(&cloud)),
+            (Some(&agent), None, Some(&agent), Some(&agent)),
+            (None, Some(&cloud), None, Some(&cloud)),
+            (None, Some(&agent), Some(&agent), Some(&agent)),
+            (None, None, None, None),
         ];
-        for (caller, explicit, created, parent) in cases {
-            let record = create_record(caller, explicit, Some("label"), true);
+        for (caller, parent_sender, created, parent) in cases {
+            let record = create_record(caller, parent_sender, Some("label"), true);
             assert_eq!(record.created_by_session.as_ref(), created);
             assert_eq!(record.parent_session.as_ref(), parent);
             assert!(record.callback_disabled);
