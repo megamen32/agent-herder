@@ -78,7 +78,7 @@ dto!(FindNamed {name:String,cwd:String;});
 dto!(ListSessions {;options:ListSessionsOptions});
 dto!(ListSessionsOptions {;limit:NonZeroU32,cwd:String});
 dto!(GetSession {id:String;options:GetSessionOptions});
-dto!(GetSessionOptions {;include_metrics:bool});
+dto!(GetSessionOptions {;include_metrics:bool,include_limit:bool});
 dto!(CoordinationAdmission {id:String,input_id:String;});
 dto!(Admission {id:String,input_id:String;cwd:String});
 dto!(History {id:String,limit:NonZeroU32;cursor:String});

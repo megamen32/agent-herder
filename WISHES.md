@@ -8,6 +8,8 @@
 
 ## Требования владельца
 
+- When a coordinator hits a real Claude limit, hand its work to one configured deputy and return the report to the lasting channel at reset.
+
 - OpenCode background jobs keep asks, status and stall detection busy until result delivery, with age limits and no change to human message delivery.
 
 ### Само управляет агентами и харнессами

@@ -28,7 +28,7 @@ pub fn fleet_route(
         }
         Request::Deliver(Deliver::Receipt { session_ref, .. })
         | Request::Session(
-            Session::Status { session_ref }
+            Session::Status { session_ref, .. }
             | Session::Messages { session_ref, .. }
             | Session::Search { session_ref, .. }
             | Session::LastAssistant { session_ref },
@@ -66,7 +66,7 @@ mod tests {
             Some((FleetTarget::Instance("opencode-local"), true))
         );
         assert!(fleet_route(&list(None)).is_none(), "a list without an instance has no single owner");
-        let status = Request::Session(Session::Status { session_ref: "session:a".into() });
+        let status = Request::Session(Session::Status { session_ref: "session:a".into(), include_limit: Some(true) });
         assert_eq!(fleet_route(&status).map(|(target, _)| target), Some(FleetTarget::Session("session:a")));
     }
 

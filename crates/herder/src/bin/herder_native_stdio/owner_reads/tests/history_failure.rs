@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn mcp_limit_read_uses_the_authorized_native_session() {
     let mut f = Fixture::new();
-    f.policy.harness = "claude-web".into();
+    f.policy.harness = "claude".into();
     f.own();
     let call = catalog::dispatch("session_status", json!({"session_ref":"owned","include_limit":true})).unwrap();
     assert_eq!(call.access, catalog::Access::Read);
@@ -22,6 +22,7 @@ fn chatgpt_status_uses_only_the_authorized_cached_route() {
     f.own();
     for request in [
         catalog::Session::Status {
+            include_limit: None,
             session_ref: "owned".into(),
         },
         catalog::Session::WatchSnapshot {

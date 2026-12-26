@@ -368,7 +368,7 @@ impl ApplicationPort for FakeReads {
                         ]
                     })))
                 }
-                catalog::Request::Session(catalog::Session::Status { session_ref }) => {
+                catalog::Request::Session(catalog::Session::Status { session_ref, .. }) => {
                     let status = |status: &str,
                                   ago: i64,
                                   assistant: Option<&str>,

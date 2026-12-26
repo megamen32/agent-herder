@@ -126,6 +126,7 @@ fn reply(path: &str) -> Option<Value> {
             {"payload":{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning"}}}
         ],"next_cursor":"ignore"}),
         _ if path == "/v1/sessions/session_01R/events?limit=100" => json!({"data":[{"rooms":FAR}]}),
+        _ if path == "/v1/sessions/session_01R" => json!({"id":"session_01R"}),
         _ if path.starts_with("/v1/sessions/session_01") => json!({"data":[]}),
         _ if path == "/v1/sessions/?limit=100" => json!({"data":[{"id":"session_01Own","title":"own","created_at":"2026-12-12T07:00:00Z"}],"has_more":false}),
         _ if path == "/v1/code/sessions/cse_01Long/events?limit=100&sort_order=desc" => json!({"next_cursor":"7","data":[
