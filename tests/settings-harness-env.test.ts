@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
 import { ALWAYS_FORBIDDEN_ENV, DEFAULT_ALLOWED_ENV, harnessEnv, harnessEnvNames } from "../src/web/settings-harness-env.js";
@@ -68,4 +69,13 @@ describe("the environment of a spawned harness process", () => {
     expect(names.allowed).not.toContain("NOTIFY_CENTER_TOKEN");
     expect(JSON.stringify(names)).not.toContain("the-center-token");
   });
+});
+
+// The dormant TS cache handoff was the final caller of the old workload launcher.
+it("retires the unreachable cache handoff and workload entrypoints without removing the environment contract", () => {
+  const root = new URL("../", import.meta.url);
+  for (const path of ["src/cache-handoff.ts", "src/workload-launcher.ts"]) {
+    expect(existsSync(new URL(path, root))).toBe(false);
+  }
+  expect(existsSync(new URL("src/web/settings-harness-env.ts", root))).toBe(true);
 });
