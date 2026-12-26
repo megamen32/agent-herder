@@ -67,6 +67,16 @@ pub fn listed(dot: &str, answer: &Value) -> Vec<(String, Option<String>, Value, 
         .collect()
 }
 
+/// Display evidence only, not a room admission or turn status.
+pub fn display_activity(answer: &Value) -> crate::adapters::browser::BrowserActivity {
+    use crate::adapters::browser::BrowserActivity::{Busy, Idle, Unknown};
+    let Some(rows) = answer["tasks"].as_array() else { return Unknown; };
+    let valid = |row: &Value| row["id"].as_str().and_then(session_id).is_some();
+    if rows.iter().any(|row| valid(row) && row["status"] == "in_progress") { return Busy; }
+    if answer["tasksComplete"] == true && rows.iter().all(|row| valid(row)
+        && matches!(row["status"].as_str(), Some("complete" | "needs_attention"))) { Idle } else { Unknown }
+}
+
 /// The transcript of an opened task, oldest first, and whether the site has more before it: what the page loaded for it, or
 /// the rows it shows when it did not load them again. `None` when the task was not opened.
 pub fn transcript(answer: &Value) -> Option<(Vec<NormalizedMessage>, bool)> {

@@ -53,6 +53,66 @@ fn now_ms() -> u64 {
     chrono::Utc::now().timestamp_millis().max(0) as u64
 }
 
+// The existing task look supplies display evidence independently of native
+// activity, which is still used for send/stop/recovery decisions.
+type DisplayKey = (std::path::PathBuf, String, String, String, String, String);
+#[derive(Default)]
+struct DisplayCache {
+    observed: HashMap<DisplayKey, (u64, BrowserActivity)>,
+    sending: HashMap<DisplayKey, usize>,
+}
+static DISPLAY: std::sync::LazyLock<Mutex<DisplayCache>> = std::sync::LazyLock::new(Default::default);
+
+fn display_key(config: &Config, dot: &str) -> DisplayKey {
+    (config.home.clone(), config.scope.clone(), config.identity.node_id.clone(), config.identity.instance_id.clone(),
+        config.identity.browser_context_id.clone(), dot.to_owned())
+}
+
+fn observe_display(config: &Config, dot: &str, activity: BrowserActivity) {
+    let now = now_ms();
+    let key = display_key(config, dot);
+    let mut cache = DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
+    cache.observed.retain(|_, (at, _)| now.checked_sub(*at).is_some_and(|age| age < LOOK_AGAIN_MS));
+    cache.observed.remove(&key);
+    if activity == BrowserActivity::Unknown || cache.sending.contains_key(&key) { return; }
+    if cache.observed.len() >= 1024 && let Some(oldest) = cache.observed.iter().min_by_key(|(_, (at, _))| *at).map(|(key, _)| key.clone()) {
+        cache.observed.remove(&oldest);
+    }
+    cache.observed.insert(key, (now, activity));
+}
+
+pub(super) fn decorate(config: &Config, dot: &str, row: &mut Value) {
+    if config.provider != Provider::ChatGpt || !dots::is_session(dot) { return; }
+    let key = display_key(config, dot);
+    let cache = DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
+    let activity = cache.observed.get(&key).filter(|(at, _)| now_ms().checked_sub(*at).is_some_and(|age| age < LOOK_AGAIN_MS))
+        .filter(|_| !cache.sending.contains_key(&key)).map_or(BrowserActivity::Unknown, |(_, activity)| *activity);
+    row["meta"]["dotDisplayActivity"] = json!(match activity {
+        BrowserActivity::Busy => "running", BrowserActivity::Idle => "idle", BrowserActivity::Unknown => "unknown",
+    });
+}
+
+/// Do not let a stale task list mark a room idle during or after a send.
+pub(super) struct DisplaySend(DisplayKey);
+impl Drop for DisplaySend {
+    fn drop(&mut self) {
+        let mut cache = DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = cache.sending.get_mut(&self.0) {
+            *count -= 1;
+            if *count == 0 { cache.sending.remove(&self.0); }
+        }
+        cache.observed.remove(&self.0);
+    }
+}
+pub(super) fn display_send(config: &Config, dot: &str) -> Option<DisplaySend> {
+    if config.provider != Provider::ChatGpt || !dots::is_session(dot) { return None; }
+    let key = display_key(config, dot);
+    let mut cache = DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
+    cache.observed.remove(&key);
+    *cache.sending.entry(key.clone()).or_default() += 1;
+    Some(DisplaySend(key))
+}
+
 /// Look at the tasks of the Dots that are due, behind the answer of a listing: in the tab that shows the Dot, or in the one
 /// tab that reads use. One look per account in `LOOK_AGAIN_MS`, however many tasks there are.
 pub(super) fn look_behind(config: &Config, chats: &Chats) {
@@ -69,6 +129,8 @@ pub(super) fn look_behind(config: &Config, chats: &Chats) {
     let config = config.clone();
     tokio::spawn(async move {
         for dot in dots {
+            // A failed/interrupted look cannot leave a previous idle observation.
+            observe_display(&config, &dot, BrowserActivity::Unknown);
             let found = look(&config, &dot).await;
             crate::adapters::chatgpt::diag_emit(&format!("chatgpt dot tasks looked at: {}", found.map_or_else(|why| format!("no ({why})"), |count| count.to_string())));
             schedule(&dot, next_look(found, now_ms()));
@@ -91,7 +153,10 @@ async fn look(config: &Config, dot: &str) -> Result<usize, &'static str> {
         }
     };
     match answer {
-        Ok(answer) => Ok(seen_chats::take_in_tasks(config, dot, &answer)),
+        Ok(answer) => {
+            observe_display(config, dot, dot_tasks::display_activity(&answer));
+            Ok(seen_chats::take_in_tasks(config, dot, &answer))
+        },
         // Another read had the turn.
         Err(RpcError::Paused(..)) => Err(BUSY),
         Err(_) => Err("page_failed"),
@@ -133,6 +198,39 @@ impl Sessions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_observation_is_scoped_and_send_invalidates_only_display() {
+        let config = Config {
+            provider: Provider::ChatGpt,
+            identity: crate::adapters::cdp::CdpTargetIdentity {node_id:"n".into(),instance_id:"i".into(),
+                browser_context_id:"c".into(),target_id:"t".into()},
+            endpoint:String::new(),scope:"dot-display-fixture".into(),origin_port:None,extension:None,
+            browser_id:None,bezbrowser_namespace:None,bezbrowser_legacy_namespace:None,bezbrowser:None,
+            home:"/dot-display-fixture".into(),cwd:"/dot-display-fixture".into(),
+        };
+        let dot=format!("dot_{}_{}", "a".repeat(64), "b".repeat(32));
+        let displayed=|config:&Config| {
+            let mut row=json!({"status":"idle","meta":{}});
+            decorate(config,&dot,&mut row);
+            assert_eq!(row["status"],"idle");
+            row["meta"]["dotDisplayActivity"].clone()
+        };
+        observe_display(&config,&dot,BrowserActivity::Busy);
+        assert_eq!(displayed(&config),"running");
+        let mut other=config.clone();other.scope="foreign".into();
+        assert_eq!(displayed(&other),"unknown");
+        observe_display(&config,&dot,BrowserActivity::Idle);
+        assert_eq!(displayed(&config),"idle");
+        let send=display_send(&config,&dot).unwrap();
+        observe_display(&config,&dot,BrowserActivity::Idle);
+        assert_eq!(displayed(&config),"unknown");
+        drop(send);
+        assert_eq!(displayed(&config),"unknown");
+        observe_display(&config,&dot,BrowserActivity::Busy);
+        observe_display(&config,&dot,BrowserActivity::Unknown);
+        assert_eq!(displayed(&config),"unknown");
+    }
 
     #[test]
     fn table_which_dots_are_looked_at() {
