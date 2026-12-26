@@ -118,7 +118,7 @@ home=Path(os.environ['HOME'])
 session={'id':'http-session','harness':'chatgpt','title':'Synthetic permission fixture','status':'idle','meta':{'nativeStateObserved':True},'cwd':os.getcwd(),'lastActivity':'2026-12-25T00:00:00Z'}
 for line in sys.stdin:
  r=json.loads(line); m=r['method']; params=r.get('params',{})
- if m=='initialize': v={'harness':'chatgpt','capabilities':{'methods':['init','listSessions','getSession','getSessionMessages','getPermissionState','respondPermission','sendMessage'],'deliveryModes':['queue'],'controlCapabilities':{'permissionReply':True}}}
+ if m=='initialize': v={'harness':'chatgpt','capabilities':{'methods':['init','listSessions','getSession','getSessionMessages','getPermissionState','respondPermission','sendMessage'],'deliveryModes':['queue'],'permissionReplyReadbackV1':True,'controlCapabilities':{'permissionReply':True}}}
  elif m=='init':v=None
  elif m=='listSessions':v=[session]
  elif m=='getSession':v=session
@@ -126,10 +126,11 @@ for line in sys.stdin:
  elif m=='getPermissionState':
   assert params.get('id')=='http-session',params
   (home/'permission_read_marker').write_text('read')
-  v={'target':{'hostId':'fixture-host','harness':'chatgpt','sessionId':'http-session'},'scope':'session','canSetMode':False,'pendingRequests':[{'id':'synthetic-pending','canRespond':True}],'observedAt':'2026-12-25T00:00:00Z'}
+  v={'target':{'hostId':'fixture-host','harness':'chatgpt','sessionId':'http-session'},'scope':'session','canSetMode':False,'pendingRequests':[] if (home/'synthetic_respond_marker').exists() else [{'id':'synthetic-pending','canRespond':True}],'observedAt':'2026-12-25T00:00:00Z'}
  elif m=='respondPermission':
   (home/'synthetic_respond_marker').write_text(json.dumps(params))
-  v={'ok':True} # deliberately no actual permission system or tool execution
+  assert params=={'id':'http-session','permissionId':'synthetic-pending','response':'allow','remember':False},params
+  v={'ok':True,'sessionId':'http-session','permissionReplyReceipt':{'receiptType':'permission-reply-readback-v1','sessionId':'http-session','permissionId':'synthetic-pending','response':'allow','acknowledged':True,'state':'request_gone'}}
  else:raise Exception(m)
  print(json.dumps({'jsonrpc':'2.0','id':r['id'],'result':v}),flush=True)
 "#;
@@ -171,5 +172,11 @@ async fn explicit_permission_button_reaches_registered_declared_ahap_owner() {
     let code=response.status();let body=response.json::<Value>().await.unwrap();
     let reached=root.path().join("synthetic_respond_marker").exists();
     eprintln!("actual owner POST status={code} body={body} synthetic_adapter_respond_reached={reached}");
-    assert!(code.is_success()&&body["ok"]==true&&reached,"declared synthetic pending request did not reach actual owner: {body}, reached={reached}");
+    assert!(code.is_success()&&body["state"]=="request_gone"&&reached,"declared synthetic pending request did not reach actual owner: {body}, reached={reached}");
+    let same=client.post(format!("{endpoint}/synthetic-pending")).json(&json!({"hostId":"fixture-host","response":"allow","remember":false})).send().await.unwrap().json::<Value>().await.unwrap();
+    assert_eq!(same["state"],"request_gone");
+    let opposite=client.post(format!("{endpoint}/synthetic-pending")).json(&json!({"hostId":"fixture-host","response":"deny","remember":false})).send().await.unwrap().json::<Value>().await.unwrap();
+    assert_eq!(opposite["state"],"not_attempted");
+    let read=client.get(format!("{endpoint}?hostId=fixture-host")).send().await.unwrap().json::<Value>().await.unwrap();
+    assert_eq!(read["permissionState"]["pendingCount"],0);
 }
