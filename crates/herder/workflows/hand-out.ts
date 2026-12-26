@@ -4,34 +4,23 @@
 // State: config { enabled, topics, parallel? }.
 export const on = { cron: "* * * * *" };
 
-const PR = /^https:\/\/github\.com\/([\w-]+)\/([\w.-]+)\/pull\/([1-9]\d*)$/;
 const SCHEMA = {
   type: "object", required: ["outcome", "result"], additionalProperties: false,
   properties: {
     outcome: { enum: ["done", "not_done"] }, result: { type: "string", minLength: 1 },
-    pr: { type: "string", pattern: PR.source },
+    pr: { type: "string", minLength: 1 },
   },
 };
 const parsed = (value: any): any => (typeof value === "string" ? JSON.parse(value) : value);
 
-type Check = { id: number; name: string; status: string; conclusion: string | null; details_url: string | null };
-
-export function decideChecks(runs: Check[]) {
-  const newest = new Map<string, Check>();
-  for (const run of runs) {
-    if (run.id > (newest.get(run.name)?.id ?? -1)) newest.set(run.name, run);
-  }
-  const checks = Array.from(newest.values());
-  if (!checks.length || checks.some(check => check.status !== "completed")) return "wait";
-  return checks.filter(check => !["success", "neutral", "skipped"].includes(check.conclusion ?? ""))
-    .map(check => `${check.name}: ${check.details_url ?? "no link"}`).join("\n") || "green";
-}
+const interval = 3 * 60000;
 
 type Follower = { deadlineMs: number; delayMs: number; errors: number; repairs: number; base: string };
 
 type Seen =
   | { kind: "woke"; nowMs: number }
-  | { kind: "read"; runs?: Check[]; error?: string }
+  | { kind: "read"; pull: GitPull }
+  | { kind: "read"; error: string }
   | { kind: "repaired"; outcome: string; result: string };
 
 type Move =
@@ -51,29 +40,30 @@ export function advance(f: Follower, seen: Seen): Move {
   }
   if (seen.kind === "repaired") {
     if (seen.outcome !== "done") return { move: "finish", outcome: seen.outcome, result: seen.result };
-    return { move: "sleep", next: { ...f, repairs: f.repairs + 1, delayMs: 10 * 60000 } };
+    return { move: "sleep", next: { ...f, repairs: f.repairs + 1, delayMs: interval } };
   }
-  if (seen.error !== undefined) {
+  if ("error" in seen) {
     const errors = f.errors + 1;
     if (errors === 3) return finish(f.base, `checks were not followed: ${seen.error}`);
-    return { move: "sleep", next: { ...f, errors, delayMs: 5 * 60000 } };
+    return { move: "sleep", next: { ...f, errors, delayMs: interval } };
   }
-  const decision = decideChecks(seen.runs ?? []);
-  if (decision === "wait") return { move: "sleep", next: { ...f, errors: 0, delayMs: 5 * 60000 } };
-  if (decision === "green") return finish(f.base, "all checks green");
+  const { state, checks } = seen.pull;
+  if (state === "CLOSED") return finish(f.base, "the PR was closed");
+  if (state === "MERGED") return finish(f.base, "all checks green");
+  if (checks.pending.length || (!checks.passed && !checks.failed.length)) {
+    return { move: "sleep", next: { ...f, errors: 0, delayMs: interval } };
+  }
+  if (!checks.failed.length) return finish(f.base, "all checks green");
+  const decision = checks.failed.map(check => `${check.name}: ${check.detailsUrl || "no link"}`).join("\n");
   if (f.repairs === 2) return finish(f.base, `Failed checks:\n${decision}`, "not_done");
   return { move: "repair", note: decision, next: { ...f, errors: 0 } };
 }
 
 async function followChecks(answer: any, prompt: string, run: (text: string) => Promise<any>) {
   const pr = answer.pr;
-  const match = PR.exec(pr);
-  if (!match) return { ...answer, result: `${answer.result}\nchecks were not followed: invalid PR address` };
-  const [, owner, repo, number] = match;
-  const url = `https://api.github.com/repos/${owner}/${repo}/commits/refs%2Fpull%2F${number}%2Fhead/check-runs?per_page=100`;
   const minute = 60000;
   const started = await now();
-  let follower: Follower = { deadlineMs: started + 90 * minute, delayMs: 10 * minute, errors: 0, repairs: 0, base: `${answer.result}\n${pr}\n` };
+  let follower: Follower = { deadlineMs: started + 90 * minute, delayMs: 5 * minute, errors: 0, repairs: 0, base: `${answer.result}\n${pr}\n` };
   for (;;) {
     const remaining = follower.deadlineMs - await now();
     if (remaining > 0) await sleep(Math.min(follower.delayMs, remaining));
@@ -86,10 +76,7 @@ async function followChecks(answer: any, prompt: string, run: (text: string) => 
       } else {
         let seen: Seen;
         try {
-          const response = await http({ method: "GET", url, headers: { "User-Agent": "agent-herder" }, retries: 0, redirects: 0 });
-          if (response.status !== 200) throw new Error(`HTTP ${response.status}`);
-          if (!Array.isArray(response.json?.check_runs)) throw new Error("missing check runs");
-          seen = { kind: "read", runs: response.json.check_runs };
+          seen = { kind: "read", pull: await git({ op: "pull", url: pr }) };
         } catch (error) {
           seen = { kind: "read", error: error instanceof Error ? error.message : String(error) };
         }
