@@ -141,10 +141,15 @@ async fn explicit_permission_button_reaches_registered_declared_ahap_owner() {
     fs::set_permissions(root.path(),fs::Permissions::from_mode(0o700)).unwrap();
     seed(root.path(),"chatgpt");
     fs::write(root.path().join("adapter.py"),ADAPTER).unwrap();
+    // The cloud sandbox maps system executable ownership to overflow UID.
+    // Use a private exact copy in this test root, never relax launch trust.
+    let executable=root.path().join("fixture-python");
+    fs::copy(fs::canonicalize("/usr/bin/python3").unwrap(),&executable).unwrap();
+    fs::set_permissions(&executable,fs::Permissions::from_mode(0o700)).unwrap();
     let profile=root.path().join("owner.json");
     let cfg=json!({"database":root.path().join("state.db"),"gate":root.path().join("gate"),"generation":"generation","owner":{
         "kind":"chatgpt","principal":"owner","node":"fixture-host","instance":"fixture-instance","code_home":root.path(),"cwd":root.path(),
-        "executable":fs::canonicalize("/usr/bin/python3").unwrap(),"ahap_script":root.path().join("adapter.py"),"ahap_env":{"AHAP_BROWSER_PAGE_ID":"fixture"}}});
+        "executable":executable,"ahap_script":root.path().join("adapter.py"),"ahap_env":{"AHAP_BROWSER_PAGE_ID":"fixture"}}});
     fs::write(&profile,cfg.to_string()).unwrap();
     fs::set_permissions(&profile,fs::Permissions::from_mode(0o600)).unwrap();
     let mut child=Command::new(env!("CARGO_BIN_EXE_herder-http"));
