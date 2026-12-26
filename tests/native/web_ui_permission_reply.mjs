@@ -1,0 +1,66 @@
+// Actual compiled panel component, synthetic intercepted HTTP only.
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || 'playwright-core');
+const root = path.resolve(process.env.BUILD_DIR || 'dist/web-static');
+const origin='https://bezharness-permission-fixture.test';
+const browser=await chromium.launch({executablePath:process.env.HERDER_FIXTURE_CHROMIUM,args:['--no-sandbox']});
+try {
+  for (const outcomeA of ['request_gone','unknown']) {
+    const hostId='fixture-host',harness='opencode',id='ses_fixture';
+    const target={hostId,harness,sessionId:id};
+    const session={id,harness,hostId,title:'Synthetic permission',cwd:'/workspace/fixture',status:'needs_input',needsPermission:true,meta:{}};
+    let pending='permission_A',finishA;
+    const holdA=new Promise(resolve=>{finishA=resolve});
+    const posts=[];
+    const page=await browser.newPage({viewport:{width:1280,height:850}});
+    page.setDefaultTimeout(5000);
+    try {
+      await page.route('**/*',async route=>{
+        const req=route.request(),url=new URL(req.url()),method=req.method(),p=url.pathname;
+        if(url.origin!==origin)return route.abort();
+        if(p==='/')return route.fulfill({contentType:'text/html',body:await fs.readFile(path.join(root,'index.html'))});
+        if(p.startsWith('/assets/'))return route.fulfill({path:path.join(root,p)});
+        if(method==='POST'&&p.includes('/permissions/')){
+          const permissionId=p.split('/').at(-1),body=req.postDataJSON();
+          posts.push([permissionId,body]);
+          if(permissionId==='permission_A')await holdA;
+          const state=permissionId==='permission_A'?outcomeA:'request_gone';
+          // A finishes while the next exact request is pending; a stale A read
+          // after B must not reactivate A's local or durable single-admission fence.
+          pending=permissionId==='permission_A'?'permission_B':'permission_A';
+          return route.fulfill({json:{target,permissionId,state,response:body.response,ok:state==='request_gone'}});
+        }
+        if(method!=='GET')throw Error('unexpected mutation '+method+' '+p);
+        if(p.endsWith('/permissions-actionable'))return route.fulfill({json:{target,permissionId:pending,state:'actionable'}});
+        if(p==='/api/fleet/hosts')return route.fulfill({json:{hosts:[],complete:true,defaultHostId:hostId,scopeKey:'fixture'}});
+        if(p==='/api/fleet/inventory')return route.fulfill({json:{hosts:[],pages:[],scopeKey:'fixture'}});
+        if(p.startsWith('/api/sessions/')&&p.endsWith('/details'))return route.fulfill({json:{session,messages:[]}});
+        return route.fulfill({json:{sessions:[session],total:1,applied:{},hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
+      });
+      await page.goto(origin+'/#/session/'+encodeURIComponent(harness+':'+id));
+      const strip=page.getByRole('region',{name:'Запрос разрешения'});
+      const allow=strip.getByRole('button',{name:'Разрешить',exact:true});
+      await allow.waitFor();
+      await strip.getByRole('button',{name:/Нужно разрешение/}).click();
+      await strip.getByText(/Запрос: permission_A/).waitFor();
+      const sentA=page.waitForRequest(r=>r.method()==='POST'&&r.url().endsWith('/permission_A'));
+      await allow.click();
+      await sentA;
+      assert.equal(posts.length,1);
+      finishA();
+      await strip.getByText(/Запрос: permission_B/).waitFor();
+      // This is the P2 RED: an unkeyed result from A used to hide B forever.
+      await allow.waitFor();
+      assert.equal(await allow.isEnabled(),true);
+      const sentB=page.waitForResponse(r=>r.request().method()==='POST'&&r.url().endsWith('/permission_B'));
+      await strip.getByRole('button',{name:'Запретить',exact:true}).click();
+      await sentB;
+      await strip.getByText(/Запрос: permission_A/).waitFor();
+      assert.equal(await allow.count(),0,'old A must remain fenced even if a stale actionability read repeats A');
+      assert.deepEqual(posts,[['permission_A',{hostId,response:'allow',remember:false}],['permission_B',{hostId,response:'deny',remember:false}]]);
+      console.log('PASS exact A→B→stale A '+outcomeA);
+    } finally {finishA();await page.close();}
+  }
+} finally {await browser.close();}
