@@ -176,4 +176,43 @@ try {
  console.log('workflow cancel receipts',JSON.stringify(cancellations));
  for(const item of cancellations){assert.deepEqual(item.buttons,[1,1,1,0],item.mode);assert.equal(item.terminal,0);assert.equal(item.dialog,true);assert.equal(item.otherEnabled,true);assert.deepEqual(item.writes,item.mode==='decline'?[]:item.mode==='parallel'?['cancel-a','cancel-b']:item.mode==='manual-retry'?['cancel-a','cancel-a']:['cancel-a']);const confirmed=['accepted-list-fail','accepted-stale-read','parallel','manual-retry'].includes(item.mode);assert.equal(item.confirmed,confirmed,item.mode);assert.equal(item.unknown,['unknown','foreign','unknown-older'].includes(item.mode),item.mode);assert.equal(item.refusal,item.mode==='refused',item.mode);assert.equal(item.refreshFailed,['accepted-list-fail','accepted-terminal'].includes(item.mode),item.mode);assert.equal(item.terminalConfirmed,['accepted-terminal','settled-same-ms','unknown-settled','unknown-older','refused-settled'].includes(item.mode),item.mode);assert.equal(item.inspectionLoading,0,item.mode);if(item.mode==='manual-retry'){assert.equal(item.manualRetryAvailable,true);assert.equal(item.manualUnknownShown,true);assert.equal(item.manualBefore,1);assert.equal(item.dialogCount,2);}assert.equal(item.aEnabled,['refused','decline','unknown','foreign'].includes(item.mode),item.mode);}
 
+
+ // A terminal receipt for a different active run must remain visible before switching to History.
+ const otherTerminal=[];
+ for(const [state,failRead] of [['cancelled',true],['completed',true],['cancelled',false]]){
+  const page=await browser.newPage({viewport:{width:1363,height:820}});
+  const a={...run,id:'selected-a',state:'running',metadata:{workflow:'Selected A'}},b={...run,id:'other-b',state:'waiting',metadata:{workflow:'Other B'}};
+  let writes=[],reads=0,dialogs=[];
+  page.on('dialog',async dialog=>{dialogs.push(dialog.message());await dialog.accept();});
+  try{
+   await page.route('**/*',async route=>{
+    const u=new URL(route.request().url()),p=u.pathname,m=route.request().method();if(u.origin!==origin)return route.abort();
+    if(p==='/')return route.fulfill({contentType:'text/html',body:await fs.readFile(path.join(root,'index.html'))});
+    if(p.startsWith('/assets/'))return route.fulfill({path:path.join(root,p)});
+    if(m==='POST'&&p==='/api/workflow-runs/other-b/cancel'){writes.push(p);return route.fulfill({json:{run:{...b,state,updated_at_ms:2000}}});}
+    if(m!=='GET'){writes.push(m+':'+p);return route.abort();}
+    if(p==='/api/workflows')return route.fulfill({json:{workflows:[definition]}});
+    if(p===`/api/workflows/${name}`)return route.fulfill({json:{workflow:definition}});
+    if(p===`/api/workflows/${name}/graph`)return route.fulfill({json:{graph:{revision:1,nodes:[]}}});
+    if(p==='/api/workflow-automations')return route.fulfill({json:{automations:[]}});
+    if(p==='/api/workflow-runs'){reads++;return writes.length&&failRead?route.fulfill({status:503,json:{error:'Synthetic other list unavailable'}}):route.fulfill({json:{runs:[a,writes.length?{...b,state,updated_at_ms:2000}:b]}});}
+    if(p.endsWith('/graph'))return route.fulfill({json:{graph:{nodes:[]}}});
+    if(p.endsWith('/state'))return route.fulfill({json:{state:[]}});
+    return route.fulfill({json:{sessions:[],total:0,applied:{},hosts:[],machines:[],jobs:[],items:[],choices:[],requests:[],projects:[],overview:[],adapters:[]}});
+   });
+   await page.goto(origin+'/?page=workflows');await page.getByRole('textbox',{name:'Код workflow на TypeScript'}).waitFor();
+   await page.getByRole('button',{name:/Активные запуски/}).click();const active=page.getByRole('region',{name:'Активные запуски',exact:true}),aRow=active.locator('.workflow-run-row').filter({hasText:'Selected A'}),bRow=active.locator('.workflow-run-row').filter({hasText:'Other B'});
+   await aRow.click();await page.waitForFunction(()=>!document.body.textContent.includes('Загружаю инспекцию…'));assert.equal(await aRow.getAttribute('aria-pressed'),'true');
+   const inspector=page.getByRole('complementary',{name:'Инспекция workflow'}),before=await inspector.innerText(),readCount=reads;
+   await active.getByRole('button',{name:'Остановить запуск Other B (other-b)',exact:true}).click();await bRow.waitFor({state:'detached'});
+   for(let i=0;i<50&&reads===readCount;i++)await new Promise(r=>setTimeout(r,20));assert.ok(reads>readCount);
+   await page.waitForTimeout(100);
+   const text=await page.locator('.workflow-page').innerText();
+   otherTerminal.push({state,failRead,visible:text.includes('Other B')&&text.includes('other-b')&&text.includes(state==='cancelled'?'Отменён':'Завершён'),warning:text.includes('Synthetic other list unavailable'),selected:await aRow.getAttribute('aria-pressed')==='true'&&(await inspector.innerText())===before,writes,dialogs:dialogs.length===1&&dialogs[0].includes('Other B')});
+   await page.getByRole('button',{name:/История запусков/}).click();const history=page.getByRole('region',{name:'История запусков',exact:true});assert.ok((await history.locator('.workflow-run-row').filter({hasText:'Other B'}).innerText()).includes(state==='cancelled'?'Отменён':'Завершён'));
+  }finally{await page.close();}
+ }
+ console.log('other workflow terminal receipt visibility',JSON.stringify(otherTerminal));
+ assert.deepEqual(otherTerminal,[['cancelled',true],['completed',true],['cancelled',false]].map(([state,failRead])=>({state,failRead,visible:failRead,warning:failRead,selected:true,writes:['/api/workflow-runs/other-b/cancel'],dialogs:true})));
+
 }finally{await browser.close();}
