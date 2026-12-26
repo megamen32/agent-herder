@@ -22,6 +22,7 @@ const automationSettings = readFileSync(new URL("../src/web-ui/harness-automatio
 const sidebar = readFileSync(new URL("../src/web-ui/session-sidebar.tsx", import.meta.url), "utf8");
 const codexNavigation = readFileSync(new URL("../src/web-ui/codex-navigation.tsx", import.meta.url), "utf8");
 const composerControls = readFileSync(new URL("../src/web-ui/composer-controls.tsx", import.meta.url), "utf8");
+const composerStack = readFileSync(new URL("../src/web-ui/composer-queue.tsx", import.meta.url), "utf8");
 const serviceTier = readFileSync(new URL("../src/web-ui/service-tier-control.tsx", import.meta.url), "utf8");
 const remoteComposer = readFileSync(new URL("../src/web-ui/fleet/RemoteSessionView.tsx", import.meta.url), "utf8");
 const polish = readFileSync(new URL("../src/web-ui/interface-polish.css", import.meta.url), "utf8");
@@ -78,10 +79,10 @@ describe("mobile chat and session controls", () => {
     expect(main).toContain("details.children.length");
     expect(main).toContain("setSessions(rows);");
     expect(main).toContain('aria-label="Прокрутить к последним"');
-    expect(main).toContain('label={queueEdit?"Сохранить сообщение очереди":isResumeMode?"Продолжить сессию":"Отправить сообщение"}');
+    expect(composerStack).toContain('label={queueEdit?"Сохранить сообщение очереди":isResumeMode?"Продолжить сессию":"Отправить сообщение"}');
     expect(composerControls).toContain('aria-label={stopping ? (stop?.busy ? "Останавливаю сессию" : "Остановить сессию") : busy ? "Отправляю сообщение" : label}');
-    expect(main).toContain('className="send-open-icon"');
-    expect(main).toContain('title={queueEdit?"Сохранить изменения в том же сообщении очереди":isResumeMode?"Возобновить работу в той же сессии"');
+    expect(composerStack).toContain('className="send-open-icon"');
+    expect(composerStack).toContain('title={queueEdit?"Сохранить изменения в том же сообщении очереди":isResumeMode?"Возобновить работу в той же сессии"');
     expect(main).toContain("details?.children?.length");
     expect(sidebar).toContain("SESSION_LIST_SHOW_COMPLETED_ARIA");
     expect(sidebar).toContain("SESSION_LIST_SHOW_COMPLETED_LABEL");
@@ -147,30 +148,30 @@ describe("mobile chat and session controls", () => {
   }
 
   it("keeps composer submission explicit and offers a deliberate send-mode hold menu", () => {
-    expect(main).not.toContain("composer-hint");
-    expect(main).not.toContain(">+ Фото</button>");
-    expect(main).toContain('aria-label="Прикрепить изображение"');
-    expect(main).toContain('aria-label="Прикрепить файл"');
-    expect(main).toContain('aria-label="Прикрепить изображение"');
-    expect(main).toContain('className="composer-attachment-menu"');
-    expect(main).toContain('<ServiceTierPanel embedded');
+    expect(main + composerStack).not.toContain("composer-hint");
+    expect(main + composerStack).not.toContain(">+ Фото</button>");
+    expect(composerStack).toContain('aria-label="Прикрепить изображение"');
+    expect(composerStack).toContain('aria-label="Прикрепить файл"');
+    expect(composerStack).toContain('aria-label="Прикрепить изображение"');
+    expect(composerStack).toContain('className="composer-attachment-menu"');
+    expect(composerStack).toContain('<ServiceTierPanel embedded');
     expect(serviceTier).toContain('className="service-tier-spark"');
-    expect(main).toContain('void runAction("stop")');
-    expect(main).toContain('stop={(activeSession?.status === "running" || sending) ? { busy: stopSending, onStop: () => void runAction("stop") } : undefined}');
+    expect(composerStack).toContain('void runAction("stop")');
+    expect(composerStack).toContain('stop={(activeSession?.status === "running" || sending) ? { busy: stopSending, onStop: () => void runAction("stop") } : undefined}');
     expect(main).toContain('&& activeSession?.status !== "running"');
-    expect(main).toContain('effectiveDeliveryMode === "queue" ? "↳" : "↪"');
-    expect(main).not.toContain('className="stop-button composer-stop" aria-label={stopSending ?');
+    expect(composerStack).toContain('effectiveDeliveryMode === "queue" ? "↳" : "↪"');
+    expect(main + composerStack).not.toContain('className="stop-button composer-stop" aria-label={stopSending ?');
     expect(composerControls).toContain('className={`send-button ${stopping ? "stop-button composer-stop" : ""} ${className}`}');
     expect(composerControls).toContain('send-stop-icon');
     expect(composerControls).toContain('aria-label={stopping ? (stop?.busy ? "Останавливаю сессию" : "Остановить сессию")');
-    expect(main).toContain("isComposerSubmitShortcut(event)");
+    expect(composerStack).toContain("isComposerSubmitShortcut(event)");
     expect(composerControls).toMatch(/\/mac\|iphone\|ipad\|ipod\/i\.test\(os\) \? event\.metaKey : event\.ctrlKey/);
     expect(composerControls).toContain("}, 550);");
     expect(composerControls).toContain('role="dialog"');
     expect(composerControls).toContain('aria-label="Выберите режим отправки"');
     expect(composerControls).toContain("onSend(mode)");
-    expect(main).toContain("<ComposerSendControl");
-    expect(main).toContain("<VoiceComposerControl");
+    expect(composerStack).toContain("<ComposerSendControl");
+    expect(composerStack).toContain("<VoiceComposerControl");
     expect(remoteComposer).toContain("isComposerSubmitShortcut(e)");
     expect(remoteComposer).toContain("<ComposerSendControl");
     expect(remoteComposer).toContain("<VoiceComposerControl");
@@ -211,15 +212,17 @@ describe("mobile chat and session controls", () => {
   });
 
   it("puts live agent activity immediately above the composer and session automation in the inspector", () => {
-    const activityStart = main.indexOf('className={`activity-line activity-');
-    const composerStart = main.indexOf('<form className="composer"', activityStart);
+    const activityStart = composerStack.indexOf('className={`activity-line activity-');
+    const composerStart = composerStack.indexOf('<form className="composer"', activityStart);
 
     expect(activityStart).toBeGreaterThan(-1);
     expect(activityStart).toBeLessThan(composerStart);
-    expect(main.slice(activityStart, composerStart)).toContain('role="status"');
-    expect(main.slice(activityStart, composerStart)).toContain('aria-live="polite"');
+    expect(composerStack.slice(activityStart, composerStart)).toContain('role="status"');
+    expect(composerStack.slice(activityStart, composerStart)).toContain('aria-live="polite"');
+    const appComposerStart = main.indexOf('<ComposerStack data=');
     const inspectorStart = main.indexOf('<SessionInspector data=');
-    expect(inspectorStart).toBeGreaterThan(composerStart);
+    expect(appComposerStart).toBeGreaterThan(-1);
+    expect(inspectorStart).toBeGreaterThan(appComposerStart);
     expect(inspectorSource.slice(inspectorSource.indexOf('<aside className="inspector-pane"'))).toContain('className="autopilot-control session-autostart-control"');
     expect(automationSettings.slice(automationSettings.indexOf('if (section === "autocontinue")'), automationSettings.indexOf("if (!draft)"))).not.toContain("session-autostart-control");
     expect(styles).toContain('.composer-stack { position: relative; width: min(860px, calc(100% - 40px)); margin: 0 auto 22px;');
@@ -393,9 +396,9 @@ describe("shared queue-processing control state machine",()=>{
   expect(composerControls).toContain("queueProcessingStatusLabel(state.nativeStatus)");
   expect(composerControls).toContain("if (!isCurrent()) return;");
   expect(composerControls).not.toContain("Настройка очереди сохранена для этой сессии и следующих сообщений");
-  expect(main).toContain("<QueueProcessingControl target={{hostId:activeSession.hostId");
+  expect(composerStack).toContain("<QueueProcessingControl target={{hostId:activeSession.hostId");
   expect(remoteComposer).toContain("<QueueProcessingControl target={{hostId:captured.hostId");
-  expect(main).toContain("readState={readSessionQueueProcessing} resume={submitSessionQueueProcessing}");
+  expect(composerStack).toContain("readState={readSessionQueueProcessing} resume={submitSessionQueueProcessing}");
   expect(remoteComposer).toContain("readState={readSessionQueueProcessing} resume={submitSessionQueueProcessing}");
  });
 
@@ -626,8 +629,8 @@ describe("чип модели в композере", () => {
     // точка внутри имени модели значима: версия не отбрасывается
     expect(shortModelLabel("gpt-6.1-sol")).toBe("gpt-6.1-sol");
     expect(shortModelLabel(undefined)).toBe("Модель по умолчанию");
-    expect(main).toContain("по умолчанию");
-    expect(main).toContain('aria-label="Выбрать модель"');
+    expect(composerStack).toContain("по умолчанию");
+    expect(composerStack).toContain('aria-label="Выбрать модель"');
   });
 
   it("прячет чип у харнесса, который не умеет менять модель", () => {
@@ -641,7 +644,7 @@ describe("чип модели в композере", () => {
     expect(modelSwitchSupported(adapters, "qoder")).toBe(false);
     expect(modelSwitchSupported(adapters, undefined)).toBe(false);
     expect(main).toContain("modelSwitchSupported(harnessAdapters, activeSession.harness)");
-    expect(main).toContain("{modelSwitchHarness && <button type=\"button\" className={`composer-model");
+    expect(composerStack).toContain("{modelSwitchHarness && <button type=\"button\" className={`composer-model");
   });
 
   it("берёт список моделей харнесса и отмечает текущий выбор", () => {

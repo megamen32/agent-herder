@@ -1,5 +1,14 @@
 import * as React from 'react';
-import {canDeleteOutboxEntry,isOutboxUnfinished,outboxStatusLabel,type OutboxEntry} from './composer-delivery.js';
+import {canDeleteOutboxEntry,canSteerOutboxEntry,isOutboxUnfinished,outboxStatusLabel,type OutboxEntry,type DeliveryMode,type MessageAdmissionDispatcher} from './composer-delivery.js';
+import {ComposerSendControl,QueueProcessingControl,VoiceComposerControl,isComposerSubmitShortcut} from './composer-controls.js';
+import {AutopilotGoalPanel,UnfinishedGoalLink} from './autopilot-goal-panel.js';
+import {QuotaStopLine} from './quota-recovery-controls.js';
+import {integratorEventDisplay,readSessionQueueProcessing,submitSessionQueueProcessing,type TranscriptView} from './fleet/RemoteSessionView.js';
+import {ServiceTierControl,ServiceTierPanel,type ServiceTierControlState} from './service-tier-control.js';
+import {currentModelOption,shortModelLabel,modelOptionLabel,modelSourceLabel} from './model-chip.js';
+import {sessionKey as keyOf} from './session-list.js';
+import type {HerderSession} from './session-activity-panel.js';
+import type {HarnessCapabilities,SessionMessageView} from '../types/index.js';
 import './composer-queue.css';
 
 export interface UploadedImage { id: string; fileName: string; mimeType: string; bytes: number; url: string; kind?: "image" | "file" }
@@ -316,4 +325,154 @@ export async function uploadComposerAttachments<T>(files: FileList, controls: At
     validate();
     saved(await send(item.file,body),item);
   }
+}
+
+export const splitKey = (key: string) => {
+  const separator = key.indexOf(":");
+  return { harness: key.slice(0, separator), id: key.slice(separator + 1) };
+};
+
+/** «12 мин 26 с» — длительность без секундной каши. */
+const formatElapsed = (ms: number) => {
+  const total = Math.max(0, Math.floor(ms / 1000));
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const seconds = total % 60;
+  return hours ? `${hours} ч ${minutes} мин ${seconds} с` : `${minutes} мин ${seconds} с`;
+};
+/** Живой счётчик длительности: обновляет только себя, а не всю ленту переписки. */
+function ActivityElapsed({ sinceMs, prefix = "Работает уже " }: { sinceMs?: number; prefix?: string }) {
+  const [now, setNow] = React.useState(() => Date.now());
+  const observedRef = React.useRef<number | undefined>(undefined);
+  React.useEffect(() => {
+    if (sinceMs) observedRef.current = undefined;
+    else if (observedRef.current === undefined) observedRef.current = Date.now();
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [sinceMs]);
+  const start = sinceMs ?? observedRef.current;
+  return <>{prefix}{start === undefined ? "…" : formatElapsed(now - start)}</>;
+}
+
+
+/** App-owned composer render data: existing state, refs, and callbacks only. */
+type ComposerStackData = {
+  goalAllowed: boolean; goalCommandUnavailable: boolean;
+  outbox: OutboxEntry[]; dismissOutboxEntry: (inputId: string) => void; checkOutboxEntry: (entry: OutboxEntry) => Promise<void>;
+  currentLocalTranscript?: TranscriptView; detailsVerified: boolean; cachedDetails: boolean;
+  details: {session: HerderSession; messages: SessionMessageView[]} | null; activeKey?: string; activeSession?: HerderSession;
+  sending: boolean; activeOutbox: OutboxEntry[]; scopedOutbox: OutboxEntry[]; showCreateSession: boolean;
+  sessionActivity?: {kind: string; label: string}; runningSince?: number; cancellingOutbox: ReadonlySet<string>;
+  messageDispatcherRef: React.RefObject<MessageAdmissionDispatcher>;
+  harnessAdapters: {id: string; capabilities?: Partial<HarnessCapabilities> | null}[];
+  steerOutboxEntry: (inputId: string) => Promise<void>; deleteOutboxEntry: (inputId: string) => Promise<void>;
+  editOutboxEntry: (inputId: string) => void; retryOutboxEntry: (inputId: string) => Promise<void>;
+  queueEdit?: {inputId: string; sessionKey: string; draft: string; images: UploadedImage[]}; cancelQueueEdit: () => void; queueEditError: string;
+  createNewSession: () => Promise<void>; submitComposerGoal: (mode?: DeliveryMode) => boolean; isResumeMode: boolean;
+  runAction: (action: "resume" | "stop" | "recover") => Promise<void>; sendMessage: (mode?: DeliveryMode) => Promise<void>;
+  setShowCreateSession: React.Dispatch<React.SetStateAction<boolean>>;
+  directory: {hosts: readonly {hostId: string; label: string}[]; localHostId: string};
+  setFleetCreationMode: React.Dispatch<React.SetStateAction<boolean>>; setShowFleet: React.Dispatch<React.SetStateAction<boolean>>;
+  createHarness: string; setCreateHarness: React.Dispatch<React.SetStateAction<string>>;
+  setCreateModel: React.Dispatch<React.SetStateAction<string>>; setCreateModels: React.Dispatch<React.SetStateAction<string[]>>;
+  loadCreateModels: (harness: string, preferCurrent?: boolean, pollAttempt?: number) => Promise<void>;
+  createAdapters: {id: string; name: string; active: boolean; ready: boolean; status: string}[]; browserNewChat: boolean;
+  createCwd: string; setCreateCwd: React.Dispatch<React.SetStateAction<string>>; loadCwdSuggestions: (value: string) => Promise<void>;
+  setCwdSuggestionsOpen: React.Dispatch<React.SetStateAction<boolean>>; cwdSuggestionsOpen: boolean; cwdSuggestions: {name: string; path: string}[];
+  createModels: string[]; createModel: string; createModelsRefreshing: boolean; createServiceTier: "normal" | "fast";
+  setCreateServiceTier: React.Dispatch<React.SetStateAction<"normal" | "fast">>; creatingSession: boolean; createSessionError?: string;
+  supportsImages: boolean; readOnlySession: boolean; imageInputRef: React.RefObject<HTMLInputElement | null>;
+  setAttachmentMenuOpen: React.Dispatch<React.SetStateAction<boolean>>; uploadImages: (files: FileList | null, kind?: "image" | "file") => Promise<void>;
+  supportsFiles: boolean; fileInputRef: React.RefObject<HTMLInputElement | null>; attachmentMenuOpen: boolean; imageUploading: boolean;
+  nativeGoalAllowed: boolean; openNativeGoal: () => void; attachmentControlRef: React.RefObject<AttachmentControls>; openCreateSession: () => void;
+  effectiveDeliveryMode: DeliveryMode; deliveryMenuOpen: boolean; setDeliveryMenuOpen: React.Dispatch<React.SetStateAction<boolean>>; deliveryModeChoice: React.ReactNode;
+  composerImages: (UploadedImage & {reducedPhotoBytes?: number})[]; imageError?: string;
+  setComposerImages: React.Dispatch<React.SetStateAction<(UploadedImage & {reducedPhotoBytes?: number})[]>>;
+  archivedSession: boolean; composerTextareaRef: React.RefObject<HTMLTextAreaElement | null>; composer: string; setComposer: React.Dispatch<React.SetStateAction<string>>;
+  serviceTierControl: ServiceTierControlState; composerModel?: string; modelSwitchHarness?: string; modelMenuOpen: boolean;
+  modelSwitching: boolean; toggleModelMenu: () => void; composerModelPending: boolean; modelSwitchError?: string; modelOptionsLoading: boolean;
+  modelOptionsHarness?: string; modelOptions: string[]; changeSessionModel: (model: string) => Promise<void>;
+  appendVoiceTranscript: (transcript: string, targetKey: string) => void; stopError?: string; stopSending: boolean;
+  supportsSteer: boolean; canOfferSendMode: boolean; clickSendButton: (mode?: DeliveryMode) => void;
+};
+
+export function ComposerStack({data}: {data: ComposerStackData}) {
+  const {
+    goalAllowed, goalCommandUnavailable, outbox, dismissOutboxEntry, checkOutboxEntry, currentLocalTranscript, detailsVerified,
+    cachedDetails, details, activeKey, activeSession, sending, activeOutbox, scopedOutbox,
+    showCreateSession, sessionActivity, runningSince, cancellingOutbox, messageDispatcherRef, harnessAdapters, steerOutboxEntry,
+    deleteOutboxEntry, editOutboxEntry, retryOutboxEntry, queueEdit, cancelQueueEdit, queueEditError, createNewSession,
+    submitComposerGoal, isResumeMode, runAction, sendMessage, setShowCreateSession, directory, setFleetCreationMode,
+    setShowFleet, createHarness, setCreateHarness, setCreateModel, setCreateModels, loadCreateModels, createAdapters,
+    browserNewChat, createCwd, setCreateCwd, loadCwdSuggestions, setCwdSuggestionsOpen, cwdSuggestionsOpen, cwdSuggestions,
+    createModels, createModel, createModelsRefreshing, createServiceTier, setCreateServiceTier, creatingSession, createSessionError,
+    supportsImages, readOnlySession, imageInputRef, setAttachmentMenuOpen, uploadImages, supportsFiles, fileInputRef,
+    attachmentMenuOpen, imageUploading, nativeGoalAllowed, openNativeGoal, attachmentControlRef, openCreateSession, effectiveDeliveryMode,
+    deliveryMenuOpen, setDeliveryMenuOpen, deliveryModeChoice, composerImages, imageError, setComposerImages, archivedSession,
+    composerTextareaRef, composer, setComposer, serviceTierControl, composerModel, modelSwitchHarness, modelMenuOpen,
+    modelSwitching, toggleModelMenu, composerModelPending, modelSwitchError, modelOptionsLoading, modelOptionsHarness, modelOptions,
+    changeSessionModel, appendVoiceTranscript, stopError, stopSending, supportsSteer, canOfferSendMode, clickSendButton
+  } = data;
+  return <div className="composer-stack">
+      {(goalAllowed || goalCommandUnavailable) && <AutopilotGoalPanel commandUnavailable={goalCommandUnavailable} />}
+
+      <UnaddressedQueue entries={outbox} onReviewed={dismissOutboxEntry} onCheck={checkOutboxEntry}/>
+      {currentLocalTranscript && detailsVerified && !cachedDetails && details?.session && keyOf(details.session) === activeKey && details.session.hostId === currentLocalTranscript.scope.hostId && activeSession?.status !== "running" && <QuotaStopLine proof={currentLocalTranscript.quotaStop} status={details.session.status} held={details.session.meta?.humanStopHeld} timestamps={[...currentLocalTranscript.events.map(event=>integratorEventDisplay(event).message.timestamp),...details.messages.map(message=>message.timestamp)]} pending={sending || activeOutbox.length > 0 || scopedOutbox.some(entry => entry.sessionKey === activeKey && entry.createdAt >= (currentLocalTranscript.quotaStop?.observedAtMs ?? 0))}/> }<div className="activity-slot">{!showCreateSession && sessionActivity && <div className={`activity-line activity-${sessionActivity.kind}`} role="status" aria-live="polite"><span className="pulse-dot" aria-hidden="true" />{activeSession?.status === "running" && !sending ? <span><ActivityElapsed sinceMs={runningSince} />{sessionActivity.label ? <em className="activity-detail"> · {sessionActivity.label}</em> : null}</span> : <span>{sessionActivity.label}</span>}</div>}</div>
+      {!showCreateSession && activeSession?.harness === "zcode" && activeSession.hostId && <QueueProcessingControl target={{hostId:activeSession.hostId,harness:activeSession.harness,sessionId:activeSession.id}} readState={readSessionQueueProcessing} resume={submitSessionQueueProcessing}/>}
+      {activeOutbox.length>0&&<ComposerQueue entries={activeOutbox} busy={cancellingOutbox} pending={id=>messageDispatcherRef.current.hasPending(id)} canSteer={entry=>canSteerOutboxEntry(entry,splitKey(entry.sessionKey).harness,harnessAdapters.find(adapter=>adapter.id===splitKey(entry.sessionKey).harness)?.capabilities?.steer===true)} onSteer={id=>void steerOutboxEntry(id)} onCancel={id=>void deleteOutboxEntry(id)} onEdit={id=>void editOutboxEntry(id)} onCheck={entry=>void checkOutboxEntry(entry)} onRetry={id=>void retryOutboxEntry(id)} onDismiss={dismissOutboxEntry}/>}
+      {queueEdit&&<div className="composer-queue-edit"><span>Редактирование сообщения очереди</span><button type="button" onClick={cancelQueueEdit}>Отмена редактирования</button></div>}
+      {queueEditError&&<div className="composer-queue-edit-error" role="status">{queueEditError}</div>}
+      {(activeKey || showCreateSession) && <form className="composer" data-creating={showCreateSession} onSubmit={(event) => { event.preventDefault(); if(showCreateSession){void createNewSession();return;} if (submitComposerGoal()) return; if (isResumeMode && !queueEdit) void runAction("resume"); else void sendMessage(); }}>
+        {showCreateSession && <div className="composer-create-panel"><div className="composer-create-machine"><button type="button" className="quiet-button" onClick={() => setShowCreateSession(false)}>Отмена</button><span>Создание на машине: {directory.hosts.find(host => host.hostId === directory.localHostId)?.label || "Текущая машина"}</span><button type="button" className="quiet-button" onClick={() => {setFleetCreationMode(true);setShowFleet(true);}}>Выбрать другую машину</button></div>
+          <div className="composer-create-row" data-codex={createHarness === "codex"}>
+            <label>Агент<select value={createHarness} onChange={(event) => { const harness = event.target.value; setCreateHarness(harness); setCreateModel(""); setCreateModels([]); void loadCreateModels(harness); }}>{(createAdapters.length ? createAdapters : [{ id: "fast-agent", name: "Fast Agent", active: true, ready: true, status: "active" }]).map((adapter) => <option key={adapter.id} value={adapter.id} disabled={!adapter.active}>{adapter.name}{adapter.active ? "" : ` · ${adapter.status}`}</option>)}</select></label>
+            {browserNewChat
+              ? <p className="composer-create-browser-note" role="status">Пустой чат будет сохранён как локальный черновик. На сайте он появится после первого отправленного вами сообщения.</p>
+              : <label className="cwd-picker">Папка<input value={createCwd} onChange={(event) => { const value = event.target.value; setCreateCwd(value); void loadCwdSuggestions(value); }} onFocus={() => void loadCwdSuggestions(createCwd.endsWith("/") ? createCwd : `${createCwd}/`)} onBlur={() => window.setTimeout(() => setCwdSuggestionsOpen(false), 120)} placeholder="/home/roomhacker/project" autoComplete="off" />{cwdSuggestionsOpen && cwdSuggestions.length > 0 && <div className="cwd-suggestions">{cwdSuggestions.map((item) => <button type="button" key={item.path} onMouseDown={(event) => event.preventDefault()} onClick={() => { setCreateCwd(`${item.path}/`); void loadCwdSuggestions(`${item.path}/`); }}><span className="cwd-folder">▱</span><span>{item.name}</span><small>{item.path}</small></button>)}</div>}</label>}
+            {!browserNewChat && <label>Модель{createModels.length > 0 ? <select value={createModel} onChange={(event) => setCreateModel(event.target.value)}>{createModels.map((model) => <option key={model} value={model}>{model === "anthropic.MiniMax-M3.1-Flash" ? "MiniMax M3.1 Flash" : model}</option>)}</select> : createModelsRefreshing ? <select disabled><option>загрузка моделей…</option></select> : <input value={createModel} onChange={(event) => setCreateModel(event.target.value)} placeholder="Каталог недоступен. Введите модель" />}</label>}
+            {createHarness === "codex" && <label>Режим Codex<select aria-label="Режим Codex" title="Fast расходует больше квоты." value={createServiceTier} onChange={(event) => setCreateServiceTier(event.target.value as "normal" | "fast")}><option value="normal">Normal</option><option value="fast">Fast</option></select></label>}
+            <button type="button" className="primary-button composer-create-submit" disabled={creatingSession || (!browserNewChat && !createCwd.trim())} onClick={() => void createNewSession()}>{creatingSession ? "…" : "Создать"}</button>
+          </div>
+          {createSessionError && <div className="create-session-error">{createSessionError}</div>}
+        </div>}
+        {!showCreateSession && <><div className="composer-left">{supportsImages && !readOnlySession ? <input ref={imageInputRef} className="composer-file-input" type="file" disabled={Boolean(queueEdit)} accept="image/png,image/jpeg,image/webp" multiple aria-label="Прикрепить изображение" onChange={event => { setAttachmentMenuOpen(false); void uploadImages(event.target.files, "image"); }} /> : null}{supportsFiles && !readOnlySession ? <input ref={fileInputRef} className="composer-file-input" type="file" disabled={Boolean(queueEdit)} multiple aria-label="Прикрепить файл" onChange={event => { setAttachmentMenuOpen(false); void uploadImages(event.target.files, "file"); }} /> : null}{(goalAllowed || supportsImages || supportsFiles) && !readOnlySession ? <>
+          <button type="button" className="composer-plus" aria-label="Добавить" title="Незавершённая работа и вложения" aria-haspopup="menu" aria-expanded={attachmentMenuOpen}
+            disabled={imageUploading || !activeKey || Boolean(queueEdit)} onClick={() => setAttachmentMenuOpen(current => !current)}>+</button>
+          {attachmentMenuOpen && <div className="composer-attachment-menu" role="menu" aria-label="Действия с сообщением">
+            {nativeGoalAllowed && <button type="button" role="menuitem" onClick={openNativeGoal}>Цель <small>/goal</small></button>}
+            {goalAllowed && <UnfinishedGoalLink menuItem onClick={() => setAttachmentMenuOpen(false)} />}
+            {supportsImages && <button type="button" role="menuitem" onClick={() => { setAttachmentMenuOpen(false); imageInputRef.current?.click(); }}>Изображение <small>{attachmentBudgetLabel(attachmentControlRef.current)}</small></button>}
+            {supportsFiles && <button type="button" role="menuitem" onClick={() => { setAttachmentMenuOpen(false); fileInputRef.current?.click(); }}>Файл <small>{attachmentBudgetLabel(attachmentControlRef.current)}</small></button>}
+          </div>}
+        </> : <button type="button" className={`composer-plus ${showCreateSession ? "active" : ""}`} aria-label="Новая сессия" title="Новая сессия агента" onClick={() => { if (showCreateSession) setShowCreateSession(false); else void openCreateSession(); }}>+</button>}{activeKey && !readOnlySession && <button type="button" className="composer-delivery-mode" aria-label="Режим отправки" title={effectiveDeliveryMode === "queue" ? "Поставить сообщение в очередь после ответа" : "Передать в текущий ход агента"} aria-expanded={deliveryMenuOpen} onClick={() => setDeliveryMenuOpen(current => !current)}><span aria-hidden="true">{effectiveDeliveryMode === "queue" ? "↳" : "↪"}</span><span className="composer-delivery-mode-chevron" aria-hidden="true">▾</span></button>}</div>
+        {deliveryMenuOpen && <div className="composer-delivery-menu" role="dialog" aria-label="Когда отправлять сообщение">{deliveryModeChoice}</div>}
+        {(composerImages.length > 0 || imageUploading || imageError) && <div className="composer-images">{composerImages.map(image => <div className="composer-image" key={image.id}>{image.kind === "file" ? <span className="composer-file-name">📎 {image.fileName}</span> : <img src={image.url} alt={image.fileName} />}{image.reducedPhotoBytes && <small>{photoReductionLabel(image.reducedPhotoBytes)}</small>}<button type="button" disabled={Boolean(queueEdit)} aria-label={`Убрать ${image.fileName}`} onClick={() => setComposerImages(current => current.filter(item => item.id !== image.id))}>×</button></div>)}{imageUploading && <span>Загружаю файл…</span>}{imageError && <span role="alert">{imageError}</span>}</div>}
+        {readOnlySession ? <div className="composer-readonly"><strong>{archivedSession ? "Архивная сессия" : "Только просмотр"}</strong><span>{archivedSession ? "Сохранённая история сессии доступна для просмотра." : "Эта сессия пока не поддерживает отправку сообщений."}</span></div> : <>
+          <textarea ref={composerTextareaRef} value={composer} onChange={(event) => setComposer(event.target.value)} placeholder={isResumeMode ? "Продолжите работу…" : activeKey ? "Работайте с агентом" : "Сначала выберите сессию"} disabled={!activeKey || readOnlySession} onKeyDown={(event) => {
+            if (event.nativeEvent.isComposing) return;
+            if (event.key === "Enter" && !event.shiftKey && submitComposerGoal()) { event.preventDefault(); return; }
+            if (!isComposerSubmitShortcut(event)) return;
+            event.preventDefault();
+            if (isResumeMode && !queueEdit) void runAction("resume"); else void sendMessage();
+          }} />
+          {serviceTierControl.state && <ServiceTierControl key={`${directory.localHostId}:${activeSession?.id ?? "none"}`} model={shortModelLabel(composerModel).replace(/\$(?:max|high|low|enabled)$/, "")} {...serviceTierControl} />}
+          {modelSwitchHarness && <button type="button" className={`composer-model ${modelMenuOpen ? "open" : ""}`} aria-label="Выбрать модель" aria-expanded={modelMenuOpen} aria-haspopup="listbox" disabled={modelSwitching} onClick={toggleModelMenu}>
+            <span className="composer-model-name" title={composerModel ? modelOptionLabel(composerModel) : undefined}>{shortModelLabel(composerModel).replace(/\$(?:max|high|low|enabled)$/, "")}</span>
+            {!activeSession?.model && <span className="composer-model-default">по умолчанию</span>}
+            <span className="composer-model-chevron" aria-hidden="true">▾</span>
+          </button>}
+          {modelMenuOpen && modelSwitchHarness && <div className="composer-model-menu" role="listbox" aria-label={`Модели ${modelSwitchHarness}`}>
+            {serviceTierControl.state && <ServiceTierPanel embedded model={shortModelLabel(composerModel).replace(/\$(?:max|high|low|enabled)$/, "")} {...serviceTierControl} />}
+            <div className="composer-model-note">{composerModelPending ? "Выбранная модель применится со следующего ответа — нативная ещё не переключилась." : "Модель для следующих ответов в этой сессии. История сохраняется."}</div>
+            {modelSwitchError && <div className="composer-model-note error" role="alert">{modelSwitchError}</div>}
+            {modelOptionsLoading && <div className="composer-model-note">Загружаю модели…</div>}
+            {!modelOptionsLoading && modelOptionsHarness === modelSwitchHarness && modelOptions.length === 0 && <div className="composer-model-note">Сервер не вернул моделей для {modelSwitchHarness}.</div>}
+            {modelOptions.map((model) => <button type="button" role="option" aria-selected={model === currentModelOption(activeSession?.model, modelOptions)} className={model === currentModelOption(activeSession?.model, modelOptions) ? "current" : ""} key={model} onClick={() => void changeSessionModel(model)} title={model}>{modelOptionLabel(model)}{modelOptions.filter(option => shortModelLabel(option) === shortModelLabel(model)).length > 1 && <small className="model-provider">{modelSourceLabel(model)}</small>}</button>)}
+          </div>}
+          <VoiceComposerControl key={activeKey??"no-session"} sessionKey={activeKey??""} disabled={!activeKey||readOnlySession} onTranscript={appendVoiceTranscript} />
+          {stopError && <span className="composer-stop-error" role="alert">{stopError}</span>}
+          <ComposerSendControl className={isResumeMode?"resume-button":""} stop={(activeSession?.status === "running" || sending) ? { busy: stopSending, onStop: () => void runAction("stop") } : undefined} disabled={!activeKey||imageUploading||(!isResumeMode&&!composer.trim()&&!composerImages.length)} busy={false} supportsSteer={supportsSteer} allowModeChoice={canOfferSendMode} title={queueEdit?"Сохранить изменения в том же сообщении очереди":isResumeMode?"Возобновить работу в той же сессии":effectiveDeliveryMode==="queue"?"Отправить после ответа агента":"Передать в текущий ход агента"} label={queueEdit?"Сохранить сообщение очереди":isResumeMode?"Продолжить сессию":"Отправить сообщение"} icon={queueEdit?"↑":isResumeMode?<svg className="send-open-icon" viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="M8 3H3v11h11V9M9 3h5v5M14 3 8 9" /></svg>:"↑"} onSend={clickSendButton} />
+        </>}
+        </>}
+      </form>}</div>;
 }
