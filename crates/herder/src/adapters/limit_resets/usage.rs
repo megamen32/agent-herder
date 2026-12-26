@@ -41,7 +41,7 @@ pub fn zai(body: &Value, now: i64) -> Result<Usage, Failure> {
     some(usage)
 }
 
-pub(super) fn claude_reset_ms(info: &Value) -> Option<i64> {
+pub(in crate::adapters) fn claude_reset_ms(info: &Value) -> Option<i64> {
     info["resetsAt"].as_i64()?.checked_mul(1000)
 }
 
