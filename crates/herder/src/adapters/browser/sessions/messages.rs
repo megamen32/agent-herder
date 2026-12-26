@@ -86,11 +86,36 @@ impl Sessions {
                 remote
             }
         };
-        let mut value = self.anchor.recovery_boundary(remote).await?;
+        if config.provider == Provider::ChatGpt && config.bezbrowser.is_some() {
+            // The bridge reads messages from the selected page's cache. The
+            // failed turn and its exact user parent must be read on one route.
+            if let Some((route, page)) = &mut self.writer
+                && route == remote
+                && page.on_route(config.provider, remote).await == Ok(true)
+            {
+                return Self::recovery_on_page(page, remote, id).await;
+            }
+            if self.anchor.on_route(config.provider, remote).await == Ok(true) {
+                return Self::recovery_on_page(&mut self.anchor, remote, id).await;
+            }
+            // A closed chat does not have observed recovery evidence. This
+            // read must not open a tab, or claim a protected running turn.
+            let Some(mut page) = super::completed::mounted_page(config, remote).await? else {
+                return Ok(Value::Null);
+            };
+            let result = Self::recovery_on_page(&mut page, remote, id).await;
+            page.release().await;
+            return result;
+        }
+        Self::recovery_on_page(&mut self.anchor, remote, id).await
+    }
+
+    async fn recovery_on_page(page: &mut Page, remote: &str, id: &str) -> Result<Value, RpcError> {
+        let mut value = page.recovery_boundary(remote).await?;
         if value.is_null() {
             return Ok(value);
         }
-        let messages = self.anchor.messages(remote, id, 200).await?;
+        let messages = page.messages(remote, id, 200).await?;
         let input = value["inputItemId"].as_str().ok_or(RpcError::Unavailable)?;
         let exact_parent = messages.as_array().is_some_and(|rows| {
             rows.iter().any(|row| {
