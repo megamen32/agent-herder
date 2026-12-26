@@ -442,3 +442,22 @@ routes every driver with an on-disk session store to its Go adapter: codex,
 opencode, zcode, hermes and claude share
 `external-adapters/go/session-reader/session-reader-adapter`, and minimax-code
 keeps its dedicated `external-adapters/go/minimax-code/minimax-code-adapter`.
+
+### Exact session attachment delivery (optional v1)
+
+An adapter may declare `controlCapabilities.sessionAttachmentDeliveryV1: true`.
+This does not declare instance-wide image or file support. An existing session
+row may then publish `meta.attachmentDelivery` with literal booleans
+`imageInput`, `fileInput` and positive integer `maxFiles`, `maxTotalBytes`.
+The owner verifies the exact session and instance before exposing it. For an
+explicit attachment upload or an attached message, the existing authorized
+`session_context` read rechecks this declaration: the adapter answers
+`getSession` with `options.attachmentDeliveryOnly: true` using the exact id
+and the same metadata, without opening a page. The owner rejects a mismatched,
+missing or malformed v1 response before dispatch. The panel keeps its existing
+per-owner blob binding and caps the budget at 16 files / 2 MiB total (or less
+if declared). Legacy adapters without this opt-in retain their existing
+instance declaration; text-only sends do not request attachment metadata.
+The ChatGPT native adapter declares ordinary conversation routes and existing
+admitted drafts bound to an ordinary route; Dot rooms and task topics, and
+pending/uncertain/unverified drafts are not attachment-capable.

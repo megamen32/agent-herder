@@ -108,6 +108,10 @@ impl ApplicationPort for DeclaredOwner {
                     assert_eq!(session_ref, "session:a");
                     json!({"page":{"messages":[],"complete":true}})
                 }
+                catalog::Request::Session(catalog::Session::Context { session_ref }) => {
+                    assert_eq!(session_ref.as_deref(), Some("session:a"));
+                    json!({"session_ref":"session:a","node_ref":"host-a","instance_ref":"instance-a","address":{"native_session_id":"same-id","instance":{"node":"host-a","instance_id":"instance-a"}}})
+                }
                 catalog::Request::Discover(catalog::Discover::Instances { node_ref }) => {
                     let (host, instance) = match node_ref.as_deref() {
                         Some("host-a") => ("host-a", "instance-a"),

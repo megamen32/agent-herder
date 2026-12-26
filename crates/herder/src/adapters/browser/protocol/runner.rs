@@ -103,6 +103,9 @@ impl Runner {
         if !self.ready {
             return Err(RpcError::Protocol);
         }
+        if method == "getSession" && params.pointer("/options/attachmentDeliveryOnly") == Some(&Value::Bool(true)) {
+            return super::super::sessions::attachment_metadata(config, session_id(params)?);
+        }
         if matches!(method, "listExtensions" | "applyExtension") {
             return super::super::extensions::dispatch(config, method, params).await;
         }

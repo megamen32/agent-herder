@@ -314,7 +314,7 @@ async fn details(
     let session = panel.row(row)?;
     let (result, attachment_delivery) = tokio::join!(
         panel.call("session_messages", json!({"session_ref":context["session_ref"]})),
-        attachments::detail_view(&panel, &harness, &id, &context),
+        attachments::detail_view(&panel, &harness, &id, &context, &session),
     );
     let result = result?;
     let messages = result

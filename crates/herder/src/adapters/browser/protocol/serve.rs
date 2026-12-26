@@ -102,6 +102,8 @@ pub(super) fn busy_read(config: &Config, method: &str, params: &Value) -> Option
             limit(params.get("options").and_then(|o| o.get("limit")), 100, super::methods::LISTED)
                 .and_then(|limit| Sessions::listing(config, limit, Vec::new())),
         ),
+        "getSession" if params.pointer("/options/attachmentDeliveryOnly") == Some(&Value::Bool(true)) =>
+            Some(super::session_id(params).and_then(|id| super::super::sessions::attachment_metadata(config, id))),
         // A draft is described by the store, so a create that is still confirming does not hide the others.
         "getSession" => Some(super::session_id(params).and_then(|id| Sessions::listed_row(config, id).map_or_else(|| Sessions::local_row(config, id), Ok))),
         "watchdogObserve" => Some(super::watchdog::while_busy(params)),

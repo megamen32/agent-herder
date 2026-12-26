@@ -386,3 +386,25 @@ fn exact_browser_session_rows_declare_attachment_delivery_without_opening_a_page
     assert_eq!(session(&config, &config.provider.public_route(&task), "fixture", BrowserActivity::Unknown, Some(&placed))["meta"]["attachmentDelivery"], caps(false));
     assert!(browser.calls.lock().unwrap().is_empty(), "metadata must not open a page");
 }
+
+
+#[test]
+fn attachment_declaration_accepts_only_an_admitted_draft_bound_to_an_ordinary_route() {
+    let mut draft = Draft { id:"draft:fixture".into(), title:"fixture".into(), state:DraftState::Admitted,
+        remote_id:Some(TEST_REMOTE.into()), target_id:None, first_message:None, zai_attempt:None, chatgpt_attempt:None };
+    let id = "chatgpt::draft%3Afixture";
+    let enabled = |draft: &Draft| attachment_delivery(Provider::ChatGpt, id, Some(draft)).unwrap()["imageInput"].as_bool().unwrap();
+    assert!(enabled(&draft));
+    for state in [DraftState::Pending, DraftState::Sending, DraftState::Uncertain] {
+        draft.state = state;
+        assert!(!enabled(&draft));
+    }
+    draft.state = DraftState::Admitted;
+    for remote in [None, Some("dot_0000000000000000000000000000000000000000000000000000000000000000_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), Some("dottask_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"), Some("dot_0000000000000000000000000000000000000000000000000000000000000000_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#cccccccccccccccccccccccccccccccc~TaskTopic_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")] {
+        draft.remote_id = remote.map(str::to_owned);
+        assert!(!enabled(&draft));
+    }
+    assert_eq!(attachment_delivery(Provider::ChatGpt, id, None).unwrap()["imageInput"], false);
+    draft.remote_id = Some(TEST_REMOTE.into());
+    assert_eq!(attachment_delivery(Provider::ChatGpt, "chatgpt::draft%3Aother", Some(&draft)).unwrap()["imageInput"], false);
+}

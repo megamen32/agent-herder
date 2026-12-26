@@ -37,6 +37,14 @@ impl Scope {
             session_ref: text(&mapping["session_ref"])?,
         })
     }
+    pub fn matches_context(&self, body: &Value) -> bool {
+        body["session_ref"] == self.session_ref
+            && body["node_ref"] == self.host
+            && body["instance_ref"] == self.instance
+            && body.pointer("/address/native_session_id").and_then(Value::as_str) == Some(self.session.as_str())
+            && body.pointer("/address/instance/node").and_then(Value::as_str) == Some(self.host.as_str())
+            && body.pointer("/address/instance/instance_id").and_then(Value::as_str) == Some(self.instance.as_str())
+    }
     pub fn matches_upload(&self, body: &Value) -> bool {
         body["hostId"] == self.host
             && body["instanceRef"] == self.instance
@@ -50,25 +58,8 @@ pub(super) struct Capabilities {
 }
 impl Capabilities {
     pub fn declared(scope: &Scope, discovery: &Value) -> Self {
-        let Some(rows) = discovery["instances"].as_array() else {
-            return Self::default();
-        };
-        let mut matching = rows.iter().filter(|row| {
-            row["node_ref"] == scope.host
-                && row["harness"] == scope.harness
-                && row["instance_ref"] == scope.instance
-        });
-        let Some(row) = matching.next() else {
-            return Self::default();
-        };
-        if matching.next().is_some() || row["availability"] == "unavailable" {
-            return Self::default();
-        }
-        let flags = &row["capabilities"]["controlCapabilities"];
-        Self {
-            image: flags["imageInput"] == true,
-            file: flags["fileInput"] == true,
-        }
+        let Some(flags) = instance_control_flags(scope, discovery) else { return Self::default(); };
+        Self { image: flags["imageInput"] == true, file: flags["fileInput"] == true }
     }
     pub fn accepts(self, kind: Kind) -> bool {
         match kind {
@@ -80,6 +71,49 @@ impl Capabilities {
         json!({"target":{"hostId":scope.host,"harness":scope.harness,"sessionId":scope.session},"instanceRef":scope.instance,"sessionRef":scope.session_ref,"available":self.image || self.file,"imageInput":self.image,"fileInput":self.file,"maxBytes":MAX_ATTACHMENT_BYTES,"maxFiles":MAX_ATTACHMENTS,"reason":if self.image || self.file { None } else { Some("attachment_delivery_not_ported") }})
     }
 }
+fn instance_control_flags<'a>(scope: &Scope, discovery: &'a Value) -> Option<&'a Value> {
+    let mut matching = discovery["instances"].as_array()?.iter().filter(|row| {
+        row["node_ref"] == scope.host && row["harness"] == scope.harness && row["instance_ref"] == scope.instance
+    });
+    let row = matching.next()?;
+    if matching.next().is_some() || row["availability"] == "unavailable" { return None; }
+    Some(&row["capabilities"]["controlCapabilities"])
+}
+pub(super) fn session_declaration_supported(scope: &Scope, discovery: &Value) -> bool {
+    instance_control_flags(scope, discovery).is_some_and(|flags| flags["sessionAttachmentDeliveryV1"] == true)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct DeliveryLimits {
+    pub kinds: Capabilities,
+    pub max_files: usize,
+    pub max_bytes: usize,
+}
+impl From<Capabilities> for DeliveryLimits {
+    fn from(kinds: Capabilities) -> Self {
+        Self { kinds, max_files: MAX_ATTACHMENTS, max_bytes: MAX_ATTACHMENT_BYTES }
+    }
+}
+impl DeliveryLimits {
+    /// If a per-session declaration exists, only a fully typed, bounded object can override the legacy instance.
+    pub fn merge(legacy: Capabilities, declaration: Option<&Value>) -> Self {
+        let Some(value) = declaration else { return legacy.into(); };
+        let parsed = (|| {
+            let kinds = Capabilities { image: value["imageInput"].as_bool()?, file: value["fileInput"].as_bool()? };
+            let max_files = value["maxFiles"].as_u64()?.min(MAX_ATTACHMENTS as u64) as usize;
+            let max_bytes = value["maxTotalBytes"].as_u64()?.min(MAX_ATTACHMENT_BYTES as u64) as usize;
+            (max_files > 0 && max_bytes > 0).then_some(Self { kinds, max_files, max_bytes })
+        })();
+        parsed.unwrap_or_else(|| Capabilities::default().into())
+    }
+    pub fn view(self, scope: &Scope) -> Value {
+        let mut view = self.kinds.view(scope);
+        view["maxFiles"] = json!(self.max_files);
+        view["maxBytes"] = json!(self.max_bytes);
+        view
+    }
+}
+
 /// Unknown is not a refusal: an owner that has not answered in time is treated as
 /// taking files, and the delivery itself still refuses what it cannot carry.
 pub(super) fn assumed(known: Option<Capabilities>) -> Capabilities {
@@ -234,6 +268,20 @@ mod tests {
         assert_eq!(expected.view(&scope)["maxBytes"], MAX_ATTACHMENT_BYTES);
         assert!(expected.accepts(Kind::File));
         assert!(!expected.accepts(Kind::Image));
+    }
+    #[test]
+    fn typed_session_declaration_overrides_only_the_exact_legacy_budget() {
+        let legacy = Capabilities { image:true, file:true };
+        let scope = Scope::verified("h", "x", "same", &mapping()).unwrap();
+        assert_eq!(DeliveryLimits::merge(legacy, None), DeliveryLimits::from(legacy));
+        let lower = json!({"imageInput":true,"fileInput":false,"maxFiles":2,"maxTotalBytes":512});
+        let result = DeliveryLimits::merge(legacy, Some(&lower));
+        assert!(result.kinds.image && !result.kinds.file);
+        assert_eq!((result.max_files,result.max_bytes),(2,512));
+        assert_eq!(result.view(&scope)["maxBytes"],512);
+        for bad in [json!(null),json!({"imageInput":"true","fileInput":true,"maxFiles":2,"maxTotalBytes":512}),json!({"imageInput":true,"fileInput":true,"maxFiles":0,"maxTotalBytes":512})] {
+            assert_eq!(DeliveryLimits::merge(legacy, Some(&bad)).kinds, Capabilities::default());
+        }
     }
     #[test]
     fn an_owner_that_has_not_answered_keeps_its_controls() {

@@ -75,6 +75,15 @@ pub async fn call(
             .get("deliveryModes")
             .cloned()
             .unwrap_or(Value::Null);
+        if adapter.capabilities().pointer("/controlCapabilities/sessionAttachmentDeliveryV1") == Some(&Value::Bool(true)) {
+            use herder::application::scoped_stop::BoundedFreshRootCreate;
+            let declaration = (adapter.instance() == instance).then(|| value.pointer("/address/native_session_id").and_then(Value::as_str)).flatten()
+                .and_then(|id| adapter.owner_read("getSession", json!({"id":id,"options":{"attachmentDeliveryOnly":true}})).ok()
+                    .filter(|row| row["id"] == id)
+                    .and_then(|row| row.pointer("/meta/attachmentDelivery").cloned()));
+            // A missing or malformed explicit declaration must never turn into global support.
+            value["attachment_delivery"] = declaration.unwrap_or(Value::Null);
+        }
     }
     result
 }
