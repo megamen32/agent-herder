@@ -54,7 +54,9 @@ pub(super) async fn transcript(
     let mut body = transcript_body(&session, messages, complete, limit, offset, latest);
     // Display evidence comes only from the scoped owner read for this session,
     // never from generic account quota telemetry or an older transcript page.
-    if latest && offset == 0 && complete && result["session_ref"] == context["session_ref"]
+    // The owner has already verified native end coverage; Codex keeps its
+    // ordinary transcript completeness contract separate from this evidence.
+    if latest && offset == 0 && result["session_ref"] == context["session_ref"]
         && result["quota_stop"]["state"] == "waiting_for_quota"
         && result["quota_stop"]["messageId"].is_string()
         && result["quota_stop"]["observedAtMs"].as_u64().is_some()

@@ -78,8 +78,10 @@ impl ScopedMessageReader for CodexReader {
             .list_messages(&address.native_session_id, None, 100)
             .map_err(|_| ())?;
         let messages:Vec<_>=page.data.into_iter().map(|m|json!({"id":m.id,"turn_id":m.turn_id,"role":match m.role {NativeMessageRole::User=>"user",NativeMessageRole::Assistant=>"assistant"},"text":m.text})).collect();
-        Ok(
-            json!({"messages":messages,"next_cursor":page.next_cursor,"backwards_cursor":page.backwards_cursor}),
-        )
+        let mut result = json!({"messages":messages,"next_cursor":page.next_cursor,"backwards_cursor":page.backwards_cursor});
+        if page.complete_ascending {
+            result["_herder_quota_complete_ascending"] = json!(true);
+        }
+        Ok(result)
     }
 }

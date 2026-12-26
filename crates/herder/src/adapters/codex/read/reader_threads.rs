@@ -189,6 +189,9 @@ impl CodexReader {
             data,
             next_cursor: optional_cursor(&result, "nextCursor")?,
             backwards_cursor: optional_cursor(&result, "backwardsCursor")?,
+            complete_ascending: cursor.is_none() && matches!(direction, ItemSortDirection::Asc)
+                && result.get("nextCursor") == Some(&Value::Null)
+                && result.get("backwardsCursor").is_none_or(Value::is_null),
         })
     }
 }

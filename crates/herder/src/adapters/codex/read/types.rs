@@ -83,6 +83,9 @@ pub struct NativeMessagePage {
     pub data: Vec<NativeMessage>,
     pub next_cursor: Option<String>,
     pub backwards_cursor: Option<String>,
+    /// Internal evidence of one complete ascending native item page.
+    #[serde(skip)]
+    pub(crate) complete_ascending: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, serde::Deserialize, Serialize)]

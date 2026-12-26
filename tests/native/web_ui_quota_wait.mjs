@@ -12,12 +12,15 @@ const event=m=>({eventId:m.id,kind:'message',author:{kind:m.role==='user'?'human
 const label='Лимит исчерпан. Автопродолжение ждёт обновления лимита.';
 const browser=await chromium.launch({executablePath:process.env.HERDER_FIXTURE_CHROMIUM});
 try{
-  for(const mode of ['confirmed','absent','stale','newer','held-refresh','hold-unknown']){
+  for(const mode of ['confirmed','absent','stale','newer','held-refresh','hold-unknown','codex-confirmed','codex-newer']){
     const page=await browser.newPage({viewport:{width:1363,height:820}});
     try{
+      const codex=mode.startsWith('codex-'), fixtureHarness=codex?'codex':harness, fixtureId=codex?'thr_quota_fixture':id;
+      const fixtureSession={...session,id:fixtureId,harness:fixtureHarness,messageCount:codex?1:2};
       const observedAtMs=Date.now()-(mode==='stale'?120_001:0);
-      const proof=mode==='absent'?undefined:{state:'waiting_for_quota',messageId:'a',observedAtMs};
-      const rows=mode==='newer'?[...messages,{id:'n',role:'user',text:'Fixture newer',timestamp,parts:[]}]:messages;
+      const proof=mode==='absent'?undefined:{state:'waiting_for_quota',messageId:codex?'u':'a',observedAtMs};
+      const nativeRows=codex?[{...messages[0],turn_id:'failed-turn'}]:messages;
+      const rows=mode.endsWith('newer')?[...nativeRows,{id:'n',role:'user',text:'Fixture newer',timestamp,parts:[],...(codex?{turn_id:'new-turn'}:{})}]:nativeRows;
       const writes=[];
       let held=mode==='hold-unknown'?undefined:false, detailReads=0, transcriptReads=0;
       await page.addInitScript(()=>{
@@ -34,14 +37,14 @@ try{
         if(url.pathname.startsWith('/assets/'))return route.fulfill({path:path.join(root,url.pathname)});
         if(url.pathname==='/api/fleet/hosts')return route.fulfill({json:{hosts:[],complete:true,defaultHostId:hostId,scopeKey:'fixture'}});
         if(url.pathname==='/api/fleet/inventory')return route.fulfill({json:{hosts:[],pages:[],scopeKey:'fixture'}});
-        if(url.pathname==='/api/adapters')return route.fulfill({json:{adapters:[{id:harness,active:true,capabilities:{}}]}});
-        if(url.pathname.endsWith('/details')){detailReads++;return route.fulfill({json:{session:{...session,meta:{humanStopHeld:held}},messages:rows}});}
-        if(url.pathname.endsWith('/transcript')){transcriptReads++;return route.fulfill({json:{session,transcript:{scope:{hostId,harness,nativeSessionId:id},events:rows.map(event),order:'latest',complete:true,nativeComplete:true,nextCursor:null,source:'native-complete-export',quotaStop:proof},steerEndpoint:''}});}
-        return route.fulfill({json:{sessions:[session],total:1,applied:{},hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
+        if(url.pathname==='/api/adapters')return route.fulfill({json:{adapters:[{id:fixtureHarness,active:true,capabilities:{}}]}});
+        if(url.pathname.endsWith('/details')){detailReads++;return route.fulfill({json:{session:{...fixtureSession,meta:{humanStopHeld:held}},messages:rows}});}
+        if(url.pathname.endsWith('/transcript')){transcriptReads++;return route.fulfill({json:{session:fixtureSession,transcript:{scope:{hostId,harness:fixtureHarness,nativeSessionId:fixtureId},events:rows.map(event),order:'latest',complete:true,nativeComplete:!codex,nextCursor:null,source:codex?'codex-rollout':'native-complete-export',quotaStop:proof},steerEndpoint:''}});}
+        return route.fulfill({json:{sessions:[fixtureSession],total:1,applied:{},hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
       });
-      await page.goto(origin+'/#/session/'+encodeURIComponent(harness+':'+id));
-      await page.getByText('Fixture failed answer',{exact:true}).first().waitFor({timeout:12000});
-      if(mode==='confirmed'||mode==='held-refresh')await page.getByText(label,{exact:true}).waitFor({timeout:10000});
+      await page.goto(origin+'/#/session/'+encodeURIComponent(fixtureHarness+':'+fixtureId));
+      await page.getByText(codex?'Fixture question':'Fixture failed answer',{exact:true}).first().waitFor({timeout:12000});
+      if(mode==='confirmed'||mode==='held-refresh'||mode==='codex-confirmed')await page.getByText(label,{exact:true}).waitFor({timeout:10000});
       if(mode==='held-refresh'){
         const previousDetails=detailReads, previousTranscripts=transcriptReads;
         held=true;
@@ -52,7 +55,7 @@ try{
         await page.getByText(label,{exact:true}).waitFor({state:'hidden',timeout:3000});
         assert.equal(transcriptReads,previousTranscripts,'hold-only details refresh must suppress old identical transcript');
       }
-      else if(mode!=='confirmed') {await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));assert.equal(await page.getByText(label,{exact:true}).count(),0);}
+      else if(mode!=='confirmed'&&mode!=='codex-confirmed') {await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));assert.equal(await page.getByText(label,{exact:true}).count(),0);}
       assert.equal(await page.getByText(/Продолжу сам, когда/).count(),0);
       assert.deepEqual(writes,[]);
       console.log('quota wait '+mode+': PASS');

@@ -89,12 +89,36 @@ fn latest_terminal(messages: &[Value], waiting: &Waiting) -> bool {
         && ordered.iter().filter(|(_, row)| row["id"] == waiting.input).count() == 1
 }
 
+/// Codex's ordinary error-only turns have a user item but no assistant
+/// message. Only an explicitly complete ascending native item page may
+/// corroborate the scanner's matching failed turn and input. A prior retry's
+/// input from a different turn, a later user/assistant, or ambiguous IDs
+/// cannot confirm the boundary.
+fn message_for_page(page: &Value, waiting: &Waiting) -> Option<String> {
+    let messages = page["messages"].as_array()?;
+    if page["_herder_quota_complete_ascending"] == true {
+        if page.get("next_cursor") != Some(&Value::Null) || page.get("backwards_cursor") != Some(&Value::Null) {
+            return None;
+        }
+        let mut ids = std::collections::HashSet::new();
+        if messages.iter().any(|row| {
+            row["id"].as_str().is_none_or(|id| id.is_empty() || !ids.insert(id))
+                || row["turn_id"].as_str().is_none_or(str::is_empty)
+                || !matches!(row["role"].as_str(), Some("user" | "assistant"))
+        }) { return None; }
+        let last = messages.last()?;
+        return (last["role"] == "user" && last["id"] == waiting.input && last["turn_id"] == waiting.turn)
+            .then(|| waiting.input.clone());
+    }
+    (page["complete"] == true && latest_terminal(messages, waiting)).then(|| waiting.turn.clone())
+}
+
 /// Read only after the caller's existing exact session ACL is revalidated.
 /// Any new/uncertain durable send, hold, incomplete history or changed scope
 /// removes the visible assertion. The cached observation never admits work.
 pub(in crate::application::scoped_stop) fn project(authority: &ScopedAuthority, identity: &ConnectionIdentity, grants: &[Grant], session: &SessionRef, address: &SessionAddress, scope: &str, page: &Value) -> Option<Value> {
     let Caller::Principal(principal) = identity.caller() else { return None; };
-    if page["complete"] != true { return None; }
+    if page["complete"] != true && page["_herder_quota_complete_ascending"] != true { return None; }
     let now = now_ms()?;
     let key = Key::new(authority, &principal.id, session, address, scope);
     let waiting = {
@@ -102,7 +126,7 @@ pub(in crate::application::scoped_stop) fn project(authority: &ScopedAuthority, 
         prune(&mut cache, now);
         cache.get(&key)?.clone()
     };
-    if !latest_terminal(page["messages"].as_array()?, &waiting) { return None; }
+    let message_id = message_for_page(page, &waiting)?;
     // Avoid extra authority store reads on ordinary pages without evidence.
     // The cached key is never a grant: after matching it, verify the live scope.
     let (current, current_scope) = authority.resolve_session_read(identity, grants, session, &address.instance).ok()?;
@@ -114,7 +138,7 @@ pub(in crate::application::scoped_stop) fn project(authority: &ScopedAuthority, 
     if newer { return None; }
     // A scanner may have invalidated the observation while we read the page.
     if !fresh(waiting.observed_at_ms, now_ms()?) || rows().lock().ok()?.get(&key) != Some(&waiting) { return None; }
-    Some(json!({"state":"waiting_for_quota","messageId":waiting.turn,"observedAtMs":waiting.observed_at_ms}))
+    Some(json!({"state":"waiting_for_quota","messageId":message_id,"observedAtMs":waiting.observed_at_ms}))
 }
 
 fn has_newer_send(db: &rusqlite::Connection, session: &SessionRef, at: u64) -> Option<bool> {
