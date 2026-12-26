@@ -265,6 +265,46 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn owner_list_is_reread_with_launch_fallback_and_list_precedence() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let write_private = |path: &Path, text: &str| {
+            std::fs::write(path, text).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        };
+        let profile = |name: &str, instance: &str, config: &str| {
+            let path = dir.path().join(name);
+            write_private(&path, &serde_json::json!({"owner": {
+                "instance": instance, "ahap_env": {"AHAP_BEZBROWSER_CONFIG": config}
+            }}).to_string());
+            path
+        };
+        let launch = profile("launch.json", "chatgpt-maha-srv", "/launch.json");
+        let replacement = profile("replacement.json", "chatgpt-maha-srv", "/replacement.json");
+        let added = profile("added.json", "chatgpt-pro100-srv", "/added.json");
+        let list = dir.path().join("list.json");
+        let args = vec!["herder-http".into(), PROFILE_FLAG.into(),
+            launch.to_str().unwrap().into(), "--owner-profile-list".into(),
+            list.to_str().unwrap().into()];
+        let read = || read_instance_sources(&owner_profile_paths(&args));
+        let write_list = |paths: &[&Path]| {
+            write_private(&list, &serde_json::json!({"version": 1, "profiles": paths}).to_string());
+        };
+        write_list(&[]);
+        assert_eq!(config_path("maha", &read()), Ok(PathBuf::from("/launch.json")));
+        write_list(&[&replacement, &added]);
+        let sources = read();
+        assert_eq!(config_path("pro100", &sources), Ok(PathBuf::from("/added.json")), "new account must appear on next read");
+        assert_eq!(config_path("maha", &sources), Ok(PathBuf::from("/replacement.json")));
+        assert_eq!(sources.iter().filter(|s| s.instance == "chatgpt-maha-srv").count(), 1);
+        std::fs::remove_file(&list).unwrap();
+        assert_eq!(config_path("maha", &read()), Ok(PathBuf::from("/launch.json")));
+        std::fs::create_dir(&list).unwrap();
+        assert_eq!(config_path("maha", &read()), Ok(PathBuf::from("/launch.json")));
+    }
+
     #[test]
     fn instance_source_table() {
         let with_env = r#"{"owner":{"kind":"chatgpt","instance":"chatgpt-maha-srv","ahap_env":{"AHAP_BEZBROWSER_CONFIG":"/c/maha.json","N":3}}}"#;
