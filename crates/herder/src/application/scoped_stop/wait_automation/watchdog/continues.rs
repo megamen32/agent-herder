@@ -13,17 +13,14 @@ use crate::domain::address::SessionRef;
 use crate::store::Writer;
 
 /// Only a session with a parent to notify continues on its own by default. A
-/// claude.ai parent qualifies too: its sender is not an attributed session but a
-/// `cloud-completion` enrollment, and it reads the callback in its thread while
-/// the watchdog continues the run between callbacks.
+/// cloud address in attribution alone cannot receive a readiness callback.
 pub(super) fn notify_parent(record: &AttributionRecord, cloud_parent: bool) -> bool {
     !record.callback_disabled
         && (cloud_parent
-            || [&record.created_by_session, &record.parent_session]
-                .into_iter()
-                .flatten()
-                .next()
-                .is_some())
+            || record.created_by_session.is_some()
+            || record.parent_session.as_ref().is_some_and(|peer| {
+                !crate::application::claude_web_parent::is_claude_web(peer)
+            }))
 }
 
 /// Whether a claude.ai parent enrolled a callback for this session.

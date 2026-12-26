@@ -548,9 +548,9 @@ async fn check_native_create_attribution(explicit: bool) {
         harness: "claude".into(),
         native_session_id: "session_01abc".into(),
     };
-    let request = catalog::Request::Create(catalog::Create::Create {
+    let request = |sender| catalog::Request::Create(catalog::Create::Create {
         on_complete: None,
-        sender: explicit.then(|| cloud.clone()),
+        sender,
         settings: None,
         instance_ref: "isolated".into(),
         project_ref: None,
@@ -561,7 +561,7 @@ async fn check_native_create_attribution(explicit: bool) {
         attachments: None,
         request_key: "callback-parent".into(),
     });
-    let result = app.call(&identity, request).await.unwrap();
+    let result = app.call(&identity, request(explicit.then(|| cloud.clone()))).await.unwrap();
     assert_eq!(result.is_error, Some(false));
     let db = Connection::open(&f.db).unwrap();
     let raw: String = db.query_row(
@@ -577,4 +577,16 @@ async fn check_native_create_attribution(explicit: bool) {
         herder::application::completion::callback_descriptor(&db, "issued", None).unwrap();
     assert_eq!(callback["parent"], serde_json::to_value(parent).unwrap());
     assert_ne!(callback["reason"], "no_parent", "{callback}");
+
+    // Recover the same receipt with a cloud sender. The stored parent is local.
+    let retry = app.call(&identity, request(Some(cloud.clone()))).await.unwrap();
+    assert_eq!(retry.is_error, Some(false));
+    let enrolled: String = db.query_row(
+        "SELECT value_json FROM settings WHERE scope=?1 AND setting_key='turn-1'",
+        [r#"["cloud-completion","issued"]"#],
+        |row| row.get(0),
+    ).unwrap();
+    let callback: herder::application::claude_web_parent::CloudCompletion =
+        serde_json::from_str(&enrolled).unwrap();
+    assert_eq!(callback.sender, cloud);
 }

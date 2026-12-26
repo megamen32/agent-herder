@@ -107,11 +107,8 @@ pub fn with_enrolled_parent(mut record: AttributionRecord, sender: Option<Delive
     record
 }
 
-/// Who a create's completion callback goes to. The request that admits the
-/// prompt decides: an opt-out wins (the caller reads nothing); a recovered create prefers
-/// the parent the stored attribution names, unless it disabled callbacks. Fail open: when
-/// the stored record names no parent, or none was stored (its write was lost, or the create
-/// was interrupted before it), the recovering request's own sender is the parent.
+/// The admitting request decides. A stored opt-out disables only the fallback
+/// to the interrupted attempt's parent, never a newly named sender.
 pub fn callback_target(
     opted_out: bool,
     recovered: bool,
@@ -120,14 +117,10 @@ pub fn callback_target(
 ) -> Option<DeliveryPeer> {
     if opted_out {
         None
-    } else if recovered {
-        match stored {
-            Some(record) if record.callback_disabled => None,
-            Some(record) => record.parent_session.or(sender),
-            None => sender,
-        }
-    } else {
+    } else if sender.is_some() || !recovered {
         sender
+    } else {
+        stored.filter(|record| !record.callback_disabled)?.parent_session
     }
 }
 
@@ -458,14 +451,15 @@ mod tests {
             (true, false, Some("sender"), None, None),
             (false, false, Some("sender"), Some(stored(false)), Some("sender")),
             (false, false, None, None, None),
-            (false, true, Some("sender"), Some(stored(false)), Some("stored")),
+            (false, true, Some("sender"), Some(stored(false)), Some("sender")),
+            (false, true, None, Some(stored(false)), Some("stored")),
+            (true, true, None, Some(stored(false)), None),
             (false, true, None, Some(stored(true)), None),
             (false, true, None, None, None),
             // The recovering request's sender stands in when the stored record names no parent.
             (false, true, Some("sender"), None, Some("sender")),
             (false, true, Some("sender"), Some(AttributionRecord::default()), Some("sender")),
-            // A stored opt-out still wins over the sender.
-            (false, true, Some("sender"), Some(stored(true)), None),
+            (false, true, Some("sender"), Some(stored(true)), Some("sender")),
         ];
         for (opted_out, recovered, sender, record, expected) in cases {
             let target = callback_target(opted_out, recovered, sender.map(peer), record.clone());
