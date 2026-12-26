@@ -37,7 +37,7 @@ pub trait ScopedMessageReader: Send {
     }
     /// The newest messages back to the prompt of the running or last turn, for
     /// a harness whose native page may be shorter than a turn.
-    fn read_turn_messages(&mut self, address: &SessionAddress) -> Result<Value, ()> {
+    fn read_turn_messages(&mut self, address: &SessionAddress, _turn: Option<&str>) -> Result<Value, ()> {
         self.read_messages(address)
     }
     fn read_attachment(

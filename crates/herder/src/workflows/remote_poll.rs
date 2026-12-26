@@ -89,6 +89,9 @@ fn remote_answer_bound(
     let Some(list) = list else {
         return Ok(None);
     };
+    if normalized && list.is_empty() {
+        return Ok(None);
+    }
     let Some(last_user_index) = list
         .iter()
         .enumerate()
@@ -105,7 +108,9 @@ fn remote_answer_bound(
     // The answer is the reply to the prompt this ask sent (its receipt names the prompt message), not the reply to
     // whatever user message the chat has last: a test delivery or a second ask into the same role chat must not
     // be taken for the answer.
-    let window = if let Some(id) = observed_prompt {
+    let window = if normalized {
+        Some((0, list.len()))
+    } else if let Some(id) = observed_prompt {
         let Some(window) = observed_window(list, id) else { return Ok(None); };
         Some(window)
     } else {
@@ -119,7 +124,10 @@ fn remote_answer_bound(
     let (last_user_index, end) = window.unwrap_or((last_user_index, list.len()));
     // Only a stop at the end of this prompt's window can supply an empty answer.
     let Some(message) = list.iter().take(end).skip(last_user_index + 1).rev().enumerate().find_map(|(index, message)| {
-        (normalized || message["role"] != "assistant"
+        if normalized {
+            return (message["role"] == "assistant").then_some(message);
+        }
+        (message["role"] != "assistant"
             || (index == 0 && message["phase"] == "stop")
             || message["text"]
                 .as_str()
@@ -127,6 +135,10 @@ fn remote_answer_bound(
     }) else {
         return Ok(None);
     };
+    // A turn that ended with a provider error answers the ask with that error: a later answer belongs to another turn.
+    if !message["terminal_failure"].is_null() {
+        return Err(format!("OpenCode turn reported an error: {}", message["terminal_failure"]));
+    }
     // The end of the stream says the turn ended, not that the text read from a page that may lag is the whole answer: a
     // reply of a chat with no tab, or of a status that carries the time of its stream's end, must say itself that it ended.
     let text = message["text"].as_str().unwrap_or_default().trim();
@@ -142,7 +154,9 @@ fn remote_answer_bound(
         || message["id"].as_str().is_some_and(|id| {
             messages["page"]["ended_message_ids"].as_array().is_some_and(|ids| ids.iter().any(|ended| ended == id))
         });
-    if (text.is_empty() && message["phase"] != "stop")
+    if normalized && (state != "idle" || message["phase"] != "stop" || message["completed"].is_null()
+        || list.iter().any(|row| row["running_tool"] == true))
+        || (text.is_empty() && message["phase"] != "stop")
         || needs_evidence && !reply_ended
         || message["role"] != "assistant"
         || matches!(
@@ -169,6 +183,29 @@ fn remote_answer_bound(
 pub(crate) fn receipt_message_id(turn_id: &str) -> Option<String> {
     let body: Value = serde_json::from_str(turn_id.strip_prefix("ahap-receipt:v1:")?).ok()?;
     (body["kind"] == "message").then(|| body["native_id"].as_str().map(str::to_owned)).flatten()
+}
+
+/// Native OpenCode readers can receive either a bare id or a message receipt.
+pub fn opencode_prompt_id(turn: &str) -> String {
+    receipt_message_id(turn).unwrap_or_else(|| turn.to_owned())
+}
+
+/// Count chronological rows after the prompt. Mail joins the work until the turn finishes.
+pub fn opencode_turn_len(rows: impl Iterator<Item = (bool, bool)>) -> usize {
+    let mut finished = false;
+    rows.take_while(|&(user, row_finished)| {
+        let belongs = !user || !finished;
+        finished |= row_finished;
+        belongs
+    }).count()
+}
+
+#[test]
+fn mail_only_starts_a_new_turn_after_stop() {
+    for (rows, expected) in [("auas", 4), ("sus", 1), ("auaus", 5), ("aua", 3)] {
+        let flags = rows.bytes().map(|r| (r == b'u', r == b's'));
+        assert_eq!(opencode_turn_len(flags), expected, "{rows}");
+    }
 }
 
 /// Pure: `(index of the prompt, end of its turn)` in the page when the receipt names a user message that is in it;
@@ -203,11 +240,15 @@ fn observed_window(list: &[Value], wanted: &str) -> Option<(usize, usize)> {
 /// only older turns, and the last assistant message of the chat is then somebody else's answer. Without such a receipt
 /// the last assistant message of the chat, as before.
 pub(crate) fn reply_for_ask(messages: &Value, turn_id: Option<&str>) -> Option<String> {
-    if turn_id.and_then(receipt_message_id).is_none() {
-        return remote_last_assistant(messages).map(str::to_owned);
-    }
     let mut messages = messages.clone();
-    remote_opencode::normalize(&mut Value::Null, &mut messages, turn_id);
+    if remote_opencode::normalize(&mut Value::Null, &mut messages, turn_id) {
+        return messages["page"]["messages"].as_array()?.iter().rev()
+            .find(|row| row["role"] == "assistant")?["text"].as_str()
+            .map(str::trim).filter(|text| !text.is_empty()).map(str::to_owned);
+    }
+    if turn_id.and_then(receipt_message_id).is_none() {
+        return remote_last_assistant(&messages).map(str::to_owned);
+    }
     let list = messages["page"]["messages"].as_array().or_else(|| messages["messages"].as_array())?;
     let (prompt, end) = prompt_window(list, turn_id)?;
     list[prompt + 1..end]

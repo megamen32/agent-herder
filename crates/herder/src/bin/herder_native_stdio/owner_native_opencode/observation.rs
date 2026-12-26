@@ -1,12 +1,18 @@
 use super::*;
 
+/// An assistant row ends its turn when it stopped, or when it completed with a provider error.
+fn finished_row(message: &OpenCodeMessage) -> bool {
+    (message.phase == Some("stop") && message.partial != Some(true))
+        || (message.completed.is_some() && message.error.is_some())
+}
+
 pub(super) fn opencode_observation(
     messages: Result<OpenCodeSessionMessages, ReadError>,
     turn_id: Option<&str>,
     last_message_id: Option<&str>,
     has_job: bool,
 ) -> AskObservation {
-    let messages = match messages {
+    let mut messages = match messages {
         Ok(page) => page.messages,
         Err(error) => {
             return AskObservation {
@@ -15,36 +21,29 @@ pub(super) fn opencode_observation(
             };
         }
     };
-    let user = messages
-        .iter()
-        .filter(|message| message.role == "user")
-        .max_by(|a, b| {
-            a.created
-                .total_cmp(&b.created)
-                .then_with(|| a.id.cmp(&b.id))
-        });
-    if turn_id.is_some_and(|id| user.is_none_or(|user| user.id != id)) {
-        return AskObservation::default();
-    }
-    let turn = messages
-        .iter()
-        .filter(|message| user.is_none_or(|user| message.created >= user.created));
-    let final_message = turn
-        .clone()
-        .filter(|message| message.role == "assistant")
-        .max_by(|a, b| {
-            a.created
-                .total_cmp(&b.created)
-                .then_with(|| a.id.cmp(&b.id))
-        });
+    messages.sort_by(|a, b| a.created.total_cmp(&b.created).then_with(|| a.id.cmp(&b.id)));
+    let start = match turn_id {
+        Some(id) => {
+            let Some(index) = messages.iter().position(|row| row.role == "user" && row.id == id) else {
+                return AskObservation::default();
+            };
+            index
+        }
+        None => messages.iter().rposition(|row| row.role == "user").unwrap_or(0),
+    };
+    let rows = &messages[start..];
+    let len = herder::workflows::opencode_turn_len(rows.iter().skip(1).map(|row| (
+        row.role == "user", row.role == "assistant" && finished_row(row),
+    )));
+    let turn = rows.iter().take(1 + len);
+    let final_message = turn.clone().rfind(|message| message.role == "assistant");
     let activity = turn
         .clone()
         .map(|message| message.activity)
         .max_by(f64::total_cmp)
         .map(|time| time.to_string());
-    let terminal_turn = !has_job && final_message.is_some_and(|message| {
-        message.phase == Some("stop") || (message.completed.is_some() && message.error.is_some())
-    }) && !turn.clone().any(|message| message.running_tool);
+    let terminal_turn = !has_job && final_message.is_some_and(finished_row)
+        && !turn.clone().any(|message| message.running_tool);
     let last_assistant = final_message
         .filter(|_| terminal_turn)
         .map(|message| message.text.trim().to_owned());

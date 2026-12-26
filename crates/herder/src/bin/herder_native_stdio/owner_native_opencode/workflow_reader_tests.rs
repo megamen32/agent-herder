@@ -117,6 +117,28 @@ fn message(
 }
 
 #[test]
+fn mail_during_ask_keeps_the_json_answer() {
+    let rows: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+        "../../../../tests/fixtures/opencode-runner/mail_during_ask.json"
+    )).unwrap();
+    let page = OpenCodeSessionMessages {
+        session_id: "ses_fixture".into(), previous: None, next: None,
+        messages: rows.iter().rev().map(|row| {
+            let mut item = message(row["id"].as_str().unwrap(), row["role"].as_str().unwrap(),
+                row["text"].as_str().unwrap(), row["created"].as_f64().unwrap(),
+                (row["phase"] == "stop").then_some("stop"));
+            item.completed = row["completed"].as_f64();
+            item.partial = row["partial"].as_bool();
+            item
+        }).collect(),
+    };
+    let result = opencode_observation(Ok(page), Some("msg_2b04b76ff001aukYKCLvsUAXLs"), None, false);
+    let answer = result.outcome.unwrap().unwrap();
+    assert_eq!(answer.message_id, "msg_2b0671d21001Lzh7eh5ucEoqAu");
+    assert_eq!(answer.text, r#"{"outcome":"done"}"#);
+}
+
+#[test]
 fn observes_only_the_finished_assistant_message_of_the_requested_turn() {
     let mut page = OpenCodeSessionMessages {
         session_id: "ses_fixture".into(),
@@ -157,6 +179,29 @@ fn observes_only_the_finished_assistant_message_of_the_requested_turn() {
     let failed = observe(&page);
     assert!(failed.terminal_turn);
     assert!(failed.outcome.is_err());
+}
+
+/// The prompt gets a row that ended with a provider error, then a letter and a good answer: the ask ends with the
+/// error, not with the answer of the letter.
+#[test]
+fn an_errored_row_ends_the_ask_before_the_later_good_answer() {
+    let mut errored = message("errored", "assistant", "", 2.0, None);
+    errored.completed = Some(3.0);
+    errored.error = Some(json!({"status":503,"message":"provider unavailable"}));
+    let page = OpenCodeSessionMessages {
+        session_id: "ses_fixture".into(), previous: None, next: None,
+        messages: vec![
+            message("prompt", "user", "Work", 1.0, None),
+            errored,
+            message("letter", "user", "Mail", 3.0, None),
+            message("good", "assistant", "PONG", 4.0, Some("stop")),
+        ],
+    };
+    let observation = opencode_observation(Ok(page), Some("prompt"), None, false);
+    assert!(observation.terminal_turn);
+    let error = observation.outcome.unwrap_err();
+    assert!(error.contains("503"), "{error}");
+    assert!(!error.contains("PONG"), "{error}");
 }
 
 #[test]
