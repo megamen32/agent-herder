@@ -391,6 +391,16 @@ impl PageConnection {
         }
     }
 
+    /// The lease was lost and taken again in the middle of a connection: a script saved for the old lease is saved for the new
+    /// one, or the bridge drops every event of the turn that follows. Asks the page nothing, so a command can wait for it.
+    pub(super) async fn rebind_network_script(&mut self) {
+        let Self::Bezbrowser { mcp, tab, lease, .. } = &*self else { return };
+        let saved = call_mcp(mcp.clone(), "browser_script_get", json!({"name": script_name(*tab)})).await.unwrap_or_default();
+        if saved["scope"].is_object() && !heard(&saved["scope"], &lease.id) && !self.install_network_script(false).await {
+            crate::adapters::chatgpt::diag_emit("chatgpt network script armed=false after a lost lease (its events may be lost)");
+        }
+    }
+
     /// Events after `since` and the next cursor. `None` when the read failed.
     pub(crate) async fn network_events(&mut self, since: u64) -> Option<(Vec<Value>, u64)> {
         let Self::Bezbrowser { mcp, browser_id, tab, .. } = self else { return None };

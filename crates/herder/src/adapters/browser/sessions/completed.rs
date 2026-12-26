@@ -72,6 +72,16 @@ impl Sessions {
         }
     }
 
+    /// The tab kept for the running turn of this chat may be closed by hand: it is let go, and the chat is read elsewhere.
+    async fn drop_closed_writer(&mut self, remote: &str) {
+        if let Some((route, page)) = self.writer.as_mut()
+            && route == remote
+            && matches!(page.connection().location().await, Err(crate::adapters::cdp::CdpError::TabNotFound))
+        {
+            self.release_writer().await;
+        }
+    }
+
     // At capacity our own reader lease can hide the only eligible completed tab.
     pub(super) async fn yield_completed_reader(&mut self, config: &Config) -> bool {
         if !matches!(self.anchor_slot, anchor::Slot::Reader) {
@@ -141,6 +151,7 @@ impl Sessions {
         limit: usize,
     ) -> Result<Value, RpcError> {
         self.take_up(config, remote).await;
+        self.drop_closed_writer(remote).await;
         let writing = writer_owns_route(self.writer.as_ref().map(|(route, _)| route.as_str()), remote);
         let rows = if writing {
             self.writer
