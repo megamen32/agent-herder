@@ -381,3 +381,79 @@ async fn session_messages_last_keeps_only_the_newest_rows_at_the_wire_boundary()
     assert_eq!(app.calls.load(Ordering::SeqCst), 4, "invalid requests never reach the adapter");
     drop(write); drop(lines); task.await.unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn coordination_write_receipts_are_short_at_the_wire_boundary() {
+    use crate::application::coordination::{channel_store::ChannelStore, mailbox};
+
+    struct CoordinationFixture {
+        store: ChannelStore,
+        next: AtomicUsize,
+    }
+    impl ApplicationPort for CoordinationFixture {
+        fn call<'a>(&'a self, _: &'a ConnectionIdentity, request: catalog::Request) -> ApplicationFuture<'a> {
+            Box::pin(async move {
+                let catalog::Request::Coordination { name, arguments } = request else { panic!("expected coordination") };
+                let i = self.next.fetch_add(1, Ordering::SeqCst);
+                let ctx = mailbox::Context {
+                    now_ms: 1000, at: "2026-12-26T00:00:00Z".into(), new_id: format!("m-{i}"),
+                    new_key: format!("fixture-key-{i}"), via: "test".into(), session: Some("codex:fixture".into()),
+                    mark: None, public_base: "https://fixture.invalid/".into(), harnesses: Default::default,
+                };
+                Some(match mailbox::call(&self.store, name, arguments, &ctx) {
+                    Ok(value) => CallToolResult::structured(value),
+                    Err(code) => CallToolResult::structured_error(json!({"code":code})),
+                })
+            })
+        }
+    }
+    let root = tempfile::tempdir().unwrap();
+    let app = Arc::new(CoordinationFixture { store: ChannelStore::new(root.path()), next: AtomicUsize::new(0) });
+    let caller = Caller::Principal(VerifiedPrincipal { id: PrincipalId("alice".into()) });
+    let server = NativeServer::with_application(caller, app);
+    let (client, io) = tokio::io::duplex(65536);
+    let task = tokio::spawn(async move { server.serve(io).await.unwrap().waiting().await.unwrap() });
+    let (read, mut write) = tokio::io::split(client);
+    let mut lines = BufReader::new(read).lines();
+    let meta = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"fixture","version":"1"}});
+    let long = "x".repeat(4096);
+    let calls = [
+        ("goal_set", json!({"topic":"fixture","me":"author","id":"free-item","state":"open","text":long,"check":"synthetic check"})),
+        ("mailbox_post", json!({"topic":"fixture","me":"alice","text":long,"nonce":"same","tag":"report"})),
+        ("mailbox_post", json!({"topic":"fixture","me":"alice","text":long,"nonce":"same","tag":"report"})),
+        ("goal_set", json!({"topic":"fixture","me":"alice","text":long,"check":long,"todos":[{"text":long,"state":"pending"}]})),
+        ("goal_list", json!({"topic":"fixture"})),
+    ];
+    let mut first = None;
+    let mut receipts = Vec::new();
+    for (i, (name, args)) in calls.into_iter().enumerate() {
+        let reply = wire_exchange(&mut write, &mut lines, &json!({"jsonrpc":"2.0","id":i+1,"method":"tools/call","params":{"_meta":meta,"name":name,"arguments":args}})).await;
+        let result = &reply["result"];
+        assert_ne!(result["isError"], true, "{reply}");
+        let receipt = &result["structuredContent"];
+        if i == 4 {
+            assert!(receipt["goals"].as_array().unwrap().iter().any(|goal| goal["text"] == long && goal["check"] == long && goal["todos"][0]["text"] == long), "read keeps the full saved goal");
+            continue;
+        }
+        let text_mirror: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(&text_mirror, receipt);
+        let bytes = serde_json::to_vec(receipt).unwrap().len();
+        receipts.push((name, bytes, serde_json::to_string(receipt).unwrap().contains(&long)));
+        if i == 0 { assert_eq!(receipt["task"]["id"], "free-item"); }
+        if i == 1 {
+            assert!(receipt["post"]["seq"].is_u64() && receipt["post"]["id"].is_string());
+            assert!(receipt["wakes"].is_array());
+            assert_eq!(receipt["duplicate"], false);
+            assert_eq!(receipt["freeWork"]["total"], 1);
+            first = Some(receipt["post"]["seq"].clone());
+        }
+        if i == 2 {
+            assert_eq!(receipt["duplicate"], true);
+            assert_eq!(Some(receipt["post"]["seq"].clone()), first);
+        }
+        if i == 3 { assert_eq!(receipt["goal"]["state"], "active"); }
+    }
+    assert!(receipts.iter().all(|(_, bytes, echoed)| *bytes < 1024 && !echoed), "write receipt sizes: {receipts:?}");
+    drop(write); drop(lines); task.await.unwrap();
+}
