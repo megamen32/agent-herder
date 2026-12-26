@@ -9,6 +9,60 @@ use crate::{
 };
 use std::path::{Path, PathBuf};
 
+/// Pure authority decisions (functional core): observations in, verdict out.
+/// Error strings are the adapter contract; do not change them without the callers.
+type Verdict = Result<(), &'static str>;
+
+fn decide_owner_identity(
+    observed_principal: &str,
+    observed_kind: &str,
+    observed_instance: &InstanceRef,
+    expected_principal: &str,
+    expected_kind: &str,
+    expected_instance: &InstanceRef,
+) -> Verdict {
+    if observed_principal != expected_principal
+        || observed_kind != expected_kind
+        || observed_instance != expected_instance
+    {
+        return Err("RAG owner identity mismatch");
+    }
+    Ok(())
+}
+
+fn decide_session_identity(owned: bool, address_matches: bool) -> Verdict {
+    if !owned || !address_matches {
+        return Err("RAG session identity mismatch");
+    }
+    Ok(())
+}
+
+fn decide_scope_allowed(project_denied: bool) -> Verdict {
+    if project_denied {
+        return Err("RAG scope denied");
+    }
+    Ok(())
+}
+
+fn decide_source_identity(
+    observed_file: &Path,
+    observed_project: &Path,
+    expected_file: &Path,
+    expected_project: &Path,
+) -> Verdict {
+    if observed_file != expected_file || observed_project != expected_project {
+        return Err("RAG source identity mismatch");
+    }
+    Ok(())
+}
+
+fn decide_sqlite_identity(observed_file: &Path, expected_file: &Path) -> Verdict {
+    if observed_file != expected_file {
+        return Err("RAG source identity mismatch");
+    }
+    Ok(())
+}
+
 pub(super) fn verify(record: &Record, denied: &[PathBuf]) -> Result<String, &'static str> {
     // Reuse the same protected, canonical path boundary for both grants and profile.
     let _profile = paths::private_manifest(&record.owner_profile)?;
@@ -19,17 +73,19 @@ pub(super) fn verify(record: &Record, denied: &[PathBuf]) -> Result<String, &'st
         node: NodeRef(owner.node.clone()),
         instance_id: owner.instance.clone(),
     };
-    if owner.principal != record.principal
-        || owner.kind != record.harness
-        || instance != record.address.instance
-    {
-        return Err("RAG owner identity mismatch");
-    }
+    decide_owner_identity(
+        &owner.principal,
+        &owner.kind,
+        &instance,
+        &record.principal,
+        &record.harness,
+        &record.address.instance,
+    )?;
     let read = opened
         .authority
         .read_snapshot()
         .map_err(|_| "RAG owner authority unavailable")?;
-    if !registration::is_owned_session_for_harness(
+    let owned = registration::is_owned_session_for_harness(
         read.connection(),
         &owner.principal,
         &instance,
@@ -37,15 +93,15 @@ pub(super) fn verify(record: &Record, denied: &[PathBuf]) -> Result<String, &'st
         &record.session_ref,
         &owner.kind,
     )
-    .map_err(|_| "RAG owner authority unavailable")?
-        || read
+    .map_err(|_| "RAG owner authority unavailable")?;
+    // Short-circuit like the original: no registry resolve when ownership failed.
+    let address_matches = owned
+        && read
             .resolve(&record.session_ref)
             .map_err(|_| "RAG owner authority unavailable")?
             .as_ref()
-            != Some(&record.address)
-    {
-        return Err("RAG session identity mismatch");
-    }
+            == Some(&record.address);
+    decide_session_identity(owned, address_matches)?;
     let caps = profile(&owner.kind);
     // Use only the protected profile's actual native home; no ambient DB override.
     if caps.rollout {
@@ -54,25 +110,23 @@ pub(super) fn verify(record: &Record, denied: &[PathBuf]) -> Result<String, &'st
             .get("CODEX_HOME")
             .map(Path::new)
             .unwrap_or(&owner.code_home);
-        if excluded(denied, home, &record.project) {
-            return Err("RAG scope denied");
-        }
+        decide_scope_allowed(excluded(denied, home, &record.project))?;
         paths::canonical_dir(home)?;
         let (file, cwd) = crate::adapters::codex::inventory::exact_rollout_metadata(
             home,
             &record.address.native_session_id,
         )?;
-        if file != record.file || Path::new(&cwd) != record.project {
-            return Err("RAG source identity mismatch");
-        }
+        decide_source_identity(
+            Path::new(&file),
+            Path::new(&cwd),
+            &record.file,
+            &record.project,
+        )?;
     } else if let Some((_, relative)) = caps.sqlite {
-        if excluded(denied, &owner.code_home, &record.project) {
-            return Err("RAG scope denied");
-        }
-        paths::canonical_dir(&owner.code_home)?;
-        if owner.code_home.join(relative) != record.file {
-            return Err("RAG source identity mismatch");
-        }
+        let home = &owner.code_home;
+        decide_scope_allowed(excluded(denied, home, &record.project))?;
+        paths::canonical_dir(home)?;
+        decide_sqlite_identity(&home.join(relative), &record.file)?;
     } else {
         return Err("RAG source unsupported");
     }

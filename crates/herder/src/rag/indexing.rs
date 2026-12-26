@@ -95,6 +95,25 @@ fn active(permit: &scope::SourcePermit, harness: &str) -> Result<(), &'static st
     }
     permit.recheck()
 }
+/// Pure count filter (functional core): identity in, filter out. Counts belong
+/// to the owning source: unrelated sources sharing a session id must not
+/// collide, while fingerprint keeps the per-source replay protection exact.
+fn source_count_filter(
+    harness: &str,
+    session_id: &str,
+    source_scope: &str,
+    source_fingerprint: Option<&str>,
+) -> Value {
+    let mut must = vec![
+        json!({"key":"harness","match":{"value":harness}}),
+        json!({"key":"session_id","match":{"value":session_id}}),
+        json!({"key":"source_scope","match":{"value":source_scope}}),
+    ];
+    if let Some(fingerprint) = source_fingerprint {
+        must.push(json!({"key":"source_fingerprint","match":{"value":fingerprint}}));
+    }
+    json!({"filter":{"must":must},"exact":true})
+}
 impl VectorIndex {
     pub async fn index(
         &self,
@@ -135,7 +154,7 @@ impl VectorIndex {
         }
         // No collection creation, destructive replacement or blind restart:
         // the owner must provision the verified collection before activation.
-        self.require_source_count(doc, None, 0).await?;
+        self.require_source_count(doc, &scope, None, 0).await?;
         // Validate ALL embedding batches before any mutation. A mismatched or
         // missing model in a later batch must not partially index this source.
         for batch in rows.chunks_mut(16) {
@@ -158,7 +177,7 @@ impl VectorIndex {
         // is lost before the target shows points. The operator must reconcile it.
         let attempt =
             index_receipt::Attempt::begin(permit.receipts(), &attempt_scope, &fingerprint, count)?;
-        self.require_source_count(doc, None, 0).await?;
+        self.require_source_count(doc, &scope, None, 0).await?;
         for batch in rows.chunks(16) {
             active(permit, doc.harness)?;
             let response = self
@@ -181,32 +200,25 @@ impl VectorIndex {
                 return Err("upsert outcome unknown; reconciliation required");
             }
         }
-        self.require_source_count(doc, None, count).await?;
-        self.require_source_count(doc, Some((&scope, &fingerprint)), count)
+        self.require_source_count(doc, &scope, Some(&fingerprint), count)
             .await?;
         attempt.complete(count)?;
         Ok(count)
     }
-    async fn require_source_count(
+async fn require_source_count(
         &self,
         doc: &Document<'_>,
-        provenance: Option<(&str, &str)>,
+        source_scope: &str,
+        source_fingerprint: Option<&str>,
         expected: usize,
     ) -> Result<(), &'static str> {
-        let mut must = vec![
-            json!({"key":"harness","match":{"value":doc.harness}}),
-            json!({"key":"session_id","match":{"value":doc.id}}),
-        ];
-        if let Some((scope, fingerprint)) = provenance {
-            must.push(json!({"key":"source_scope","match":{"value":scope}}));
-            must.push(json!({"key":"source_fingerprint","match":{"value":fingerprint}}));
-        }
+        let filter = source_count_filter(doc.harness, doc.id, source_scope, source_fingerprint);
         let response = self
             .qdrant(
                 self.qdrant_client
                     .post(format!("{}/points/count", self.collection)),
             )
-            .json(&json!({"filter":{"must":must},"exact":true}))
+            .json(&filter)
             .send()
             .await
             .map_err(|_| "RAG source reconciliation required")?;
