@@ -111,7 +111,6 @@ pub fn routes(home: PathBuf, host: String, server: Primary) -> Router {
     Router::new()
         .route("/api/harness-runtime", get(runtime::get).put(runtime::set))
         .route("/api/adapters", get(adapters))
-        .route("/api/adapters/events", get(unavailable))
         .route("/api/adapters/{id}", post(unavailable))
         .route("/api/automation/project-launch", post(unavailable))
         .route("/api/sessions/{harness}/projects", get(projects))
@@ -146,6 +145,26 @@ mod tests {
                 None
             })
         }
+    }
+
+    #[tokio::test]
+    async fn retired_adapter_events_get_preserves_dynamic_post_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let authority = Arc::new(ScopedAuthority::new(dir.path().join("db"),dir.path().join("gate"),"fixture".into()).unwrap());
+        let fixture = Arc::new(NoIndexOwner(AtomicUsize::new(0)));
+        let owner = Arc::new(ScopedTaskServer::new(ConnectionIdentity::new(Caller::Principal(VerifiedPrincipal {id:PrincipalId("fixture-owner".into())}),None),vec![],authority,fixture.clone()));
+        let router = routes(dir.path().to_path_buf(),"fixture-host".into(),owner.into());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}",listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {axum::serve(listener,router).await.unwrap()});
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let retired_get = client.get(format!("{base}/api/adapters/events")).send().await.unwrap().status();
+        let existing_post = client.post(format!("{base}/api/adapters/fixture-adapter")).send().await.unwrap().status();
+        assert_eq!(fixture.0.load(Ordering::SeqCst),0);
+        assert_eq!(existing_post,reqwest::StatusCode::SERVICE_UNAVAILABLE);
+        // The dynamic POST /api/adapters/{id} remains; GET falls through to 405, not an event handler.
+        assert_eq!(retired_get,reqwest::StatusCode::METHOD_NOT_ALLOWED);
+        server.abort();
     }
 
     #[tokio::test]
