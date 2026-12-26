@@ -64,7 +64,7 @@ class Needed(unittest.TestCase):
         self.assertEqual(workflow.count("npm run build:core"),1)
 
     def test_outbox_poll_fixture_uses_same_static_browser_lane(self):
-        for f in ("tests/native/web_ui_outbox_poll.mjs", "src/web-ui/composer-delivery.ts", "src/web-ui/main.tsx"):
+        for f in ("tests/native/web_ui_outbox_poll.mjs", "src/web-ui/composer-delivery.ts", "src/web-ui/main.tsx", "src/web-ui/composer-queue.tsx"):
             self.assertTrue(m.permission_needed([f], []), f)
         self.assertFalse(m.needed(["src/web-ui/composer-delivery.ts"], []))
         workflow=(ROOT / ".github/workflows/fleet-session-browser.yml").read_text()
