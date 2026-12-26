@@ -3,6 +3,7 @@
 //! `POST /api/composer/transcription`. Handlers read the request, call the pure
 //! rules in `upload` and `transcription`, and touch the store or the chat at
 //! the edge.
+mod owner;
 mod store;
 mod transcription;
 mod upload;
@@ -13,8 +14,84 @@ use axum::{
     http::header::{self, HeaderName},
     response::IntoResponse,
 };
+use herder::domain::attachment::InlineAttachment;
+use owner::{Capabilities, Scope};
+use std::path::PathBuf;
 use store::SaveError;
 use upload::Kind;
+#[derive(Clone)]
+pub(super) struct Directory(pub Option<PathBuf>);
+pub(super) fn directory() -> Directory {
+    Directory(store::directory())
+}
+
+async fn capabilities(panel: &Panel, scope: &Scope) -> Capabilities {
+    panel
+        .call("discover_instances", json!({"node_ref":scope.host}))
+        .await
+        .ok()
+        .map(|v| Capabilities::declared(scope, &v))
+        .unwrap_or_default()
+}
+pub(super) async fn detail_view(panel: &Panel, harness: &str, id: &str, mapping: &Value) -> Value {
+    if let Some(scope) = Scope::verified(&panel.host, harness, id, mapping) {
+        return capabilities(panel, &scope).await.view(&scope);
+    }
+    json!({"available":false,"reason":"unverified_owner"})
+}
+fn refused(code: &str, message: &str) -> Error {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({"error":message,"code":code,"effect":"none"})),
+    )
+}
+pub(super) fn validate_ids(ids: Option<&[String]>) -> Result<Option<&[String]>, Error> {
+    match owner::admission(ids) {
+        owner::Admission::Text => Ok(None),
+        owner::Admission::Files(ids) => Ok(Some(ids)),
+        owner::Admission::Invalid => Err(refused(
+            "attachment_invalid",
+            "Прикрепите файл заново; допустимо до 16 вложений.",
+        )),
+    }
+}
+pub(super) async fn resolve_files(
+    panel: &Panel,
+    harness: &str,
+    id: &str,
+    mapping: &Value,
+    dir: Directory,
+    ids: &[String],
+) -> Result<Vec<InlineAttachment>, Error> {
+    let scope = Scope::verified(&panel.host, harness, id, mapping)
+        .ok_or_else(|| refused("attachment_reattach", "Прикрепите файл заново."))?;
+    let caps = capabilities(panel, &scope).await;
+    if !(caps.file || caps.image) {
+        return Err(refused(
+            "attachment_unavailable",
+            "Передача вложений недоступна для выбранной сессии.",
+        ));
+    }
+    let dir = dir
+        .0
+        .ok_or_else(|| refused("attachment_reattach", "Прикрепите файл заново."))?;
+    let ids = ids.to_vec();
+    tokio::task::spawn_blocking(move || store::delivery(&dir, &ids, &scope, caps))
+        .await
+        .map_err(|_| refused("attachment_reattach", "Прикрепите файл заново."))?
+        .map_err(|e| match e {
+            owner::DeliveryError::TooLarge => {
+                refused("attachment_too_large", "Вложения: до 2 МБ суммарно.")
+            }
+            owner::DeliveryError::Unsupported => refused(
+                "attachment_unavailable",
+                "Передача вложений недоступна для выбранной сессии.",
+            ),
+            owner::DeliveryError::Reattach => {
+                refused("attachment_reattach", "Прикрепите файл заново.")
+            }
+        })
+}
 
 const STORE_UNAVAILABLE: &str = "Хранилище недоступно.";
 const SAVE_FAILED: &str = "Не удалось сохранить файл.";
@@ -31,28 +108,60 @@ pub(super) fn routes() -> Router<Panel> {
 
 async fn upload_image(
     State(panel): State<Panel>,
+    axum::Extension(dir): axum::Extension<Directory>,
     request: Request,
 ) -> Result<Json<Value>, Error> {
-    upload(&panel, Kind::Image, request.into_body()).await
+    upload(&panel, dir, Kind::Image, request.into_body()).await
 }
 
-async fn upload_file(State(panel): State<Panel>, request: Request) -> Result<Json<Value>, Error> {
-    upload(&panel, Kind::File, request.into_body()).await
+async fn upload_file(
+    State(panel): State<Panel>,
+    axum::Extension(dir): axum::Extension<Directory>,
+    request: Request,
+) -> Result<Json<Value>, Error> {
+    upload(&panel, dir, Kind::File, request.into_body()).await
 }
 
-async fn upload(panel: &Panel, kind: Kind, body: Body) -> Result<Json<Value>, Error> {
+async fn upload(
+    panel: &Panel,
+    dir: Directory,
+    kind: Kind,
+    body: Body,
+) -> Result<Json<Value>, Error> {
     let bytes = to_bytes(body, kind.body_limit())
         .await
-        .map_err(|_| error(StatusCode::PAYLOAD_TOO_LARGE, kind.too_large()))?;
+        .map_err(|_| error(StatusCode::PAYLOAD_TOO_LARGE, "Вложения: до 2 МБ суммарно."))?;
     let request = upload::parse_request(&bytes, kind)
         .map_err(|message| error(StatusCode::BAD_REQUEST, message))?;
-    panel
-        .target(&request.harness, None, &request.session_id)
+    let body: Value = serde_json::from_slice(&bytes)
+        .map_err(|_| error(StatusCode::BAD_REQUEST, kind.invalid_body()))?;
+    let host = body["hostId"]
+        .as_str()
+        .filter(|h| !h.trim().is_empty())
+        .ok_or_else(|| {
+            refused(
+                "attachment_reattach",
+                "Прикрепите файл заново: неизвестен адрес сессии.",
+            )
+        })?;
+    let (panel, mapping) = panel
+        .target(&request.harness, Some(host), &request.session_id)
         .await
         .map_err(chat_error)?;
-    let upload = upload::prepare(kind, request)
+    let scope = Scope::verified(&panel.host, &request.harness, &request.session_id, &mapping)
+        .filter(|scope| scope.matches_upload(&body))
+        .ok_or_else(|| refused("attachment_reattach", "Прикрепите файл заново."))?;
+    if !capabilities(&panel, &scope).await.accepts(kind) {
+        return Err(refused(
+            "attachment_unavailable",
+            "Передача вложений недоступна для выбранной сессии.",
+        ));
+    }
+    let upload = upload::prepare_bound(kind, request, scope)
         .map_err(|message| error(StatusCode::BAD_REQUEST, message))?;
-    let dir = store::directory().ok_or(error(StatusCode::INTERNAL_SERVER_ERROR, STORE_UNAVAILABLE))?;
+    let dir = dir
+        .0
+        .ok_or(error(StatusCode::INTERNAL_SERVER_ERROR, STORE_UNAVAILABLE))?;
     let saved = tokio::task::spawn_blocking(move || store::save(&dir, &upload))
         .await
         .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, SAVE_FAILED))?;
@@ -71,8 +180,11 @@ fn chat_error((status, _): Error) -> Error {
     }
 }
 
-async fn serve(Path(sha256): Path<String>) -> Response {
-    let found = match store::directory() {
+async fn serve(
+    Path(sha256): Path<String>,
+    axum::Extension(dir): axum::Extension<Directory>,
+) -> Response {
+    let found = match dir.0 {
         Some(dir) => tokio::task::spawn_blocking(move || store::content(&dir, &sha256))
             .await
             .ok()

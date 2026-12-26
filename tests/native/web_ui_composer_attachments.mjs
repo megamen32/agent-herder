@@ -30,7 +30,7 @@ for(const initial of ['foreign','unavailable','supported','delivered']){
       if(url.pathname==='/api/adapters')return route.fulfill({json:{adapters:[{id:harness,active:true,capabilities:{imageInput:true,fileInput:true}}]}});
       if(url.pathname.startsWith('/api/sessions/')&&url.pathname.endsWith('/details')){
         detailsReads++;
-        const attachmentDelivery={instanceRef:"fixture-instance",maxBytes:2*1024*1024,maxFiles:16,target:state==='foreign'?{...target,hostId:'other-fixture-host'}:target,available:state!=='unavailable',imageInput:state!=='unavailable',fileInput:state!=='unavailable',reason:state==='unavailable'?'attachment_delivery_not_ported':null};
+        const attachmentDelivery={instanceRef:"fixture-instance",sessionRef:"fixture-ref",maxBytes:2*1024*1024,maxFiles:16,target:state==='foreign'?{...target,hostId:'other-fixture-host'}:target,available:state!=='unavailable',imageInput:state!=='unavailable',fileInput:state!=='unavailable',reason:state==='unavailable'?'attachment_delivery_not_ported':null};
         return route.fulfill({json:{session,messages:[],attachmentDelivery}});
       }
       return route.fulfill({json:{sessions:[session],total:1,applied:{},hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
@@ -56,16 +56,17 @@ for(const initial of ['foreign','unavailable','supported','delivered']){
       await page.getByText('fixture.txt',{exact:false}).first().waitFor();
       await composer.fill('Не терять этот черновик');
       if(initial==='delivered'){
-        assert.equal(posts[0].body.hostId,hostId,'the upload carries the selected host');
+        assert.equal(posts[0].body.hostId,hostId,'the upload carries the selected host');assert.equal(posts[0].body.instanceRef,'fixture-instance');assert.equal(posts[0].body.sessionRef,'fixture-ref');
         const before=detailsReads;
-        await page.waitForFunction(()=>document.querySelector('input[aria-label="Прикрепить файл"]')!==null);
-        await new Promise((resolve,reject)=>{let checks=0;const tick=()=>{if(detailsReads>before)resolve();else if(++checks>=200)reject(new Error('details did not refresh'));else setTimeout(tick,100)};tick()});
+        await page.waitForResponse(response=>new URL(response.url()).pathname.endsWith('/details'),{timeout:20000});
+        assert.ok(detailsReads>before,'same owner was refreshed');
         await page.getByRole('button',{name:'Отправить сообщение',exact:true}).click();
         await page.waitForFunction(()=>document.querySelector('form.composer textarea')?.value==='');
         const deliveries=posts.filter(p=>p.path.endsWith('/message'));
         assert.equal(deliveries.length,1);
         assert.deepEqual(deliveries[0].body.attachmentIds,[file.id]);
         assert.equal(deliveries[0].body.hostId,hostId);
+        console.log('delivered: aggregate limit, exact owner refresh, synthetic message attachment passed');
         continue;
       }
       state='unavailable';
