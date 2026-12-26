@@ -95,6 +95,23 @@ test('a turn with tools keeps every assistant message by its id and ignores othe
   same(api.answerEvents(CHAT, reduce(api, two)).map(([, data]) => data.messageId), ['f1', 'f2']);
 });
 
+// Live 26.12.2026, pro100: an answer without one tool call, whose stream ended with the site's own `tool_invoked: false`; the
+// page's data did not have the turn yet.
+test('the answer says whether its turn called a tool, where the stream says it', () => {
+  const { api } = load();
+  const word = tool_invoked => ({ type: 'server_ste_metadata', metadata: { tool_name: null, tool_invoked }, conversation_id: CHAT });
+  const to = recipient => { const call = announce('c1', 'assistant', 'commentary'); call.v.message.recipient = recipient; return call; };
+  const final = [announce('f1', 'assistant', 'final', { text: 'x' }), finish];
+  for (const [name, stream, tools] of [
+    ['the site says there was none', [...final, word(false)], false],
+    ['a call of an app', [to('api_tool.call_tool'), ...final, word(true)], true],
+    ['only a look at the list of tools', [to('functions.exec'), ...final, word(false)], false],
+    ['a look, and the site speaks of a tool', [to('functions.exec'), ...final, word(true)], undefined],
+    ['the stream was cut before the word of the site', final, undefined],
+  ]) assert.equal(api.answerEvents(CHAT, reduce(api, sse(...stream)))[0][1].tools, tools, name);
+  assert.equal(api.answerEvents(CHAT, reduce(api, TOOL_SSE))[0][1].tools, true, 'the recorded turn with a tool');
+});
+
 // Live (24.12): a commentary message and the final one stream at the same time; every frame names its message's channel
 // (`c`), a frame without `c` goes on in the channel before it. Both texts began with the same letters, and the answer came out
 // as the two of them mixed (`КомКомандыанды успешно…`).

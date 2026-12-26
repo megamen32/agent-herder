@@ -77,13 +77,14 @@
   // {o:"patch", v:[{p, o, v}...]}, {v:[...]} (a list continues), {p, o, v} (one), or {v:"text"} (appends to the last path).
   // Only the text, status and end_turn of each message are kept; every other path (metadata and so on) is ignored.
   const TEXT = '/message/content/parts/0';
-  const emptyAnswers = () => ({ byId: {}, order: [], current: null, path: null, chans: {}, chan: null });
+  const emptyAnswers = () => ({ byId: {}, order: [], current: null, path: null, chans: {}, chan: null, invoked: null });
   // Pure: one SSE line -> the next state.
   const reduceAnswers = (state, line) => {
     if (typeof line !== 'string' || !line.startsWith('data:')) return state;
     const body = line.slice(5).trim();
     if (body[0] !== '{') return state;
     let data; try { data = JSON.parse(body); } catch { return state; }
+    if (data?.type === 'server_ste_metadata' && typeof data.metadata?.tool_invoked === 'boolean') return { ...state, invoked: data.metadata.tool_invoked };
     if (!data || typeof data !== 'object' || data.type) return state;
     const v = data.v;
     // Every message of the stream has a channel (`c`); a frame names it when it switches, and one without goes on in the channel
@@ -94,7 +95,8 @@
       const parts = message.content?.parts;
       const entry = { id: message.id, textual: Array.isArray(parts), role: message.author?.role ?? null, channel: typeof message.channel === 'string' ? message.channel : null,
         text: Array.isArray(parts) && typeof parts[0] === 'string' ? parts[0] : '', status: typeof message.status === 'string' ? message.status : null,
-        endTurn: typeof message.end_turn === 'boolean' ? message.end_turn : null };
+        endTurn: typeof message.end_turn === 'boolean' ? message.end_turn : null,
+        tool: message.author?.role === 'tool' ? message.author.name ?? 'tool' : message.author?.role === 'assistant' && message.recipient !== 'all' ? message.recipient ?? null : null };
       return { ...state, byId: { ...state.byId, [entry.id]: entry }, order: state.order.includes(entry.id) ? state.order : [...state.order, entry.id],
         chans: chan === null ? state.chans : { ...state.chans, [chan]: entry.id }, chan: chan ?? state.chan,
         // A message without `parts` (thoughts, editable context) takes none of the patches that follow: the page's own data holds
@@ -136,14 +138,19 @@
     }
     return out;
   };
+  // Pure: whether the turn called a tool. A named call is one; `functions.exec` alone only looked at the list of tools. Without
+  // one the site's own word at the end of the stream (`tool_invoked: false`) says there was none; null: the stream does not say.
+  const calledTool = state => state.order.some(id => typeof state.byId[id].tool === 'string' && !state.byId[id].tool.startsWith('functions.')) ? true
+    : state.invoked === false ? false : null;
   // Pure: the assistant messages of the final channel with text, as the events to emit (chunks of at most CHUNK).
   const answerEvents = (conversationId, state) => state.order.map(id => state.byId[id])
     .filter(m => m.role === 'assistant' && m.channel === 'final' && m.text)
     .flatMap(m => {
+      const tools = calledTool(state);
       const complete = m.endTurn === true && m.status === 'finished_successfully';
       const texts = pieces(m.text);
       return texts.map((text, index) => ['answer', { conversationId, messageId: m.id, channel: m.channel, status: m.status, endTurn: m.endTurn, complete,
-        part: index + 1, parts: texts.length, text }]);
+        ...(tools === null ? {} : { tools }), part: index + 1, parts: texts.length, text }]);
     });
   // Pure: the assistant messages of the stream that carry no text (thoughts, editable context). The page may name one of them
   // as the end of the turn (`current_message_id`) while the answer sits in the text message before it (live 23.12, pro100).

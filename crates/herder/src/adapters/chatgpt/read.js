@@ -78,17 +78,19 @@ async function readChatGpt(request, {list, activity, conversation, newestFirst, 
   let toolsAfter = false;
   // The answer that ends the turn, until the walk reaches the turn's prompt: `tools` says whether the turn called any tool. It stays
   // unset where the data do not say it: a reasoning model hides its calls in its thoughts, and a walk cut short saw only a part.
-  let ends = null, hidden = false;
+  // `functions.exec` is the model's own runner around its calls: alone it only looked at the list of its tools (live 26.12).
+  let ends = null, hidden = false, called = false;
   for (const m of data ? newestFirst(data) : []) {
     traversed++;
     const role = m?.author?.role;
     if (m?.content?.content_type === 'thoughts') hidden = true;
     if (role === 'user') {
-      if (ends && (toolsAfter || !hidden)) ends.tools = toolsAfter;
-      toolsAfter = hidden = false, ends = null;
+      if (ends && (called || !hidden)) ends.tools = called;
+      toolsAfter = hidden = called = false, ends = null;
     }
     if (!publicMessage(m)) {
-      if (role === 'tool' || (role === 'assistant' && typeof m?.recipient === 'string' && m.recipient !== 'all')) toolsAfter = true;
+      const tool = role === 'tool' ? m.author.name ?? 'tool' : role === 'assistant' && m.recipient !== 'all' ? m.recipient : null;
+      if (typeof tool === 'string') toolsAfter = true, called ||= !tool.startsWith('functions.');
       continue;
     }
     const raw = messageText(m);
