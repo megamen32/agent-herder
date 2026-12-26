@@ -1,8 +1,8 @@
 import { readFileSync } from "node:fs";
 import * as React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
-import { ScheduledTasksPanel } from "../src/web-ui/scheduled-tasks.js";
+import { describe, expect, it, vi } from "vitest";
+import { ScheduledTasksPanel, JobsView } from "../src/web-ui/scheduled-tasks.js";
 import { SettingsScreen } from "../src/web-ui/settings/settings-screen.js";
 
 const noOp = () => {};
@@ -48,4 +48,36 @@ describe("background jobs and statistics hook decisions", () => {
     }
     expect(statisticsRetryDelay(new Error("503 fixture"),false,false,0)).toBeUndefined();
   });
+});
+
+
+it("displays completed days inclusively through thirty days, then months", () => {
+  const now = Date.parse("2026-12-26T12:00:00Z"), day = 24 * 60 * 60 * 1000;
+  const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+  try {
+    const cases = [
+      [0, "только что"], [60_000, "1 мин"], [60*60_000, "1 ч"],
+      [day, "вчера"], [2*day, "2 дн"], [5*day, "5 дн"],
+      [30*day, "30 дн"], [31*day, "1 мес"], [60*day, "2 мес"],
+    ] as const;
+    const labels = [...cases.map(([age]) => new Date(now-age).toISOString()), "invalid"].map(updatedAt => {
+      const markup = renderToStaticMarkup(<JobsView jobs={[{id:"fixture",kind:"fixture",state:"running",createdAt:updatedAt,updatedAt,resultRef:"fixture"}]} loading={false} cancellingJobIds={new Set()} onRefresh={noOp} onCancel={noOp} />);
+      return markup.match(/<time[^>]*>(.*?)<\/time>/)?.[1];
+    });
+    expect(labels).toEqual([...cases.map(([, label])=>label), ""]);
+  } finally { clock.mockRestore(); }
+});
+
+
+it("projects cancellation warnings only away from exact terminal jobs", async () => {
+  const {visibleCancelWarnings}=await import("../src/web-ui/scheduled-tasks.js");
+  const warnings = new Map([["a","warning a"],["b","warning b"],["missing","warning missing"]]);
+  for (const state of ["completed","failed","cancelled","interrupted"] as const) {
+    expect(visibleCancelWarnings([{id:"a",state},{id:"b",state:"running"}],warnings)).toEqual(["warning b","warning missing"]);
+  }
+  for (const state of ["queued","running","waiting","cancelling"] as const) {
+    expect(visibleCancelWarnings([{id:"a",state},{id:"b",state:"running"}],warnings)).toEqual(["warning a","warning b","warning missing"]);
+  }
+  expect(visibleCancelWarnings([],warnings)).toEqual(["warning a","warning b","warning missing"]);
+  expect(warnings.size).toBe(3);
 });

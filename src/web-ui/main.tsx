@@ -561,7 +561,7 @@ function App() {
     return ()=>{clearTimeout(timer);clearInterval(refresh);};
   },[query,loadSessions]);
   const loadMoreSessions=()=>loadSessions(true);
-  const {jobs, jobsLoading, jobsError, cancellingJobIds, loadJobs, cancelJob, activeJobsCount} = useJobs(api);
+  const {jobs, jobsLoading, jobsError, cancelWarnings, cancellingJobIds, loadJobs, cancelJob, activeJobsCount} = useJobs(api);
 
   const loadAutopilotOverview = React.useCallback(async () => {
     try {
@@ -1500,7 +1500,7 @@ function App() {
       {activeSession?.needsPermission && !remoteSelection && !showCreateSession && !showWorkflows && !showJobs && !showStatistics && !showQuota && <NativePermissionStrip key={JSON.stringify([activeSession.hostId,activeSession.harness,activeSession.id,activeSession.permissionDetails?.id])} session={activeSession} onRefresh={()=>{void loadSessions();if(activeKey)void loadDetails(activeKey,false);}}/>}
 
       {showWorkflows && <WorkflowScreen />}
-      {showJobs && <JobsView jobs={jobs} loading={jobsLoading} error={jobsError} cancellingJobIds={cancellingJobIds} onRefresh={() => void loadJobs()} onCancel={(jobId) => void cancelJob(jobId)} />}
+      {showJobs && <JobsView jobs={jobs} loading={jobsLoading} error={jobsError} cancelWarnings={cancelWarnings} cancellingJobIds={cancellingJobIds} onRefresh={() => void loadJobs()} onCancel={(jobId) => void cancelJob(jobId)} />}
       {showQuota && <><CodexQuotaSettings /><QuotaPanel /></>}
       {showStatistics && <StatisticsView statistics={statistics} loading={statisticsLoading} error={statisticsError} days={statisticsDays} onDays={changeStatisticsDays} onRefresh={() => void loadStatistics(statisticsDays, true)} />}
       {!showWorkflows && !showStatistics && !showJobs && !showQuota && automationSettings && <AutomationSettingsDialog data={{automationSettings, automationDialogRef, setAutomationSettings, setShowProjects, sessionAutostart, autopilotSession, activeSession, activeHarnessSupportsAutocontinue, activeHarnessSupportsAutopilot, openSessionInspector, settings: {...automation, saveAutopilotPolicy, toggleGlobalContinuation, toggleContinuationHarness}}} />}

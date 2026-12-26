@@ -144,6 +144,7 @@ const formatSessionAge = (value: string, now: number) => {
   if (ageMs < hour) return `${Math.floor(ageMs / minute)} мин`;
   if (ageMs < day) return `${Math.floor(ageMs / hour)} ч`;
   if (ageMs < 2 * day) return "вчера";
+  if (ageMs < 31 * day) return `${Math.floor(ageMs / day)} дн`;
   return `${Math.max(1, Math.floor(ageMs / (30 * day)))} мес`;
 };
 const jobStateLabel = (state: HerderJobState) => ({
@@ -164,13 +165,19 @@ export function backgroundJobSummary(jobs: readonly Pick<HerderJob, "state">[]) 
   };
 }
 
+export function visibleCancelWarnings(jobs: readonly Pick<HerderJob, "id" | "state">[], warnings: ReadonlyMap<string, string>): string[] {
+  const terminal = new Set(jobs.filter(job => ["completed", "failed", "cancelled", "interrupted"].includes(job.state)).map(job => job.id));
+  return [...warnings].filter(([id]) => !terminal.has(id)).map(([, warning]) => warning);
+}
+
 type JobsApi = <T>(path: string, init?: RequestInit) => Promise<T>;
 
 /** The background operation list remains independent of the selected session and outbox receipts. */
 export function useJobs(api: JobsApi) {
   const [jobs, setJobs] = React.useState<HerderJob[]>([]);
   const [jobsLoading, setJobsLoading] = React.useState(false);
-  const [jobsError, setJobsError] = React.useState<string>();
+  const [jobsReadError, setJobsReadError] = React.useState<string>();
+  const [cancelErrors, setCancelErrors] = React.useState<ReadonlyMap<string, string>>(() => new Map());
   const [cancellingJobIds, setCancellingJobIds] = React.useState<ReadonlySet<string>>(() => new Set());
   const pendingCancels = React.useRef(new Set<string>()), request = React.useRef(0);
   const loadJobs = React.useCallback(async () => {
@@ -180,9 +187,9 @@ export function useJobs(api: JobsApi) {
       const result = await api<{ jobs: HerderJob[] }>("/api/jobs?limit=100");
       if (request.current !== id) return;
       setJobs(result.jobs);
-      setJobsError(undefined);
+      setJobsReadError(undefined);
     } catch (error) {
-      if (request.current === id) setJobsError(error instanceof Error ? error.message : String(error));
+      if (request.current === id) setJobsReadError(error instanceof Error ? error.message : String(error));
     } finally {
       if (request.current === id) setJobsLoading(false);
     }
@@ -196,14 +203,25 @@ export function useJobs(api: JobsApi) {
     if (pendingCancels.current.has(jobId)) return;
     pendingCancels.current.add(jobId);
     setCancellingJobIds(new Set(pendingCancels.current));
-    try { await api(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, { method: "POST", body: JSON.stringify({}) }); await loadJobs(); }
-    finally { pendingCancels.current.delete(jobId); setCancellingJobIds(new Set(pendingCancels.current)); }
+    try {
+      try {
+        await api(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, { method: "POST", body: JSON.stringify({}) });
+        setCancelErrors(current => {
+          if (!current.has(jobId)) return current;
+          const next = new Map(current); next.delete(jobId); return next;
+        });
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        setCancelErrors(current => new Map(current).set(jobId, `Отмена задачи ${jobId} не подтверждена. Исход неизвестен. ${detail}`));
+      }
+      await loadJobs();
+    } finally { pendingCancels.current.delete(jobId); setCancellingJobIds(new Set(pendingCancels.current)); }
   };
-  return {jobs, jobsLoading, jobsError, cancellingJobIds, loadJobs, cancelJob, activeJobsCount: backgroundJobSummary(jobs).active};
+  return {jobs, jobsLoading, jobsError: jobsReadError, cancelWarnings: visibleCancelWarnings(jobs, cancelErrors), cancellingJobIds, loadJobs, cancelJob, activeJobsCount: backgroundJobSummary(jobs).active};
 }
 
-export function JobsView({ jobs, loading, error, cancellingJobIds, onRefresh, onCancel }: {
-  jobs: HerderJob[]; loading: boolean; error?: string; cancellingJobIds: ReadonlySet<string>; onRefresh: () => void; onCancel: (jobId: string) => void;
+export function JobsView({ jobs, loading, error, cancelWarnings = [], cancellingJobIds, onRefresh, onCancel }: {
+  jobs: HerderJob[]; loading: boolean; error?: string; cancelWarnings?: readonly string[]; cancellingJobIds: ReadonlySet<string>; onRefresh: () => void; onCancel: (jobId: string) => void;
 }) {
   const {active, failed} = backgroundJobSummary(jobs);
   return <div className="jobs-scroll"><div className="jobs-page">
@@ -214,6 +232,7 @@ export function JobsView({ jobs, loading, error, cancellingJobIds, onRefresh, on
       <div className="jobs-summary"><span><b>{active}</b> активных</span><span><b>{jobs.length}</b> в истории</span>{failed > 0 && <span className="jobs-failed-count"><b>{failed}</b> с ошибками</span>}<button className="quiet-button" disabled={loading} onClick={onRefresh} aria-label="Обновить фоновые операции">{loading ? "Обновляю…" : "Обновить"}</button></div>
     </div>
     {error && <div className="statistics-warning">Не удалось обновить задачи: {error}</div>}
+    {cancelWarnings.map(warning => <div className="statistics-warning" key={warning}>{warning}</div>)}
     {loading && jobs.length === 0 && <div className="statistics-loading"><div className="session-loading-orbit"><span /><span /><span /></div><strong>Загружаю задачи…</strong></div>}
     {!loading && jobs.length === 0 && <div className="jobs-empty">Задач пока нет. Здесь появятся фоновые экспорты, конвертации, браузерная работа и сверка.</div>}
     <div className="jobs-list">{jobs.map((job) => {
