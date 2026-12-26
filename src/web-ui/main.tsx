@@ -17,7 +17,7 @@ import { AppErrorBoundary, DetailsReadGate, detailsHostId, nextListSettings } fr
 import { useServiceTierControl } from "./service-tier-control.js";
 import { parseComposerGoal, supportsComposerGoal, composerGoalDecision, prefillComposerGoal } from "./autopilot-goal-panel.js";
 import { NativePermissionStrip, decodeReadonlyPermissionMode } from "./native-permission.js";
-import { ComposerStack, useCreateSession, splitKey, canEditQueuedEntry, continuationEntries, deliveryHost, draftKey, hostOutbox, useHostDraft, pinnedHost, attachmentControls, attachmentsBlocked, attachmentUnavailable, sameAttachmentOwner, uploadComposerAttachments, useAttachmentEpoch, type AttachmentControls, type DetailPin } from "./composer-queue.js";
+import { ComposerStack, useCreateSession, splitKey, outboxStatusUrl, canEditQueuedEntry, continuationEntries, deliveryHost, draftKey, hostOutbox, useHostDraft, pinnedHost, attachmentControls, attachmentsBlocked, attachmentUnavailable, sameAttachmentOwner, uploadComposerAttachments, useAttachmentEpoch, type AttachmentControls, type DetailPin } from "./composer-queue.js";
 import {useHistoryUpdates,useHistoryScroll} from "./use-history-scroll.js";
 import { pausesDetailPolling, sessionDetailsErrorText } from "./session-error-text.js";
 import { AutomationSettingsDialog, useAutomationSettings, AUTOPILOT_HARNESS_LABELS, AUTOCONTINUE_HARNESSES, type AutopilotHarness } from "./harness-automation-settings.js";
@@ -422,12 +422,11 @@ function App() {
   // повторные POST автоматически не отправляются никогда
   React.useEffect(() => {
     if (!activeKey) return;
-    const { harness, id } = splitKey(activeKey);
     const controller = new AbortController();
     let polling = false;
     const pollEntry = async (item: OutboxEntry) => {
       try {
-        const response = await fetch(`/api/sessions/${encodeURIComponent(harness)}/${encodeURIComponent(id)}/message-status?inputId=${encodeURIComponent(item.inputId)}${item.hostId ? "&hostId=" + encodeURIComponent(item.hostId) : ""}`, { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]) });
+        const response = await fetch(outboxStatusUrl(activeKey, item.inputId, item.hostId), { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]) });
         if (!response.ok) throw new Error(`status ${response.status}`);
         const payload: unknown = await response.json().catch(() => undefined);
         if (controller.signal.aborted) return;
@@ -1209,9 +1208,8 @@ function App() {
   // работает без повторной отправки сообщения.
   const resolveOutboxJobId = async (entry: OutboxEntry): Promise<string | undefined> => {
     if (entry.jobId) return entry.jobId;
-    const { harness, id } = splitKey(entry.sessionKey);
     try {
-      const response = await fetch(`/api/sessions/${encodeURIComponent(harness)}/${encodeURIComponent(id)}/message-status?inputId=${encodeURIComponent(entry.inputId)}${entry.hostId ? "&hostId=" + encodeURIComponent(entry.hostId) : ""}`, { signal: AbortSignal.timeout(15_000) });
+      const response = await fetch(outboxStatusUrl(entry.sessionKey, entry.inputId, entry.hostId), { signal: AbortSignal.timeout(15_000) });
       if (!response.ok) return undefined;
       const jobId = readOutboxJobId(await response.json());
       if (jobId) setOutbox((current) => withOutboxJobId(current, entry.inputId, jobId));
@@ -1293,9 +1291,8 @@ function App() {
     }
   };
   const checkOutboxEntry = async (entry: OutboxEntry) => {
-    const { harness, id } = splitKey(entry.sessionKey);
     try {
-      const response = await fetch(`/api/sessions/${encodeURIComponent(harness)}/${encodeURIComponent(id)}/message-status?inputId=${encodeURIComponent(entry.inputId)}${entry.hostId ? "&hostId=" + encodeURIComponent(entry.hostId) : ""}`, { signal: AbortSignal.timeout(15_000) });
+      const response = await fetch(outboxStatusUrl(entry.sessionKey, entry.inputId, entry.hostId), { signal: AbortSignal.timeout(15_000) });
       if (!response.ok) throw new Error('Receipt unavailable');
       const payload: unknown = await response.json();
       const patch = reconcileMessageStatus(payload, response.ok);
