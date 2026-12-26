@@ -44,6 +44,26 @@ pub(crate) fn open_state(home: &Path) -> Result<Connection, String> {
     Ok(db)
 }
 
+/// Resolve only one exact native thread's persisted rollout metadata. This
+/// opens the profile's metadata store, never the rollout or its messages.
+pub fn exact_rollout_metadata(home: &Path, id: &str) -> Result<(PathBuf, String), &'static str> {
+    let db = open_state(home).map_err(|_| "RAG source metadata unavailable")?;
+    let mut statement = db.prepare("SELECT rollout_path,cwd FROM threads WHERE id=?1")
+        .map_err(|_| "RAG source metadata unavailable")?;
+    let mut rows = statement.query([id]).map_err(|_| "RAG source metadata unavailable")?;
+    let first = rows.next().map_err(|_| "RAG source metadata unavailable")?.ok_or("RAG source identity mismatch")?;
+    let file: String = first.get(0).map_err(|_| "RAG source metadata unavailable")?;
+    let cwd: String = first.get(1).map_err(|_| "RAG source metadata unavailable")?;
+    if rows.next().map_err(|_| "RAG source metadata unavailable")?.is_some() {
+        return Err("RAG source identity mismatch");
+    }
+    let path = PathBuf::from(file);
+    if !["sessions", "archived_sessions", "archived_threads"].iter().any(|dir| path.starts_with(home.join(dir))) {
+        return Err("RAG source identity mismatch");
+    }
+    Ok((path, cwd))
+}
+
 fn cursor_scope(
     home: &Path,
     project: Option<&str>,

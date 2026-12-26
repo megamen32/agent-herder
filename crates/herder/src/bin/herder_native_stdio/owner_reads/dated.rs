@@ -227,7 +227,7 @@ fn describe(value: &mut Value, history: &History, window: Window, source: Source
 /// Adds the sessions the vector index finds by meaning, after those found by the words.
 fn by_meaning(value: &mut Value, policy: &OwnerPolicy, input: &IndexedSearch, window: Window, limit: usize, corpus: &Corpus) -> ReadResult<()> {
     let ids = corpus.sessions.iter().map(|(_, address)| address.native_session_id.as_str()).collect();
-    let stages = Stages::fetch(input, &policy.harness, ids, Some(window), limit.min(Stages::MAX_LIMIT))?;
+    let stages = Stages::fetch(input, policy, ids, Some(window), limit.min(Stages::MAX_LIMIT))?;
     let only_meaning = input.mode == SearchMode::Semantic && stages.semantic.is_ok();
     let addresses: BTreeMap<_, _> = corpus.sessions.iter().map(|(_, address)| (address.native_session_id.as_str(), address)).collect();
     let bindings = corpus.sessions.iter().map(|(session, address)| (address.native_session_id.as_str(), session.0.as_str())).collect();

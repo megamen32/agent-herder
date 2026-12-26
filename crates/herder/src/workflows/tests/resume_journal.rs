@@ -465,6 +465,18 @@ async fn named_step_completes_through_the_application() {
 }
 
 #[test]
+fn named_step_replay_preserves_undefined_separately_from_null() {
+    let source = r#"async function main() { const missing = await step("missing", async () => {}); const explicitNull = await step("explicit-null", async () => null); return [missing === undefined ? "undefined" : "not-undefined", explicitNull === null ? "null" : "not-null"]; }"#;
+    let StepResult::Suspended(first) = run_step(source, &Journal::new(), &Value::Null) else { panic!("first step must be journaled"); };
+    assert_eq!(first[0].args, json!({"undefined": true})); let mut journal = Journal::new();
+    journal.insert(first[0].key.clone(), workflows_core::journal::step_journal_value(&first[0].args));
+    let StepResult::Suspended(second) = run_step(source, &journal, &Value::Null) else { panic!("null step must be journaled"); };
+    assert_eq!(second[0].args, json!({"value": null}));
+    journal.insert(second[0].key.clone(), workflows_core::journal::step_journal_value(&second[0].args));
+    assert_eq!(run_step(source, &journal, &Value::Null), StepResult::Completed(json!(["undefined", "null"])));
+}
+
+#[test]
 fn named_step_replays_without_running_its_body() {
     let source = r#"async function main() {
             return step("arch", async s => s.mcp("target", "inspect", {}));

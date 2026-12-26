@@ -91,10 +91,10 @@ async fn scenario(real: bool, disabled:bool, vault:Option<vault::Flow>) {
     })).route("/check",get(|r:Request|async move {
         assert_eq!(r.headers()[header::COOKIE],"owner=fixture");
         (StatusCode::NO_CONTENT,[("X-GPTAdmin-User","test-owner")])
-    })).route("/collections/agent_herder_sessions_v1_kalm3840_v2",get(move |r:Request|async move {
+    })).route("/collections/agent_herder_sessions_v1_qwen1024_v1",get(move |r:Request|async move {
         count.fetch_add(1,SeqCst);
         assert_eq!(r.headers()[header::AUTHORIZATION],"Bearer synthetic-backend");
-        StatusCode::OK
+        (StatusCode::OK,Json(json!({"status":"ok","result":{"config":{"params":{"vectors":{"size":1024,"distance":"Cosine"}}}}})))
     }));
     let mock = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let sso = if real { Some(joined::Authority::start(dir).await) } else { None };

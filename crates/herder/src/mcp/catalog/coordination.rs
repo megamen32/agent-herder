@@ -439,6 +439,9 @@ pub(super) struct GoalList {
     /// For the program that hands out a plan: only the items of the topic to
     /// start now, with at most this many in work.
     start: Option<u32>,
+    /// The calling workflow follows the PR checks itself, so the worker is
+    /// asked to answer the PR address instead of waiting for CI.
+    follows_checks: Option<bool>,
 }
 
 pub(super) fn coordination_schema(name: &str) -> Option<serde_json::Value> {

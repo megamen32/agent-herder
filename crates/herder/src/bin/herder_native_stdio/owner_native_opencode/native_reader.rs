@@ -292,10 +292,14 @@ impl WorkflowCompletionReader for NativeReader {
             native_session_id: native_session_id.into(),
         };
         let stamp = self.observation_revision(native_session_id);
-        let messages = thread_block_on(self.reader.workflow_turn_messages(&target));
+        let (messages, has_job) = thread_block_on(async {
+            let has_job = self.reader.has_job(native_session_id).await;
+            let messages = self.reader.workflow_turn_messages(&target).await;
+            (messages, has_job)
+        });
         if let Ok(page) = &messages {
             self.observe_messages(stamp.as_ref(), &page.messages);
         }
-        opencode_observation(messages, turn_id, last_message_id)
+        opencode_observation(messages, turn_id, last_message_id, has_job)
     }
 }

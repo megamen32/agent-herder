@@ -122,9 +122,16 @@ fn watchdog_live_status_blocks_permission_archive_and_failed_turns() {
         (false, true, false, None, None),
         (false, false, true, None, None),
         (true, false, false, Some("failed"), Some("running")),
+        (true, false, true, None, Some("running")),
+        (true, true, true, None, None),
     ] {
         assert_eq!(live_status(busy, permission, archived, outcome), expected);
     }
+}
+
+// Archiving hides idle sessions; it does not finish an active native turn.
+pub(super) fn archive_blocks_live_status(busy: bool, archived: bool) -> bool {
+    archived && !busy
 }
 
 fn live_status(
@@ -133,7 +140,7 @@ fn live_status(
     archived: bool,
     outcome: Option<&str>,
 ) -> Option<&'static str> {
-    match (busy, permission || archived, outcome) {
+    match (busy, permission || archive_blocks_live_status(busy, archived), outcome) {
         (_, true, _) => None,
         (true, _, _) => Some("running"),
         (false, _, None | Some("succeeded")) => Some("idle"),
@@ -228,7 +235,7 @@ impl BrowserInputInterrupt for OpenCodeSessionControl {
                         continue;
                     }
                     let status = live_status(
-                        session.time.is_busy()?,
+                        session.time.is_busy()? || reader.has_job(id).await,
                         session.needs_permission == Some(true),
                         session.time.archived.is_some(),
                         session.outcome.as_deref(),
