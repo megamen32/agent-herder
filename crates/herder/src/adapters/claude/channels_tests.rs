@@ -118,6 +118,13 @@ fn reply(path: &str) -> Option<Value> {
             {"id":note(ROOM, "Two"),"created_at":"2","body":"reply","has_thread":true},
             {"id":note(ROOM, "One"),"created_at":"1","body":"ask","author_account_id":"user_1"}]}),
         _ if of(FAR, "/timeline?limit=100") => json!({"data":[]}),
+        _ if path == "/v1/code/sessions/cse_01R/events?limit=100&sort_order=desc" => json!({"data":[
+            {"payload":{"type":"result","is_error":true,"api_error":"usage_limit_reached","api_error_status":429}},
+            {"created_at":"2026-12-26T03:25:30Z","payload":{"type":"rate_limit_event","rate_limit_info":{
+                "status":"rejected","rateLimitType":"five_hour","resetsAt":1798260000,
+                "unifiedWindows":{"five_hour":{"resetsAt":1798260000,"status":"rejected","utilization":1}}}}},
+            {"payload":{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning"}}}
+        ],"next_cursor":"ignore"}),
         _ if path == "/v1/sessions/session_01R/events?limit=100" => json!({"data":[{"rooms":FAR}]}),
         _ if path.starts_with("/v1/sessions/session_01") => json!({"data":[]}),
         _ if path == "/v1/sessions/?limit=100" => json!({"data":[{"id":"session_01Own","title":"own","created_at":"2026-12-12T07:00:00Z"}],"has_more":false}),
@@ -154,6 +161,17 @@ fn call(method: &'static str, params: Value) -> Call {
     let input = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string();
     let (_, Ok(Action::Invoke(call))) = profile.dispatch(Phase::Ready, input.as_bytes()) else { panic!() };
     call
+}
+
+#[tokio::test]
+async fn limit_follows_the_current_channel_session() {
+    let web = Web::at(claude_ai());
+    for id in [ROOM, "session_01R"] {
+        let read = call("getSession", json!({"id":id,"options":{"includeLimit":true}}));
+        let row = web.execute(&read, Path::new("/account"), "2026-12-26T03:26:00Z").await.unwrap();
+        assert_eq!(row["meta"]["limit"], json!({"status":"limited","window":"five_hour",
+            "resets_at_ms":1798260000000_i64,"seen_at":"2026-12-26T03:25:30Z"}));
+    }
 }
 
 #[tokio::test]
