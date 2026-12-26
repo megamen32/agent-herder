@@ -32,7 +32,7 @@ DOT_SESSION = "dot_" + "0123456789abcdef" * 4 + "_" + "fedcba9876543210" * 2  # 
 FIRST = "Fixture Dot, are you there?"
 # Live 26.12 (pro100): letters with markdown arrived, but the room drew them without their marks, the send was not
 # recognised, and each held the profile's runner for the whole 20 s of the receipt.
-TEXT = "Dot smoke: **one** message from `herder`, see https://a.example/b_c"
+TEXT = "Dot smoke: **one** message from `herder`, see https://a.example/b_c\n> 1. a quoted step"
 DRAFT = "somebody's unsent words"
 
 
