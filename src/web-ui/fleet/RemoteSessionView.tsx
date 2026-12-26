@@ -35,10 +35,30 @@ import {ComposerSendControl,QueueProcessingControl,VoiceComposerControl,isCompos
 import type {SessionViewCache} from './view-cache.js';
 import {fleetSessionLink} from './session-link.js';
 import {remoteReadQuery,remoteSessionStorage} from './session-control.js';
-import {fleetSessionStatus,dotDisplayLabel} from './session-labels.js';
+import {fleetSessionStatus} from './session-labels.js';
 import {readStoredOutbox,writeStoredOutbox,appendOutboxEntry,updateOutboxEntry,newInputId,classifyMessageDelivery,reconcileMessageStatus,deliveryConnectionFailure,outboxStatusLabel,readDefaultDeliveryMode,type OutboxEntry,type DeliveryMode} from '../composer-delivery.js';
 import {projectDeliveredChat} from '../delivered-chat.js';
 import {QuotaStopLine} from '../quota-recovery-controls.js';
+type DotDisplay = {harness?:string;meta?:unknown};
+function dotObservation(session: DotDisplay | undefined) {
+ return session?.harness==='chatgpt' ? session.meta as {dotDisplayActivity?:unknown;dotDisplayObservedAtMs?:unknown}|undefined : undefined;
+}
+/** Presentation only. Native status continues to control sends and stops. */
+export function dotDisplayActivity(session: DotDisplay | undefined, now=Date.now()): 'running'|'idle'|'unknown'|undefined {
+ const {dotDisplayActivity:value,dotDisplayObservedAtMs:at}=dotObservation(session)??{};
+ if(value==='unknown')return 'unknown';
+ if(value!=='running'&&value!=='idle')return undefined;
+ return typeof at==='number'&&Number.isSafeInteger(at)&&at>0&&now>=at&&now-at<30*60_000 ? value : 'unknown';
+}
+export function dotDisplayLabel(session: DotDisplay | undefined, now=Date.now()):string|undefined {
+ const activity=dotDisplayActivity(session,now);
+ if(activity===undefined)return undefined;
+ if(activity==='unknown')return 'Статус не подтверждён';
+ const at=dotObservation(session)?.dotDisplayObservedAtMs as number;
+ const time=new Date(at).toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit'});
+ return `При последней проверке в ${time}: ${activity==='running'?'занят':'свободен'}`;
+}
+
 type View={hostId:string;details:{session:{id:string;harness:string;hostId?:string;title?:string;cwd?:string;model?:string;status?:string;meta?:{humanStopHeld?:unknown;dotDisplayActivity?:unknown}};historyUnavailable?:boolean;readOnly?:boolean;messages?:SessionMessageView[]}};
 function matchesOwnerSession(address:MeshAddress,session:View['details']['session']|undefined):boolean {
  return session?.id===address.nativeSessionId&&session.harness===address.harness

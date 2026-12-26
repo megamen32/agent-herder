@@ -1,7 +1,8 @@
 import {describe,it,expect,vi} from 'vitest';
 import {createElement} from 'react';
 import {renderToStaticMarkup} from 'react-dom/server';
-import {fleetSessionStatus,dotDisplayActivity,dotDisplayLabel} from '../src/web-ui/fleet/session-labels.js';
+import {fleetSessionStatus} from '../src/web-ui/fleet/session-labels.js';
+import {dotDisplayActivity,dotDisplayLabel} from '../src/web-ui/fleet/RemoteSessionView.js';
 import {FleetCabinet} from '../src/web-ui/fleet/FleetCabinet.js';
 
 describe('Fleet cabinet navigation (fast unit; expected 1s/max 10s; no native sessions)',()=>{
