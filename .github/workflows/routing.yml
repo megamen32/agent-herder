@@ -55,7 +55,7 @@ jobs:
         run: node --experimental-strip-types --test tests/limit-handover.test.mjs
       - name: Verify web UI controls, loading states, and message activity
         if: steps.ts.outputs.run == 'true'
-        run: npx vitest run --root . --config vitest.config.ts tests/web-ui-controls.test.ts tests/autopilot-choice-status.test.tsx tests/web-ui-message-activity.test.ts tests/state-separation-rows-honest.test.ts tests/harness-mesh-protocol.test.ts tests/zcode-queue-resume-receipt.test.ts tests/native-permission-ui.test.ts tests/quota-recovery-controls.test.ts tests/autopilot-goal-panel.test.ts tests/composer-attachments.test.ts tests/l69-ui-label-hint.test.ts
+        run: npx vitest run --root . --config vitest.config.ts tests/web-ui-controls.test.ts tests/autopilot-choice-status.test.tsx tests/web-ui-message-activity.test.ts tests/state-separation-rows-honest.test.ts tests/harness-mesh-protocol.test.ts tests/zcode-queue-resume-receipt.test.ts tests/native-permission-ui.test.ts tests/quota-recovery-controls.test.ts tests/autopilot-goal-panel.test.ts tests/composer-attachments.test.ts tests/l69-ui-label-hint.test.ts tests/settings-harness-env.test.ts
       - name: Verify peer transport, owner authentication, and process generation
         if: steps.ts.outputs.run == 'true'
         run: npx vitest run --root . --config vitest.config.ts tests/harness-mesh-fleet-transport.test.ts
