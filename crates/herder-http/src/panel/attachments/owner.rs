@@ -80,6 +80,22 @@ impl Capabilities {
         json!({"target":{"hostId":scope.host,"harness":scope.harness,"sessionId":scope.session},"instanceRef":scope.instance,"sessionRef":scope.session_ref,"available":self.image || self.file,"imageInput":self.image,"fileInput":self.file,"maxBytes":MAX_ATTACHMENT_BYTES,"maxFiles":MAX_ATTACHMENTS,"reason":if self.image || self.file { None } else { Some("attachment_delivery_not_ported") }})
     }
 }
+/// Unknown is not a refusal: an owner that has not answered in time is treated as
+/// taking files, and the delivery itself still refuses what it cannot carry.
+pub(super) fn assumed(known: Option<Capabilities>) -> Capabilities {
+    known.unwrap_or(Capabilities {
+        image: true,
+        file: true,
+    })
+}
+/// What the opened chat shows. `None` = the owner has not answered in time.
+pub(super) fn detail(scope: &Scope, known: Option<Capabilities>) -> Value {
+    let mut view = assumed(known).view(scope);
+    if known.is_none() {
+        view["reason"] = json!("attachment_capabilities_unknown");
+    }
+    view
+}
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Admission<'a> {
     Text,
@@ -218,6 +234,27 @@ mod tests {
         assert_eq!(expected.view(&scope)["maxBytes"], MAX_ATTACHMENT_BYTES);
         assert!(expected.accepts(Kind::File));
         assert!(!expected.accepts(Kind::Image));
+    }
+    #[test]
+    fn an_owner_that_has_not_answered_keeps_its_controls() {
+        let scope = Scope::verified("h", "x", "same", &mapping()).unwrap();
+        let file_only = Capabilities {
+            image: false,
+            file: true,
+        };
+        let not_ported = json!("attachment_delivery_not_ported");
+        let unknown = json!("attachment_capabilities_unknown");
+        for (known, image, file, reason) in [
+            (Some(file_only), false, true, Value::Null),
+            (Some(Capabilities::default()), false, false, not_ported),
+            (None, true, true, unknown),
+        ] {
+            let view = detail(&scope, known);
+            assert_eq!(view["imageInput"], image, "{known:?}");
+            assert_eq!(view["fileInput"], file, "{known:?}");
+            assert_eq!(view["available"], image || file, "{known:?}");
+            assert_eq!(view["reason"], reason, "{known:?}");
+        }
     }
     #[test]
     fn stored_record_checks_owner_and_budget_before_blob_access() {
