@@ -98,3 +98,24 @@ describe("automation settings hook ownership", () => {
     expect(writes).toBe(2);
   });
 });
+
+describe("session automation selection isolation", () => {
+  const first = {harness:"chatgpt", id:"a", hostId:"fixture", cwd:"/a"};
+  const second = {...first, id:"b", cwd:"/b"};
+  const a = {harness:"chatgpt", sessionId:"a", enabled:false, source:"session"} as const;
+  const b = {...a, sessionId:"b", enabled:true};
+  it("shows only the current exact selection and rejects a delayed prior write or refresh", async () => {
+    const scoped = await import("../src/web-ui/session-activity-panel.js");
+    const current = {scope:second, value:b};
+    expect(scoped.sessionAutomationView(first,current).value).toBeUndefined();
+    expect(scoped.sessionAutomationTransition(current,first,{value:a,error:"old failure"})).toEqual(current);
+    expect(scoped.sessionAutomationView(second,current).value).toEqual(b);
+  });
+  it("does not reuse an earlier visit or a foreign reply", async () => {
+    const scoped = await import("../src/web-ui/session-activity-panel.js");
+    const current = {scope:first, value:a};
+    expect(scoped.sessionAutomationView({...first},current).value).toBeUndefined();
+    expect(scoped.sessionAutomationView(first,{scope:first,value:b}).value).toBeUndefined();
+    expect(typeof scoped.useSessionAutomation).toBe("function");
+  });
+});

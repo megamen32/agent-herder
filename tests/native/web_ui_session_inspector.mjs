@@ -189,6 +189,61 @@ try {
     assert.equal(runtimeWrites.length,2,'only explicit second save sends the paired runtime write');
     console.log('automation hook fixture: loaded draft; one write for same-tick clicks; refused draft retained; explicit retry only');
   } finally {releasePolicy?.();await automationPage.close();}
+  // Scoped automation: two rapid edits and a delayed old-session receipt.
+  const scopedPage=await browser.newPage({viewport:{width:1363,height:820}});
+  let releaseScoped;
+  try {
+    const harness='chatgpt',hostId='scope-fixture';
+    const a={id:'chatgpt::11111111-2222-4333-8444-555555555555',harness,hostId,title:'Scope A',cwd:'/fixture/a',status:'idle',messageCount:0,meta:{}};
+    const b={...a,id:'chatgpt::11111111-2222-4333-8444-555555555556',title:'Scope B',cwd:'/fixture/b'};
+    const writes=[];
+    const held=new Promise(resolve=>{releaseScoped=resolve;});
+    const targetKey=s=>harness+':'+s.id;
+    await scopedPage.route('**/*',async route=>{
+      const url=new URL(route.request().url()),method=route.request().method();
+      if(url.origin!==origin)return route.abort();
+      if(url.pathname==='/')return route.fulfill({contentType:'text/html',body:await fs.readFile(path.join(root,'index.html'))});
+      if(url.pathname.startsWith('/assets/'))return route.fulfill({path:path.join(root,url.pathname)});
+      const target=decodeURIComponent(url.pathname).includes(b.id)?b:a;
+      if(url.pathname.startsWith('/api/autopilot/sessions/')||url.pathname.startsWith('/api/session-autostart/sessions/')){
+        const state={harness,sessionId:target.id,enabled:true,source:'session',cwd:target.cwd};
+        if(method==='GET')return route.fulfill({json:state});
+        writes.push({method,id:target.id,body:route.request().postDataJSON()});
+        await held;
+        return route.fulfill({json:{...state,enabled:false}});
+      }
+      if(method!=='GET')return route.abort();
+      if(url.pathname==='/api/fleet/hosts')return route.fulfill({json:{hosts:[],complete:true,defaultHostId:hostId,scopeKey:'fixture'}});
+      if(url.pathname==='/api/fleet/inventory')return route.fulfill({json:{hosts:[],pages:[],scopeKey:'fixture'}});
+      if(url.pathname.endsWith('/inspect'))return route.fulfill({status:503,json:{error:'fixture unavailable'}});
+      if(url.pathname.endsWith('/details'))return route.fulfill({json:{session:target,messages:[],history:{complete:true}}});
+      if(url.pathname==='/api/adapters')return route.fulfill({json:{adapters:[{id:harness,active:true,capabilities:{}}]}});
+      return route.fulfill({json:{sessions:[a,b],total:2,applied:{},hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
+    });
+    await scopedPage.goto(origin+'/#/session/'+encodeURIComponent(targetKey(a)));
+    await scopedPage.getByText('Scope A',{exact:true}).first().waitFor();
+    await scopedPage.getByRole('button',{name:'Панель сессии'}).click();
+    await scopedPage.locator('.inspector-pane summary').filter({hasText:'Управление и автопилот'}).click();
+    const toggle=scopedPage.getByRole('switch',{name:'Автопилот для текущей сессии'});
+    await toggle.waitFor();
+    assert.equal(await toggle.getAttribute('aria-checked'),'true');
+    const first=scopedPage.waitForRequest(req=>req.method()==='PUT'&&new URL(req.url()).pathname.startsWith('/api/autopilot/sessions/'),{timeout:10000});
+    await Promise.all([toggle.evaluate(button=>{button.click();button.click();}),first]);
+    await scopedPage.waitForFunction(()=>document.querySelector('[aria-label="Автопилот для текущей сессии"]')?.disabled===true);
+    await scopedPage.evaluate(hash=>{location.hash=hash;},'/session/'+encodeURIComponent(targetKey(b)));
+    await scopedPage.waitForFunction(()=>document.querySelector('.chat-pane')?.textContent?.includes('Scope B'));
+    const panel=scopedPage.locator('.inspector-pane');
+    if(!await panel.isVisible())await scopedPage.getByRole('button',{name:'Панель сессии'}).click();
+    const section=panel.locator('details.inspector-section').filter({hasText:'Управление и автопилот'});
+    if(!(await section.getAttribute('open')!==null))await section.locator('summary').click();
+    await toggle.waitFor();
+    assert.equal(await toggle.getAttribute('aria-checked'),'true');
+    const responses=scopedPage.waitForResponse(res=>res.request().method()==='PUT'&&decodeURIComponent(res.url()).includes(a.id),{timeout:10000});
+    releaseScoped();await responses;
+    await scopedPage.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+    assert.deepEqual({writes,visible:await toggle.getAttribute('aria-checked')},{writes:[{method:'PUT',id:a.id,body:{enabled:false,cwd:a.cwd}}],visible:'true'},'only one write for A, delayed A receipt cannot overwrite B');
+    console.log('session automation fixture: exactly one write for A and B stays enabled after delayed A receipt');
+  } catch(error){console.error((await scopedPage.locator('body').innerText()).slice(-2500));throw error;} finally {releaseScoped?.();await scopedPage.close();}
   for (const width of [1440, 1180, 1024, 901, 900, 390, 314]) {
     const page = await browser.newPage({viewport:{width,height:820}});
     try {
