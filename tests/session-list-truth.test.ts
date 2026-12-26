@@ -166,10 +166,12 @@ describe("тексты сообщений", () => {
 
 it("keeps background refresh scoped to the current query and protects appended pages", async()=>{
  const {shouldRefreshSessionList}=await import("../src/web-ui/session-sidebar.js");
- expect(shouldRefreshSessionList(undefined,"query",100)).toBe(true);
+ expect(shouldRefreshSessionList(undefined,"query")).toBe(true);
  for(const count of [0,99,100,101,150]){
-  const page={key:"query",page:{sessions:Array(count).fill({})}};
-  expect(shouldRefreshSessionList(page,"query",100)).toBe(count<=100);
-  expect(shouldRefreshSessionList(page,"other-filter",100)).toBe(true);
+  for(const appended of [false,true]){
+   const page={key:"query",appended,page:{sessions:Array(count).fill({})}};
+   expect(shouldRefreshSessionList(page,"query")).toBe(!appended);
+   expect(shouldRefreshSessionList(page,"other-filter")).toBe(true);
+  }
  }
 });
