@@ -90,7 +90,8 @@ function approveOnce(target:NativePermissionTarget,response:NativePermissionResp
 }
 
 export function NativePermissionStrip({session,onRefresh}:{session:{id:string;harness:string;hostId?:string;permissionDetails?:{id:string;toolName?:string;description:string;details?:string};meta?:Record<string,unknown>};onRefresh:()=>void}){
-  const [expanded,setExpanded]=React.useState(false),[sending,setSending]=React.useState(false),[result,setResult]=React.useState<Approval>();
+  const [expanded,setExpanded]=React.useState(false);
+  const [attempts,setAttempts]=React.useState<Record<string,{requestId:string;result?:Approval}>>({});
   const [permissionState,setPermissionState]=React.useState<unknown>(null),[checking,setChecking]=React.useState(true),[readError,setReadError]=React.useState<string>();
   const live=React.useRef(true);
   React.useEffect(()=>{live.current=true;return()=>{live.current=false;};},[]);
@@ -115,18 +116,26 @@ export function NativePermissionStrip({session,onRefresh}:{session:{id:string;ha
   const evidence=permissionState as {target?:ReadonlyPermissionTarget;permissionId?:unknown;state?:unknown}|null;
   const exactTarget=evidence?.target?.hostId===session.hostId&&evidence?.target?.harness===session.harness&&evidence?.target?.sessionId===session.id;
   const requestId=permission?.id||(session.hostId?nativePermissionRequestId(permissionState,{hostId:session.hostId,harness:session.harness,sessionId:session.id}):undefined);
+  const selectedTarget=requestId&&session.hostId?{hostId:session.hostId,harness:session.harness,sessionId:session.id,requestId}:undefined;
+  const selectedKey=selectedTarget?targetKey(selectedTarget):undefined;
+  const selectedKeyRef=React.useRef(selectedKey);selectedKeyRef.current=selectedKey;
+  const attempt=selectedKey?attempts[selectedKey]:Object.values(attempts).at(-1);
+  const result=attempt?.result;
+  const sending=Boolean(attempt&&!result);
   const actionability=requestId?nativePermissionActionability(permissionState,{harness:session.harness,sessionId:session.id,requestId,hostId:session.hostId}):exactTarget&&evidence?.state==='unsupported'?'unsupported':'unavailable';
   const actionabilityText=checking?'Проверяю точный запрос…':actionability==='unsupported'
     ?'Ответьте в нативном окне: эта среда не подтверждает возможность однократного ответа.'
     :actionability==='stale'?'Нативный запрос больше не ожидает ответа или его точная сессия изменилась.'
       :actionability==='unavailable'?(readError||'Не удалось подтвердить точный запрос. Ответьте в нативном окне.'):'Однократное разрешение выбранного запроса. Постоянные права не меняются.';
   const respond=async(response:NativePermissionResponse)=>{
-    if(!requestId||actionability!=='actionable'||checking||sending||result||!session.hostId)return;
-    setSending(true);
-    if(!session.hostId)return;
-    const outcome=await approveOnce({hostId:session.hostId,harness:session.harness,sessionId:session.id,requestId},response);
+    if(!selectedTarget||!selectedKey||actionability!=='actionable'||checking||attempt)return;
+    const capturedKey=selectedKey,capturedTarget=selectedTarget;
+    setAttempts(previous=>({...previous,[capturedKey]:{requestId:capturedTarget.requestId}}));
+    const outcome=await approveOnce(capturedTarget,response);
     if(!live.current)return;
-    setResult(outcome);setSending(false);void refreshPermissionState();onRefresh();
+    setAttempts(previous=>({...previous,[capturedKey]:{requestId:capturedTarget.requestId,result:outcome}}));
+    // A late result for A belongs only to A. Never reset an already selected B.
+    if(selectedKeyRef.current===capturedKey||selectedKeyRef.current===undefined){void refreshPermissionState();onRefresh();}
   };
   return <div className="native-permission-strip" role="region" aria-label="Запрос разрешения">
     <div className="native-permission-row">
@@ -135,7 +144,7 @@ export function NativePermissionStrip({session,onRefresh}:{session:{id:string;ha
       {actionability==='actionable'&&!checking&&!result&&<><button type="button" className="native-permission-allow" disabled={sending} onClick={()=>void respond('allow')}>{sending?'Отправляю…':'Разрешить'}</button>
       <button type="button" className="native-permission-deny" disabled={sending} onClick={()=>void respond('deny')}>{sending?'Отправляю…':'Запретить'}</button></>}
       {!checking&&!result&&actionability!=='actionable'&&<span role="status">{actionability==='stale'?'Проверьте нативный запрос':'Ответьте в нативном окне'}</span>}
-      {result&&<span role="status">{result.state==='sent'?'Ответ принят; запрос больше не ожидает ответа':'Исход не подтверждён; повтор не выполняется'}</span>}
+      {result&&<span role="status">{!requestId&&attempt?.requestId?`Запрос ${attempt.requestId}: `:''}{result.state==='sent'?'Ответ принят; запрос больше не ожидает ответа':'Исход не подтверждён; повтор не выполняется'}</span>}
       {(result?.state==='unknown'||actionability!=='actionable')&&<button type="button" className="native-permission-refresh" disabled={checking} onClick={()=>{void refreshPermissionState();onRefresh();}}>{checking?'Читаю…':'Обновить'}</button>}
     </div>
     {expanded&&<div className="native-permission-details">
