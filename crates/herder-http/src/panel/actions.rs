@@ -7,6 +7,8 @@ mod shape;
 mod queue_resume_http_tests;
 #[cfg(test)]
 mod permission_state_http_tests;
+#[cfg(test)]
+mod label_http_tests;
 
 use super::*;
 use axum::routing::{get, post};
