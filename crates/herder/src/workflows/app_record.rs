@@ -178,6 +178,7 @@ impl WorkflowApplication {
                 "worktree_identity",
                 "repair_worker",
                 "stable_ask_keys",
+                "encoded_step_names",
                 "non_retryable_admissions",
                 "stable_exec_order",
                 "owner_instance_id",

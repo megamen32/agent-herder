@@ -30,7 +30,7 @@ const __canonical = value => {
   return JSON.stringify(value);
 };
 const __stepOccurrences = new Map();
-const __encodeStepName = name => encodeURIComponent(name).replace(/%20/g, " ").replace(/[!'()*~]/g, character => "%" + character.charCodeAt(0).toString(16).toUpperCase());
+const __encodeStepName = name => !__encodedStepNames ? String(name) : encodeURIComponent(name).replace(/%20/g, " ").replace(/[!'()*~]/g, character => "%" + character.charCodeAt(0).toString(16).toUpperCase());
 globalThis.REVIEW_SCHEMA = {
   type: "object",
   additionalProperties: false,
