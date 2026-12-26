@@ -288,6 +288,15 @@ pub fn plan(
     (Plan::Continue, next)
 }
 
+/// A chat last sent to a day ago or more is not set to work again when its page can finally be read (live 26.12: a test
+/// chat of 18.12 went on and opened a PR). Its parent hears the answer it ended with.
+pub fn unless_old(plan: Plan, history: History, old: bool) -> (Plan, History) {
+    match plan {
+        Plan::Continue if old => (Plan::Stop, History { order: history.order, ..History::default() }),
+        plan => (plan, history),
+    }
+}
+
 /// Whether the watchdog remembers the newest input at its start, so that a later input is
 /// known to be new even if the turn finished between two checks. A single-turn adapter
 /// answers in seconds, so waiting to see it run would leave most of its sessions unwatched.

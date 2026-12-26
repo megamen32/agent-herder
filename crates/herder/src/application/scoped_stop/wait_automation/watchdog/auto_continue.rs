@@ -390,6 +390,7 @@ pub(super) fn admit(
         turn.max,
         !idle_only,
     );
+    let (plan, history) = policy::unless_old(plan, history, park::stale(park::last_sent_age(writer.connection(), &turn.session, turn.now)));
     // A later Wait of the same input never replaces the result already settled for it.
     if !(plan == Plan::Wait && readiness_recorded(writer, &turn.session, intent)) {
         record_readiness(

@@ -192,3 +192,14 @@ fn a_loop_answer_that_opens_with_a_failure_is_continued_not_completed() {
         );
     }
 }
+
+#[test]
+fn table_only_the_continuation_of_an_old_chat_becomes_a_report() {
+    let history = History { continued: 1, fresh: true, order: 42, ..History::default() };
+    for plan in [Plan::Continue, Plan::Wait, Plan::Stop, Plan::Ask(Ask::Question)] {
+        assert_eq!(unless_old(plan, history.clone(), false), (plan, history.clone()));
+        let settled = (Plan::Stop, History { order: 42, ..History::default() });
+        let expected = if plan == Plan::Continue { settled } else { (plan, history.clone()) };
+        assert_eq!(unless_old(plan, history.clone(), true), expected);
+    }
+}
