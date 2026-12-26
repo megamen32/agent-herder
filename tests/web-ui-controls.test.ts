@@ -696,8 +696,10 @@ it("imports shared UI contracts only as types from the UI boundary", () => {
     ["web-ui/fleet/use-directory.ts", "InventorySession", "./FleetCabinet.js"],
     ["web-ui/composer-delivery.ts", "UploadedImage", "./composer-queue.js"],
     ["web-ui/main.tsx", "UploadedImage", "./composer-queue.js"],
-    ["web-ui/main.tsx", "AgentActivityStatistics", "./quota-panel.js"],
+    ["web-ui/main.tsx", "HerderJob", "./scheduled-tasks.js"],
   ]) expect(importedType(file!, symbol!, from!), `${file}: ${symbol}`).toBe(true);
+  expect(main).not.toContain("AgentActivityStatistics");
+  expect(main).toContain("useStatistics(api, showStatistics)");
   for (const [file, names] of [
     ["web-ui/harness-automation-settings.tsx", ["AutopilotHarness"]],
     ["web-ui/fleet/FleetCabinet.tsx", ["InventorySession", "SessionInventoryPage"]],

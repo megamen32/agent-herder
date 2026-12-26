@@ -354,6 +354,62 @@ export function QuotaPanel() {
   );
 }
 
+type StatisticsApi = <T>(path: string, init?: RequestInit) => Promise<T>;
+
+export function statisticsRetryDelay(error: unknown, force: boolean, aborted: boolean, attempt: number): number | undefined {
+  if (force || aborted || attempt >= 2 || !((error instanceof TypeError) || (error instanceof DOMException && ["TimeoutError","NetworkError"].includes(error.name)))) return undefined;
+  return (attempt + 1) * 1000;
+}
+
+/** Keep the selected statistics request, its poll and cancellation in the statistics owner. */
+export function useStatistics(api: StatisticsApi, showStatistics: boolean) {
+  const [statistics, setStatistics] = React.useState<AgentActivityStatistics>();
+  const [statisticsLoading, setStatisticsLoading] = React.useState(false);
+  const [statisticsError, setStatisticsError] = React.useState<string>();
+  const [statisticsDays, setStatisticsDays] = React.useState(30);
+  const statisticsRequest = React.useRef<AbortController | undefined>(undefined);
+  React.useEffect(() => () => statisticsRequest.current?.abort(), []);
+  React.useEffect(() => { if (!showStatistics) statisticsRequest.current?.abort(); }, [showStatistics]);
+  const loadStatistics = React.useCallback(async (days = statisticsDays, refresh = false) => {
+    statisticsRequest.current?.abort();
+    const controller = new AbortController();
+    statisticsRequest.current = controller;
+    setStatistics((previous) => previous?.windowDays === days ? previous : undefined);
+    setStatisticsLoading(true); setStatisticsError(undefined);
+    try {
+      const get = async (force = false): Promise<AgentActivityStatistics> => {
+        for (let attempt = 0; ; attempt++) {
+          try { return await api<AgentActivityStatistics>(`/api/statistics/activity?days=${days}${force ? "&refresh=1" : ""}`, { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]) }); }
+          catch (error) {
+            const delay = statisticsRetryDelay(error, force, controller.signal.aborted, attempt);
+            if (delay === undefined) throw error;
+            await new Promise<void>(resolve => window.setTimeout(resolve, delay));
+            controller.signal.throwIfAborted();
+          }
+        }
+      };
+      let result = await get(refresh);
+      if (controller.signal.aborted) return;
+      setStatistics(result);
+      while (result.refreshing && !controller.signal.aborted) {
+        await new Promise<void>((resolve) => {
+          const done = () => { window.clearTimeout(timer); controller.signal.removeEventListener("abort", done); resolve(); };
+          const timer = window.setTimeout(done, 1000);
+          controller.signal.addEventListener("abort", done, { once: true });
+        });
+        if (controller.signal.aborted) return;
+        result = await get();
+        if (controller.signal.aborted) return;
+        setStatistics(result);
+      }
+    } catch (error) { if (!controller.signal.aborted) setStatisticsError((error as Error).message); }
+    finally { if (!controller.signal.aborted) setStatisticsLoading(false); }
+  }, [api, statisticsDays]);
+  React.useEffect(() => { if (showStatistics) void loadStatistics(statisticsDays); }, [showStatistics]);
+  const changeStatisticsDays = (days: number) => { setStatisticsDays(days); void loadStatistics(days); };
+  return {statistics, statisticsLoading, statisticsError, statisticsDays, loadStatistics, changeStatisticsDays};
+}
+
 const formatStatDuration = (seconds: number) => {
   if (!Number.isFinite(seconds)) return "—";
   if (seconds < 60) return `${seconds < 10 ? seconds.toFixed(1) : Math.round(seconds)} с`;

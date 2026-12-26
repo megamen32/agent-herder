@@ -16,8 +16,8 @@ describe("heading hierarchy for BezHarness admin sections", () => {
     expect(markup).toMatch(/<h2[^>]*>Маршруты запуска<\/h2>/);
   });
   it("separates the schedule and background jobs underneath the single Tasks title", () => {
-    const shell = source("main.tsx");
-    const jobs = shell.slice(shell.indexOf("function JobsView"), shell.indexOf("function Markdown"));
+    const shell = source("scheduled-tasks.tsx");
+    const jobs = shell.slice(shell.indexOf("function JobsView"));
     const schedule = renderToStaticMarkup(<ScheduledTasksPanel />);
     expect(chatHeading()).toContain("<h2>Задачи</h2>");
     expect(jobs).not.toContain("<h2>");
