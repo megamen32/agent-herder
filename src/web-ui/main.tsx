@@ -13,7 +13,7 @@ import { CodexQuotaSettings } from "./codex-quota-settings.js";
 import { QuotaPanel, StatisticsView, useStatistics } from "./quota-panel.js";
 import { JobsView, useJobs, type HerderJob } from "./scheduled-tasks.js";
 import { SettingsScreen } from "./settings/settings-screen.js";
-import { AppErrorBoundary, DetailsReadGate, detailsHostId, nextListSettings } from "./session-metadata.js"; import { AutopilotChoiceStatus } from "./state-separation-rows.js";
+import { AppErrorBoundary, DetailsReadGate, detailsHostId, nextListSettings, sameLocalDetail, mergeLocalDetailTail, readCachedLocalDetails, retainLocalDetailTail, type SessionDetails } from "./session-metadata.js"; import { AutopilotChoiceStatus } from "./state-separation-rows.js";
 import { useServiceTierControl } from "./service-tier-control.js";
 import { parseComposerGoal, supportsComposerGoal, composerGoalDecision, prefillComposerGoal } from "./autopilot-goal-panel.js";
 import { NativePermissionStrip, decodeReadonlyPermissionMode } from "./native-permission.js";
@@ -67,7 +67,6 @@ import "./composer-goal.css";
 
 type SessionMessage = SessionMessageView;
 type CabinetAdapter = { id: string; active?: boolean; capabilities?: Partial<HarnessCapabilities> | null };
-type SessionDetails = { session: HerderSession; attachmentDelivery?: unknown; lineage?: { kind?: string; parentId?: string; role?: string; task?: string }; children?: HerderSession[]; messages: SessionMessage[]; history?: { source: string; complete: boolean } };
 type PermissionModeRead = ReturnType<typeof decodeReadonlyPermissionMode>;
 
 const api = async <T,>(path: string, init?: RequestInit): Promise<T> => {
@@ -600,9 +599,10 @@ function App() {
     const { harness, id } = splitKey(key);
     const base = `/api/sessions/${encodeURIComponent(harness)}/${encodeURIComponent(id)}/details`;
     const runtimeHostId = pinnedHost(detailPin.current, key, directory.scope, resolveDetailHost(sessionCatalogRef.current, harness, id, directory.localHostId));
-    setDetailsError(undefined);
-    if(hydrateFull){setDetailsVerified(false);if(directory.scope&&runtimeHostId&&runtimeHostId===directory.localHostId){void viewCache.get<SessionDetails>(directory.scope,{hostId:runtimeHostId,harness,nativeSessionId:id}).then(r=>{if(r&&r.value.session?.hostId===runtimeHostId&&r.value.session.id===id&&r.value.session.harness===harness&&detailsReadGateRef.current.isCurrent(requestId)&&!liveLoaded){setDetails({...r.value,messages:normalizeSessionMessages(r.value.messages)});setCachedDetails(true);setDetailsLoading(false);}});}}
-    let liveLoaded=false;
+    const cached = readCachedLocalDetails(viewCache,directory.scope,directory.localHostId,runtimeHostId,harness,id);
+    let liveLoaded=false, fullLoaded=false, readyCache:SessionDetails|undefined; setDetailsError(undefined);
+    if(hydrateFull)setDetailsVerified(false);
+    void cached.then(r=>{readyCache=r;if(hydrateFull&&r&&detailsReadGateRef.current.isCurrent(requestId)&&!liveLoaded){setDetails(r);setCachedDetails(true);setDetailsLoading(false);}});
     // Keep the open transcript visible during background refreshes.
     if (hydrateFull) {
       setDetailsFullVerified(false);
@@ -618,16 +618,14 @@ function App() {
       latest.messages = normalizeSessionMessages(latest.messages);
       if (!detailsReadGateRef.current.isCurrent(requestId)) return;
       if(latest.session?.id!==id||latest.session?.harness!==harness||(runtimeHostId!==undefined&&latest.session?.hostId!==runtimeHostId))throw new Error('Не удалось подтвердить выбранную сессию');
+      const priorCache = runtimeHostId === latest.session.hostId ? cached : readCachedLocalDetails(viewCache,directory.scope,directory.localHostId,latest.session.hostId,harness,id);
+      const priorPin = detailPin.current, merged = mergeLocalDetailTail(readyCache,latest);
       detailPin.current = {key, scope:directory.scope, hostId:latest.session.hostId};
       liveLoaded=true;setCachedDetails(false);setDetailsVerified(true);
-      if(directory.scope&&latest.session.hostId&&latest.session.hostId===directory.localHostId)void viewCache.put(directory.scope,{hostId:latest.session.hostId,harness,nativeSessionId:id},latest);
       setLatestTimingMs(performance.now() - latestStartedAt);
-      setDetails((current) => {
-        if (hydrateFull || !current?.session || current.session.hostId !== latest.session.hostId || keyOf(current.session) !== key) return latest;
-        const messages = new Map(current.messages.map((message) => [message.id, message]));
-        for (const message of latest.messages) messages.set(message.id, message);
-        return { ...current, ...latest, children: latest.children ?? current.children, messages: [...messages.values()].slice(-50) };
-      });
+      setDetails(current=>!hydrateFull&&priorPin?.scope===directory.scope&&sameLocalDetail(current,latest.session.hostId,harness,id)?mergeLocalDetailTail(mergeLocalDetailTail(readyCache,current),latest):merged);
+      const tailCurrent = () => detailsReadGateRef.current.isCurrent(requestId)&&!fullLoaded;
+      retainLocalDetailTail(viewCache,directory.scope,directory.localHostId,latest,priorCache,tailCurrent,prefix=>setDetails(current=>tailCurrent()&&sameLocalDetail(current,latest.session.hostId,harness,id)?mergeLocalDetailTail(prefix,current):current));
       setDetailsLoading(false);
       if (!hydrateFull) return;
       setDetailsHydrating(true);
@@ -638,7 +636,7 @@ function App() {
       if (!detailsReadGateRef.current.isCurrent(requestId)) return;
       setHydrateTimingMs(performance.now() - hydrateStartedAt);
       if(full.session?.id!==id||full.session?.harness!==harness||full.session?.hostId!==latest.session.hostId)throw new Error('Не удалось подтвердить выбранную сессию');
-      setDetails(full);
+      fullLoaded=true;setDetails(full);
       setDetailsFullVerified(true);
       if(directory.scope&&full.session.hostId&&full.session.hostId===directory.localHostId)void viewCache.put(directory.scope,{hostId:full.session.hostId,harness,nativeSessionId:id},full);
     } catch (error) {
@@ -1515,6 +1513,7 @@ function App() {
             ? <><strong>{sessionDetailsErrorText(detailsError)?.reason}</strong><br />{sessionDetailsErrorText(detailsError)?.hint}</>
             : activeKey ? "Выберите сессию, чтобы открыть переписку." : <><strong>{currentPage?.total === 0 ? (hasSessionFilters ? "Не нашли чаты по этим фильтрам" : "Пока нет чатов") : "Выберите чат или начните новый"}</strong><EmptyChatActions filtered={hasSessionFilters} onCreate={openCreateSession} onShowAll={clearSessionFilters}/></>}</div>)}
           {detailsHydrating && details && <div className="history-loading-banner"><span className="inline-loading-dot" /> Последние {formatLoadTiming(latestTimingMs)} · подгружаю историю и метрики…</div>}
+          {!detailsLoading&&!detailsHydrating&&!cachedDetails&&!detailsFullVerified&&detailsVerified&&activeKey&&detailTarget&&sameLocalDetail(details,pinnedHost(detailPin.current,activeKey,directory.scope),detailTarget.harness,detailTarget.id)&&!currentLocalTranscript&&<p role="status" className="cached-view-notice">История загружена не полностью. Выберите сессию ещё раз для повторной загрузки.</p>}
           {currentLocalTranscript?.order==="latest"&&currentLocalTranscript.nextCursor&&<button type="button" className="quiet-button" disabled={localTranscriptLoading} onClick={()=>readOlderLocalPage()}>Загрузить более ранние события</button>}
           {localTranscriptAddress&&!sessionHistoryKnownEmpty&&<div className="local-transcript-controls"><button type="button" className="quiet-button" disabled={localTranscriptLoading} onClick={()=>void readLocalTranscript()}>Обновить историю</button>{localTranscriptLoading&&<span role="status">Загружаю историю сессии…</span>}</div>}
           {!detailsLoading&&sessionHistoryKnownEmpty&&<p className="empty-chat" role="status">Сессия пока пустая. Сообщений ещё нет.</p>}

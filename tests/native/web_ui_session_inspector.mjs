@@ -8,6 +8,87 @@ const origin = 'https://bezharness-inspector-fixture.test';
 const key = 'chatgpt:chatgpt::11111111-2222-4333-8444-555555555555';
 const browser = await chromium.launch({executablePath:process.env.HERDER_FIXTURE_CHROMIUM});
 try {
+  // The local persisted full history must survive event tails and a failed full rehydrate.
+  const historyPage=await browser.newPage({viewport:{width:1363,height:820}});
+  historyPage.setDefaultTimeout(10000);
+  let releaseHistory,enteredHistory;
+  try {
+    const hostId='history-cache-fixture',harness='chatgpt',id='chatgpt::99999999-2222-4333-8444-555555555555',scope='history-fixture-scope';
+    const session={id,harness,hostId,title:'History cache fixture',cwd:'/fixture',status:'idle',messageCount:20,meta:{}};
+    let newest=20,holdFull=false,fullReads=0,quickReads=0,heldReads=0;
+    const writes=[];
+    const held=new Promise(resolve=>{releaseHistory=resolve;}),entered=new Promise(resolve=>{enteredHistory=resolve;});
+    const messages=()=>Array.from({length:newest},(_,i)=>({id:'history-'+(i+1),role:'user',timestamp:new Date(2026,0,1,0,i).toISOString(),parts:[{type:'text',text:'Fixture history item '+(i+1)}]}));
+    await historyPage.addInitScript(()=>{
+      const streams=new Set();
+      window.EventSource=class {constructor(){streams.add(this);}close(){streams.delete(this);}};
+      window.emitHistoryFixture=()=>{for(const stream of streams)stream.onmessage?.({data:JSON.stringify({uri:'herder://sessions/fixture',action:'updated'})});};
+      const nativeGet=IDBObjectStore.prototype.get, heldCache=[];
+      window.fixtureCacheHeld=0;window.fixtureBlockCache=false;
+      window.fixtureReleaseCache=()=>{window.fixtureBlockCache=false;for(const release of heldCache.splice(0))release();};
+      IDBObjectStore.prototype.get=function(key){
+        const req=nativeGet.call(this,key);
+        if(!window.fixtureBlockCache||this.name!=='views')return req;
+        const pending={result:undefined,error:null,onsuccess:null,onerror:null};
+        req.onsuccess=()=>{pending.result=req.result;window.fixtureCacheHeld++;heldCache.push(()=>pending.onsuccess?.());};
+        req.onerror=()=>{pending.error=req.error;pending.onerror?.();};return pending;
+      };
+    });
+    await historyPage.route('**/*',async route=>{
+      const url=new URL(route.request().url()),method=route.request().method();
+      if(url.origin!==origin)return route.abort();
+      if(url.pathname==='/')return route.fulfill({contentType:'text/html',body:await fs.readFile(path.join(root,'index.html'))});
+      if(url.pathname.startsWith('/assets/'))return route.fulfill({path:path.join(root,url.pathname)});
+      if(method!=='GET'){writes.push([method,url.pathname]);return route.abort();}
+      if(url.pathname==='/api/fleet/hosts')return route.fulfill({json:{hosts:[],complete:true,defaultHostId:hostId,scopeKey:scope}});
+      if(url.pathname==='/api/fleet/inventory')return route.fulfill({json:{hosts:[],pages:[],scopeKey:scope}});
+      if(url.pathname.endsWith('/details')){
+        const quick=url.searchParams.get('quick')==='1';
+        if(quick)quickReads++;else {fullReads++;if(holdFull){heldReads++;enteredHistory();await held;return route.fulfill({status:503,json:{error:'fixture full history refused'}}).catch(()=>{});}}
+        return route.fulfill({json:{session:{...session,messageCount:newest},messages:quick?messages().slice(-12):messages(),history:{source:'native',complete:!quick}}}).catch(()=>{});
+      }
+      return route.fulfill({json:{sessions:[session],total:1,applied:{},hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
+    });
+    const cacheKey=JSON.stringify([scope,hostId,harness,id]);
+    const cached=async n=>historyPage.waitForFunction(async({cacheKey,n})=>{
+      const db=await new Promise((resolve,reject)=>{const req=indexedDB.open('agent-herder-session-views',1);req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error);});
+      try{if(!db.objectStoreNames.contains('views'))return false;const row=await new Promise((resolve,reject)=>{const req=db.transaction('views','readonly').objectStore('views').get(cacheKey);req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error);});if(!row)return false;const value=JSON.parse(row.json);return value.messages.at(-1)?.id==='history-'+n?value.messages.map(m=>m.id):false;}finally{db.close();}
+    },{cacheKey,n}).then(h=>h.jsonValue());
+    const message=n=>historyPage.getByText('Fixture history item '+n,{exact:true});
+    const warning=historyPage.getByText('История загружена не полностью.',{exact:false});
+    await historyPage.goto(origin+'/#/session/'+encodeURIComponent(harness+':'+id)+'?hostId='+encodeURIComponent(hostId));
+    await message(1).waitFor();const initial=await cached(20);
+    const fullBeforeEvent=fullReads;newest=21;await historyPage.evaluate(()=>window.emitHistoryFixture());await message(21).waitFor();
+    const tail=await cached(21),eventFullReads=fullReads-fullBeforeEvent;
+    holdFull=true;
+    await historyPage.reload();await message(21).waitFor();
+    await historyPage.locator('.history-loading-banner').waitFor();await entered;
+    const reopened={old:await message(1).count(),newest:await message(21).count()};
+    assert.ok(heldReads>0);
+    releaseHistory();await historyPage.locator('.history-loading-banner').waitFor({state:'hidden'});
+    const failed=await warning.count();
+    const fullBeforeQuick=fullReads;newest=22;await historyPage.evaluate(()=>window.emitHistoryFixture());await message(22).waitFor();
+    const afterQuick=await cached(22),quickWarning=await warning.count(),quickFullReads=fullReads-fullBeforeQuick;
+    holdFull=false;
+    const retryFull=historyPage.waitForResponse(res=>new URL(res.url()).pathname.endsWith('/details')&&new URL(res.url()).searchParams.get('quick')!=='1',{timeout:10000});
+    await Promise.all([historyPage.locator('.session-row').filter({hasText:'History cache fixture'}).click(),retryFull]);
+    await message(1).waitFor();await historyPage.locator('.history-loading-banner').waitFor({state:'hidden'});
+    const recovered=await warning.count();
+    const expectIds=n=>Array.from({length:n},(_,i)=>'history-'+(i+1));
+    assert.deepEqual({initial,tail,eventFullReads,reopened,failed,afterQuick,quickWarning,quickFullReads,recovered,writes},{initial:expectIds(20),tail:expectIds(21),eventFullReads:0,reopened:{old:1,newest:1},failed:1,afterQuick:expectIds(22),quickWarning:1,quickFullReads:0,recovered:0,writes:[]});
+    console.log('local history cache fixture: full cache survives quick tails and reopen, partial warning survives until full success, no extra full requests');
+    await cached(22);
+    newest=23;await historyPage.evaluate(()=>{window.fixtureBlockCache=true;});
+    const latestServer=historyPage.waitForResponse(res=>new URL(res.url()).pathname.endsWith('/details')&&new URL(res.url()).searchParams.get('quick')==='1');
+    const fullServer=historyPage.waitForResponse(res=>new URL(res.url()).pathname.endsWith('/details')&&new URL(res.url()).searchParams.get('quick')!=='1',{timeout:3000}).then(()=>true,()=>false);
+    await Promise.all([historyPage.locator('.session-row').filter({hasText:'History cache fixture'}).click(),latestServer]);
+    await historyPage.waitForFunction(()=>window.fixtureCacheHeld>0);
+    const latestBeforeRelease=await message(23).waitFor({timeout:3000}).then(()=>true,()=>false),fullBeforeRelease=await fullServer;
+    await historyPage.evaluate(()=>window.fixtureReleaseCache());await message(23).waitFor();await historyPage.locator('.history-loading-banner').waitFor({state:'hidden'});
+    const finalCache=await cached(23);
+    assert.deepEqual({latestBeforeRelease,fullBeforeRelease,finalCache,writes},{latestBeforeRelease:true,fullBeforeRelease:true,finalCache:expectIds(23),writes:[]},'server latest and full are independent of a held cache; late optional cache cannot overwrite the full result');
+    console.log('local history cache fixture: slow IDB does not hold latest or full server reads; no late short write');
+  } catch(error){console.error((await historyPage.locator('body').innerText()).slice(-2200));throw error;} finally {releaseHistory?.();await historyPage.close();}
   // Expanded Codex header: the unported conversion action is retired; live controls stay.
   const convertPage=await browser.newPage({viewport:{width:1363,height:820}});
   try {
