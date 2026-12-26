@@ -207,6 +207,18 @@ mod tests {
             assert_eq!(fact["state"], state);
             assert_eq!(fact["checks"], json!({"passed":passed,"failed":failed,"pending":[]}));
         }
+
+        // A queued rerun has no start time yet, so it must not hide behind the finished run of the same name.
+        for started_at in [Value::Null, Value::from(""), Value::from("0001-01-01T00:00:00Z")] {
+            for queued_first in [true, false] {
+                let finished = json!({"name":"build","startedAt":"2026-02-01","conclusion":"SUCCESS"});
+                let queued = json!({"name":"build","startedAt":started_at.clone(),"status":"IN_PROGRESS"});
+                let rollup = if queued_first { vec![queued, finished] } else { vec![finished, queued] };
+                let fact = pull_fact("u", &json!({"state":"OPEN","statusCheckRollup":rollup}));
+                assert_eq!(fact["checks"], json!({"passed":0,"failed":[],"pending":["build"]}),
+                    "queued first: {queued_first}, startedAt: {started_at}");
+            }
+        }
     }
 
     #[cfg(unix)]
