@@ -8,11 +8,8 @@ import "./unfinished-work.css";
 /**
  * The metadata of one session: the project, the goal and the stage.
  *
- * The three fields compose the title of the session, and the title is written
- * through the native channel of the harness: the adapter reads the name back
- * after the write, so the screen never shows a name that the runtime did not
- * accept. The panel shows what is stored and lets the owner change it; the
- * answer of the server says plainly whether the rename happened.
+ * The panel stores labels independently of native titles and reports
+ * honestly whether the native name changed.
  */
 export interface SessionMetadataLabel {
   project?: string;
@@ -44,7 +41,7 @@ export interface SessionLabelSaveOutcome {
 export function sessionLabelSaveOutcome(answer: SessionLabelSaveAnswer, status: number): SessionLabelSaveOutcome {
   const accepted = status >= 200 && status < 300;
   if (!accepted || answer.ok !== true) {
-    return { failed: true, message: answer.error || `Нативное переименование не удалось (${status}).` };
+    return { failed: true, message: answer.error || `Не удалось сохранить метку (${status}).` };
   }
   if (answer.renamed === true) {
     return { failed: false, message: `Сохранено. Название сессии: «${answer.nativeTitle ?? answer.title ?? ""}».` };
@@ -65,86 +62,95 @@ export function SessionLabelNotice({ message, failed }: { message: string; faile
 interface SessionMetadataProps {
   sessionId: string;
   harness: string;
+  hostId: string;
+  verified: boolean;
 }
 
-export function SessionMetadata({ sessionId, harness }: SessionMetadataProps): React.ReactElement {
-  const [project, setProject] = React.useState("");
-  const [goal, setGoal] = React.useState("");
-  const [stage, setStage] = React.useState("");
-  const [saving, setSaving] = React.useState(false);
-  const [message, setMessage] = React.useState<string | null>(null);
-  const [failed, setFailed] = React.useState(false);
+type LabelField = keyof SessionMetadataLabel;
+type LabelDraft = Required<SessionMetadataLabel>;
+const LABEL_FIELDS = ["project", "goal", "stage"] as const;
+const EMPTY_LABEL: LabelDraft = {project:"",goal:"",stage:""};
 
-  const load = React.useCallback(async (): Promise<void> => {
-    try {
-      const response = await fetch(
-        `/api/sessions/label?sessionId=${encodeURIComponent(sessionId)}&harness=${encodeURIComponent(harness)}`,
-        { headers: { accept: "application/json" } },
-      );
-      if (!response.ok) throw new Error(`label_read_${response.status}`);
-      const data = (await response.json()) as { label?: SessionMetadataLabel };
-      setProject(data.label?.project ?? "");
-      setGoal(data.label?.goal ?? "");
-      setStage(data.label?.stage ?? "");
-      setFailed(false);
-    } catch {
-      setFailed(true);
-      setMessage("Метаданные сессии недоступны.");
+export function sessionLabelPath(target: Omit<SessionMetadataProps,"verified">): string {
+  return "/api/sessions/label?" + new URLSearchParams({sessionId:target.sessionId,harness:target.harness,hostId:target.hostId});
+}
+export function mergeLoadedLabel(draft:LabelDraft, label:SessionMetadataLabel, edited:ReadonlySet<LabelField>):LabelDraft {
+  return Object.fromEntries(LABEL_FIELDS.map(field=>[field,edited.has(field)?draft[field]:label[field]??""])) as LabelDraft;
+}
+function parseLabel(body:unknown):SessionMetadataLabel {
+  if (!body || typeof body!=="object" || !("label" in body) || !body.label || typeof body.label!=="object" || Array.isArray(body.label)) throw Error("invalid label");
+  const label=body.label as Record<string,unknown>;
+  for(const f of LABEL_FIELDS) if(f in label && typeof label[f]!=="string") throw Error("invalid label field");
+  return label as SessionMetadataLabel;
+}
+
+export function SessionMetadata(target:SessionMetadataProps):React.ReactElement {
+  return <SessionMetadataEditor key={JSON.stringify([target.hostId,target.harness,target.sessionId])} {...target}/>;
+}
+function SessionMetadataEditor({sessionId,harness,hostId,verified}:SessionMetadataProps):React.ReactElement {
+  const [draft,setDraft]=React.useState<LabelDraft>(EMPTY_LABEL);
+  const [saving,setSaving]=React.useState(false);
+  const [message,setMessage]=React.useState<string|null>(null);
+  const [failed,setFailed]=React.useState(false);
+  const dirty=React.useRef(new Map<LabelField,number>());
+  const sequence=React.useRef(0);
+  const load=React.useRef<AbortController|null>(null);
+  const pending=React.useRef<AbortController|null>(null);
+  React.useEffect(()=>{
+    if(!verified){setSaving(false);setFailed(true);setMessage("Владелец сессии не подтверждён. Сохранённый черновик не проверен.");return;}
+    const controller=new AbortController();load.current=controller;
+    (async()=>{
+      try{
+        const response=await fetch(sessionLabelPath({sessionId,harness,hostId}),{headers:{accept:"application/json"},cache:"no-store",signal:controller.signal});
+        if(!response.ok)throw Error("label unavailable");
+        const label=parseLabel(await response.json());
+        if(controller.signal.aborted)return;
+        setDraft(current=>mergeLoadedLabel(current,label,new Set(dirty.current.keys())));
+        setFailed(false);setMessage(null);
+      }catch{
+        if(!controller.signal.aborted){setFailed(true);setMessage("Метаданные сессии недоступны.")}
+      }
+    })();
+    return ()=>{controller.abort();pending.current?.abort();pending.current=null};
+  },[sessionId,harness,hostId,verified]);
+  const edit=(field:LabelField,value:string)=>{
+    dirty.current.set(field,++sequence.current);
+    setDraft(current=>({...current,[field]:value}));
+  };
+  const save=async()=>{
+    if(pending.current || !verified || !hostId || !dirty.current.size)return;
+    load.current?.abort();
+    const controller=new AbortController();pending.current=controller;
+    const versions=new Map(dirty.current);
+    const patch=Object.fromEntries([...versions.keys()].map(field=>[field,draft[field]]));
+    setSaving(true);setMessage(null);
+    try{
+      const response=await fetch("/api/sessions/label",{method:"POST",headers:{"content-type":"application/json",accept:"application/json"},signal:controller.signal,body:JSON.stringify({sessionId,harness,hostId,...patch})});
+      const data=await response.json().catch(()=>({})) as SessionLabelSaveAnswer;
+      if(controller.signal.aborted)return;
+      const outcome=sessionLabelSaveOutcome(data,response.status);
+      setFailed(outcome.failed);setMessage(outcome.message);
+      if(!outcome.failed){
+        const label=parseLabel(data);
+        for(const [field,revision] of versions)if(dirty.current.get(field)===revision)dirty.current.delete(field);
+        setDraft(current=>mergeLoadedLabel(current,label,new Set(dirty.current.keys())));
+      }
+    }catch{
+      if(!controller.signal.aborted){setFailed(true);setMessage("Не удалось сохранить метку сессии.")}
+    }finally{
+      if(!controller.signal.aborted){pending.current=null;setSaving(false)}
     }
-  }, [sessionId, harness]);
-
-  React.useEffect(() => {
-    void load();
-  }, [load]);
-
-  const save = React.useCallback(async (): Promise<void> => {
-    setSaving(true);
-    setMessage(null);
-    try {
-      const response = await fetch("/api/sessions/label", {
-        method: "POST",
-        headers: { "content-type": "application/json", accept: "application/json" },
-        body: JSON.stringify({ sessionId, harness, project, goal, stage }),
-      });
-      const data = (await response.json().catch(() => ({}))) as SessionLabelSaveAnswer;
-      const outcome = sessionLabelSaveOutcome(data, response.status);
-      setFailed(outcome.failed);
-      setMessage(outcome.message);
-    } catch (error) {
-      setFailed(true);
-      setMessage(`Нативное переименование не удалось: ${error instanceof Error ? error.message : String(error)}`);
-    } finally {
-      setSaving(false);
-    }
-  }, [sessionId, harness, project, goal, stage]);
-
-  return (
-    <div className="settings-block session-metadata" aria-label="Проект, цель и этап">
-      <span className="eyebrow">ПРОЕКТ · ЦЕЛЬ · ЭТАП</span>
-      <small className="settings-hint">
-        ПРОЕКТ, ЦЕЛЬ и ЭТАП сохраняются в BezHarness. Имя сессии меняется только там, где у среды есть нативный канал
-        переименования.
-      </small>
-      <label className="herder-settings-field">
-        Проект
-        <input className="herder-settings-input" value={project} onChange={(event) => setProject(event.target.value)} placeholder="проект" />
-      </label>
-      <label className="herder-settings-field">
-        Цель
-        <input className="herder-settings-input" value={goal} onChange={(event) => setGoal(event.target.value)} placeholder="цель" />
-      </label>
-      <label className="herder-settings-field">
-        Этап
-        <input className="herder-settings-input" value={stage} onChange={(event) => setStage(event.target.value)} placeholder="этап" />
-      </label>
-      <div className="inspector-actions">
-        <button type="button" className="quiet-button" disabled={saving} onClick={() => void save()}>
-          {saving ? "Сохраняю…" : "Сохранить"}
-        </button>
-      </div>
-      {message ? <SessionLabelNotice message={message} failed={failed} /> : null}
-    </div>
-  );
+  };
+  return <div className="settings-block session-metadata" aria-label="Проект, цель и этап">
+    <span className="eyebrow">ПРОЕКТ · ЦЕЛЬ · ЭТАП</span>
+    <small className="settings-hint">Метки сохраняются в BezHarness отдельно от нативного имени сессии.</small>
+    {LABEL_FIELDS.map((field,index)=><label key={field} className="herder-settings-field">
+      {["Проект","Цель","Этап"][index]}
+      <input className="herder-settings-input" value={draft[field]} onChange={event=>edit(field,event.target.value)} placeholder={["проект","цель","этап"][index]} />
+    </label>)}
+    <div className="inspector-actions"><button type="button" className="quiet-button" disabled={saving||!verified||!hostId||!dirty.current.size} onClick={()=>void save()}>{saving?"Сохраняю…":"Сохранить"}</button></div>
+    {message && <SessionLabelNotice message={message} failed={failed}/>}
+  </div>;
 }
 
 // --- Защита страницы сессии от сбоев отрисовки -------------------------------

@@ -3,7 +3,7 @@
 //! `POST /api/composer/transcription`. Handlers read the request, call the pure
 //! rules in `upload` and `transcription`, and touch the store or the chat at
 //! the edge.
-mod store;
+pub(super) mod store;
 mod transcription;
 mod upload;
 

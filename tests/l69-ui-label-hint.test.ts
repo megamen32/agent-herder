@@ -62,10 +62,10 @@ describe("the panel tells the truth about a saved session label", () => {
     expect(html).not.toContain("settings-hint");
   });
 
-  it("keeps the previous error text when the server says nothing about the failure", () => {
+  it("reports label storage failure when the server says nothing about the failure", () => {
     const outcome = sessionLabelSaveOutcome({}, 400);
     expect(outcome.failed).toBe(true);
-    expect(outcome.message).toBe("Нативное переименование не удалось (400).");
+    expect(outcome.message).toBe("Не удалось сохранить метку (400).");
   });
 
   it("tells the outcomes apart by the field renamed, not by the presence of an error", () => {

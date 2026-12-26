@@ -3,6 +3,7 @@
 //! the MiniMax execution policy. Handlers only read, call a herder tool, and
 //! shape the answer; the decisions live in `shape`.
 mod shape;
+mod labels;
 #[cfg(test)]
 mod queue_resume_http_tests;
 #[cfg(test)]
@@ -27,6 +28,7 @@ struct HostQuery {
 struct LabelQuery {
     session_id: Option<String>,
     harness: Option<String>,
+    host_id: Option<String>,
 }
 
 pub(super) fn routes() -> Router<Panel> {
@@ -190,17 +192,17 @@ async fn permission_respond(
     }
 }
 
-async fn label_get(Query(query): Query<LabelQuery>) -> Result<Answer, Error> {
-    label_query(query.session_id.as_deref(), query.harness.as_deref())
-        .map_err(|e| bad(&e))?;
-    Ok(shaped(label_unavailable()))
+async fn label_get(
+    State(panel): State<Panel>, Query(query): Query<LabelQuery>, dir: Option<axum::Extension<labels::LabelDirectory>>,
+) -> Result<Answer, Error> {
+    labels::handle(&panel, dir.map(|d|d.0.0), query.session_id.as_deref(), query.harness.as_deref(), query.host_id.as_deref(), None).await
 }
 
-async fn label_set(Json(body): Json<Value>) -> Result<Answer, Error> {
-    let sid = body["sessionId"].as_str();
-    let harness = body["harness"].as_str();
-    label_query(sid, harness).map_err(|e| bad(&e))?;
-    Ok(shaped(label_unavailable()))
+async fn label_set(
+    State(panel): State<Panel>, dir: Option<axum::Extension<labels::LabelDirectory>>, Json(body): Json<Value>,
+) -> Result<Answer, Error> {
+    let patch=labels::patch(&body).map_err(bad)?;
+    labels::handle(&panel,dir.map(|d|d.0.0),body["sessionId"].as_str(),body["harness"].as_str(),body["hostId"].as_str(),Some(patch)).await
 }
 
 async fn queued_get(Path((_harness, _id, input_id)): Path<(String, String, String)>) -> Answer {
