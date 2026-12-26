@@ -166,7 +166,7 @@ fn writer_activity_browser(
         activities: Mutex::new(activities.iter().copied().collect()),
         available:true, matched, parallel_calls:true, hint_tab:2,
         next_tab:std::sync::atomic::AtomicU64::new(1),
-        anchor_activity_error, release_gate,
+        anchor_activity_error, release_gate, observe_gate: None,
     })
 }
 
@@ -238,4 +238,63 @@ async fn failed_optional_recheck_keeps_the_same_writer_for_the_next_request() {
     assert!(retained,"an optional read error cannot evict the successful writer");
     assert!(matches!(third,Ok(BrowserActivity::Busy)));
     assert_eq!(native_tabs,vec![json!(2),json!(2),json!(2),json!(2)]);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn shutdown_budget_retains_pending_observer_and_its_tab_for_retry() {
+    use std::{future::{Future, poll_fn}, task::Poll};
+
+    let home = tempfile::tempdir().unwrap();
+    let gate = Arc::new(ReleaseGate::default());
+    gate.armed.store(true, Ordering::SeqCst);
+    let mut browser = writer_activity_browser(&["busy"], false, false, None);
+    Arc::get_mut(&mut browser).unwrap().observe_gate = Some(gate.clone());
+    let config = activity_config(home.path(), browser.clone());
+    let mut sessions = Sessions::open(&config).await.unwrap();
+    let writer = crate::adapters::browser::tab_open::open(&config, crate::adapters::browser::tab_choice::Intent::Fresh).await.unwrap();
+    let target = writer.target().to_owned();
+    sessions.writer = Some((TEST_REMOTE.into(), writer));
+    let activity = sessions.activity(&config, TEST_REMOTE, None).await;
+    let entered = tokio::time::timeout(Duration::from_secs(5), gate.entered.notified()).await.is_ok();
+    // The observer owns the writer's lease after it ceases being the active writer.
+    sessions.release_writer().await;
+    tokio::time::pause();
+    let result = {
+        let close = sessions.prepare_close();
+        tokio::pin!(close);
+        let initial = poll_fn(|cx| Poll::Ready(close.as_mut().poll(cx))).await;
+        match initial {
+            Poll::Ready(result) => Some(result),
+            Poll::Pending => {
+                tokio::time::advance(CLEANUP_BUDGET + Duration::from_millis(1)).await;
+                match poll_fn(|cx| Poll::Ready(close.as_mut().poll(cx))).await {
+                    Poll::Ready(result) => Some(result),
+                    Poll::Pending => None,
+                }
+            }
+        }
+    };
+    let retained = sessions.answer_ready.as_ref().is_some_and(|hint| {
+        hint.active.is_some() && hint.retired.iter().any(|page| page.target() == target.as_str())
+    });
+    let released_early = browser.calls.lock().unwrap().iter().any(|(tool, args)| {
+        tool == "browser_tab_release" && args["tabId"] == 2
+    });
+    // Open the fake before any assertion, including the expected RED result.
+    gate.open();
+    tokio::time::resume();
+    let retried = sessions.prepare_close().await;
+    sessions.close().await;
+    let calls = browser.calls.lock().unwrap();
+    let observes = calls.iter().filter(|(_, args)| args["params"]["expression"].as_str()
+        .is_some_and(|s| s.contains("herder.answer_ready.observe"))).count();
+    let releases = calls.iter().filter(|(tool, args)| tool == "browser_tab_release" && args["tabId"] == 2).count();
+    assert!(entered);
+    assert!(matches!(activity, Ok(BrowserActivity::Busy)));
+    assert!(matches!(result, Some(Err(RpcError::Unavailable))), "shutdown must return Unavailable at its budget, not wait on the observer");
+    assert!(retained, "the unresolved observer and its target must remain owned");
+    assert!(!released_early);
+    assert!(retried.is_ok());
+    assert_eq!(observes, 1);
+    assert_eq!(releases, 1);
 }
