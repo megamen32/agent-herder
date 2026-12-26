@@ -434,7 +434,7 @@ export function UnfinishedList({ answer, filter, onFilter, limit, onMore }: {
       </select></label>
     </div>
     {shown.length === 0
-      ? <p className="unfinished-empty">Незаконченной работы не нашлось.</p>
+      ? <p className="unfinished-empty">{answer.degraded.length > 0 ? "В прочитанных данных незаконченной работы не нашлось." : "Незаконченной работы не нашлось."}</p>
       : <ul className="unfinished-list">{shown.slice(0, limit).map((item) => <Row key={`${item.harness}:${item.id}`} item={item} />)}</ul>}
     {shown.length > limit && <button type="button" className="unfinished-next" onClick={onMore}>Показать ещё {Math.min(PAGE_SIZE, shown.length - limit)} из {shown.length - limit}</button>}
   </>;
