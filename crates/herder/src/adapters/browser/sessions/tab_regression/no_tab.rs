@@ -106,6 +106,13 @@ impl BrowserMcp for NoTab {
                     else if expr.contains("herder.chatgpt.activity") {
                         json!({"id":REMOTE,"activity": if on_chat && !self.unreadable.load(Ordering::SeqCst) { "idle" } else { "unknown" }})
                     }
+                    else if expr.starts_with("/* herder.chatgpt.recovery */") {
+                        json!({"id":REMOTE,"status":"failed","turnId":"failed-turn","inputItemId":"recovery-input","startedAtMs":1000})
+                    }
+                    else if expr.starts_with("/* herder.chatgpt.read */") && on_chat
+                        && self.chat_tab_says.lock().unwrap().as_deref()==Some("fixture-recovery-parent") {
+                        json!({"id":REMOTE,"messages":[{"id":"recovery-input","role":"user","text":"synthetic","create_time":null,"model":null}]})
+                    }
                     else if expr.contains("herder.chatgpt.baseline") { json!([]) }
                     else if expr.contains("herder.chatgpt.click") { self.clicks.fetch_add(1, Ordering::SeqCst); json!(true) }
                     else if expr.contains("herder.chatgpt.receipt") { json!({"id":REMOTE,"messageId":"receipt"}) }
@@ -523,4 +530,26 @@ async fn a_read_after_the_kept_tab_was_closed_goes_to_another_tab_of_the_chat() 
     assert!(sessions.writer.is_none(), "the closed tab is let go");
     assert!(browser.asked_777.load(Ordering::SeqCst), "the tab that shows the chat is asked");
     sessions.close().await;
+}
+
+
+#[tokio::test]
+async fn recovery_reads_failed_boundary_and_exact_parent_only_in_the_mounted_chat() {
+    for mounted in [true, false] {
+        let home = tempfile::tempdir().unwrap();
+        let (config, browser) = no_tab_config(home.path(), if mounted {"recovery-mounted"} else {"recovery-closed"});
+        let id = format!("chatgpt::{REMOTE}");
+        let mut sessions = Sessions::open_read_only(&config).await.unwrap();
+        if mounted { *browser.chat_tab_says.lock().unwrap() = Some("fixture-recovery-parent".into()); }
+        let boundary = sessions.recovery_boundary(&config, &id).await.unwrap();
+        if mounted {
+            assert_eq!(boundary, json!({"id":id,"status":"failed","turnId":"failed-turn","inputItemId":"recovery-input","startedAtMs":1000}));
+            assert!(browser.asked_777.load(Ordering::SeqCst), "recovery must read the mounted chat");
+        } else {
+            assert_eq!(boundary, Value::Null);
+        }
+        assert_eq!(browser.created.load(Ordering::SeqCst), 0, "recovery never creates a tab");
+        assert_eq!(browser.clicks.load(Ordering::SeqCst), 0, "boundary read never clicks");
+        sessions.close().await;
+    }
 }

@@ -158,3 +158,20 @@ pub(super) fn quota_policy(profile: &RecoveryProfile, harness: &str) -> QuotaPol
         _ => QuotaPolicy::default(),
     }
 }
+
+
+#[cfg(test)]
+#[test]
+fn chatgpt_boundaries_obey_the_configured_age_limit() {
+    let settings: Autostart = serde_json::from_value(serde_json::json!({"version":8,"enabled":true,"recoverWithinMinutes":60,"sessions":[]})).unwrap();
+    let now = 10 * 60 * 60_000u64;
+    for (age, expected) in [(60 * 60_000, true), (60 * 60_000 + 1, false)] {
+        let started = now - age;
+        let boundary = RecoveryBoundary {
+            turn_id:"failed-turn".into(), input_item_id:"input".into(), cwd:"/fixture".into(),
+            provider:"chatgpt".into(), model:None, started_at_ms:started,
+            last_work_at_ms:Some(started), failure:RecoveryFailure::Retryable, ancestors:vec![],
+        };
+        assert_eq!(settings.admits("chatgpt","chatgpt::fixture",&boundary,Some(now)),expected);
+    }
+}
