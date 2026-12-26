@@ -431,7 +431,7 @@ async fn the_only_adapter_comes_up_later_and_serves_every_route() {
 /// Live 26.12.2026: at every restart of herder all runners were killed two seconds after the stop began, because herder
 /// left without a word to them. A runner is told that its input has ended, finishes the call in hand and cleans up. One that
 /// herder itself had killed before (`c`, its answer was too long) is not waited for. At 23:07 an open page of herder held the
-/// stop for 22 s and the runners got what was left: they are told while such a page is still open.
+/// stop for 22 s and the runners got what was left: such a page is ended with the signal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_runners_finish_their_work_before_herder_leaves() {
     let dir = tempfile::Builder::new().prefix("farewell-").tempdir_in(std::env::var_os("HOME").unwrap()).unwrap();
@@ -479,8 +479,8 @@ async fn the_runners_finish_their_work_before_herder_leaves() {
         (cleaned("a") && cleaned("b") || herder.child.try_wait().unwrap().is_some()).then_some(())
     });
     assert!(cleaned("a") && cleaned("b"), "cut off:\n{}", log());
-    assert!(!log().contains("HTTP deadline"), "the runners waited for the page:\n{}", log());
-    drop(page);
     wait_for(&root, "herder's exit", || herder.child.try_wait().unwrap());
+    assert!(!log().contains("HTTP deadline"), "the page held the stop:\n{}", log());
+    page.text().await.expect("the page's stream is ended in order, not cut off");
     assert!(log().contains("still there: []"), "{}", log());
 }

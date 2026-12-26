@@ -3,6 +3,7 @@ use axum::{
     Router,
     body::{Body, Bytes},
     extract::Request,
+    http::{HeaderValue, Method, header::CONTENT_TYPE},
     middleware::{self, Next},
 };
 use http_body::{Body as HttpBody, Frame, SizeHint};
@@ -19,9 +20,13 @@ use std::{
     task::{Context, Poll},
     time::{Duration, Instant},
 };
-use tokio::{net::TcpListener, runtime::Handle, sync::oneshot};
+use tokio::{
+    net::TcpListener,
+    runtime::Handle,
+    sync::{oneshot, watch},
+};
 
-/// Pure: how long HTTP may go on before the runners are dismissed beside it. An open page can hold it to its own limit, and
+/// Pure: how long HTTP may go on before the runners are dismissed beside it. A long answer can hold it to its own limit, and
 /// the runners need up to 12 s (`ahap::patience`) before `for_runners` ends.
 fn http_alone(elapsed: Duration) -> Duration {
     Duration::from_secs(11).saturating_sub(elapsed)
@@ -38,6 +43,13 @@ fn remaining(elapsed: Duration) -> (Duration, Duration) {
         Duration::from_secs(20).saturating_sub(elapsed),
         Duration::from_secs(25).saturating_sub(elapsed),
     )
+}
+
+/// Pure: whether an answer is a subscription, which never ends by itself: an event stream that was only read. The stream of
+/// a POST carries the result of its work and is waited for.
+fn endless(method: &Method, content_type: Option<&HeaderValue>) -> bool {
+    method == Method::GET
+        && content_type.is_some_and(|kind| kind.as_bytes().starts_with(b"text/event-stream"))
 }
 
 #[derive(Debug, PartialEq)]
@@ -85,7 +97,13 @@ impl Drop for Handler {
 }
 
 // A streaming response outlives its handler. Forward frames (including trailers) unchanged.
-struct ResponseBody(Body, Arc<Counts>);
+// A subscription ends when its third part does: the stop has begun.
+struct ResponseBody(Body, Arc<Counts>, Option<Stop>);
+type Stop = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+async fn stopping(mut stop: watch::Receiver<bool>) {
+    let _ = stop.wait_for(|stopping| *stopping).await;
+}
 impl Drop for ResponseBody {
     fn drop(&mut self) {
         self.1.bodies.fetch_sub(1, Ordering::Relaxed);
@@ -98,6 +116,11 @@ impl HttpBody for ResponseBody {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        if self.2.as_mut().is_some_and(|stop| stop.as_mut().poll(cx).is_ready()) {
+            // A finished future is not polled again.
+            self.2 = None;
+            self.0 = Body::empty();
+        }
         Pin::new(&mut self.0).poll_frame(cx)
     }
     fn is_end_stream(&self) -> bool {
@@ -140,14 +163,20 @@ impl Drain {
     ) -> io::Result<()> {
         let counts = Arc::new(Counts::default());
         let requests = counts.clone();
+        let (end_subscriptions, stop_begun) = watch::channel(false);
         let app = app.layer(middleware::from_fn(move |req: Request, next: Next| {
             let counts = requests.clone();
+            let stop_begun = stop_begun.clone();
             async move {
+                let method = req.method().clone();
                 counts.handlers.fetch_add(1, Ordering::Relaxed);
                 let _handler = Handler(counts.clone());
-                next.run(req).await.map(|body| {
+                let answer = next.run(req).await;
+                let until = endless(&method, answer.headers().get(CONTENT_TYPE))
+                    .then(|| Box::pin(stopping(stop_begun)) as Stop);
+                answer.map(|body| {
                     counts.bodies.fetch_add(1, Ordering::Relaxed);
-                    Body::new(ResponseBody(body, counts))
+                    Body::new(ResponseBody(body, counts, until))
                 })
             }
         }));
@@ -167,6 +196,7 @@ impl Drain {
         }
         let started = Instant::now();
         let _ = stop.send(());
+        end_subscriptions.send_replace(true);
         let metrics = Handle::current().metrics();
         let (tx, rx) = mpsc::channel();
         self.phase = Some(tx);
@@ -276,7 +306,22 @@ mod tests {
     }
 
     #[test]
-    fn an_open_page_never_takes_the_time_of_the_runners() {
+    fn only_a_subscription_is_ended_by_the_stop() {
+        let events = "text/event-stream; charset=utf-8";
+        for (method, kind, expected) in [
+            (Method::GET, Some("text/event-stream"), true),
+            (Method::GET, Some(events), true),
+            (Method::POST, Some(events), false),
+            (Method::GET, Some("application/json"), false),
+            (Method::GET, None, false),
+        ] {
+            let kind = kind.map(HeaderValue::from_static);
+            assert_eq!(endless(&method, kind.as_ref()), expected, "{method} {kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_long_answer_never_takes_the_time_of_the_runners() {
         for (elapsed, alone) in [(0, 11), (4, 7), (11, 0), (30, 0)] {
             assert_eq!(http_alone(Duration::from_secs(elapsed)), Duration::from_secs(alone));
         }
