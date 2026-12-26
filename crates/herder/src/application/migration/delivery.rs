@@ -34,7 +34,7 @@ fn publish(path: &Path, v: &Value) -> Result<()> {
         .write(true)
         .open(&tmp)
         .map_err(|_| "stage_failed")?;
-    serde_json::to_writer(&mut f, v).map_err(|_| "write_failed")?;
+    f.write_all(&serde_json::to_vec(v).map_err(|_| "write_failed")?).map_err(|_| "write_failed")?;
     f.flush()
         .and_then(|_| f.sync_all())
         .and_then(|_| fs::rename(tmp, path))

@@ -161,7 +161,7 @@ pub(crate) fn atomic_json(path: &Path, value: &impl Serialize) -> io::Result<()>
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(&tmp)?;
     let result = (|| {
-        serde_json::to_writer(&mut f, value).map_err(io::Error::other)?;
+        crate::json_file::to_writer(&mut f, value).map_err(io::Error::other)?;
         f.write_all(b"\n")?;
         f.sync_all()?;
         fs::rename(&tmp, path)?;

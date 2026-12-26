@@ -233,6 +233,7 @@ pub mod process;
 
 pub mod deepseek_workflow;
 pub mod error;
+pub mod json_file;
 pub mod search;
 pub mod store;
 pub mod workflow_resource;

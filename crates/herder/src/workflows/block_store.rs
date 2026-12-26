@@ -69,7 +69,7 @@ impl BlockRepository {
             .truncate(true)
             .write(true)
             .open(&temporary)?;
-        serde_json::to_writer(&mut output, blocks)
+        crate::json_file::to_writer(&mut output, blocks)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         std::io::Write::flush(&mut output)?;
         output.sync_all()?;

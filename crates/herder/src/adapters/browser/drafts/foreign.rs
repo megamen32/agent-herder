@@ -155,7 +155,7 @@ impl DraftStore {
             .mode(0o600)
             .open(&temp)?;
         let result = (|| {
-            serde_json::to_writer(&mut file, &record).map_err(io::Error::other)?;
+            crate::json_file::to_writer(&mut file, &record).map_err(io::Error::other)?;
             file.sync_all()?;
             publish_noreplace(&temp, &path)?;
             guard.sync_all()
