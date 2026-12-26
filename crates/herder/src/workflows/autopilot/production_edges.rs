@@ -14,6 +14,8 @@ pub struct Production<'a> {
     pub identity: ConnectionIdentity,
     /// The owner instance of the account's browser.
     pub instance: String,
+    /// The model label of the account, named with every message.
+    pub model: Option<&'a str>,
     /// The id in the chat's address.
     pub chat: &'a str,
     /// Name of the workflow whose admitted runs carry the manual keys.
@@ -34,7 +36,7 @@ impl Production<'_> {
     /// Effect: one delivery into the session that holds the chat.
     async fn send(&self, key: &str, text: &str) -> Result<Option<String>, String> {
         let session = session_edge::session_of_chat(self.port.as_ref(), &self.identity, &self.instance, self.chat).await?;
-        session_edge::send(self.port.as_ref(), &self.identity, &session, key, text).await
+        session_edge::send(self.port.as_ref(), &self.identity, &session, key, text, self.model).await
     }
 }
 
@@ -64,7 +66,7 @@ impl Edges for Production<'_> {
     }
 
     async fn open(&self, key: &str, text: &str) -> Result<(), String> {
-        new_chat::create(self.port.as_ref(), &self.identity, &self.instance, key, text).await
+        new_chat::create(self.port.as_ref(), &self.identity, &self.instance, key, text, self.model).await
     }
 }
 

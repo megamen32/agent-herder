@@ -12,7 +12,9 @@ pub const SECTION: &str = "autopilot";
 pub const FILE_NAME: &str = "harness-runtime-settings.json";
 
 const FIELDS: [&str; 2] = ["enabled", "accounts"];
-const ACCOUNT_FIELDS: [&str; 8] = ["profile", "account", "worker", "summarizer", "leader", "callback", "instance", "mention"];
+/// The longest model label the browser adapter takes.
+const MODEL_BYTES: usize = 200;
+const ACCOUNT_FIELDS: [&str; 9] = ["profile", "account", "worker", "summarizer", "leader", "callback", "instance", "mention", "model"];
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Settings {
@@ -88,6 +90,7 @@ fn account(entry: &Value, label: &str) -> Result<(Account, Vec<String>), String>
         Some(_) => Some(text("instance")?),
     };
     let (mention, mention_warning) = mention(object.get("mention"), label);
+    let (model, model_warning) = model(object.get("model"), label);
     // A session-transport account (`instance`) reads herder sessions: its chats are the session refs and
     // its worker is the chat itself, so `account` and `worker` are not needed there.
     let (account_name, worker) = match instance {
@@ -103,6 +106,7 @@ fn account(entry: &Value, label: &str) -> Result<(Account, Vec<String>), String>
         callback,
         instance,
         mention,
+        model,
     };
     let roles_ok = match account.instance {
         Some(_) => account.summarizer != account.leader,
@@ -111,7 +115,7 @@ fn account(entry: &Value, label: &str) -> Result<(Account, Vec<String>), String>
     if !roles_ok {
         return Err("worker, summarizer and leader must be three distinct roles".into());
     }
-    let warnings = unknown_fields(object, &ACCOUNT_FIELDS, label).into_iter().chain(mention_warning).collect();
+    let warnings = unknown_fields(object, &ACCOUNT_FIELDS, label).into_iter().chain(mention_warning).chain(model_warning).collect();
     Ok((account, warnings))
 }
 
@@ -124,6 +128,17 @@ fn mention(value: Option<&Value>, label: &str) -> (Option<String>, Option<String
         Some(name) if !name.is_empty() && !name.contains(char::is_control) => (Some(name.to_owned()), None),
         _ if value.is_null() => (None, None),
         _ => (None, Some(format!("{label}: mention must be the name of an app; corrections go without it"))),
+    }
+}
+
+/// Pure: the model label as the picker shows it, model and level. Anything else is ignored with a warning: the messages
+/// then go out on herder's default model and the account stays.
+fn model(value: Option<&Value>, label: &str) -> (Option<String>, Option<String>) {
+    let value = value.unwrap_or(&Value::Null);
+    match value.as_str().map(str::trim) {
+        Some(name) if !name.is_empty() && name.len() <= MODEL_BYTES && !name.contains(char::is_control) => (Some(name.to_owned()), None),
+        _ if value.is_null() => (None, None),
+        _ => (None, Some(format!("{label}: model must be a label of the model picker; messages go out on the default model"))),
     }
 }
 
@@ -227,6 +242,25 @@ mod tests {
             let parsed = parse(&json!({"enabled": true, "accounts": [entry]}));
             assert_eq!(parsed.accounts.len(), 1, "{value}: the account stays");
             assert_eq!((parsed.accounts[0].mention.as_deref(), parsed.warnings.len()), (name, warnings), "{value}");
+        }
+    }
+
+    #[test]
+    fn autopilot_settings_model_table() {
+        let long = "x".repeat(201);
+        for (value, model, warnings) in [
+            (Value::Null, None, 0),
+            (json!(" 6.2 Sol Medium "), Some("6.2 Sol Medium"), 0),
+            (json!(""), None, 1),
+            (json!(long), None, 1),
+            (json!("a\nb"), None, 1),
+            (json!(7), None, 1),
+        ] {
+            let mut entry = account_json("p");
+            entry["model"] = value.clone();
+            let parsed = parse(&json!({"enabled": true, "accounts": [entry]}));
+            assert_eq!(parsed.accounts.len(), 1, "{value}: the account stays");
+            assert_eq!((parsed.accounts[0].model.as_deref(), parsed.warnings.len()), (model, warnings), "{value}");
         }
     }
 
