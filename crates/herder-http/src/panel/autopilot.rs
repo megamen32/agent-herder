@@ -4,6 +4,9 @@
 //! in the pure sibling modules; these handlers read, decide, write and respond.
 //! Goal control and choice resume have no Rust backend yet and answer as unavailable.
 mod choices;
+mod choice_status;
+#[cfg(test)]
+mod choice_status_http_tests;
 mod policy;
 mod sessions;
 mod store;
@@ -21,7 +24,10 @@ pub(super) fn routes() -> Router<Panel> {
     Router::new()
         .route("/api/autopilot/overview", get(overview))
         .route("/api/autopilot/choices", get(choices))
+        // Compatibility: legacy choices may still hold sessions; no selector
+        // may clear them through this obsolete, unported mutation.
         .route("/api/autopilot/choices/select", post(select_choice))
+        .route("/api/autopilot/sessions/{harness}/{id}/choice-status", get(choice_status::get))
         .route("/api/autopilot/policy", get(get_policy).put(put_policy))
         .route("/api/autopilot/goals/{harness}/{id}", get(goal).put(put_goal))
         .route(

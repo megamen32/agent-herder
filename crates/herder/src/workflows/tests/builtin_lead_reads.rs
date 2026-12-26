@@ -343,6 +343,10 @@ async fn herder_reads_only_what_the_catalog_marks_as_read() {
         !application.attach_reads(Arc::new(FakeReads)),
         "reads are attached once"
     );
+    let mut letter = json!({"tool":"mailbox_post","args":{"topic":"project","me":"worker","text":"report"}});
+    assert!(read(letter.clone()).await.unwrap_err().contains("only reads"));
+    letter["args"]["nonce"] = json!("once");
+    assert_eq!(read(letter).await.unwrap()["seq"], 1);
     for (args, expected) in [
         (
             json!({"tool": "workflow_run", "args": { "name": "x", "args": {}}}),

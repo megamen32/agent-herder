@@ -70,6 +70,10 @@ pub(in super::super) fn native_reference(
     instance: &InstanceRef,
 ) -> Option<String> {
     let mut required_harness = None;
+    use herder::application::claude_web_parent::{cloud_channel, cloud_wait_session, owns_cloud_host};
+    if let Some(id) = cloud_channel(supplied).or_else(|| cloud_wait_session(supplied)) {
+        return owns_cloud_host(&policy.harness, "claude-web").then(|| id.to_owned());
+    }
     use super::super::owner_enroll::profiles;
     let value = if supplied.starts_with(profiles::THREAD_LINK) {
         let url = reqwest::Url::parse(supplied).ok()?;

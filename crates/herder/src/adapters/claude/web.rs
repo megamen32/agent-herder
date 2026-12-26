@@ -1,4 +1,5 @@
 use super::native::{message, transcript};
+pub(super) mod limit;
 use super::times::{said_at, time_coverage, timed};
 use crate::{
     adapters::ahap_dispatch::{Call, Fault},
@@ -157,6 +158,9 @@ impl Web {
 
     pub(super) async fn execute(&self, call: &Call, account: &Path, now: &str) -> Result<Value, Fault> {
         let id = call.params.id.as_deref().unwrap_or_default();
+        if call.method() == "getSession" && call.params.options.as_ref().is_some_and(|o| o["includeLimit"] == true) {
+            return self.with_limit(call, id, now).await;
+        }
         if let Some(at) = super::channels::address(id) {
             return self.channel_call(at, call).await;
         }

@@ -41,14 +41,14 @@ fn a_parent_attribution_continues_and_a_muted_or_root_session_does_not() {
 }
 
 #[test]
-fn a_claude_web_enrollment_is_a_parent_unless_callbacks_are_off() {
+fn a_claude_web_enrollment_is_independent_of_the_stored_parent_opt_out() {
     let mut chat = record(Some(("claude", "claude-web")), false);
     chat.created_by_session = None;
     for (disabled, enrolled, notify) in [
         (false, false, false),
         (true, false, false),
         (false, true, true),
-        (true, true, false),
+        (true, true, true),
     ] {
         chat.callback_disabled = disabled;
         let audience = notify_parent(&chat, enrolled);
@@ -58,7 +58,7 @@ fn a_claude_web_enrollment_is_a_parent_unless_callbacks_are_off() {
         ));
     }
     assert!(notify_parent(&record(None, false), true));
-    assert!(!notify_parent(&record(None, true), true));
+    assert!(notify_parent(&record(None, true), true));
     assert!(!notify_parent(&record(None, false), false));
 }
 

@@ -7,6 +7,7 @@ pub mod logins;
 mod minimax;
 mod omniroute;
 mod usage;
+pub(super) use usage::claude_reset_ms;
 mod zai;
 
 pub use logins::{Access, Login, logins};

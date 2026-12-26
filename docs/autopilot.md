@@ -644,36 +644,15 @@ next authorized useful step in the original session. A choice judge can supply
 requires human authority/input. Multiple implementation approaches do not by
 themselves require another approval.
 
-Autocompact is maintenance on the Autocontinue page, independently configurable.
-It uses the native ZCode `session/compact` capability without a task prompt or
-replacement session. Automatic eligibility requires a quiet, warm large context
-and resumption interest: a native pin, or a current unfinished inventory verdict,
-with either Autopilot or Autocontinue enabled. The independent thresholds default
-to **35% of the native model context window** and **5 real human messages**.
-Both are configurable; generated continuation prompts and synthetic/model-only
-messages do not count toward human engagement. Native SQLite turn receipts are
-used when the live snapshot omits terminal event history. Human stops, pending input,
-permissions and active turns postpone it. Admission is durable and handled by
-the normal harness delivery path. Unknown admission remains eligible for
-automatic technical continuation. Completion is confirmed by a smaller observed
-native context, rather than the acknowledgement alone.
-
-The start target subtracts the measured recent maximum compact duration (at
-least 60 seconds), a 30-second finish margin and one 15-second poll from the cache
-window. Z.AI [cache documentation](https://docs.z.ai/guides/capabilities/cache)
-publishes no fixed TTL: the 300-second default for GLM is an editable scheduling
-estimate, **not a verified five-minute retention guarantee**. Exact model/harness
-`AGENT_HERDER_CACHE_TTL_MINUTES` overrides take precedence. Compaction consumes
-model tokens; it is not a keepalive or a guarantee of the next request's cache hit.
+Herder's former ZCode auto-compact scheduler and its configuration panel are retired.
+The Rust panel does not schedule context compaction or change existing native harness
+behavior. Native compaction remains a harness concern, independent of Autocontinue.
+Previously saved auto-compact settings and operation history are not migrated or deleted.
 
 The old fleet Codex campaign registry is not ZCode task authorization; native
 ZCode work retains its existing mandatory systemd descendant budget. Its
 same-session Autopilot admission is independent of that historical registry.
-Automatic compact failures use the existing Notice Place incident sink. A native
-failed compact turn settles its own operation immediately and records the native
-failure detail as the cause; the 15-minute confirmation window remains only for an
-outcome the harness never reports, and the notice names the known cause instead of
-claiming the result was merely unconfirmed.
+
 ## Human questions, answers and one resume per answer
 
 A `human` judge decision and a `choice` decision are both real questions, not

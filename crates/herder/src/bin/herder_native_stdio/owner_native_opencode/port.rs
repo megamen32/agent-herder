@@ -22,7 +22,7 @@ impl ApplicationPort for OwnerApp {
                     .await,
                 );
             }
-            if let catalog::Request::Session(catalog::Session::Status { session_ref }) = &request {
+            if let catalog::Request::Session(catalog::Session::Status { session_ref, .. }) = &request {
                 return Some(self.status(identity, session_ref).await);
             }
             if let catalog::Request::Session(catalog::Session::Messages {

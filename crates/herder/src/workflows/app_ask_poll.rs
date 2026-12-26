@@ -322,6 +322,7 @@ impl WorkflowApplication {
                 Value::Null
             } else {
                 read(catalog::Request::Session(catalog::Session::Status {
+                    include_limit: None,
                     session_ref,
                 }))
                 .await

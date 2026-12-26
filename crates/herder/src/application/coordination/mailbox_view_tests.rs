@@ -1,6 +1,16 @@
 use super::*;
 use crate::application::coordination::channel::fold;
 
+#[test]
+fn role_preview_only_shows_unread_important_letters_for_the_holder() {
+    let channel = fold(r#"{"type":"address","from":"owner","name":"coordinator","kind":"role","holder":"lead","untilMs":9000,"atMs":100}
+{"from":"worker","to":["lead"],"text":"urgent","tag":"important"}
+{"from":"worker","to":["other"],"text":"other","tag":"important"}
+{"from":"worker","to":["lead"],"text":"update","tag":"report"}"#);
+    assert_eq!(seqs(&role_preview(&channel, "coordinator", 50, 200)), vec![1]);
+    assert_eq!(seqs(&role_preview(&channel, "coordinator", 50, 200)), vec![1]);
+}
+
 fn seqs(view: &Value) -> Vec<u64> {
     let posts = view["posts"].as_array().unwrap();
     posts.iter().map(|p| p["seq"].as_u64().unwrap()).collect()

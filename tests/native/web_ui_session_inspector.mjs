@@ -8,6 +8,129 @@ const origin = 'https://bezharness-inspector-fixture.test';
 const key = 'chatgpt:chatgpt::11111111-2222-4333-8444-555555555555';
 const browser = await chromium.launch({executablePath:process.env.HERDER_FIXTURE_CHROMIUM});
 try {
+  // Exact synthetic local and server-backed queue rows. Only the never-sent local row is editable.
+  const queuePage=await browser.newPage({viewport:{width:1363,height:820}});
+  try {
+    const hostId='queue-fixture',id='chatgpt::11111111-2222-4333-8444-555555555555',harness='chatgpt';
+    const session={id,harness,hostId,title:'Queue fixture',cwd:'/fixture',status:'idle',messageCount:0,meta:{}};
+    const writes=[],edits=[];
+    await queuePage.addInitScript(({hostId,sessionKey})=>localStorage.setItem('agent-herder.outbox',JSON.stringify([
+      {inputId:'waiting-input',sessionKey,hostId,text:'Server waiting text',mode:'queue',createdAt:Date.now(),status:'deferred',jobId:'fixture-job'},
+      {inputId:'local-input',sessionKey,hostId,text:'Local unsent text',mode:'queue',createdAt:Date.now(),status:'ready'}
+    ])),{hostId,sessionKey:key});
+    await queuePage.route('**/*',async route=>{
+      const url=new URL(route.request().url()),method=route.request().method();
+      if(url.origin!==origin)return route.abort();
+      if(url.pathname==='/')return route.fulfill({contentType:'text/html',body:await fs.readFile(path.join(root,'index.html'))});
+      if(url.pathname.startsWith('/assets/'))return route.fulfill({path:path.join(root,url.pathname)});
+      if(url.pathname.includes('/message-queue/')){edits.push(method);return route.fulfill({status:503,json:{ok:false}});}
+      if(url.pathname.endsWith('/message-status'))return route.fulfill({json:{inputId:url.searchParams.get('inputId'),delivery:'deferred',job:{id:'fixture-job'}}});
+      if(url.pathname.endsWith('/message')&&method==='POST'){const body=route.request().postDataJSON();writes.push(body);return route.fulfill({json:{ok:true,admitted:true,inputId:body.inputId,receipt:{outcome:'confirmed'}}});}
+      if(method!=='GET')return route.abort();
+      if(url.pathname==='/api/fleet/hosts')return route.fulfill({json:{hosts:[],complete:true,defaultHostId:hostId,scopeKey:'fixture'}});
+      if(url.pathname==='/api/fleet/inventory')return route.fulfill({json:{hosts:[],pages:[],scopeKey:'fixture'}});
+      if(url.pathname.endsWith('/details'))return route.fulfill({json:{session,messages:[],history:{complete:true}}});
+      if(url.pathname==='/api/adapters')return route.fulfill({json:{adapters:[{id:harness,active:true,capabilities:{}}]}});
+      return route.fulfill({json:{sessions:[session],total:1,applied:{},hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
+    });
+    await queuePage.goto(origin+'/#/session/'+encodeURIComponent(key));
+    const row=queuePage.locator('.composer-queue-item').filter({hasText:'Server waiting text'});
+    const local=queuePage.locator('.composer-queue-item').filter({hasText:'Local unsent text'});
+    await row.waitFor();await local.waitFor();
+    const edit='Редактировать сообщение очереди';
+    assert.equal(await row.getByRole('button',{name:edit}).count(),0,'server waiting item is not editable');
+    await row.getByRole('button',{name:'Подробнее о сообщении очереди'}).click();
+    assert.ok((await row.innerText()).includes('Server waiting text'));
+    assert.equal(await row.getByRole('button',{name:'Отменить сообщение очереди'}).count(),1,'existing cancellation is preserved');
+    const composer=queuePage.locator('form.composer textarea').first();
+    await composer.fill('Unrelated draft');
+    await local.getByRole('button',{name:edit}).click();
+    assert.equal(await composer.inputValue(),'Local unsent text');
+    await composer.fill('Edited local text');
+    await queuePage.getByRole('button',{name:'Сохранить сообщение очереди'}).click();
+    await queuePage.waitForFunction(()=>document.querySelector('form.composer textarea')?.value==='Unrelated draft');
+    await queuePage.waitForFunction(()=>JSON.parse(localStorage.getItem('agent-herder.outbox')||'[]').some(e=>e.inputId==='local-input'&&e.text==='Edited local text'&&e.status==='delivered'));
+    assert.equal(writes.length,1,'local unsent edit sends once through existing message API');
+    assert.equal(writes[0].inputId,'local-input');assert.equal(writes[0].message,'Edited local text');
+    assert.deepEqual(edits,[],'no server queue edit or read request');
+    console.log('queue edit fixture: waiting text preserved; local unsent edit sends edited text once');
+  } catch(error){console.error((await queuePage.locator('body').innerText()).slice(-1800));throw error;} finally {await queuePage.close();}
+  const settingsPage=await browser.newPage({viewport:{width:1363,height:820}});
+  settingsPage.on("pageerror", error=>console.error(error.message));
+  try {
+    const calls=[];
+    let record={state:'revoked',centerUrl:'https://center.fixture',purpose:'noticeplace.health-analysis',permissions:[],connectedAt:'2026-12-01T00:00:00Z',revokedAt:'2026-12-02T00:00:00Z'};
+    await settingsPage.route('**/*',async route=>{
+      const url=new URL(route.request().url()),method=route.request().method();
+      if(url.origin!==origin)return route.abort();
+      if(url.pathname==='/')return route.fulfill({contentType:'text/html',body:await fs.readFile(path.join(root,'index.html'))});
+      if(url.pathname.startsWith('/assets/'))return route.fulfill({path:path.join(root,url.pathname)});
+      if(url.pathname==='/api/settings')return route.fulfill({json:{ok:true,etag:'fixture',records:[],profiles:[],projects:[],secrets:[],environment:{present:false,values:{}},fleetNode:{hostId:'fixture',managedKeys:[],config:null},launchPolicy:{state:'missing'},audit:[]}});
+      if(url.pathname==='/api/settings/connections'){
+        calls.push([method,url.pathname]);
+        return route.fulfill({json:{ok:true,connection:record}});
+      }
+      if(url.pathname==='/api/settings/connections/revoke'){
+        calls.push([method,url.pathname]);
+        assert.equal(method,'POST');
+        record={...record,state:'revoked',revokedAt:'2026-12-03T00:00:00Z'};
+        return route.fulfill({json:{ok:true,connection:record}});
+      }
+      if(url.pathname==='/api/settings/audit')return route.fulfill({json:{records:[]}});
+      if(url.pathname==='/api/mcp-connection')return route.fulfill({status:503,json:{available:false,error:'mcp_oauth_managed_at_edge'}});
+      if(url.pathname.startsWith('/api/settings/'))return route.fulfill({status:503,json:{error:'fixture unavailable'}});
+      if(url.pathname==='/api/models')return route.fulfill({json:{models:[]}});
+      if(url.pathname==='/api/automation/project-launch'){
+        calls.push([method,url.pathname]);
+        return route.fulfill({status:503,json:{ok:false,error:'owner_capability_unavailable'}});
+      }
+      if(method!=='GET')return route.abort();
+      return route.fulfill({json:{sessions:[],total:0,applied:{},hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[],records:[]}});
+    });
+    await settingsPage.goto(origin+'/?page=settings');
+    const section=settingsPage.getByRole('region',{name:'Подключение к центру уведомлений'});
+    const button=section.getByRole('button',{name:/Проверить (сохранённую запись|отзыв)/});
+    await button.waitFor({timeout:8000});
+    await section.getByRole('textbox',{name:'Адрес центра уведомлений'}).fill('https://unsaved.fixture');
+    await button.click();
+    await settingsPage.waitForFunction(()=>[...document.querySelectorAll('button')].some(b=>/Проверить (сохранённую запись|отзыв)/.test(b.textContent)&&!b.disabled));
+    assert.deepEqual(calls,[['GET','/api/settings/connections'],['GET','/api/settings/connections']],'repeat checks only the saved record, never launch');
+    assert.equal(await section.getByRole('textbox',{name:'Адрес центра уведомлений'}).inputValue(),'https://unsaved.fixture','recheck does not overwrite unsaved draft');
+    assert.ok((await section.innerText()).includes('Разрешение ключа для запуска не проверено'));
+    record={...record,state:'connected',revokedAt:null};
+    await button.click();
+    await section.getByText(/В herder подключение записано как действующее/).waitFor();
+    await section.getByRole('button',{name:'Отозвать',exact:true}).click();
+    await section.getByRole('button',{name:'Точно отозвать',exact:true}).click();
+    await section.getByText(/В herder сохранена запись об отзыве/).waitFor();
+    assert.deepEqual(calls,[['GET','/api/settings/connections'],['GET','/api/settings/connections'],['GET','/api/settings/connections'],['POST','/api/settings/connections/revoke']], 'only explicit mocked local revoke writes; no launch probe');
+    assert.ok((await section.innerText()).includes('Разрешение ключа для запуска не проверено'));
+    console.log('Notice Place revocation fixture: GET-only saved-record check; actual key unknown; draft retained; one explicit local revoke');
+  } catch(error){console.error((await settingsPage.locator("body").innerText()).slice(0,1800));throw error;} finally {await settingsPage.close();}
+  // Recovery is still available, but the retired Herder compaction settings never request their old endpoint.
+  const recoveryPage=await browser.newPage({viewport:{width:1363,height:820}});
+  try {
+    const compactRequests=[];
+    await recoveryPage.route('**/*',async route=>{
+      const url=new URL(route.request().url());
+      if(url.origin!==origin)return route.abort();
+      if(url.pathname==='/')return route.fulfill({contentType:'text/html',body:await fs.readFile(path.join(root,'index.html'))});
+      if(url.pathname.startsWith('/assets/'))return route.fulfill({path:path.join(root,url.pathname)});
+      if(url.pathname==='/api/session-autocompact'){
+        compactRequests.push(route.request().method());
+        return route.fulfill({json:{available:false,supportedHarnesses:[],operations:[],settings:{enabled:false,harnesses:['zcode'],idleSeconds:45,maxAgeSeconds:300,minContextPercent:35,minHumanMessages:5,maxPerHour:6}}});
+      }
+      if(route.request().method()!=='GET')return route.abort();
+      return route.fulfill({json:{sessions:[],total:0,applied:{},hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
+    });
+    await recoveryPage.goto(origin+'/?page=autocontinue');
+    await recoveryPage.getByRole('heading',{name:'Восстановление сессий'}).waitFor();
+    await recoveryPage.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+    assert.equal(await recoveryPage.getByRole('tab',{name:'Автокомпакт'}).count(),0,'retired settings tab is absent');
+    assert.equal(await recoveryPage.locator('.compact-panel').count(),0,'retired controls never mount');
+    assert.deepEqual(compactRequests,[],'no request to retired settings endpoint');
+    console.log('recovery settings fixture: no retired auto-compact controls or HTTP calls');
+  } finally {await recoveryPage.close();}
   for (const width of [1440, 1180, 1024, 901, 900, 390, 314]) {
     const page = await browser.newPage({viewport:{width,height:820}});
     try {

@@ -83,7 +83,7 @@ fn register(owner: &BoundOwner, authority: &ScopedAuthority, count: usize) {
     let probe = Probe(owner.instance.clone());
     let callback = CloudCompletion {
         sender: DeliveryPeer { host_id:"claude-web".into(), harness:"claude".into(), native_session_id:"session_fixture".into() },
-        turn_id:"turn".into(),name:None,not_before_ms:None,
+        turn_id:"turn".into(),name:None,
     };
     assert!(is_claude_web(&callback.sender));
     for i in 0..count {

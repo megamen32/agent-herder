@@ -63,6 +63,24 @@ pub(crate) fn abandoned(dispatch: &Value, now_ms: u64) -> bool {
             .is_some_and(|seen| now_ms >= seen.saturating_add(STOP_PROOF_GRACE_MS))
 }
 
+pub(crate) fn release_predecessor_slot(previous: &Value, allow_retry: bool, now_ms: u64) -> bool {
+    !allow_retry && previous["slot"].is_array() && abandoned(previous, now_ms)
+}
+
+#[test]
+fn only_an_abandoned_predecessor_still_holding_a_slot_releases_it_on_final_failure() {
+    let deadline = 1 + STOP_PROOF_GRACE_MS;
+    for (held, retry, now, expected) in [
+        (true, false, deadline, true),
+        (true, false, deadline - 1, false),
+        (false, false, deadline, false),
+        (true, true, deadline, false),
+    ] {
+        let previous = json!({"dispatched": true, "expiry_seen_at": 1, "slot": held.then_some(["host", "sol"])});
+        assert_eq!(release_predecessor_slot(&previous, retry, now), expected, "{previous} {retry} {now}");
+    }
+}
+
 pub(crate) fn idle_delivery_pending(dispatch: &Value) -> bool {
     // Older runs marked the probe without recording its deterministic request key.
     dispatch["idle_probe"] == true

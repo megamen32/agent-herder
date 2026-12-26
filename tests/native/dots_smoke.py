@@ -92,7 +92,8 @@ def run(bins, output):
             exact(reads[-2:], [{"before": None, "limit": 20}, {"before": room + "~m0021", "limit": 20}], "exact older GET despite null cursor fields")
             count = sum(r["before"] is not None for r in reads)
             exact(texts(rpc.call("getSessionMessages", {"id": session, "limit": 5})), before[-5:], "a sufficient first page is trimmed")
-            exact(sum(r["before"] is not None for r in fixture.call("snapshot")["dots"]["historyReads"]), count, "no extra older GET for a sufficient first page")
+            exact(texts(rpc.call("getSessionMessages", {"id": session, "limit": 30})), before, "a repeated read shows the same room")
+            exact(sum(r["before"] is not None for r in fixture.call("snapshot")["dots"]["historyReads"]), count, "no older GET for a sufficient first page or for what an earlier read has loaded")
             exact(rpc.call("getSession", {"id": session})["title"], "Dot", "room title")
             record["phase"] = "list the Dot"
             listed = rpc.call("listSessions", {"options": {"limit": 20}})

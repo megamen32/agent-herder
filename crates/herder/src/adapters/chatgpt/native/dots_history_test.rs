@@ -127,3 +127,25 @@ async fn explicit_foreign_identity_cannot_use_legacy_projection() {
         assert_eq!(fake.calls.lock().unwrap().len(),1);
     }
 }
+
+/// Live 26.12 (pro100): every read of the room asked for up to ten pages again and held the runner for up to 45 s.
+#[tokio::test]
+async fn a_second_read_of_the_room_asks_only_for_the_newest_page() {
+    let scope="9".repeat(64);
+    let response=[page(21..=40),page(1..=20),page(23..=42),page(50..=59),page(38..=49)].map(|page|envelope(&scope,document(),page)).to_vec();
+    let fake=Arc::new(Fake{scope,response,calls:Mutex::new(vec![])});
+    let mut reader=fixture_reader(fake.clone(),"dots-history-memory").await;
+    let mut read=async || {
+        let snapshot=reader.dot_history_snapshot(&dots::session_id(TBO).unwrap(),30).await.unwrap();
+        snapshot.messages.into_iter().map(|row|row.id).collect::<Vec<_>>()
+    };
+    assert_eq!(read().await,(11..=40).map(id).collect::<Vec<_>>());
+    assert_eq!(fake.calls.lock().unwrap().len(),2);
+    assert_eq!(read().await,(13..=42).map(id).collect::<Vec<_>>());
+    assert_eq!(fake.calls.lock().unwrap().len(),3,"what was loaded before is not asked for again");
+    // Nothing in common with what is remembered: messages in between may be missing, so older pages are asked for
+    // until one reaches it.
+    assert_eq!(read().await,(30..=59).map(id).collect::<Vec<_>>());
+    assert_eq!(fake.calls.lock().unwrap()[4]["before"],id(50));
+    assert_eq!(fake.calls.lock().unwrap().len(),5);
+}

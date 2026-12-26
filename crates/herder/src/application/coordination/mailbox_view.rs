@@ -146,6 +146,17 @@ pub fn read_view(channel: &Channel, ask: Ask<'_>, now_ms: i64) -> Value {
     view
 }
 
+/// Preview does not join, bind a session, renew a role or advance the holder's cursor.
+pub fn role_preview(channel: &Channel, role: &str, limit: usize, now_ms: i64) -> Value {
+    let Some(holder) = super::channel::address::holder_of(channel, role) else {
+        return json!({"posts":[],"warning":"No role holder"});
+    };
+    let posts: Vec<_> = unread_for(channel, &holder, now_ms).into_iter()
+        .filter(|p| p.tag == Some(Tag::Important) && calls_for(channel, p, &holder))
+        .take(limit).map(letter_json).collect();
+    json!({"posts":posts})
+}
+
 /// Instructions and members are long: a reader gets them once, or on request.
 pub fn needs_introduction(channel: &Channel, me: Option<&str>, help: bool) -> bool {
     help || !me.is_some_and(|me| channel.read.contains_key(me))

@@ -108,10 +108,10 @@ struct ObservedOwner {
 
 /// Thin I/O boundary: collect receipts, registration, index and backoff
 /// observations. The entire queue/cycle/eligibility decision is below.
-fn observe_scan(bindings: &[std::sync::Arc<BoundOwner>], at: u64, kind: ScanKind<'_>, queued: &HashSet<RegistrationKey>) -> Vec<ObservedOwner> {
+fn observe_scan(bindings: &[std::sync::Arc<BoundOwner>], kind: ScanKind<'_>, queued: &HashSet<RegistrationKey>) -> Vec<ObservedOwner> {
     bindings.iter().enumerate().filter(|(_,b)| b.adapter_available)
         .filter_map(|(index,b)| {
-            let children=tracked_children_at(b,at).ok()?;
+            let children=tracked_children(b).ok()?;
             let evidence=evidence::Evidence::load(b,&children).unwrap_or_default();
             let keyed:Vec<_>=children.into_iter().map(|child| {
                 let key=registration_key(&b.policy.db,&b.policy.generation,&b.policy.principal.0,&child);
@@ -147,7 +147,7 @@ fn plan_scan(bindings:&[std::sync::Arc<BoundOwner>],state:&mut ScanState,kind:Sc
     if stopping::requested() { return ScanPlan::default(); }
     let at=now();
     let queued=state.pending.iter().cloned().collect();
-    let observed=observe_scan(bindings,at,kind,&queued);
+    let observed=observe_scan(bindings,kind,&queued);
     if stopping::requested() { return ScanPlan::default(); }
     plan_observed(observed,state,kind,at)
 }
@@ -172,7 +172,7 @@ fn plan_shared_with(
 
 pub(super) fn plan_scan_shared(bindings:&[std::sync::Arc<BoundOwner>],state:&std::sync::Mutex<ScanState>,kind:ScanKind<'_>)->ScanPlan {
     let at=now();
-    plan_shared_with(state,kind,at,|queued|observe_scan(bindings,at,kind,queued),stopping::requested)
+    plan_shared_with(state,kind,at,|queued|observe_scan(bindings,kind,queued),stopping::requested)
 }
 
 /// Pure scan transition: only observed values, queue state and an explicit

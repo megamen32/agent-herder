@@ -13,17 +13,16 @@ import remarkGfm from "remark-gfm";
 import { SESSION_LIST_REFRESH_MS, sessionListRefreshDelay, sessionKey, sessionTurnLinkFromHash, selectionAfterSessionRefresh, type SessionListEntry, type SessionListSession, type SessionListSettings, type SessionListSort } from "./session-list.js";
 import { CodexQuotaSettings } from "./codex-quota-settings.js";
 import { QuotaPanel, StatisticsView } from "./quota-panel.js";
-import { QuotaRecoveryControls } from "./quota-recovery-controls.js";
-import { AutoCompactSettingsPanel } from "./auto-compact-settings.js";
+import { QuotaRecoveryControls, QuotaStopLine } from "./quota-recovery-controls.js";
 import { ScheduledTasksPanel } from "./scheduled-tasks.js";
 import { LaunchPolicySettings } from "./launch-policy-settings.js";
 import { FallbackModelsSettings } from "./fallback-models-controls.js";
 import { SettingsScreen } from "./settings/settings-screen.js";
-import { SessionMetadata, AppErrorBoundary, hasModelSource, detailsHostId, nextListSettings } from "./session-metadata.js"; import { NamedSessionStopStatus } from "./state-separation-rows.js";
+import { SessionMetadata, AppErrorBoundary, hasModelSource, detailsHostId, nextListSettings } from "./session-metadata.js"; import { NamedSessionStopStatus, AutopilotChoiceStatus } from "./state-separation-rows.js";
 import { ServiceTierControl, ServiceTierPanel, useServiceTierControl } from "./service-tier-control.js";
 import { AutopilotGoalPanel, UnfinishedGoalLink, parseComposerGoal, supportsComposerGoal, composerGoalDecision, prefillComposerGoal } from "./autopilot-goal-panel.js";
 import { NativePermissionStrip, decodeReadonlyPermissionMode, ReadonlyPermissionModeFacts } from "./native-permission.js";
-import { ComposerQueue, canEditQueuedEntry, continuationEntries, deliveryHost, draftKey, hostOutbox, UnaddressedQueue, useHostDraft, pinnedHost, attachmentControls, attachmentsBlocked, attachmentUnavailable, attachmentBudgetLabel, sameAttachmentOwner, uploadComposerAttachments, type AttachmentControls, type DetailPin } from "./composer-queue.js";
+import { ComposerQueue, canEditQueuedEntry, continuationEntries, deliveryHost, draftKey, hostOutbox, UnaddressedQueue, useHostDraft, pinnedHost, attachmentControls, attachmentsBlocked, attachmentUnavailable, attachmentBudgetLabel, sameAttachmentOwner, uploadComposerAttachments, photoReductionLabel, useAttachmentEpoch, type AttachmentControls, type DetailPin } from "./composer-queue.js";
 import {useHistoryUpdates,useHistoryScroll} from "./use-history-scroll.js";
 import { emptyInspectorText, pausesDetailPolling, sessionDetailsErrorText } from "./session-error-text.js";
 import { HarnessAutomationSettings, withAutopilotHarness } from "./harness-automation-settings.js";
@@ -138,8 +137,6 @@ function MinimaxExecPolicyPanel({ session }: { session: { hostId?: string; harne
     {error && <small className="permission-mode-error">{error}</small>}
   </section>;
 }
-type WebAutopilotChoice = { choiceId: string; label: string };
-type WebAutopilotChoiceCard = { requestId: string; sessionId: string; harness: string; cwd: string; status: "pending"; createdAt: string; choices: WebAutopilotChoice[] };
 type AutopilotHarness = "codex" | "opencode" | "claude" | "hermes" | "zcode" | "chatgpt" | "zai";
 type WebAutopilotPolicy = {
   schemaVersion: 1;
@@ -555,10 +552,7 @@ function AutomationSettings({ section, state, draft, saving, error, saved, conti
   onRuntimeSave: () => void;
   onOpenSessionControl: () => void;
 }) {
-  const [recoveryTab, setRecoveryTab] = React.useState<"recovery" | "compact">("recovery");
   if (section === "autocontinue") return <section className="global-autopilot-card" aria-label="Общие настройки автопродолжения">
-    <div className="settings-tabs" role="tablist" aria-label="Разделы автопродолжения"><button type="button" id="recovery-tab" role="tab" aria-selected={recoveryTab === "recovery"} aria-controls="recovery-panel" onClick={() => setRecoveryTab("recovery")}>Восстановление</button><button type="button" id="compact-tab" role="tab" aria-selected={recoveryTab === "compact"} aria-controls="compact-panel" onClick={() => setRecoveryTab("compact")}>Автокомпакт</button></div>
-    <div className="settings-tab-panel" id="recovery-panel" role="tabpanel" aria-labelledby="recovery-tab" hidden={recoveryTab !== "recovery"}>
     <div className="global-autopilot-head">
       <div><span className="eyebrow">АВТОПРОДОЛЖЕНИЕ</span><h3>Восстановление сессий</h3><p>Восстанавливает ту же сессию после подтверждённой ошибки, обрыва связи или зависания. Незавершённые задачи оценивает и продолжает автопилот.</p></div>
       {runtimeDraft && <button className={`switch-control large ${runtimeDraft.enabled ? "enabled" : ""}`} role="switch" aria-checked={runtimeDraft.enabled} aria-label="Общее автопродолжение" disabled={runtimeSaving} onClick={onGlobalContinuationToggle}><span /></button>}
@@ -570,8 +564,7 @@ function AutomationSettings({ section, state, draft, saving, error, saved, conti
     <fieldset className="settings-group"><legend>Где разрешено восстановление</legend><HarnessAutomationSettings mode="autocontinue" available={AUTOCONTINUE_HARNESSES} enabled={new Set(Object.values(continuation).filter((setting) => setting?.enabled).map((setting) => setting!.harness))} loaded={new Set(Object.keys(continuation))} failed={continuationFailed} saving={continuationSaving} onToggle={(harness) => onContinuationToggle(harness as AutocontinueHarness)} /><p className="settings-help">Сначала действует настройка конкретной сессии. Если её нет — настройка агента, затем общая. Автопродолжение восстанавливает аварийно прерванную работу. Если автопилот выключен, восстановление после сбоя всё равно работает, но обычные незавершённые задачи не запускаются.</p>{continuationError && <small className="autopilot-error">{continuationError}</small>}</fieldset>
     <QuotaRecoveryControls />
 
-    {runtimeDraft && <><fieldset className="settings-group"><legend>Восстановление после сбоя</legend><label className="runtime-toggle-setting timeout-setting"><span><strong>После ошибки выполнения</strong><small>BezHarness повторно запускает работу только в той же сессии после подтверждённой ошибки агента.</small></span><input type="checkbox" checked={runtimeDraft.recoverOnFailure ?? true} onChange={(event) => onRuntimeChange({ ...runtimeDraft, recoverOnFailure: event.target.checked })} /></label><label className="runtime-toggle-setting timeout-setting"><span><strong>После разрыва соединения</strong><small>BezHarness восстанавливает ту же сессию, если связь с её процессом аварийно оборвалась.</small></span><input type="checkbox" checked={runtimeDraft.recoverOnDisconnect ?? true} onChange={(event) => onRuntimeChange({ ...runtimeDraft, recoverOnDisconnect: event.target.checked })} /></label><div className="context-options runtime-settings-grid"><label><span><strong>Не позже чем через, минут</strong><small>Отсчёт идёт от последней работы сессии. Более старые сессии herder сам не поднимает.</small></span><input type="number" min="1" max="2880" value={runtimeDraft.recoverWithinMinutes ?? 60} onChange={(event) => onRuntimeChange({ ...runtimeDraft, recoverWithinMinutes: Math.min(2880, Math.max(1, Number(event.target.value) || 60)) })} /></label></div><p className="settings-help">Завершённые и работающие сессии, ожидание ответа или разрешения человека и сессии, явно остановленные человеком, исключены. Незавершённые задачи разбирает автопилот.</p></fieldset><fieldset className="settings-group"><legend>Контроль зависания</legend><label className="runtime-toggle-setting timeout-setting"><span><strong>Восстанавливать зависшую работу по таймауту</strong><small>Дополнительная проверка включается отдельно и продолжает ту же сессию только после заданного времени без прогресса.</small></span><input type="checkbox" checked={runtimeDraft.watchdogEnabled ?? false} onChange={(event) => onRuntimeChange({ ...runtimeDraft, watchdogEnabled: event.target.checked })} /></label><div className="context-options runtime-settings-grid"><label><span><strong>Интервал проверки, секунд</strong></span><input type="number" min="5" max="300" disabled={!(runtimeDraft.watchdogEnabled ?? false)} value={runtimeDraft.watchdogIntervalSeconds ?? 10} onChange={(event) => onRuntimeChange({ ...runtimeDraft, watchdogIntervalSeconds: Math.min(300, Math.max(5, Number(event.target.value) || 10)) })} /></label><label><span><strong>Без прогресса, минут</strong></span><input type="number" min="1" max="120" disabled={!(runtimeDraft.watchdogEnabled ?? false)} value={runtimeDraft.stalledTurnMinutes ?? 2} onChange={(event) => onRuntimeChange({ ...runtimeDraft, stalledTurnMinutes: Math.min(120, Math.max(1, Number(event.target.value) || 2)) })} /></label></div></fieldset><div className="settings-save-row settings-footer"><span>{runtimeError ? <small className="autopilot-error">{runtimeError}</small> : runtimeSaved ? <small className="settings-saved">Настройки автопродолжения сохранены</small> : runtimeState && JSON.stringify(runtimeDraft) !== JSON.stringify(runtimeState) ? <small>Изменения ещё не применены. Закрытие оставит их в форме до сохранения или перезагрузки страницы.</small> : <small>Текущие настройки загружены. Здесь сохраняются восстановление, проверки зависания и закрепление; сжатие сохраняется отдельно.</small>}</span><button className="primary-button" disabled={runtimeSaving || !runtimeDraft.judgeModel.trim()} onClick={onRuntimeSave}>{runtimeSaving ? "Сохраняю…" : "Сохранить автопродолжение"}</button></div></>}
-    </div><div className="compact-tab-panel" id="compact-panel" role="tabpanel" aria-labelledby="compact-tab" hidden={recoveryTab !== "compact"}><AutoCompactSettingsPanel /></div>
+    {runtimeDraft && <><fieldset className="settings-group"><legend>Восстановление после сбоя</legend><label className="runtime-toggle-setting timeout-setting"><span><strong>После ошибки выполнения</strong><small>BezHarness повторно запускает работу только в той же сессии после подтверждённой ошибки агента.</small></span><input type="checkbox" checked={runtimeDraft.recoverOnFailure ?? true} onChange={(event) => onRuntimeChange({ ...runtimeDraft, recoverOnFailure: event.target.checked })} /></label><label className="runtime-toggle-setting timeout-setting"><span><strong>После разрыва соединения</strong><small>BezHarness восстанавливает ту же сессию, если связь с её процессом аварийно оборвалась.</small></span><input type="checkbox" checked={runtimeDraft.recoverOnDisconnect ?? true} onChange={(event) => onRuntimeChange({ ...runtimeDraft, recoverOnDisconnect: event.target.checked })} /></label><div className="context-options runtime-settings-grid"><label><span><strong>Не позже чем через, минут</strong><small>Отсчёт идёт от последней работы сессии. Более старые сессии herder сам не поднимает.</small></span><input type="number" min="1" max="2880" value={runtimeDraft.recoverWithinMinutes ?? 60} onChange={(event) => onRuntimeChange({ ...runtimeDraft, recoverWithinMinutes: Math.min(2880, Math.max(1, Number(event.target.value) || 60)) })} /></label></div><p className="settings-help">Завершённые и работающие сессии, ожидание ответа или разрешения человека и сессии, явно остановленные человеком, исключены. Незавершённые задачи разбирает автопилот.</p></fieldset><fieldset className="settings-group"><legend>Контроль зависания</legend><label className="runtime-toggle-setting timeout-setting"><span><strong>Восстанавливать зависшую работу по таймауту</strong><small>Дополнительная проверка включается отдельно и продолжает ту же сессию только после заданного времени без прогресса.</small></span><input type="checkbox" checked={runtimeDraft.watchdogEnabled ?? false} onChange={(event) => onRuntimeChange({ ...runtimeDraft, watchdogEnabled: event.target.checked })} /></label><div className="context-options runtime-settings-grid"><label><span><strong>Интервал проверки, секунд</strong></span><input type="number" min="5" max="300" disabled={!(runtimeDraft.watchdogEnabled ?? false)} value={runtimeDraft.watchdogIntervalSeconds ?? 10} onChange={(event) => onRuntimeChange({ ...runtimeDraft, watchdogIntervalSeconds: Math.min(300, Math.max(5, Number(event.target.value) || 10)) })} /></label><label><span><strong>Без прогресса, минут</strong></span><input type="number" min="1" max="120" disabled={!(runtimeDraft.watchdogEnabled ?? false)} value={runtimeDraft.stalledTurnMinutes ?? 2} onChange={(event) => onRuntimeChange({ ...runtimeDraft, stalledTurnMinutes: Math.min(120, Math.max(1, Number(event.target.value) || 2)) })} /></label></div></fieldset><div className="settings-save-row settings-footer"><span>{runtimeError ? <small className="autopilot-error">{runtimeError}</small> : runtimeSaved ? <small className="settings-saved">Настройки автопродолжения сохранены</small> : runtimeState && JSON.stringify(runtimeDraft) !== JSON.stringify(runtimeState) ? <small>Изменения ещё не применены. Закрытие оставит их в форме до сохранения или перезагрузки страницы.</small> : <small>Текущие настройки загружены. Здесь сохраняются восстановление, проверки зависания и закрепление.</small>}</span><button className="primary-button" disabled={runtimeSaving || !runtimeDraft.judgeModel.trim()} onClick={onRuntimeSave}>{runtimeSaving ? "Сохраняю…" : "Сохранить автопродолжение"}</button></div></>}
   </section>;
 
   if (!draft) return <section className="global-autopilot-card"><span className="settings-loading">Загрузка настроек автопилота…</span></section>;
@@ -612,7 +605,7 @@ function EmptyChatActions({ onCreate, onShowAll, filtered }: { onCreate: () => v
   return <div className="empty-chat-actions"><button type="button" className="quiet-button" onClick={onCreate}>Новый чат</button>{filtered && <button type="button" className="quiet-button" onClick={onShowAll}>Показать все чаты</button>}</div>;
 }
 
-function SessionList({ scope,onScope,onClearFilters,onCreate,error,pending,entries, activityRows, pins, pinScope, onPin, pinError, activeKey, activeHost, loading, refreshing, settings, settingsOpen, searchOpen, searchQuery, options, choicesBySession, choosingRequestId, choiceError, collapsedChildren, onSearchChange, onSettingsChange, onSettingsToggle, onToggleChildren, onSelect, onChoose, onAdvancedSearch, cacheSettings, onCacheSettings, onCacheClear, directoryStatus, onLoadMore, loadedCount, total, onLoadMoreSessions, quickCounts, quickStatus, onQuickStatusChange, isSessionOnAutopilot, }: {
+function SessionList({ scope,onScope,onClearFilters,onCreate,error,pending,entries, activityRows, pins, pinScope, onPin, pinError, activeKey, activeHost, loading, refreshing, settings, settingsOpen, searchOpen, searchQuery, options, collapsedChildren, onSearchChange, onSettingsChange, onSettingsToggle, onToggleChildren, onSelect, onAdvancedSearch, cacheSettings, onCacheSettings, onCacheClear, directoryStatus, onLoadMore, loadedCount, total, onLoadMoreSessions, quickCounts, quickStatus, onQuickStatusChange, isSessionOnAutopilot, }: {
   entries: SessionListEntry[]; activityRows: readonly ActiveActivityRow[];
   pins:readonly string[]; pinScope:string; onPin:(key:string)=>void; pinError:string;
   activeKey?: string;
@@ -625,16 +618,12 @@ function SessionList({ scope,onScope,onClearFilters,onCreate,error,pending,entri
   searchQuery: string;
   options: { cwds: string[]; projects: string[]; harnesses: string[]; hosts: {hostId:string;label:string}[] };
   cacheSettings:ViewCacheSettings; onCacheSettings:(s:ViewCacheSettings)=>void; onCacheClear:()=>void; directoryStatus:string; onLoadMore?:()=>void;
-  choicesBySession: ReadonlyMap<string, WebAutopilotChoiceCard>;
-  choosingRequestId?: string;
-  choiceError?: { requestId: string; message: string };
   collapsedChildren: ReadonlySet<string>;
   onSearchChange: (query: string) => void;
   onSettingsChange: (patch: Partial<SessionListSettings>) => void;
   onSettingsToggle: () => void;
   onToggleChildren: (key: string) => void;
   onSelect: (key: string, row: SessionListSession) => void;
-  onChoose: (requestId: string, choiceId: string) => void;
   scope:string; onScope:(value:string)=>void; onClearFilters:()=>void; onCreate:()=>void; error:string; pending:boolean;
   onAdvancedSearch: (query: string) => void;
   /** How many sessions the local server window holds. */
@@ -678,23 +667,18 @@ function SessionList({ scope,onScope,onClearFilters,onCreate,error,pending,entri
     <div className="session-list" role="list" aria-label="Сессии">
       {entries.slice(0,windowSize).map(({ session, depth, hasChildren }) => {
         const key = keyOf(session);
-        const decision = choicesBySession.get(key);
         const title = cleanSessionTitle(session.title) || session.title || session.id;
-        const awaitingPermission = decision === undefined && session.needsPermission === true;
-        const label = decision ? "Ожидает выбора" : awaitingPermission ? "Ждёт вашего решения" : statusLabel(session.status);
-        const statusClassValue = decision || awaitingPermission ? "waiting" : statusClass(session.status);
+        const awaitingPermission = session.needsPermission === true;
+        const label = awaitingPermission ? "Ждёт вашего решения" : statusLabel(session.status);
+        const statusClassValue = awaitingPermission ? "waiting" : statusClass(session.status);
         return <div className="session-row-wrap" role="listitem" style={{ "--depth": depth } as React.CSSProperties} key={draftKey(key, session.hostId)}>
           {hasChildren ? <button className="session-fold" aria-label={`Дочерние сессии: ${title}`} onClick={() => onToggleChildren(key)}>{collapsedChildren.has(key) ? "›" : "⌄"}</button> : <span className="session-fold-placeholder" />}
           <div className="session-card">
             <SessionSidebarRow activityRows={activityRows} activityNowMs={Date.now()} session={session} title={title} selected={key === activeKey && session.hostId === activeHost} pinned={pins.includes(sessionPinKey(session) ?? '')}
-              canPin={!!pinScope && !!sessionPinKey(session)} canMoveToProject={session.harness === "chatgpt" || session.harness === "zai"} onMoveToProject={() => { /* move-to-project: выбор проекта + ChatGPT API — готовится */ }} statusClass={statusClassValue} statusOverride={decision || awaitingPermission ? label : undefined}
+              canPin={!!pinScope && !!sessionPinKey(session)} canMoveToProject={session.harness === "chatgpt" || session.harness === "zai"} onMoveToProject={() => { /* move-to-project: выбор проекта + ChatGPT API — готовится */ }} statusClass={statusClassValue} statusOverride={awaitingPermission ? label : undefined}
               autopilotOn={isSessionOnAutopilot ? isSessionOnAutopilot(session.harness, session.id) : false}
               onSelect={() => onSelect(key, session)} onPin={() => {const pin = sessionPinKey(session); if (pin) onPin(pin);}} />
-            {decision && <div className="choice-card" aria-label={`Варианты автопилота для ${title}`}>
-              <strong>Что делать дальше?</strong>
-              {decision.choices.map((choice) => <button className="choice-button" aria-label={`Выбрать: ${choice.label}`} disabled={choosingRequestId === decision.requestId} key={choice.choiceId} onClick={() => onChoose(decision.requestId, choice.choiceId)}>{choice.label}</button>)}
-              {choiceError?.requestId === decision.requestId && <small className="choice-error">{choiceError.message}</small>}
-            </div>}
+
           </div>
         </div>;
       })}
@@ -839,9 +823,6 @@ function App() {
   const [showSessionSearch, setShowSessionSearch] = React.useState(false);
   const [sessionSearch, setSessionSearch] = React.useState(() => readSessionSearchPreferences(window.localStorage).query);
   React.useEffect(() => { writeSessionSearchPreferences(window.localStorage, { query: sessionSearch }); }, [sessionSearch]);
-  const [autopilotChoices, setAutopilotChoices] = React.useState<WebAutopilotChoiceCard[]>([]);
-  const [choosingRequestId, setChoosingRequestId] = React.useState<string>();
-  const [choiceError, setChoiceError] = React.useState<{ requestId: string; message: string }>();
   const [autopilotSession, setAutopilotSession] = React.useState<WebAutopilotSession>();
   const [autopilotSessionSaving, setAutopilotSessionSaving] = React.useState(false);
   const [autopilotSessionError, setAutopilotSessionError] = React.useState<string>();
@@ -886,10 +867,9 @@ function App() {
   const [composer, setComposer] = useHostDraft(activeKey, draftHost, "");
   const [goalCommandIssue, setGoalCommandIssue] = React.useState<string>();
 
-  const [composerImages, setComposerImages] = useHostDraft<UploadedImage[]>(activeKey, draftHost, []);
-  const [queueEdit,setQueueEdit]=useHostDraft<{inputId:string;sessionKey:string;expectedText:string;draft:string;images:UploadedImage[];unknown?:boolean} | undefined>(activeKey, draftHost, undefined);
+  const [composerImages, setComposerImages] = useHostDraft<(UploadedImage & {reducedPhotoBytes?:number})[]>(activeKey, draftHost, []);
+  const [queueEdit,setQueueEdit]=useHostDraft<{inputId:string;sessionKey:string;draft:string;images:UploadedImage[]} | undefined>(activeKey, draftHost, undefined);
   const [queueEditError,setQueueEditError]=React.useState('');
-  const [queueEditSaving,setQueueEditSaving]=React.useState(false);
   const [deliveryMenuOpen, setDeliveryMenuOpen] = React.useState(false);
   const [imageUploading, setImageUploading] = React.useState(false);
   const [imageError, setImageError] = React.useState<string>();
@@ -1069,12 +1049,6 @@ function App() {
     const refresh=setInterval(()=>{if(!document.hidden && (chatPageRef.current?.page.sessions.length??0)<=SESSION_LIST_WINDOW)void loadSessions();},SESSION_LIST_REFRESH_MS);
     return ()=>{clearTimeout(timer);clearInterval(refresh);};
   },[query,loadSessions]);
-  React.useEffect(()=>{
-    let disposed=false;
-    const read=()=>api<{choices:WebAutopilotChoiceCard[]}>("/api/autopilot/choices?status=pending").then(r=>{if(!disposed)setAutopilotChoices(r.choices);}).catch(()=>{});
-    void read();const timer=setInterval(read,SESSION_LIST_REFRESH_MS);
-    return ()=>{disposed=true;clearInterval(timer);};
-  },[]);
   const loadMoreSessions=()=>loadSessions(true);
   const loadJobs = React.useCallback(async () => {
     setJobsLoading(true);
@@ -1476,14 +1450,6 @@ function App() {
   }, [activeSession?.harness, activeSession?.id]);
   const currentPage=chatPageRef.current?.key===query?chatPage:undefined;
   const listOptions=chatPage?.options??{hosts:[],cwds:[],projects:[],harnesses:[]};
-  const choicesBySession = React.useMemo(() => {
-    const result = new Map<string, WebAutopilotChoiceCard>();
-    for (const choice of autopilotChoices) {
-      const key = `${choice.harness}:${choice.sessionId}`;
-      if (!result.has(key)) result.set(key, choice);
-    }
-    return result;
-  }, [autopilotChoices]);
   const effectiveListSettings=currentPage?.applied??chatFilters(params,listOptions);
   const visibleSessionEntries=React.useMemo(()=>{
     const rows=currentPage?.sessions??[];
@@ -1504,20 +1470,6 @@ function App() {
     if (!currentPage || activeKey && (activeKey === deepLinkKey || visibleSessionEntries.some(({ session }) => keyOf(session) === activeKey))) return;
     const first=visibleSessionEntries.find(e=>!e.session.remote);selectSession(first ? keyOf(first.session) : undefined, first?.session.hostId);
   }, [activeKey, visibleSessionEntries, deepLinkKey, selectSession]);
-  const chooseAutopilot = async (requestId: string, choiceId: string) => {
-    if (choosingRequestId) return;
-    setChoosingRequestId(requestId);
-    setChoiceError(undefined);
-    try {
-      await api("/api/autopilot/choices/select", { method: "POST", body: JSON.stringify({ request_id: requestId, choice_id: choiceId }) });
-      setAutopilotChoices((current) => current.filter((choice) => choice.requestId !== requestId));
-      await loadSessions();
-    } catch (error) {
-      setChoiceError({ requestId, message: (error as Error).message });
-    } finally {
-      setChoosingRequestId(undefined);
-    }
-  };
   const toggleAutopilotSession = async () => {
     if (!activeSession || !autopilotSession || autopilotSessionSaving) return;
     setAutopilotSessionSaving(true);
@@ -1989,14 +1941,14 @@ function App() {
   const nativeCapabilities = harnessAdapters.find(adapter => adapter.id === activeSession?.harness)?.capabilities;
   const supportsSteer = activeSession?.harness === "codex" || nativeCapabilities?.steer === true;
   const attachmentTarget = {hostId:activeSession?.hostId,harness:activeSession?.harness,sessionId:activeSession?.id};
-  const attachmentControlRef = React.useRef<AttachmentControls>({imageInput:false,fileInput:false});
+  const attachmentControlRef = React.useRef<AttachmentControls>({imageInput:false,fileInput:false}), attachmentEpoch = useAttachmentEpoch(activeKey,draftHost);
   const {imageInput:supportsImages,fileInput:supportsFiles} = attachmentControlRef.current = attachmentControls(details?.attachmentDelivery, attachmentTarget, Boolean(!readOnlySession && details?.session && details.session.hostId === attachmentTarget.hostId && keyOf(details.session) === activeKey));
   const uploadImages = async (files: FileList | null, kind: "image" | "file" = "image") => {
     if (!files?.length || !activeKey || imageUploading || attachmentsBlocked(attachmentControlRef.current, attachmentTarget, [{kind}])) return;
-    const targetKey = activeKey, { harness, id } = splitKey(targetKey), selected = attachmentControlRef.current;
+    const targetKey = activeKey, { harness, id } = splitKey(targetKey), selected = attachmentControlRef.current, epoch = attachmentEpoch.current;
     setImageUploading(true); setImageError(undefined);
-    try { await uploadComposerAttachments(files, selected, composerImages, (file, dataBase64) => { if(!sameAttachmentOwner(selected,attachmentControlRef.current) || attachmentsBlocked(attachmentControlRef.current,attachmentTarget,[{kind}])) throw new Error(attachmentUnavailable); return api<UploadedImage>(kind === "image" ? "/api/session-images" : "/api/session-files", { method: "POST", body: JSON.stringify({ harness, sessionId: id, hostId:selected.target?.hostId, instanceRef:selected.instanceRef, sessionRef:selected.sessionRef, fileName: file.name, mimeType: file.type || "application/octet-stream", dataBase64 }) }); }, image => setComposerImages(current => current.some(item => item.id === image.id) ? current : [...current, image])); }
-    catch (error) { if (activeKeyRef.current === targetKey) setImageError((error as Error).message); }
+    try { await uploadComposerAttachments(files, selected, composerImages, (file, dataBase64) => { if(!sameAttachmentOwner(selected,attachmentControlRef.current) || attachmentsBlocked(attachmentControlRef.current,attachmentTarget,[{kind}])) throw new Error(attachmentUnavailable); return api<UploadedImage>(kind === "image" ? "/api/session-images" : "/api/session-files", { method: "POST", body: JSON.stringify({ harness, sessionId: id, hostId:selected.target?.hostId, instanceRef:selected.instanceRef, sessionRef:selected.sessionRef, fileName: file.name, mimeType: file.type || "application/octet-stream", dataBase64 }) }); }, (image, prepared) => setComposerImages(current => current.some(item => item.id === image.id) ? current : [...current, {...image,reducedPhotoBytes:prepared.reducedBytes}]), {kind,current:()=>attachmentEpoch.current===epoch?attachmentControlRef.current:undefined}); }
+    catch (error) { if (activeKeyRef.current === targetKey && attachmentEpoch.current === epoch) setImageError((error as Error).message); }
     finally { setImageUploading(false); if (imageInputRef.current) imageInputRef.current.value = ""; if (fileInputRef.current) fileInputRef.current.value = ""; }
   };
   // пока режим не выбран вручную — steer там, где харнесс его понимает (codex), иначе очередь
@@ -2112,53 +2064,25 @@ function App() {
   };
   const dismissOutboxEntry = (inputId: string) => setOutbox((current) => removeOutboxEntry(current, inputId));
   const cancelQueueEdit=()=>{
-    if(!queueEdit||queueEditSaving)return;
+    if(!queueEdit)return;
     setComposer(queueEdit.draft);setComposerImages(queueEdit.images);setQueueEdit(undefined);setQueueEditError('');
   };
-  const editOutboxEntry=async(inputId:string)=>{
+  const editOutboxEntry=(inputId:string)=>{
     const entry=outboxRef.current.find(item=>item.inputId===inputId);
-    if(!entry||!canEditQueuedEntry(entry)||queueEditSaving)return;
+    if(!entry||!canEditQueuedEntry(entry)||activeKeyRef.current!==entry.sessionKey||!draftHost||entry.hostId!==draftHost)return;
     setQueueEditError('');
-    let text=entry.text;
-    if(entry.jobId){
-      try{const {harness,id}=splitKey(entry.sessionKey);const value=await api<{inputId:string;message:string;editable:boolean}>(`/api/sessions/${encodeURIComponent(harness)}/${encodeURIComponent(id)}/message-queue/${encodeURIComponent(inputId)}`);
-        if(!value.editable||value.inputId!==inputId)throw Error('Сообщение уже передаётся агенту — изменить его нельзя');text=value.message;
-      }catch(error){setQueueEditError(error instanceof Error?error.message:'Не удалось прочитать очередь');return;}
-    }
-    if(activeKeyRef.current!==entry.sessionKey)return;
     const prior=queueEdit;
-    setQueueEdit({inputId,sessionKey:entry.sessionKey,expectedText:text,draft:prior?.draft??composer,images:prior?.images??composerImages});
-    setComposer(text);setComposerImages(entry.images??[]);
+    setQueueEdit({inputId,sessionKey:entry.sessionKey,draft:prior?.draft??composer,images:prior?.images??composerImages});
+    setComposer(entry.text);setComposerImages(entry.images??[]);
   };
-  const saveQueueEdit=async()=>{
+  const saveQueueEdit=()=>{
     const edit=queueEdit,entry=edit&&outboxRef.current.find(item=>item.inputId===edit.inputId);
-    if(!edit||!entry||queueEditSaving||edit.unknown||edit.sessionKey!==activeKey||!composer.trim())return;
-    if(!canEditQueuedEntry(entry)){setQueueEditError('Сообщение уже передаётся агенту — изменить его нельзя');return;}
-    const text=composer.trim();setQueueEditSaving(true);setQueueEditError('');
-    try{
-      if(entry.jobId){
-        const {harness,id}=splitKey(entry.sessionKey);
-        let response:Response;
-        try{response=await fetch(`/api/sessions/${encodeURIComponent(harness)}/${encodeURIComponent(id)}/message-queue/${encodeURIComponent(entry.inputId)}`,{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({expectedMessage:edit.expectedText,message:text}),signal:AbortSignal.timeout(15000)});}
-        catch{setQueueEdit(current=>current?{...current,unknown:true}:current);throw Error('Ответ на изменение не получен. Нажмите «Проверить», повторной отправки не будет');}
-        let result:{ok:boolean;inputId?:string;message?:string;error?:string};
-        try{result=await response.json();}catch{setQueueEdit(current=>current?{...current,unknown:true}:current);throw Error('Ответ на изменение не удалось прочитать. Нажмите «Проверить»');}
-        if(!response.ok||!result.ok||result.inputId!==entry.inputId||result.message!==text)throw Error(result.error||'Не удалось подтвердить изменение очереди');
-      }else if(entry.status!=='ready'){throw Error('Состояние очереди изменилось; проверьте доставку');}
-      setOutbox(current=>current.map(item=>item.inputId===entry.inputId?{...item,text}:item));
-      setComposer(edit.draft);setComposerImages(edit.images);setQueueEdit(undefined);
-      if(!entry.jobId&&!messageDispatcherRef.current.hasPending(entry.inputId))void retryOutboxEntry(entry.inputId);
-    }catch(error){setQueueEditError(error instanceof Error?error.message:'Изменение очереди не подтверждено');}
-    finally{setQueueEditSaving(false);}
-  };
-  const checkQueueEdit=async()=>{
-    if(!queueEdit)return;const edit=queueEdit,{harness,id}=splitKey(edit.sessionKey);
-    try{const value=await api<{inputId:string;message:string;editable:boolean}>(`/api/sessions/${encodeURIComponent(harness)}/${encodeURIComponent(id)}/message-queue/${encodeURIComponent(edit.inputId)}`);
-      if(value.inputId!==edit.inputId)throw Error('Не подтверждена запись очереди');
-      setOutbox(current=>current.map(item=>item.inputId===edit.inputId?{...item,text:value.message}:item));
-      if(value.message===composer.trim()){setComposer(edit.draft);setComposerImages(edit.images);setQueueEdit(undefined);setQueueEditError('');}
-      else{setQueueEditError('В очереди пока другой текст. Черновик сохранён; автоматического повтора нет');}
-    }catch(error){setQueueEditError(error instanceof Error?error.message:'Не удалось проверить очередь');}
+    if(!edit||!entry||edit.sessionKey!==activeKey||!composer.trim())return;
+    if(!canEditQueuedEntry(entry)||!draftHost||entry.hostId!==draftHost){setQueueEditError('Сообщение уже передаётся агенту — изменить его нельзя');return;}
+    const text=composer.trim(),edited={...entry,text};
+    setOutbox(current=>current.map(item=>item.inputId===entry.inputId?edited:item));
+    setComposer(edit.draft);setComposerImages(edit.images);setQueueEdit(undefined);setQueueEditError('');
+    if(!messageDispatcherRef.current.hasPending(entry.inputId))void submitOutboxEntry(entry.sessionKey,text,entry.mode,entry.inputId,entry.images,edited);
   };
   // jobId строки достаётся и из ответа POST, и из message-status: после перезагрузки отмена
   // работает без повторной отправки сообщения.
@@ -2435,13 +2359,16 @@ function App() {
       onProjects={() => { setShowWorkflows(false); setShowSearch(false); setShowFleet(false); setShowJobs(false); setShowStatistics(false); setShowQuota(false); setAutomationSettings(undefined); setSettingsTab("projects"); setShowProjects(true); setMobileView("chat"); }}
       onMenu={() => setChatMenuOpen((value) => !value)} menuOpen={chatMenuOpen} />
     {chatMenuOpen && <div className="chat-menu nav-flyout" aria-label="Меню разделов"><button type="button" className="chat-menu-close" aria-label="Закрыть меню" title="Закрыть меню" onClick={() => setChatMenuOpen(false)}>×</button>{chatMenuContent}</div>}
-    {!dedicatedSection && <SessionList activityRows={activity.error ? [] : activity.snapshot.confirmed} scope={scope} onScope={setScope} onClearFilters={clearSessionFilters} onCreate={openCreateSession} error={chatError} pending={!currentPage || currentPage.warming && !currentPage.total} pins={sessionPins.pins} pinScope={directory.scope} onPin={sessionPins.toggle} pinError={sessionPins.error} onAdvancedSearch={(query) => { setAdvancedSearchQuery(query || undefined); setShowSessionSearch(false); setShowSearch(true); setMobileView("chat"); }} cacheSettings={viewCacheSettings} onCacheSettings={changeCacheSettings} onCacheClear={()=>{void viewCache.clear();if(cachedDetails)setDetails(null);setCacheEpoch(n=>n+1);}} directoryStatus={directory.error || (currentPage?.partial?"Показаны сессии доступных машин.":"") ||(directory.pending?"Обновляются названия сессий…":directory.stale?"Показаны сохранённые сессии — обновляю список в фоне.":directory.partial?"Часть машин ещё не передала полный список.":"")} onLoadMore={directory.more&&!directory.pending?()=>void directory.load(true):undefined} entries={visibleSessionEntries} activeKey={remoteSelection?`mesh:${JSON.stringify([remoteSelection.hostId,remoteSelection.harness,remoteSelection.nativeSessionId])}`:activeKey} loading={loading} refreshing={sessionsRefreshing && !loading} settings={effectiveListSettings} settingsOpen={showSessionSettings} searchOpen={showSessionSearch} searchQuery={sessionSearch} options={listOptions} choicesBySession={choicesBySession} choosingRequestId={choosingRequestId} choiceError={choiceError} collapsedChildren={collapsedChildren} onSearchChange={setSessionSearch} onSettingsToggle={() => setShowSessionSettings((value) => !value)} onSettingsChange={(patch) => setListSettings((current) => ({ ...current, ...patch }))} onToggleChildren={(key) => setCollapsedChildren((current) => { const next = new Set(current); if (next.has(key)) next.delete(key); else next.add(key); return next; })} loadedCount={currentPage?.sessions.length??0} total={currentPage?.total} onLoadMoreSessions={currentPage?.nextCursor?()=>{void loadMoreSessions();}:undefined} quickCounts={quickFilterCounts} quickStatus={listStatusFilter} onQuickStatusChange={setListStatusFilter} onChoose={(requestId, choiceId) => void chooseAutopilot(requestId, choiceId)}
+    {!dedicatedSection && <SessionList activityRows={activity.error ? [] : activity.snapshot.confirmed} scope={scope} onScope={setScope} onClearFilters={clearSessionFilters} onCreate={openCreateSession} error={chatError} pending={!currentPage || currentPage.warming && !currentPage.total} pins={sessionPins.pins} pinScope={directory.scope} onPin={sessionPins.toggle} pinError={sessionPins.error} onAdvancedSearch={(query) => { setAdvancedSearchQuery(query || undefined); setShowSessionSearch(false); setShowSearch(true); setMobileView("chat"); }} cacheSettings={viewCacheSettings} onCacheSettings={changeCacheSettings} onCacheClear={()=>{void viewCache.clear();if(cachedDetails)setDetails(null);setCacheEpoch(n=>n+1);}} directoryStatus={directory.error || (currentPage?.partial?"Показаны сессии доступных машин.":"") ||(directory.pending?"Обновляются названия сессий…":directory.stale?"Показаны сохранённые сессии — обновляю список в фоне.":directory.partial?"Часть машин ещё не передала полный список.":"")} onLoadMore={directory.more&&!directory.pending?()=>void directory.load(true):undefined} entries={visibleSessionEntries} activeKey={remoteSelection?`mesh:${JSON.stringify([remoteSelection.hostId,remoteSelection.harness,remoteSelection.nativeSessionId])}`:activeKey} loading={loading} refreshing={sessionsRefreshing && !loading} settings={effectiveListSettings} settingsOpen={showSessionSettings} searchOpen={showSessionSearch} searchQuery={sessionSearch} options={listOptions} collapsedChildren={collapsedChildren} onSearchChange={setSessionSearch} onSettingsToggle={() => setShowSessionSettings((value) => !value)} onSettingsChange={(patch) => setListSettings((current) => ({ ...current, ...patch }))} onToggleChildren={(key) => setCollapsedChildren((current) => { const next = new Set(current); if (next.has(key)) next.delete(key); else next.add(key); return next; })} loadedCount={currentPage?.sessions.length??0} total={currentPage?.total} onLoadMoreSessions={currentPage?.nextCursor?()=>{void loadMoreSessions();}:undefined} quickCounts={quickFilterCounts} quickStatus={listStatusFilter} onQuickStatusChange={setListStatusFilter}
       activeHost={remoteSelection?.hostId ?? draftHost} isSessionOnAutopilot={isSessionOnAutopilot} onSelect={(key, selected) => { setShowWorkflows(false); setShowProjects(false); setAutomationSettings(undefined); setShowSearch(false); setShowFleet(false); if(selected.remote&&selected.hostId){setRemoteSelection({hostId:selected.hostId,harness:selected.harness,nativeSessionId:selected.id});setMobileView("chat");return;}setRemoteSelection(undefined);shouldFollowRef.current = true; setShowScrollToLatest(false); setShowStatistics(false); setShowJobs(false); selectSession(key, selected.hostId); setMobileView("chat"); }} />}
     {showProjects && <SettingsScreen onOpenAutomationSettings={(section) => { setShowProjects(false); setAutomationSettings(section); }} tab={settingsTab} onTabChange={setSettingsTab} onOpenLaunchSettings={() => { setShowProjects(false); setAutomationSettings("launch-policy"); }} />}
 {showSearch && <RagSearchView initialQuery={advancedSearchQuery} onInitialQueryApplied={consumeAdvancedSearchInitialQuery} onOpenSession={(harness, id) => { setShowSearch(false); setShowFleet(false); setShowJobs(false); setShowStatistics(false); setShowQuota(false); selectSession(`${harness}:${id}`); setMobileView("chat"); }} />}
 {showFleet && <div className="fleet-overlay" role="region" aria-label="Машины флота"><div className="fleet-overlay-panel"><button className="fleet-overlay-close quiet-button" aria-label="Закрыть машины флота" onClick={() => setShowFleet(false)}>Закрыть</button><FleetCabinet creationMode={fleetCreationMode} defaultHostId={selectedCreationHostId} onSelectedHostChange={setSelectedCreationHostId} activityRows={activity.snapshot.confirmed} /></div></div>}
     {remoteSelection&&directory.hosts.find(h=>h.hostId===remoteSelection.hostId)&&<RemoteSessionView key={JSON.stringify(remoteSelection)+cacheEpoch} renderMessage={message=>!hasVisibleMessage(message,showReasoning,showTools)?null:serviceNoteLabel(message)?<ServiceNote label={serviceNoteLabel(message)!} message={message}/>:<CollapsibleMessage message={message} showReasoning={showReasoning} showTools={showTools} jsonRendering={jsonRendering} collapseLongMessages={collapseLongMessages} groupThinkingTools={groupThinkingTools}/>} address={remoteSelection} host={directory.hosts.find(h=>h.hostId===remoteSelection.hostId)!} scope={directory.scope} cache={viewCache} onClose={()=>{setRemoteSelection(undefined);setMobileView("sessions");}}/>}
     {!showProjects && !showSearch && !showFleet && <section className="chat-pane" {...detailAttributes} style={remoteSelection?{display:'none'}:undefined}>
+      {activeSession?.hostId && !activeSession.remote && activeSession.meta?.humanStopHeld !== true && !remoteSelection && !showCreateSession && !showWorkflows && !showJobs && !showStatistics && !showQuota &&
+        detailAttributes["data-details-verified"]==="true" && detailAttributes["data-host-id"]===activeSession.hostId && detailAttributes["data-harness"]===activeSession.harness && detailAttributes["data-native-session-id"]===activeSession.id &&
+        <AutopilotChoiceStatus key={JSON.stringify([activeSession.hostId,activeSession.harness,activeSession.id])} target={{hostId:activeSession.hostId,harness:activeSession.harness,sessionId:activeSession.id}}/>}
       {cachedDetails&&<p className="cached-view-notice" role="status">Сохранённая переписка. Обновляем сообщения с сайта; отправка станет доступна после проверки соединения.</p>}
       {!cachedDetails && ["chatgpt", "zai"].includes(activeSession?.harness || "") && (
         detailsLoading || detailsHydrating || details?.history?.source === "live-cache"
@@ -2514,10 +2441,10 @@ function App() {
       {(goalAllowed || goalCommandUnavailable) && <AutopilotGoalPanel commandUnavailable={goalCommandUnavailable} />}
 
       <UnaddressedQueue entries={outbox} onReviewed={dismissOutboxEntry} onCheck={checkOutboxEntry}/>
-      <div className="activity-slot">{!showCreateSession && sessionActivity && <div className={`activity-line activity-${sessionActivity.kind}`} role="status" aria-live="polite"><span className="pulse-dot" aria-hidden="true" />{activeSession?.status === "running" && !sending ? <span><ActivityElapsed sinceMs={runningSince} />{sessionActivity.label ? <em className="activity-detail"> · {sessionActivity.label}</em> : null}</span> : <span>{sessionActivity.label}</span>}</div>}</div>
+      {currentLocalTranscript && detailsVerified && !cachedDetails && details?.session && keyOf(details.session) === activeKey && details.session.hostId === currentLocalTranscript.scope.hostId && activeSession?.status !== "running" && <QuotaStopLine proof={currentLocalTranscript.quotaStop} status={details.session.status} held={details.session.meta?.humanStopHeld} timestamps={[...currentLocalTranscript.events.map(event=>integratorEventDisplay(event).message.timestamp),...details.messages.map(message=>message.timestamp)]} pending={sending || activeOutbox.length > 0 || scopedOutbox.some(entry => entry.sessionKey === activeKey && entry.createdAt >= (currentLocalTranscript.quotaStop?.observedAtMs ?? 0))}/> }<div className="activity-slot">{!showCreateSession && sessionActivity && <div className={`activity-line activity-${sessionActivity.kind}`} role="status" aria-live="polite"><span className="pulse-dot" aria-hidden="true" />{activeSession?.status === "running" && !sending ? <span><ActivityElapsed sinceMs={runningSince} />{sessionActivity.label ? <em className="activity-detail"> · {sessionActivity.label}</em> : null}</span> : <span>{sessionActivity.label}</span>}</div>}</div>
       {!showCreateSession && activeSession?.harness === "zcode" && activeSession.hostId && <QueueProcessingControl target={{hostId:activeSession.hostId,harness:activeSession.harness,sessionId:activeSession.id}} readState={readSessionQueueProcessing} resume={submitSessionQueueProcessing}/>}
       {activeOutbox.length>0&&<ComposerQueue entries={activeOutbox} busy={cancellingOutbox} pending={id=>messageDispatcherRef.current.hasPending(id)} canSteer={entry=>canSteerOutboxEntry(entry,splitKey(entry.sessionKey).harness,harnessAdapters.find(adapter=>adapter.id===splitKey(entry.sessionKey).harness)?.capabilities?.steer===true)} onSteer={id=>void steerOutboxEntry(id)} onCancel={id=>void deleteOutboxEntry(id)} onEdit={id=>void editOutboxEntry(id)} onCheck={entry=>void checkOutboxEntry(entry)} onRetry={id=>void retryOutboxEntry(id)} onDismiss={dismissOutboxEntry}/>}
-      {queueEdit&&<div className="composer-queue-edit"><span>Редактирование сообщения очереди</span><button type="button" disabled={queueEditSaving} onClick={cancelQueueEdit}>Отмена редактирования</button>{queueEdit.unknown&&<button type="button" onClick={()=>void checkQueueEdit()}>Проверить</button>}</div>}
+      {queueEdit&&<div className="composer-queue-edit"><span>Редактирование сообщения очереди</span><button type="button" onClick={cancelQueueEdit}>Отмена редактирования</button></div>}
       {queueEditError&&<div className="composer-queue-edit-error" role="status">{queueEditError}</div>}
       {(activeKey || showCreateSession) && <form className="composer" data-creating={showCreateSession} onSubmit={(event) => { event.preventDefault(); if(showCreateSession){void createNewSession();return;} if (submitComposerGoal()) return; if (isResumeMode && !queueEdit) void runAction("resume"); else void sendMessage(); }}>
         {showCreateSession && <div className="composer-create-panel"><div className="composer-create-machine"><button type="button" className="quiet-button" onClick={() => setShowCreateSession(false)}>Отмена</button><span>Создание на машине: {directory.hosts.find(host => host.hostId === directory.localHostId)?.label || "Текущая машина"}</span><button type="button" className="quiet-button" onClick={() => {setFleetCreationMode(true);setShowFleet(true);}}>Выбрать другую машину</button></div>
@@ -2543,7 +2470,7 @@ function App() {
           </div>}
         </> : <button type="button" className={`composer-plus ${showCreateSession ? "active" : ""}`} aria-label="Новая сессия" title="Новая сессия агента" onClick={() => { if (showCreateSession) setShowCreateSession(false); else void openCreateSession(); }}>+</button>}{activeKey && !readOnlySession && <button type="button" className="composer-delivery-mode" aria-label="Режим отправки" title={effectiveDeliveryMode === "queue" ? "Поставить сообщение в очередь после ответа" : "Передать в текущий ход агента"} aria-expanded={deliveryMenuOpen} onClick={() => setDeliveryMenuOpen(current => !current)}><span aria-hidden="true">{effectiveDeliveryMode === "queue" ? "↳" : "↪"}</span><span className="composer-delivery-mode-chevron" aria-hidden="true">▾</span></button>}</div>
         {deliveryMenuOpen && <div className="composer-delivery-menu" role="dialog" aria-label="Когда отправлять сообщение">{deliveryModeChoice}</div>}
-        {(composerImages.length > 0 || imageUploading || imageError) && <div className="composer-images">{composerImages.map(image => <div className="composer-image" key={image.id}>{image.kind === "file" ? <span className="composer-file-name">📎 {image.fileName}</span> : <img src={image.url} alt={image.fileName} />}<button type="button" disabled={Boolean(queueEdit)} aria-label={`Убрать ${image.fileName}`} onClick={() => setComposerImages(current => current.filter(item => item.id !== image.id))}>×</button></div>)}{imageUploading && <span>Загружаю файл…</span>}{imageError && <span role="alert">{imageError}</span>}</div>}
+        {(composerImages.length > 0 || imageUploading || imageError) && <div className="composer-images">{composerImages.map(image => <div className="composer-image" key={image.id}>{image.kind === "file" ? <span className="composer-file-name">📎 {image.fileName}</span> : <img src={image.url} alt={image.fileName} />}{image.reducedPhotoBytes && <small>{photoReductionLabel(image.reducedPhotoBytes)}</small>}<button type="button" disabled={Boolean(queueEdit)} aria-label={`Убрать ${image.fileName}`} onClick={() => setComposerImages(current => current.filter(item => item.id !== image.id))}>×</button></div>)}{imageUploading && <span>Загружаю файл…</span>}{imageError && <span role="alert">{imageError}</span>}</div>}
         {readOnlySession ? <div className="composer-readonly"><strong>{archivedSession ? "Архивная сессия" : "Только просмотр"}</strong><span>{archivedSession ? "Сохранённая история сессии доступна для просмотра." : "Эта сессия пока не поддерживает отправку сообщений."}</span></div> : <>
           <textarea ref={composerTextareaRef} value={composer} onChange={(event) => setComposer(event.target.value)} placeholder={isResumeMode ? "Продолжите работу…" : activeKey ? "Работайте с агентом" : "Сначала выберите сессию"} disabled={!activeKey || readOnlySession} onKeyDown={(event) => {
             if (event.nativeEvent.isComposing) return;
@@ -2568,7 +2495,7 @@ function App() {
           </div>}
           <VoiceComposerControl key={activeKey??"no-session"} sessionKey={activeKey??""} disabled={!activeKey||readOnlySession} onTranscript={appendVoiceTranscript} />
           {stopError && <span className="composer-stop-error" role="alert">{stopError}</span>}
-          <ComposerSendControl className={isResumeMode?"resume-button":""} stop={(activeSession?.status === "running" || sending) ? { busy: stopSending, onStop: () => void runAction("stop") } : undefined} disabled={queueEditSaving||Boolean(queueEdit?.unknown)||!activeKey||imageUploading||(!isResumeMode&&!composer.trim()&&!composerImages.length)} busy={false} supportsSteer={supportsSteer} allowModeChoice={canOfferSendMode} title={queueEdit?"Сохранить изменения в том же сообщении очереди":isResumeMode?"Возобновить работу в той же сессии":effectiveDeliveryMode==="queue"?"Отправить после ответа агента":"Передать в текущий ход агента"} label={queueEdit?"Сохранить сообщение очереди":isResumeMode?"Продолжить сессию":"Отправить сообщение"} icon={queueEdit?"↑":isResumeMode?<svg className="send-open-icon" viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="M8 3H3v11h11V9M9 3h5v5M14 3 8 9" /></svg>:"↑"} onSend={clickSendButton} />
+          <ComposerSendControl className={isResumeMode?"resume-button":""} stop={(activeSession?.status === "running" || sending) ? { busy: stopSending, onStop: () => void runAction("stop") } : undefined} disabled={!activeKey||imageUploading||(!isResumeMode&&!composer.trim()&&!composerImages.length)} busy={false} supportsSteer={supportsSteer} allowModeChoice={canOfferSendMode} title={queueEdit?"Сохранить изменения в том же сообщении очереди":isResumeMode?"Возобновить работу в той же сессии":effectiveDeliveryMode==="queue"?"Отправить после ответа агента":"Передать в текущий ход агента"} label={queueEdit?"Сохранить сообщение очереди":isResumeMode?"Продолжить сессию":"Отправить сообщение"} icon={queueEdit?"↑":isResumeMode?<svg className="send-open-icon" viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="M8 3H3v11h11V9M9 3h5v5M14 3 8 9" /></svg>:"↑"} onSend={clickSendButton} />
         </>}
         </>}
       </form>}</div>}

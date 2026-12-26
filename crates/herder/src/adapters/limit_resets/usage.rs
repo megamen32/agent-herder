@@ -41,6 +41,10 @@ pub fn zai(body: &Value, now: i64) -> Result<Usage, Failure> {
     some(usage)
 }
 
+pub(in crate::adapters) fn claude_reset_ms(info: &Value) -> Option<i64> {
+    info["resetsAt"].as_i64()?.checked_mul(1000)
+}
+
 /// Pure: the limits in the output of one CLI turn. A turn refused at the limit
 /// names only the window it hit.
 pub fn claude(output: &str) -> Result<Usage, Failure> {
@@ -50,12 +54,11 @@ pub fn claude(output: &str) -> Result<Usage, Failure> {
         .rfind(|event| event["type"] == "rate_limit_event")
         .map(|event| event["rate_limit_info"].clone())
         .unwrap_or_default();
-    let refills = |value: &Value| value["resetsAt"].as_i64().map(|at| at * 1000);
     let window = |name: &str| {
         let window = &info["unifiedWindows"][name];
         let used = window["utilization"].as_f64().map(|share| share * 100.0);
         let hit = window["status"] == "rejected" || (info["status"] == "rejected" && info["rateLimitType"] == name);
-        let resets_at_ms = refills(window).or_else(|| refills(&info).filter(|_| hit));
+        let resets_at_ms = claude_reset_ms(window).or_else(|| claude_reset_ms(&info).filter(|_| hit));
         if hit { Some(Meter { used: 100.0, resets_at_ms }) } else { Some(Meter { used: used?, resets_at_ms }) }
     };
     some(Usage { session: window("five_hour"), weekly: window("seven_day") })

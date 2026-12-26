@@ -21,6 +21,30 @@ use std::sync::Arc;
 
 use super::super::create_recovery::RecoveredCreate;
 
+fn enrollment_warning(result: Result<Result<(), ()>, &'static str>) -> Option<serde_json::Value> {
+    let code = match result {
+        Ok(Ok(())) => return None,
+        Ok(Err(())) => "callback_enrollment_failed",
+        Err(code) => code,
+    };
+    Some(json!({
+        "code": code,
+        "message": "Session created, but the sender could not be enrolled for completion callbacks.",
+    }))
+}
+
+#[test]
+fn enrollment_failures_preserve_the_store_diagnostic() {
+    for (result, expected) in [
+        (Ok(Ok(())), None),
+        (Ok(Err(())), Some("callback_enrollment_failed")),
+        (Err("callback_store_busy"), Some("callback_store_busy")),
+    ] {
+        let warning = enrollment_warning(result);
+        assert_eq!(warning.as_ref().and_then(|w| w["code"].as_str()), expected);
+    }
+}
+
 /// Pure named-create recovery classification (no I/O): the decision is kept
 /// out of ApplicationPort::call per the functional-core rule.
 fn named_create_recovery_response(
@@ -432,12 +456,12 @@ where
             };
             let queued = pending.is_some();
             let inline = matches!(&pending, Some((_, _, _, Some(_))));
-            let task_warnings = model_warnings.clone();
+            let mut task_warnings = model_warnings.clone();
             let execute = move || {
                 let payload = SendPayload::new(&prompt, &attachments)
                     .map_err(GateError::InvalidAttachments)?
                     .with_settings(delivery_settings.as_ref());
-                let record = |outcome: CreatePromptOutcome| loop {
+                let record = |outcome: CreatePromptOutcome, warnings: Vec<serde_json::Value>| loop {
                     let result = authority.record_create_task(
                         &identity,
                         &grants,
@@ -448,12 +472,12 @@ where
                         payload,
                         &options,
                         outcome.clone(),
-                        &task_warnings,
+                        &warnings,
                     );
                     if queued && matches!(result, Err(GateError::Busy)) {
                         std::thread::sleep(std::time::Duration::from_millis(25));
                     } else {
-                        break result;
+                        break result.map(|id| (id, warnings));
                     }
                 };
                 let now = match super::super::mcp_deliver::utc_now() {
@@ -463,7 +487,7 @@ where
                             code: "clock_unavailable",
                             effect: "none",
                             reason: None,
-                        });
+                        }, task_warnings);
                     }
                     Err(_) => return Err(GateError::Unavailable),
                 };
@@ -513,7 +537,7 @@ where
                         };
                         let recorded = record(CreatePromptOutcome::CreateQueueFailed {
                             code, effect, reason,
-                        });
+                        }, task_warnings);
                         return if inline { Err(error) } else { recorded };
                     }
                     Err(error) => return Err(error),
@@ -537,14 +561,15 @@ where
                         let callback = crate::application::claude_web_parent::CloudCompletion {
                             sender,
                             turn_id: receipt.native_id.clone(),
-                            name: None, not_before_ms: crate::application::claude_web_parent::limit_handoff::reset(&request_key),
+                            name: None,
                         };
-                        let _ = authority.enroll_store(|mut writer| {
+                        let enrollment = authority.enroll_store(|mut writer| {
                             callback.enroll(&mut writer, session, &now)
                         });
+                        task_warnings.extend(enrollment_warning(enrollment));
                     }
                 }
-                record(outcome)
+                record(outcome, task_warnings)
             };
             let run = if let Some((_, task, reservation, Some(deadline))) = pending {
                 // Keep the original slot and key until the worker records its receipt.
@@ -577,8 +602,8 @@ where
                 tokio::task::spawn_blocking(execute).await
             };
             match run {
-                Ok(Ok(id)) => Some(CallToolResult::structured(
-                    with_warnings(json!({"_herder_create_task":id}), &model_warnings),
+                Ok(Ok((id, warnings))) => Some(CallToolResult::structured(
+                    with_warnings(json!({"_herder_create_task":id}), &warnings),
                 )),
                 Ok(Err(GateError::InvalidAttachments(reason))) => {
                     Some(CallToolResult::structured_error(json!(

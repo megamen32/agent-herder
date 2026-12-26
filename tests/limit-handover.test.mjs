@@ -1,0 +1,149 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import main, { nextMove } from '../crates/herder/workflows/limit-handover.ts';
+
+const channel = 'claude-web:chan_01Room';
+const reset = 1798260000000;
+const minute = 60000;
+const limited = { status:'limited', window:'five_hour', resets_at_ms:reset };
+const config = { enabled:true, channel, project:'project', brief:'Keep releases paused.', folder:'/repo',
+  route:[{ instance_ref:'worker', model:'model' }] };
+
+test('time boundaries, clearance and continuation cap', () => {
+  const item = { reset, report:'last', rounds:0, phase:'answered' };
+  for (const [prior, reading, remaining, expected] of [
+    [null, limited, 10, 'start'], [null, limited, 9, 'wait'], [null, {status:'unknown'}, 12, 'wait'],
+    [item, limited, 11, 'continue'], [item, limited, 10, 'wait'], [{...item, rounds:6}, limited, 11, 'wait'],
+    [item, {status:'ok'}, 11, 'return'], [item, {status:'unknown'}, 11, 'wait'],
+    [item, null, 0, 'return'], [{...item, phase:'asking',report:''}, null, -15, 'return'],
+  ]) assert.equal(nextMove(prior, reading, reset - remaining * minute), expected);
+});
+
+function setup() {
+  const f = { time:reset-30*minute, reading:limited, asks:[], deliveries:[], letters:[], rows:[], warnings:[] };
+  globalThis.now = async () => f.time;
+  globalThis.log = async value => f.warnings.push(value);
+  globalThis.state = {
+    get:async () => config, list:async () => structuredClone(f.rows),
+    set:async (key,value,{expectedRevision}) => {
+      const row = f.rows.find(r=>r.key===key);
+      assert.equal(key.includes('chan_01Room'),true);
+      if ((row?.revision ?? 0)!==expectedRevision) throw Error('workflow state revision conflict');
+      const saved={key,value,revision:expectedRevision+1,last_writer_run:'run'};
+      if (row) Object.assign(row,saved); else f.rows.push(saved);
+      return structuredClone(saved);
+    },
+  };
+  globalThis.herder = async (tool,args) => {
+    if(tool==='session_status') { assert.deepEqual(args,{session_ref:channel,include_limit:true}); return {limit:f.reading}; }
+    if(tool==='goal_list') return {goals:[{title:'finish this'}]};
+    if(tool==='mailbox_read') return {posts:[{tag:'important',text:'urgent'}]};
+    if(tool==='workflow_status') return {run:{child_session_ref:'session:deputy'}};
+    if(tool==='mailbox_post') { f.letters.push(args); if(f.mailError) throw Error('busy'); return {seq:1}; }
+    throw Error(tool);
+  };
+  globalThis.ask = async (prompt, options) => {
+    assert.equal(f.rows[0].value.phase,'asking');
+    f.asks.push({prompt,options});
+    return f.answer ?? 'done: sent';
+  };
+  globalThis.deliver = async args => {
+    f.deliveries.push(args);
+    if(f.error) throw Error(JSON.stringify(f.error));
+  };
+  return f;
+}
+
+test('two ticks, restart, archived session, new current session and one report', async () => {
+  const f=setup();
+  await Promise.all([main(),main()]);
+  assert.equal(f.asks.length,1);
+  assert.match(f.asks[0].prompt,/finish this/);
+  assert.match(f.asks[0].prompt,/urgent/);
+  assert.equal(f.asks[0].options.questions,false);
+  assert.equal(f.asks[0].options.route[0].instance,'worker');
+  f.rows=JSON.parse(JSON.stringify(f.rows));
+  await main();
+  assert.equal(f.asks[1].options.session,'session:deputy');
+  assert.match(f.asks[1].prompt,/done: sent/);
+  f.time=reset;
+  f.error={code:'cloud_session_archived',effect:'none'};
+  await main();
+  f.error=null;
+  await main(); await main();
+  assert.equal(f.deliveries.length,2);
+  assert.equal(f.deliveries[0].session_ref,channel);
+  assert.deepEqual(f.deliveries[0],f.deliveries[1]);
+  assert.equal(f.letters.length,1);
+  assert.equal(f.letters[0].nonce,f.deliveries[0].request_key);
+});
+
+test('early clearance, ambiguous delivery and mailbox failure never repeat the channel send', async () => {
+  for (const error of [null,{effect:'unknown'}]) {
+    const f=setup(); await main(); f.reading={status:'ok'}; f.mailError=true; f.error=error;
+    await main(); await main();
+    assert.equal(f.deliveries.length,1);
+    assert.ok(f.warnings.length);
+  }
+});
+
+test('busy reads are retried, no work starts on missing evidence, six follow-ups share the session', async () => {
+  const f=setup();
+  const call=globalThis.herder;
+  globalThis.herder=async ()=>{throw Error('busy')};
+  await main(); assert.equal(f.asks.length,0);
+  globalThis.herder=call;
+  for(let i=0;i<10;i++) await main();
+  assert.equal(f.asks.length,7);
+  assert.ok(f.asks.slice(1).every(a=>a.options.session==='session:deputy'));
+  f.time=reset; f.reading=null; await main();
+  assert.equal(f.deliveries.length,1);
+});
+
+test('a second reset can start once the first report has gone back', async () => {
+  const f=setup(); await main(); f.time=reset; await main();
+  f.reading={...limited,resets_at_ms:reset+3600000};
+  globalThis.ask=async (prompt,options)=>{f.asks.push({prompt,options});return 'next report'};
+  await main(); assert.equal(f.asks.length,2); assert.equal(f.rows.length,2);
+});
+
+test('a lost delivery reply freezes this reset only; another reset can still start', async () => {
+  const f=setup(); await main();
+  f.rows[0].value.phase='returning';
+  await main(); assert.equal(f.deliveries.length,0);
+  f.time=reset; f.reading={...limited,resets_at_ms:reset+3600000};
+  globalThis.ask=async (prompt,options)=>{f.asks.push({prompt,options});return 'next report'};
+  await main(); assert.equal(f.asks.length,2);
+});
+
+test('two return ticks share one admission and a rejected mail copy only warns', async () => {
+  const f=setup(); await main(); f.time=reset; f.mailError=true;
+  await Promise.all([main(),main()]);
+  assert.equal(f.rows[0].value.phase,'done');
+  assert.equal(f.deliveries.length,1);
+  assert.equal(f.letters.length,1);
+  assert.equal(f.letters[0].to[0],'coordinator@project');
+  assert.ok(f.warnings.some(w=>w.tool==='mailbox_post'));
+});
+
+test('early clearance returns the last report even during a continuation', async () => {
+  const f=setup(); await main();
+  f.rows[0].value.phase='asking';
+  f.reading={status:'ok'};
+  await main(); assert.equal(f.deliveries.length,1);
+  assert.match(f.deliveries[0].message,/done: sent/);
+});
+
+test('a silent deputy is named after grace, late answers cannot reopen the return', async () => {
+  const f=setup();
+  let finish, started;
+  const signal=new Promise(r=>{started=r});
+  f.answer=new Promise(r=>{finish=r});
+  const ask=globalThis.ask;
+  globalThis.ask=(...args)=>{started();return ask(...args)};
+  const active=main(); await signal;
+  f.time=reset+14*minute; await main(); assert.equal(f.deliveries.length,0);
+  f.time+=minute; await main(); finish('late'); await active; await main();
+  assert.equal(f.deliveries.length,1);
+  assert.match(f.deliveries[0].message,/session:deputy/);
+});

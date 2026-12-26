@@ -279,9 +279,9 @@ impl WorkflowApplication {
 }
 
 /// `herder` calls of DeepSeek run as reads: in parallel, without receipts and
-/// again after a restart. The one write `herder()` knows must not go that way.
+/// again after a restart. Keep both coordination writes out of that path.
 fn writes_as_read(name: &str, args: &Value) -> bool {
-    name == "herder" && args["tool"] == "goal_set"
+    name == "herder" && matches!(args["tool"].as_str(), Some("goal_set" | "mailbox_post"))
 }
 
 #[cfg(test)]
@@ -292,6 +292,7 @@ mod tests {
     fn only_the_write_of_herder_is_kept_out_of_reads() {
         for (name, tool, expected) in [
             ("herder", "goal_set", true),
+            ("herder", "mailbox_post", true),
             ("herder", "goal_list", false),
             ("mcp", "goal_set", false),
         ] {

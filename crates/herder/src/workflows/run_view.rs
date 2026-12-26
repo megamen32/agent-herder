@@ -1,5 +1,22 @@
 use super::*;
 
+/// A continuation can only address a child when the run has a single destination.
+pub(super) fn only_child<'a>(result: Option<&'a Value>, metadata: Option<&'a Value>) -> Option<&'a str> {
+    let mut children = metadata.into_iter().chain(result)
+        .filter_map(|v| v["dispatch"].as_object()).flat_map(|d| d.values())
+        .filter_map(|call| call["session_ref"].as_str());
+    let first = children.next()?;
+    children.all(|child| child == first).then_some(first)
+}
+
+#[test]
+fn only_one_distinct_child_can_be_resumed() {
+    let row = |id| json!({"dispatch":{"ask":{"session_ref":id}}});
+    assert_eq!(only_child(Some(&row("a")), None), Some("a"));
+    assert_eq!(only_child(None, Some(&row("a"))), Some("a"));
+    assert_eq!(only_child(Some(&row("a")), Some(&row("b"))), None);
+}
+
 pub(crate) fn session_ref_from_create_content(content: &Value) -> Option<(String, Option<String>)> {
     let content = content.get("create").unwrap_or(content);
     let session_ref = content.get("session_ref")?.as_str()?.to_owned();

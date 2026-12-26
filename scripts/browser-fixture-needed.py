@@ -19,6 +19,8 @@ FORCE_LABEL = "full-ci"
 PERMISSION_FILES = (
     "src/web-ui/native-permission.tsx", "src/web-ui/native-permission.css", "src/web-ui/main.tsx",
     "src/web-ui/session-metadata.tsx", "tests/native/web_ui_session_inspector.mjs",
+    "src/web-ui/quota-recovery-controls.tsx", "src/web-ui/fleet/RemoteSessionView.tsx",
+    "tests/quota-recovery-controls.test.ts", "tests/native/web_ui_quota_wait.mjs",
     "tests/l69-ui-label-hint.test.ts", "crates/herder-http/src/panel/actions/session_rename.rs",
     "crates/herder-http/tests/fixtures/session_rename_cases.rs", "crates/herder/src/application/scoped_stop/session_rename.rs",
     "src/types/index.ts", "tests/native/web_ui_permission_reply.mjs", "tests/native-permission-ui.test.ts",

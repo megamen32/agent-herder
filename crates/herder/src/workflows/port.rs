@@ -188,6 +188,9 @@ impl ApplicationPort for WorkflowApplication {
                                 "id":artifact["id"], "title":artifact["title"], "bytes":artifact["bytes"], "primary":artifact["primary"]
                             })).collect::<Vec<_>>()).unwrap_or_default();
                         let mut run = run_view(&job);
+                        if let Some(child) = super::run_view::only_child(job.result.as_ref(), job.metadata.as_ref()) {
+                            run["child_session_ref"] = json!(child);
+                        }
                         run["armed_waits"] = waits;
                         run["executions"] = json!(executions);
                         run["last_report"] = report;

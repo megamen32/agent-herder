@@ -77,6 +77,12 @@ impl WorkflowApplication {
                 && let Some(result) = job.result.as_mut().filter(|result| result.is_object())
             {
                 active = true;
+                // Expiry can end a continuation before admission transfers the slot.
+                if let Some(key) = call.args["continue_key"].as_str()
+                    && release_predecessor_slot(&result["dispatch"][key], allow_retry, now)
+                {
+                    result["dispatch"][key]["slot"] = Value::Null;
+                }
                 let dispatch = &mut result["dispatch"][&call.key];
                 if has_status(error, "429")
                     && let Ok(key) = serde_json::from_value::<SlotKey>(dispatch["slot"].clone())

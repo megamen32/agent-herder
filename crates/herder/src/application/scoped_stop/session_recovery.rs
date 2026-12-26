@@ -5,6 +5,7 @@ mod handoff;
 mod profile;
 mod recover;
 mod stages;
+pub(super) mod observed_quota;
 #[cfg(test)]
 mod tests;
 pub use profile::{RecoveryProfile, RecoveryRunner};
@@ -129,6 +130,7 @@ impl AutomationTick for SessionRecovery {
                     if let Ok(mut scan) = authority.scan.lock() {
                         scan.last_tick = None;
                     }
+                    observed_quota::clear_instance(&authority.authority, &principal, authority.control.instance());
                     return;
                 }
                 let Ok(mut scan) = authority.scan.lock() else {
@@ -166,6 +168,7 @@ impl AutomationTick for SessionRecovery {
                     scan.last_tick = None;
                 }
                 let Ok(sessions) = sessions else {
+                    observed_quota::clear_instance(&authority.authority, &principal, instance);
                     return;
                 };
                 let mut starts = 0;

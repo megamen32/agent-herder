@@ -52,10 +52,6 @@ pub(super) fn routes() -> Router<Panel> {
         .route("/api/sessions/{harness}/{id}/rename", get(session_rename::get).post(session_rename::post))
         .route("/api/sessions/label", get(label_get).post(label_set))
         .route(
-            "/api/sessions/{harness}/{id}/message-queue/{input_id}",
-            get(queued_get).patch(queued_edit),
-        )
-        .route(
             "/api/sessions/zcode/{id}/queue-processing",
             get(queue_get).post(queue_resume),
         )
@@ -267,18 +263,6 @@ async fn label_set(
 ) -> Result<Answer, Error> {
     let patch=labels::patch(&body).map_err(bad)?;
     labels::handle(&panel,dir.map(|d|d.0.0),body["sessionId"].as_str(),body["harness"].as_str(),body["hostId"].as_str(),Some(patch)).await
-}
-
-async fn queued_get(Path((_harness, _id, input_id)): Path<(String, String, String)>) -> Answer {
-    shaped(queued_unavailable(&input_id))
-}
-
-async fn queued_edit(
-    Path((_harness, _id, input_id)): Path<(String, String, String)>,
-    Json(body): Json<Value>,
-) -> Result<Answer, Error> {
-    queued_edit_check(&body).map_err(|e| bad(&e))?;
-    Ok(shaped(queued_unavailable(&input_id)))
 }
 
 async fn queue_get(

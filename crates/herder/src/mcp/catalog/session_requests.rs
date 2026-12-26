@@ -42,7 +42,7 @@ pub(super) fn bounded_search_around<'de, D: serde::Deserializer<'de>>(
 }
 
 actions!(Session {
-    Status {session_ref:String},
+    Status {session_ref:String, #[serde(default, skip_serializing_if = "Option::is_none")] include_limit:Option<bool>},
     WatchSnapshot {session_ref:String},
     Resolve { harness: String, native_session_id: String, node_ref: Option<String> },
     Archive { session_ref: String, request_key: String },
@@ -247,7 +247,7 @@ impl Request {
     /// Share native source access and its ACLs. The public export always archives.
     pub fn into_owner_read(self) -> Self {
         if let Self::Session(
-            Session::WatchSnapshot { session_ref } | Session::Status { session_ref },
+            Session::WatchSnapshot { session_ref } | Session::Status { session_ref, include_limit: None | Some(false) },
         ) = self
         {
             Self::Export(Export::Export {
