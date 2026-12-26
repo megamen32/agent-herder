@@ -139,7 +139,7 @@ pub(in super::super) fn registered_corpus_with_limit(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(in super::super) fn registered_listing(
+pub(in super::super) fn registered_listing<O: Into<ListObservation>>(
     identity: &ConnectionIdentity,
     launcher_session: Option<&DeliveryPeer>,
     policy: &OwnerPolicy,
@@ -151,7 +151,7 @@ pub(in super::super) fn registered_listing(
     scope: Option<&str>,
     parent: Option<&str>,
     limit: usize,
-    observation: impl FnOnce(&Corpus) -> ReadResult<BTreeMap<String, Value>>,
+    observation: impl FnOnce(&Corpus) -> ReadResult<O>,
 ) -> ReadResult<Value> {
     let caller_session = identity.caller_session().or(launcher_session);
     if cursor.is_some() {
@@ -165,7 +165,19 @@ pub(in super::super) fn registered_listing(
     // Mine only uses stored create attribution. Tree also needs native parent edges.
     let mine = caller_session.filter(|_| scope == Some("mine") || scope.is_none() && parent.is_none());
     let corpus = registered_corpus_with_limit(identity, policy, instance, limit, mine)?;
-    let observed = observation(&corpus)?;
+    let (observed, native_failure) = match observation(&corpus)?.into() {
+        ListObservation::Rows(rows) => (rows, None),
+        ListObservation::Failed(failure) => {
+            let diagnostic = failure.diagnostic(&instance.instance_id);
+            let fallback = registry_list_fallback(failure, project_ref, scope, parent);
+            herder::application::log_queue::line(format!(
+                "herder_native_list_failure stage={} error={} retry_after_ms={} fallback={fallback}",
+                diagnostic["stage"], diagnostic["error"], diagnostic["retry_after_ms"]
+            ));
+            if !fallback { return Ok(diagnostic); }
+            (BTreeMap::new(), Some(diagnostic))
+        }
+    };
     // A parent names itself; an explicit scope still narrows it, walked before the parent filter.
     let selected = scope_select(caller_session.filter(|_| parent.is_none() || scope.is_some()), scope, policy, &corpus, &observed)?;
     let corpus = Corpus { sessions: selected, truncated: corpus.truncated };
@@ -181,6 +193,44 @@ pub(in super::super) fn registered_listing(
         observed,
     )
     .and_then(|value| owner_children::with_parents(policy, value))
+    .map(|value| incomplete_native_listing(value, native_failure))
+}
+
+fn registry_list_fallback(failure: ReadFailure, project: Option<&str>, scope: Option<&str>, parent: Option<&str>) -> bool {
+    project.is_none() && parent.is_none() && matches!(scope, None | Some("mine" | "all"))
+        && matches!(failure, ReadFailure::QueueTimeout | ReadFailure::RpcTimeout | ReadFailure::Closed
+            | ReadFailure::Unavailable | ReadFailure::Remote | ReadFailure::RateLimited(_) | ReadFailure::Paused(_, _)
+            | ReadFailure::Why("runner_busy_with_a_write" | "browser_tabs_unreadable" | "tab_claim_failed"
+                | "tab_create_queue_timeout" | "anchor_open_paused" | "chat_not_on_the_anchor"))
+}
+
+#[test]
+fn registry_list_fallback_is_only_for_transient_unfiltered_observations() {
+    use ReadFailure::*;
+    for (failure, allowed) in [(QueueTimeout,true), (RpcTimeout,true), (Closed,true),
+        (Unavailable,true), (Remote,true), (Paused("local_read_pause",Some(1000)),true),
+        (Why("runner_busy_with_a_write"),true), (RateLimited(Some(1000)),true),
+        (Identity,false), (Protocol,false), (Missing,false), (Unsupported,false),
+        (Why("tab_identity_failed"),false)] {
+        assert_eq!(registry_list_fallback(failure,None,None,None),allowed);
+        assert_eq!(registry_list_fallback(failure,None,Some("mine"),None),allowed);
+        assert_eq!(registry_list_fallback(failure,None,Some("all"),None),allowed);
+        assert!(!registry_list_fallback(failure,Some("/repo"),None,None));
+        assert!(!registry_list_fallback(failure,None,Some("tree"),None));
+        assert!(!registry_list_fallback(failure,None,None,Some("parent")));
+    }
+}
+
+fn incomplete_native_listing(mut value: Value, diagnostic: Option<Value>) -> Value {
+    if let Some(diagnostic) = diagnostic {
+        value["complete"] = json!(false);
+        value["native_coverage_complete"] = json!(false);
+        let notice = format!("Native session list unavailable ({} / {}); showing only authorized registered sessions.",
+            diagnostic["stage"].as_str().unwrap_or("unknown"), diagnostic["error"].as_str().unwrap_or("unknown"));
+        if let Some(notes) = value["limitations"].as_array_mut() { notes.push(json!(notice)); }
+        value["native_list_error"] = diagnostic;
+    }
+    value
 }
 
 pub(in super::super) fn scope_select(

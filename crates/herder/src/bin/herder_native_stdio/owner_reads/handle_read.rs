@@ -226,9 +226,10 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
             scope.as_deref(),
             parent.as_deref(),
             listing_limit(super::super::owner_enroll::profiles::profile(&policy.harness).self_registering),
-            |corpus| observe(corpus, native),
+            |corpus| observe_list(corpus, native),
         )
         .and_then(|mut value| {
+            if value.get("code").is_some() { return Ok(value); }
             let warning =
                 super::super::registry_archive::apply(policy, *archived == Some(true), &mut value);
             paginate_listing(
