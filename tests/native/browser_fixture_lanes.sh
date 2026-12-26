@@ -21,6 +21,8 @@ lane_recovery() {
     smoke browser_adapter_smoke.py "browser-delivery-$harness" --extension \
       --harness "$harness" --surface mcp --content text --iterations 1
   done
+  # The only run of the scoped stop through the extension.
+  smoke browser_adapter_smoke.py browser-stop-chatgpt --extension --harness chatgpt --surface mcp --content attachments --iterations 1
   # Mostly a wait for a recovery scan, so three run at once.
   printf '%s\n' success failed-retry lost-receipt lost-ack stale zai-refusal | xargs -P 3 -I{} \
     /usr/bin/python3 -uB "$native/browser_adapter_smoke.py" --bin-dir "$BIN_DIR" --extension --recovery {} \

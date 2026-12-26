@@ -2,6 +2,15 @@ import { copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+/** Pure: the page script with each selector placeholder replaced by the constant of the same name in dom_selectors.rs. */
+export function fillSelectors(script, rust) {
+  return script.replace(/__([A-Z]+(?:_[A-Z]+)*)__/g, (placeholder, name) => {
+    const literal = rust.match(new RegExp(`const ${name}: &str = ("(?:[^"\\\\]|\\\\.)*");`))?.[1];
+    if (!literal) throw new Error(`no selector for ${placeholder} in dom_selectors.rs`);
+    return JSON.parse(literal);
+  });
+}
+
 export async function build(output) {
   const adapter = new URL("../../../crates/herder/src/adapters/", import.meta.url);
   const kit = new URL("../../../../browser-chat-kit/", import.meta.url);
@@ -9,7 +18,9 @@ export async function build(output) {
     "chatgpt/account.js", "chatgpt/native.js", "chatgpt/read.js", "chatgpt/model-picker.js", "chatgpt/composer.js", "chatgpt/foreign-draft.js",
     "chatgpt/cancel.js", "chatgpt/download.js", "zai/list.js", "zai/page.js", "zai/files.js", "zai/stop.js",
   ];
-  const shared = await Promise.all(source.map(name => readFile(new URL(name, adapter), "utf8")));
+  const selectors = await readFile(new URL("chatgpt/dom_selectors.rs", adapter), "utf8");
+  const shared = (await Promise.all(source.map(name => readFile(new URL(name, adapter), "utf8"))))
+    .map(text => fillSelectors(text, selectors));
   const dispatch = await readFile(new URL("site-dispatch.js", import.meta.url), "utf8");
   const files = ["manifest.json", "background.js", "connection.js", "options.html", "options.js", "task-worker.js", "task-worker-protocol.md"];
   await mkdir(output, { mode: 0o700 });
