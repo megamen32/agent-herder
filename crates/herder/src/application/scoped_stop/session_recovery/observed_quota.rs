@@ -254,6 +254,8 @@ for line in sys.stdin:
         if mode=='wrong-turn':user['turnId']='old-turn'
         if mode=='newer':rows.append({'turnId':'new-turn','item':{'type':'userMessage','id':'new','content':[]}})
         if mode=='assistant':rows.append({'turnId':'failed-turn','item':{'type':'agentMessage','id':'answer','text':'partial'}})
+        if mode=='assistant-before':rows.insert(0,{'turnId':'failed-turn','item':{'type':'agentMessage','id':'answer','text':'partial'}})
+        if mode=='newer-error':rows.append({'turnId':'new-turn','item':{'type':'error','id':'new-failure'}})
         if mode=='duplicate':rows.append(user)
         result={'data':rows,'nextCursor':None,'backwardsCursor':None}
         if mode=='missing-end':del result['nextCursor']
@@ -269,7 +271,8 @@ for line in sys.stdin:
         let waiting = Waiting { observed_at_ms:1000, turn:"failed-turn".into(), input:"input".into() };
         for (mode, expected) in [
             ("complete",Some("input")), ("missing-end",None), ("older-page",None), ("backwards-page",None),
-            ("wrong-turn",None), ("newer",None), ("assistant",None), ("duplicate",None),
+            ("wrong-turn",None), ("newer",None), ("assistant",None), ("assistant-before",None),
+            ("newer-error",None), ("duplicate",None),
         ] {
             let address=SessionAddress{instance:InstanceRef{node:NodeRef("fixture-host".into()),instance_id:"fixture".into()},native_session_id:mode.into()};
             let page=ScopedMessageReader::read_messages(&mut reader,&address).unwrap();
