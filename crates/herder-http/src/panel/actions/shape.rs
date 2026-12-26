@@ -237,26 +237,6 @@ pub(super) fn label_query(session_id: Option<&str>, harness: Option<&str>) -> Re
     Ok((required("sessionId", session_id)?, required("harness", harness)?))
 }
 
-pub(super) fn queued_edit_check(body: &Value) -> Result<(), String> {
-    if body["expectedMessage"].is_string() && body["message"].is_string() {
-        Ok(())
-    } else {
-        Err("expectedMessage and message are required".to_owned())
-    }
-}
-
-pub(super) fn queued_unavailable(input_id: &str) -> (StatusCode, Value) {
-    (
-        StatusCode::SERVICE_UNAVAILABLE,
-        json!({
-            "ok": false,
-            "state": "not_attempted",
-            "inputId": input_id,
-            "error": "Очередь сообщений ещё не перенесена на Rust-сервер; изменение не отправлено.",
-        }),
-    )
-}
-
 #[derive(Debug, PartialEq)]
 pub(super) struct QueueResume {
     pub host_id: String,

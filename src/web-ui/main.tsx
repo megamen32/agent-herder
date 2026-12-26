@@ -868,9 +868,8 @@ function App() {
   const [goalCommandIssue, setGoalCommandIssue] = React.useState<string>();
 
   const [composerImages, setComposerImages] = useHostDraft<(UploadedImage & {reducedPhotoBytes?:number})[]>(activeKey, draftHost, []);
-  const [queueEdit,setQueueEdit]=useHostDraft<{inputId:string;sessionKey:string;expectedText:string;draft:string;images:UploadedImage[];unknown?:boolean} | undefined>(activeKey, draftHost, undefined);
+  const [queueEdit,setQueueEdit]=useHostDraft<{inputId:string;sessionKey:string;draft:string;images:UploadedImage[]} | undefined>(activeKey, draftHost, undefined);
   const [queueEditError,setQueueEditError]=React.useState('');
-  const [queueEditSaving,setQueueEditSaving]=React.useState(false);
   const [deliveryMenuOpen, setDeliveryMenuOpen] = React.useState(false);
   const [imageUploading, setImageUploading] = React.useState(false);
   const [imageError, setImageError] = React.useState<string>();
@@ -2065,53 +2064,25 @@ function App() {
   };
   const dismissOutboxEntry = (inputId: string) => setOutbox((current) => removeOutboxEntry(current, inputId));
   const cancelQueueEdit=()=>{
-    if(!queueEdit||queueEditSaving)return;
+    if(!queueEdit)return;
     setComposer(queueEdit.draft);setComposerImages(queueEdit.images);setQueueEdit(undefined);setQueueEditError('');
   };
-  const editOutboxEntry=async(inputId:string)=>{
+  const editOutboxEntry=(inputId:string)=>{
     const entry=outboxRef.current.find(item=>item.inputId===inputId);
-    if(!entry||!canEditQueuedEntry(entry)||queueEditSaving)return;
+    if(!entry||!canEditQueuedEntry(entry)||activeKeyRef.current!==entry.sessionKey||!draftHost||entry.hostId!==draftHost)return;
     setQueueEditError('');
-    let text=entry.text;
-    if(entry.jobId){
-      try{const {harness,id}=splitKey(entry.sessionKey);const value=await api<{inputId:string;message:string;editable:boolean}>(`/api/sessions/${encodeURIComponent(harness)}/${encodeURIComponent(id)}/message-queue/${encodeURIComponent(inputId)}`);
-        if(!value.editable||value.inputId!==inputId)throw Error('Сообщение уже передаётся агенту — изменить его нельзя');text=value.message;
-      }catch(error){setQueueEditError(error instanceof Error?error.message:'Не удалось прочитать очередь');return;}
-    }
-    if(activeKeyRef.current!==entry.sessionKey)return;
     const prior=queueEdit;
-    setQueueEdit({inputId,sessionKey:entry.sessionKey,expectedText:text,draft:prior?.draft??composer,images:prior?.images??composerImages});
-    setComposer(text);setComposerImages(entry.images??[]);
+    setQueueEdit({inputId,sessionKey:entry.sessionKey,draft:prior?.draft??composer,images:prior?.images??composerImages});
+    setComposer(entry.text);setComposerImages(entry.images??[]);
   };
-  const saveQueueEdit=async()=>{
+  const saveQueueEdit=()=>{
     const edit=queueEdit,entry=edit&&outboxRef.current.find(item=>item.inputId===edit.inputId);
-    if(!edit||!entry||queueEditSaving||edit.unknown||edit.sessionKey!==activeKey||!composer.trim())return;
-    if(!canEditQueuedEntry(entry)){setQueueEditError('Сообщение уже передаётся агенту — изменить его нельзя');return;}
-    const text=composer.trim();setQueueEditSaving(true);setQueueEditError('');
-    try{
-      if(entry.jobId){
-        const {harness,id}=splitKey(entry.sessionKey);
-        let response:Response;
-        try{response=await fetch(`/api/sessions/${encodeURIComponent(harness)}/${encodeURIComponent(id)}/message-queue/${encodeURIComponent(entry.inputId)}`,{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({expectedMessage:edit.expectedText,message:text}),signal:AbortSignal.timeout(15000)});}
-        catch{setQueueEdit(current=>current?{...current,unknown:true}:current);throw Error('Ответ на изменение не получен. Нажмите «Проверить», повторной отправки не будет');}
-        let result:{ok:boolean;inputId?:string;message?:string;error?:string};
-        try{result=await response.json();}catch{setQueueEdit(current=>current?{...current,unknown:true}:current);throw Error('Ответ на изменение не удалось прочитать. Нажмите «Проверить»');}
-        if(!response.ok||!result.ok||result.inputId!==entry.inputId||result.message!==text)throw Error(result.error||'Не удалось подтвердить изменение очереди');
-      }else if(entry.status!=='ready'){throw Error('Состояние очереди изменилось; проверьте доставку');}
-      setOutbox(current=>current.map(item=>item.inputId===entry.inputId?{...item,text}:item));
-      setComposer(edit.draft);setComposerImages(edit.images);setQueueEdit(undefined);
-      if(!entry.jobId&&!messageDispatcherRef.current.hasPending(entry.inputId))void retryOutboxEntry(entry.inputId);
-    }catch(error){setQueueEditError(error instanceof Error?error.message:'Изменение очереди не подтверждено');}
-    finally{setQueueEditSaving(false);}
-  };
-  const checkQueueEdit=async()=>{
-    if(!queueEdit)return;const edit=queueEdit,{harness,id}=splitKey(edit.sessionKey);
-    try{const value=await api<{inputId:string;message:string;editable:boolean}>(`/api/sessions/${encodeURIComponent(harness)}/${encodeURIComponent(id)}/message-queue/${encodeURIComponent(edit.inputId)}`);
-      if(value.inputId!==edit.inputId)throw Error('Не подтверждена запись очереди');
-      setOutbox(current=>current.map(item=>item.inputId===edit.inputId?{...item,text:value.message}:item));
-      if(value.message===composer.trim()){setComposer(edit.draft);setComposerImages(edit.images);setQueueEdit(undefined);setQueueEditError('');}
-      else{setQueueEditError('В очереди пока другой текст. Черновик сохранён; автоматического повтора нет');}
-    }catch(error){setQueueEditError(error instanceof Error?error.message:'Не удалось проверить очередь');}
+    if(!edit||!entry||edit.sessionKey!==activeKey||!composer.trim())return;
+    if(!canEditQueuedEntry(entry)||!draftHost||entry.hostId!==draftHost){setQueueEditError('Сообщение уже передаётся агенту — изменить его нельзя');return;}
+    const text=composer.trim(),edited={...entry,text};
+    setOutbox(current=>current.map(item=>item.inputId===entry.inputId?edited:item));
+    setComposer(edit.draft);setComposerImages(edit.images);setQueueEdit(undefined);setQueueEditError('');
+    if(!messageDispatcherRef.current.hasPending(entry.inputId))void submitOutboxEntry(entry.sessionKey,text,entry.mode,entry.inputId,entry.images,edited);
   };
   // jobId строки достаётся и из ответа POST, и из message-status: после перезагрузки отмена
   // работает без повторной отправки сообщения.
@@ -2473,7 +2444,7 @@ function App() {
       {currentLocalTranscript && detailsVerified && !cachedDetails && details?.session && keyOf(details.session) === activeKey && details.session.hostId === currentLocalTranscript.scope.hostId && activeSession?.status !== "running" && <QuotaStopLine proof={currentLocalTranscript.quotaStop} status={details.session.status} held={details.session.meta?.humanStopHeld} timestamps={[...currentLocalTranscript.events.map(event=>integratorEventDisplay(event).message.timestamp),...details.messages.map(message=>message.timestamp)]} pending={sending || activeOutbox.length > 0 || scopedOutbox.some(entry => entry.sessionKey === activeKey && entry.createdAt >= (currentLocalTranscript.quotaStop?.observedAtMs ?? 0))}/> }<div className="activity-slot">{!showCreateSession && sessionActivity && <div className={`activity-line activity-${sessionActivity.kind}`} role="status" aria-live="polite"><span className="pulse-dot" aria-hidden="true" />{activeSession?.status === "running" && !sending ? <span><ActivityElapsed sinceMs={runningSince} />{sessionActivity.label ? <em className="activity-detail"> · {sessionActivity.label}</em> : null}</span> : <span>{sessionActivity.label}</span>}</div>}</div>
       {!showCreateSession && activeSession?.harness === "zcode" && activeSession.hostId && <QueueProcessingControl target={{hostId:activeSession.hostId,harness:activeSession.harness,sessionId:activeSession.id}} readState={readSessionQueueProcessing} resume={submitSessionQueueProcessing}/>}
       {activeOutbox.length>0&&<ComposerQueue entries={activeOutbox} busy={cancellingOutbox} pending={id=>messageDispatcherRef.current.hasPending(id)} canSteer={entry=>canSteerOutboxEntry(entry,splitKey(entry.sessionKey).harness,harnessAdapters.find(adapter=>adapter.id===splitKey(entry.sessionKey).harness)?.capabilities?.steer===true)} onSteer={id=>void steerOutboxEntry(id)} onCancel={id=>void deleteOutboxEntry(id)} onEdit={id=>void editOutboxEntry(id)} onCheck={entry=>void checkOutboxEntry(entry)} onRetry={id=>void retryOutboxEntry(id)} onDismiss={dismissOutboxEntry}/>}
-      {queueEdit&&<div className="composer-queue-edit"><span>Редактирование сообщения очереди</span><button type="button" disabled={queueEditSaving} onClick={cancelQueueEdit}>Отмена редактирования</button>{queueEdit.unknown&&<button type="button" onClick={()=>void checkQueueEdit()}>Проверить</button>}</div>}
+      {queueEdit&&<div className="composer-queue-edit"><span>Редактирование сообщения очереди</span><button type="button" onClick={cancelQueueEdit}>Отмена редактирования</button></div>}
       {queueEditError&&<div className="composer-queue-edit-error" role="status">{queueEditError}</div>}
       {(activeKey || showCreateSession) && <form className="composer" data-creating={showCreateSession} onSubmit={(event) => { event.preventDefault(); if(showCreateSession){void createNewSession();return;} if (submitComposerGoal()) return; if (isResumeMode && !queueEdit) void runAction("resume"); else void sendMessage(); }}>
         {showCreateSession && <div className="composer-create-panel"><div className="composer-create-machine"><button type="button" className="quiet-button" onClick={() => setShowCreateSession(false)}>Отмена</button><span>Создание на машине: {directory.hosts.find(host => host.hostId === directory.localHostId)?.label || "Текущая машина"}</span><button type="button" className="quiet-button" onClick={() => {setFleetCreationMode(true);setShowFleet(true);}}>Выбрать другую машину</button></div>
@@ -2524,7 +2495,7 @@ function App() {
           </div>}
           <VoiceComposerControl key={activeKey??"no-session"} sessionKey={activeKey??""} disabled={!activeKey||readOnlySession} onTranscript={appendVoiceTranscript} />
           {stopError && <span className="composer-stop-error" role="alert">{stopError}</span>}
-          <ComposerSendControl className={isResumeMode?"resume-button":""} stop={(activeSession?.status === "running" || sending) ? { busy: stopSending, onStop: () => void runAction("stop") } : undefined} disabled={queueEditSaving||Boolean(queueEdit?.unknown)||!activeKey||imageUploading||(!isResumeMode&&!composer.trim()&&!composerImages.length)} busy={false} supportsSteer={supportsSteer} allowModeChoice={canOfferSendMode} title={queueEdit?"Сохранить изменения в том же сообщении очереди":isResumeMode?"Возобновить работу в той же сессии":effectiveDeliveryMode==="queue"?"Отправить после ответа агента":"Передать в текущий ход агента"} label={queueEdit?"Сохранить сообщение очереди":isResumeMode?"Продолжить сессию":"Отправить сообщение"} icon={queueEdit?"↑":isResumeMode?<svg className="send-open-icon" viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="M8 3H3v11h11V9M9 3h5v5M14 3 8 9" /></svg>:"↑"} onSend={clickSendButton} />
+          <ComposerSendControl className={isResumeMode?"resume-button":""} stop={(activeSession?.status === "running" || sending) ? { busy: stopSending, onStop: () => void runAction("stop") } : undefined} disabled={!activeKey||imageUploading||(!isResumeMode&&!composer.trim()&&!composerImages.length)} busy={false} supportsSteer={supportsSteer} allowModeChoice={canOfferSendMode} title={queueEdit?"Сохранить изменения в том же сообщении очереди":isResumeMode?"Возобновить работу в той же сессии":effectiveDeliveryMode==="queue"?"Отправить после ответа агента":"Передать в текущий ход агента"} label={queueEdit?"Сохранить сообщение очереди":isResumeMode?"Продолжить сессию":"Отправить сообщение"} icon={queueEdit?"↑":isResumeMode?<svg className="send-open-icon" viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="M8 3H3v11h11V9M9 3h5v5M14 3 8 9" /></svg>:"↑"} onSend={clickSendButton} />
         </>}
         </>}
       </form>}</div>}
