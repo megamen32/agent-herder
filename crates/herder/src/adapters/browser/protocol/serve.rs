@@ -51,6 +51,9 @@ impl Dispatcher for Runner {
         busy_read(config, method, params)
     }
     async fn dispatch(&mut self, method: &str, params: &Value) -> Result<Value, RpcError> {
+        if self.closing.active() && method != "shutdown" {
+            return Err(RpcError::Unavailable);
+        }
         let started = Instant::now();
         // A chat refused a moment ago is refused again at once (see `read_refusals`): the poll that repeats it every ~2 s costs nothing.
         if method == "getSessionMessages" && super::read_refusals::recently_refused(params) {
@@ -74,22 +77,16 @@ impl Dispatcher for Runner {
         Runner::tab_ask(self, id).await
     }
     fn restless(&self) -> bool {
-        self.sessions.as_ref().is_some_and(Sessions::tools_run)
+        !self.closing.active() && self.sessions.as_ref().is_some_and(Sessions::tools_run)
     }
     async fn tick(&mut self) {
-        if let Some(sessions) = &mut self.sessions { sessions.press_tools().await; }
+        if !self.closing.active() && let Some(sessions) = &mut self.sessions { sessions.press_tools().await; }
     }
     async fn finish(&mut self) -> io::Result<()> {
         // Transport errors also reconcile the owned task before this scope ends.
-        if let Some(sessions) = &mut self.sessions {
-            sessions.prepare_close().await.map_err(|_| {
-                io::Error::other("answer-ready cleanup unconfirmed; owned target was not released")
-            })?;
-        }
-        if let Some(sessions) = self.sessions.take() {
-            sessions.close().await;
-        }
-        Ok(())
+        self.closing.finish(&mut self.sessions).await.map_err(|_| {
+            io::Error::other("browser cleanup unconfirmed; remaining targets were not released")
+        })
     }
 }
 
@@ -365,6 +362,9 @@ async fn run_call<D: Dispatcher>(
         let due = sleep_until(Instant::now() + grace);
         tokio::pin!(due);
         let mut late = false;
+        // A shutdown owns its cleanup deadline. Do not suspend its future in
+        // order to start a passive browser read or claim a tab being released.
+        let allow_busy_reads = call.method != "shutdown";
         loop {
             if *eof && late {
                 break (&mut flight).await;
@@ -374,6 +374,7 @@ async fn run_call<D: Dispatcher>(
                 result = &mut flight => break result,
                 () = &mut due, if !late => {
                     late = true;
+                    if !allow_busy_reads { continue; }
                     // The reads that were already waiting behind this call.
                     let mut waiting = VecDeque::new();
                     for other in std::mem::take(queue) {
@@ -387,7 +388,7 @@ async fn run_call<D: Dispatcher>(
                 frame = next_frame(input, line), if !*eof => match frame? {
                     Frame::Eof => *eof = true,
                     Frame::Reply(reply) => write_response(output, &Value::Null, reply).await?,
-                    Frame::Call(other) => match if late { answer_busy::<D>(&busy, &other).await } else { None } {
+                    Frame::Call(other) => match if late && allow_busy_reads { answer_busy::<D>(&busy, &other).await } else { None } {
                         Some(answer) => respond_while(output, &other.id, answer, &call, &other, started).await?,
                         None if duplicate_read(queue, &other) => respond_while(output, &other.id, Err(RpcError::Busy), &call, &other, started).await?,
                         None => queue.push_back(other),
@@ -455,6 +456,44 @@ pub(in crate::adapters::browser) async fn serve(
     input: impl AsyncBufRead + Unpin,
     output: impl AsyncWrite + Unpin,
 ) -> io::Result<()> {
-    let mut runner = Runner { config, initialized: false, ready: false, sessions: None };
+    let mut runner = Runner { config, initialized: false, ready: false, sessions: None, closing: Default::default() };
     serve_with(&mut runner, input, output, GRACE).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_deadline_is_not_held_by_queued_passive_browser_reads() {
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+    use tokio::io::AsyncWriteExt;
+    struct Fake(Arc<AtomicUsize>);
+    impl Dispatcher for Fake {
+        type Busy = Arc<AtomicUsize>;
+        fn busy(&self) -> Self::Busy { self.0.clone() }
+        async fn answer_while_busy(busy: &Self::Busy, _: &str, _: &Value) -> Option<Result<Value, RpcError>> {
+            busy.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            Some(Err(RpcError::Unavailable))
+        }
+        async fn dispatch(&mut self, method: &str, _: &Value) -> Result<Value, RpcError> {
+            assert_eq!(method, "shutdown");
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            Ok(Value::Null)
+        }
+        async fn tab_ask(&self, _: &Value) -> Value { Value::Null }
+        async fn finish(&mut self) -> io::Result<()> { Ok(()) }
+    }
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut fake = Fake(calls.clone());
+    let (mut client, server) = tokio::io::duplex(1024);
+    let started = Instant::now();
+    let send = async {
+        for (id, method) in [(1, "shutdown"), (2, "getSessionMessages")] {
+            let request = format!("{}\n", json!({"jsonrpc":"2.0","id":id,"method":method,"params":{}}));
+            client.write_all(request.as_bytes()).await.unwrap();
+        }
+        client.shutdown().await.unwrap();
+    };
+    let (served, ()) = tokio::join!(serve_with(&mut fake, tokio::io::BufReader::new(server), tokio::io::sink(), GRACE), send);
+    served.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(started.elapsed(), Duration::from_secs(10));
 }

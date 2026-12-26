@@ -111,7 +111,6 @@
 
 # ChatGPT answer-ready follow-ups (PR #284; 2026-12-12)
 
-- Явный `shutdown` ждёт активного observer и, при неопределённом результате, дополнительную сверку с bezbrowser без общего бюджета закрытия: медленный, но отвечающий bezbrowser может задержать ответ дольше 10 секунд. Ограничить ожидание общим бюджетом, чтобы вызывающий получал `Unavailable` и мог повторить shutdown. Замечание CodeRabbit по a2431ed.
 - Живая проверка: после деплоя herder проверить событие `answer-ready` на настоящем ответе ChatGPT во вкладке herder в Profile 4 (userScripts: available) и записать результат.
 
 # ChatGPT browser harness: остаток после стабилизации maha/pro100 (2026-12-20)

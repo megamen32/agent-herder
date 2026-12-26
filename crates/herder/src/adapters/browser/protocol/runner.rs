@@ -1,6 +1,6 @@
 //! Browser RPC runner: per-connection state and method dispatch.
 
-use super::super::{BrowserSubmitError, Config, Provider, RecoveryInput, sessions::{Sessions, tasks}};
+use super::super::{BrowserSubmitError, Config, Provider, RecoveryInput, sessions::{CloseProgress, Sessions, tasks}};
 use super::capabilities::*;
 use super::options::*;
 use super::*;
@@ -13,6 +13,7 @@ pub(super) struct Runner {
     pub(super) initialized: bool,
     pub(super) ready: bool,
     pub(super) sessions: Option<Sessions>,
+    pub(super) closing: CloseProgress,
 }
 
 /// Whether the runner holds one tab of its own for every call. ChatGPT's calls choose their tab themselves.
@@ -80,9 +81,7 @@ impl Runner {
             return Err(RpcError::Protocol);
         }
         if method == "shutdown" {
-            if let Some(sessions) = &mut self.sessions {
-                sessions.prepare_close().await?;
-            }
+            self.closing.shutdown(&mut self.sessions).await?;
             return Ok(Value::Null);
         }
         if !methods::available(config.provider, config.bezbrowser.is_some()).contains(&method) {
