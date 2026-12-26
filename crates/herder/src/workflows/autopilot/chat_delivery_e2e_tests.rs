@@ -9,6 +9,7 @@ use super::{
 use crate::adapters::chatgpt::autopilot_loop::Phase;
 use crate::adapters::chatgpt::passive::{ConversationSnapshot, PassiveError};
 use crate::auth::identity::{Caller, ConnectionIdentity, PrincipalId, VerifiedPrincipal};
+use crate::application::automation_jobs::JobState;
 use crate::mcp::{catalog, transport::{ApplicationFuture, ApplicationPort}};
 use crate::workflows::{RelayLink, RelayOffReason, WorkflowApplication, WorkflowHost, callbacks::{WorkflowCallback, WorkflowCompletionReader}};
 use rmcp::model::CallToolResult;
@@ -534,4 +535,29 @@ async fn a_chat_goes_on_when_its_leader_is_silent() {
     let text = owner.calls.lock().unwrap().iter().find(|(session, ..)| session == SESSION).unwrap().2.clone();
     assert_eq!(text, prompts::correction_text(true, super::leader_silent::GO_ON));
     assert!(record(&app).active.is_some());
+}
+
+/// Production 26.12.2026: six paused chats asked every 15 seconds whether their run was still theirs. Each question went into
+/// the journal of its job, up to 236 KB each, and herder rewrote them all several times a second. The tick ends the job of
+/// a run itself (`StopRun`), so the job only has to be there.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_job_of_a_working_chat_run_rests_and_the_stop_of_the_tick_ends_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let app = Arc::new(application(directory.path(), &Arc::new(Owner::default())));
+    let start = record(&app).active.unwrap().start;
+    let job = app
+        .start_run_with_request_key(chat_run::CHAT_RUN.into(), chat_run::CHAT_RUN_SOURCE.into(), chat_run::args("maha", CHAT, &start), None, Some(start.manual_key.clone()))
+        .unwrap();
+    let due = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        loop {
+            if let Some(due) = app.jobs.get(&job.id).unwrap().unwrap().result.and_then(|result| result["due_at"].as_u64()) { return due; }
+            app.tick();
+            tokio::task::yield_now().await;
+        }
+    }).await.expect("the job rests");
+    assert!(due > job.created_at_ms + 50 * 60_000, "the next question is about an hour away");
+
+    production_edges::stop_admitted_run(&app, chat_run::CHAT_RUN, &start.manual_key, "done").unwrap();
+    let left = app.jobs.get(&job.id).unwrap().unwrap().state;
+    assert!(matches!(left, JobState::Cancelled | JobState::Cancelling), "{left:?}");
 }
