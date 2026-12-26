@@ -79,7 +79,7 @@ async fn review_external_effect_is_not_repeated_when_result_checkpoint_fails() {
             create: deliver.clone(),
             create_resolver: None,
             deliver,
-            mcp: None,
+            mcp: RelayLink::off(RelayOffReason::NoPin),
             callback: Some(callback),
             reader: Arc::new(NoCompletion),
             instance_ref: "test-instance".into(),
@@ -146,7 +146,7 @@ async fn review_abandoned_external_intent_blocks_retry_and_resume() {
         let deliver = Arc::new(CountingDeliver(Arc::new(AtomicUsize::new(0)), None));
         let app = Arc::new(base.with_host(WorkflowHost {
             identity: principal(), create: deliver.clone(), create_resolver: None,
-            deliver, mcp: None, callback: Some(callback), reader: Arc::new(NoCompletion),
+            deliver, mcp: RelayLink::off(RelayOffReason::NoPin), callback: Some(callback), reader: Arc::new(NoCompletion),
             instance_ref: "test-instance".into(),
             cwd: temp.path().to_string_lossy().into_owned(), reads: OnceLock::new(),
         }));

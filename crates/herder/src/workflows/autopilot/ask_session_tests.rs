@@ -88,7 +88,7 @@ fn application(
                 create: port.clone(),
                 create_resolver: None,
                 deliver: port,
-                mcp: None,
+                mcp: RelayLink::off(RelayOffReason::NoPin),
                 callback: None,
                 reader: Arc::new(Quiet),
                 instance_ref: "test-instance".into(),

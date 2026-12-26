@@ -22,7 +22,7 @@ pub(crate) fn open_workflow_host(
             create,
             create_resolver: Some(create_resolver),
             deliver,
-            mcp: Relay::configured().map(Arc::new),
+            mcp: Relay::link(),
             callback: Some(Arc::new(CloudWorkflowCallback)),
             reader,
             instance_ref: instance_ref.to_owned(),
