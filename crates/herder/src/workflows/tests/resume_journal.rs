@@ -465,6 +465,33 @@ async fn named_step_completes_through_the_application() {
 }
 
 #[test]
+fn named_step_replay_preserves_undefined_separately_from_null() {
+    let source = r#"async function main() {
+            const missing = await step("missing", async () => {});
+            const explicitNull = await step("explicit-null", async () => null);
+            return [missing === undefined ? "undefined" : "not-undefined",
+                    explicitNull === null ? "null" : "not-null"];
+        }"#;
+    let StepResult::Suspended(first) = run_step(source, &Journal::new(), &Value::Null) else {
+        panic!("the first named step must be journaled");
+    };
+    assert_eq!(first[0].key, "step:missing#1@-");
+
+    let mut journal = Journal::new();
+    add(&mut journal, &first[0].key, Value::Null);
+    let StepResult::Suspended(second) = run_step(source, &journal, &Value::Null) else {
+        panic!("the explicit-null step must be journaled after replaying the first");
+    };
+    assert_eq!(second[0].key, "step:explicit-null#1@-");
+    add(&mut journal, &second[0].key, Value::Null);
+
+    assert_eq!(
+        run_step(source, &journal, &Value::Null),
+        StepResult::Completed(json!(["undefined", "null"]))
+    );
+}
+
+#[test]
 fn named_step_replays_without_running_its_body() {
     let source = r#"async function main() {
             return step("arch", async s => s.mcp("target", "inspect", {}));
