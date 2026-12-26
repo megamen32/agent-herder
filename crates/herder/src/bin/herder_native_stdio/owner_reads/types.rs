@@ -19,6 +19,16 @@ pub(in super::super) enum IndexEnrichment {
     Unavailable,
 }
 
+/// A successful native inventory or a typed adapter failure. Registry and
+/// projection failures remain ordinary ReadResult errors.
+pub(in super::super) enum ListObservation {
+    Rows(BTreeMap<String, Value>),
+    Failed(ReadFailure),
+}
+impl From<BTreeMap<String, Value>> for ListObservation {
+    fn from(rows: BTreeMap<String, Value>) -> Self { Self::Rows(rows) }
+}
+
 pub(in super::super) struct Corpus {
     pub(in super::super) sessions: Vec<(SessionRef, SessionAddress)>,
     pub(in super::super) truncated: bool,

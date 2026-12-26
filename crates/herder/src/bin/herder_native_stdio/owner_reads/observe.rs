@@ -92,18 +92,43 @@ pub(in super::super) fn native_messages_with_observation(
     Ok((public, observed))
 }
 
-pub(in super::super) fn observe<E>(
+enum ObservationError<E> { Native(E), Invalid(&'static str) }
+
+fn observe_native<E>(
     corpus: &Corpus,
     native: &impl Fn(&str, Value) -> Result<Value, E>,
-) -> ReadResult<BTreeMap<String, Value>> {
+) -> Result<BTreeMap<String, Value>, ObservationError<E>> {
     if corpus.sessions.is_empty() {
         return Ok(BTreeMap::new());
     }
     let response = native("listSessions", json!({"options":{"limit":CORPUS_LIMIT.max(corpus.sessions.len())}}))
-        .map_err(|_| "source_unavailable")?;
-    let rows = response.as_array().ok_or("invalid_source_response")?;
+        .map_err(ObservationError::Native)?;
+    let rows = response.as_array().ok_or(ObservationError::Invalid("invalid_source_response"))?;
     let registered = corpus.sessions.iter().map(|(_, address)| address.native_session_id.as_str()).collect();
-    rows_by_registered_id(&registered, rows)
+    rows_by_registered_id(&registered, rows).map_err(ObservationError::Invalid)
+}
+
+pub(in super::super) fn observe<E>(
+    corpus: &Corpus,
+    native: &impl Fn(&str, Value) -> Result<Value, E>,
+) -> ReadResult<BTreeMap<String, Value>> {
+    observe_native(corpus, native).map_err(|error| match error {
+        ObservationError::Native(_) => "source_unavailable",
+        ObservationError::Invalid(code) => code,
+    })
+}
+
+/// Only the listing boundary retains the typed native failure; other readers
+/// keep their existing error semantics.
+pub(in super::super) fn observe_list<E: Into<ReadFailure>>(
+    corpus: &Corpus,
+    native: &impl Fn(&str, Value) -> Result<Value, E>,
+) -> ReadResult<ListObservation> {
+    match observe_native(corpus, native) {
+        Ok(rows) => Ok(ListObservation::Rows(rows)),
+        Err(ObservationError::Native(error)) => Ok(ListObservation::Failed(error.into())),
+        Err(ObservationError::Invalid(code)) => Err(code),
+    }
 }
 
 /// Pure: the source's rows of the registered sessions. A session registered by its bare id is also found by a row that

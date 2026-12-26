@@ -355,7 +355,7 @@ fn unavailable_native_list_keeps_only_authorized_registry_rows_and_typed_reason(
                                 json!({"id":address.native_session_id,"cwd":"/repo"}),
                             )
                         })
-                        .collect())
+                        .collect::<BTreeMap<_, _>>())
                 },
             )
             .unwrap();
