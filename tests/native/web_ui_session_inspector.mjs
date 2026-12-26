@@ -8,6 +8,38 @@ const origin = 'https://bezharness-inspector-fixture.test';
 const key = 'chatgpt:chatgpt::11111111-2222-4333-8444-555555555555';
 const browser = await chromium.launch({executablePath:process.env.HERDER_FIXTURE_CHROMIUM});
 try {
+  const settingsPage=await browser.newPage({viewport:{width:1363,height:820}});
+  try {
+    const calls=[];
+    const record={state:'revoked',centerUrl:'https://center.fixture',purpose:'noticeplace.health-analysis',permissions:[],connectedAt:'2026-12-01T00:00:00Z',revokedAt:'2026-12-02T00:00:00Z'};
+    await settingsPage.route('**/*',async route=>{
+      const url=new URL(route.request().url()),method=route.request().method();
+      if(url.origin!==origin)return route.abort();
+      if(url.pathname==='/')return route.fulfill({contentType:'text/html',body:await fs.readFile(path.join(root,'index.html'))});
+      if(url.pathname.startsWith('/assets/'))return route.fulfill({path:path.join(root,url.pathname)});
+      if(url.pathname==='/api/settings/connections'){
+        calls.push([method,url.pathname]);
+        return route.fulfill({json:{ok:true,connection:record}});
+      }
+      if(url.pathname==='/api/automation/project-launch'){
+        calls.push([method,url.pathname]);
+        return route.fulfill({status:503,json:{ok:false,error:'owner_capability_unavailable'}});
+      }
+      if(method!=='GET')return route.abort();
+      return route.fulfill({json:{sessions:[],total:0,applied:{},hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[],records:[]}});
+    });
+    await settingsPage.goto(origin+'/?page=settings');
+    const section=settingsPage.getByRole('region',{name:'Подключение к центру уведомлений'});
+    const button=section.getByRole('button',{name:/Проверить (сохранённую запись|отзыв)/});
+    await button.waitFor({timeout:8000});
+    await section.getByRole('textbox',{name:'Адрес центра уведомлений'}).fill('https://unsaved.fixture');
+    await button.click();
+    await settingsPage.waitForFunction(()=>[...document.querySelectorAll('button')].some(b=>/Проверить (сохранённую запись|отзыв)/.test(b.textContent)&&!b.disabled));
+    assert.deepEqual(calls,[['GET','/api/settings/connections'],['GET','/api/settings/connections']],'repeat checks only the saved record, never launch');
+    assert.equal(await section.getByRole('textbox',{name:'Адрес центра уведомлений'}).inputValue(),'https://unsaved.fixture','recheck does not overwrite unsaved draft');
+    assert.ok((await section.innerText()).includes('Разрешение ключа для запуска не проверено'));
+    console.log('Notice Place revocation fixture: GET-only saved-record check; actual key unknown; draft retained');
+  } finally {await settingsPage.close();}
   for (const width of [1440, 1180, 1024, 901, 900, 390, 314]) {
     const page = await browser.newPage({viewport:{width,height:820}});
     try {
