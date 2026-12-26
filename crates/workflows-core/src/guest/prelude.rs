@@ -30,6 +30,7 @@ const __canonical = value => {
   return JSON.stringify(value);
 };
 const __stepOccurrences = new Map();
+const __encodeStepName = name => encodeURIComponent(name).replace(/%20/g, " ").replace(/[!'()*~]/g, character => "%" + character.charCodeAt(0).toString(16).toUpperCase());
 globalThis.REVIEW_SCHEMA = {
   type: "object",
   additionalProperties: false,
@@ -158,11 +159,12 @@ const makeFacade = call => {
 };
 const __step = async (parentCall, name, options, fn) => {
   if (typeof options === "function") { fn = options; options = {}; }
-  const occurrenceScope = `${parentCall.__stepKey ?? ""}/${name}`;
+  const encodedName = __encodeStepName(name);
+  const occurrenceScope = `${parentCall.__stepKey ?? ""}/${encodedName}`;
   const occurrence = (__stepOccurrences.get(occurrenceScope) ?? 0) + 1;
   __stepOccurrences.set(occurrenceScope, occurrence);
   const hash = options && Object.prototype.hasOwnProperty.call(options, "deps") ? __hash(__canonical(options.deps)) : "-";
-  const stepKey = `${parentCall.__stepKey ? parentCall.__stepKey + "/" : ""}step:${name}#${occurrence}@${hash}`;
+  const stepKey = `${parentCall.__stepKey ? parentCall.__stepKey + "/" : ""}step:${encodedName}#${occurrence}@${hash}`;
   let sequence = 0;
   const scopedCall = (kind, args, key = `${stepKey}/${sequence++}:${kind}`) => parentCall(kind, args, key);
   scopedCall.__key = kind => `${stepKey}/${sequence++}:${kind}`;

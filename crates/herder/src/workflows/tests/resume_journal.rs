@@ -599,6 +599,26 @@ fn slash_in_step_name_survives_source_change_and_matches_rerun_filter() {
         panic!("step must dispatch its effect")
     };
     assert!(call[0].key.starts_with("step:build%2Ftest#1@-/"), "{}", call[0].key);
+    let mut distinct_keys = Vec::new();
+    for name in ["a%b", "a/b", "a#b", "a@b", "plain-name_1.test", "two words"] {
+        let source = format!("async function main() {{ return step(\"{name}\", async s => s.ask(\"effect\")); }}");
+        let StepResult::Suspended(calls) = run_step(&source, &Journal::new(), &Value::Null) else {
+            panic!("{name} must dispatch")
+        };
+        distinct_keys.push(calls[0].key.clone());
+        let expected = match name {
+            "a%b" => "step:a%25b#1@-",
+            "a/b" => "step:a%2Fb#1@-",
+            "a#b" => "step:a%23b#1@-",
+            "a@b" => "step:a%40b#1@-",
+            "plain-name_1.test" => "step:plain-name_1.test#1@-",
+            "two words" => "step:two words#1@-",
+            _ => unreachable!(),
+        };
+        assert!(calls[0].key.starts_with(expected), "{name}: {}", calls[0].key);
+    }
+    let distinct: std::collections::HashSet<_> = distinct_keys.iter().collect();
+    assert_eq!(distinct.len(), distinct_keys.len());
     let mut journal = Journal::new();
     add(&mut journal, &call[0].key, json!("built"));
     let StepResult::Suspended(done) = run_step(source, &journal, &Value::Null) else {
