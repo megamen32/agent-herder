@@ -12,20 +12,11 @@
  * it on purpose; the secrets of the herder are never in it. The values
  * themselves are never written anywhere by this module.
  *
- * THE SEAM WHERE THE RULE IS IN FORCE.
- *
- * The module is the rule of the allowlist, and the rule is in force at the
- * seam that builds the environment of a spawned process:
- *
- *   - src/workload-launcher.ts — buildDetachedWorkloadCommand, the launcher
- *     that every adapter shares (src/adapters/acp.ts:340,
- *     src/adapters/fast-agent.ts:155, src/adapters/codex-app-server.ts:2073
- *     and the other callers of the launcher).
- *
- * The launcher calls this module for every workload it spawns, so the
- * adapters do not have to call it themselves: a spawned agent sees the names
- * of the allowlist and never the secrets of the herder. The owner names the
- * allowlist, and the rule of the deny wins over what the owner names.
+ * This TypeScript environment projection remains independently tested. Its
+ * former workload launcher has been retired: no current runtime starts it.
+ * The rules below do not establish which environment an installed Rust
+ * owner passes to native processes. The deny rule still wins over an allowed
+ * name in this projection.
  */
 
 /** The names that never reach a spawned process, whatever the allowlist says. */
