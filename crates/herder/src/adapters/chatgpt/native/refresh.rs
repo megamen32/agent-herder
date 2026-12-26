@@ -110,22 +110,60 @@ impl ChatGptReader {
         for pause in AFTER_RELOAD_MS {
             tokio::time::sleep(Duration::from_millis(pause)).await;
             asked = asked || self.press_open_again(&chat, "after a reload").await;
-            match self.native("baseline", args.clone()).await {
+            let error = match self.native("baseline", args.clone()).await {
                 Ok(value) => return Ok(value),
-                Err(error) if should_reload(Some("chat"), &error) => continue,
-                Err(error) if !asked && super::super::open_again::may_be_unopened(&error) && self.press_open_again(&chat, "after a reload").await => {
+                Err(error) => error,
+            };
+            match after_reload(asked, &error) {
+                AfterReload::Look => continue,
+                AfterReload::Press if self.press_open_again(&chat, "after a reload").await => {
                     return self.baseline_after_press(&args).await.ok_or(error);
                 }
-                Err(error) => return Err(error),
+                AfterReload::Press | AfterReload::Refuse => return Err(error),
             }
         }
         Err(first)
     }
 }
 
+/// What follows a look at a page we loaded again that gave no baseline.
+#[derive(Debug, PartialEq, Eq)]
+enum AfterReload {
+    /// The page has no data yet: look again.
+    Look,
+    /// The page may show that it could not open its chat: ask it to try again.
+    Press,
+    Refuse,
+}
+
+/// Pure: the next step after a refused look; a page is asked to try again only once (`asked`).
+fn after_reload(asked: bool, error: &ChatGptReadError) -> AfterReload {
+    if should_reload(Some("chat"), error) {
+        AfterReload::Look
+    } else if !asked && super::super::open_again::may_be_unopened(error) {
+        AfterReload::Press
+    } else {
+        AfterReload::Refuse
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn table_a_page_loaded_again_is_looked_at_again_or_asked_once_or_refused() {
+        for (asked, error, expected) in [
+            (false, ChatGptReadError::InvalidResponse, AfterReload::Look),
+            (true, ChatGptReadError::InvalidResponse, AfterReload::Look),
+            (false, ChatGptReadError::ComposerPreflight(Refusal::Editor), AfterReload::Press),
+            (true, ChatGptReadError::ComposerPreflight(Refusal::Editor), AfterReload::Refuse),
+            (false, ChatGptReadError::ComposerPreflight(Refusal::Draft), AfterReload::Refuse),
+            (false, ChatGptReadError::WrongOrigin, AfterReload::Refuse),
+        ] {
+            assert_eq!(after_reload(asked, &error), expected, "{asked} {error:?}");
+        }
+    }
 
     #[test]
     fn a_missing_editor_is_looked_for_again_and_then_the_page_is_reloaded() {
