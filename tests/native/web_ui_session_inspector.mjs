@@ -42,6 +42,7 @@ try {
     console.log('conversion fixture: expanded Codex header keeps work controls and no dead conversion action or request');
   } finally {await convertPage.close();}
   // Existing indexed conversation search remains available; manual index actions were never implemented.
+  const retiredRagSettingsActions=[];
   for(const enabled of [true,false]){
     const ragPage=await browser.newPage({viewport:{width:1363,height:820}});
     ragPage.setDefaultTimeout(8000);
@@ -54,7 +55,7 @@ try {
         if(url.pathname==='/')return route.fulfill({contentType:'text/html',body:await fs.readFile(path.join(root,'index.html'))});
         if(url.pathname.startsWith('/assets/'))return route.fulfill({path:path.join(root,url.pathname)});
         if(url.pathname==='/api/rag/index'){indexCalls.push(method);return route.fulfill({status:503,json:{error:'owner_capability_unavailable'}});}
-        if(url.pathname==='/api/rag/settings'){settingsCalls.push(method);return route.fulfill({json:settings});}
+        if(url.pathname==='/api/rag/settings'){settingsCalls.push(method);return method==='GET'?route.fulfill({json:settings}):route.fulfill({status:405,json:{error:'method not allowed'}});}
         if(url.pathname==='/api/rag/search/stream'&&method==='POST'){
           searches.push(route.request().postDataJSON());
           const hit={harness:'codex',session_id:'fixture-session',message_id:'fixture-message',role:'user',title:'Synthetic result',directory:'/fixture',project:'/fixture',timestamp:'2026-01-01T00:00:00Z',score:1,text:'Exact synthetic result'};
@@ -69,7 +70,6 @@ try {
       await view.getByText(/Векторная модель fixture-model/).waitFor();
       if(enabled){
         await view.getByText('Индекс готов · фрагментов: 5.',{exact:true}).waitFor();
-        await view.getByRole('button',{name:'Приостановить',exact:true}).waitFor();
         await view.getByRole('textbox',{name:'Что ищем?'}).fill('fixture');
         await view.getByRole('button',{name:'Найти',exact:true}).click();
         await view.getByText('Exact synthetic result',{exact:true}).waitFor();
@@ -77,15 +77,20 @@ try {
         assert.deepEqual(searches,[{query:'fixture',harnesses:['codex'],from:'2026-01-01',to:'2026-01-02',project:'/fixture',limit:20}]);
         const actions=await Promise.all(['Обновить индекс','Удалить индекс'].map(name=>view.getByRole('button',{name,exact:true}).count()));
         assert.deepEqual(actions,[0,0],'unavailable manual index POST/DELETE actions must not be presented');
+        retiredRagSettingsActions.push(await view.getByRole('button',{name:'Приостановить',exact:true}).count());
       }else{
-        await view.getByRole('button',{name:'Включить и проиндексировать',exact:true}).waitFor();
+        await view.getByRole('heading',{name:'Семантический поиск выключен',exact:true}).waitFor();
+        retiredRagSettingsActions.push(await view.getByRole('button',{name:'Включить и проиндексировать',exact:true}).count());
+        assert.equal(await view.getByRole('button',{name:'Найти',exact:true}).count(),0,'disabled search stays disabled');
+        assert.deepEqual(searches,[]);
         assert.equal(await view.getByRole('button',{name:'Удалить сохранённый индекс',exact:true}).count(),0,'paused index must not offer unavailable delete');
       }
       assert.deepEqual(indexCalls,[]);
       assert.deepEqual(settingsCalls,['GET']);
-      console.log('RAG fixture: '+(enabled?'enabled search and both result lanes retained, no manual index actions':'disabled state and existing settings control retained, no dead delete action'));
+      console.log('RAG fixture: '+(enabled?'enabled search and both result lanes retained, no manual index actions':'disabled state retained, no dead delete action'));
     } catch(error){console.error((await ragPage.locator('body').innerText()).slice(-2300));throw error;} finally {await ragPage.close();}
   }
+  assert.deepEqual(retiredRagSettingsActions,[0,0],'read-only RAG settings must not offer unavailable pause/enable PUT actions');
   // MiniMax inspector: native permission facts and diagnostics remain, dead policy refresh is retired.
   const miniPage=await browser.newPage({viewport:{width:1363,height:820}});
   miniPage.setDefaultTimeout(8000);
