@@ -31,7 +31,7 @@ impl AhapClient {
     }
 
     /// The side's answer, or None when the read has to queue behind the call in flight.
-    fn try_side_read(&self, method: &str, params: &Value, timeout: Duration) -> Option<Result<Value, AhapError>> {
+    fn try_side_read(&self, method: &str, params: &Value, timeout: Duration, bounded_list: bool) -> Option<Result<Value, AhapError>> {
         let checked_out = self.state.try_lock().is_ok_and(|slot| slot.is_none());
         if !side::overtakes(method) || !checked_out {
             return None;
@@ -46,7 +46,7 @@ impl AhapClient {
         if self.swapping.load(Ordering::SeqCst) || !Arc::ptr_eq(&before, &self.live()) {
             return None;
         }
-        let result = before.side.read(method, params.clone(), timeout);
+        let result = before.side.read(method, params.clone(), timeout, bounded_list);
         drop(read);
         Some(result)
     }
@@ -67,7 +67,7 @@ impl AhapClient {
         }
         let bounded = bound_list && self.live().concurrent_reads;
         let timeout = listing_timeout(self.timeout, bounded);
-        if let Some(result) = self.try_side_read(method, &params, timeout) {
+        if let Some(result) = self.try_side_read(method, &params, timeout, bounded) {
             return result;
         }
         let started = Instant::now();
@@ -84,7 +84,7 @@ impl AhapClient {
         let checked_out = Instant::now();
         let deadline = checked_out + budget.preflight_timeout(checked_out.saturating_duration_since(started));
         let s = lease.state.as_mut().expect("checked out AHAP state");
-        self.call_checked_out(s, method, params, deadline, &budget)
+        self.call_checked_out(s, method, params, deadline, &budget, bounded)
     }
 }
 

@@ -594,7 +594,7 @@ fn slow_native_list_releases_checkout_without_restarting_or_resending() {
     let client = std::sync::Arc::new(client);
     let first = {
         let client = client.clone();
-        thread::spawn(move || client.call("listSessions", json!({})))
+        thread::spawn(move || client.call_bounded_listing(json!({})))
     };
     let marker_deadline = Instant::now() + Duration::from_secs(3);
     while !fs::read_to_string(&trace).unwrap().lines().any(|line| line == "list") {
@@ -603,18 +603,18 @@ fn slow_native_list_releases_checkout_without_restarting_or_resending() {
     }
     // The first observation is still unanswered. Neither a concurrent caller
     // nor one arriving after the deadline may submit another native inventory.
-    let concurrent = client.call("listSessions", json!({}));
+    let concurrent = client.call_bounded_listing(json!({}));
     let initial = first.join().unwrap();
     assert!(matches!(&initial, Err(AhapError::Read(ReadFailure::RpcTimeout))), "{initial:?}");
     assert!(matches!(&concurrent, Err(AhapError::Read(ReadFailure::QueueTimeout))), "{concurrent:?}");
-    let after_timeout = client.call("listSessions", json!({}));
+    let after_timeout = client.call_bounded_listing(json!({}));
     assert!(matches!(&after_timeout, Err(AhapError::Read(ReadFailure::QueueTimeout))), "{after_timeout:?}");
     assert_eq!(fs::read_to_string(&trace).unwrap().lines().filter(|line| *line == "list").count(), 1);
     // This read releases the fixture's late list response first, then replies
     // under its own ID. No restart and no blocking checkout may have survived the deadline.
     let next = client.call("getSessionMessages", json!({"id":"fixture"})).unwrap();
     assert_eq!(next, json!({"count":1,"pid":pid}));
-    let fresh = client.call("listSessions", json!({})).unwrap();
+    let fresh = client.call_bounded_listing(json!({})).unwrap();
     assert_eq!(fresh, json!({"count":2,"pid":pid}));
     assert_eq!(fs::read_to_string(&trace).unwrap().lines().filter(|line| line.starts_with("start ")).count(), 1);
 }

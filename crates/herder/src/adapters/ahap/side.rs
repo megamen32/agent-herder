@@ -32,7 +32,7 @@ pub(super) struct Side {
     writer: Mutex<Option<Writer>>,
     waiters: Mutex<HashMap<u64, mpsc::SyncSender<Value>>>,
     next: AtomicU64,
-    // A timed-out native inventory may still answer. Keep its exact ID until
+    // A timed-out bounded public inventory may still answer. Keep its exact ID until
     // that response arrives or this runner is replaced; never queue another.
     list_pending: AtomicU64,
     instance: String,
@@ -126,8 +126,8 @@ impl Side {
         let _ = self.list_pending.compare_exchange(id, 0, Ordering::SeqCst, Ordering::SeqCst);
     }
 
-    pub(super) fn read(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, AhapError> {
-        if timeout.is_zero() { return Err(AhapError::Read(ReadFailure::QueueTimeout)); }
+    pub(super) fn read(&self, method: &str, params: Value, timeout: Duration, bounded_list: bool) -> Result<Value, AhapError> {
+        if bounded_list && timeout.is_zero() { return Err(AhapError::Read(ReadFailure::QueueTimeout)); }
         let deadline = Instant::now() + timeout;
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let mut data = serde_json::to_vec(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
@@ -136,7 +136,7 @@ impl Side {
         if data.len() as u64 > MAX_FRAME {
             return Err(AhapError::Read(ReadFailure::Unavailable));
         }
-        if method == "listSessions" && self.list_pending.compare_exchange(0, id, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+        if bounded_list && method == "listSessions" && self.list_pending.compare_exchange(0, id, Ordering::SeqCst, Ordering::SeqCst).is_err() {
             return Err(AhapError::Read(ReadFailure::QueueTimeout));
         }
         let (answer, answered) = mpsc::sync_channel(1);

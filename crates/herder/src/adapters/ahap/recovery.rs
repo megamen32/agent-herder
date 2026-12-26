@@ -60,12 +60,12 @@ impl AhapClient {
         self.publish(Live { side: state.side.clone(), ..(*live).clone() });
         Ok(())
     }
-    pub(super) fn call_checked_out(&self, state: &mut State, method: &str, params: Value, deadline: Instant, budget: &call_budget::CallBudget) -> Result<Value, AhapError> {
+    pub(super) fn call_checked_out(&self, state: &mut State, method: &str, params: Value, deadline: Instant, budget: &call_budget::CallBudget, bounded_list: bool) -> Result<Value, AhapError> {
         let mut attempted = false;
         loop {
             // Only clean EOF from the reader pump is used before writing anything.
             // Do not reap here: poison must retain the reserved process-group ID.
-            let concurrent_list = method == "listSessions" && self.live().concurrent_reads;
+            let concurrent_list = bounded_list && self.live().concurrent_reads;
             if state.usable && (is_write(method) || concurrent_list) && state.eof.load(Ordering::Acquire) {
                 state.close_before_send();
             }
@@ -95,12 +95,12 @@ impl AhapClient {
             // Creation gets its own actual RPC budget; ordinary methods
             // still share the original queue/preflight/RPC deadline.
             let timeout = budget.rpc_timeout(deadline.saturating_duration_since(Instant::now()));
-            // Concurrent-read inventory always uses its side ID, even when the
+            // A bounded public inventory uses its side ID, even when the
             // connection was idle. A late list must not poison the runner or
             // frame the next operation as its own answer.
-            let result = if method == "listSessions" && self.live().concurrent_reads {
+            let result = if bounded_list && self.live().concurrent_reads {
                 let _read = state.side.begin().ok_or(AhapError::Read(ReadFailure::Unavailable))?;
-                let result = state.side.read(method, params.clone(), timeout);
+                let result = state.side.read(method, params.clone(), timeout, bounded_list);
                 // Only a proved dead connection follows existing recovery;
                 // a slow or missing list answer does not poison it.
                 if state.eof.load(Ordering::Acquire) { state.close_before_send(); }
