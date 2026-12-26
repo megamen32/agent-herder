@@ -10,7 +10,7 @@ const session={id,harness,hostId,title:'Fixture only',cwd:'/workspace/fixture',s
 const target={harness,hostId,sessionId:id};
 const file={id:'a'.repeat(64),url:'/api/session-files/'+'a'.repeat(64),kind:'file',fileName:'fixture.txt',mimeType:'text/plain',bytes:7};
 const browser=await chromium.launch({executablePath:process.env.HERDER_FIXTURE_CHROMIUM});
-for(const initial of ['foreign','unavailable','supported']){
+for(const initial of ['foreign','unavailable','supported','delivered']){
   const page=await browser.newPage({viewport:{width:1363,height:820}});
   page.setDefaultTimeout(15000);
   let state=initial, detailsReads=0;
@@ -23,14 +23,14 @@ for(const initial of ['foreign','unavailable','supported']){
       if(url.pathname.startsWith('/assets/'))return route.fulfill({path:path.join(root,url.pathname)});
       if(method==='POST'){
         posts.push({path:url.pathname,body:route.request().postDataJSON()});
-        return url.pathname==='/api/session-files'?route.fulfill({json:file}):route.fulfill({status:422,json:{error:'fixture: attachment delivery not supported'}});
+        return url.pathname==='/api/session-files'?route.fulfill({json:file}):initial==='delivered'&&url.pathname.endsWith('/message')?route.fulfill({json:{ok:true,admitted:true,inputId:route.request().postDataJSON().inputId,receipt:{outcome:'confirmed'}}}):route.fulfill({status:422,json:{error:'fixture: attachment delivery not supported'}});
       }
       if(url.pathname==='/api/fleet/hosts')return route.fulfill({json:{hosts:[],complete:true,defaultHostId:hostId,scopeKey:'fixture'}});
       if(url.pathname==='/api/fleet/inventory')return route.fulfill({json:{hosts:[],pages:[],scopeKey:'fixture'}});
       if(url.pathname==='/api/adapters')return route.fulfill({json:{adapters:[{id:harness,active:true,capabilities:{imageInput:true,fileInput:true}}]}});
       if(url.pathname.startsWith('/api/sessions/')&&url.pathname.endsWith('/details')){
         detailsReads++;
-        const attachmentDelivery={instanceRef:"fixture-instance",target:state==='foreign'?{...target,hostId:'other-fixture-host'}:target,available:state!=='unavailable',imageInput:state!=='unavailable',fileInput:state!=='unavailable',reason:state==='unavailable'?'attachment_delivery_not_ported':null};
+        const attachmentDelivery={instanceRef:"fixture-instance",maxBytes:2*1024*1024,maxFiles:16,target:state==='foreign'?{...target,hostId:'other-fixture-host'}:target,available:state!=='unavailable',imageInput:state!=='unavailable',fileInput:state!=='unavailable',reason:state==='unavailable'?'attachment_delivery_not_ported':null};
         return route.fulfill({json:{session,messages:[],attachmentDelivery}});
       }
       return route.fulfill({json:{sessions:[session],total:1,applied:{},hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
@@ -41,14 +41,33 @@ for(const initial of ['foreign','unavailable','supported']){
     await page.getByRole('button',{name:'Добавить',exact:true}).click();
     const menu=page.getByRole('menu',{name:'Действия с сообщением'});
     await menu.waitFor();
-    if(initial!=='supported'){
+    if(initial!=='supported'&&initial!=='delivered'){
       assert.equal(await menu.getByRole('menuitem',{name:/Изображение|Файл/}).count(),0,'global harness capabilities must not enable unsupported or foreign attachments');
       assert.deepEqual(posts,[]);
     }else{
       assert.equal(await menu.getByRole('menuitem',{name:/^Файл/}).count(),1,'the explicitly supported exact session offers files');
+      if(initial==='delivered') {
+        assert.match(await menu.getByRole('menuitem',{name:/^Файл/}).innerText(), /до 2 МБ суммарно/);
+        await page.locator('input[aria-label="Прикрепить файл"]').setInputFiles({name:'too-big.txt',mimeType:'text/plain',buffer:Buffer.alloc(2*1024*1024+1)});
+        await page.getByRole('alert').filter({hasText:/2 МБ/}).waitFor();
+        assert.equal(posts.length,0,'oversized selection does not upload');
+      }
       await page.locator('input[aria-label="Прикрепить файл"]').setInputFiles({name:'fixture.txt',mimeType:'text/plain',buffer:Buffer.from('fixture')});
       await page.getByText('fixture.txt',{exact:false}).first().waitFor();
       await composer.fill('Не терять этот черновик');
+      if(initial==='delivered'){
+        assert.equal(posts[0].body.hostId,hostId,'the upload carries the selected host');
+        const before=detailsReads;
+        await page.waitForFunction(()=>document.querySelector('input[aria-label="Прикрепить файл"]')!==null);
+        await new Promise((resolve,reject)=>{let checks=0;const tick=()=>{if(detailsReads>before)resolve();else if(++checks>=200)reject(new Error('details did not refresh'));else setTimeout(tick,100)};tick()});
+        await page.getByRole('button',{name:'Отправить сообщение',exact:true}).click();
+        await page.waitForFunction(()=>document.querySelector('form.composer textarea')?.value==='');
+        const deliveries=posts.filter(p=>p.path.endsWith('/message'));
+        assert.equal(deliveries.length,1);
+        assert.deepEqual(deliveries[0].body.attachmentIds,[file.id]);
+        assert.equal(deliveries[0].body.hostId,hostId);
+        continue;
+      }
       state='unavailable';
       const before=detailsReads;
       await page.waitForFunction(()=>!document.querySelector('input[aria-label="Прикрепить файл"]') && !document.querySelector('form.composer textarea')?.disabled,undefined,{timeout:20000});
