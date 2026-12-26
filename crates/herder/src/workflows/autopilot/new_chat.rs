@@ -71,7 +71,7 @@ pub fn followed(effects: Vec<Effect>, open: Option<Effect>) -> Vec<Effect> {
 pub fn report(intent: &Intent) -> Option<Intent> {
     let Effect::OpenChat { run_key, fallback, .. } = &intent.effect else { return None };
     let effect = fallback.as_deref()?.clone();
-    Some(Intent { key: format!("{run_key}:finish"), effect, receipt: None, attempts: 0 })
+    Some(Intent { key: format!("{run_key}:finish"), effect, receipt: None, attempts: 0, handed: None })
 }
 
 /// Pure: the create request of the new chat. The key makes a repeated request the same creation.

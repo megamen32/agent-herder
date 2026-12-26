@@ -14,8 +14,6 @@ pub struct Production<'a> {
     pub identity: ConnectionIdentity,
     /// The owner instance of the account's browser.
     pub instance: String,
-    /// The model label of the account, named with every message.
-    pub model: Option<&'a str>,
     /// The id in the chat's address.
     pub chat: &'a str,
     /// Name of the workflow whose admitted runs carry the manual keys.
@@ -34,9 +32,9 @@ pub fn is_run_job(kind: &str, request_key: &str, workflow: &str, run_key: &str) 
 
 impl Production<'_> {
     /// Effect: one delivery into the session that holds the chat.
-    async fn send(&self, key: &str, text: &str) -> Result<Option<String>, String> {
+    async fn send(&self, key: &str, text: &str, model: Option<&str>) -> Result<Option<String>, String> {
         let session = session_edge::session_of_chat(self.port.as_ref(), &self.identity, &self.instance, self.chat).await?;
-        session_edge::send(self.port.as_ref(), &self.identity, &session, key, text, self.model).await
+        session_edge::send(self.port.as_ref(), &self.identity, &session, key, text, model).await
     }
 }
 
@@ -46,12 +44,12 @@ impl Edges for Production<'_> {
         production_ask::admit_ask(self.app, ask)
     }
 
-    async fn deliver(&self, key: &str, text: &str) -> Result<Option<String>, String> {
-        self.send(key, text).await
+    async fn deliver(&self, key: &str, text: &str, model: Option<&str>) -> Result<Option<String>, String> {
+        self.send(key, text, model).await
     }
 
-    async fn notify(&self, key: &str, text: &str) -> Result<Option<String>, String> {
-        self.send(key, text).await
+    async fn notify(&self, key: &str, text: &str, model: Option<&str>) -> Result<Option<String>, String> {
+        self.send(key, text, model).await
     }
 
     /// Effect: tell the parent thread how the run ended.
@@ -65,8 +63,8 @@ impl Edges for Production<'_> {
         stop_admitted_run(self.app, self.workflow, run_key, reason)
     }
 
-    async fn open(&self, key: &str, text: &str) -> Result<(), String> {
-        new_chat::create(self.port.as_ref(), &self.identity, &self.instance, key, text, self.model).await
+    async fn open(&self, key: &str, text: &str, model: Option<&str>) -> Result<(), String> {
+        new_chat::create(self.port.as_ref(), &self.identity, &self.instance, key, text, model).await
     }
 }
 

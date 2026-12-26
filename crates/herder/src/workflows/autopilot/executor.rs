@@ -13,13 +13,13 @@ pub enum Step {
     /// Join the per-session ask queue; the head of that session owns the chat turn.
     Enqueue(Ask),
     /// Send into the existing working tab with the intent's delivery key.
-    Deliver { key: String, text: String },
+    Deliver { key: String, text: String, model: Option<String> },
     /// Post the pause notice into the working chat under the intent's key.
-    Notify { key: String, text: String },
+    Notify { key: String, text: String, model: Option<String> },
     /// Callback to the Claude project thread: the pause notice or the end-of-run text.
     Callback { key: String, thread: String, text: String },
     /// Open a new chat of the same account with `text` as its first message.
-    Open { key: String, text: String },
+    Open { key: String, text: String, model: Option<String> },
     /// Release the run through the existing cancel path.
     Stop { run_key: String, reason: String },
     /// Wait on the stored backoff deadline; no request is made before it.
@@ -34,16 +34,19 @@ pub fn pause_text(reason: &str) -> String {
 }
 
 pub fn step(intent: &Intent) -> Step {
+    let model = intent.handed.as_ref().and_then(|handed| handed.model.clone());
     match &intent.effect {
         Effect::AskSummarizer { session, prompt, .. } => enqueue(intent, session, Role::Summarizer, prompt),
         Effect::AskLeader { session, prompt, .. } => enqueue(intent, session, Role::Leader, prompt),
         Effect::SendCorrection { text, delivery_key } => Step::Deliver {
             key: send_key(delivery_key, intent.attempts),
             text: text.clone(),
+            model,
         },
         Effect::NotifyPaused(reason) => Step::Notify {
             key: send_key(&intent.key, intent.attempts),
             text: pause_text(reason),
+            model,
         },
         Effect::CallbackClaude { thread, reason } => Step::Callback {
             key: intent.key.clone(),
@@ -55,7 +58,7 @@ pub fn step(intent: &Intent) -> Step {
             thread: thread.clone(),
             text: text.clone(),
         },
-        Effect::OpenChat { text, .. } => Step::Open { key: intent.key.clone(), text: text.clone() },
+        Effect::OpenChat { text, .. } => Step::Open { key: intent.key.clone(), text: text.clone(), model },
         Effect::StopRun { run_key, reason } => Step::Stop {
             run_key: run_key.clone(),
             reason: reason.clone(),
@@ -107,7 +110,7 @@ mod tests {
     use super::*;
 
     fn intent(key: &str, effect: Effect) -> Intent {
-        Intent { key: key.into(), effect, receipt: None, attempts: 0 }
+        Intent { key: key.into(), effect, receipt: None, attempts: 0, handed: None }
     }
 
     #[test]
@@ -124,11 +127,11 @@ mod tests {
             ),
             (
                 Effect::SendCorrection { text: "t".into(), delivery_key: "dk".into() },
-                Step::Deliver { key: "dk".into(), text: "t".into() },
+                Step::Deliver { key: "dk".into(), text: "t".into(), model: None },
             ),
             (
                 Effect::NotifyPaused("clarify".into()),
-                Step::Notify { key: "k".into(), text: "Автопилот на паузе: clarify".into() },
+                Step::Notify { key: "k".into(), text: "Автопилот на паузе: clarify".into(), model: None },
             ),
             (
                 Effect::CallbackClaude { thread: "th".into(), reason: "why".into() },
@@ -162,7 +165,7 @@ mod tests {
         for (refused, expected) in [(0, "k"), (1, "k:attempt:2"), (2, "k:attempt:3")] {
             assert_eq!(send_key("k", refused), expected);
             let notice = Intent { attempts: refused, ..intent("k", Effect::NotifyPaused("p".into())) };
-            assert_eq!(step(&notice), Step::Notify { key: expected.into(), text: pause_text("p") });
+            assert_eq!(step(&notice), Step::Notify { key: expected.into(), text: pause_text("p"), model: None });
         }
     }
 

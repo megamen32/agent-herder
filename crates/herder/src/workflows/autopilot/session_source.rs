@@ -518,7 +518,7 @@ mod tests {
         let record = |chat: &str, profile: &str, callbacks: usize, pending: Option<Option<&str>>| {
             let mut value = ChatRecord::new(profile, chat);
             value.runtime.callbacks = (0..callbacks)
-                .map(|index| Intent { key: format!("k{index}"), effect: Effect::NotifyPaused("x".into()), receipt: None, attempts: 0 })
+                .map(|index| Intent { key: format!("k{index}"), effect: Effect::NotifyPaused("x".into()), receipt: None, attempts: 0, handed: None })
                 .collect();
             if let Some(receipt) = pending {
                 value.runtime.pending = vec![Intent {
@@ -526,6 +526,7 @@ mod tests {
                     effect: Effect::SendCorrection { text: "t".into(), delivery_key: "d".into() },
                     receipt: receipt.map(str::to_owned),
                     attempts: 0,
+                    handed: None,
                 }];
             }
             value
@@ -545,7 +546,7 @@ mod tests {
     fn session_source_owed_callback_chats_table() {
         let with_callback = |chat: &str, profile: &str| {
             let mut value = ChatRecord::new(profile, chat);
-            value.runtime.callbacks = vec![Intent { key: "k".into(), effect: Effect::NotifyPaused("x".into()), receipt: None, attempts: 0 }];
+            value.runtime.callbacks = vec![Intent { key: "k".into(), effect: Effect::NotifyPaused("x".into()), receipt: None, attempts: 0, handed: None }];
             value
         };
         let with_delivery = |chat: &str, profile: &str| {
@@ -555,6 +556,7 @@ mod tests {
                 effect: Effect::SendCorrection { text: "t".into(), delivery_key: "d".into() },
                 receipt: None,
                 attempts: 0,
+                handed: None,
             }];
             value
         };

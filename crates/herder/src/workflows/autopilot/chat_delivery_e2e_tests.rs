@@ -244,6 +244,26 @@ fn a_correction_with_an_unknown_outcome_is_only_asked_about_under_its_own_key() 
     assert!(calls.iter().all(|(_, key, _)| *key == calls[0].1), "{calls:?}");
 }
 
+/// Live 26.12: the model was taken out of the settings while a correction waited for its confirmation. Every repeat was
+/// then another request under the same key (`idempotency_conflict`), the delivery stayed unconfirmed, and the run
+/// stopped with "progress timed out" although the final answer had come. A key keeps its model; a refused send, which
+/// gets a new key, takes the model of the settings.
+#[test]
+fn a_repeated_correction_keeps_its_model_when_the_settings_change() {
+    for (first, second) in [(Answer::Unknown, Some("6.2 Sol Medium")), (Answer::Refused, None)] {
+        let directory = tempfile::tempdir().unwrap();
+        let owner = Arc::new(Owner { answers: Mutex::new([first, Answer::Sent].into()), ..Owner::default() });
+        let app = application(directory.path(), &owner);
+        let definition = tick_edge::selected(&app.workflows).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        for (step, model) in [(1, Some("6.2 Sol Medium".to_owned())), (2, None)] {
+            let account = Account { model, ..account() };
+            runtime.block_on(tick_edge::settle(&app, &definition, &account, CHAT, &Ok(None), &[], T0 + step * 60_000, None)).unwrap();
+        }
+        assert_eq!(*owner.models.lock().unwrap(), vec![Some("6.2 Sol Medium".to_owned()), second.map(str::to_owned)]);
+    }
+}
+
 /// Live 24.12: the page of a working chat could not be read for one minute, the sweep said "retried on the next
 /// sweep", and the run was already stopped with "turn failed".
 #[test]
@@ -278,6 +298,7 @@ fn the_report_of_a_finished_chat_reaches_its_thread_once() {
             effect: Effect::CallbackFinish { run_key: "run-1".into(), thread: thread.into(), text: "ГОТОВО".into() },
             receipt: None,
             attempts: 0,
+            handed: None,
         };
         let app = application_owing(directory.path(), &owner, Some(owed), &claude);
         let warnings: Vec<String> = (1..=3).flat_map(|step| minute(&app, step)).collect();
@@ -293,7 +314,7 @@ fn the_report_of_a_finished_chat_reaches_its_thread_once() {
 /// The report of a finished run to a herder session.
 fn owed_report() -> Intent {
     let effect = Effect::CallbackFinish { run_key: "run-a".into(), thread: "session:parent".into(), text: "Автопилот закончил".into() };
-    Intent { key: "run-a:finish".into(), effect, receipt: None, attempts: 0 }
+    Intent { key: "run-a:finish".into(), effect, receipt: None, attempts: 0, handed: None }
 }
 
 #[test]
@@ -370,6 +391,7 @@ async fn a_question_that_waits_for_the_role_chat_is_named_by_the_sweep() {
         effect: Effect::AskSummarizer { session: asked.session, result_id: "r".into(), prompt: asked.prompt },
         receipt: None,
         attempts: 0,
+        handed: None,
     }];
     assert!(store.compare_and_set(&waiting, token).unwrap());
     let unread: Result<Option<ConversationSnapshot>, PassiveError> = Ok(None);
@@ -407,6 +429,7 @@ fn a_correction_names_the_app_and_the_model_of_the_account_settings() {
             effect: Effect::AskLeader { session: leader, result_id: answer.id.clone(), prompt: "p".into() },
             receipt: Some(json!({"verdict": "continue", "next_prompt": "Выполни шаг 2", "reason": null}).to_string()),
             attempts: 0,
+            handed: None,
         }];
         assert!(store.compare_and_set(&asked, token).unwrap());
 
@@ -524,6 +547,7 @@ async fn a_chat_goes_on_when_its_leader_is_silent() {
         effect: Effect::AskLeader { session: ask.session.clone(), result_id: answer.id.clone(), prompt: ask.prompt.clone() },
         receipt: None,
         attempts: 0,
+        handed: None,
     }];
     assert!(store.compare_and_set(&asked, token).unwrap());
     production_ask::admit_ask(&app, &ask).unwrap();

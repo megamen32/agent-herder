@@ -6,6 +6,7 @@ use super::{
     cron,
     executor::{self, Step},
     leader_silent,
+    live::Voice,
     roles::Reservation,
     tick::{Effect, Intent, Observation, Receipt},
     ChatRecord,
@@ -52,6 +53,11 @@ impl Account {
     /// they share only the summarizer and the leader, whose questions queue per session.
     pub fn chat_reservation(&self, chat: &str) -> Reservation {
         Reservation { worker: chat.to_owned(), ..self.reservation() }
+    }
+
+    /// Pure: how the messages to a chat of this account are written.
+    pub fn voice(&self) -> Voice<'_> {
+        Voice { mention: self.mention.as_deref(), model: self.model.as_deref() }
     }
 }
 
@@ -167,7 +173,7 @@ mod tests {
     }
 
     fn intent(key: &str, effect: Effect, receipt: Option<&str>) -> Intent {
-        Intent { key: key.into(), effect, receipt: receipt.map(str::to_owned), attempts: 0 }
+        Intent { key: key.into(), effect, receipt: receipt.map(str::to_owned), attempts: 0, handed: None }
     }
 
     fn ask_effect(session: &str) -> Effect {

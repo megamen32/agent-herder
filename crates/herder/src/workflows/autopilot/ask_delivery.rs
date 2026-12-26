@@ -208,6 +208,7 @@ mod tests {
             effect: Effect::AskLeader { session: "s".into(), result_id: "r".into(), prompt: "p".into() },
             receipt: receipt.map(str::to_owned),
             attempts: 0,
+            handed: None,
         }
     }
 

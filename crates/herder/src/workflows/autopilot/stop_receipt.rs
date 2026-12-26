@@ -76,6 +76,7 @@ mod tests {
             effect: Effect::StopRun { run_key: run_key.into(), reason: "done".into() },
             receipt: receipt.map(str::to_owned),
             attempts: 0,
+            handed: None,
         }
     }
 

@@ -41,6 +41,7 @@ pub(super) fn reviewed(directory: &std::path::Path, owner: &Arc<Owner>, claude: 
         effect: Effect::AskLeader { session: run.reservation.leader.clone(), result_id: answer.id, prompt: "p".into() },
         receipt: Some(verdict.to_owned()),
         attempts: 0,
+        handed: None,
     }];
     chat.version += 1;
     assert!(store.compare_and_set(&chat, token).unwrap());

@@ -63,12 +63,12 @@ where
     E: Edges,
     F: Fn(&ChatRecord) -> Observation<'a>,
 {
-    run_once_with(enabled, store, edges, profile, chat, now_ms, false, None, observe).await
+    run_once_with(enabled, store, edges, profile, chat, now_ms, false, live::Voice::default(), observe).await
 }
 
 /// `run_once` with the delivery policy of the transport: `redeliver` hands out again the deliveries
 /// without a receipt (`live::plan_with`). Both production transports set it: they send
-/// through herder, which dedups by key. `mention` is the app the corrections name.
+/// through herder, which dedups by key. `voice`: how the messages of the account are written.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_once_with<'a, S, E, F>(
     enabled: bool,
@@ -78,7 +78,7 @@ pub async fn run_once_with<'a, S, E, F>(
     chat: &str,
     now_ms: u64,
     redeliver: bool,
-    mention: Option<&str>,
+    voice: live::Voice<'_>,
     observe: F,
 ) -> Result<Settled, S::Error>
 where
@@ -95,7 +95,7 @@ where
         let stored = token.existed.then(|| record.clone());
         let record = work_tabs::first_seen(record, token.existed, now_ms);
         let observation = observe(&record);
-        let (next, steps) = live::plan_with(record, observation, now_ms, redeliver, mention);
+        let (next, steps) = live::plan_with(record, observation, now_ms, redeliver, voice);
         if !must_save(stored.as_ref(), &next, &steps) {
             return Ok(Settled::Ran(vec![]));
         }
@@ -234,7 +234,7 @@ mod tests {
     struct Calls(RefCell<Vec<String>>);
 
     impl Edges for Calls {
-        async fn open(&self, _: &str, _: &str) -> Result<(), String> {
+        async fn open(&self, _: &str, _: &str, _: Option<&str>) -> Result<(), String> {
             unreachable!("no new chat in this test")
         }
 
@@ -242,11 +242,11 @@ mod tests {
             self.0.borrow_mut().push(format!("enqueue:{}", ask.key));
             Ok(())
         }
-        async fn deliver(&self, key: &str, _: &str) -> Result<Option<String>, String> {
+        async fn deliver(&self, key: &str, _: &str, _: Option<&str>) -> Result<Option<String>, String> {
             self.0.borrow_mut().push(format!("deliver:{key}"));
             Ok(Some(format!("msg-{key}")))
         }
-        async fn notify(&self, key: &str, _: &str) -> Result<Option<String>, String> {
+        async fn notify(&self, key: &str, _: &str, _: Option<&str>) -> Result<Option<String>, String> {
             self.0.borrow_mut().push(format!("notify:{key}"));
             Ok(None)
         }
@@ -392,13 +392,13 @@ mod tests {
     }
 
     impl Edges for FlakyStop {
-        async fn open(&self, _: &str, _: &str) -> Result<(), String> {
+        async fn open(&self, _: &str, _: &str, _: Option<&str>) -> Result<(), String> {
             unreachable!("no new chat in this test")
         }
 
         async fn enqueue(&self, _: &Ask) -> Result<(), String> { Ok(()) }
-        async fn deliver(&self, _: &str, _: &str) -> Result<Option<String>, String> { Ok(None) }
-        async fn notify(&self, _: &str, _: &str) -> Result<Option<String>, String> { Ok(None) }
+        async fn deliver(&self, _: &str, _: &str, _: Option<&str>) -> Result<Option<String>, String> { Ok(None) }
+        async fn notify(&self, _: &str, _: &str, _: Option<&str>) -> Result<Option<String>, String> { Ok(None) }
         async fn callback(&self, _: &str, _: &str, _: &str) -> Result<(), String> { Ok(()) }
         async fn stop(&self, run_key: &str, _: &str) -> Result<(), String> {
             self.stops.borrow_mut().push(run_key.to_owned());

@@ -52,7 +52,7 @@ mod tests {
             "reservation": {"worker": "w", "summarizer": "s", "leader": "l"}})).unwrap();
         run.state.corrections = corrections;
         run.declared = declared.map(|state| json!({"state": state}));
-        let pending = effect.into_iter().map(|effect| Intent { key: "ask".into(), effect, receipt: None, attempts: 0 }).collect();
+        let pending = effect.into_iter().map(|effect| Intent { key: "ask".into(), effect, receipt: None, attempts: 0, handed: None }).collect();
         Runtime { run: Some(run), pending, ..Runtime::default() }
     }
 
