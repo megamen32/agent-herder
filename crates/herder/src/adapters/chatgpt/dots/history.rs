@@ -8,6 +8,8 @@ use std::collections::{HashMap, HashSet};
 pub const MAX_PAGES: usize = 10;
 // Bound private evidence even when a malformed provider page is oversized.
 const MAX_PAGE_ITEMS: usize = 1000;
+/// How many rows of a room one read leaves for the next.
+const MAX_REMEMBERED: usize = 1000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoomBinding {
@@ -200,6 +202,15 @@ fn join(older: Vec<CheckedRow>, current: &[CheckedRow]) -> Result<Vec<CheckedRow
     Ok(joined)
 }
 
+/// The checked rows of a room that a read leaves for the next one, so that it asks only for what is new.
+/// A row that is edited or deleted later stays as it was seen once it has left the newest page.
+#[derive(Clone)]
+pub struct Remembered {
+    room: RoomBinding,
+    rows: Vec<CheckedRow>,
+    next: Option<String>,
+}
+
 pub struct RoomHistory {
     paging: Paging,
     room: RoomBinding,
@@ -274,6 +285,29 @@ impl RoomHistory {
         }
     }
 
+    /// Put what an earlier read saw before the rows of this one. Only when this read has reached a remembered row:
+    /// with none in common there may be messages in between, and the older pages are asked for as usual.
+    pub fn recall(&mut self, remembered: &Remembered) {
+        if self.stopped || remembered.room != self.room { return; }
+        let Some(first) = self.rows.first() else { return };
+        let Some(at) = remembered.rows.iter().position(|row| row.id == first.id) else { return };
+        let Ok(rows) = join(remembered.rows[..at].to_vec(), &self.rows) else { return };
+        self.rows = rows;
+        // This read may have just found the beginning of the room behind the oldest remembered row.
+        if at > 0 || self.next.is_some() { self.next = remembered.next.clone(); }
+    }
+
+    /// What the next read may recall: the newest `MAX_REMEMBERED` rows. A legacy cursor read leaves nothing.
+    pub fn remember(&self) -> Option<Remembered> {
+        if self.paging != Paging::Before || self.unseen_newer { return None; }
+        let skip = self.rows.len().saturating_sub(MAX_REMEMBERED);
+        let rows = self.rows[skip..].to_vec();
+        let next = if skip == 0 { self.next.clone() } else { rows.first().map(|row| row.id.clone()) };
+        Some(Remembered { room: self.room.clone(), rows, next })
+    }
+
+    pub fn pages(&self) -> usize { self.pages }
+
     // A second or later provider refusal (including 429) keeps the already
     // validated suffix. The transport remains responsible for the cooldown.
     pub fn older_failed(&mut self, requested: &str) -> Result<(),HistoryError> {
@@ -295,6 +329,10 @@ impl RoomHistory {
             omitted,pages_read:self.pages})
     }
 }
+
+#[cfg(test)]
+#[path = "history_recall_tests.rs"]
+mod recall_tests;
 
 #[cfg(test)]
 mod tests {

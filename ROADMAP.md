@@ -109,7 +109,6 @@
 - [ ] Незавершённый dispatch не должен переноситься на изменённый позиционный вызов.
 - [ ] Явный rerun DeepSeek: новая генерация в именах сессий и delivery-ключах; уже принятые операции сохраняют старые ключи `{id}:{key}` и имя сессии без `g0`.
 - [ ] `resume_intent` очищать только при сохранении следующего снапшота, а не на Running; reopen возвращает acceptance ЭТОГО плана (`workflow_run_changed` — проигравшему).
-- [ ] `continue_key` после просроченного предшественника (#1253): проверить, что слот самого предшественника тоже освобождён, если он ещё записан за ним.
 - [x] Тесты: `exported_cpu_budget_survives_prior_global_this_assignment` (limits после присваивания через `globalThis`) и `rerun_nonzero_frontier_invalidates_downstream_even_with_same_dependency_digest` (ненулевые `rev`/`issued_rev`, значение B и ключ C не меняются). Обе проверки отдельно прошли на `8c6d9f1` (1/1 каждая).
 - [ ] CI-флейки: recovery e2e «Codex did not reconcile the crash turn with the same owner».
 
@@ -262,7 +261,3 @@ TS-адаптер `ZcodeAdapter` и раннер `src/ahap-zcode-runner.ts` уд
 - [ ] `deploy/fleet/adapter_refresh.py` и `owner_list.py` написаны на Python рядом с `rollout-rust-http.py`, потому что делят с ним код. По AGENTS.md новый код должен быть на Rust: перенести вместе со скриптами выката.
 - [ ] Автопилот (`workflows/autopilot/bezbrowser.rs`) берёт профили только из аргументов запуска: новый аккаунт ChatGPT, подключённый через список, он увидит после перезапуска.
 - [ ] Встроенный Codex или OpenCode (URL), который не поднялся при запуске, без перезапуска не пересобирается: права на восстановление (production claim) добавляются в профиль только в памяти при старте.
-
-# Recovered create with a stored opt-out (2026-12-26, PR #1275)
-
-- [ ] A create that is repeated with a claude.ai sender after an interrupted attempt with `on_complete=none` enrolls the sender, but `notify_parent` still follows the stored opt-out, so in mode `all` no readiness callback is sent. A failed enrollment (`callback_store_busy`) is only in the log, not in the answer of the create.

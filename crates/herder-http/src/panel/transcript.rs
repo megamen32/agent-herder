@@ -51,7 +51,15 @@ pub(super) async fn transcript(
         .and_then(Value::as_array)
         .ok_or_else(|| error(StatusCode::BAD_GATEWAY, "invalid messages"))?;
     let complete = result.pointer("/page/complete") == Some(&Value::Bool(true));
-    Ok(Json(transcript_body(
-        &session, messages, complete, limit, offset, latest,
-    )))
+    let mut body = transcript_body(&session, messages, complete, limit, offset, latest);
+    // Display evidence comes only from the scoped owner read for this session,
+    // never from generic account quota telemetry or an older transcript page.
+    // The current scanner observation is independent of history pagination.
+    if latest && offset == 0 && result["session_ref"] == context["session_ref"]
+        && result["quota_stop"]["state"] == "waiting_for_quota"
+        && result["quota_stop"]["observedAtMs"].as_u64().is_some()
+    {
+        body["transcript"]["quotaStop"] = result["quota_stop"].clone();
+    }
+    Ok(Json(body))
 }

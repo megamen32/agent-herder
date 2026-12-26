@@ -85,6 +85,12 @@ impl WorkflowApplication {
                 && let Some(result) = job.result.as_mut().filter(|result| result.is_object())
             {
                 active = true;
+                // Expiry can end a continuation before admission transfers the slot.
+                if let Some(key) = call.args["continue_key"].as_str()
+                    && release_predecessor_slot(&result["dispatch"][key], allow_retry, now)
+                {
+                    result["dispatch"][key]["slot"] = Value::Null;
+                }
                 let dispatch = &mut result["dispatch"][&call.key];
                 unsent = proven_unsent && dispatch["dispatched"] != true
                     && dispatch["attempts"] == 1

@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { matchesSessionQuery } from "../src/web-ui/session-list.js";
 import { DEFAULT_THEME, applyTheme, normalizeTheme, readTheme, writeTheme } from "../src/web-ui/theme.js";
@@ -41,6 +41,15 @@ const queueState=(patch:Partial<QueueProcessingState>={}):QueueProcessingState=>
 });
 
 describe("mobile chat and session controls", () => {
+  it("keeps only the client chat-page type, not a second server pagination implementation", async () => {
+    expect(Object.keys(await import("../src/web/chat-query.js"))).toEqual([]);
+    expect(existsSync(new URL("../src/web/session-list-window.ts", import.meta.url))).toBe(false);
+    expect(main).toContain('import type {ChatPage} from "../web/chat-query.js"');
+    expect(main).toContain('/api/fleet/chats?');
+    expect(main).toContain('/api/sessions?panel=1&');
+    expect(readFileSync(new URL("../crates/herder-http/src/panel.rs", import.meta.url), "utf8")).toContain('.route("/api/fleet/chats", get(chats::list))');
+  });
+
   it("keeps recovery settings without mounting the retired Herder auto-compact panel", () => {
     expect(main).toContain('Восстановление сессий');
     expect(main).not.toContain('AutoCompactSettingsPanel');

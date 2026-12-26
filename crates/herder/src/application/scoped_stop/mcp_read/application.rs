@@ -141,7 +141,7 @@ impl<R: ScopedMessageReader + 'static> ApplicationPort for ScopedReadApplication
                     ));
                 }
             }
-            let (address, _) = match self.authority.resolve_session_read(
+            let (address, scope) = match self.authority.resolve_session_read(
                 identity,
                 &self.grants,
                 &session,
@@ -284,6 +284,7 @@ impl<R: ScopedMessageReader + 'static> ApplicationPort for ScopedReadApplication
                     ),
                 });
             }
+            let normal_page = cursor.is_none() && attachment.is_none();
             let result = self.reader.lock().map_err(|_| ()).and_then(|mut reader| {
                 if let Some((message, file)) = attachment {
                     let data = reader.read_attachment(&address, &message, &file)?;
@@ -354,19 +355,21 @@ impl<R: ScopedMessageReader + 'static> ApplicationPort for ScopedReadApplication
                 let identity = identity.clone();
                 let grants = self.grants.clone();
                 let instance = self.instance.clone();
+                let observation_address = address.clone();
+                let observation_session = session.clone();
                 schedule_index_observation(&self.index_observation.0, move |deadline| {
                     let observed = (|| {
                         let mut reader = reader.try_lock().ok()?;
                         let revision = authority
-                            .message_observation_revision(&identity, &grants, &session, &instance)
+                            .message_observation_revision(&identity, &grants, &observation_session, &instance)
                             .ok()?;
-                        let thread = reader.read_index_observation(&address, deadline).ok()??;
+                        let thread = reader.read_index_observation(&observation_address, deadline).ok()??;
                         Some((thread, revision))
                     })();
                     if let Some((thread, revision)) = observed {
                         let rows = crate::search::observation::codex_turns(&thread);
                         let _ = authority.enrich_session_messages_at(
-                            &identity, &grants, &session, &instance, &rows, &revision,
+                            &identity, &grants, &observation_session, &instance, &rows, &revision,
                         );
                     }
                 });
@@ -377,6 +380,12 @@ impl<R: ScopedMessageReader + 'static> ApplicationPort for ScopedReadApplication
                 }
                 Ok(mut data) => {
                     if data.get("page").is_some() {
+                        if normal_page
+                            && let Some(wait) = super::super::session_recovery::observed_quota::project(
+                                &self.authority, identity, &self.grants, &session, &address, &scope)
+                        {
+                            data["quota_stop"] = wait;
+                        }
                         data["page"] = crate::search::observation::public_page(data["page"].take());
                     }
                     Some(CallToolResult::structured(data))
