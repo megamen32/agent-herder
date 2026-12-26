@@ -2,6 +2,8 @@ import * as React from 'react';
 import {canDeleteOutboxEntry,isOutboxUnfinished,outboxStatusLabel,type OutboxEntry} from './composer-delivery.js';
 import './composer-queue.css';
 
+export interface UploadedImage { id: string; fileName: string; mimeType: string; bytes: number; url: string; kind?: "image" | "file" }
+
 type Address = Pick<OutboxEntry, 'hostId'>;
 
 export type DetailPin = {key:string; scope:unknown; hostId?:string};

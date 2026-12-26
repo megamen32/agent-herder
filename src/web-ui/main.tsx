@@ -5,7 +5,7 @@ import { detailQuery, resolveDetailHost, verifiedDetailAttributes } from './sess
 import {AUTOCONTINUE_HARNESS_IDS,loadAutocontinueHarnesses,saveAutocontinueHarness,type AutocontinueHarness,type WebSessionAutostartHarness} from "./autocontinue-harnesses.js";
 import * as React from "react";
 import { requestBrowserStop } from "./browser-stop.js";
-import type { AgentActivityStatistics } from "../session-statistics.js";
+import type { AgentActivityStatistics } from "./quota-panel.js";
 import { createRoot } from "react-dom/client";
 import {ComposerSendControl,QueueProcessingControl,VoiceComposerControl,isComposerSubmitShortcut} from "./composer-controls.js";
 import ReactMarkdown from "react-markdown";
@@ -25,7 +25,7 @@ import { NativePermissionStrip, decodeReadonlyPermissionMode, ReadonlyPermission
 import { ComposerQueue, canEditQueuedEntry, continuationEntries, deliveryHost, draftKey, hostOutbox, UnaddressedQueue, useHostDraft, pinnedHost, attachmentControls, attachmentsBlocked, attachmentUnavailable, attachmentBudgetLabel, sameAttachmentOwner, uploadComposerAttachments, photoReductionLabel, useAttachmentEpoch, type AttachmentControls, type DetailPin } from "./composer-queue.js";
 import {useHistoryUpdates,useHistoryScroll} from "./use-history-scroll.js";
 import { emptyInspectorText, pausesDetailPolling, sessionDetailsErrorText } from "./session-error-text.js";
-import { HarnessAutomationSettings, withAutopilotHarness } from "./harness-automation-settings.js";
+import { HarnessAutomationSettings, withAutopilotHarness, type AutopilotHarness } from "./harness-automation-settings.js";
 import "./styles.css";
 import "./codex-theme.css";
 import "./interface-polish.css";
@@ -68,7 +68,7 @@ import { readDisplayPreference, writeDisplayPreference, REASONING_DISPLAY_STORAG
 import { currentModelOption, modelSwitchSupported, requestModelChange, shortModelLabel, modelOptionLabel, modelSourceLabel } from "./model-chip.js";
 import { readSessionListSettings, writeSessionListSettings, SESSION_LIST_SHOW_COMPLETED_ARIA, SESSION_LIST_SHOW_COMPLETED_HINT, SESSION_LIST_SHOW_COMPLETED_LABEL } from "./session-list-preferences.js";
 import { readModelTimeline, writeModelTimeline, recordModelAt, modelAt, latestModel, type ModelTimelineEntry } from "./session-model-timeline.js";
-import type { UploadedImage } from "../session-images.js";
+import type { UploadedImage } from "./composer-queue.js";
 import type { HarnessCapabilities, SessionMessageView } from "../types/index.js";
 import "./workspace.css";
 import "./session-inspector.css";
@@ -137,7 +137,6 @@ function MinimaxExecPolicyPanel({ session }: { session: { hostId?: string; harne
     {error && <small className="permission-mode-error">{error}</small>}
   </section>;
 }
-type AutopilotHarness = "codex" | "opencode" | "claude" | "hermes" | "zcode" | "chatgpt" | "zai";
 type WebAutopilotPolicy = {
   schemaVersion: 1;
   enabled: boolean;
