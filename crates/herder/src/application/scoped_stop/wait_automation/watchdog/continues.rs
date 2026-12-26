@@ -17,10 +17,10 @@ use crate::store::Writer;
 pub(super) fn notify_parent(record: &AttributionRecord, cloud_parent: bool) -> bool {
     !record.callback_disabled
         && (cloud_parent
-            || [&record.created_by_session, &record.parent_session]
-                .into_iter()
-                .flatten()
-                .any(|peer| !crate::application::claude_web_parent::is_claude_web(peer)))
+            || record.created_by_session.is_some()
+            || record.parent_session.as_ref().is_some_and(|peer| {
+                !crate::application::claude_web_parent::is_claude_web(peer)
+            }))
 }
 
 /// Whether a claude.ai parent enrolled a callback for this session.

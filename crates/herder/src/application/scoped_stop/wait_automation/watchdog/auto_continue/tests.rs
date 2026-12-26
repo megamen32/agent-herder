@@ -32,7 +32,7 @@ fn a_parent_attribution_continues_and_a_muted_or_root_session_does_not() {
         (&agent, true),
         (&root, false),
         (&silent, false),
-        (&chat, false),
+        (&chat, true),
         (&muted_chat, false),
         (&misplaced, true),
     ] {
