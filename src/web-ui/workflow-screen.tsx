@@ -207,6 +207,7 @@ export interface WorkflowWorkspaceProps {
   creating?: boolean;
   busy?: boolean;
   operationError?: string;
+  writeRefreshWarning?: string;
   pendingStart?: PendingStart;
   onRetryStart?: () => void;
   onSectionChange?: (section: WorkflowSection) => void;
@@ -233,7 +234,7 @@ export function WorkflowWorkspace({
   draftSource,
   creating = false,
   busy = false,
-  operationError, pendingStart, onRetryStart,
+  operationError, writeRefreshWarning, pendingStart, onRetryStart,
   onSectionChange,
   onSelectDefinition,
   onReloadDefinition,
@@ -271,6 +272,7 @@ export function WorkflowWorkspace({
 
     <nav className="workflow-tabs" aria-label="Разделы workflows">{(Object.keys(sectionLabels) as WorkflowSection[]).map((id) => <button type="button" aria-current={section === id ? "page" : "false"} key={id} onClick={() => chooseSection(id)}>{sectionLabels[id]}<span>{id === "definitions" ? overview.definitions.length : id === "automations" ? overview.automations.length : id === "executions" ? overview.executions.length : overview.activeRuns.length}</span></button>)}</nav>
     {operationError && <div className="workflow-operation-error" role="alert">{operationError}</div>}
+    {writeRefreshWarning && <div className="workflow-operation-error" role="alert">{writeRefreshWarning}</div>}
     {pendingStart && <div className="workflow-operation-error" role={pendingStart.reason ? "alert" : "status"}>Запуск принят: {pendingStart.run_id} · {statusLabel[pendingStart.status]} (при принятии), {pendingStart.reason ? `сведения не загрузились: ${pendingStart.reason}` : "загружаю сведения…"}{pendingStart.reason && <button type="button" disabled={busy} onClick={onRetryStart}>Повторить чтение запуска</button>}</div>}
 
     {section === "definitions" && <div className="workflow-definition-layout">
@@ -325,6 +327,30 @@ export function WorkflowWorkspace({
   </div>;
 }
 
+type WorkflowWriteReceipt = {kind: "saved" | "deleted"; value: WorkflowDefinition} | {kind: "automation"; value: WorkflowAutomation};
+export function matchesWorkflowSave(saved: WorkflowDefinition, name: string, source: string, previous?: WorkflowDefinition): boolean {
+  return saved.name === name && saved.source === source && Number.isSafeInteger(saved.revision) && saved.revision > 0
+    && (!previous || saved.revision > previous.revision || saved.revision === previous.revision && source === previous.source);
+}
+export function matchesWorkflowDelete(removed: WorkflowDefinition, previous: WorkflowDefinition): boolean {
+  return removed.name === previous.name && removed.revision === previous.revision && removed.source === previous.source;
+}
+export function matchesWorkflowAutomation(saved: WorkflowAutomation, previous: WorkflowAutomation, enabled: boolean): boolean {
+  return saved.id === previous.id && saved.workflowName === previous.workflowName && saved.enabled === enabled
+    && Number.isSafeInteger(saved.revision) && saved.revision === previous.revision + 1;
+}
+/** Project only facts confirmed by the existing owner's exact write receipt. */
+export function projectWorkflowWrite(current: WorkflowOverview, receipt: WorkflowWriteReceipt): WorkflowOverview {
+  if (receipt.kind === "automation") {
+    return {...current, automations: current.automations.map(row => row.id === receipt.value.id && row.revision <= receipt.value.revision ? receipt.value : row)};
+  }
+  const {name, revision, updatedAt} = receipt.value;
+  if (current.definitions.some(row => row.name === name && row.revision > revision)) return current;
+  const definitions = current.definitions.filter(row => row.name !== name);
+  if (receipt.kind === "deleted") return {...current, definitions, automations: current.automations.filter(row => row.workflowName !== name)};
+  return {...current, definitions: [...definitions,{name,revision,updatedAt}].sort((a,b)=>a.name.localeCompare(b.name))};
+}
+
 const defaultClient = createWorkflowClient();
 export function WorkflowScreen({ client = defaultClient }: { client?: WorkflowClient }) {
   const [overview, setOverview] = React.useState<WorkflowOverview>(EMPTY_OVERVIEW);
@@ -336,6 +362,7 @@ export function WorkflowScreen({ client = defaultClient }: { client?: WorkflowCl
   const [busy, setBusy] = React.useState(false);
   const [error, setError] = React.useState("");
   const [operationError, setOperationError] = React.useState("");
+  const [writeRefreshWarning, setWriteRefreshWarning] = React.useState("");
   const [selectedExecution, setSelectedExecution] = React.useState<WorkflowExecution>();
   const [acceptedStarts, setAcceptedStarts] = React.useState<Map<string, PendingStart>>(() => new Map());
   const selectionVersion = React.useRef(0);
@@ -400,7 +427,7 @@ export function WorkflowScreen({ client = defaultClient }: { client?: WorkflowCl
       try {
         const next = await client.list(selectedExecution?.id);
         if (active && request === executionRequest.current) {
-          setOverview(next);
+          setOverview(next); setWriteRefreshWarning("");
           setSelectedExecution((current) => [...next.activeRuns, ...next.executions].find((run) => run.id === current?.id) ?? next.activeRuns[0] ?? next.executions[0]);
         }
       } catch { /* Keep the last snapshot; the next refresh will retry. */ }
@@ -415,22 +442,42 @@ export function WorkflowScreen({ client = defaultClient }: { client?: WorkflowCl
     catch (cause) { setOperationError(cause instanceof Error ? cause.message : "Операция не выполнена"); }
     finally { setBusy(false); }
   };
+  const projectWrite = (receipt: WorkflowWriteReceipt) => { ++executionRequest.current; setOverview(current => projectWorkflowWrite(current, receipt)); };
+  const refreshConfirmedWrite = async (label: string) => {
+    const request = ++executionRequest.current;
+    try { const next = await client.list(); if (request === executionRequest.current) { setOverview(next); setWriteRefreshWarning(""); } }
+    catch (cause) { if (request === executionRequest.current) setWriteRefreshWarning(`${label}. Не удалось обновить список: ${cause instanceof Error ? cause.message : String(cause)}`); }
+  };
   const save = () => operate(async () => {
     if (!creating && !definition) return;
     ++graphRequest.current;
-    const version = selectionVersion.current;
+    const version = selectionVersion.current, name = creating ? draftName.trim() : definition!.name, previous = creating ? undefined : definition;
     const saved = creating
-      ? await client.createDefinition({ name: draftName.trim(), source: draftSource })
-      : await client.updateDefinition(definition!.name, { source: draftSource, expectedRevision: definition!.revision });
+      ? await client.createDefinition({ name, source: draftSource })
+      : await client.updateDefinition(name, { source: draftSource, expectedRevision: definition!.revision });
+    if (!matchesWorkflowSave(saved,name,draftSource,previous)) throw new Error("Не удалось подтвердить квитанцию сохранения сценария");
+    projectWrite({kind:"saved",value:saved});
     if (version === selectionVersion.current) { setDefinition(saved); setDraftName(saved.name); setDraftSource(saved.source); setCreating(false); }
-    const refreshed = await client.getDefinition(saved.name);
-    if (version === selectionVersion.current && refreshed.revision === saved.revision) setDefinition(refreshed);
-    setOverview(await client.list());
+    try {
+      const refreshed = await client.getDefinition(saved.name);
+      if (version === selectionVersion.current && refreshed.name === saved.name && refreshed.revision === saved.revision) setDefinition(refreshed);
+    } catch (cause) {
+      const message = cause instanceof Error ? cause.message : String(cause);
+      if (version === selectionVersion.current) setDefinition(current => current?.name === saved.name && current.revision === saved.revision ? {...current,graphError:message} : current);
+      setOperationError(`Сценарий сохранён. Не удалось перечитать определение: ${message}`); return;
+    }
+    await refreshConfirmedWrite("Сценарий сохранён");
   });
   const remove = () => {
     if (!definition || !window.confirm(`Удалить workflow «${definition.name}»?`)) return;
     const version = selectionVersion.current;
-    void operate(async () => { await client.deleteDefinition(definition.name, definition.revision); if (version === selectionVersion.current) { selectionVersion.current += 1; setDefinition(undefined); setDraftName(""); setDraftSource(""); } setOverview(await client.list()); });
+    void operate(async () => {
+      const removed = await client.deleteDefinition(definition.name, definition.revision);
+      if (!matchesWorkflowDelete(removed,definition)) throw new Error("Не удалось подтвердить квитанцию удаления сценария");
+      projectWrite({kind:"deleted",value:removed});
+      if (version === selectionVersion.current) { selectionVersion.current += 1; setDefinition(undefined); setDraftName(""); setDraftSource(""); }
+      await refreshConfirmedWrite("Сценарий удалён");
+    });
   };
   const rememberStart = (name: string, receipt: PendingStart) => setAcceptedStarts(current => new Map(current).set(name, receipt));
   const clearStart = (name: string, id: string) => setAcceptedStarts(current => {
@@ -470,9 +517,11 @@ export function WorkflowScreen({ client = defaultClient }: { client?: WorkflowCl
     if (!update) return;
     void operate(async () => {
       const result = await client.setAutomationEnabled(automation.id, update);
-      setOverview(await client.list());
+      if (!matchesWorkflowAutomation(result,automation,update.enabled)) throw new Error("Не удалось подтвердить квитанцию изменения автоматизации");
+      projectWrite({kind:"automation",value:result});
       const failure = scheduleFailure(result, update.enabled);
-      if (failure) throw new Error(failure);
+      if (failure) setOperationError(failure);
+      await refreshConfirmedWrite("Настройка автоматизации сохранена");
     });
   };
   const inspectExecution = async (execution: WorkflowExecution) => {
@@ -504,7 +553,7 @@ export function WorkflowScreen({ client = defaultClient }: { client?: WorkflowCl
 
   if (loading) return <div className="workflow-page-state" role="status"><span className="workflow-loading-dot" />Загружаю рабочие процессы…</div>;
   if (error) return <div className="workflow-page-state workflow-page-error" role="alert"><strong>Не удалось открыть рабочие процессы</strong><span>{error}</span><button type="button" className="quiet-button" onClick={() => void load()}>Повторить</button></div>;
-  return <WorkflowWorkspace overview={overview} definition={definition} selectedExecution={selectedExecution} draftName={draftName} draftSource={draftSource} creating={creating} busy={busy} operationError={operationError} pendingStart={definition && acceptedStarts.get(definition.name)} onRetryStart={retryStart}
+  return <WorkflowWorkspace overview={overview} definition={definition} selectedExecution={selectedExecution} draftName={draftName} draftSource={draftSource} creating={creating} busy={busy} operationError={operationError} writeRefreshWarning={writeRefreshWarning} pendingStart={definition && acceptedStarts.get(definition.name)} onRetryStart={retryStart}
     onSelectDefinition={(name) => {
       if (!name || name === definition?.name || !canLeaveDraft()) return;
       void operate(() => openDefinition(name));
