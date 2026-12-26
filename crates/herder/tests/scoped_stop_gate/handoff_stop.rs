@@ -451,6 +451,70 @@ async fn rust_owner_stop_selects_confirmed_receipt_and_deduplicates_interrupt() 
     assert_eq!(interrupt.calls.load(Ordering::SeqCst), calls_after_first);
 }
 
+/// A workflow gives up an expired ask and its stop reaches the owner late: the
+/// chat already works on the next delivery, which must keep running unheld.
+#[tokio::test]
+async fn late_stop_of_an_older_delivery_leaves_the_newer_one_alone() {
+    use herder::application::scoped_stop::mcp_stop::ScopedStopApplication;
+
+    struct Turn(&'static str);
+    impl BoundedNativeHandoff for Turn {
+        fn submit_bounded(&self, p: DispatchPlan, _: &str, _: &RequestKey) -> Result<Admission, SubmitError> {
+            if self.0.is_empty() {
+                return Err(SubmitError::DefinitelyNotSent { reason: "refused".into() });
+            }
+            Ok(Admission::from(NativeReceipt { target: p.target, native_id: self.0.into() }))
+        }
+    }
+
+    let f = Fixture::new();
+    create(&f);
+    let a = address();
+    let deliver = |intent: &'static str, key: &'static str, turn: &'static str| {
+        let p = plan();
+        f.prepare(intent, key, &p);
+        let b = binding(&a, intent, key);
+        assert!(f.authority().claim(&identity(), &grants(), &b, "scope-1", &p, "message", "t").unwrap());
+        let sent = f.authority().handoff(&identity(), &grants(), &b, "scope-1", p, "message", "t", &Turn(turn));
+        assert_eq!(matches!(sent, Ok(DurableDispatch::Admitted(_))), !turn.is_empty());
+    };
+    let interrupt = Arc::new(Interrupt { calls: AtomicUsize::new(0), lost: false });
+    let mut stop_grants = grants();
+    stop_grants.push(Grant {
+        principal: PrincipalId("alice".into()),
+        resource: PrivateResource::Session(SessionRef("issued".into())),
+        action: Action::Read,
+    });
+    let app = ScopedStopApplication::new_with_interrupt(f.authority(), a.instance.clone(), stop_grants, interrupt.clone());
+    let stop = async |key: &str| {
+        let request = catalog::Request::Stop(catalog::Stop::Stop {
+            session_ref: "issued".into(),
+            request_key: format!("stop-{key}"),
+            expected_delivery_key: Some(key.into()),
+        });
+        app.call(&identity(), request).await.unwrap().structured_content.unwrap()["native_interrupt"].clone()
+    };
+    let held = || {
+        Connection::open(&f.db).unwrap()
+            .query_row("SELECT count(*) FROM humanstop_holds WHERE scope_ref='session:issued' AND released_at IS NULL", [], |r| r.get::<_, i64>(0))
+            .unwrap()
+    };
+
+    deliver("i", "old", "turn-0");
+    deliver("i2", "new", "turn-1");
+    assert_eq!(stop("old").await, "required_or_reconcile");
+    assert_eq!((held(), interrupt.calls.load(Ordering::SeqCst)), (0, 0));
+
+    // Nothing came after a refused delivery: its stop still holds the session.
+    deliver("i3", "refused", "");
+    assert_eq!(stop("refused").await, "required_or_reconcile");
+    assert_eq!((held(), interrupt.calls.load(Ordering::SeqCst)), (1, 0));
+
+    // The stop of the current delivery works as before.
+    assert_eq!(stop("new").await, "acknowledged");
+    assert_eq!((held(), interrupt.calls.load(Ordering::SeqCst)), (1, 1));
+}
+
 #[test]
 fn lost_handoff_is_unknown_and_never_replayed() {
     let f = Fixture::new();
