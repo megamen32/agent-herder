@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { ragIndexNoticeRu } from "../src/web-ui/rag-search-view.js";
+import { ragIndexNoticeRu, recordRagSearchEvent, ragSearchWarning } from "../src/web-ui/rag-search-view.js";
 
 /**
  * Поиск по сессиям и список сессий говорят прямо: пустой индекс назван
@@ -72,5 +72,24 @@ describe("тексты панели", () => {
     expect(rag).toContain("Индекс поиска пуст");
     expect(rag).not.toContain("Обработано {settings.run.processed || 0}, фрагментов {settings.run.indexed || 0}.");
     expect(rag).not.toContain("Индексация остановилась: {settings.run.error");
+  });
+});
+
+
+describe("доказательство завершения потока поиска", () => {
+  it("не принимает фазу, время или некорректный список за результат", () => {
+    const initial={exact:false,semantic:false,complete:false};
+    const exact=recordRagSearchEvent(initial,{type:"results",source:"exact",results:[]});
+    expect(exact).toEqual({...initial,exact:true});
+    for(const event of [{type:"phase",stage:"semantic"},{type:"results",source:"semantic",results:null},{type:"results",source:"other",results:[]}])expect(recordRagSearchEvent(exact,event)).toEqual(exact);
+    expect(ragSearchWarning(exact)).toBe("Результаты поиска неполные");
+    const complete=recordRagSearchEvent(exact,{type:"complete",semanticMs:2});
+    expect(complete.semantic).toBe(false);expect(ragSearchWarning(complete)).toBe("Результаты поиска неполные");
+    const both=recordRagSearchEvent(complete,{type:"results",source:"semantic",results:[]});
+    expect(ragSearchWarning(both)).toBe("");
+    const failed=recordRagSearchEvent(both,{type:"error",message:"fixture error"});
+    expect(ragSearchWarning(failed)).toBe("Результаты поиска неполные: fixture error");
+    expect(ragSearchWarning(both,"broken read")).toBe("Результаты поиска неполные: broken read");
+    expect(initial).toEqual({exact:false,semantic:false,complete:false});
   });
 });
