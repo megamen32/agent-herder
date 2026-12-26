@@ -122,6 +122,8 @@ fn watchdog_live_status_blocks_permission_archive_and_failed_turns() {
         (false, true, false, None, None),
         (false, false, true, None, None),
         (true, false, false, Some("failed"), Some("running")),
+        (true, false, true, None, Some("running")),
+        (true, true, true, None, None),
     ] {
         assert_eq!(live_status(busy, permission, archived, outcome), expected);
     }
