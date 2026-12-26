@@ -67,6 +67,16 @@ pub fn listed(dot: &str, answer: &Value) -> Vec<(String, Option<String>, Value, 
         .collect()
 }
 
+/// Display evidence only, not a room admission or turn status.
+pub fn display_activity(answer: &Value) -> crate::adapters::browser::BrowserActivity {
+    use crate::adapters::browser::BrowserActivity::{Busy, Idle, Unknown};
+    let Some(rows) = answer["tasks"].as_array() else { return Unknown; };
+    let valid = |row: &Value| row["id"].as_str().and_then(session_id).is_some();
+    if rows.iter().any(|row| valid(row) && row["status"] == "in_progress") { return Busy; }
+    if answer["tasksComplete"] == true && rows.iter().all(|row| valid(row)
+        && matches!(row["status"].as_str(), Some("complete" | "needs_attention"))) { Idle } else { Unknown }
+}
+
 /// The transcript of an opened task, oldest first, and whether the site has more before it: what the page loaded for it, or
 /// the rows it shows when it did not load them again. `None` when the task was not opened.
 pub fn transcript(answer: &Value) -> Option<(Vec<NormalizedMessage>, bool)> {
@@ -128,6 +138,23 @@ mod tests {
 
     fn task() -> Task {
         Task { dot: dot(), topic: topic(), status: Some("in_progress".into()), description: Some("Идёт".into()) }
+    }
+
+    #[test]
+    fn display_activity_requires_exact_tasks_and_explicit_complete_idle() {
+        use crate::adapters::browser::BrowserActivity::{Busy, Idle, Unknown};
+        let row = |status: &str| json!({"id":topic(),"status":status});
+        for (answer, expected) in [
+            (json!({"tasks":[row("in_progress")],"tasksComplete":false}), Busy),
+            (json!({"tasks":[row("complete")],"tasksComplete":true}), Idle),
+            (json!({"tasks":[],"tasksComplete":true}), Idle),
+            (json!({"tasks":[row("needs_attention")],"tasksComplete":true}), Idle),
+            (json!({"tasks":[row("complete")],"tasksComplete":false}), Unknown),
+            (json!({"tasks":[row("complete")]}), Unknown),
+            (json!({"tasks":null,"tasksComplete":true}), Unknown),
+            (json!({"tasks":[row("future")],"tasksComplete":true}), Unknown),
+            (json!({"tasks":[{"id":"bad","status":"in_progress"}],"tasksComplete":true}), Unknown),
+        ] { assert_eq!(display_activity(&answer),expected); }
     }
 
     #[test]

@@ -68,6 +68,10 @@ impl WorkflowApplication {
                     .ok_or_else(|| "cloud callback is unavailable".to_owned())?;
                 callback.send(session_ref, message, &call.key)
             }
+            "git" if call.args["op"] == "pull" => {
+                let url = call.args["url"].as_str().ok_or("git pull url is required")?;
+                autopilot::pull(url, std::path::Path::new("gh")).await
+            }
             "git" => {
                 let path = call.args["path"]
                     .as_str()

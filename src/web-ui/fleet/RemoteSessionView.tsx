@@ -39,7 +39,27 @@ import {fleetSessionStatus} from './session-labels.js';
 import {readStoredOutbox,writeStoredOutbox,appendOutboxEntry,updateOutboxEntry,newInputId,classifyMessageDelivery,reconcileMessageStatus,deliveryConnectionFailure,outboxStatusLabel,readDefaultDeliveryMode,type OutboxEntry,type DeliveryMode} from '../composer-delivery.js';
 import {projectDeliveredChat} from '../delivered-chat.js';
 import {QuotaStopLine} from '../quota-recovery-controls.js';
-type View={hostId:string;details:{session:{id:string;harness:string;hostId?:string;title?:string;cwd?:string;model?:string;status?:string;meta?:{humanStopHeld?:unknown}};historyUnavailable?:boolean;readOnly?:boolean;messages?:SessionMessageView[]}};
+type DotDisplay = {harness?:string;meta?:unknown};
+function dotObservation(session: DotDisplay | undefined) {
+ return session?.harness==='chatgpt' ? session.meta as {dotDisplayActivity?:unknown;dotDisplayObservedAtMs?:unknown}|undefined : undefined;
+}
+/** Presentation only. Native status continues to control sends and stops. */
+export function dotDisplayActivity(session: DotDisplay | undefined, now=Date.now()): 'running'|'idle'|'unknown'|undefined {
+ const {dotDisplayActivity:value,dotDisplayObservedAtMs:at}=dotObservation(session)??{};
+ if(value==='unknown')return 'unknown';
+ if(value!=='running'&&value!=='idle')return undefined;
+ return typeof at==='number'&&Number.isSafeInteger(at)&&at>0&&now>=at&&now-at<30*60_000 ? value : 'unknown';
+}
+export function dotDisplayLabel(session: DotDisplay | undefined, now=Date.now()):string|undefined {
+ const activity=dotDisplayActivity(session,now);
+ if(activity===undefined)return undefined;
+ if(activity==='unknown')return 'Статус не подтверждён';
+ const at=dotObservation(session)?.dotDisplayObservedAtMs as number;
+ const time=new Date(at).toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit'});
+ return `При последней проверке в ${time}: ${activity==='running'?'занят':'свободен'}`;
+}
+
+type View={hostId:string;details:{session:{id:string;harness:string;hostId?:string;title?:string;cwd?:string;model?:string;status?:string;meta?:{humanStopHeld?:unknown;dotDisplayActivity?:unknown}};historyUnavailable?:boolean;readOnly?:boolean;messages?:SessionMessageView[]}};
 function matchesOwnerSession(address:MeshAddress,session:View['details']['session']|undefined):boolean {
  return session?.id===address.nativeSessionId&&session.harness===address.harness
   &&(session.hostId===undefined||session.hostId===address.hostId);
@@ -374,7 +394,7 @@ export function RemoteSessionView({address,host,scope,cache,onClose,renderMessag
  };
  const link=fleetSessionLink(host,captured),session=currentView?.details.session;
  return <section className="chat-pane remote-chat-pane" {...verifiedDetailAttributes({id:captured.nativeSessionId,harness:captured.harness,hostId:captured.hostId},currentView?.details.session,freshHistory&&!error)} aria-label="Чат удалённой сессии">
-  <header className="chat-header"><button className="quiet-button mobile-back" type="button" onClick={onClose}>← Сессии</button><div className="chat-heading"><h2>{session?.title??captured.nativeSessionId}</h2><span className="chat-session-state" title={session?.cwd}>{host.label} · {captured.harness} · {fleetSessionStatus(session?.status??'unknown')} {session?.model?`· ${session.model}`:''}</span></div><div className="header-actions"><button type="button" className="quiet-button" onClick={refresh}>Обновить</button><button type="button" className="quiet-button" disabled={!available||!!action||actionUnknown} onClick={()=>void control('resume')}>{action==='resume'?'Продолжаю…':'Продолжить'}</button><button type="button" className="danger-button" disabled={!available||!!action||actionUnknown} onClick={()=>void control('stop')}>{action==='stop'?'Останавливаю…':'Остановить'}</button>{link&&<details><summary aria-label="Дополнительно">•••</summary><a href={link}>Отдельный кабинет ↗</a></details>}</div></header>
+  <header className="chat-header"><button className="quiet-button mobile-back" type="button" onClick={onClose}>← Сессии</button><div className="chat-heading"><h2>{session?.title??captured.nativeSessionId}</h2><span className="chat-session-state" title={session?.cwd}>{host.label} · {captured.harness} · {(dotDisplayLabel(session)??fleetSessionStatus(session?.status??'unknown'))} {session?.model?`· ${session.model}`:''}</span></div><div className="header-actions"><button type="button" className="quiet-button" onClick={refresh}>Обновить</button><button type="button" className="quiet-button" disabled={!available||!!action||actionUnknown} onClick={()=>void control('resume')}>{action==='resume'?'Продолжаю…':'Продолжить'}</button><button type="button" className="danger-button" disabled={!available||!!action||actionUnknown} onClick={()=>void control('stop')}>{action==='stop'?'Останавливаю…':'Остановить'}</button>{link&&<details><summary aria-label="Дополнительно">•••</summary><a href={link}>Отдельный кабинет ↗</a></details>}</div></header>
   {cached&&<p className="cached-view-notice" role="status">{readOnly?'Сохранённая история · только чтение':'Сохранённая история · команды доступны после восстановления связи'}</p>}{error&&<p role="alert" className="remote-chat-error">{error}</p>}{actionUnknown&&<p role="status" className="remote-chat-error">Результат предыдущей команды не подтверждён. Повторные команды управления заблокированы; история и проверка доставки доступны.</p>}
   <div className="chat-scroll" ref={scroll}
    onScroll={event=>{if(scrolledUp(event.currentTarget))readOlder(event.currentTarget.scrollTop);}}

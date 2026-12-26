@@ -9,7 +9,7 @@ mod tests;
 pub const PAUSE_SECONDS: u64 = 24 * 60 * 60;
 /// Corrections in a row without a word from a person or the thread that gave the task. At the limit the run
 /// pauses and asks; the answer starts the count again.
-pub const MAX_CORRECTIONS: usize = 20;
+pub const MAX_CORRECTIONS: usize = 60;
 /// Results in a row that change nothing before the run pauses and asks.
 pub const MAX_SAME_RESULTS: usize = 3;
 /// Done or blocked claims of the executor the leader returns before the run pauses and asks.

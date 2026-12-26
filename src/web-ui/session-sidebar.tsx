@@ -9,6 +9,7 @@ import {SessionQuickFilters, type SessionStatusFilter, type SessionQuickFilterCo
 import {SESSION_LIST_SHOW_COMPLETED_ARIA, SESSION_LIST_SHOW_COMPLETED_HINT, SESSION_LIST_SHOW_COMPLETED_LABEL} from './session-list-preferences.js';
 import {RescanButton} from './rescan-button.js';
 import type {ViewCacheSettings} from './fleet/view-cache.js';
+import {dotDisplayActivity, dotDisplayLabel} from './fleet/RemoteSessionView.js';
 import './session-sidebar.css';
 
 /** Display-only override for an already-listed terminal row with fresh, exact activity proof. */
@@ -285,13 +286,13 @@ export function SessionList({ scope,onScope,onClearFilters,onCreate,error,pendin
         const key = keyOf(session);
         const title = cleanSessionTitle(session.title) || session.title || session.id;
         const awaitingPermission = session.needsPermission === true;
-        const label = awaitingPermission ? "Ждёт вашего решения" : statusLabel(session.status);
-        const statusClassValue = awaitingPermission ? "waiting" : statusClass(session.status);
+        const label = awaitingPermission ? "Ждёт вашего решения" : (dotDisplayLabel(session) ?? statusLabel(session.status));
+        const statusClassValue = awaitingPermission ? "waiting" : statusClass(dotDisplayActivity(session) ?? session.status);
         return <div className="session-row-wrap" role="listitem" style={{ "--depth": depth } as React.CSSProperties} key={draftKey(key, session.hostId)}>
           {hasChildren ? <button className="session-fold" aria-label={`Дочерние сессии: ${title}`} onClick={() => onToggleChildren(key)}>{collapsedChildren.has(key) ? "›" : "⌄"}</button> : <span className="session-fold-placeholder" />}
           <div className="session-card">
             <SessionSidebarRow activityRows={activityRows} activityNowMs={Date.now()} session={session} title={title} selected={key === activeKey && session.hostId === activeHost} pinned={pins.includes(sessionPinKey(session) ?? '')}
-              canPin={!!pinScope && !!sessionPinKey(session)} canMoveToProject={session.harness === "chatgpt" || session.harness === "zai"} onMoveToProject={() => { /* move-to-project: выбор проекта + ChatGPT API — готовится */ }} statusClass={statusClassValue} statusOverride={awaitingPermission ? label : undefined}
+              canPin={!!pinScope && !!sessionPinKey(session)} canMoveToProject={session.harness === "chatgpt" || session.harness === "zai"} onMoveToProject={() => { /* move-to-project: выбор проекта + ChatGPT API — готовится */ }} statusClass={statusClassValue} statusOverride={awaitingPermission || dotDisplayActivity(session) !== undefined ? label : undefined}
               autopilotOn={isSessionOnAutopilot ? isSessionOnAutopilot(session.harness, session.id) : false}
               onSelect={() => onSelect(key, session)} onPin={() => {const pin = sessionPinKey(session); if (pin) onPin(pin);}} />
 

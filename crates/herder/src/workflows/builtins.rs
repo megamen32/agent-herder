@@ -31,6 +31,8 @@ const API_NOTES: &str = r#"// Workflow sandbox API: generated from the engine fa
 // Cancelling a run interrupts its synchronous script and requests a stop for each open child session.
 //   The cancellation events record the outcome of each stop request.
 // Reading outside the sandbox:
+// - git({ op: "pull", url }) reads https://github.com/OWNER/REPO/pull/N through signed-in gh.
+//   Returns url, state, draft, branch, mergeable and checks (passed count, failed names with detailsUrl, pending names).
 // - git({ op: "branches", path, main }) lists the branches of a repository on this host. It only
 //   reads, the host assembles every git argument, and one call is limited to 20 s.
 // - git({ op: "diff", path, base, head, files, max_bytes }) returns bounded diff hunks and file statistics.

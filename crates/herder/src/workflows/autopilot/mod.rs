@@ -340,3 +340,4 @@ mod e2e_chain_tests;
 mod chatgpt_e2e_tests;
 #[cfg(test)]
 mod chatgpt_chain_tests;
+pub(super) use facts::pull;
