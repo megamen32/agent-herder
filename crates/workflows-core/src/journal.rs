@@ -248,6 +248,12 @@ mod tests {
         let loaded: JournalValue = serde_json::from_value(persisted).unwrap();
         assert!(loaded.is_ok());
         assert_eq!(journal_response(&loaded, &Value::Null, None), json!({"done": true, "ok": true, "undefined": true}));
+        let mut journal = Journal::from([("step:empty#1@-".into(), loaded)]);
+        sequence_journal(&mut journal);
+        let persisted = serde_json::to_value(&journal).unwrap();
+        let restored: Journal = serde_json::from_value(persisted).unwrap();
+        assert_eq!(journal_response(&restored["step:empty#1@-"], &Value::Null, None),
+            json!({"done": true, "ok": true, "undefined": true, "ordered": true, "resolutionOrder": 0}));
     }
 
     #[test]
