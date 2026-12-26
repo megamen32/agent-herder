@@ -99,7 +99,7 @@ mod tests {
     use super::*;
 
     fn row(id: &str) -> NormalizedMessage {
-        NormalizedMessage { id: id.into(), role: Role::User, text: id.into(), attachments: vec![], create_time: None, model: None, phase: None, completion_status: None, end_turn: None }
+        NormalizedMessage { id: id.into(), role: Role::User, text: id.into(), attachments: vec![], create_time: None, model: None, phase: None, completion_status: None, end_turn: None, tools: None }
     }
 
     #[test]

@@ -50,7 +50,7 @@ mod tests {
 
     fn row(id: &str, role: Role, ended: bool) -> NormalizedMessage {
         NormalizedMessage { id: id.into(), role, text: format!("whole {id}"), attachments: vec![], create_time: Some(1.0), model: None, phase: None,
-            completion_status: Some("finished_successfully".into()), end_turn: ended.then_some(true) }
+            completion_status: Some("finished_successfully".into()), end_turn: ended.then_some(true), tools: None }
     }
     fn turn(prompt: &str, answer: &str) -> Confirmed {
         let part = |id: &str| Answer { message_id: id.into(), text: format!("part {id}") };

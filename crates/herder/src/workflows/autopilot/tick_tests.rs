@@ -94,7 +94,7 @@ fn msg(id: &str, text: &str) -> NormalizedMessage {
         model: None,
         phase: None,
         completion_status: answer.then(|| "finished_successfully".into()),
-        end_turn: answer.then_some(true),
+        end_turn: answer.then_some(true), tools: None,
     }
 }
 fn roles() -> Reservation {

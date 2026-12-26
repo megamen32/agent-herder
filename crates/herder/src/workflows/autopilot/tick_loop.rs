@@ -159,7 +159,7 @@ mod tests {
             model: None,
             phase: None,
             completion_status: status.map(str::to_owned),
-            end_turn: end,
+            end_turn: end, tools: None,
         }
     }
 

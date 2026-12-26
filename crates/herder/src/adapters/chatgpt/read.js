@@ -76,10 +76,17 @@ async function readChatGpt(request, {list, activity, conversation, newestFirst, 
   // A turn with tools has final messages with `end_turn: true` BEFORE its tool calls (live 24.12, the answer of the first
   // step). A tool call or its result after such a message in the same turn means the turn goes on: its `end_turn` is not the end.
   let toolsAfter = false;
+  // The answer that ends the turn, until the walk reaches the turn's prompt: `tools` says whether the turn called any tool. It stays
+  // unset where the data do not say it: a reasoning model hides its calls in its thoughts, and a walk cut short saw only a part.
+  let ends = null, hidden = false;
   for (const m of data ? newestFirst(data) : []) {
     traversed++;
     const role = m?.author?.role;
-    if (role === 'user') toolsAfter = false;
+    if (m?.content?.content_type === 'thoughts') hidden = true;
+    if (role === 'user') {
+      if (ends && (toolsAfter || !hidden)) ends.tools = toolsAfter;
+      toolsAfter = hidden = false, ends = null;
+    }
     if (!publicMessage(m)) {
       if (role === 'tool' || (role === 'assistant' && typeof m?.recipient === 'string' && m.recipient !== 'all')) toolsAfter = true;
       continue;
@@ -93,6 +100,7 @@ async function readChatGpt(request, {list, activity, conversation, newestFirst, 
     if (typeof m.channel === 'string') message.phase = m.channel;
     if (typeof m.status === 'string') message.completionStatus = m.status;
     if (typeof m.end_turn === 'boolean') message.endTurn = m.end_turn && !(toolsAfter && role === 'assistant');
+    if (message.endTurn && role === 'assistant') ends ??= message;
     // The site joins the final messages of a finished turn into one with a new id and names the parts (live 24.12).
     if (Array.isArray(m.metadata?.source_message_ids)) merged.push({id: m.id, sources: m.metadata.source_message_ids.filter(validId).slice(0, 64)});
     const size = message.text.length > budget ? budget + 1 : bytes.encode(JSON.stringify(message)).length + 1;

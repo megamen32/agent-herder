@@ -28,6 +28,9 @@ pub struct Runtime {
     /// owed does not block the next run, and a human reply does not clear it.
     #[serde(default)]
     pub callbacks: Vec<Intent>,
+    /// The settings name the app the executor works through (`idle_turn`).
+    #[serde(default)]
+    pub app: bool,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Run {
@@ -468,7 +471,12 @@ fn observe_turn(
             assistant_id: id,
             text_fingerprint: fingerprint,
         } => {
-            run.result = source.iter().find(|m| m.id == id).unwrap().text.clone();
+            let answer = source.iter().find(|m| m.id == id).unwrap();
+            if super::idle_turn::repeats(chat.runtime.app, answer.tools, claims_end(run), run.state.idle_turns) {
+                return apply(chat, Event::TurnWithoutCall { id, at });
+            }
+            if answer.tools != Some(false) { run.state.idle_turns = 0; }
+            run.result = answer.text.clone();
             apply(chat, Event::ResultCompleted { id, fingerprint, at })
         }
     }

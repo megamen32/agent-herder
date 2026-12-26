@@ -34,7 +34,7 @@ fn user(id: &str, text: &str) -> NormalizedMessage {
         model: None,
         phase: None,
         completion_status: None,
-        end_turn: None,
+        end_turn: None, tools: None,
     }
 }
 
@@ -42,7 +42,7 @@ fn answer(id: &str, text: &str) -> NormalizedMessage {
     NormalizedMessage {
         role: Role::Assistant,
         completion_status: Some("finished_successfully".into()),
-        end_turn: Some(true),
+        end_turn: Some(true), tools: None,
         ..user(id, text)
     }
 }
