@@ -20,6 +20,7 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
             | Request::Search(_)
             | Request::Session(
                 Session::Recent { .. } | Session::Context { .. } | Session::Messages { .. }
+                | Session::Status { include_limit: Some(true), .. }
             )
             | Request::Discover(Discover::Projects { .. })
     ) {
@@ -41,6 +42,13 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
         }
     }
     let result: ReadResult<Value> = (|| match request {
+        Request::Session(Session::Status { session_ref, include_limit: Some(true) }) => {
+            let (_, address, _) = authorize_reference(identity, policy, instance, session_ref)?;
+            let id = address.native_session_id;
+            let row = native("getSession", json!({"id":id,"options":{"includeLimit":true}})).map_err(|_| "source_unavailable")?;
+            if row["id"] != id { return Err("owner_profile_mismatch"); }
+            Ok(json!({"session_ref":session_ref,"status":row["status"],"limit":row["meta"]["limit"]}))
+        }
         Request::Export(Export::Export {
             session_ref,
             format,

@@ -160,12 +160,11 @@ pub struct CloudCompletion {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_before_ms: Option<u64>,
 }
+pub fn owns_cloud_host(harness: &str, host: &str) -> bool {
+    crate::adapters::ahap_dispatch::manifest::caps(harness).cloud_parent_host.as_deref() == Some(host)
+}
 pub fn is_claude_web(peer: &DeliveryPeer) -> bool {
-    crate::adapters::ahap_dispatch::manifest::caps(&peer.harness)
-        .cloud_parent_host
-        .as_deref()
-        == Some(peer.host_id.as_str())
-        && valid_session(&peer.native_session_id)
+    owns_cloud_host(&peer.harness, &peer.host_id) && valid_session(&peer.native_session_id)
 }
 pub fn cloud_wait_session(reference: &str) -> Option<&str> {
     reference

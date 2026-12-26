@@ -68,7 +68,7 @@ pub(super) const FLAT_ROWS_A: &[Flat] = &[
         name: "session_status",
         tool: "session",
         action: Some("status"),
-        description: "Read the status and latest provider failure for a session.",
+        description: "Read session status. For Claude Web, include_limit:true requests the latest limit observation in limit.",
         read_only: true,
     },
     Flat {

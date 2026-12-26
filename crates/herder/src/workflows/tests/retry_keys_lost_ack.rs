@@ -536,7 +536,7 @@ impl ApplicationPort for MissingReceiptChat {
                             "next_cursor":null,"complete":false,"limitations":[LATEST]}
                     })))
                 }
-                catalog::Request::Session(catalog::Session::Status { session_ref }) => {
+                catalog::Request::Session(catalog::Session::Status { session_ref, .. }) => {
                     assert_eq!(session_ref, SESSION);
                     Some(CallToolResult::structured(if matches!(self.case, EvidenceCase::PendingAnswer) {
                         json!({"status":"running","turn":"running","status_authoritative":true})

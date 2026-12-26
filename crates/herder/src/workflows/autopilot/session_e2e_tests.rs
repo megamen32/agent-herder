@@ -146,7 +146,7 @@ impl Herder {
                     .collect();
                 Some(CallToolResult::structured(json!({"complete": true, "matched": rows.len(), "next_cursor": null, "sessions": rows})))
             }
-            catalog::Request::Session(catalog::Session::Status { session_ref }) => {
+            catalog::Request::Session(catalog::Session::Status { session_ref, .. }) => {
                 let sessions = self.sessions.lock().unwrap();
                 let entry = sessions.get(&session_ref)?;
                 Some(CallToolResult::structured(json!({"session_ref": session_ref, "status": entry.status, "complete": true})))

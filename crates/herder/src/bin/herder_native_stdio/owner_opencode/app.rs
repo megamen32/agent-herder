@@ -65,7 +65,7 @@ impl ApplicationPort for App {
                 };
             }
             if profile(&self.harness).task_index
-                && let catalog::Request::Session(catalog::Session::Status { session_ref }) =
+                && let catalog::Request::Session(catalog::Session::Status { session_ref, .. }) =
                     &request
             {
                 return Some(super::super::owner_zcode::status(

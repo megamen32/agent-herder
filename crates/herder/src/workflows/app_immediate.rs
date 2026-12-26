@@ -139,9 +139,9 @@ impl WorkflowApplication {
                         "herder() only reads: {tool} is not a read operation or goal_set"
                     ));
                 }
-                let reads = host
-                    .reads
-                    .get()
+                let fleet_limit = matches!(&dispatched.request, catalog::Request::Session(
+                    catalog::Session::Status { include_limit: Some(true), .. }));
+                let reads = FLEET.get().filter(|_| fleet_limit).or_else(|| host.reads.get())
                     .ok_or_else(|| "herder reads are unavailable".to_owned())?;
                 let result = tokio::time::timeout(
                     HERDER_READ_TIMEOUT,

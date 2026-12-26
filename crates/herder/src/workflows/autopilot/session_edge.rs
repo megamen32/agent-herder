@@ -38,7 +38,7 @@ pub fn list_request(instance: &str, cursor: Option<&str>) -> catalog::Request {
 
 /// Pure: the status request of one session.
 pub fn status_request(session_ref: &str) -> catalog::Request {
-    catalog::Request::Session(catalog::Session::Status { session_ref: session_ref.to_owned() })
+    catalog::Request::Session(catalog::Session::Status { session_ref: session_ref.to_owned(), include_limit: None })
 }
 
 /// Pure: the messages request of one page of a session: the first page, or the page `cursor` names.
@@ -196,7 +196,7 @@ mod tests {
             list,
             catalog::Request::Sessions(catalog::Sessions::List { ref instance_ref, limit: Some(50), .. }) if instance_ref.as_deref() == Some("opencode-local")
         ));
-        assert!(matches!(status_request("session:a"), catalog::Request::Session(catalog::Session::Status { ref session_ref }) if session_ref == "session:a"));
+        assert!(matches!(status_request("session:a"), catalog::Request::Session(catalog::Session::Status { ref session_ref, .. }) if session_ref == "session:a"));
         assert!(matches!(messages_request("session:a", None), catalog::Request::Session(catalog::Session::Messages { cursor: None, .. })));
         assert!(matches!(messages_request("session:a", Some("page:3")), catalog::Request::Session(catalog::Session::Messages { cursor: Some(ref cursor), .. }) if cursor == "page:3"));
         match deliver_request("session:a", "key-1", "продолжай", catalog::DeliveryMode::Queue) {
