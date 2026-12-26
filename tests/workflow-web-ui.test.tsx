@@ -284,6 +284,24 @@ describe("workflow API contract", () => {
     expect(result.executions).toHaveLength(100);
     expect(result.activeRuns).toMatchObject([{ id: "old", steps: [{ id: "waiting" }] }]);
   });
+  it("reports the accepted POST receipt before a failed detail read and never issues a second POST", async () => {
+    const calls:string[]=[], receipts:unknown[]=[];
+    const fetchImpl:typeof fetch=async(input,init)=>{
+      const path=String(input);calls.push(`${init?.method??"GET"} ${path}`);
+      if(init?.method==="POST")return new Response(JSON.stringify({run_id:"accepted",status:"queued"}));
+      expect(receipts).toEqual([{run_id:"accepted",status:"queued"}]);
+      return new Response(JSON.stringify({error:"detail unavailable"}),{status:503});
+    };
+    await expect(createWorkflowClient(fetchImpl).run("review",{},"same-key",receipt=>receipts.push(receipt))).rejects.toThrow("detail unavailable");
+    expect(receipts).toEqual([{run_id:"accepted",status:"queued"}]);
+    expect(calls).toEqual(["POST /api/workflows/review/runs","GET /api/workflow-runs/accepted"]);
+  });
+  it.each([{run_id:"",status:"queued"},{run_id:"run",status:"garbage"}])("does not acknowledge a malformed start receipt %j",async(payload)=>{
+    let calls=0;const receipts:unknown[]=[];
+    const fetchImpl:typeof fetch=async()=>{calls++;return new Response(JSON.stringify(payload));};
+    await expect(createWorkflowClient(fetchImpl).run("review",{},"same-key",receipt=>receipts.push(receipt))).rejects.toThrow();
+    expect(receipts).toEqual([]);expect(calls).toBe(1);
+  });
   it("uses exact REST request shapes for definition CRUD, automation toggles, and manual runs", async () => {
     const calls: Array<{ url: string; init?: RequestInit }> = [];
     const fetchImpl: typeof fetch = async (input, init) => {
