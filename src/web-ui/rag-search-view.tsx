@@ -145,26 +145,12 @@ export function RagSearchView({ initialQuery, onInitialQueryApplied, onOpenSessi
     } catch (reason) { setError(reason instanceof Error ? reason.message : "Поиск не выполнен"); }
     finally { setBusy(false); setSearchStage(null); }
   };
-  const reindex = async () => {
-    setBusy(true); setError("");
-    try { setSettings(await api("/api/rag/index", "POST", {})); }
-    catch (reason) { setError(reason instanceof Error ? reason.message : "Не удалось запустить индексацию"); }
-    finally { setBusy(false); }
-  };
   const disable = async () => {
     setBusy(true); setError("");
     try { setSettings(await api("/api/rag/settings", "PUT", { enabled: false })); }
     catch (reason) { setError(reason instanceof Error ? reason.message : "Не удалось выключить индексацию"); }
     finally { setBusy(false); }
   };
-  const forget = async () => {
-    if (!window.confirm("Удалить индекс BezHarness из Qdrant? Исходные истории останутся без изменений.")) return;
-    setBusy(true); setError("");
-    try { setSettings(await api("/api/rag/index", "DELETE", {})); setExactResults([]); setSemanticResults([]); }
-    catch (reason) { setError(reason instanceof Error ? reason.message : "Не удалось удалить индекс"); }
-    finally { setBusy(false); }
-  };
-
   const renderHits = (hits: SearchHit[]) => hits.map((hit, index) => <article className="rag-result" key={`${hit.harness}:${hit.session_id}:${hit.message_id}:${index}`}><div className="rag-result-meta"><span>{labels[hit.harness] || hit.harness}</span><time>{hit.timestamp ? new Date(hit.timestamp).toLocaleDateString("ru-RU") : ""}</time></div><h3><button className="rag-result-open" onClick={() => onOpenSession?.(hit.harness, hit.session_id)}>{hit.title || hit.session_id} ↗</button></h3>{hit.directory && <small>{hit.directory}</small>}<p>{hit.text}</p></article>);
   const exactPending = busy && searchStage === "exact" && timings?.exactMs === undefined;
   const semanticPending = busy && searchStage !== null && timings?.semanticMs === undefined;
@@ -172,11 +158,11 @@ export function RagSearchView({ initialQuery, onInitialQueryApplied, onOpenSessi
 
   return <section className="rag-search-page" aria-label="Расширенный поиск">
     <header className="rag-search-heading"><div><span className="eyebrow">AGENT HERDER · QDRANT</span><h1>Поиск по сессиям</h1><p>Ищите по тексту и смыслу в разговорах Codex, ZCode и OpenCode.</p></div>
-      {settings?.enabled && <div className="rag-index-actions"><button className="quiet-button" onClick={() => void reindex()} disabled={busy || settings.run?.status === "running"}>Обновить индекс</button><button className="quiet-button" onClick={() => void disable()} disabled={busy}>Приостановить</button><button className="quiet-button" onClick={() => void forget()} disabled={busy}>Удалить индекс</button></div>}
+      {settings?.enabled && <div className="rag-index-actions"><button className="quiet-button" onClick={() => void disable()} disabled={busy}>Приостановить</button></div>}
     </header>
     {indexNotice && <div className="rag-index-status" role="status">{indexNotice.text}</div>}
     {settings?.run?.status === "error" && <div className="rag-index-error" role="alert" title={settings.run.error || ""}>Индексация остановилась — поиск по тексту и смыслу сейчас не работает. Ищите по списку сессий.</div>}
-    {!settings?.enabled ? <div className="rag-opt-in-card"><h2>Семантический поиск выключен</h2><p>При включении BezHarness проиндексирует выбранные истории. Векторы и текст фрагментов хранятся в отдельной коллекции локального Qdrant; эмбеддинги создаёт внутренний Qwen gateway. В индекс попадают текстовые сообщения пользователя и агента, без результатов инструментов. Отключение приостанавливает обновление; «Удалить индекс» очищает векторные копии.</p><fieldset><legend>Источники</legend>{(Object.keys(labels) as Harness[]).map((harness) => <label key={harness}><input type="checkbox" checked={selected.includes(harness)} onChange={() => toggleHarness(harness)} /> {labels[harness]}</label>)}</fieldset><div className="rag-index-actions"><button className="primary-button" disabled={busy || selected.length === 0} onClick={() => void enable()}>{busy ? "Подключение…" : "Включить и проиндексировать"}</button>{settings?.run?.status === "paused" && <button className="quiet-button" onClick={() => void forget()} disabled={busy}>Удалить сохранённый индекс</button>}</div></div> : <>
+    {!settings?.enabled ? <div className="rag-opt-in-card"><h2>Семантический поиск выключен</h2><p>При включении BezHarness проиндексирует выбранные истории. Векторы и текст фрагментов хранятся в отдельной коллекции локального Qdrant; эмбеддинги создаёт внутренний Qwen gateway. В индекс попадают текстовые сообщения пользователя и агента, без результатов инструментов. Отключение приостанавливает обновление. Ручное обновление и удаление индекса из этой панели недоступны.</p><fieldset><legend>Источники</legend>{(Object.keys(labels) as Harness[]).map((harness) => <label key={harness}><input type="checkbox" checked={selected.includes(harness)} onChange={() => toggleHarness(harness)} /> {labels[harness]}</label>)}</fieldset><div className="rag-index-actions"><button className="primary-button" disabled={busy || selected.length === 0} onClick={() => void enable()}>{busy ? "Подключение…" : "Включить и проиндексировать"}</button></div></div> : <>
       <form className="rag-search-form" onSubmit={(event) => void search(event)}>
         <label className="rag-query-label">Что ищем?<input autoFocus value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Например: как мы восстанавливали подключение ZCode" /></label>
         <div className="rag-filter-row"><fieldset><legend>Среды</legend>{(Object.keys(labels) as Harness[]).map((harness) => <label key={harness}><input type="checkbox" checked={selected.includes(harness)} onChange={() => toggleHarness(harness)} /> {labels[harness]}</label>)}</fieldset>

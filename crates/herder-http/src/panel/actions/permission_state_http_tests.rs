@@ -89,3 +89,22 @@ async fn exact_permission_state_get_is_read_only_and_never_exposes_pending_detai
     assert_eq!(fixture.calls.load(Ordering::SeqCst),reads_before_post);
     server.abort();
 }
+
+#[tokio::test]
+async fn retired_minimax_exec_policy_methods_do_not_call_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let authority = Arc::new(ScopedAuthority::new(dir.path().join("db"),dir.path().join("gate"),"fixture".into()).unwrap());
+    let fixture = Arc::new(PermissionOwner { resolves: AtomicUsize::new(0), calls: AtomicUsize::new(0), reply: std::sync::Mutex::new(summary()) });
+    let owner = Arc::new(ScopedTaskServer::new(ConnectionIdentity::new(Caller::Principal(VerifiedPrincipal { id: PrincipalId("fixture-owner".into()) }),None),vec![],authority,fixture.clone()));
+    let panel = Panel { sources: crate::panel::fixed_sources(vec![crate::panel::Source::new("fixture-instance","fixture-host","minimax-code",owner.clone())]),server:owner.into(),harness:"minimax-code".into(),host:"fixture-host".into() };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}",listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener,crate::panel::routes(panel,None,false,false)).await.unwrap() });
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let url = format!("{base}/api/sessions/minimax-code/fixture-session/herder-exec-policy");
+    assert_eq!(client.get(&url).send().await.unwrap().status(),reqwest::StatusCode::NOT_FOUND);
+    assert_eq!(client.put(&url).json(&json!({"hostId":"fixture-host","expectedRevision":0,"mode":"smart"})).send().await.unwrap().status(),reqwest::StatusCode::NOT_FOUND);
+    assert_eq!(fixture.resolves.load(Ordering::SeqCst),0);
+    assert_eq!(fixture.calls.load(Ordering::SeqCst),0);
+    server.abort();
+}

@@ -41,8 +41,103 @@ try {
     assert.deepEqual(conversions,[]);assert.deepEqual(writes,[]);
     console.log('conversion fixture: expanded Codex header keeps work controls and no dead conversion action or request');
   } finally {await convertPage.close();}
+  // Existing indexed conversation search remains available; manual index actions were never implemented.
+  for(const enabled of [true,false]){
+    const ragPage=await browser.newPage({viewport:{width:1363,height:820}});
+    ragPage.setDefaultTimeout(8000);
+    try {
+      const indexCalls=[],settingsCalls=[],searches=[];
+      const settings={enabled,qwenActivation:enabled,backgroundIndexing:enabled,harnesses:{codex:true,zcode:true,opencode:true},model:'fixture-model',dimensions:1024,run:{status:enabled?'complete':'paused',indexed:5,processed:2}};
+      await ragPage.route('**/*',async route=>{
+        const url=new URL(route.request().url()),method=route.request().method();
+        if(url.origin!==origin)return route.abort();
+        if(url.pathname==='/')return route.fulfill({contentType:'text/html',body:await fs.readFile(path.join(root,'index.html'))});
+        if(url.pathname.startsWith('/assets/'))return route.fulfill({path:path.join(root,url.pathname)});
+        if(url.pathname==='/api/rag/index'){indexCalls.push(method);return route.fulfill({status:503,json:{error:'owner_capability_unavailable'}});}
+        if(url.pathname==='/api/rag/settings'){settingsCalls.push(method);return route.fulfill({json:settings});}
+        if(url.pathname==='/api/rag/search/stream'&&method==='POST'){
+          searches.push(route.request().postDataJSON());
+          const hit={harness:'codex',session_id:'fixture-session',message_id:'fixture-message',role:'user',title:'Synthetic result',directory:'/fixture',project:'/fixture',timestamp:'2026-01-01T00:00:00Z',score:1,text:'Exact synthetic result'};
+          const events=[{type:'phase',stage:'exact'},{type:'results',source:'exact',results:[hit],elapsedMs:1},{type:'phase',stage:'semantic'},{type:'results',source:'semantic',results:[{...hit,message_id:'fixture-other',text:'Semantic synthetic result'}],elapsedMs:2},{type:'complete',exactMs:1,semanticMs:2,totalMs:3}];
+          return route.fulfill({contentType:'text/event-stream',body:events.map(event=>'data: '+JSON.stringify(event)+'\n\n').join('')});
+        }
+        if(method!=='GET')return route.abort();
+        return route.fulfill({json:{sessions:[],total:0,applied:{},hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
+      });
+      await ragPage.goto(origin+'/?page=search&q=fixture&harness=codex&project=%2Ffixture&from=2026-01-01&to=2026-01-02');
+      const view=ragPage.getByRole('region',{name:'Расширенный поиск'});
+      await view.getByText(/Векторная модель fixture-model/).waitFor();
+      if(enabled){
+        await view.getByText('Индекс готов · фрагментов: 5.',{exact:true}).waitFor();
+        await view.getByRole('button',{name:'Приостановить',exact:true}).waitFor();
+        await view.getByRole('textbox',{name:'Что ищем?'}).fill('fixture');
+        await view.getByRole('button',{name:'Найти',exact:true}).click();
+        await view.getByText('Exact synthetic result',{exact:true}).waitFor();
+        await view.getByText('Semantic synthetic result',{exact:true}).waitFor();
+        assert.deepEqual(searches,[{query:'fixture',harnesses:['codex'],from:'2026-01-01',to:'2026-01-02',project:'/fixture',limit:20}]);
+        const actions=await Promise.all(['Обновить индекс','Удалить индекс'].map(name=>view.getByRole('button',{name,exact:true}).count()));
+        assert.deepEqual(actions,[0,0],'unavailable manual index POST/DELETE actions must not be presented');
+      }else{
+        await view.getByRole('button',{name:'Включить и проиндексировать',exact:true}).waitFor();
+        assert.equal(await view.getByRole('button',{name:'Удалить сохранённый индекс',exact:true}).count(),0,'paused index must not offer unavailable delete');
+      }
+      assert.deepEqual(indexCalls,[]);
+      assert.deepEqual(settingsCalls,['GET']);
+      console.log('RAG fixture: '+(enabled?'enabled search and both result lanes retained, no manual index actions':'disabled state and existing settings control retained, no dead delete action'));
+    } catch(error){console.error((await ragPage.locator('body').innerText()).slice(-2300));throw error;} finally {await ragPage.close();}
+  }
+  // MiniMax inspector: native permission facts and diagnostics remain, dead policy refresh is retired.
+  const miniPage=await browser.newPage({viewport:{width:1363,height:820}});
+  miniPage.setDefaultTimeout(8000);
+  try {
+    const hostId='minimax-fixture',harness='minimax-code',id='fixture-session';
+    const target={hostId,harness,sessionId:id};
+    const session={id,harness,hostId,title:'MiniMax fixture',cwd:'/fixture',status:'idle',messageCount:0,meta:{}};
+    const policyRequests=[],permissionReads=[],writes=[];
+    await miniPage.route('**/*',async route=>{
+      const url=new URL(route.request().url()),method=route.request().method();
+      if(url.origin!==origin)return route.abort();
+      if(url.pathname==='/')return route.fulfill({contentType:'text/html',body:await fs.readFile(path.join(root,'index.html'))});
+      if(url.pathname.startsWith('/assets/'))return route.fulfill({path:path.join(root,url.pathname)});
+      if(url.pathname.endsWith('/herder-exec-policy')){policyRequests.push(method);return route.fulfill({status:503,json:{available:false,state:'not_attempted',error:'fixture unavailable policy'}});}
+      if(method!=='GET'){writes.push([method,url.pathname]);return route.abort();}
+      if(url.pathname==='/api/fleet/hosts')return route.fulfill({json:{hosts:[],complete:true,defaultHostId:hostId,scopeKey:'fixture'}});
+      if(url.pathname==='/api/fleet/inventory')return route.fulfill({json:{hosts:[],pages:[],scopeKey:'fixture'}});
+      if(url.pathname.endsWith('/details'))return route.fulfill({json:{session,messages:[],history:{complete:true}}});
+      if(url.pathname.endsWith('/permissions')){
+        permissionReads.push(url.searchParams.get('hostId'));
+        return route.fulfill({json:{available:true,hostId,permissionState:{target,scope:'session',currentMode:'fixture-mode',canSetMode:false,pendingCount:2,observedAt:'2026-12-25T00:00:00Z'}}});
+      }
+      if(url.pathname.endsWith('/inspect'))return route.fulfill({json:{model:{native:'fixture-model'},lastAction:{label:'Synthetic diagnostic'},files:[],worktreeFiles:[],subagents:{count:0,items:[]},history:{source:'fixture',complete:true}}});
+      if(url.pathname==='/api/session-target')return route.fulfill({json:{sessionId:id,harness,hostId,cwd:session.cwd,previous:{hostId,cwd:session.cwd},state:'unchanged'}});
+      return route.fulfill({json:{sessions:[session],total:1,applied:{},hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
+    });
+    await miniPage.goto(origin+'/#/session/'+encodeURIComponent(harness+':'+id));
+    const header=miniPage.locator('.chat-header');
+    await header.getByRole('heading',{name:'MiniMax fixture'}).waitFor();
+    await header.getByRole('region',{name:'Рабочая машина'}).getByRole('button',{name:'Развернуть рабочую машину',exact:true}).click();
+    await header.getByRole('textbox',{name:'Рабочий каталог',exact:true}).waitFor();
+    await miniPage.getByRole('button',{name:'Панель сессии',exact:true}).click();
+    const inspector=miniPage.getByRole('complementary',{name:'Сводка сессии'});
+    await inspector.waitFor();
+    await inspector.getByText('Разрешения и диагностика',{exact:true}).click();
+    const permissions=inspector.getByRole('region',{name:'Режим разрешений сессии',exact:true});
+    await permissions.getByText('fixture-mode',{exact:true}).waitFor();
+    await permissions.getByText('2',{exact:true}).waitFor();
+    await inspector.getByText('Synthetic diagnostic',{exact:true}).waitFor();
+    await permissions.getByRole('button',{name:'Обновить',exact:true}).click();
+    await permissions.getByText('fixture-mode',{exact:true}).waitFor();
+    assert.deepEqual(permissionReads,[hostId,hostId]);
+    const obsolete=inspector.getByRole('region',{name:'Политика запусков MiniMax через BezHarness'});
+    assert.equal(await obsolete.getByRole('button',{name:'Обновить',exact:true}).count(),0,'unported launch-policy refresh must not be an action');
+    assert.deepEqual(policyRequests,[],'unavailable launch-policy GET must not be attempted');
+    assert.deepEqual(writes,[]);
+    console.log('MiniMax fixture: actual native read-only facts/refresh and diagnostics/work target retained, no dead launch-policy action or request');
+  } catch(error){console.error((await miniPage.locator('body').innerText()).slice(-2200));throw error;} finally {await miniPage.close();}
   // Exact synthetic local and server-backed queue rows. Only the never-sent local row is editable.
   const queuePage=await browser.newPage({viewport:{width:1363,height:820}});
+  let releaseQueueStatus;
+  const verifiedQueueStatus=new Promise(resolve=>{releaseQueueStatus=resolve;});
   try {
     const hostId='queue-fixture',id='chatgpt::11111111-2222-4333-8444-555555555555',harness='chatgpt';
     const session={id,harness,hostId,title:'Queue fixture',cwd:'/fixture',status:'idle',messageCount:0,meta:{}};
@@ -57,7 +152,12 @@ try {
       if(url.pathname==='/')return route.fulfill({contentType:'text/html',body:await fs.readFile(path.join(root,'index.html'))});
       if(url.pathname.startsWith('/assets/'))return route.fulfill({path:path.join(root,url.pathname)});
       if(url.pathname.includes('/message-queue/')){edits.push(method);return route.fulfill({status:503,json:{ok:false}});}
-      if(url.pathname.endsWith('/message-status'))return route.fulfill({json:{inputId:url.searchParams.get('inputId'),delivery:'deferred',job:{id:'fixture-job'}}});
+      if(url.pathname.endsWith('/message-status')){
+        // An initial hydration request can be aborted when the exact host becomes verified.
+        // Do not complete its synthetic JSON body across that boundary.
+        await verifiedQueueStatus;
+        return route.fulfill({json:{inputId:url.searchParams.get('inputId'),delivery:'deferred',job:{id:'fixture-job'}}}).catch(()=>{});
+      }
       if(url.pathname.endsWith('/message')&&method==='POST'){const body=route.request().postDataJSON();writes.push(body);return route.fulfill({json:{ok:true,admitted:true,inputId:body.inputId,receipt:{outcome:'confirmed'}}});}
       if(method!=='GET')return route.abort();
       if(url.pathname==='/api/fleet/hosts')return route.fulfill({json:{hosts:[],complete:true,defaultHostId:hostId,scopeKey:'fixture'}});
@@ -67,6 +167,17 @@ try {
       return route.fulfill({json:{sessions:[session],total:1,applied:{},hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
     });
     await queuePage.goto(origin+'/#/session/'+encodeURIComponent(key));
+    await queuePage.waitForFunction(({hostId,harness,id})=>{
+      const pane=document.querySelector('.chat-pane');
+      return pane?.dataset.detailsVerified==='true'&&pane.dataset.hostId===hostId&&pane.dataset.harness===harness&&pane.dataset.nativeSessionId===id;
+    },{hostId,harness,id});
+    const waitingRead=queuePage.waitForResponse(response=>{
+      const url=new URL(response.url());
+      return response.status()===200&&url.pathname.endsWith('/message-status')&&url.searchParams.get('inputId')==='waiting-input'&&url.searchParams.get('hostId')===hostId;
+    },{timeout:10000});
+    releaseQueueStatus();
+    await waitingRead;
+    await queuePage.waitForFunction(()=>JSON.parse(localStorage.getItem('agent-herder.outbox')||'[]').some(entry=>entry.inputId==='waiting-input'&&entry.status==='deferred'&&entry.note?.includes('Сообщение в очереди')));
     const row=queuePage.locator('.composer-queue-item').filter({hasText:'Server waiting text'});
     const local=queuePage.locator('.composer-queue-item').filter({hasText:'Local unsent text'});
     await row.waitFor();await local.waitFor();
@@ -87,7 +198,7 @@ try {
     assert.equal(writes[0].inputId,'local-input');assert.equal(writes[0].message,'Edited local text');
     assert.deepEqual(edits,[],'no server queue edit or read request');
     console.log('queue edit fixture: waiting text preserved; local unsent edit sends edited text once');
-  } catch(error){console.error((await queuePage.locator('body').innerText()).slice(-1800));throw error;} finally {await queuePage.close();}
+  } catch(error){console.error((await queuePage.locator('body').innerText()).slice(-1800));throw error;} finally {releaseQueueStatus?.();await queuePage.close();}
   const settingsPage=await browser.newPage({viewport:{width:1363,height:820}});
   settingsPage.on("pageerror", error=>console.error(error.message));
   try {

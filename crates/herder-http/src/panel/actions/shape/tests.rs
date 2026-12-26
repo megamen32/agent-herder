@@ -223,17 +223,3 @@ fn queue_args_are_exact_zcode_targets() {
         json!({"hostId": "h", "harness": "zcode", "sessionId": "s", "inputId": "i", "expectedRevision": 4})
     );
 }
-
-#[test]
-fn parse_exec_put_checks_revision_and_mode() {
-    let cases = [
-        (json!({"hostId": "h", "expectedRevision": 0, "mode": "smart"}), true),
-        (json!({"hostId": "h", "expectedRevision": 0, "mode": "off"}), true),
-        (json!({"hostId": "h", "expectedRevision": 0, "mode": "yolo"}), false),
-        (json!({"hostId": "h", "expectedRevision": -2, "mode": "smart"}), false),
-        (json!({"expectedRevision": 0, "mode": "smart"}), false),
-    ];
-    for (body, ok) in cases {
-        assert_eq!(parse_exec_put(&body).is_ok(), ok, "{body}");
-    }
-}
