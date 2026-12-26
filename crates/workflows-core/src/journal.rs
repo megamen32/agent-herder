@@ -257,6 +257,19 @@ mod tests {
     }
 
     #[test]
+    fn undefined_marker_survives_rollback_as_an_ok_envelope() {
+        let saved = step_journal_value(&json!({"undefined": true}));
+        let persisted = serde_json::to_value(&saved).unwrap();
+        assert_eq!(persisted["ok"], json!(true), "a rolled-back binary only knows Ok: the envelope must carry ok");
+        assert_eq!(persisted["value"], Value::Null, "a rolled-back binary only knows Ok: the envelope must carry value");
+        let reloaded: JournalValue = serde_json::from_value(persisted).unwrap();
+        assert_eq!(reloaded, saved, "the undefined marker must win over the Ok envelope");
+        assert_eq!(journal_response(&reloaded, &Value::Null, None), json!({"done": true, "ok": true, "undefined": true}));
+        let bare: JournalValue = serde_json::from_value(json!({"undefined": true, "rev": 1, "issued_rev": 0})).unwrap();
+        assert!(matches!(bare, JournalValue::Undefined { undefined: true, .. }));
+    }
+
+    #[test]
     fn legacy_null_journal_entries_keep_their_existing_replay_value() {
         let legacy: JournalValue = serde_json::from_value(json!({"ok": true, "value": null})).unwrap();
         assert_eq!(journal_response(&legacy, &Value::Null, None), json!({"done": true, "ok": true, "value": null}));
