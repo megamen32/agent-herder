@@ -159,7 +159,7 @@ pub fn translate(session_ref: &str, page: &Value, status: &Value) -> Translation
                 model: None,
                 phase: None,
                 completion_status: finished.then(|| "finished_successfully".to_owned()),
-                end_turn: finished.then_some(true),
+                end_turn: finished.then_some(true), tools: None,
             },
         ));
     }

@@ -11,8 +11,8 @@
 //! The round also asks the site as little as it can. Callbacks of old chats never settle, and it opened about 50 of them 180
 //! times an hour; the site then answered the pages themselves with 429, and no chat of the account could be opened (live
 //! 25.12). So each read of the round doubles its gap for that chat (a turn is noticed at most as late as it has already
-//! lasted), it gets one slot a minute, and a page that got 429 silences it. A minute is still too often for a busy account
-//! (live 26.12: 429 after about thirty pages in a row), so each 429 of the last hours doubles that gap too.
+//! lasted), it gets one slot in four minutes, and a page that got 429 silences it. One a minute ended in a 429 after eleven to
+//! thirty pages, again after every restart, which forgets what was learned (live 26.12); so the round is slow from its start.
 use std::{collections::HashMap, future::Future, sync::{Mutex, OnceLock}};
 
 pub(super) const GLOBAL_GAP_MS: u64 = 15_000;
@@ -23,10 +23,10 @@ const MAX_DOUBLINGS: u32 = 3;
 
 /// The round's gap for one chat doubles with each of its reads in a row: a minute at first, four hours at most.
 const MAX_ROUND_DOUBLINGS: u32 = 8;
-/// Reads of the round come this far apart, twice as far for each 429 of the last `SLOW_MS`, eight times at most. There is no
+/// Reads of the round come this far apart, twice as far when a page got 429 within the last `SLOW_MS`. There is no
 /// quick start: after every restart it opened six to ten old chats at once, and the site answered with 429 (live 26.12).
-const ROUND_GAP_MS: u64 = 60_000;
-const MAX_SLOW_DOUBLINGS: usize = 3;
+const ROUND_GAP_MS: u64 = 240_000;
+const MAX_SLOW_DOUBLINGS: usize = 1;
 const SLOW_MS: u64 = 6 * 3_600_000;
 /// How long the round is silent after a page got 429: ten minutes, twice as long each time in a row, 160 at most.
 const LIMITED_MS: u64 = 600_000;
@@ -308,8 +308,8 @@ mod tests {
         let opened = |from: u64, to: u64| (from..to).step_by(5).flat_map(|second| (0..50).map(move |chat| (second, chat)))
             .filter(|(second, chat)| book_for(Asker::Background, p, &format!("old-{chat}"), start + second * 1_000).is_ok()).count();
         let hours: Vec<usize> = (0..8).map(|hour| opened(hour * 3_600, (hour + 1) * 3_600)).collect();
-        assert!(hours[0] <= 75, "{hours:?}");
-        assert!(hours[7] <= 25, "{hours:?}");
+        assert!(hours[0] <= 15, "{hours:?}");
+        assert!(hours[7] <= 15, "{hours:?}");
     }
 
     #[test]
@@ -317,12 +317,12 @@ mod tests {
         let (hour, now) = (3_600_000, 100_000_000);
         for (name, last_read, refused, silent_until, expected) in [
             ("nothing read yet", None, vec![], None, 0),
-            ("a read just now", Some(now), vec![], None, 60_000),
-            ("a minute ago", Some(now - 60_000), vec![], None, 0),
-            ("one 429 an hour ago", Some(now), vec![now - hour], None, 120_000),
+            ("a read just now", Some(now), vec![], None, 240_000),
+            ("four minutes ago", Some(now - 240_000), vec![], None, 0),
+            ("one 429 an hour ago", Some(now), vec![now - hour], None, 480_000),
             ("three", Some(now), vec![now - 2 * hour, now - hour, now - hour / 2], None, 480_000),
             ("five", Some(now), vec![now - hour; 5], None, 480_000),
-            ("a 429 of last night", Some(now), vec![now - 7 * hour], None, 60_000),
+            ("a 429 of last night", Some(now), vec![now - 7 * hour], None, 240_000),
             ("still silent", Some(now), vec![now - 1_000], Some(now + 599_000), 599_000),
         ] {
             assert_eq!(round_wait_ms(last_read, &refused, silent_until, now), expected, "{name}");
@@ -336,20 +336,29 @@ mod tests {
         let (p, start) = ("p-restart", 70_000_000);
         let opened = |from: u64, to: u64| (from..to).step_by(5).flat_map(|second| (0..50).map(move |chat| (second, chat)))
             .filter(|(second, chat)| book_for(Asker::Background, p, &format!("old-{chat}"), start + second * 1_000).is_ok()).count();
-        assert_eq!(opened(0, 90), 2, "after the restart");
+        assert_eq!(opened(0, 90), 1, "after the restart");
         limited(p, start + 90_000);
         assert_eq!(opened(90, 690), 0, "silent");
         assert_eq!(opened(690, 780), 1, "after the silence");
-        assert!(opened(780, 4_380) <= 30, "an hour after one 429");
+        assert!(opened(780, 4_380) <= 8, "an hour after one 429");
+    }
+
+    /// Live 26.12.2026 pro100: one old chat every 8 minutes and no 429 from 15:07 to 16:03 MSK; then herder was restarted at
+    /// 16:04, forgot its slowdown, opened eleven in eleven minutes, and the site answered with 429.
+    #[test]
+    fn a_restart_does_not_hurry_the_round() {
+        let (p, start) = ("p-restart-pace", 80_000_000);
+        let opened = (0..660).step_by(5).filter(|second| book_for(Asker::Background, p, &format!("old-{second}"), start + second * 1_000).is_ok()).count();
+        assert!(opened <= 3, "{opened} pages in the first eleven minutes");
     }
 
     #[test]
     fn a_chat_somebody_asked_for_is_followed_by_the_round_from_the_start_again() {
         let (p, start) = ("p-alive", 50_000_000);
-        for at in [0, 120_000, 360_000] { assert_eq!(book_for(Asker::Background, p, "c", start + at), Ok(()), "{at}"); }
-        assert_eq!(book_for(Asker::Background, p, "c", start + 420_000), Err(420_000));
-        assert_eq!(book_for(Asker::Requested, p, "c", start + 420_000), Ok(()));
-        assert_eq!(book_for(Asker::Background, p, "c", start + 480_000), Ok(()));
+        for at in [0, 240_000, 480_000] { assert_eq!(book_for(Asker::Background, p, "c", start + at), Ok(()), "{at}"); }
+        assert_eq!(book_for(Asker::Background, p, "c", start + 540_000), Err(420_000));
+        assert_eq!(book_for(Asker::Requested, p, "c", start + 540_000), Ok(()));
+        assert_eq!(book_for(Asker::Background, p, "c", start + 720_000), Ok(()));
     }
 
     #[test]
@@ -418,16 +427,16 @@ mod tests {
         assert_eq!(book_for(Background, p, "b0", start), Ok(()));
         assert_eq!(book_for(Requested, p, "mine", start + 5_000), Err(10_000));
         // The round asks first when the slot opens: it keeps its own distance.
-        assert_eq!(book_for(Background, p, "b1", start + 15_000), Err(45_000));
+        assert_eq!(book_for(Background, p, "b1", start + 15_000), Err(225_000));
         assert_eq!(book_for(Requested, p, "mine", start + 16_000), Ok(()));
         // And the round is not starved by requests that take every slot: once it is due, the next slot is its own.
-        for (chat, at) in [("mine-2", 31_000), ("mine-3", 46_000), ("mine-4", 61_000)] {
+        for (chat, at) in [("mine-2", 211_000), ("mine-3", 226_000), ("mine-4", 241_000)] {
             assert_eq!(book_for(Requested, p, chat, start + at), Ok(()), "{chat}");
         }
-        assert_eq!(book_for(Background, p, "b1", start + 62_000), Err(14_000));
-        assert_eq!(book_for(Requested, p, "mine-5", start + 76_000), Err(15_000));
-        assert_eq!(book_for(Background, p, "b1", start + 76_500), Ok(()));
-        assert_eq!(book_for(Requested, p, "mine-5", start + 91_500), Ok(()));
+        assert_eq!(book_for(Background, p, "b1", start + 242_000), Err(14_000));
+        assert_eq!(book_for(Requested, p, "mine-5", start + 256_000), Err(15_000));
+        assert_eq!(book_for(Background, p, "b1", start + 256_500), Ok(()));
+        assert_eq!(book_for(Requested, p, "mine-5", start + 271_500), Ok(()));
     }
 
     #[test]

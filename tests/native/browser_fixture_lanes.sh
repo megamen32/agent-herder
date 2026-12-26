@@ -21,8 +21,9 @@ lane_recovery() {
     smoke browser_adapter_smoke.py "browser-delivery-$harness" --extension \
       --harness "$harness" --surface mcp --content text --iterations 1
   done
-  # Exact ordinary ChatGPT attachment delivery and a withheld native receipt share the existing isolated fixture.
-  smoke browser_adapter_smoke.py browser-attachment-chatgpt --extension --harness chatgpt --surface mcp --content attachments --iterations 1
+  # The only run of the scoped stop through the extension.
+  smoke browser_adapter_smoke.py browser-stop-chatgpt --extension --harness chatgpt --surface mcp --content attachments --iterations 1
+  # The attachment is sent, the receipt is lost: the repeat neither clicks nor uploads again.
   smoke browser_adapter_smoke.py browser-attachment-chatgpt-unknown --extension --harness chatgpt --surface mcp --content attachments --lost-receipt deliver --iterations 1
   # Mostly a wait for a recovery scan, so three run at once.
   printf '%s\n' success failed-retry lost-receipt lost-ack stale zai-refusal | xargs -P 3 -I{} \

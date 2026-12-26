@@ -366,6 +366,30 @@ fn session_e2e_command_run_reaches_done_with_paged_history() {
     command_run_reaches_done(3);
 }
 
+/// Live, 26.12: 71% of the changes to the stored chats moved nothing but the record's version, and each one
+/// rewrote the whole workflow store (2 MB). Here the run waits for an ask that nobody has answered yet.
+#[test]
+fn session_e2e_a_tick_with_nothing_new_leaves_the_store_alone() {
+    let directory = tempfile::tempdir().unwrap();
+    let herder = Arc::new(Herder::default());
+    let callbacks = Arc::new(Callbacks::default());
+    let application = application(directory.path(), &herder, &callbacks);
+    tick(&application, &herder, T0);
+    herder.put(WORK, "user", COMMAND, T0 + 10_000, false, "idle");
+    herder.put(WORK, "assistant", "ШАГ 1 ГОТОВ", T0 + 10_100, true, "idle");
+    for step in 0..4 {
+        tick(&application, &herder, T0 + 11_000 + step * 1_000);
+    }
+    assert_eq!(ask_count(&application), 1, "the run waits for its first ask");
+
+    let store = || serde_json::to_value(&application.workflows.read().unwrap().state).unwrap();
+    let before = store();
+    for step in 0..3 {
+        tick(&application, &herder, T0 + 20_000 + step * 1_000);
+    }
+    assert_eq!(store(), before);
+}
+
 fn command_run_reaches_done(page_size: usize) {
     let directory = tempfile::tempdir().unwrap();
     let herder = Arc::new(Herder { page_size: AtomicUsize::new(page_size), ..Herder::default() });

@@ -11,3 +11,19 @@ describe('recent read-view cache (fast unit; expected 1s, max 10s)',()=>{
  it('rejects broken settings and does not admit arbitrary size or duration',()=>{expect(readViewCacheSettings({getItem:()=>'{"hours":999,"maxMiB":999}'})).toEqual(defaultViewCacheSettings);expect(readViewCacheSettings({getItem:()=>'{"hours":72,"maxMiB":16}'})).toEqual({hours:72,maxMiB:16});});
 });
 it('accounts concurrent tab writes inside the store transaction, preserving the shared byte cap',async()=>{const f=fixture();f.settings({hours:24,maxMiB:16});await Promise.all(Array.from({length:20},(_,i)=>(i%2?f.cache:f.otherCache).put('owner',{...address,nativeSessionId:String(i)},{text:'x'.repeat(900000)})));expect([...f.rows.values()].reduce((n,r)=>n+r.bytes,0)).toBeLessThanOrEqual(16*1024*1024);});
+
+it('retains exact hydrated history while merging ordered latest ids and rejects a foreign view', async()=>{
+ const {mergeLocalDetailTail}=await import('../src/web-ui/session-metadata.js');
+ const session={id:'same',hostId:'44',harness:'codex',title:'fixture',cwd:'/fixture',status:'idle'} as const;
+ const msg=(id:string,text=id)=>({id,role:'user' as const,parts:[{type:'text' as const,text}]});
+ const old={session,messages:Array.from({length:20},(_,i)=>msg(String(i+1)))};
+ const tail={session,messages:[msg('19','updated'),msg('20'),msg('21')]};
+ const merged=mergeLocalDetailTail(old,tail);
+ expect(merged.messages.map(m=>m.id)).toEqual(Array.from({length:21},(_,i)=>String(i+1)));
+ expect(merged.messages[18]).toEqual(msg('19','updated'));
+ expect(old.messages[18]).toEqual(msg('19'));
+ for(const foreign of [{...session,hostId:'88'},{...session,id:'other'},{...session,harness:'chatgpt'}]) {
+  expect(mergeLocalDetailTail({...old,session:foreign},tail)).toEqual(tail);
+ }
+ expect(mergeLocalDetailTail({...old,messages:Array.from({length:50},(_,i)=>msg(String(i+1)))},{...tail,messages:[msg('50'),msg('51')]}).messages.map(m=>m.id)).toEqual(Array.from({length:50},(_,i)=>String(i+2)));
+});

@@ -1,9 +1,13 @@
 import React from "react";
 import "./app-crash.css";
-import { relativeTimeRu } from "./session-list.js";
+import { relativeTimeRu, sessionKey as keyOf } from "./session-list.js";
 import { harnessLabel } from "./session-list-quick-filters.js";
 import { readPanelLayout, writePanelLayout } from "./ui-layout.js";
 import "./unfinished-work.css";
+import type { HerderSession } from "./session-activity-panel.js";
+import type { SessionMessageView } from "../types/index.js";
+import type { SessionViewCache } from "./fleet/view-cache.js";
+import { normalizeSessionMessages } from "./session-message-normalize.js";
 
 /**
  * The metadata of one session: the project, the goal and the stage.
@@ -430,7 +434,7 @@ export function UnfinishedList({ answer, filter, onFilter, limit, onMore }: {
       </select></label>
     </div>
     {shown.length === 0
-      ? <p className="unfinished-empty">Незаконченной работы не нашлось.</p>
+      ? <p className="unfinished-empty">{answer.degraded.length > 0 ? "В прочитанных данных незаконченной работы не нашлось." : "Незаконченной работы не нашлось."}</p>
       : <ul className="unfinished-list">{shown.slice(0, limit).map((item) => <Row key={`${item.harness}:${item.id}`} item={item} />)}</ul>}
     {shown.length > limit && <button type="button" className="unfinished-next" onClick={onMore}>Показать ещё {Math.min(PAGE_SIZE, shown.length - limit)} из {shown.length - limit}</button>}
   </>;
@@ -543,7 +547,24 @@ export function SharedTasks(): React.ReactElement {
  * reloads or session changes supersede it. An event during the read asks for one more read; a timer poll does not. */
 export class DetailsReadGate {
   private revision = 0;
-  private pending?: { key: string; revision: number; again: boolean };
+  private pending?: { key: string; revision: number; again: boolean; adoptPrefix?:(scope:string)=>void };
+  private knownScope = false;
+  private adoptedScope?: { key:string; selection:number };
+  adoptInitialScope(scope:string,key:string|undefined,selection:number,exactLocal:boolean):boolean {
+    const first=Boolean(scope)&&!this.knownScope;
+    this.knownScope ||= Boolean(scope);
+    if(!first||!key||!exactLocal)return false;
+    this.adoptedScope={key,selection};
+    if(this.pending?.key===key)this.pending.adoptPrefix?.(scope);
+    return true;
+  }
+  onInitialScope(revision:number,read:(scope:string)=>void):void {
+    if(this.pending?.revision===revision)this.pending.adoptPrefix=read;
+  }
+  consumeScopeAdoption(key:string|undefined,selection:number):boolean {
+    const adopted=this.adoptedScope;this.adoptedScope=undefined;
+    return Boolean(adopted&&adopted.key===key&&adopted.selection===selection);
+  }
   begin(key: string, explicit: boolean, poll = false): number | undefined {
     if (!explicit && this.pending?.key === key) { this.pending.again ||= !poll; return undefined; }
     const revision = ++this.revision;
@@ -558,5 +579,49 @@ export class DetailsReadGate {
     this.pending = undefined;
     return again;
   }
-  invalidate(): void { ++this.revision; this.pending = undefined; }
+  invalidate(): void { ++this.revision; this.pending = undefined; this.adoptedScope=undefined; }
+}
+
+
+export type SessionDetails = { session: HerderSession; attachmentDelivery?: unknown; lineage?: { kind?: string; parentId?: string; role?: string; task?: string }; children?: HerderSession[]; messages: SessionMessageView[]; history?: { source: string; complete: boolean } };
+
+/** The initial machine directory may adopt only a live exact local response, never an unknown or cached identity. */
+export function canAdoptLocalDetailScope(details:SessionDetails|null,key:string|undefined,hostId:string,priorHostId:string,pin:{key:string;hostId?:string}|undefined,trusted:boolean):boolean {
+  return Boolean(trusted&&key&&hostId&&(!priorHostId||priorHostId===hostId)&&details?.session&&!details.session.remote&&keyOf(details.session)===key&&details.session.hostId===hostId&&pin?.key===key&&pin.hostId===hostId);
+}
+export function sameLocalDetail(previous: SessionDetails | null | undefined, hostId: string | undefined, harness: string, id: string): previous is SessionDetails {
+  return Boolean(hostId && previous?.session?.hostId === hostId && previous.session.harness === harness && previous.session.id === id && Array.isArray(previous.messages));
+}
+
+/** A quick tail updates existing ids and appends new ids without discarding the hydrated prefix. */
+export function mergeLocalDetailTail(previous: SessionDetails | null | undefined, latest: SessionDetails): SessionDetails {
+  if (!sameLocalDetail(previous, latest.session.hostId, latest.session.harness, latest.session.id)) return latest;
+  const messages = new Map(previous.messages.map(message => [message.id, message]));
+  for (const message of latest.messages) messages.set(message.id, message);
+  return {...previous, ...latest, children: latest.children ?? previous.children, messages: [...messages.values()].slice(-50)};
+}
+
+export async function readCachedLocalDetails(cache: SessionViewCache, scope: string, localHostId: string, hostId: string | undefined, harness: string, id: string): Promise<SessionDetails | undefined> {
+  if (!scope || !hostId || hostId !== localHostId) return undefined;
+  const row = await cache.get<SessionDetails>(scope, {hostId,harness,nativeSessionId:id});
+  if (!row || !sameLocalDetail(row.value,hostId,harness,id)) return undefined;
+  try { return {...row.value, messages: normalizeSessionMessages(row.value.messages)}; } catch { return undefined; }
+}
+
+/** Scope adoption restores only the previously verified local cached prefix; it does not write the pre-scope response. */
+export function readAdoptedLocalPrefix(cache:SessionViewCache,scope:string,latest:SessionDetails,isCurrent:()=>boolean,mergeVisible:(prefix:SessionDetails)=>void):void {
+  const {hostId,harness,id}=latest.session;
+  if(!hostId)return;
+  void readCachedLocalDetails(cache,scope,hostId,hostId,harness,id).then(prefix=>{if(prefix&&isCurrent())mergeVisible(prefix);});
+}
+
+/** The optional cache never delays the authoritative server read. */
+export function retainLocalDetailTail(cache: SessionViewCache, scope: string, localHostId: string, latest: SessionDetails, previous: Promise<SessionDetails | undefined>, isCurrent: () => boolean, mergeVisible: (prefix: SessionDetails) => void): void {
+  const {hostId,harness,id:nativeSessionId}=latest.session;
+  if (!scope || !hostId || hostId!==localHostId) return;
+  void previous.then(prefix=>{
+    if (!isCurrent()) return;
+    if (prefix) mergeVisible(prefix);
+    void cache.put(scope,{hostId,harness,nativeSessionId},mergeLocalDetailTail(prefix,latest));
+  });
 }

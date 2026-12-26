@@ -275,3 +275,11 @@ fn a_turn_that_broke_off_goes_on_three_times_in_a_row_and_then_the_run_asks() {
     // A finished turn starts the row anew.
     assert_eq!(result(s, "r", "done a step", 700).0.broken_turns, 0);
 }
+
+#[test]
+fn a_turn_without_a_call_is_told_to_call_and_a_person_starts_the_count_anew() {
+    let (s, action) = advance(state(), Event::TurnWithoutCall { id: "a1".into(), at: 60 });
+    assert_eq!(action, Action::SendCorrection { text: CALL_NOW.into(), delivery_key: delivery_key("run", "a1") });
+    assert_eq!((s.phase.clone(), s.idle_turns, s.last_progress_at), (Phase::Waiting, 1, 60));
+    assert_eq!(advance(s, Event::HumanInput { at: 70 }).0.idle_turns, 0);
+}

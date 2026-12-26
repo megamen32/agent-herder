@@ -70,7 +70,7 @@ pub(super) fn replace<'a>(path: &Path, entries: impl Iterator<Item = &'a Entry>)
         .mode(0o600)
         .open(&tmp)?;
     for entry in entries {
-        serde_json::to_writer(&mut output, entry)?;
+        crate::json_file::to_writer(&mut output, entry)?;
         output.write_all(b"\n")?;
     }
     output.sync_all()?;

@@ -62,6 +62,8 @@ fn assembled(events: &[&Value], name: &str, need_complete: bool) -> Vec<(String,
 pub struct Confirmed {
     pub prompt: Option<Answer>,
     pub answer: Answer,
+    /// Whether the turn called a tool, where the stream says it.
+    pub tools: Option<bool>,
     /// When the turn ended, by the browser's clock.
     pub at_ms: Option<u64>,
 }
@@ -196,7 +198,9 @@ fn ended(turn: &[&Value]) -> Option<Confirmed> {
         None => answers.into_iter().last().map(|(_, answer)| answer),
     }?;
     let prompt = assembled(&turn[..answered_at(turn)], "prompt", false).into_iter().last().map(|(_, prompt)| prompt);
-    Some(Confirmed { prompt, answer, at_ms: done["ts"].as_u64() })
+    let tools = turn.iter().rev().find(|event| event["name"] == "answer" && event["data"]["messageId"] == answer.message_id.as_str())
+        .and_then(|event| super::turn_calls::from_row(&event["data"]["tools"]).ok().flatten());
+    Some(Confirmed { prompt, answer, tools, at_ms: done["ts"].as_u64() })
 }
 
 /// Pure: the id the page gave the prompt this tab just sent, when the stream names it: a `prompt` event of the chat, not
@@ -218,13 +222,14 @@ fn end_of_turn(rows: &[NormalizedMessage], prompt: Option<&Answer>) -> usize {
 /// Pure: lay the turn over the rows: the row of the answer gets the whole text and the end of the turn; a cache that does
 /// not know the answer (or the prompt) yet gets rows for them, the prompt before the answer, never twice by id.
 pub fn overlay(rows: &mut Vec<NormalizedMessage>, confirmed: &Confirmed) {
-    let Confirmed { prompt, answer, .. } = confirmed;
+    let Confirmed { prompt, answer, tools, .. } = confirmed;
     match rows.iter_mut().find(|row| row.id == answer.message_id && row.role == Role::Assistant) {
         Some(row) => {
             row.text = answer.text.clone();
             row.end_turn = Some(true);
             row.completion_status = Some("finished_successfully".into());
             row.phase.get_or_insert_with(|| "final".into());
+            row.tools = row.tools.or(*tools);
         }
         None => rows.insert(end_of_turn(rows, prompt.as_ref()), NormalizedMessage {
             id: answer.message_id.clone(),
@@ -235,7 +240,7 @@ pub fn overlay(rows: &mut Vec<NormalizedMessage>, confirmed: &Confirmed) {
             model: None,
             phase: Some("final".into()),
             completion_status: Some("finished_successfully".into()),
-            end_turn: Some(true),
+            end_turn: Some(true), tools: *tools,
         }),
     }
     if let Some(prompt) = prompt.as_ref().filter(|prompt| !rows.iter().any(|row| row.id == prompt.message_id)) {
@@ -249,7 +254,7 @@ pub fn overlay(rows: &mut Vec<NormalizedMessage>, confirmed: &Confirmed) {
             model: None,
             phase: None,
             completion_status: None,
-            end_turn: None,
+            end_turn: None, tools: None,
         });
     }
 }
@@ -389,6 +394,22 @@ mod tests {
         assert_eq!(text_of(confirmed(&items, CHAT)), Some(("a1".into(), "text".into())));
     }
 
+    /// Live 26.12: the page did not have the turn yet, and nobody knew that it had called nothing.
+    #[test]
+    fn the_answer_of_the_stream_says_whether_the_turn_called_a_tool() {
+        for (said, page, expected) in [(Some(false), None, Some(false)), (Some(true), None, Some(true)), (None, None, None), (Some(false), Some(true), Some(true))] {
+            let mut event = answer(CHAT, "a1", 1, 1, "x", true);
+            if let Some(tools) = said { event["data"]["tools"] = json!(tools); }
+            let turn = confirmed(&[conversation(CHAT), event, done(CHAT, "aborted", None, true)], CHAT).unwrap();
+            let mut rows = Vec::new();
+            overlay(&mut rows, &turn);
+            assert_eq!(rows[0].tools, said, "a row of the stream alone");
+            rows[0].tools = page;
+            overlay(&mut rows, &turn);
+            assert_eq!(rows[0].tools, expected, "a row of the page keeps its own word");
+        }
+    }
+
     /// Live 24.12, the summarizer of the autopilot: the whole answer, `stream_end {aborted}`, and no end from the socket.
     #[test]
     fn a_whole_answer_of_a_cut_stream_is_the_answer() {
@@ -441,7 +462,7 @@ mod tests {
     }
 
     fn row(id: &str, text: &str) -> NormalizedMessage {
-        NormalizedMessage { id: id.into(), role: Role::Assistant, text: text.into(), attachments: vec![], create_time: Some(1.0), model: None, phase: None, completion_status: None, end_turn: None }
+        NormalizedMessage { id: id.into(), role: Role::Assistant, text: text.into(), attachments: vec![], create_time: Some(1.0), model: None, phase: None, completion_status: None, end_turn: None, tools: None }
     }
 
     /// Live 23.12: the hidden tab showed 84 characters of an answer of 2573, with no end of the turn.
@@ -449,12 +470,12 @@ mod tests {
     fn the_stream_text_replaces_the_part_a_lagging_cache_shows_and_adds_the_end() {
         let (partial, whole) = ("a".repeat(84), "b".repeat(2573));
         let mut rows = vec![row("u1", "prompt"), row("a1", &partial)];
-        overlay(&mut rows, &Confirmed { prompt: None, answer: Answer { message_id: "a1".into(), text: whole.clone() }, at_ms: None });
+        overlay(&mut rows, &Confirmed { prompt: None, answer: Answer { message_id: "a1".into(), text: whole.clone() }, tools: None, at_ms: None });
         assert_eq!((rows[1].text.len(), rows[1].end_turn, rows[1].completion_status.as_deref(), rows[1].phase.as_deref()), (2573, Some(true), Some("finished_successfully"), Some("final")));
         assert_eq!(rows[0].text, "prompt");
         // A cache that does not have the message at all gets a row for it.
         let mut rows = vec![row("u1", "prompt")];
-        overlay(&mut rows, &Confirmed { prompt: None, answer: Answer { message_id: "a1".into(), text: whole }, at_ms: None });
+        overlay(&mut rows, &Confirmed { prompt: None, answer: Answer { message_id: "a1".into(), text: whole }, tools: None, at_ms: None });
         assert_eq!((rows.len(), rows[1].id.as_str(), rows[1].end_turn), (2, "a1", Some(true)));
     }
 

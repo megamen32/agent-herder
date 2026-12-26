@@ -183,8 +183,8 @@ fn two_host_panel<P: ApplicationPort + 'static>(dir: &std::path::Path, fixture: 
 }
 
 /// Owner whose capability lookup never answers; everything else works.
-struct SilentDiscovery(DeclaredOwner);
-impl ApplicationPort for SilentDiscovery {
+struct SilentDiscovery<P>(P);
+impl<P: ApplicationPort> ApplicationPort for SilentDiscovery<P> {
     fn call<'a>(
         &'a self,
         identity: &'a ConnectionIdentity,
@@ -423,6 +423,26 @@ impl ApplicationPort for SessionAttachmentOwner {
             Some(rmcp::model::CallToolResult::structured(result))
         })
     }
+}
+
+#[tokio::test]
+async fn a_chat_that_declares_its_attachments_is_believed_while_its_machine_is_slow() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = SilentDiscovery(SessionAttachmentOwner::default());
+    let mut panel = two_host_panel(dir.path(), Arc::new(owner));
+    panel.sources = fixed_sources(vec![Source::new("fixture-instance", "fixture-host", "chatgpt", panel.server.now())]);
+    panel.harness = "chatgpt".into();
+    panel.host = "fixture-host".into();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, routes(panel, None, false, false)).await.unwrap() });
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    for (id, allowed) in [(ORDINARY_CHAT, true), (DOT_CHAT, false)] {
+        let url = format!("{base}/api/sessions/chatgpt/{id}/details?hostId=fixture-host");
+        let page = client.get(url).send().await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap();
+        assert_eq!(page["attachmentDelivery"]["available"], allowed, "{id}");
+    }
+    server.abort();
 }
 
 #[tokio::test]

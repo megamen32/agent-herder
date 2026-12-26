@@ -108,6 +108,26 @@ pub(super) fn release(writing: bool, same: bool, reader: bool, home: bool) -> Re
     }
 }
 
+/// Pure: the look at a kept tab says it was closed. Any other failure may pass, so the tab stays with the runner.
+pub(super) fn tab_closed(look: &Result<serde_json::Value, crate::adapters::cdp::CdpError>) -> bool {
+    matches!(look, Err(crate::adapters::cdp::CdpError::TabNotFound))
+}
+
+#[test]
+fn only_a_tab_the_bridge_does_not_know_counts_as_closed() {
+    use crate::adapters::cdp::CdpError;
+    for (look, expected) in [
+        (Err(CdpError::TabNotFound), true),
+        (Err(CdpError::Protocol), false),
+        (Err(CdpError::Connect), false),
+        (Err(CdpError::OutcomeUnknown { request_id: 0 }), false),
+        (Err(CdpError::RateLimited { retry_after_ms: 1 }), false),
+        (Ok(serde_json::json!({"path": "/"})), false),
+    ] {
+        assert_eq!(tab_closed(&look), expected, "{look:?}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

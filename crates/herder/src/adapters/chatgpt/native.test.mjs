@@ -1,4 +1,4 @@
-import {baselineCases} from './first-baseline.test.mjs';
+import {fillSelectors as fillFrom} from '../../../../../integrations/chrome/agent-herder/build.mjs'; import {baselineCases} from './first-baseline.test.mjs';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {readFile} from 'node:fs/promises'; import {readFileSync} from 'node:fs';
@@ -8,7 +8,7 @@ const {chromium} = await import(process.env.PLAYWRIGHT_MODULE || 'playwright-cor
 const [native, composer, read, cancel, download, prepareInput] = await Promise.all(
   ['native.js', 'composer.js', 'read.js', 'cancel.js', 'download.js', 'input.js'].map(file => readFile(new URL(file, import.meta.url), 'utf8'))
 );
-const fillSelectors = source => { const rust = readFileSync(new URL('./dom_selectors.rs', import.meta.url), 'utf8'); return source.replace(/__(ASSISTANT_TURN|USER_TURN|ID_HOLDER)__/g, (_, key) => JSON.parse('"' + rust.match(new RegExp('const ' + key + ': &str = "(.*)";'))[1] + '"')); }; // selectors come from dom_selectors.rs
+const fillSelectors = source => fillFrom(source, readFileSync(new URL('./dom_selectors.rs', import.meta.url), 'utf8'));
 const composerOperation = '(() => {\n' + composer + '\nreturn useChatGptComposer;\n})()';
 const origin = 'https://chatgpt.com'; const scope = createHash('sha256').update('fixture').digest('hex');
 const text = 'same prompt';

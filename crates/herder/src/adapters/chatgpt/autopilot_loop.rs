@@ -14,6 +14,10 @@ pub const MAX_CORRECTIONS: usize = 60;
 pub const MAX_SAME_RESULTS: usize = 3;
 /// Turns in a row that end without a final answer and are only told to go on; at the next one the run pauses and asks.
 pub const MAX_BROKEN_TURNS: usize = 3;
+/// Turns in a row without a tool call that are only told to call; the next one goes to the leader.
+pub const MAX_IDLE_TURNS: usize = 4;
+/// What the executor is told after a turn without a tool call.
+pub const CALL_NOW: &str = "В прошлом ходе не было ни одного вызова инструмента. Вызови его сейчас и ответь по его результату.";
 /// What the executor is told when its turn broke off.
 const GO_ON_AFTER_BREAK: &str = "Прошлый ответ оборвался. Проверь, что из него уже сделано, не повторяй сделанное и продолжай с этого места.";
 /// Done or blocked claims of the executor the leader returns before the run pauses and asks.
@@ -73,6 +77,9 @@ pub struct State {
     /// Turns in a row that ended without a final answer.
     #[serde(default)]
     pub broken_turns: usize,
+    /// Turns in a row that ended without a tool call and were answered with the short word to call.
+    #[serde(default)]
+    pub idle_turns: usize,
     /// Since when the page has not worked on the open turn.
     #[serde(default)]
     pub idle_since: Option<u64>,
@@ -90,7 +97,7 @@ pub struct State {
 impl State {
     pub fn new(run_key: String, at: u64) -> Self {
         Self { run_key, phase: Phase::Waiting, corrections: Vec::new(), results: Vec::new(),
-            correction_count: 0, repeats: 0, series_from: 0, returned_claims: 0, owner_stop_refused: false, outage_waits: 0, broken_turns: 0, idle_since: None, resume: None, last_progress_at: at, pause_started_at: None, pause_deadline: None }
+            correction_count: 0, repeats: 0, series_from: 0, returned_claims: 0, owner_stop_refused: false, outage_waits: 0, broken_turns: 0, idle_turns: 0, idle_since: None, resume: None, last_progress_at: at, pause_started_at: None, pause_deadline: None }
     }
 }
 
@@ -107,6 +114,8 @@ pub enum Event {
     TurnFailed,
     /// The turn on the message `input` ended without a final answer.
     TurnBrokeOff { input: String, at: u64 },
+    /// The turn ended with the answer `id` and called no tool.
+    TurnWithoutCall { id: String, at: u64 },
     TimedOut,
     LeaderTimedOut,
     PauseExpired { at: u64 },
@@ -202,6 +211,7 @@ pub fn advance(mut state: State, event: Event) -> (State, Action) {
             state.resume = None;
             state.outage_waits = 0;
             state.broken_turns = 0;
+            state.idle_turns = 0;
             state.correction_count = 0;
             state.repeats = 0;
             state.returned_claims = 0;
@@ -279,6 +289,12 @@ pub fn advance(mut state: State, event: Event) -> (State, Action) {
                 return pause(state, format!("ответ обрывается {} раза подряд; напишите в сессию, что делать дальше", MAX_BROKEN_TURNS + 1), at);
             }
             return correct(state, format!("broke-off:{input}"), GO_ON_AFTER_BREAK.into(), at);
+        }
+        Event::TurnWithoutCall { id, at } if matches!(state.phase, Phase::Waiting) => {
+            state.idle_turns += 1;
+            state.broken_turns = 0;
+            state.last_progress_at = at;
+            return correct(state, id, CALL_NOW.into(), at);
         }
         Event::TurnFailed => return stop(state, "turn failed"),
         Event::TimedOut if !matches!(state.phase, Phase::Paused { .. }) => return stop(state, "progress timed out"),

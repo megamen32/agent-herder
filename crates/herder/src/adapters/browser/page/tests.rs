@@ -21,6 +21,8 @@ struct FakeMcp {
     guard_unknown: bool,
     no_literal: bool,
     lease_lost_once: AtomicBool,
+    /// The scope of the saved page script; without one the script cannot be read.
+    script_scope: Mutex<Option<Value>>,
 }
 
 impl BrowserMcp for FakeMcp {
@@ -79,6 +81,7 @@ impl BrowserMcp for FakeMcp {
                 "origin": "https://chatgpt.com", "path": "/", "href": "https://chatgpt.com/"
             }}})),
             "browser_files_upload" => Ok(json!({"uploaded": 1})),
+            "browser_script_get" if self.script_scope.lock().unwrap().is_some() => Ok(json!({"scope": *self.script_scope.lock().unwrap()})),
             "browser_script_save" => Ok(json!({"armed": true, "script": {"name": args["name"]}})),
             "browser_script_events" => Ok(json!({"events": [{"name": "conversation", "data": {}}], "next": 7})),
             "browser_script_delete" => Ok(json!({"deleted": true})),

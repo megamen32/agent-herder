@@ -148,7 +148,7 @@ impl OwnerRepair {
             return Err("bounded worker prompt exceeded".into());
         }
         let mut input = tempfile::tempfile()?;
-        serde_json::to_writer(&mut input, &request)?;
+        crate::json_file::to_writer(&mut input, &request)?;
         if input.stream_position()? > MAX_DRAFT_INPUT_BYTES {
             return Err("bounded worker input exceeded".into());
         }

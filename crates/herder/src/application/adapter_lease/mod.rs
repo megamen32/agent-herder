@@ -330,7 +330,7 @@ impl Store {
 
     fn save(&self, journal: &Journal) -> io::Result<()> {
         let mut file = tempfile::NamedTempFile::new_in(&self.dir)?;
-        serde_json::to_writer(&mut file, journal)?;
+        crate::json_file::to_writer(&mut file, journal)?;
         file.as_file().sync_all()?;
         file.persist(self.dir.join(&self.resource))?;
         fs::File::open(&self.dir)?.sync_all().map_err(|e| {

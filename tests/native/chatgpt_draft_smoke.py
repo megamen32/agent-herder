@@ -35,6 +35,12 @@ BLINK = f"""(() => {{ const run = document.execCommand.bind(document); document.
     {BOX}.setAttribute("aria-disabled", "true"); setTimeout(() => {BOX}.removeAttribute("aria-disabled"), 3500); }}
   return done; }}; }})()"""
 
+# Live 26.12 (pro100): a page that was just loaded again takes the text, but its editor does not know of it, so the send
+# button stays off until something is typed anew. The box is not the one the runner looked at before the page was loaded.
+DEAF = f"""(() => {{ const send = document.querySelector("[data-testid=send-button]"); const off = () => {{ if (!send.disabled) send.disabled = true; }};
+  const watch = new MutationObserver(off); watch.observe(send, {{attributes: true}}); off();
+  {BOX}.addEventListener("paste", () => {{ setTimeout(() => {{ delete {BOX}.__herderReadyMark; watch.disconnect(); }}, 500); }}, {{once: true}}); }})()"""
+
 
 def typed(text):
     """Types `text` into the box the way a person does: line by line, through the browser."""
@@ -74,6 +80,13 @@ def run(stack, bins, root):
                                         "request_key": f"case-{number}"})
         exact([row["text"] for row in world.rows("send")][number + 1:], [message], f"{name}: sent text")
         exact(wait_for(lambda: world.page(tab, READ) == after, 10), True, f"{name}: box after the send")
+    # The text the page did not take is herder's own: it is taken out and written again, in the same send.
+    world.page(tab, f'{BOX}.innerHTML = "<p><br></p>"')
+    before = len(world.rows("send"))
+    world.page(tab, DEAF)
+    mutate(rpc, "deliver_message", {"session_ref": session, "mode": "start", "message": "Выполни шаг 5.", "request_key": "deaf"})
+    exact([row["text"] for row in world.rows("send")][before:], ["Выполни шаг 5."], "a page that did not take the text at first")
+    world.page(tab, typed(DRAFT))
     # The box was emptied, but the page could not confirm it: nothing is sent, and the draft is not lost.
     world.page(tab, BLINK)
     before = len(world.rows("send"))
@@ -81,7 +94,7 @@ def run(stack, bins, root):
                                                   "request_key": "blink"})
     exact(wait_for(lambda: world.page(tab, READ) == DRAFT, 15), True, "the draft is back after an unconfirmed clear")
     exact(len(world.rows("send")), before, f"nothing was sent: {task['status']}")
-    return {"cases": [name for name, *_ in CASES] + ["unconfirmed clear"]}
+    return {"cases": [name for name, *_ in CASES] + ["page that takes no text at first", "unconfirmed clear"]}
 
 
 def main(run=run, about=__doc__):

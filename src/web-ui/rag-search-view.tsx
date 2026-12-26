@@ -7,8 +7,8 @@ type RagSettings = { enabled: boolean; harnesses: Record<Harness, boolean>; mode
 type SearchTimings = { exactMs?: number; semanticMs?: number; totalMs?: number };
 const labels: Record<Harness, string> = { codex: "Codex", zcode: "ZCode", opencode: "OpenCode" };
 
-async function api(path: string, method = "GET", body?: unknown): Promise<any> {
-  const response = await fetch(path, { method, headers: body ? { "content-type": "application/json" } : undefined, body: body ? JSON.stringify(body) : undefined });
+async function api(path: string): Promise<any> {
+  const response = await fetch(path);
   const value = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(value.error || `HTTP ${response.status}`);
   return value;
@@ -43,6 +43,24 @@ export function ragIndexNoticeRu(run: RagIndexRun | undefined): RagIndexNotice |
   return undefined;
 }
 
+type RagSearchEvidence = { exact: boolean; semantic: boolean; complete: boolean; error?: string };
+const initialSearchEvidence: RagSearchEvidence = { exact: false, semantic: false, complete: false };
+function ragResultLane(event: Record<string, unknown>): "exact" | "semantic" | undefined {
+  return event.type === "results" && Array.isArray(event.results) && (event.source === "exact" || event.source === "semantic") ? event.source : undefined;
+}
+export function recordRagSearchEvent(evidence: RagSearchEvidence, event: Record<string, unknown>): RagSearchEvidence {
+  const lane = ragResultLane(event);
+  if (lane) return { ...evidence, [lane]: true };
+  if (event.type === "complete") return { ...evidence, complete: true };
+  if (event.type === "error") return { ...evidence, error: typeof event.message === "string" && event.message ? event.message : "Поиск не выполнен" };
+  return evidence;
+}
+export function ragSearchWarning(evidence: RagSearchEvidence, readError?: string): string {
+  const reason = readError || evidence.error;
+  if (!reason && evidence.complete && evidence.exact && evidence.semantic) return "";
+  return `Результаты поиска неполные${reason ? `: ${reason}` : ""}`;
+}
+
 export function RagSearchView({ initialQuery, onInitialQueryApplied, onOpenSession }: { initialQuery?: string; onInitialQueryApplied?: () => void; onOpenSession?: (harness: Harness, sessionId: string) => void }) {
   const [savedPreferences] = React.useState(() => readAdvancedSearchPreferences(window.localStorage));
   const [linked] = React.useState(() => new URLSearchParams(window.location.search));
@@ -59,6 +77,7 @@ export function RagSearchView({ initialQuery, onInitialQueryApplied, onOpenSessi
   const [busy, setBusy] = React.useState(false);
   const [searchStage, setSearchStage] = React.useState<"exact" | "semantic" | null>(null);
   const [timings, setTimings] = React.useState<SearchTimings>();
+  const [searchEvidence, setSearchEvidence] = React.useState<RagSearchEvidence>();
   const [error, setError] = React.useState("");
 
   React.useEffect(() => {
@@ -91,15 +110,9 @@ export function RagSearchView({ initialQuery, onInitialQueryApplied, onOpenSessi
   }, [settings?.enabled, settings?.run?.status, refresh]);
 
   const toggleHarness = (harness: Harness) => setSelected((current) => current.includes(harness) ? current.filter((item) => item !== harness) : [...current, harness]);
-  const enable = async () => {
-    setBusy(true); setError("");
-    try {
-      setSettings(await api("/api/rag/settings", "PUT", { enabled: true, harnesses: { codex: selected.includes("codex"), zcode: selected.includes("zcode"), opencode: selected.includes("opencode") } }));
-    } catch (reason) { setError(reason instanceof Error ? reason.message : "Не удалось включить поиск"); }
-    finally { setBusy(false); }
-  };
   const search = async (event: React.FormEvent) => {
-    event.preventDefault(); setBusy(true); setSearchStage("exact"); setTimings(undefined); setExactResults([]); setSemanticResults([]); setError("");
+    event.preventDefault(); setBusy(true); setSearchStage("exact"); setTimings(undefined); setSearchEvidence(undefined); setExactResults([]); setSemanticResults([]); setError("");
+    let evidence = initialSearchEvidence, streamStarted = false;
     try {
       const response = await fetch("/api/rag/search/stream", {
         method: "POST",
@@ -111,6 +124,7 @@ export function RagSearchView({ initialQuery, onInitialQueryApplied, onOpenSessi
         throw new Error(value.error || `HTTP ${response.status}`);
       }
       if (!response.body) throw new Error("Сервер не открыл поток результатов");
+      streamStarted = true; setSearchEvidence(evidence);
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
       let buffer = "";
@@ -118,18 +132,21 @@ export function RagSearchView({ initialQuery, onInitialQueryApplied, onOpenSessi
         const data = block.split(/\r?\n/).find((line) => line.startsWith("data:"))?.slice(5).trim();
         if (!data) return;
         const progress = JSON.parse(data);
+        const lane = ragResultLane(progress), next = recordRagSearchEvent(evidence, progress);
         if (progress.type === "phase") {
           setSearchStage(progress.stage === "semantic" ? "semantic" : "exact");
-        } else if (progress.type === "results") {
-          const incoming = Array.isArray(progress.results) ? progress.results as SearchHit[] : [];
-          if (progress.source === "semantic") setSemanticResults(incoming);
-          else setExactResults(incoming);
-          setTimings((current) => ({ ...current, [progress.source === "semantic" ? "semanticMs" : "exactMs"]: progress.elapsedMs }));
+        } else if (lane && !evidence[lane]) {
+          // The semantic-unavailable fallback may report a second exact result.
+          // Keep the original confirmed exact result instead of replacing it.
+          if (lane === "semantic") setSemanticResults(progress.results);
+          else setExactResults(progress.results);
+          setTimings((current) => ({ ...current, [lane === "semantic" ? "semanticMs" : "exactMs"]: progress.elapsedMs }));
         } else if (progress.type === "complete") {
-          setTimings({ exactMs: progress.exactMs, semanticMs: progress.semanticMs, totalMs: progress.totalMs });
+          setTimings((current) => ({ exactMs: progress.exactMs ?? current?.exactMs, semanticMs: progress.semanticMs ?? current?.semanticMs, totalMs: progress.totalMs ?? current?.totalMs }));
         } else if (progress.type === "error") {
-          setError(progress.message || "Поиск не выполнен");
+          setError(ragSearchWarning(next));
         }
+        evidence = next; setSearchEvidence(next);
       };
       while (true) {
         const { value, done } = await reader.read();
@@ -142,27 +159,21 @@ export function RagSearchView({ initialQuery, onInitialQueryApplied, onOpenSessi
           break;
         }
       }
-    } catch (reason) { setError(reason instanceof Error ? reason.message : "Поиск не выполнен"); }
+      const warning = ragSearchWarning(evidence); if (warning) setError(warning);
+    } catch (reason) { const message = reason instanceof Error ? reason.message : "Поиск не выполнен"; setError(streamStarted ? ragSearchWarning(evidence, message) : message); }
     finally { setBusy(false); setSearchStage(null); }
   };
-  const disable = async () => {
-    setBusy(true); setError("");
-    try { setSettings(await api("/api/rag/settings", "PUT", { enabled: false })); }
-    catch (reason) { setError(reason instanceof Error ? reason.message : "Не удалось выключить индексацию"); }
-    finally { setBusy(false); }
-  };
   const renderHits = (hits: SearchHit[]) => hits.map((hit, index) => <article className="rag-result" key={`${hit.harness}:${hit.session_id}:${hit.message_id}:${index}`}><div className="rag-result-meta"><span>{labels[hit.harness] || hit.harness}</span><time>{hit.timestamp ? new Date(hit.timestamp).toLocaleDateString("ru-RU") : ""}</time></div><h3><button className="rag-result-open" onClick={() => onOpenSession?.(hit.harness, hit.session_id)}>{hit.title || hit.session_id} ↗</button></h3>{hit.directory && <small>{hit.directory}</small>}<p>{hit.text}</p></article>);
-  const exactPending = busy && searchStage === "exact" && timings?.exactMs === undefined;
-  const semanticPending = busy && searchStage !== null && timings?.semanticMs === undefined;
+  const exactPending = busy && searchStage === "exact" && !searchEvidence?.exact;
+  const semanticPending = busy && searchStage !== null && !searchEvidence?.semantic;
   const indexNotice = ragIndexNoticeRu(settings?.run);
 
   return <section className="rag-search-page" aria-label="Расширенный поиск">
     <header className="rag-search-heading"><div><span className="eyebrow">AGENT HERDER · QDRANT</span><h1>Поиск по сессиям</h1><p>Ищите по тексту и смыслу в разговорах Codex, ZCode и OpenCode.</p></div>
-      {settings?.enabled && <div className="rag-index-actions"><button className="quiet-button" onClick={() => void disable()} disabled={busy}>Приостановить</button></div>}
     </header>
     {indexNotice && <div className="rag-index-status" role="status">{indexNotice.text}</div>}
     {settings?.run?.status === "error" && <div className="rag-index-error" role="alert" title={settings.run.error || ""}>Индексация остановилась — поиск по тексту и смыслу сейчас не работает. Ищите по списку сессий.</div>}
-    {!settings?.enabled ? <div className="rag-opt-in-card"><h2>Семантический поиск выключен</h2><p>При включении BezHarness проиндексирует выбранные истории. Векторы и текст фрагментов хранятся в отдельной коллекции локального Qdrant; эмбеддинги создаёт внутренний Qwen gateway. В индекс попадают текстовые сообщения пользователя и агента, без результатов инструментов. Отключение приостанавливает обновление. Ручное обновление и удаление индекса из этой панели недоступны.</p><fieldset><legend>Источники</legend>{(Object.keys(labels) as Harness[]).map((harness) => <label key={harness}><input type="checkbox" checked={selected.includes(harness)} onChange={() => toggleHarness(harness)} /> {labels[harness]}</label>)}</fieldset><div className="rag-index-actions"><button className="primary-button" disabled={busy || selected.length === 0} onClick={() => void enable()}>{busy ? "Подключение…" : "Включить и проиндексировать"}</button></div></div> : <>
+    {!settings?.enabled ? <div className="rag-opt-in-card"><h2>Семантический поиск выключен</h2><p>Эта панель показывает состояние семантического поиска, сообщённое сервером. Включение, приостановка, ручное обновление и удаление индекса из неё недоступны. Фоновая индексация настраивается отдельно и не включает семантический поиск автоматически.</p></div> : <>
       <form className="rag-search-form" onSubmit={(event) => void search(event)}>
         <label className="rag-query-label">Что ищем?<input autoFocus value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Например: как мы восстанавливали подключение ZCode" /></label>
         <div className="rag-filter-row"><fieldset><legend>Среды</legend>{(Object.keys(labels) as Harness[]).map((harness) => <label key={harness}><input type="checkbox" checked={selected.includes(harness)} onChange={() => toggleHarness(harness)} /> {labels[harness]}</label>)}</fieldset>
@@ -172,21 +183,21 @@ export function RagSearchView({ initialQuery, onInitialQueryApplied, onOpenSessi
           <button className="primary-button" disabled={busy || !query.trim()}>{busy ? searchStage === "semantic" ? "Ищем по смыслу…" : "Ищем в тексте…" : "Найти"}</button>
         </div>
       </form>
-      {(busy || timings) && <div className="rag-result-groups" aria-live="polite">
+      {(busy || timings || searchEvidence) && <div className="rag-result-groups" aria-live="polite">
         <section className="rag-result-group" aria-label="Точный поиск">
           <button className="rag-result-fold" type="button" aria-expanded={exactExpanded} aria-controls="rag-exact-results" onClick={() => setExactExpanded((open) => !open)}><span>{exactExpanded ? "⌄" : "›"} Точный поиск · {exactResults.length}</span><small>{timings?.exactMs === undefined ? exactPending ? "Ищет…" : "—" : `${timings.exactMs} мс`}</small></button>
           <div id="rag-exact-results" hidden={!exactExpanded} className="rag-results">
-            {exactPending ? <p className="rag-empty">Ищу совпадения в тексте…</p> : exactResults.length ? renderHits(exactResults) : <p className="rag-empty">Точных совпадений не найдено.</p>}
+            {exactPending ? <p className="rag-empty">Ищу совпадения в тексте…</p> : exactResults.length ? renderHits(exactResults) : searchEvidence?.exact ? <p className="rag-empty">Точных совпадений не найдено.</p> : null}
           </div>
         </section>
         <section className="rag-result-group" aria-label="Семантический поиск">
           <button className="rag-result-fold" type="button" aria-expanded={semanticExpanded} aria-controls="rag-semantic-results" onClick={() => setSemanticExpanded((open) => !open)}><span>{semanticExpanded ? "⌄" : "›"} Семантический RAG · {semanticResults.length}</span><small>{timings?.semanticMs === undefined ? semanticPending ? "Ищет…" : "—" : `${timings.semanticMs} мс`}</small></button>
           <div id="rag-semantic-results" hidden={!semanticExpanded} className="rag-results">
-            {semanticPending ? <p className="rag-empty">{searchStage === "semantic" ? "Подбираю похожие по смыслу…" : "Начнётся после текстового поиска."}</p> : semanticResults.length ? renderHits(semanticResults) : <p className="rag-empty">Семантических совпадений не найдено.</p>}
+            {semanticPending ? <p className="rag-empty">{searchStage === "semantic" ? "Подбираю похожие по смыслу…" : "Начнётся после текстового поиска."}</p> : semanticResults.length ? renderHits(semanticResults) : searchEvidence?.semantic ? <p className="rag-empty">Семантических совпадений не найдено.</p> : null}
           </div>
         </section>
       </div>}
-      {!timings && !busy && <p className="rag-empty">Введите запрос, чтобы отдельно найти совпадения в тексте и похожие темы.</p>}
+      {!timings && !busy && !searchEvidence && <p className="rag-empty">Введите запрос, чтобы отдельно найти совпадения в тексте и похожие темы.</p>}
     </>}
     {error && <p className="rag-index-error" role="alert">{error}</p>}
     <footer className="rag-search-footer">Векторная модель {settings?.model || "qwen3-embedding-fast-1024-v1"} · {settings?.dimensions || 1024} измерения · отдельная коллекция Qdrant.</footer>

@@ -136,3 +136,25 @@ async fn a_command_rejected_for_a_lost_lease_claims_the_tab_again_and_runs_once(
     let last = calls.iter().rev().find(|(tool, _)| tool == "browser_cdp").unwrap();
     assert_eq!(last.1["leaseId"], "lease-renewed", "the repeat carries the new lease");
 }
+
+/// The bridge hears a page script saved for a lease only while that lease holds the tab. The lease lost in the middle of a
+/// connection is taken again, but the script stayed saved for the old one: every event of the next turn was lost.
+#[tokio::test]
+async fn the_page_script_of_a_lost_lease_is_saved_for_the_new_one_before_the_command_is_repeated() {
+    for (tab, scope, saves) in [
+        (43, json!({"tabId": 43, "leaseId": "over"}), 1),
+        (44, json!({"tabId": 44}), 0),
+        (45, json!({"tabId": 45, "leaseId": "lease-renewed"}), 0),
+    ] {
+        let fake = Arc::new(FakeMcp::default());
+        let mut page = PageConnection::claim_bezbrowser(fake.clone(), "browser-lost-script".into(), identity(), Some(&format!("bezbrowser-tab-{tab}")), "https://chatgpt.com", None, None).await.unwrap();
+        *fake.script_scope.lock().unwrap() = Some(scope.clone());
+        let before = fake.calls.lock().unwrap().len();
+        fake.lease_lost_once.store(true, Ordering::Relaxed);
+        assert!(page.href().await.is_ok());
+        let calls = fake.calls.lock().unwrap();
+        let tools = calls[before..].iter().map(|(tool, _)| tool.as_str()).collect::<Vec<_>>();
+        assert_eq!(tools.iter().filter(|tool| **tool == "browser_script_save").count(), saves, "{scope}: {tools:?}");
+        assert_eq!(tools.last(), Some(&"browser_cdp"), "{scope}: the command runs after the script is heard: {tools:?}");
+    }
+}

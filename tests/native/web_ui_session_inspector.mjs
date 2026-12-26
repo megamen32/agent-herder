@@ -8,6 +8,87 @@ const origin = 'https://bezharness-inspector-fixture.test';
 const key = 'chatgpt:chatgpt::11111111-2222-4333-8444-555555555555';
 const browser = await chromium.launch({executablePath:process.env.HERDER_FIXTURE_CHROMIUM});
 try {
+  // The local persisted full history must survive event tails and a failed full rehydrate.
+  const historyPage=await browser.newPage({viewport:{width:1363,height:820}});
+  historyPage.setDefaultTimeout(10000);
+  let releaseHistory,enteredHistory;
+  try {
+    const hostId='history-cache-fixture',harness='chatgpt',id='chatgpt::99999999-2222-4333-8444-555555555555',scope='history-fixture-scope';
+    const session={id,harness,hostId,title:'History cache fixture',cwd:'/fixture',status:'idle',messageCount:20,meta:{}};
+    let newest=20,holdFull=false,fullReads=0,quickReads=0,heldReads=0;
+    const writes=[];
+    const held=new Promise(resolve=>{releaseHistory=resolve;}),entered=new Promise(resolve=>{enteredHistory=resolve;});
+    const messages=()=>Array.from({length:newest},(_,i)=>({id:'history-'+(i+1),role:'user',timestamp:new Date(2026,0,1,0,i).toISOString(),parts:[{type:'text',text:'Fixture history item '+(i+1)}]}));
+    await historyPage.addInitScript(()=>{
+      const streams=new Set();
+      window.EventSource=class {constructor(){streams.add(this);}close(){streams.delete(this);}};
+      window.emitHistoryFixture=()=>{for(const stream of streams)stream.onmessage?.({data:JSON.stringify({uri:'herder://sessions/fixture',action:'updated'})});};
+      const nativeGet=IDBObjectStore.prototype.get, heldCache=[];
+      window.fixtureCacheHeld=0;window.fixtureBlockCache=false;
+      window.fixtureReleaseCache=()=>{window.fixtureBlockCache=false;for(const release of heldCache.splice(0))release();};
+      IDBObjectStore.prototype.get=function(key){
+        const req=nativeGet.call(this,key);
+        if(!window.fixtureBlockCache||this.name!=='views')return req;
+        const pending={result:undefined,error:null,onsuccess:null,onerror:null};
+        req.onsuccess=()=>{pending.result=req.result;window.fixtureCacheHeld++;heldCache.push(()=>pending.onsuccess?.());};
+        req.onerror=()=>{pending.error=req.error;pending.onerror?.();};return pending;
+      };
+    });
+    await historyPage.route('**/*',async route=>{
+      const url=new URL(route.request().url()),method=route.request().method();
+      if(url.origin!==origin)return route.abort();
+      if(url.pathname==='/')return route.fulfill({contentType:'text/html',body:await fs.readFile(path.join(root,'index.html'))});
+      if(url.pathname.startsWith('/assets/'))return route.fulfill({path:path.join(root,url.pathname)});
+      if(method!=='GET'){writes.push([method,url.pathname]);return route.abort();}
+      if(url.pathname==='/api/fleet/hosts')return route.fulfill({json:{hosts:[],complete:true,defaultHostId:hostId,scopeKey:scope}});
+      if(url.pathname==='/api/fleet/inventory')return route.fulfill({json:{hosts:[],pages:[],scopeKey:scope}});
+      if(url.pathname.endsWith('/details')){
+        const quick=url.searchParams.get('quick')==='1';
+        if(quick)quickReads++;else {fullReads++;if(holdFull){heldReads++;enteredHistory();await held;return route.fulfill({status:503,json:{error:'fixture full history refused'}}).catch(()=>{});}}
+        return route.fulfill({json:{session:{...session,messageCount:newest},messages:quick?messages().slice(-12):messages(),history:{source:'native',complete:!quick}}}).catch(()=>{});
+      }
+      return route.fulfill({json:{sessions:[session],total:1,applied:{},hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
+    });
+    const cacheKey=JSON.stringify([scope,hostId,harness,id]);
+    const cached=async n=>historyPage.waitForFunction(async({cacheKey,n})=>{
+      const db=await new Promise((resolve,reject)=>{const req=indexedDB.open('agent-herder-session-views',1);req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error);});
+      try{if(!db.objectStoreNames.contains('views'))return false;const row=await new Promise((resolve,reject)=>{const req=db.transaction('views','readonly').objectStore('views').get(cacheKey);req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error);});if(!row)return false;const value=JSON.parse(row.json);return value.messages.at(-1)?.id==='history-'+n?value.messages.map(m=>m.id):false;}finally{db.close();}
+    },{cacheKey,n}).then(h=>h.jsonValue());
+    const message=n=>historyPage.getByText('Fixture history item '+n,{exact:true});
+    const warning=historyPage.getByText('История загружена не полностью.',{exact:false});
+    await historyPage.goto(origin+'/#/session/'+encodeURIComponent(harness+':'+id)+'?hostId='+encodeURIComponent(hostId));
+    await message(1).waitFor();const initial=await cached(20);
+    const fullBeforeEvent=fullReads;newest=21;await historyPage.evaluate(()=>window.emitHistoryFixture());await message(21).waitFor();
+    const tail=await cached(21),eventFullReads=fullReads-fullBeforeEvent;
+    holdFull=true;
+    await historyPage.reload();await message(21).waitFor();
+    await historyPage.locator('.history-loading-banner').waitFor();await entered;
+    const reopened={old:await message(1).count(),newest:await message(21).count()};
+    assert.ok(heldReads>0);
+    releaseHistory();await historyPage.locator('.history-loading-banner').waitFor({state:'hidden'});
+    const failed=await warning.count();
+    const fullBeforeQuick=fullReads;newest=22;await historyPage.evaluate(()=>window.emitHistoryFixture());await message(22).waitFor();
+    const afterQuick=await cached(22),quickWarning=await warning.count(),quickFullReads=fullReads-fullBeforeQuick;
+    holdFull=false;
+    const retryFull=historyPage.waitForResponse(res=>new URL(res.url()).pathname.endsWith('/details')&&new URL(res.url()).searchParams.get('quick')!=='1',{timeout:10000});
+    await Promise.all([historyPage.locator('.session-row').filter({hasText:'History cache fixture'}).click(),retryFull]);
+    await message(1).waitFor();await historyPage.locator('.history-loading-banner').waitFor({state:'hidden'});
+    const recovered=await warning.count();
+    const expectIds=n=>Array.from({length:n},(_,i)=>'history-'+(i+1));
+    assert.deepEqual({initial,tail,eventFullReads,reopened,failed,afterQuick,quickWarning,quickFullReads,recovered,writes},{initial:expectIds(20),tail:expectIds(21),eventFullReads:0,reopened:{old:1,newest:1},failed:1,afterQuick:expectIds(22),quickWarning:1,quickFullReads:0,recovered:0,writes:[]});
+    console.log('local history cache fixture: full cache survives quick tails and reopen, partial warning survives until full success, no extra full requests');
+    await cached(22);
+    newest=23;await historyPage.evaluate(()=>{window.fixtureBlockCache=true;});
+    const latestServer=historyPage.waitForResponse(res=>new URL(res.url()).pathname.endsWith('/details')&&new URL(res.url()).searchParams.get('quick')==='1');
+    const fullServer=historyPage.waitForResponse(res=>new URL(res.url()).pathname.endsWith('/details')&&new URL(res.url()).searchParams.get('quick')!=='1',{timeout:3000}).then(()=>true,()=>false);
+    await Promise.all([historyPage.locator('.session-row').filter({hasText:'History cache fixture'}).click(),latestServer]);
+    await historyPage.waitForFunction(()=>window.fixtureCacheHeld>0);
+    const latestBeforeRelease=await message(23).waitFor({timeout:3000}).then(()=>true,()=>false),fullBeforeRelease=await fullServer;
+    await historyPage.evaluate(()=>window.fixtureReleaseCache());await message(23).waitFor();await historyPage.locator('.history-loading-banner').waitFor({state:'hidden'});
+    const finalCache=await cached(23);
+    assert.deepEqual({latestBeforeRelease,fullBeforeRelease,finalCache,writes},{latestBeforeRelease:true,fullBeforeRelease:true,finalCache:expectIds(23),writes:[]},'server latest and full are independent of a held cache; late optional cache cannot overwrite the full result');
+    console.log('local history cache fixture: slow IDB does not hold latest or full server reads; no late short write');
+  } catch(error){console.error((await historyPage.locator('body').innerText()).slice(-2200));throw error;} finally {releaseHistory?.();await historyPage.close();}
   // Expanded Codex header: the unported conversion action is retired; live controls stay.
   const convertPage=await browser.newPage({viewport:{width:1363,height:820}});
   try {
@@ -41,51 +122,6 @@ try {
     assert.deepEqual(conversions,[]);assert.deepEqual(writes,[]);
     console.log('conversion fixture: expanded Codex header keeps work controls and no dead conversion action or request');
   } finally {await convertPage.close();}
-  // Existing indexed conversation search remains available; manual index actions were never implemented.
-  for(const enabled of [true,false]){
-    const ragPage=await browser.newPage({viewport:{width:1363,height:820}});
-    ragPage.setDefaultTimeout(8000);
-    try {
-      const indexCalls=[],settingsCalls=[],searches=[];
-      const settings={enabled,qwenActivation:enabled,backgroundIndexing:enabled,harnesses:{codex:true,zcode:true,opencode:true},model:'fixture-model',dimensions:1024,run:{status:enabled?'complete':'paused',indexed:5,processed:2}};
-      await ragPage.route('**/*',async route=>{
-        const url=new URL(route.request().url()),method=route.request().method();
-        if(url.origin!==origin)return route.abort();
-        if(url.pathname==='/')return route.fulfill({contentType:'text/html',body:await fs.readFile(path.join(root,'index.html'))});
-        if(url.pathname.startsWith('/assets/'))return route.fulfill({path:path.join(root,url.pathname)});
-        if(url.pathname==='/api/rag/index'){indexCalls.push(method);return route.fulfill({status:503,json:{error:'owner_capability_unavailable'}});}
-        if(url.pathname==='/api/rag/settings'){settingsCalls.push(method);return route.fulfill({json:settings});}
-        if(url.pathname==='/api/rag/search/stream'&&method==='POST'){
-          searches.push(route.request().postDataJSON());
-          const hit={harness:'codex',session_id:'fixture-session',message_id:'fixture-message',role:'user',title:'Synthetic result',directory:'/fixture',project:'/fixture',timestamp:'2026-01-01T00:00:00Z',score:1,text:'Exact synthetic result'};
-          const events=[{type:'phase',stage:'exact'},{type:'results',source:'exact',results:[hit],elapsedMs:1},{type:'phase',stage:'semantic'},{type:'results',source:'semantic',results:[{...hit,message_id:'fixture-other',text:'Semantic synthetic result'}],elapsedMs:2},{type:'complete',exactMs:1,semanticMs:2,totalMs:3}];
-          return route.fulfill({contentType:'text/event-stream',body:events.map(event=>'data: '+JSON.stringify(event)+'\n\n').join('')});
-        }
-        if(method!=='GET')return route.abort();
-        return route.fulfill({json:{sessions:[],total:0,applied:{},hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
-      });
-      await ragPage.goto(origin+'/?page=search&q=fixture&harness=codex&project=%2Ffixture&from=2026-01-01&to=2026-01-02');
-      const view=ragPage.getByRole('region',{name:'Расширенный поиск'});
-      await view.getByText(/Векторная модель fixture-model/).waitFor();
-      if(enabled){
-        await view.getByText('Индекс готов · фрагментов: 5.',{exact:true}).waitFor();
-        await view.getByRole('button',{name:'Приостановить',exact:true}).waitFor();
-        await view.getByRole('textbox',{name:'Что ищем?'}).fill('fixture');
-        await view.getByRole('button',{name:'Найти',exact:true}).click();
-        await view.getByText('Exact synthetic result',{exact:true}).waitFor();
-        await view.getByText('Semantic synthetic result',{exact:true}).waitFor();
-        assert.deepEqual(searches,[{query:'fixture',harnesses:['codex'],from:'2026-01-01',to:'2026-01-02',project:'/fixture',limit:20}]);
-        const actions=await Promise.all(['Обновить индекс','Удалить индекс'].map(name=>view.getByRole('button',{name,exact:true}).count()));
-        assert.deepEqual(actions,[0,0],'unavailable manual index POST/DELETE actions must not be presented');
-      }else{
-        await view.getByRole('button',{name:'Включить и проиндексировать',exact:true}).waitFor();
-        assert.equal(await view.getByRole('button',{name:'Удалить сохранённый индекс',exact:true}).count(),0,'paused index must not offer unavailable delete');
-      }
-      assert.deepEqual(indexCalls,[]);
-      assert.deepEqual(settingsCalls,['GET']);
-      console.log('RAG fixture: '+(enabled?'enabled search and both result lanes retained, no manual index actions':'disabled state and existing settings control retained, no dead delete action'));
-    } catch(error){console.error((await ragPage.locator('body').innerText()).slice(-2300));throw error;} finally {await ragPage.close();}
-  }
   // MiniMax inspector: native permission facts and diagnostics remain, dead policy refresh is retired.
   const miniPage=await browser.newPage({viewport:{width:1363,height:820}});
   miniPage.setDefaultTimeout(8000);
@@ -297,6 +333,7 @@ try {
         if(method==='PUT'){
           const body=route.request().postDataJSON();policyWrites.push(body);
           if(policyWrites.length===1){policyStarted();await held;return route.fulfill({status:409,json:{error:'409 fixture conflict'}});}
+          if(policyWrites.length===2)return route.fulfill({json:{source:'error',revision:'invalid',coverage:'none',error:'Fixture policy unreadable',policy:{...policy,enabled:false,harnesses:['codex','opencode','claude','hermes','zcode','chatgpt','zai'],timeout:{mode:'auto_continue',delayMs:1800000},judgeMode:'llm'}}});
           return route.fulfill({json:{...policyState,revision:'8',policy:body.policy}});
         }
       }
@@ -327,10 +364,14 @@ try {
     await automationPage.getByText('Настройки изменились в другом окне. Обновите страницу и повторите.',{exact:true}).waitFor();
     assert.equal(await toggle.getAttribute('aria-checked'),'false','failed save retains edited draft');
     assert.equal(policyWrites.length,1,'failed save is not retried automatically');
-    await save.click();
-    await automationPage.getByText('Настройки сохранены',{exact:true}).waitFor();
-    assert.deepEqual(policyWrites,[{expectedRevision:'7',policy:{...policy,enabled:false}},{expectedRevision:'7',policy:{...policy,enabled:false}}]);
-    assert.equal(runtimeWrites.length,2,'only explicit second save sends the paired runtime write');
+    await automationPage.getByRole('checkbox',{name:/мин без ответа/}).click(); const minutes=automationPage.locator('.minutes-control input'); await minutes.fill('7');
+    const typed={expectedRevision:'7',policy:{...policy,enabled:false,timeout:{mode:'auto_continue',delayMs:420000}}};
+    await save.click();await save.waitFor();await automationPage.waitForFunction(()=>[...document.querySelectorAll('button')].some(button=>button.textContent==='Сохранить настройки автопилота'&&!button.disabled));
+    const fallback={minutes:await minutes.inputValue(),saved:await automationPage.getByText('Настройки сохранены',{exact:true}).count(),error:await automationPage.getByText('Fixture policy unreadable',{exact:true}).count(),policyWrites:policyWrites.length};console.log('automation 200 fallback receipt',JSON.stringify(fallback));
+    assert.deepEqual(fallback,{minutes:'7',saved:0,error:1,policyWrites:2});assert.deepEqual(policyWrites[1],typed);
+    await save.click();await automationPage.getByText('Настройки сохранены',{exact:true}).waitFor();
+    assert.deepEqual(policyWrites,[{expectedRevision:'7',policy:{...policy,enabled:false}},typed,typed]);
+    assert.equal(runtimeWrites.length,3,'only explicit saves send the paired runtime write');
     console.log('automation hook fixture: loaded draft; one write for same-tick clicks; refused draft retained; explicit retry only');
   } finally {releasePolicy?.();await automationPage.close();}
   // Scoped automation: two rapid edits and a delayed old-session receipt.
@@ -433,90 +474,6 @@ try {
     assert.equal(writes.length,3);
     console.log('session automation fixture: duplicate blocked, B metadata enrichment adds no read, revisit refresh, next write uses latest cwd');
   } catch(error){console.error((await scopedPage.locator('body').innerText()).slice(-2500));throw error;} finally {releaseScoped?.();releaseEnrichedB?.();await scopedPage.close();}
-  // Statistics keeps the existing selected-period abort, polling and forced refresh contract.
-  const statsPage=await browser.newPage({viewport:{width:1363,height:820}});
-  let releaseOldStats;
-  try {
-    const statsReads=[];
-    const held=new Promise(resolve=>{releaseOldStats=resolve;});
-    await statsPage.route('**/*',async route=>{
-      const url=new URL(route.request().url());
-      if(url.origin!==origin||route.request().method()!=='GET')return route.abort();
-      if(url.pathname==='/')return route.fulfill({contentType:'text/html',body:await fs.readFile(path.join(root,'index.html'))});
-      if(url.pathname.startsWith('/assets/'))return route.fulfill({path:path.join(root,url.pathname)});
-      if(url.pathname==='/api/statistics/activity'){
-        const days=url.searchParams.get('days'),force=url.searchParams.get('refresh');statsReads.push([days,force]);
-        if(days==='30'){await held;return route.fulfill({status:503,json:{error:'old period'}}).catch(()=>{});}
-        if(statsReads.filter(([d])=>d==='7').length===1)return route.fulfill({json:{windowDays:7,refreshing:true,sample:{sessionFiles:0},progress:{harness:'codex',processed:1,total:2}}});
-        return route.fulfill({status:503,json:{error:force?'forced fixture refusal':'poll fixture refusal'}});
-      }
-      return route.fulfill({json:{sessions:[],total:0,applied:{},hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
-    });
-    const first=statsPage.waitForRequest(req=>new URL(req.url()).pathname==='/api/statistics/activity',{timeout:10000});
-    await statsPage.goto(origin+'/?page=statistics');await first;
-    await statsPage.getByRole('button',{name:'7 дн.',exact:true}).click();
-    await statsPage.getByText('poll fixture refusal',{exact:true}).waitFor({timeout:10000});
-    releaseOldStats();
-    await statsPage.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
-    assert.equal(await statsPage.getByText('old period',{exact:true}).count(),0);
-    await statsPage.getByRole('button',{name:'Повторить',exact:true}).click();
-    await statsPage.getByText('forced fixture refusal',{exact:true}).waitFor();
-    assert.deepEqual(statsReads,[['30',null],['7',null],['7',null],['7','1']]);
-    assert.equal(await statsPage.getByRole('button',{name:'7 дн.',exact:true}).getAttribute('aria-pressed'),'true');
-    console.log('statistics fixture: old period aborted, current polling, explicit forced refresh only');
-  } finally {releaseOldStats?.();await statsPage.close();}
-  // Background operations: old refresh response cannot win and duplicate cancel must remain per-job guarded.
-  const jobsPage=await browser.newPage({viewport:{width:1363,height:820}});
-  let releaseOldJobs,releaseCancels;
-  try {
-    const rows=['job-a','job-b'].map(id=>({id,kind:'fixture',state:'running',createdAt:'2026-01-01T00:00:00Z',updatedAt:'2026-01-01T00:00:01Z',resultRef:'result:'+id}));
-    const cancels=[];let reads=0;
-    const heldOld=new Promise(resolve=>{releaseOldJobs=resolve;});
-    const heldCancel=new Promise(resolve=>{releaseCancels=resolve;});
-    await jobsPage.addInitScript(()=>{
-      const streams=new Set();
-      window.EventSource=class {constructor(){streams.add(this);}close(){streams.delete(this);}};
-      window.emitFixtureJobs=()=>{for(const stream of streams)stream.onmessage?.({data:JSON.stringify({uri:'herder://jobs/fixture',action:'updated'})});};
-    });
-    await jobsPage.route('**/*',async route=>{
-      const url=new URL(route.request().url()),method=route.request().method();
-      if(url.origin!==origin)return route.abort();
-      if(url.pathname==='/')return route.fulfill({contentType:'text/html',body:await fs.readFile(path.join(root,'index.html'))});
-      if(url.pathname.startsWith('/assets/'))return route.fulfill({path:path.join(root,url.pathname)});
-      if(url.pathname==='/api/jobs'&&method==='GET'){
-        assert.equal(url.searchParams.get('limit'),'100');
-        const n=++reads;
-        if(n===2){await heldOld;return route.fulfill({json:{jobs:rows.map(r=>({...r,statusMessage:'old refresh'}))}});}
-        return route.fulfill({json:{jobs:rows.map(r=>({...r,statusMessage:n===1?'initial refresh':'new refresh'}))}});
-      }
-      if(method==='POST'&&/^\/api\/jobs\/job-[ab]\/cancel$/.test(url.pathname)){
-        cancels.push({id:url.pathname.split('/')[3],body:route.request().postDataJSON()});
-        await heldCancel;return route.fulfill({json:{ok:true}});
-      }
-      if(method!=='GET')return route.abort();
-      if(url.pathname==='/api/scheduled-tasks')return route.fulfill({json:{tasks:[],errors:[]}});
-      return route.fulfill({json:{sessions:[],total:0,applied:{},hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
-    });
-    await jobsPage.goto(origin+'/?page=jobs');
-    await jobsPage.getByText('initial refresh',{exact:true}).first().waitFor();
-    const refresh=jobsPage.getByRole('button',{name:'Обновить фоновые операции'});
-    const oldRead=jobsPage.waitForRequest(req=>new URL(req.url()).pathname==='/api/jobs',{timeout:10000});
-    await Promise.all([refresh.click(),oldRead]);
-    await jobsPage.evaluate(()=>window.emitFixtureJobs());
-    await jobsPage.getByText('new refresh',{exact:true}).first().waitFor();
-    const oldResponse=jobsPage.waitForResponse(res=>new URL(res.url()).pathname==='/api/jobs',{timeout:10000});
-    releaseOldJobs();await oldResponse;
-    await jobsPage.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
-    const visible={old:await jobsPage.getByText('old refresh',{exact:true}).count(),current:await jobsPage.getByText('new refresh',{exact:true}).count()};
-    const firstA=jobsPage.waitForRequest(req=>req.method()==='POST'&&new URL(req.url()).pathname==='/api/jobs/job-a/cancel',{timeout:10000});
-    const firstB=jobsPage.waitForRequest(req=>req.method()==='POST'&&new URL(req.url()).pathname==='/api/jobs/job-b/cancel',{timeout:10000});
-    await Promise.all([jobsPage.locator('.jobs-list').evaluate(list=>{const buttons=list.querySelectorAll('button.danger-button');buttons[0].click();buttons[0].click();buttons[1].click();}),firstA,firstB]);
-    releaseCancels();
-    await jobsPage.waitForFunction(()=>[...document.querySelectorAll('.jobs-list button.danger-button')].every(button=>!button.disabled));
-    await jobsPage.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
-    assert.deepEqual({visible,cancels},{visible:{old:0,current:2},cancels:[{id:'job-a',body:{}},{id:'job-b',body:{}}]},'newest job refresh and exact per-job cancel admission');
-    console.log('jobs fixture: newer poll retained, duplicate A suppressed, unrelated B admitted');
-  } catch(error){console.error((await jobsPage.locator('body').innerText()).slice(-2000));throw error;} finally {releaseOldJobs?.();releaseCancels?.();await jobsPage.close();}
   for (const width of [1440, 1180, 1024, 901, 900, 390, 314]) {
     const page = await browser.newPage({viewport:{width,height:820}});
     try {

@@ -167,6 +167,26 @@ async fn selected_modern_choice_status_is_exact_and_read_only() {
         json!({"target":{"hostId":"fixture-host","harness":"codex","sessionId":"fixture-session","instanceRef":"fixture-instance"},
         "message":"Автопилот ждёт вашего выбора. Ответьте в этом чате, и он продолжит."})
     );
+    // The retired GET was formerly rejected before any file access for this
+    // query; the old POST was an unported tombstone. Neither may route now.
+    let before = (fixture.reads.load(Ordering::SeqCst), fixture.contexts.load(Ordering::SeqCst));
+    let retired_get = client.get(format!("{base}/api/autopilot/choices?status=retired"))
+        .send().await.unwrap().status();
+    let retired_post = client.post(format!("{base}/api/autopilot/choices/select"))
+        .json(&json!({"request_id":"6f1d2c9e-6f1d-4c9e-8f1d-2c9e6f1d2c9e","choice_id":"fixture"}))
+        .send().await.unwrap().status();
+    assert_eq!((retired_get, retired_post), (reqwest::StatusCode::NOT_FOUND, reqwest::StatusCode::NOT_FOUND));
+    assert_eq!((fixture.reads.load(Ordering::SeqCst), fixture.contexts.load(Ordering::SeqCst)), before);
+    // Retired goals were static unavailable responses, with no owner or store I/O.
+    let before = (fixture.reads.load(Ordering::SeqCst), fixture.contexts.load(Ordering::SeqCst));
+    let goal = format!("{base}/api/autopilot/goals/codex/fixture-session");
+    let goal_get = client.get(&goal).send().await.unwrap().status();
+    let goal_put = client.put(&goal).json(&json!({})).send().await.unwrap().status();
+    let activity_goals = client.get(format!("{base}/api/sessions/activity/goals"))
+        .send().await.unwrap().status();
+    assert_eq!((fixture.reads.load(Ordering::SeqCst), fixture.contexts.load(Ordering::SeqCst)), before);
+    assert_eq!((goal_get, goal_put, activity_goals),
+        (reqwest::StatusCode::NOT_FOUND, reqwest::StatusCode::NOT_FOUND, reqwest::StatusCode::NOT_FOUND));
     for variant in 1..=14 {
         fixture.variant.store(variant, Ordering::SeqCst);
         let reply = client.get(&url).send().await.unwrap();

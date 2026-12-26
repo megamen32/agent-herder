@@ -20,23 +20,6 @@ pub enum Role {
     Assistant,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
-pub struct NormalizedMessage {
-    pub id: String,
-    pub role: Role,
-    pub text: String,
-    #[serde(default)]
-    pub attachments: Vec<BrowserFile>,
-    pub create_time: Option<f64>,
-    pub model: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub phase: Option<String>,
-    #[serde(rename = "completionStatus", skip_serializing_if = "Option::is_none")]
-    pub completion_status: Option<String>,
-    #[serde(rename = "endTurn", skip_serializing_if = "Option::is_none")]
-    pub end_turn: Option<bool>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NormalizeError {
     MissingConversationId,
@@ -45,7 +28,7 @@ pub enum NormalizeError {
     ContextTooLarge,
 }
 
-mod read_error; mod reply_text; mod throttle; pub(crate) use throttle::cooldown_remaining; #[cfg(not(test))] pub(crate) use throttle::shared_root as shared_runtime_dir;
+mod message; pub use message::NormalizedMessage; mod read_error; mod reply_text; mod throttle; mod turn_calls; pub(crate) use throttle::cooldown_remaining; #[cfg(not(test))] pub(crate) use throttle::shared_root as shared_runtime_dir;
 pub use read_error::ChatGptReadError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -616,7 +599,7 @@ fn project_message(message: &Message) -> Option<NormalizedMessage> {
         create_time: message.create_time,
         phase: message.channel.clone(),
         completion_status: message.status.clone(),
-        end_turn: message.end_turn,
+        end_turn: message.end_turn, tools: None,
         model: message
             .metadata
             .as_ref()

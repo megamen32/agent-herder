@@ -21,8 +21,13 @@ type ScheduledTask = {
 };
 type ScheduledTasksResponse = {
   tasks: ScheduledTask[];
-  errors?: Array<{ source: string; error: string }>;
+  errors: Array<{ source: string; error: string }>;
 };
+
+export function isScheduledTasksResponse(value: unknown): value is ScheduledTasksResponse {
+  const result = value as Partial<ScheduledTasksResponse> | null | undefined;
+  return Array.isArray(result?.tasks) && Array.isArray(result?.errors);
+}
 
 const stateLabels: Record<string, string> = {
   scheduled: "запланировано",
@@ -45,27 +50,48 @@ function formatTime(value: string | null): string {
 }
 
 
+type ScheduledIdentity = {kind:string;id:string};
+export const scheduleKey = (task: ScheduledIdentity): string => JSON.stringify([task.kind, task.id]);
+export function isScheduledCancelReceipt(expected: ScheduledIdentity, body: unknown): boolean {
+  const task = (body as {task?: Partial<ScheduledTask>} | undefined)?.task;
+  return task?.kind === expected.kind && task.id === expected.id && task.state === "cancelled" && Array.isArray(task.actions) && task.actions.length === 0;
+}
+const scheduledTerminal = (task: {state:string}) => ["cancelled", "confirmed", "rejected", "failed"].includes(task.state);
+export function visibleScheduledCancelWarnings(tasks: readonly (ScheduledIdentity & {state:string})[], warnings: ReadonlyMap<string,string>): string[] {
+  const terminal = new Set(tasks.filter(scheduledTerminal).map(scheduleKey));
+  return [...warnings].filter(([key]) => !terminal.has(key)).map(([, warning]) => warning);
+}
+const knownScheduleRefusal = (status: number | undefined, detail: string) => status === 409 && ["schedule_changed", "schedule_not_cancellable"].includes(detail);
+export function scheduledCancellationMessage(task: ScheduledIdentity, status: number | undefined, detail: string): string {
+  return knownScheduleRefusal(status,detail) ? `Отмена расписания ${task.id} отклонена: ${detail}` : `Отмена расписания ${task.id} не подтверждена. Исход неизвестен. ${detail}`;
+}
+
 export function ScheduledTasksPanel() {
   const [tasks, setTasks] = React.useState<ScheduledTask[]>([]);
   const [errors, setErrors] = React.useState<ScheduledTasksResponse["errors"]>([]);
   const [loading, setLoading] = React.useState(true);
   const [error, setError] = React.useState<string>();
   const [saving, setSaving] = React.useState<string>();
+  const [cancelErrors, setCancelErrors] = React.useState<ReadonlyMap<string,string>>(() => new Map());
+  const cancelGate = React.useRef(false), readSequence = React.useRef(0);
 
   const load = React.useCallback(async () => {
-    setLoading(true);
+    const request = ++readSequence.current; setLoading(true);
     try {
       const response = await fetch("/api/scheduled-tasks", { cache: "no-store", signal: AbortSignal.timeout(15_000) });
       const body = await response.json().catch(() => undefined) as ScheduledTasksResponse | { error?: string } | undefined;
       if (!response.ok) throw new Error((body && "error" in body && body.error) || "Не удалось прочитать расписания.");
-      const result = body as ScheduledTasksResponse;
-      setTasks(Array.isArray(result.tasks) ? result.tasks : []);
-      setErrors(Array.isArray(result.errors) ? result.errors : []);
+      if (request !== readSequence.current) return;
+      if (!isScheduledTasksResponse(body)) throw new Error("Не удалось прочитать расписания: некорректный ответ.");
+      const rows = body.tasks;
+      setTasks(rows);
+      setCancelErrors(current => { const next = new Map(current); for (const task of rows) if (scheduledTerminal(task)) next.delete(scheduleKey(task)); return next; });
+      setErrors(body.errors);
       setError(undefined);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
+      if (request === readSequence.current) setError((cause instanceof Error ? cause.message : String(cause)) || "Не удалось прочитать расписания.");
     } finally {
-      setLoading(false);
+      if (request === readSequence.current) setLoading(false);
     }
   }, []);
 
@@ -76,9 +102,14 @@ export function ScheduledTasksPanel() {
   }, [load]);
 
   const control = async (task: ScheduledTask, action: ScheduledTaskAction) => {
-    const key = task.kind + ":" + task.id;
-    setSaving(key);
-    setError(undefined);
+    if (cancelGate.current) return;
+    cancelGate.current = true;
+    const key = scheduleKey(task); setSaving(key);
+    const rememberFailure = (status: number | undefined, detail: string) => setCancelErrors(current => {
+      // A documented refusal now cannot resolve uncertainty from an earlier attempt.
+      if (knownScheduleRefusal(status,detail) && current.has(key)) return current;
+      return new Map(current).set(key, scheduledCancellationMessage(task,status,detail));
+    });
     try {
       const response = await fetch("/api/scheduled-tasks/" + task.kind + "/" + encodeURIComponent(task.id), {
         method: "POST",
@@ -87,12 +118,17 @@ export function ScheduledTasksPanel() {
         body: JSON.stringify({ action }),
       });
       const body = await response.json().catch(() => undefined) as { error?: string } | undefined;
-      if (!response.ok) throw new Error(body?.error || "Действие над расписанием не подтверждено.");
+      if (!response.ok) { rememberFailure(response.status, typeof body?.error === "string" ? body.error : "Действие над расписанием не подтверждено."); return; }
+      if (isScheduledCancelReceipt(task,body)) {
+        ++readSequence.current;
+        setTasks(current => current.map(row => scheduleKey(row) === key ? {...row,state:"cancelled",actions:[],overdue:false} : row));
+        setCancelErrors(current => { const next = new Map(current); next.delete(key); return next; });
+      } else rememberFailure(undefined,"Квитанция отмены расписания не подтверждена.");
       await load();
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
+      rememberFailure(undefined,cause instanceof Error ? cause.message : String(cause));
     } finally {
-      setSaving(undefined);
+      cancelGate.current = false; setSaving(undefined);
     }
   };
 
@@ -102,12 +138,13 @@ export function ScheduledTasksPanel() {
       <button className="quiet-button" disabled={loading} onClick={() => void load()} aria-label="Обновить расписание">{loading ? "Читаю…" : "Обновить"}</button>
     </div>
     {error && <div className="scheduled-tasks-error" role="alert">{error}</div>}
+    {visibleScheduledCancelWarnings(tasks,cancelErrors).map(warning => <div className="scheduled-tasks-warning" role="alert" key={warning}>{warning}</div>)}
     {errors?.map((item) => <div className="scheduled-tasks-warning" key={item.source}>Источник {item.source} недоступен: {item.error}</div>)}
     {loading && tasks.length === 0 && <div className="scheduled-tasks-empty">Загружаю расписание…</div>}
-    {!loading && tasks.length === 0 && !errors?.length && <div className="scheduled-tasks-empty">Запланированных задач нет.</div>}
+    {!loading && !error && tasks.length === 0 && !errors.length && <div className="scheduled-tasks-empty">Запланированных задач нет.</div>}
     <div className="scheduled-tasks-list">
       {tasks.map((task) => {
-        const key = task.kind + ":" + task.id;
+        const key = scheduleKey(task);
         const due = task.dueAt ? formatTime(task.dueAt) : "после завершения зависимостей";
         return <article className={"scheduled-task-card" + (task.overdue ? " scheduled-task-overdue" : "")} key={key}>
           <div className="scheduled-task-head">
@@ -144,6 +181,7 @@ const formatSessionAge = (value: string, now: number) => {
   if (ageMs < hour) return `${Math.floor(ageMs / minute)} мин`;
   if (ageMs < day) return `${Math.floor(ageMs / hour)} ч`;
   if (ageMs < 2 * day) return "вчера";
+  if (ageMs < 31 * day) return `${Math.floor(ageMs / day)} дн`;
   return `${Math.max(1, Math.floor(ageMs / (30 * day)))} мес`;
 };
 const jobStateLabel = (state: HerderJobState) => ({
@@ -164,13 +202,19 @@ export function backgroundJobSummary(jobs: readonly Pick<HerderJob, "state">[]) 
   };
 }
 
+export function visibleCancelWarnings(jobs: readonly Pick<HerderJob, "id" | "state">[], warnings: ReadonlyMap<string, string>): string[] {
+  const terminal = new Set(jobs.filter(job => ["completed", "failed", "cancelled", "interrupted"].includes(job.state)).map(job => job.id));
+  return [...warnings].filter(([id]) => !terminal.has(id)).map(([, warning]) => warning);
+}
+
 type JobsApi = <T>(path: string, init?: RequestInit) => Promise<T>;
 
 /** The background operation list remains independent of the selected session and outbox receipts. */
 export function useJobs(api: JobsApi) {
   const [jobs, setJobs] = React.useState<HerderJob[]>([]);
   const [jobsLoading, setJobsLoading] = React.useState(false);
-  const [jobsError, setJobsError] = React.useState<string>();
+  const [jobsReadError, setJobsReadError] = React.useState<string>();
+  const [cancelErrors, setCancelErrors] = React.useState<ReadonlyMap<string, string>>(() => new Map());
   const [cancellingJobIds, setCancellingJobIds] = React.useState<ReadonlySet<string>>(() => new Set());
   const pendingCancels = React.useRef(new Set<string>()), request = React.useRef(0);
   const loadJobs = React.useCallback(async () => {
@@ -180,9 +224,9 @@ export function useJobs(api: JobsApi) {
       const result = await api<{ jobs: HerderJob[] }>("/api/jobs?limit=100");
       if (request.current !== id) return;
       setJobs(result.jobs);
-      setJobsError(undefined);
+      setJobsReadError(undefined);
     } catch (error) {
-      if (request.current === id) setJobsError(error instanceof Error ? error.message : String(error));
+      if (request.current === id) setJobsReadError(error instanceof Error ? error.message : String(error));
     } finally {
       if (request.current === id) setJobsLoading(false);
     }
@@ -196,14 +240,25 @@ export function useJobs(api: JobsApi) {
     if (pendingCancels.current.has(jobId)) return;
     pendingCancels.current.add(jobId);
     setCancellingJobIds(new Set(pendingCancels.current));
-    try { await api(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, { method: "POST", body: JSON.stringify({}) }); await loadJobs(); }
-    finally { pendingCancels.current.delete(jobId); setCancellingJobIds(new Set(pendingCancels.current)); }
+    try {
+      try {
+        await api(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, { method: "POST", body: JSON.stringify({}) });
+        setCancelErrors(current => {
+          if (!current.has(jobId)) return current;
+          const next = new Map(current); next.delete(jobId); return next;
+        });
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        setCancelErrors(current => new Map(current).set(jobId, `Отмена задачи ${jobId} не подтверждена. Исход неизвестен. ${detail}`));
+      }
+      await loadJobs();
+    } finally { pendingCancels.current.delete(jobId); setCancellingJobIds(new Set(pendingCancels.current)); }
   };
-  return {jobs, jobsLoading, jobsError, cancellingJobIds, loadJobs, cancelJob, activeJobsCount: backgroundJobSummary(jobs).active};
+  return {jobs, jobsLoading, jobsError: jobsReadError, cancelWarnings: visibleCancelWarnings(jobs, cancelErrors), cancellingJobIds, loadJobs, cancelJob, activeJobsCount: backgroundJobSummary(jobs).active};
 }
 
-export function JobsView({ jobs, loading, error, cancellingJobIds, onRefresh, onCancel }: {
-  jobs: HerderJob[]; loading: boolean; error?: string; cancellingJobIds: ReadonlySet<string>; onRefresh: () => void; onCancel: (jobId: string) => void;
+export function JobsView({ jobs, loading, error, cancelWarnings = [], cancellingJobIds, onRefresh, onCancel }: {
+  jobs: HerderJob[]; loading: boolean; error?: string; cancelWarnings?: readonly string[]; cancellingJobIds: ReadonlySet<string>; onRefresh: () => void; onCancel: (jobId: string) => void;
 }) {
   const {active, failed} = backgroundJobSummary(jobs);
   return <div className="jobs-scroll"><div className="jobs-page">
@@ -214,6 +269,7 @@ export function JobsView({ jobs, loading, error, cancellingJobIds, onRefresh, on
       <div className="jobs-summary"><span><b>{active}</b> активных</span><span><b>{jobs.length}</b> в истории</span>{failed > 0 && <span className="jobs-failed-count"><b>{failed}</b> с ошибками</span>}<button className="quiet-button" disabled={loading} onClick={onRefresh} aria-label="Обновить фоновые операции">{loading ? "Обновляю…" : "Обновить"}</button></div>
     </div>
     {error && <div className="statistics-warning">Не удалось обновить задачи: {error}</div>}
+    {cancelWarnings.map(warning => <div className="statistics-warning" key={warning}>{warning}</div>)}
     {loading && jobs.length === 0 && <div className="statistics-loading"><div className="session-loading-orbit"><span /><span /><span /></div><strong>Загружаю задачи…</strong></div>}
     {!loading && jobs.length === 0 && <div className="jobs-empty">Задач пока нет. Здесь появятся фоновые экспорты, конвертации, браузерная работа и сверка.</div>}
     <div className="jobs-list">{jobs.map((job) => {

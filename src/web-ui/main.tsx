@@ -13,11 +13,11 @@ import { CodexQuotaSettings } from "./codex-quota-settings.js";
 import { QuotaPanel, StatisticsView, useStatistics } from "./quota-panel.js";
 import { JobsView, useJobs, type HerderJob } from "./scheduled-tasks.js";
 import { SettingsScreen } from "./settings/settings-screen.js";
-import { AppErrorBoundary, DetailsReadGate, detailsHostId, nextListSettings } from "./session-metadata.js"; import { AutopilotChoiceStatus } from "./state-separation-rows.js";
+import { AppErrorBoundary, DetailsReadGate, detailsHostId, nextListSettings, sameLocalDetail, mergeLocalDetailTail, readCachedLocalDetails, retainLocalDetailTail, canAdoptLocalDetailScope, readAdoptedLocalPrefix, type SessionDetails } from "./session-metadata.js"; import { AutopilotChoiceStatus } from "./state-separation-rows.js";
 import { useServiceTierControl } from "./service-tier-control.js";
 import { parseComposerGoal, supportsComposerGoal, composerGoalDecision, prefillComposerGoal } from "./autopilot-goal-panel.js";
 import { NativePermissionStrip, decodeReadonlyPermissionMode } from "./native-permission.js";
-import { ComposerStack, useCreateSession, splitKey, canEditQueuedEntry, continuationEntries, deliveryHost, draftKey, hostOutbox, useHostDraft, pinnedHost, attachmentControls, attachmentsBlocked, attachmentUnavailable, sameAttachmentOwner, uploadComposerAttachments, useAttachmentEpoch, type AttachmentControls, type DetailPin } from "./composer-queue.js";
+import { ComposerStack, useCreateSession, splitKey, outboxStatusUrl, canEditQueuedEntry, continuationEntries, deliveryHost, draftKey, hostOutbox, useHostDraft, pinnedHost, attachmentControls, attachmentsBlocked, attachmentUnavailable, sameAttachmentOwner, uploadComposerAttachments, useAttachmentEpoch, type AttachmentControls, type DetailPin } from "./composer-queue.js";
 import {useHistoryUpdates,useHistoryScroll} from "./use-history-scroll.js";
 import { pausesDetailPolling, sessionDetailsErrorText } from "./session-error-text.js";
 import { AutomationSettingsDialog, useAutomationSettings, AUTOPILOT_HARNESS_LABELS, AUTOCONTINUE_HARNESSES, type AutopilotHarness } from "./harness-automation-settings.js";
@@ -50,7 +50,7 @@ import { groupSessionMessages, joinAssistantTurnMessages } from "./message-group
 import { normalizeSessionMessages } from "./session-message-normalize.js";
 import { projectDeliveredChat, resolveDeliveredImages } from "./delivered-chat.js";
 import { sessionPinKey} from './session-pins.js';
-import {SessionList, EmptyChatActions, ChatHeader, useSessionPins, sessionAddress, restoreAddress, resolveAddressLink, selectedTurn} from './session-sidebar.js';
+import {SessionList, EmptyChatActions, ChatHeader, SESSION_LIST_WINDOW, readSessionListWindow, useSessionPins, sessionAddress, restoreAddress, resolveAddressLink, selectedTurn} from './session-sidebar.js';
 import { MessageAdmissionDispatcher, appendOutboxEntry, beginOutboxAttempt, canDeleteOutboxEntry, canSteerOutboxEntry, cancelOutcomeOfJob, classifyMessageDelivery, deliveryConnectionFailure, deliveryModeLabel, isOutboxUnfinished, isTerminalJobState, newInputId, outboxStatusLabel, planContinuation, readDefaultDeliveryMode, readDeliveryModePinned, readOutboxJobId, readStoredOutbox, reconcileMessageStatus, removeOutboxEntry, updateOutboxEntry, withOutboxJobId, writeDefaultDeliveryMode, writeDeliveryModePinned, writeStoredOutbox, type CancelOutcome, type DeliveryMode, type OutboxEntry } from "./composer-delivery.js";
 import { formatJsonPayload, readJsonRenderingOptOut, splitSystemBlocks, writeJsonRenderingOptOut } from "./json-rendering.js";
 import { applyTheme, readTheme, writeTheme, type HerderTheme } from "./theme.js";
@@ -67,7 +67,6 @@ import "./composer-goal.css";
 
 type SessionMessage = SessionMessageView;
 type CabinetAdapter = { id: string; active?: boolean; capabilities?: Partial<HarnessCapabilities> | null };
-type SessionDetails = { session: HerderSession; attachmentDelivery?: unknown; lineage?: { kind?: string; parentId?: string; role?: string; task?: string }; children?: HerderSession[]; messages: SessionMessage[]; history?: { source: string; complete: boolean } };
 type PermissionModeRead = ReturnType<typeof decodeReadonlyPermissionMode>;
 
 const api = async <T,>(path: string, init?: RequestInit): Promise<T> => {
@@ -107,7 +106,6 @@ const SHOW_DEBUG_TIMINGS = new URLSearchParams(window.location.search).has("debu
  * window and shows the counter of the whole list, so the owner knows that
  * the list is longer than the window and can load more.
  */
-const SESSION_LIST_WINDOW = 100;
 
 const shortModel = (value?: string) => (value ? value.split("/").pop() || value : "");
 
@@ -264,8 +262,8 @@ function App() {
   const [cacheEpoch,setCacheEpoch]=React.useState(0);
   const [detailsVerified,setDetailsVerified]=React.useState(false);
   const [detailsFullVerified,setDetailsFullVerified]=React.useState(false);
-  const scopeRef=React.useRef(directory.scope);
-  React.useEffect(()=>{if(scopeRef.current!==directory.scope){scopeRef.current=directory.scope;detailsReadGateRef.current.invalidate();setDetails(null);setDetailsVerified(false);setDetailsFullVerified(false);setCachedDetails(false);}},[directory.scope]);
+  const scopeRef=React.useRef({scope:directory.scope,hostId:directory.localHostId});
+  React.useEffect(()=>{const prior=scopeRef.current;scopeRef.current={scope:directory.scope,hostId:directory.localHostId};if(prior.scope!==directory.scope){const exactLocal=canAdoptLocalDetailScope(details,linkedLocalKey,directory.localHostId,prior.hostId,detailPin.current,!prior.scope&&detailsVerified&&!cachedDetails&&!detailsError&&!remoteSelection);if(detailsReadGateRef.current.adoptInitialScope(directory.scope,linkedLocalKey,selectionRevision,exactLocal))return;detailsReadGateRef.current.invalidate();setDetails(null);setDetailsVerified(false);setDetailsFullVerified(false);setCachedDetails(false);}},[directory.scope,directory.localHostId]);
   const [cachedDetails,setCachedDetails]=React.useState(false);
   React.useEffect(()=>{void viewCache.prune();},[viewCache]);
   const changeCacheSettings=(next:ViewCacheSettings)=>{setViewCacheSettings(next);try{writeViewCacheSettings(window.localStorage,next);}catch{}void viewCache.prune();};
@@ -286,7 +284,7 @@ function App() {
   const [selectionRevision, reselect] = React.useReducer((n:number)=>n+1, 0);
   const selectSession = React.useCallback((key: string | undefined, hostId?: string) => {
     setLinkedTurnId(selectedTurn(window.location.hash,key,hostId));
-    detailPin.current = key && hostId ? {key, hostId, scope:scopeRef.current} : undefined;
+    detailPin.current = key && hostId ? {key, hostId, scope:scopeRef.current.scope} : undefined;
     if (key && key === activeKeyRef.current) { detailsReadGateRef.current.invalidate(); setDetailsVerified(false); reselect(); }
     writeSessionToHash(key,hostId);
     setDeepLinkKey(key);
@@ -422,14 +420,14 @@ function App() {
   // повторные POST автоматически не отправляются никогда
   React.useEffect(() => {
     if (!activeKey) return;
-    const { harness, id } = splitKey(activeKey);
     const controller = new AbortController();
     let polling = false;
     const pollEntry = async (item: OutboxEntry) => {
       try {
-        const response = await fetch(`/api/sessions/${encodeURIComponent(harness)}/${encodeURIComponent(id)}/message-status?inputId=${encodeURIComponent(item.inputId)}${item.hostId ? "&hostId=" + encodeURIComponent(item.hostId) : ""}`, { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]) });
+        const response = await fetch(outboxStatusUrl(activeKey, item.inputId, item.hostId), { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]) });
         if (!response.ok) throw new Error(`status ${response.status}`);
         const payload: unknown = await response.json().catch(() => undefined);
+        if (controller.signal.aborted) return;
         const patch = reconcileMessageStatus(payload, response.ok);
         statusMissesRef.current.delete(item.inputId);
         if (patch.status !== item.status || (patch.error !== undefined && patch.error !== item.error) || (patch.note !== undefined && patch.note !== item.note)) {
@@ -512,7 +510,6 @@ function App() {
   const [showScrollToLatest, setShowScrollToLatest] = React.useState(false);
   const chatScrollRef = React.useRef<HTMLDivElement>(null);
   const shouldFollowRef = React.useRef(true);
-
   const [chatPage,setChatPage]=React.useState<ChatPage>();
   const [chatError,setChatError]=React.useState("");
   const params=new URLSearchParams({scope,status:listStatusFilter,host:listSettings.hostId||"",folder:listSettings.cwd,project:listSettings.project,harness:listSettings.harness,sort:listSettings.sort,includeFinished:listSettings.showAll?"1":"0",search:sessionSearch});
@@ -532,14 +529,11 @@ function App() {
     const id=++requestNumber.current;
     sessionsLastReadRef.current=Date.now();
     setSessionsRefreshing(true);
-    const query=new URLSearchParams(key);
-    query.set("limit",String(SESSION_LIST_WINDOW));
-    if(append)query.set("cursor",previous!.nextCursor!);
+    const current=()=>question.current===key&&requestNumber.current===id;
+    const read=async(limit:number,cursor?:string):Promise<ChatPage>=>{const query=new URLSearchParams(key);query.set("limit",String(limit));if(cursor)query.set("cursor",cursor);try{return await api<ChatPage>("/api/fleet/chats?"+query);}catch(error){if(!current())throw error;return api<ChatPage>("/api/sessions?panel=1&"+query);}};
     try {
-      let answer:ChatPage;
-      try {answer=await api<ChatPage>("/api/fleet/chats?"+query);}
-      catch {answer=await api<ChatPage>("/api/sessions?panel=1&"+query);}
-      if(question.current!==key || requestNumber.current!==id)return false;
+      const answer=append?await read(SESSION_LIST_WINDOW,previous!.nextCursor!):await readSessionListWindow(previous?.sessions.length??0,read,current);
+      if(!current()||!answer)return false;
       const rows=append && previous ? [...new Map([...previous.sessions,...answer.sessions].map(row=>[draftKey(keyOf(row),row.hostId),row])).values()] : answer.sessions;
       chatPageRef.current={key,page:{...answer,sessions:rows}};
       setChatPage(chatPageRef.current.page);
@@ -557,11 +551,11 @@ function App() {
   },[]);
   React.useEffect(()=>{
     const timer=setTimeout(()=>{void loadSessions();},100);
-    const refresh=setInterval(()=>{if(!document.hidden && (chatPageRef.current?.page.sessions.length??0)<=SESSION_LIST_WINDOW)void loadSessions();},SESSION_LIST_REFRESH_MS);
+    const refresh=setInterval(()=>{if(!document.hidden)void loadSessions();},SESSION_LIST_REFRESH_MS);
     return ()=>{clearTimeout(timer);clearInterval(refresh);};
   },[query,loadSessions]);
   const loadMoreSessions=()=>loadSessions(true);
-  const {jobs, jobsLoading, jobsError, cancellingJobIds, loadJobs, cancelJob, activeJobsCount} = useJobs(api);
+  const {jobs, jobsLoading, jobsError, cancelWarnings, cancellingJobIds, loadJobs, cancelJob, activeJobsCount} = useJobs(api);
 
   const loadAutopilotOverview = React.useCallback(async () => {
     try {
@@ -575,7 +569,6 @@ function App() {
     return () => window.clearInterval(timer);
   }, [loadAutopilotOverview]);
   React.useEffect(() => { void loadAutopilotPolicy(); }, [loadAutopilotPolicy]);
-
   React.useEffect(() => {
     const host = activeKey ? pinnedHost(detailPin.current,activeKey,directory.scope) : undefined;
     if (activeKey) window.localStorage.setItem("agent-herder.active-session", sessionAddress(activeKey,host));
@@ -593,16 +586,16 @@ function App() {
     window.addEventListener("hashchange", followHash);
     return () => window.removeEventListener("hashchange", followHash);
   }, []);
-
   const loadDetails = React.useCallback(async (key: string, hydrateFull = true, pendingLookup = false, poll = false) => {
     const requestId = detailsReadGateRef.current.begin(key, hydrateFull, poll);
     if (requestId === undefined) return;
     const { harness, id } = splitKey(key);
     const base = `/api/sessions/${encodeURIComponent(harness)}/${encodeURIComponent(id)}/details`;
     const runtimeHostId = pinnedHost(detailPin.current, key, directory.scope, resolveDetailHost(sessionCatalogRef.current, harness, id, directory.localHostId));
-    setDetailsError(undefined);
-    if(hydrateFull){setDetailsVerified(false);if(directory.scope&&runtimeHostId&&runtimeHostId===directory.localHostId){void viewCache.get<SessionDetails>(directory.scope,{hostId:runtimeHostId,harness,nativeSessionId:id}).then(r=>{if(r&&r.value.session?.hostId===runtimeHostId&&r.value.session.id===id&&r.value.session.harness===harness&&detailsReadGateRef.current.isCurrent(requestId)&&!liveLoaded){setDetails({...r.value,messages:normalizeSessionMessages(r.value.messages)});setCachedDetails(true);setDetailsLoading(false);}});}}
-    let liveLoaded=false;
+    const cached = readCachedLocalDetails(viewCache,directory.scope,directory.localHostId,runtimeHostId,harness,id);
+    let liveLoaded=false, fullLoaded=false, readyCache:SessionDetails|undefined; setDetailsError(undefined);
+    if(hydrateFull)setDetailsVerified(false);
+    void cached.then(r=>{readyCache=r;if(hydrateFull&&r&&detailsReadGateRef.current.isCurrent(requestId)&&!liveLoaded){setDetails(r);setCachedDetails(true);setDetailsLoading(false);}});
     // Keep the open transcript visible during background refreshes.
     if (hydrateFull) {
       setDetailsFullVerified(false);
@@ -618,29 +611,29 @@ function App() {
       latest.messages = normalizeSessionMessages(latest.messages);
       if (!detailsReadGateRef.current.isCurrent(requestId)) return;
       if(latest.session?.id!==id||latest.session?.harness!==harness||(runtimeHostId!==undefined&&latest.session?.hostId!==runtimeHostId))throw new Error('Не удалось подтвердить выбранную сессию');
+      const priorCache = runtimeHostId === latest.session.hostId ? cached : readCachedLocalDetails(viewCache,directory.scope,directory.localHostId,latest.session.hostId,harness,id);
+      const priorPin = detailPin.current, merged = mergeLocalDetailTail(readyCache,latest);
       detailPin.current = {key, scope:directory.scope, hostId:latest.session.hostId};
       liveLoaded=true;setCachedDetails(false);setDetailsVerified(true);
-      if(directory.scope&&latest.session.hostId&&latest.session.hostId===directory.localHostId)void viewCache.put(directory.scope,{hostId:latest.session.hostId,harness,nativeSessionId:id},latest);
       setLatestTimingMs(performance.now() - latestStartedAt);
-      setDetails((current) => {
-        if (hydrateFull || !current?.session || current.session.hostId !== latest.session.hostId || keyOf(current.session) !== key) return latest;
-        const messages = new Map(current.messages.map((message) => [message.id, message]));
-        for (const message of latest.messages) messages.set(message.id, message);
-        return { ...current, ...latest, children: latest.children ?? current.children, messages: [...messages.values()].slice(-50) };
-      });
+      setDetails(current=>!hydrateFull&&priorPin?.scope===directory.scope&&sameLocalDetail(current,latest.session.hostId,harness,id)?mergeLocalDetailTail(mergeLocalDetailTail(readyCache,current),latest):merged);
+      const tailCurrent = () => detailsReadGateRef.current.isCurrent(requestId)&&!fullLoaded;
+      retainLocalDetailTail(viewCache,directory.scope,directory.localHostId,latest,priorCache,tailCurrent,prefix=>setDetails(current=>tailCurrent()&&sameLocalDetail(current,latest.session.hostId,harness,id)?mergeLocalDetailTail(prefix,current):current));
+      detailsReadGateRef.current.onInitialScope(requestId,scope=>readAdoptedLocalPrefix(viewCache,scope,latest,tailCurrent,prefix=>setDetails(current=>tailCurrent()&&sameLocalDetail(current,latest.session.hostId,harness,id)?mergeLocalDetailTail(prefix,current):current)));
       setDetailsLoading(false);
       if (!hydrateFull) return;
       setDetailsHydrating(true);
       await new Promise((resolve) => window.setTimeout(resolve, 40));
-      const hydrateStartedAt = performance.now();
+      if (!detailsReadGateRef.current.isCurrent(requestId)) return;
+      const hydrateStartedAt = performance.now(), fullDirectory=scopeRef.current;
       const full = await api<SessionDetails>(`${base}?${detailQuery(50, false, latest.session.hostId)}`);
       full.messages = normalizeSessionMessages(full.messages);
       if (!detailsReadGateRef.current.isCurrent(requestId)) return;
       setHydrateTimingMs(performance.now() - hydrateStartedAt);
       if(full.session?.id!==id||full.session?.harness!==harness||full.session?.hostId!==latest.session.hostId)throw new Error('Не удалось подтвердить выбранную сессию');
-      setDetails(full);
+      fullLoaded=true;setDetails(full);
       setDetailsFullVerified(true);
-      if(directory.scope&&full.session.hostId&&full.session.hostId===directory.localHostId)void viewCache.put(directory.scope,{hostId:full.session.hostId,harness,nativeSessionId:id},full);
+      if(fullDirectory.scope&&fullDirectory.scope===scopeRef.current.scope&&fullDirectory.hostId===scopeRef.current.hostId&&full.session.hostId&&full.session.hostId===fullDirectory.hostId)void viewCache.put(fullDirectory.scope,{hostId:full.session.hostId,harness,nativeSessionId:id},full);
     } catch (error) {
       if (!detailsReadGateRef.current.isCurrent(requestId)) return;
       setDetailsError(pendingLookup&&!liveLoaded?'Определяю машину сессии. Часть списка ещё не загружена.':(error as Error).message);
@@ -657,8 +650,8 @@ function App() {
     const timer = window.setInterval(() => { void loadDetails(activeKey, false, false, true); }, 8_000);
     return () => window.clearInterval(timer);
   }, [activeKey, loadDetails, detailsError]);
-
   React.useEffect(() => {
+    if(detailsReadGateRef.current.consumeScopeAdoption(linkedLocalKey,selectionRevision))return;
     if (!linkedLocalKey) {
       detailsReadGateRef.current.invalidate();setDetails(null);setDetailsFullVerified(false);setDetailsLoading(false);setDetailsHydrating(false);setLatestTimingMs(undefined);setHydrateTimingMs(undefined);
       setDetailsError(linkedResolution?.kind==='ambiguous'?'Эта сессия найдена на нескольких машинах. Нужна ссылка с точной машиной.':linkedResolution?.kind==='invalid'?'Некорректная ссылка на сессию.':linkedResolution?.kind==='pending'?'Определяю машину сессии. Часть списка ещё не загружена.':undefined);
@@ -1208,9 +1201,8 @@ function App() {
   // работает без повторной отправки сообщения.
   const resolveOutboxJobId = async (entry: OutboxEntry): Promise<string | undefined> => {
     if (entry.jobId) return entry.jobId;
-    const { harness, id } = splitKey(entry.sessionKey);
     try {
-      const response = await fetch(`/api/sessions/${encodeURIComponent(harness)}/${encodeURIComponent(id)}/message-status?inputId=${encodeURIComponent(entry.inputId)}${entry.hostId ? "&hostId=" + encodeURIComponent(entry.hostId) : ""}`, { signal: AbortSignal.timeout(15_000) });
+      const response = await fetch(outboxStatusUrl(entry.sessionKey, entry.inputId, entry.hostId), { signal: AbortSignal.timeout(15_000) });
       if (!response.ok) return undefined;
       const jobId = readOutboxJobId(await response.json());
       if (jobId) setOutbox((current) => withOutboxJobId(current, entry.inputId, jobId));
@@ -1292,9 +1284,8 @@ function App() {
     }
   };
   const checkOutboxEntry = async (entry: OutboxEntry) => {
-    const { harness, id } = splitKey(entry.sessionKey);
     try {
-      const response = await fetch(`/api/sessions/${encodeURIComponent(harness)}/${encodeURIComponent(id)}/message-status?inputId=${encodeURIComponent(entry.inputId)}${entry.hostId ? "&hostId=" + encodeURIComponent(entry.hostId) : ""}`, { signal: AbortSignal.timeout(15_000) });
+      const response = await fetch(outboxStatusUrl(entry.sessionKey, entry.inputId, entry.hostId), { signal: AbortSignal.timeout(15_000) });
       if (!response.ok) throw new Error('Receipt unavailable');
       const payload: unknown = await response.json();
       const patch = reconcileMessageStatus(payload, response.ok);
@@ -1502,7 +1493,7 @@ function App() {
       {activeSession?.needsPermission && !remoteSelection && !showCreateSession && !showWorkflows && !showJobs && !showStatistics && !showQuota && <NativePermissionStrip key={JSON.stringify([activeSession.hostId,activeSession.harness,activeSession.id,activeSession.permissionDetails?.id])} session={activeSession} onRefresh={()=>{void loadSessions();if(activeKey)void loadDetails(activeKey,false);}}/>}
 
       {showWorkflows && <WorkflowScreen />}
-      {showJobs && <JobsView jobs={jobs} loading={jobsLoading} error={jobsError} cancellingJobIds={cancellingJobIds} onRefresh={() => void loadJobs()} onCancel={(jobId) => void cancelJob(jobId)} />}
+      {showJobs && <JobsView jobs={jobs} loading={jobsLoading} error={jobsError} cancelWarnings={cancelWarnings} cancellingJobIds={cancellingJobIds} onRefresh={() => void loadJobs()} onCancel={(jobId) => void cancelJob(jobId)} />}
       {showQuota && <><CodexQuotaSettings /><QuotaPanel /></>}
       {showStatistics && <StatisticsView statistics={statistics} loading={statisticsLoading} error={statisticsError} days={statisticsDays} onDays={changeStatisticsDays} onRefresh={() => void loadStatistics(statisticsDays, true)} />}
       {!showWorkflows && !showStatistics && !showJobs && !showQuota && automationSettings && <AutomationSettingsDialog data={{automationSettings, automationDialogRef, setAutomationSettings, setShowProjects, sessionAutostart, autopilotSession, activeSession, activeHarnessSupportsAutocontinue, activeHarnessSupportsAutopilot, openSessionInspector, settings: {...automation, saveAutopilotPolicy, toggleGlobalContinuation, toggleContinuationHarness}}} />}
@@ -1517,6 +1508,7 @@ function App() {
             ? <><strong>{sessionDetailsErrorText(detailsError)?.reason}</strong><br />{sessionDetailsErrorText(detailsError)?.hint}</>
             : activeKey ? "Выберите сессию, чтобы открыть переписку." : <><strong>{currentPage?.total === 0 ? (hasSessionFilters ? "Не нашли чаты по этим фильтрам" : "Пока нет чатов") : "Выберите чат или начните новый"}</strong><EmptyChatActions filtered={hasSessionFilters} onCreate={openCreateSession} onShowAll={clearSessionFilters}/></>}</div>)}
           {detailsHydrating && details && <div className="history-loading-banner"><span className="inline-loading-dot" /> Последние {formatLoadTiming(latestTimingMs)} · подгружаю историю и метрики…</div>}
+          {!detailsLoading&&!detailsHydrating&&!cachedDetails&&!detailsFullVerified&&detailsVerified&&activeKey&&detailTarget&&sameLocalDetail(details,pinnedHost(detailPin.current,activeKey,directory.scope),detailTarget.harness,detailTarget.id)&&!currentLocalTranscript&&<p role="status" className="cached-view-notice">История загружена не полностью. Выберите сессию ещё раз для повторной загрузки.</p>}
           {currentLocalTranscript?.order==="latest"&&currentLocalTranscript.nextCursor&&<button type="button" className="quiet-button" disabled={localTranscriptLoading} onClick={()=>readOlderLocalPage()}>Загрузить более ранние события</button>}
           {localTranscriptAddress&&!sessionHistoryKnownEmpty&&<div className="local-transcript-controls"><button type="button" className="quiet-button" disabled={localTranscriptLoading} onClick={()=>void readLocalTranscript()}>Обновить историю</button>{localTranscriptLoading&&<span role="status">Загружаю историю сессии…</span>}</div>}
           {!detailsLoading&&sessionHistoryKnownEmpty&&<p className="empty-chat" role="status">Сессия пока пустая. Сообщений ещё нет.</p>}

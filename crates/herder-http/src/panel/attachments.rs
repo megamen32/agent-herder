@@ -45,7 +45,8 @@ pub(super) async fn detail_view(panel: &Panel, harness: &str, id: &str, mapping:
     }
     let known = capabilities(panel, &scope).await;
     if let Some(declaration) = session.pointer("/meta/attachmentDelivery") {
-        if known.is_some_and(|(_, supported)| supported) {
+        // Only an answer can disprove the chat's own declaration, a slow machine cannot.
+        if known.is_none_or(|(_, supported)| supported) {
             return DeliveryLimits::merge(Capabilities::default(), Some(declaration)).view(&scope);
         }
         return Capabilities::default().view(&scope);

@@ -14,6 +14,7 @@ import {SessionWorkTarget, type WorkTargetHost} from './session-work-target.js';
 import {cleanSessionTitle, statusLabel, statusClass, formatLoadTiming} from './session-activity-panel.js';
 import type {PanelLayout} from './ui-layout.js';
 import type {MeshAddress} from '../mesh/protocol.js';
+import type {ChatPage} from '../web/chat-query.js';
 import './session-sidebar.css';
 
 /** Display-only override for an already-listed terminal row with fresh, exact activity proof. */
@@ -225,6 +226,7 @@ export function SessionList({ scope,onScope,onClearFilters,onCreate,error,pendin
     {settingsOpen&&<details className="session-cache-settings"><summary>Быстрое открытие сессий</summary><label>Хранить просмотр в этом браузере<select aria-label="Срок кэша сессий" value={cacheSettings.hours} onChange={e=>onCacheSettings({...cacheSettings,hours:Number(e.target.value)})}><option value={0}>Выключено</option><option value={24}>Сутки</option><option value={72}>3 дня</option><option value={168}>Неделя</option></select></label><label>Размер кэша<select aria-label="Размер кэша сессий" value={cacheSettings.maxMiB} onChange={e=>onCacheSettings({...cacheSettings,maxMiB:Number(e.target.value)})}>{[16,32,64].map(size=><option key={size} value={size}>{size} МБ</option>)}</select></label><small>Только открытые сессии. История остальных остаётся на их машине. При открытии сохранённый просмотр обновляется.</small><button className="quiet-button" onClick={onCacheClear}>Очистить сохранённый просмотр</button></details>}
     {directoryStatus&&<details className="directory-status"><summary>Подключение машин</summary><small role="status">{directoryStatus}</small>{onLoadMore&&<button className="quiet-button" onClick={onLoadMore}>Показать ещё сессии</button>}</details>}
     {pinError && <div className="session-pin-error" role="alert">{pinError}</div>}
+    {error && entries.length>0 && <div className="session-pin-error" role="alert">{error}</div>}
     <RescanButton/>
     <div className="session-list" role="list" aria-label="Сессии">
       {entries.slice(0,windowSize).map(({ session, depth, hasChildren }) => {
@@ -250,6 +252,23 @@ export function SessionList({ scope,onScope,onClearFilters,onCreate,error,pendin
     </div>
     {!pending && !loading && !error && !entries.length && <div className="empty-chat-mobile-actions"><EmptyChatActions filtered={Boolean(period || labels.length)} onCreate={onCreate} onShowAll={clear}/></div>}
   </nav>;
+}
+
+export const SESSION_LIST_WINDOW = 100;
+/** Read a fresh offset window atomically; never reuse offsets from the previous list. */
+export async function readSessionListWindow(loaded: number, read: (limit:number,cursor?:string)=>Promise<ChatPage>, current:()=>boolean):Promise<ChatPage|undefined> {
+  const target=Math.max(SESSION_LIST_WINDOW,loaded), rows=new Map<string,SessionListSession>();
+  let first:ChatPage|undefined, cursor:string|undefined;
+  while(current()){
+    const page=await read(Math.min(500,target-rows.size),cursor);
+    if(!current())return undefined;
+    first=first?{...first,warming:first.warming||page.warming,partial:first.partial||page.partial}:page;
+    const offset=Number(cursor??0), next=page.nextCursor??null, previousSize=rows.size;
+    for(const row of page.sessions)rows.set(draftKey(keyOf(row),row.hostId),row);
+    if(next!==null && (typeof next!=="string" || !/^[1-9]\d*$/.test(next) || !Number.isSafeInteger(Number(next)) || Number(next)!==offset+page.sessions.length || rows.size===previousSize))throw new Error("Invalid session list cursor");
+    if(next===null || rows.size>=target)return {...first,sessions:[...rows.values()],nextCursor:next};
+    cursor=next;
+  }
 }
 
 /** App-owned chat header state and callbacks, no additional state or effects. */

@@ -19,12 +19,16 @@ struct NoTab {
     limited: std::sync::atomic::AtomicBool,
     /// The page says "We couldn't open this chat" and has no editor until its button is pressed.
     not_opened: std::sync::atomic::AtomicBool,
+    /// The site refuses the chat to the page that was loaded again: from then on it is `not_opened`.
+    reload_fails: std::sync::atomic::AtomicBool,
     keep_broken: std::sync::atomic::AtomicBool,
     /// The tab that shows the chat cannot tell its activity (the page is not readable).
     unreadable: std::sync::atomic::AtomicBool,
     reloads: AtomicUsize,
-    /// Somebody closed the anchor tab while the runner held it.
+    /// Somebody closed this tab while the runner held it.
     anchor_closed: AtomicUsize,
+    /// A script was evaluated in the other tab of the chat.
+    asked_777: std::sync::atomic::AtomicBool,
 }
 
 impl BrowserMcp for NoTab {
@@ -35,6 +39,7 @@ impl BrowserMcp for NoTab {
         if closed != 0 && tab == closed {
             return Err(ParentSinkError { code: "browser_chat_tool_error", message: "TAB_NOT_FOUND".into(), retry_at: None, retry_after_ms: None });
         }
+        self.asked_777.fetch_or(tool == "browser_cdp" && tab == 777, Ordering::SeqCst);
         Ok(match tool {
             // The one tab the profile has: a blank home page (the anchor).
             "browser_tabs" if args["action"] == "list" => json!({"browserId":args["browserId"],"routeLabelsVersion":1,"leases":[],
@@ -62,6 +67,7 @@ impl BrowserMcp for NoTab {
                 }
                 if expr.contains("location.reload") {
                     self.reloads.fetch_add(1, Ordering::SeqCst);
+                    self.not_opened.fetch_or(self.reload_fails.load(Ordering::SeqCst), Ordering::SeqCst);
                     self.needs_reload.store(self.keep_broken.load(Ordering::SeqCst), Ordering::SeqCst);
                     return Ok(json!({"result":{"value":true}}));
                 }
@@ -117,7 +123,7 @@ fn no_tab_config(home: &std::path::Path, name: &str) -> (Config, Arc<NoTab>) {
     let mut config = config(home, Arc::new(Browser::default()));
     config.browser_id = Some(name.into());
     let route = DraftStore::target_binding("chatgpt", &config.scope, "fixture", "node", "instance", "anchor");
-    let browser = Arc::new(NoTab { created: AtomicUsize::new(0), navigated: Default::default(), clicks: AtomicUsize::new(0), anchor_key: format!("chatgpt:{route}"), loading_probes: AtomicUsize::new(0), probes: AtomicUsize::new(0), chat_tab_says: Default::default(), needs_reload: Default::default(), limited: Default::default(), not_opened: Default::default(), keep_broken: Default::default(), unreadable: Default::default(), reloads: AtomicUsize::new(0), anchor_closed: AtomicUsize::new(0) });
+    let browser = Arc::new(NoTab { created: AtomicUsize::new(0), navigated: Default::default(), clicks: AtomicUsize::new(0), anchor_key: format!("chatgpt:{route}"), loading_probes: AtomicUsize::new(0), probes: AtomicUsize::new(0), chat_tab_says: Default::default(), needs_reload: Default::default(), limited: Default::default(), not_opened: Default::default(), reload_fails: Default::default(), keep_broken: Default::default(), unreadable: Default::default(), reloads: AtomicUsize::new(0), anchor_closed: AtomicUsize::new(0), asked_777: Default::default() });
     config.bezbrowser = Some(browser.clone());
     (config, browser)
 }
@@ -361,6 +367,24 @@ async fn a_send_into_a_tab_whose_page_has_no_data_reloads_the_page_once_and_goes
     sessions.close().await;
 }
 
+/// Live pro100, 26.12: the page herder loaded again said "We couldn't open this chat"; the send waited 20 s for an editor
+/// and was refused, and only the next send pressed the page's "Try again".
+#[tokio::test]
+async fn a_page_that_cannot_open_its_chat_after_our_reload_is_asked_to_try_again_in_the_same_send() {
+    let home = tempfile::tempdir().unwrap();
+    let (config, browser) = no_tab_config(home.path(), "no-tab-reload-unopened");
+    *browser.chat_tab_says.lock().unwrap() = Some("hello".into());
+    browser.needs_reload.store(true, Ordering::SeqCst);
+    browser.reload_fails.store(true, Ordering::SeqCst);
+    let id = bound_draft(&config);
+    let mut sessions = Sessions::for_request(&config, &id, true).await.unwrap();
+    let receipt = sessions.send(&config, &id, "followup", "hello again", &[], None, None).await;
+    assert_eq!(receipt.unwrap(), "receipt");
+    assert_eq!(browser.reloads.load(Ordering::SeqCst), 1, "reloaded once");
+    assert_eq!(browser.clicks.load(Ordering::SeqCst), 1);
+    sessions.close().await;
+}
+
 #[tokio::test]
 async fn a_page_that_stays_without_data_refuses_the_send_after_one_reload_and_sends_nothing() {
     let home = tempfile::tempdir().unwrap();
@@ -455,10 +479,10 @@ async fn a_429_of_the_page_itself_silences_the_round_over_old_chats() {
         sessions.drafts.bind(&draft.id, REMOTE, "input", "bezbrowser-tab-404").unwrap();
         let id = config.provider.public_draft(&draft);
         assert!(asked_by(Asker::Background, sessions.messages(&config, &id, 10)).await.is_err(), "{name}: the page shows no chat");
-        let in_two_minutes = chrono::Utc::now().timestamp_millis() as u64 + 120_000;
-        let next = asked_by(Asker::Background, async { book(name, "another-old-chat", in_two_minutes) }).await;
+        let in_five_minutes = chrono::Utc::now().timestamp_millis() as u64 + 300_000;
+        let next = asked_by(Asker::Background, async { book(name, "another-old-chat", in_five_minutes) }).await;
         assert_eq!(next.is_err(), limited, "{name}: {next:?}");
-        assert_eq!(book(name, "asked-for", in_two_minutes + 61_000), Ok(()), "{name}: somebody who asked is not held back");
+        assert_eq!(book(name, "asked-for", in_five_minutes + 61_000), Ok(()), "{name}: somebody who asked is not held back");
         sessions.close().await;
     }
 }
@@ -479,5 +503,24 @@ async fn a_send_into_a_page_that_could_not_open_its_chat_presses_try_again_and_g
     let receipt = sessions.send(&config, &id, "followup", "hello again", &[], None, None).await;
     assert_eq!(receipt.unwrap(), "receipt");
     assert_eq!((browser.reloads.load(Ordering::SeqCst), browser.clicks.load(Ordering::SeqCst)), (0, 1), "sent once, nothing reloaded");
+    sessions.close().await;
+}
+
+/// Every read of a chat asked the tab kept for its running turn, even after somebody closed that tab: the answer came from
+/// the last stream for good, although another tab showed the chat (found by the stand, 26.12).
+#[tokio::test]
+async fn a_read_after_the_kept_tab_was_closed_goes_to_another_tab_of_the_chat() {
+    let home = tempfile::tempdir().unwrap();
+    let (config, browser) = no_tab_config(home.path(), "no-tab-writer-closed");
+    let id = bound_draft(&config);
+    let mut sessions = Sessions::for_request(&config, &id, false).await.unwrap();
+    sessions.writer = Some((REMOTE.to_owned(), Page::attach(&config, "bezbrowser-tab-8").await.unwrap()));
+    let _ = sessions.messages_for_remote(&config, REMOTE, &id, 12).await;
+    assert_eq!(sessions.writer.as_ref().map(|(_, page)| page.target()), Some("bezbrowser-tab-8"), "a living tab is kept");
+    browser.anchor_closed.store(8, Ordering::SeqCst);
+    *browser.chat_tab_says.lock().unwrap() = Some("hello".into());
+    let _ = sessions.messages_for_remote(&config, REMOTE, &id, 12).await;
+    assert!(sessions.writer.is_none(), "the closed tab is let go");
+    assert!(browser.asked_777.load(Ordering::SeqCst), "the tab that shows the chat is asked");
     sessions.close().await;
 }

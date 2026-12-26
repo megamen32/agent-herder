@@ -85,7 +85,7 @@ fn persist(dir: &Path, name: &str, file: &Value) -> std::io::Result<()> {
         .write(true)
         .mode(0o600)
         .open(&tmp)?;
-    serde_json::to_writer(&mut out, file)?;
+    crate::json_file::to_writer(&mut out, file)?;
     out.sync_all()?;
     fs::rename(tmp, dir.join(name))?;
     File::open(dir)?.sync_all()

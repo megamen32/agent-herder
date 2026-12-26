@@ -68,6 +68,15 @@ impl JobRegistry {
         Ok(archive::merge(archive::read_all(&self.path)?, live))
     }
 
+    /// Jobs whose request key starts with `prefix`, finished ones included, as
+    /// `list` orders them. Reads only their records, so a tick may ask for it.
+    pub(crate) fn list_with_prefix(&self, prefix: &str) -> io::Result<Vec<JobRecord>> {
+        let mut live = self.live()?;
+        live.retain(|job| job.request_key.starts_with(prefix));
+        let archived = self.archived.lock().map_err(lock_error)?.with_prefix(&self.path, prefix)?;
+        Ok(archive::merge(archived, live))
+    }
+
     /// Claim a journaled workflow continuation before starting any guest code.
     /// `activate` only changes the durable snapshot. A failed publication releases
     /// the owner lease because this continuation is proven not to have started.

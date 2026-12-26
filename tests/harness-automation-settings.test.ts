@@ -85,6 +85,20 @@ describe("automation settings hook ownership", () => {
     expect(finished.saved).toBe(false);
     expect(finished.saving).toBe(false);
   });
+  it("does not treat a HTTP-200 fallback policy as a persisted save receipt", () => {
+    const initial = automation.automationPolicyTransition(automation.initialAutomationPolicy(), {type: "loaded", value: loaded});
+    const draft = {...loaded.policy, timeout: {mode: "auto_continue" as const, delayMs: 420000}};
+    const busy = automation.automationPolicyTransition(automation.automationPolicyTransition(initial, {type: "edited", draft}), {type: "begin"});
+    const fallback: WebAutopilotPolicyState = {source: "error", revision: "invalid", coverage: "none", error: "fixture policy unreadable", policy: {...loaded.policy, enabled: false, timeout: {mode: "auto_continue", delayMs: 1800000}}};
+    const failed = automation.automationPolicyTransition(automation.automationPolicyTransition(busy, {type: "saved", value: fallback}), {type: "finish"});
+    expect(failed).toMatchObject({policy: loaded, draft, error: fallback.error, saved: false, saving: false});
+    const valid = {...loaded, revision: "r1-fixture", policy: draft};
+    expect(automation.automationPolicyTransition(busy, {type: "saved", value: valid})).toMatchObject({policy: valid, draft, saved: true});
+    for (const invalid of [{...valid, source: "default", revision: "default"}, {...valid, revision: "invalid"}, {...valid, revision: ""}, {...valid, policy: undefined}]) {
+      const result=automation.automationPolicyTransition(busy,{type:"saved",value:invalid as WebAutopilotPolicyState});
+      expect(result).toMatchObject({policy: loaded, draft, saved: false});expect(result.error).toBeTruthy();
+    }
+  });
   it("admits only one save while the first same-render action is in flight", async () => {
     const gate = {current: false};
     let writes = 0;

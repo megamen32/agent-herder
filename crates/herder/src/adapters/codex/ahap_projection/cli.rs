@@ -198,7 +198,7 @@ fn read(path: &Path, cap: u64) -> Result<String, Fault> {
 
 fn store(path: &Path, data: &Value) -> Result<(), Fault> {
     let mut f = tempfile::NamedTempFile::new_in(path.parent().ok_or(BAD)?).map_err(|_| BAD)?;
-    serde_json::to_writer(&mut f, data).map_err(|_| BAD)?;
+    crate::json_file::to_writer(&mut f, data).map_err(|_| BAD)?;
     f.persist(path).map_err(|_| BAD)?;
     Ok(())
 }
