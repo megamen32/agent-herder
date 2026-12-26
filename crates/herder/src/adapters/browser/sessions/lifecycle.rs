@@ -107,6 +107,7 @@ impl Sessions {
             reserved: Default::default(),
             answer_ready: None,
             retired_releases: Vec::new(),
+            accepted: Default::default(),
         })
     }
 

@@ -111,6 +111,7 @@
 
 # ChatGPT answer-ready follow-ups (PR #284; 2026-12-12)
 
+- `Page::release` не возвращает результат: отказ `browser_tab_release` проглатывается, и `shutdown` отвечает успехом, хотя вкладка могла остаться арендованной. Вернуть результат по всей цепочке и отвечать `Unavailable`, пока освобождение не подтверждено. Замечание CodeRabbit к PR #1385.
 - Живая проверка: после деплоя herder проверить событие `answer-ready` на настоящем ответе ChatGPT во вкладке herder в Profile 4 (userScripts: available) и записать результат.
 
 # ChatGPT browser harness: остаток после стабилизации maha/pro100 (2026-12-20)

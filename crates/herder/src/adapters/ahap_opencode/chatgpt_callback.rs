@@ -25,6 +25,12 @@ fn history_request(session: &str) -> Value {
     json!({"id": session, "limit": 200, "includeIndexObservation": true, "background": true})
 }
 
+/// Pure: the read that asks whether one message landed. A chat's history may not show it until its turn ends, so the runner
+/// may answer from the receipt of its own send (`confirmMessageId`).
+pub(super) fn receipt_request(session: &str, message: &str) -> Value {
+    json!({"id": session, "limit": 200, "confirmMessageId": message})
+}
+
 // Browser history is the active branch. Only explicit non-final commentary
 // may separate the enrolled input from a single final answer.
 fn completed(history: &Value, session: &str, user: &str) -> Option<NativeTurn> {
@@ -86,6 +92,7 @@ mod tests {
 
     #[test]
     fn the_callback_round_names_itself_as_background() {
+        assert_eq!(receipt_request("chat", "m-1"), json!({"id":"chat","limit":200,"confirmMessageId":"m-1"}));
         assert_eq!(history_request("chat"), json!({"id":"chat","limit":200,"includeIndexObservation":true,"background":true}));
     }
 

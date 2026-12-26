@@ -6,6 +6,7 @@
 // net-error (the next page of the site does not load, once: Chrome shows its own error page),
 // lost-reply (the site takes the question and answers it, but the page's request fails: Failed to fetch),
 // drop-notice (and the bridge says that it dropped events),
+// long-turn (seconds the first words of an answer take: the page's query cache has nothing of a new chat until the turn ends),
 // stale (the page's query cache no longer gets new turns), cut / cut-half (the site cuts the stream of an answer after
 // its last line or in the middle, and nothing names the end of the turn), busy (tab ids another program holds), offline (Chrome is closed). stdin: {"tab":103,"js":"..."} evaluates in a tab,
 // {"open":url} opens a tab nobody leases, {"close":103} closes one, {"close_chat":id} the tabs of a chat, {"only":[id]} every other tab,
@@ -158,11 +159,11 @@ function pageMain(initial, sidebar, account, hydrate, newMarkup, rendered) {
     const response = await window.fetch("/backend-api/f/conversation", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ action: "next", ...(chatId() ? { conversation_id: chatId() } : {}), messages: [{ id, author: { role: "user" }, content: { content_type: "text", parts: [text] } }] }) }).catch(() => null);
     if (!response) return lost();
     // A stream the site cut is read as far as it came.
-    let body = ""; try { for await (const part of response.body.pipeThrough(new TextDecoderStream())) body += part; } catch {}
-    const chat = /"conversation_id":"([^"]+)"/.exec(body)[1];
+    // Like the site, a new chat gets its address as soon as the stream names it, long before the end of a long turn.
+    let body = ""; const named = () => /"conversation_id":"([^"]+)"/.exec(body)?.[1];
+    try { for await (const part of response.body.pipeThrough(new TextDecoderStream())) { body += part; if (named() && !chatId()) history.replaceState({}, "", "/c/" + named()); } } catch {}
     const fixture = body.split("\n").filter(l => l.includes('"type":"fixture"')).map(l => JSON.parse(l.slice(6)))[0];
     const answer = fixture.fixture_answer; if (fixture.fresh) cached = { data: fixture.fresh, at: Date.now() };
-    if (!chatId()) history.replaceState({}, "", "/c/" + chat);
     append("assistant", answer.id, answer.text); running(false);
   };
 }
@@ -210,7 +211,7 @@ async function serve(q, s) {
     line({ type: "input_message", input_message: { id: m.id }, conversation_id: id });
     const message = { id: answer.id, author: { role: "assistant" }, channel: "final", status: "in_progress", end_turn: null, content: { content_type: "text", parts: [""] } };
     line({ p: "", o: "add", v: { message, conversation_id: id } });
-    await new Promise(r => setTimeout(r, 1500));
+    await new Promise(r => setTimeout(r, flag("long-turn") ? Number(readFileSync(join(dir, "long-turn"), "utf8")) * 1000 : 1500));
     const half = Math.ceil(answer.text.length / 2);
     const cut = flag("cut-half"), fixture = () => line({ type: "fixture", fixture_answer: answer, fresh: flag("stale") ? null : conversation(id) });
     line({ p: "/message/content/parts/0", o: "append", v: answer.text.slice(0, half) }); if (!cut) line({ v: answer.text.slice(half) });

@@ -33,9 +33,19 @@ def run(stack, bins, root):
     done = wait_for(lambda: [row for row in world.rows("event") if row["name"] == "done"], 60)
     exact(len(done), 1, "one turn is done")
     exact([row["text"] for row in world.rows("send")], ["Ответь: ГОТОВ"], "one send, with the text")
-    rows = wait_for(lambda: [text for _, _, text in transcript(rpc, session)] or None, 60)
+    rows = wait_for(lambda: readable(rpc, session), 60)
     exact(any("ГОТОВ" in text for text in rows), True, f"the chat is read on the new markup: {rows}")
     return {"rows": len(rows)}
+
+
+def readable(rpc, session):
+    """The texts of the chat, or nothing yet: a read refused while the first turn ran is refused again for some seconds."""
+    try:
+        return [text for _, _, text in transcript(rpc, session)] or None
+    except AssertionError as error:
+        if "source_unavailable" not in str(error):
+            raise
+        return None
 
 
 if __name__ == "__main__":

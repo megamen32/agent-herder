@@ -190,12 +190,33 @@ impl Sessions {
         Ok(rows)
     }
 
+    pub(in crate::adapters::browser) fn keep_accepted(&mut self, id: &str, input: &str, message: &str) {
+        self.accepted.keep(id, input, message);
+    }
+
+    /// The row of a message this runner knows to be in the chat: from its own send, or from the draft that opened the chat.
+    /// It reads no page.
+    pub(in crate::adapters::browser) fn confirmed_row(&self, config: &Config, id: &str, message: &str) -> Option<Value> {
+        let opened = || match config.provider.parse_id(id).ok()? {
+            SessionId::Draft(key) => {
+                let draft = self.drafts.get(&key).ok()?;
+                (draft.state == DraftState::Admitted && draft.first_message.as_deref() == Some(message)).then_some(())
+            }
+            SessionId::Remote(_) => None,
+        };
+        (self.accepted.holds(id, message) || opened().is_some())
+            .then(|| json!([{"id":message,"nativeMessageId":message,"role":"user","sessionId":id}]))
+    }
+
     pub(in crate::adapters::browser) async fn chatgpt_receipt_messages(
         &mut self,
         config: &Config,
         id: &str,
         input: &str,
     ) -> Result<Value, RpcError> {
+        if let Some(message) = self.accepted.message(id, input) {
+            return Ok(json!([{"id":message,"nativeMessageId":message,"role":"user","sessionId":id,"inputId":input}]));
+        }
         let deadline = receipt_read_deadline(Instant::now());
         if let SessionId::Draft(key) = config.provider.parse_id(id)? {
             if self.drafts.get(&key).is_ok_and(|d| foreign_draft::receipt_input_matches(d.chatgpt_attempt.as_ref().map(|a| a.input.as_str()), input)) { self.recover_foreign_on_access(config, &key).await; }
