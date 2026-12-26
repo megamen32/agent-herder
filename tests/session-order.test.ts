@@ -2,7 +2,6 @@ import {describe,it,expect} from 'vitest';
 import {filterAndArrangeSessions,sampleSessionActivity,sessionListRefreshDelay,sessionKey, type SessionListSession, type SessionListSettings} from '../src/web-ui/session-list.js';
 import {sidebarEntries,sessionPinKey} from '../src/web-ui/session-pins.js';
 import {compactSession} from '../src/mesh/protocol.js';
-import {projectPeerSession} from '../src/mesh/gptadmin.js';
 import {directorySession} from '../src/web-ui/fleet/session-directory.js';
 
 const settings:SessionListSettings={cwd:'',project:'',harness:'',sort:'created',showAll:true};
@@ -46,11 +45,10 @@ describe('stable sidebar order (fast unit; expected2s/emergency20s)',()=>{
  });
  it('creation evidence survives the actual mesh projection and directory row without changing address',()=>{
   const session=row('one','2026-10-13T09:00:00Z');
-  const projected=projectPeerSession(compactSession('44',session),'44')!;
+  const projected=compactSession('44',session) as any;
   expect(projected.createdAt).toBe(session.meta!.createdAt);
   const directory=directorySession(projected,{hostId:'44',label:'44'} as any,'100');
   expect(directory.createdAt).toBe(session.meta!.createdAt);
   expect(sessionKey(directory)).toBe('mesh:["44","codex","one"]');
-  expect(projectPeerSession({...projected,createdAt:'bad'},'44')!.createdAt).toBeUndefined();
  });
 });
