@@ -28,7 +28,7 @@ pub enum NormalizeError {
     ContextTooLarge,
 }
 
-mod message; pub use message::NormalizedMessage; mod read_error; mod reply_text; mod throttle; pub(crate) use throttle::cooldown_remaining; #[cfg(not(test))] pub(crate) use throttle::shared_root as shared_runtime_dir;
+mod message; pub use message::NormalizedMessage; mod read_error; mod reply_text; mod throttle; mod turn_calls; pub(crate) use throttle::cooldown_remaining; #[cfg(not(test))] pub(crate) use throttle::shared_root as shared_runtime_dir;
 pub use read_error::ChatGptReadError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -199,7 +199,7 @@ fn ended(turn: &[&Value]) -> Option<Confirmed> {
     }?;
     let prompt = assembled(&turn[..answered_at(turn)], "prompt", false).into_iter().last().map(|(_, prompt)| prompt);
     let tools = turn.iter().rev().find(|event| event["name"] == "answer" && event["data"]["messageId"] == answer.message_id.as_str())
-        .and_then(|event| event["data"]["tools"].as_bool());
+        .and_then(|event| super::turn_calls::from_row(&event["data"]["tools"]).ok().flatten());
     Some(Confirmed { prompt, answer, tools, at_ms: done["ts"].as_u64() })
 }
 

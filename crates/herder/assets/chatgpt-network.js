@@ -138,19 +138,17 @@
     }
     return out;
   };
-  // Pure: whether the turn called a tool. A named call is one; `functions.exec` alone only looked at the list of tools. Without
-  // one the site's own word at the end of the stream (`tool_invoked: false`) says there was none; null: the stream does not say.
-  const calledTool = state => state.order.some(id => typeof state.byId[id].tool === 'string' && !state.byId[id].tool.startsWith('functions.')) ? true
-    : state.invoked === false ? false : null;
+  // Pure: what the stream says of the tools of its turn: the names it called, and the site's own word at the end (`tool_invoked`).
+  const toolsOf = state => ({ calls: [...new Set(state.order.map(id => state.byId[id].tool).filter(name => typeof name === 'string'))].slice(0, 16), invoked: state.invoked });
   // Pure: the assistant messages of the final channel with text, as the events to emit (chunks of at most CHUNK).
   const answerEvents = (conversationId, state) => state.order.map(id => state.byId[id])
     .filter(m => m.role === 'assistant' && m.channel === 'final' && m.text)
     .flatMap(m => {
-      const tools = calledTool(state);
+      const tools = toolsOf(state);
       const complete = m.endTurn === true && m.status === 'finished_successfully';
       const texts = pieces(m.text);
       return texts.map((text, index) => ['answer', { conversationId, messageId: m.id, channel: m.channel, status: m.status, endTurn: m.endTurn, complete,
-        ...(tools === null ? {} : { tools }), part: index + 1, parts: texts.length, text }]);
+        tools, part: index + 1, parts: texts.length, text }]);
     });
   // Pure: the assistant messages of the stream that carry no text (thoughts, editable context). The page may name one of them
   // as the end of the turn (`current_message_id`) while the answer sits in the text message before it (live 23.12, pro100).

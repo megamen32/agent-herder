@@ -322,6 +322,7 @@ test('a final message with end_turn before the tool calls of its turn is not the
     f4:node('f4','t4','assistant',{text:'nothing was called',end:true,channel:'final',t:10}),
     u3:node('u3','f2','user',{text:'third prompt',t:8}),h3:node('h3','u3','assistant',{kind:'thoughts',t:9}),f3:node('f3','h3','assistant',{text:'thought about it',end:true,channel:'final',t:10}),
   };
+  const called=(...calls)=>({calls,hidden:false});
   const read=async tip=>{
     let calls=0;
     const data={conversation_id:'abc',current_node:tip,mapping};
@@ -337,15 +338,15 @@ test('a final message with end_turn before the tool calls of its turn is not the
     if(!result.value) throw new Error(JSON.stringify(result));
     // The site joined two finals of the older turn into one: the reading names the parts.
     assert.equal(JSON.stringify(result.value.merged),'[{"id":"f0","sources":["p1","p2"]}]');
-    return Object.fromEntries(result.value.messages.filter(m=>m.role==='assistant').map(m=>[m.id,[m.endTurn,m.tools]]));
+    return Object.fromEntries(JSON.parse(JSON.stringify(result.value.messages)).filter(m=>m.role==='assistant').map(m=>[m.id,[m.endTurn,m.tools]]));
   };
   // In the middle of the turn: the tool result is the tip of the branch.
-  assert.deepEqual(await read('t1'),{f0:[true,false],f1:[false,undefined]});
+  assert.deepEqual(await read('t1'),{f0:[true,called()],f1:[false,undefined]});
   // Ended: only the last final message ends the turn; the earlier answers of the turn do not, the older turn keeps its own end.
   // Live 26.12.2026: a chat answered turn after turn without one tool call; the end of a turn says whether it had any.
-  assert.deepEqual(await read('f2'),{f0:[true,false],f1:[false,undefined],f2:[true,true]});
+  assert.deepEqual(await read('f2'),{f0:[true,called()],f1:[false,undefined],f2:[true,called('tool','api_tool.call_tool')]});
   // Live 26.12.2026 14:03: Instant looked into its own catalogue (`functions.exec`), called no tool of the app and gave up.
-  assert.deepEqual((await read('f4')).f4,[true,false]);
+  assert.deepEqual((await read('f4')).f4,[true,called('functions.exec')]);
   // A reasoning model hides its calls in its thoughts: nobody can say there was none.
-  assert.deepEqual((await read('f3')).f3,[true,undefined]);
+  assert.deepEqual((await read('f3')).f3,[true,{calls:[],hidden:true}]);
 });
