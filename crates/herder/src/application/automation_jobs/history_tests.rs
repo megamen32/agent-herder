@@ -41,6 +41,25 @@ fn a_live_job_update_does_not_rewrite_finished_history() {
     assert_eq!(registry.live().unwrap().len(), 1);
 }
 
+/// server-100, 26.12: 195 runs finished within the last hour were 3.0 of the
+/// 3.6 MB that every change of a live job wrote again.
+#[test]
+fn runs_finished_minutes_ago_are_not_rewritten_with_a_live_job() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("jobs.json");
+    let now = helpers::now_ms();
+    // One run ends every 18 seconds, the last one just now.
+    let jobs: Vec<_> = (0..195u64).map(|n| finished(now - n * 18_000, &format!("cron:{n}"))).collect();
+    fs::write(&path, serde_json::to_vec(&serde_json::json!({"jobs": jobs})).unwrap()).unwrap();
+    let before = fs::metadata(&path).unwrap().len();
+    let registry = open(&path);
+    let live = registry.start("workflow", "live", None).unwrap();
+    registry.update(&live.id, |job| job.progress = 1).unwrap();
+    let rewritten = fs::metadata(&path).unwrap().len();
+    assert!(rewritten * 10 < before, "one update rewrites {rewritten} of {before} bytes");
+    assert_eq!(registry.list().unwrap().len(), 196);
+}
+
 #[test]
 fn finished_history_stays_readable_and_keeps_its_request_keys() {
     let directory = tempfile::tempdir().unwrap();

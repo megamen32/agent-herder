@@ -13,10 +13,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// A finished job stays in the live store this long.
-const KEEP_MS: u64 = 60 * 60 * 1000;
+/// A finished job stays in the live store this long. Whoever asks for it later
+/// reads one line of the history; every change of a live job pays for each
+/// record that is still here.
+const KEEP_MS: u64 = 2 * 60 * 1000;
 /// Jobs move in batches, so most writes touch the live store only.
-const BATCH: usize = 32;
+const BATCH: usize = 16;
 
 /// Which finished jobs the owner never consults again to admit or stop another.
 pub(crate) type Archivable = fn(&JobRecord) -> bool;
