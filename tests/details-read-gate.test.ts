@@ -22,3 +22,18 @@ it('lets an explicit reload supersede a pending read of the same session',()=>{
  const gate=new DetailsReadGate(),old=gate.begin('zcode:one',true)!,current=gate.begin('zcode:one',true)!;
  expect(gate.isCurrent(old)).toBe(false);expect(gate.isCurrent(current)).toBe(true);
 });
+it('asks for one more read when an event arrived during the pending one',()=>{
+ const gate=new DetailsReadGate(),first=gate.begin('zcode:one',true)!;
+ gate.begin('zcode:one',false);gate.begin('zcode:one',false);
+ expect(gate.finish(first)).toBe(true);
+ const next=gate.begin('zcode:one',false)!;expect(gate.finish(next)).toBe(false);
+});
+it('does not repeat a read for a timer poll, another session, or a newer explicit read',()=>{
+ const gate=new DetailsReadGate(),polled=gate.begin('chatgpt:one',true)!;
+ gate.begin('chatgpt:one',false,true);expect(gate.finish(polled)).toBe(false);
+ const old=gate.begin('zcode:old',true)!;gate.begin('zcode:old',false);
+ const current=gate.begin('zcode:new',true)!;
+ expect(gate.finish(old)).toBe(false);expect(gate.finish(current)).toBe(false);
+ const left=gate.begin('zcode:new',true)!;gate.begin('zcode:new',false);gate.invalidate();
+ expect(gate.finish(left)).toBe(false);
+});

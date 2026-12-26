@@ -595,8 +595,8 @@ function App() {
     return () => window.removeEventListener("hashchange", followHash);
   }, []);
 
-  const loadDetails = React.useCallback(async (key: string, hydrateFull = true, pendingLookup = false) => {
-    const requestId = detailsReadGateRef.current.begin(key, hydrateFull);
+  const loadDetails = React.useCallback(async (key: string, hydrateFull = true, pendingLookup = false, poll = false) => {
+    const requestId = detailsReadGateRef.current.begin(key, hydrateFull, poll);
     if (requestId === undefined) return;
     const { harness, id } = splitKey(key);
     const base = `/api/sessions/${encodeURIComponent(harness)}/${encodeURIComponent(id)}/details`;
@@ -647,7 +647,7 @@ function App() {
       setDetailsError(pendingLookup&&!liveLoaded?'Определяю машину сессии. Часть списка ещё не загружена.':(error as Error).message);
     } finally {
       if (detailsReadGateRef.current.isCurrent(requestId)) { setDetailsLoading(false); setDetailsHydrating(false); }
-      detailsReadGateRef.current.finish(requestId);
+      if (detailsReadGateRef.current.finish(requestId)) void loadDetails(key, false);
     }
   }, [directory.scope,directory.localHostId,viewCache]);
   // Browser histories are stale-while-revalidate in BezHarness. A cached
@@ -655,7 +655,7 @@ function App() {
   // without reloading the remote Chrome tab or clearing the old messages.
   React.useEffect(() => {
     if (!activeKey || pausesDetailPolling(detailsError) || !/^(chatgpt|zai):/.test(activeKey)) return;
-    const timer = window.setInterval(() => { void loadDetails(activeKey, false); }, 8_000);
+    const timer = window.setInterval(() => { void loadDetails(activeKey, false, false, true); }, 8_000);
     return () => window.clearInterval(timer);
   }, [activeKey, loadDetails, detailsError]);
 
