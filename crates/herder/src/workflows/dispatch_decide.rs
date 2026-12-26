@@ -1,3 +1,4 @@
+use super::StepResult;
 use serde_json::Value;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -47,10 +48,32 @@ pub(super) fn retry_limit_reached(retries: usize, limit: usize) -> bool {
     retries >= limit
 }
 
+/// What a step's task left: its result and milliseconds, or `(cancelled, error)`.
+/// `None` means nothing to save. Only the stop of the runtime cancels a step, so the run stays
+/// `running` in the store and the next start of herder continues it from its saved journal.
+pub(super) fn ended_step(task: Result<(StepResult, u64), (bool, String)>) -> Option<(StepResult, u64)> {
+    match task {
+        Ok(done) => Some(done),
+        Err((true, _)) => None,
+        Err((false, error)) => Some((StepResult::Failed(format!("workflow step failed: {error}")), 0)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn only_a_cancelled_step_leaves_nothing_to_save() {
+        let done = (StepResult::Completed(json!(42)), 7);
+        assert_eq!(ended_step(Ok(done.clone())), Some(done));
+        assert_eq!(ended_step(Err((true, "task 5 was cancelled".into()))), None);
+        assert_eq!(
+            ended_step(Err((false, "task 5 panicked".into()))),
+            Some((StepResult::Failed("workflow step failed: task 5 panicked".into()), 0))
+        );
+    }
 
     #[test]
     fn dispatch_table() {

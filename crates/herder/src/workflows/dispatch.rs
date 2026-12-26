@@ -84,7 +84,7 @@ impl WorkflowApplication {
             }
             #[cfg(test)]
             let synchronous_test_gate = self.synchronous_test_gate.clone();
-            let (step, elapsed) = tokio::task::spawn_blocking(move || {
+            let joined = tokio::task::spawn_blocking(move || {
                 let started = Instant::now();
                 let step = run_step_interruptible(
                     &step_source,
@@ -102,13 +102,12 @@ impl WorkflowApplication {
                     started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
                 )
             })
-            .await
-            .unwrap_or_else(|error| {
-                (
-                    StepResult::Failed(format!("workflow step failed: {error}")),
-                    0,
-                )
-            });
+            .await;
+            let Some((step, elapsed)) =
+                dispatch_decide::ended_step(joined.map_err(|error| (error.is_cancelled(), error.to_string())))
+            else {
+                return;
+            };
             let _ = self.jobs.update(&id, |job| {
                 let metadata = job.metadata.get_or_insert_with(|| json!({}));
                 metadata["cpu_ms"] = json!(used.saturating_add(elapsed));
