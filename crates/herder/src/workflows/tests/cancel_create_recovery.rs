@@ -55,7 +55,19 @@ async fn an_unconfirmed_stop_is_not_asked_for_on_every_tick() {
     }
     let asked = port.0.load(Ordering::SeqCst);
     assert!((5..10).contains(&asked), "asked {asked} times in 30 ticks");
-    assert_eq!(application.jobs.get(&job.id).unwrap().unwrap().state, JobState::Cancelling);
+    // Another child whose session is known only now does not wait for that pause.
+    application.jobs.update(&job.id, |job| {
+        let metadata = job.metadata.as_mut().unwrap();
+        metadata["events"][0]["tries"] = json!(100);
+        let result = job.result.as_mut().unwrap();
+        result["pending"].as_array_mut().unwrap().push(json!({"key":"1:agent.ask"}));
+        result["dispatch"]["1:agent.ask"] = json!({"session_ref":"session:late"});
+    }).unwrap();
+    application.tick();
+    wait_for_cancel_attempt(&application, &job.id).await;
+    let run = application.jobs.get(&job.id).unwrap().unwrap();
+    assert_eq!(run.metadata.unwrap()["events"][1]["session_ref"], "session:late");
+    assert_eq!((port.0.load(Ordering::SeqCst), run.state), (asked + 1, JobState::Cancelling));
 }
 
 #[tokio::test]

@@ -16,16 +16,15 @@ fn pause_ms(tries: u64) -> u64 {
     }
 }
 
-/// Whether the cancellation of a run is to be tried now, by its events.
-pub(super) fn is_due(metadata: Option<&Value>, now_ms: u64) -> bool {
+/// Whether a child is to be asked to stop now, by the events of its run.
+pub(super) fn is_due(metadata: Option<&Value>, child: &str, now_ms: u64) -> bool {
     let events = metadata.and_then(|metadata| metadata["events"].as_array()).into_iter().flatten();
-    let mut open = events.filter(|event| event["kind"] == "cancel" && event["outcome"] != "confirmed").peekable();
-    open.peek().is_none()
-        || open.any(|event| {
-            let tried_at = event["tried_at_ms"].as_u64().unwrap_or(0);
-            // A clock set back must not hold the cancellation.
-            now_ms < tried_at || now_ms - tried_at >= pause_ms(event["tries"].as_u64().unwrap_or(0))
-        })
+    let tried = events.into_iter().find(|event| event["kind"] == "cancel" && event["key"] == child);
+    tried.filter(|event| event["outcome"] != "confirmed").is_none_or(|event| {
+        let tried_at = event["tried_at_ms"].as_u64().unwrap_or(0);
+        // A clock set back must not hold the cancellation.
+        now_ms < tried_at || now_ms - tried_at >= pause_ms(event["tries"].as_u64().unwrap_or(0))
+    })
 }
 
 /// Counts one more try in the event of a child.
@@ -48,24 +47,23 @@ mod tests {
     }
 
     #[test]
-    fn table_when_a_cancellation_is_due() {
-        let cancel = |outcome: &str, tries: u64| json!({"kind":"cancel","outcome":outcome,"tries":tries,"tried_at_ms":10_000});
+    fn table_when_a_child_is_asked_again() {
+        let cancel = |key: &str, outcome: &str, tries: u64| json!({"kind":"cancel","key":key,"outcome":outcome,"tries":tries,"tried_at_ms":10_000});
         let cases = [
             ("nothing tried", json!([]), 10_000, true),
-            ("another event", json!([{"kind":"provider"}]), 10_000, true),
-            ("from an older herder", json!([{"kind":"cancel","outcome":"accepted"}]), 10_000, true),
-            ("first tries", json!([cancel("accepted", 4)]), 10_000, true),
-            ("in the pause", json!([cancel("accepted", 6)]), 11_999, false),
-            ("after it", json!([cancel("accepted", 6)]), 12_000, true),
-            ("one of two", json!([cancel("failed", 9), cancel("accepted", 1)]), 10_001, true),
-            ("only the open one counts", json!([cancel("confirmed", 1), cancel("accepted", 9)]), 10_001, false),
-            ("all confirmed", json!([cancel("confirmed", 9)]), 10_001, true),
-            ("clock set back", json!([cancel("accepted", 9)]), 9_000, true),
+            ("another event", json!([{"kind":"provider","key":"a"}]), 10_000, true),
+            ("from an older herder", json!([{"kind":"cancel","key":"a","outcome":"accepted"}]), 10_000, true),
+            ("first tries", json!([cancel("a", "accepted", 4)]), 10_000, true),
+            ("in the pause", json!([cancel("a", "accepted", 6)]), 11_999, false),
+            ("after it", json!([cancel("a", "accepted", 6)]), 12_000, true),
+            ("only another child is in its pause", json!([cancel("b", "accepted", 9)]), 10_001, true),
+            ("confirmed", json!([cancel("a", "confirmed", 9)]), 10_001, true),
+            ("clock set back", json!([cancel("a", "accepted", 9)]), 9_000, true),
         ];
         for (name, events, now, due) in cases {
-            assert_eq!(is_due(Some(&json!({"events": events})), now), due, "{name}");
+            assert_eq!(is_due(Some(&json!({"events": events})), "a", now), due, "{name}");
         }
-        assert!(is_due(None, 0));
+        assert!(is_due(None, "a", 0));
     }
 
     #[test]
