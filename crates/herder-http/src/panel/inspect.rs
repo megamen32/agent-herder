@@ -215,6 +215,39 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn retired_conversion_post_does_not_call_owner() {
+        use herder::{
+            application::scoped_stop::{ScopedAuthority, mcp_task_server::ScopedTaskServer},
+            auth::identity::{Caller, ConnectionIdentity, PrincipalId, VerifiedPrincipal},
+            mcp::transport::{ApplicationFuture, ApplicationPort},
+        };
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        struct NoConversionOwner(AtomicUsize);
+        impl ApplicationPort for NoConversionOwner {
+            fn call<'a>(&'a self, _identity: &'a ConnectionIdentity, _request: catalog::Request) -> ApplicationFuture<'a> {
+                Box::pin(async move {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                    None
+                })
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let authority = Arc::new(ScopedAuthority::new(dir.path().join("db"),dir.path().join("gate"),"fixture".into()).unwrap());
+        let fixture = Arc::new(NoConversionOwner(AtomicUsize::new(0)));
+        let owner = Arc::new(ScopedTaskServer::new(ConnectionIdentity::new(Caller::Principal(VerifiedPrincipal {id:PrincipalId("fixture-owner".into())}),None),vec![],authority,fixture.clone()));
+        let panel = Panel {sources:crate::panel::fixed_sources(vec![crate::panel::Source::new("fixture-instance","fixture-host","codex",owner.clone())]),server:owner.into(),harness:"codex".into(),host:"fixture-host".into()};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}",listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {axum::serve(listener,crate::panel::routes(panel,None,false,false)).await.unwrap()});
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let response = client.post(format!("{base}/api/sessions/codex/fixture-session/convert"))
+            .json(&json!({"to":"opencode"})).send().await.unwrap();
+        assert_eq!(response.status(),reqwest::StatusCode::NOT_FOUND);
+        assert_eq!(fixture.0.load(Ordering::SeqCst),0);
+        server.abort();
+    }
+
     #[test]
     fn host_query_accepts_the_runtime_alias() {
         let query: HostQuery = serde_json::from_value(json!({"runtimeHostId": "h1"})).unwrap();

@@ -8,6 +8,39 @@ const origin = 'https://bezharness-inspector-fixture.test';
 const key = 'chatgpt:chatgpt::11111111-2222-4333-8444-555555555555';
 const browser = await chromium.launch({executablePath:process.env.HERDER_FIXTURE_CHROMIUM});
 try {
+  // Expanded Codex header: the unported conversion action is retired; live controls stay.
+  const convertPage=await browser.newPage({viewport:{width:1363,height:820}});
+  try {
+    const hostId='conversion-fixture',harness='codex',id='codex-fixture';
+    const session={id,harness,hostId,title:'Codex conversion fixture',cwd:'/fixture',status:'idle',messageCount:0,meta:{}};
+    const conversions=[],writes=[];
+    await convertPage.route('**/*',async route=>{
+      const url=new URL(route.request().url()),method=route.request().method();
+      if(url.origin!==origin)return route.abort();
+      if(url.pathname==='/')return route.fulfill({contentType:'text/html',body:await fs.readFile(path.join(root,'index.html'))});
+      if(url.pathname.startsWith('/assets/'))return route.fulfill({path:path.join(root,url.pathname)});
+      if(url.pathname.endsWith('/convert')){conversions.push(method);return route.fulfill({status:501,json:{error:'conversion_not_ported'}});}
+      if(method!=='GET'){writes.push([method,url.pathname]);return route.abort();}
+      if(url.pathname==='/api/fleet/hosts')return route.fulfill({json:{hosts:[],complete:true,defaultHostId:hostId,scopeKey:'fixture'}});
+      if(url.pathname==='/api/fleet/inventory')return route.fulfill({json:{hosts:[],pages:[],scopeKey:'fixture'}});
+      if(url.pathname.endsWith('/details'))return route.fulfill({json:{session,messages:[],history:{complete:true}}});
+      if(url.pathname.endsWith('/inspect'))return route.fulfill({status:503,json:{error:'fixture unavailable'}});
+      if(url.pathname==='/api/session-target')return route.fulfill({json:{sessionId:id,harness,hostId,cwd:session.cwd,previous:{hostId,cwd:session.cwd},state:'unchanged'}});
+      return route.fulfill({json:{sessions:[session],total:1,applied:{},hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
+    });
+    await convertPage.goto(origin+'/#/session/'+encodeURIComponent(harness+':'+id));
+    const header=convertPage.locator('.chat-header');
+    await header.getByRole('heading',{name:'Codex conversion fixture'}).waitFor();
+    const work=header.getByRole('region',{name:'Рабочая машина'});
+    await work.getByRole('button',{name:'Развернуть рабочую машину',exact:true}).click();
+    await work.getByRole('combobox',{name:'Рабочая машина',exact:true}).waitFor();
+    await work.getByRole('textbox',{name:'Рабочий каталог',exact:true}).waitFor();
+    await work.getByRole('button',{name:'Применить',exact:true}).waitFor();
+    assert.equal(await work.locator('button.work-target-settings').count(),1);
+    assert.equal(await work.getByRole('button',{name:'Перевести сессию в OpenCode',exact:true}).count(),0,'unported conversion must not be presented as an action');
+    assert.deepEqual(conversions,[]);assert.deepEqual(writes,[]);
+    console.log('conversion fixture: expanded Codex header keeps work controls and no dead conversion action or request');
+  } finally {await convertPage.close();}
   // Exact synthetic local and server-backed queue rows. Only the never-sent local row is editable.
   const queuePage=await browser.newPage({viewport:{width:1363,height:820}});
   try {
