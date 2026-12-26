@@ -49,7 +49,7 @@ try {
     await composer.fill('Edited local text');
     await queuePage.getByRole('button',{name:'Сохранить сообщение очереди'}).click();
     await queuePage.waitForFunction(()=>document.querySelector('form.composer textarea')?.value==='Unrelated draft');
-    await queuePage.waitForFunction(()=>[...document.querySelectorAll('.composer-queue-item')].some(e=>e.textContent.includes('Edited local text')));
+    await queuePage.waitForFunction(()=>JSON.parse(localStorage.getItem('agent-herder.outbox')||'[]').some(e=>e.inputId==='local-input'&&e.text==='Edited local text'&&e.status==='delivered'));
     assert.equal(writes.length,1,'local unsent edit sends once through existing message API');
     assert.equal(writes[0].inputId,'local-input');assert.equal(writes[0].message,'Edited local text');
     assert.deepEqual(edits,[],'no server queue edit or read request');

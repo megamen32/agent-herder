@@ -62,8 +62,7 @@ export function hostOutbox<T extends Address>(entries: readonly T[], hostId?: st
   return hostId ? entries.filter(entry => entry.hostId === hostId) : [];
 }
 
-export const canEditQueuedEntry=(entry:OutboxEntry)=>entry.mode==='queue'&&(
-  entry.status==='ready'||Boolean(entry.jobId)&&['deferred','pending'].includes(entry.status));
+export const canEditQueuedEntry=(entry:OutboxEntry)=>entry.mode==='queue'&&entry.status==='ready'&&!entry.jobId&&!entry.nativeTurnId;
 
 export function ComposerQueue({entries,busy,pending,canSteer,onSteer,onCancel,onEdit,onCheck,onRetry,onDismiss}:{
   entries:OutboxEntry[];busy:ReadonlySet<string>;pending:(id:string)=>boolean;canSteer:(entry:OutboxEntry)=>boolean;

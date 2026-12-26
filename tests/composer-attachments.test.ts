@@ -117,6 +117,7 @@ describe("only local unsent queue text is editable",()=>{
       expect(canEditQueuedEntry({...ready,status})).toBe(false);
     }
     expect(canEditQueuedEntry({...ready,jobId:"server-job"})).toBe(false);
+    expect(canEditQueuedEntry({...ready,nativeTurnId:"already-admitted"})).toBe(false);
     expect(canEditQueuedEntry({...ready,mode:"steer"})).toBe(false);
   });
 });

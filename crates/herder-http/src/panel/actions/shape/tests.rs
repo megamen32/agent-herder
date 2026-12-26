@@ -175,13 +175,6 @@ fn label_query_needs_session_and_harness() {
 }
 
 #[test]
-fn queued_edit_needs_both_texts() {
-    assert!(queued_edit_check(&json!({"expectedMessage": "a", "message": "b"})).is_ok());
-    assert!(queued_edit_check(&json!({"expectedMessage": "a"})).is_err());
-    assert!(queued_edit_check(&json!({"expectedMessage": 1, "message": "b"})).is_err());
-}
-
-#[test]
 fn parse_queue_resume_requires_safe_revision() {
     let cases = [
         (json!({"hostId": "h", "inputId": "i", "expectedRevision": 3}), true),

@@ -116,7 +116,7 @@ Inventory from `src/web-ui/main.tsx`, panel components, settings clients and `fl
 | Size | Calls and dependency |
 |---|---|
 | M | POST sessions (UI creates an empty named session with cwd/model/tier), :s/{stop,resume,model,inspect,visualization,transcript}, sessions/{label,active,activity/goals}, session-target. The create dialog differs from MCP create-with-prompt. |
-| M | :s/message-queue/:inputId, :s/permissions[/:requestId], :s/convert, sessions/codex/:id/service-tier, sessions/zcode/:id/queue-processing, sessions/minimax-code/:id/herder-exec-policy, sessions/chatgpt/rescan. Queue edits, provider controls and permission receipts need native support. |
+| M | :s/permissions[/:requestId], :s/convert, sessions/codex/:id/service-tier, sessions/zcode/:id/queue-processing, sessions/minimax-code/:id/herder-exec-policy, sessions/chatgpt/rescan. Queue edits, provider controls and permission receipts need native support. |
 | L | events/stream (SSE), transcript cursors and older history; session-images[/:id], session-files[/:id], composer/transcription. |
 | L | fleet/{hosts,inventory,sessions,session,control,create}, session-target remote routing, jobs[/:id[/cancel]], scheduled-tasks[/:kind/:id]. |
 | M | adapters, models, model-launch-verdict, fs/dirs, harness-runtime, statistics/activity, logs, resources/s21-lease, state-separation. |
