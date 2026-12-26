@@ -590,3 +590,6 @@ async fn check_native_create_attribution(explicit: bool) {
         serde_json::from_str(&enrolled).unwrap();
     assert_eq!(callback.sender, cloud);
 }
+
+#[path = "create_callback_failure.rs"]
+mod create_callback_failure;
