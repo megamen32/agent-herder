@@ -149,23 +149,39 @@ try {
    const buttons=await Promise.all(['cancel-A','cancel-B','cancel-C','cancel-E'].map(label=>cancel(label).count()));await page.getByRole('button',{name:/История запусков/}).click();
    const terminal=await page.getByRole('region',{name:'История запусков',exact:true}).getByRole('button',{name:'Остановить запуск cancel-D (cancel-d)',exact:true}).count();await page.getByRole('button',{name:/Активные запуски/}).click();
    if(!buttons[0]){cancellations.push({mode,buttons,terminal});continue;}
-   if(mode==='accepted-stale-read'){holdRead=true;await active.getByRole('button',{name:/cancel-A Manual/}).click();for(let i=0;i<50&&!oldReadStarted;i++)await new Promise(r=>setTimeout(r,20));assert.equal(oldReadStarted,true);}
+   const listResponse=()=>page.waitForResponse(res=>res.request().method()==='GET'&&new URL(res.url()).pathname==='/api/workflow-runs');
+   const postResponse=()=>page.waitForResponse(res=>res.request().method()==='POST'&&new URL(res.url()).pathname==='/api/workflow-runs/cancel-a/cancel');
+   const aRow=active.locator('.workflow-run-row').filter({hasText:'cancel-A'});
+   const refused=['refused','refused-settled'].includes(mode),unknown=['unknown','foreign','unknown-settled','unknown-older','manual-retry'].includes(mode);
+   const failsRefresh=['accepted-list-fail','accepted-terminal','settled-same-ms'].includes(mode);
+   let oldResponse;
+   if(mode==='accepted-stale-read'){holdRead=true;oldResponse=listResponse();await active.getByRole('button',{name:/cancel-A Manual/}).click();for(let i=0;i<50&&!oldReadStarted;i++)await new Promise(r=>setTimeout(r,20));assert.equal(oldReadStarted,true);}
+   const refreshed=!refused&&!unknown&&mode!=='decline'?listResponse():null;
+   const posted=mode!=='decline'?postResponse():null;
    if(mode==='parallel'){
     await page.evaluate(()=>{const button=n=>document.querySelector(`button[aria-label="Остановить запуск ${n} (${n.toLowerCase()})"]`);button('cancel-A').click();button('cancel-A').click();button('cancel-B').click();});
     for(let i=0;i<50&&releaseWrites.length<2;i++)await new Promise(r=>setTimeout(r,20));releaseWrites.forEach(fn=>fn());
    }else await cancel('cancel-A').click();
-   if(mode!=='decline'){await page.waitForFunction(()=>(!document.querySelector('button[aria-label="Остановить запуск cancel-A (cancel-a)"]')||!document.querySelector('button[aria-label="Остановить запуск cancel-A (cancel-a)"]').disabled||document.body.textContent.includes('Исход отмены неизвестен')));await page.waitForTimeout(100);}
-   if(releaseRead){releaseRead();await page.waitForTimeout(100);}
+   if(posted)await (await posted).finished();
+   if(refreshed){const response=await refreshed;await response.finished();assert.equal(response.status(),failsRefresh?503:200);}
+   if(refused)await active.getByText('Synthetic cancel refused',{exact:true}).waitFor();
+   else if(unknown)await active.getByText(/Исход отмены неизвестен/).waitFor();
+   else if(mode==='accepted-terminal')await aRow.waitFor({state:'detached'});
+   else if(mode!=='decline')await cancel('cancel-A').waitFor({state:'detached'});
+   if(failsRefresh)await page.getByText(/Synthetic cancel list unavailable/).first().waitFor();
+   if(mode==='parallel')await cancel('cancel-B').waitFor({state:'detached'});
+   if(releaseRead){releaseRead();await (await oldResponse).finished();await page.getByText('Загружаю инспекцию…',{exact:true}).waitFor({state:'hidden'});await cancel('cancel-A').waitFor({state:'detached'});}
    let manualRetryAvailable=false,manualUnknownShown=false,manualBefore=0;
    if(mode==='manual-retry'){
     manualRetryAvailable=await cancel('cancel-A').isEnabled();manualUnknownShown=(await page.locator('.workflow-page').innerText()).includes('Исход отмены неизвестен');manualBefore=writes.length;
-    if(manualRetryAvailable){await cancel('cancel-A').click();await page.waitForFunction(()=>!document.querySelector('button[aria-label="Остановить запуск cancel-A (cancel-a)"]'));}
+    if(manualRetryAvailable){const read=listResponse();await cancel('cancel-A').click();await (await read).finished();await cancel('cancel-A').waitFor({state:'detached'});}
    }
 
    if(['settled-same-ms','unknown-settled','unknown-older','refused-settled'].includes(mode)){
-    settledRead=true;const before=readCount;await active.locator('.workflow-run-row').filter({hasText:'cancel-A'}).click();
-    for(let i=0;i<50&&readCount===before;i++)await new Promise(r=>setTimeout(r,20));assert.ok(readCount>before);
-    await page.waitForFunction(()=>!document.body.textContent.includes('Загружаю инспекцию…'));await page.waitForTimeout(50);
+    settledRead=true;const read=listResponse();await aRow.click();
+    const response=await read;await response.finished();assert.equal(response.status(),200);
+    await aRow.waitFor({state:'detached'});
+    await page.getByText('Загружаю инспекцию…',{exact:true}).waitFor({state:'hidden'});
    }
 
    let all=await page.locator('.workflow-page').innerText();const row=active.locator('.workflow-run-row').filter({hasText:'cancel-A'}),otherEnabled=mode==='parallel'?await cancel('cancel-B').count()===0:await cancel('cancel-B').isEnabled();
@@ -204,9 +220,13 @@ try {
    await page.getByRole('button',{name:/Активные запуски/}).click();const active=page.getByRole('region',{name:'Активные запуски',exact:true}),aRow=active.locator('.workflow-run-row').filter({hasText:'Selected A'}),bRow=active.locator('.workflow-run-row').filter({hasText:'Other B'});
    await aRow.click();await page.waitForFunction(()=>!document.body.textContent.includes('Загружаю инспекцию…'));assert.equal(await aRow.getAttribute('aria-pressed'),'true');
    const inspector=page.getByRole('complementary',{name:'Инспекция workflow'}),before=await inspector.innerText(),readCount=reads;
-   await active.getByRole('button',{name:'Остановить запуск Other B (other-b)',exact:true}).click();await bRow.waitFor({state:'detached'});
-   for(let i=0;i<50&&reads===readCount;i++)await new Promise(r=>setTimeout(r,20));assert.ok(reads>readCount);
-   await page.waitForTimeout(100);
+   const refreshed=page.waitForResponse(response=>response.request().method()==='GET'&&new URL(response.url()).pathname==='/api/workflow-runs');
+   await active.getByRole('button',{name:'Остановить запуск Other B (other-b)',exact:true}).click();
+   const listResponse=await refreshed;await listResponse.finished();assert.equal(listResponse.status(),failRead?503:200);assert.ok(reads>readCount);
+   await bRow.waitFor({state:'detached'});
+   const warningLine=page.locator('.workflow-operation-error').filter({hasText:'Other B'});
+   if(failRead)await warningLine.filter({hasText:'Synthetic other list unavailable'}).waitFor({state:'visible'});
+   else await warningLine.waitFor({state:'hidden'});
    const text=await page.locator('.workflow-page').innerText();
    otherTerminal.push({state,failRead,visible:text.includes('Other B')&&text.includes('other-b')&&text.includes(state==='cancelled'?'Отменён':'Завершён'),warning:text.includes('Synthetic other list unavailable'),selected:await aRow.getAttribute('aria-pressed')==='true'&&(await inspector.innerText())===before,writes,dialogs:dialogs.length===1&&dialogs[0].includes('Other B')});
    await page.getByRole('button',{name:/История запусков/}).click();const history=page.getByRole('region',{name:'История запусков',exact:true});assert.ok((await history.locator('.workflow-run-row').filter({hasText:'Other B'}).innerText()).includes(state==='cancelled'?'Отменён':'Завершён'));

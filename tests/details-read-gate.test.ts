@@ -1,7 +1,7 @@
 // Fast unit: slow native history must survive a stream of refresh events.
 // Expected .1s, emergency 2s per case.
 import {expect,it} from 'vitest';
-import {DetailsReadGate} from '../src/web-ui/session-metadata.js';
+import {DetailsReadGate,canAdoptLocalDetailScope,type SessionDetails} from '../src/web-ui/session-metadata.js';
 it('accepts the pending history after repeated background refreshes',async()=>{
  const gate=new DetailsReadGate();
  const first=gate.begin('zcode:original',true)!;
@@ -36,4 +36,35 @@ it('does not repeat a read for a timer poll, another session, or a newer explici
  expect(gate.finish(old)).toBe(false);expect(gate.finish(current)).toBe(false);
  const left=gate.begin('zcode:new',true)!;gate.begin('zcode:new',false);gate.invalidate();
  expect(gate.finish(left)).toBe(false);
+});
+
+it('adopts a first known scope only for the current exact local read and consumes the skip once',()=>{
+ const gate=new DetailsReadGate(),request=gate.begin('opencode:one',true)!;
+ const scopes:string[]=[];gate.onInitialScope(request,scope=>scopes.push(scope));
+ expect(gate.adoptInitialScope('scope-1','opencode:one',3,true)).toBe(true);
+ expect(scopes).toEqual(['scope-1']);
+ expect(gate.isCurrent(request)).toBe(true);
+ expect(gate.consumeScopeAdoption('opencode:one',3)).toBe(true);
+ expect(gate.consumeScopeAdoption('opencode:one',3)).toBe(false);
+ expect(gate.adoptInitialScope('scope-2','opencode:one',3,true)).toBe(false);
+ expect(scopes).toEqual(['scope-1']);
+ const other=new DetailsReadGate();
+ expect(other.adoptInitialScope('scope-1','opencode:one',3,false)).toBe(false);
+ expect(other.adoptInitialScope('scope-2','opencode:one',3,true)).toBe(false);
+ const changed=new DetailsReadGate();
+ expect(changed.adoptInitialScope('scope-1','opencode:one',3,true)).toBe(true);
+ expect(changed.consumeScopeAdoption('opencode:one',4)).toBe(false);
+ expect(changed.consumeScopeAdoption('opencode:one',3)).toBe(false);
+});
+
+it('requires exact live local host, key, pin and previous host before initial adoption',()=>{
+ const session={id:'one',harness:'opencode',hostId:'local'} as SessionDetails['session'],details={session,messages:[]};
+ const key='opencode:one',pin={key,hostId:'local'};
+ expect(canAdoptLocalDetailScope(details,key,'local','',pin,true)).toBe(true);
+ expect(canAdoptLocalDetailScope(details,key,'','',pin,true)).toBe(false);
+ expect(canAdoptLocalDetailScope(details,key,'other','',pin,true)).toBe(false);
+ expect(canAdoptLocalDetailScope(details,key,'local','other',pin,true)).toBe(false);
+ expect(canAdoptLocalDetailScope(details,key,'local','',pin,false)).toBe(false);
+ expect(canAdoptLocalDetailScope(details,'opencode:other','local','',pin,true)).toBe(false);
+ expect(canAdoptLocalDetailScope({...details,session:{...session,remote:true}},key,'local','',pin,true)).toBe(false);
 });

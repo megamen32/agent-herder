@@ -13,7 +13,7 @@ import { CodexQuotaSettings } from "./codex-quota-settings.js";
 import { QuotaPanel, StatisticsView, useStatistics } from "./quota-panel.js";
 import { JobsView, useJobs, type HerderJob } from "./scheduled-tasks.js";
 import { SettingsScreen } from "./settings/settings-screen.js";
-import { AppErrorBoundary, DetailsReadGate, detailsHostId, nextListSettings, sameLocalDetail, mergeLocalDetailTail, readCachedLocalDetails, retainLocalDetailTail, type SessionDetails } from "./session-metadata.js"; import { AutopilotChoiceStatus } from "./state-separation-rows.js";
+import { AppErrorBoundary, DetailsReadGate, detailsHostId, nextListSettings, sameLocalDetail, mergeLocalDetailTail, readCachedLocalDetails, retainLocalDetailTail, canAdoptLocalDetailScope, readAdoptedLocalPrefix, type SessionDetails } from "./session-metadata.js"; import { AutopilotChoiceStatus } from "./state-separation-rows.js";
 import { useServiceTierControl } from "./service-tier-control.js";
 import { parseComposerGoal, supportsComposerGoal, composerGoalDecision, prefillComposerGoal } from "./autopilot-goal-panel.js";
 import { NativePermissionStrip, decodeReadonlyPermissionMode } from "./native-permission.js";
@@ -262,8 +262,8 @@ function App() {
   const [cacheEpoch,setCacheEpoch]=React.useState(0);
   const [detailsVerified,setDetailsVerified]=React.useState(false);
   const [detailsFullVerified,setDetailsFullVerified]=React.useState(false);
-  const scopeRef=React.useRef(directory.scope);
-  React.useEffect(()=>{if(scopeRef.current!==directory.scope){scopeRef.current=directory.scope;detailsReadGateRef.current.invalidate();setDetails(null);setDetailsVerified(false);setDetailsFullVerified(false);setCachedDetails(false);}},[directory.scope]);
+  const scopeRef=React.useRef({scope:directory.scope,hostId:directory.localHostId});
+  React.useEffect(()=>{const prior=scopeRef.current;scopeRef.current={scope:directory.scope,hostId:directory.localHostId};if(prior.scope!==directory.scope){const exactLocal=canAdoptLocalDetailScope(details,linkedLocalKey,directory.localHostId,prior.hostId,detailPin.current,!prior.scope&&detailsVerified&&!cachedDetails&&!detailsError&&!remoteSelection);if(detailsReadGateRef.current.adoptInitialScope(directory.scope,linkedLocalKey,selectionRevision,exactLocal))return;detailsReadGateRef.current.invalidate();setDetails(null);setDetailsVerified(false);setDetailsFullVerified(false);setCachedDetails(false);}},[directory.scope,directory.localHostId]);
   const [cachedDetails,setCachedDetails]=React.useState(false);
   React.useEffect(()=>{void viewCache.prune();},[viewCache]);
   const changeCacheSettings=(next:ViewCacheSettings)=>{setViewCacheSettings(next);try{writeViewCacheSettings(window.localStorage,next);}catch{}void viewCache.prune();};
@@ -284,7 +284,7 @@ function App() {
   const [selectionRevision, reselect] = React.useReducer((n:number)=>n+1, 0);
   const selectSession = React.useCallback((key: string | undefined, hostId?: string) => {
     setLinkedTurnId(selectedTurn(window.location.hash,key,hostId));
-    detailPin.current = key && hostId ? {key, hostId, scope:scopeRef.current} : undefined;
+    detailPin.current = key && hostId ? {key, hostId, scope:scopeRef.current.scope} : undefined;
     if (key && key === activeKeyRef.current) { detailsReadGateRef.current.invalidate(); setDetailsVerified(false); reselect(); }
     writeSessionToHash(key,hostId);
     setDeepLinkKey(key);
@@ -569,7 +569,6 @@ function App() {
     return () => window.clearInterval(timer);
   }, [loadAutopilotOverview]);
   React.useEffect(() => { void loadAutopilotPolicy(); }, [loadAutopilotPolicy]);
-
   React.useEffect(() => {
     const host = activeKey ? pinnedHost(detailPin.current,activeKey,directory.scope) : undefined;
     if (activeKey) window.localStorage.setItem("agent-herder.active-session", sessionAddress(activeKey,host));
@@ -620,12 +619,13 @@ function App() {
       setDetails(current=>!hydrateFull&&priorPin?.scope===directory.scope&&sameLocalDetail(current,latest.session.hostId,harness,id)?mergeLocalDetailTail(mergeLocalDetailTail(readyCache,current),latest):merged);
       const tailCurrent = () => detailsReadGateRef.current.isCurrent(requestId)&&!fullLoaded;
       retainLocalDetailTail(viewCache,directory.scope,directory.localHostId,latest,priorCache,tailCurrent,prefix=>setDetails(current=>tailCurrent()&&sameLocalDetail(current,latest.session.hostId,harness,id)?mergeLocalDetailTail(prefix,current):current));
+      detailsReadGateRef.current.onInitialScope(requestId,scope=>readAdoptedLocalPrefix(viewCache,scope,latest,tailCurrent,prefix=>setDetails(current=>tailCurrent()&&sameLocalDetail(current,latest.session.hostId,harness,id)?mergeLocalDetailTail(prefix,current):current)));
       setDetailsLoading(false);
       if (!hydrateFull) return;
       setDetailsHydrating(true);
       await new Promise((resolve) => window.setTimeout(resolve, 40));
       if (!detailsReadGateRef.current.isCurrent(requestId)) return;
-      const hydrateStartedAt = performance.now();
+      const hydrateStartedAt = performance.now(), fullDirectory=scopeRef.current;
       const full = await api<SessionDetails>(`${base}?${detailQuery(50, false, latest.session.hostId)}`);
       full.messages = normalizeSessionMessages(full.messages);
       if (!detailsReadGateRef.current.isCurrent(requestId)) return;
@@ -633,7 +633,7 @@ function App() {
       if(full.session?.id!==id||full.session?.harness!==harness||full.session?.hostId!==latest.session.hostId)throw new Error('Не удалось подтвердить выбранную сессию');
       fullLoaded=true;setDetails(full);
       setDetailsFullVerified(true);
-      if(directory.scope&&full.session.hostId&&full.session.hostId===directory.localHostId)void viewCache.put(directory.scope,{hostId:full.session.hostId,harness,nativeSessionId:id},full);
+      if(fullDirectory.scope&&fullDirectory.scope===scopeRef.current.scope&&fullDirectory.hostId===scopeRef.current.hostId&&full.session.hostId&&full.session.hostId===fullDirectory.hostId)void viewCache.put(fullDirectory.scope,{hostId:full.session.hostId,harness,nativeSessionId:id},full);
     } catch (error) {
       if (!detailsReadGateRef.current.isCurrent(requestId)) return;
       setDetailsError(pendingLookup&&!liveLoaded?'Определяю машину сессии. Часть списка ещё не загружена.':(error as Error).message);
@@ -650,8 +650,8 @@ function App() {
     const timer = window.setInterval(() => { void loadDetails(activeKey, false, false, true); }, 8_000);
     return () => window.clearInterval(timer);
   }, [activeKey, loadDetails, detailsError]);
-
   React.useEffect(() => {
+    if(detailsReadGateRef.current.consumeScopeAdoption(linkedLocalKey,selectionRevision))return;
     if (!linkedLocalKey) {
       detailsReadGateRef.current.invalidate();setDetails(null);setDetailsFullVerified(false);setDetailsLoading(false);setDetailsHydrating(false);setLatestTimingMs(undefined);setHydrateTimingMs(undefined);
       setDetailsError(linkedResolution?.kind==='ambiguous'?'Эта сессия найдена на нескольких машинах. Нужна ссылка с точной машиной.':linkedResolution?.kind==='invalid'?'Некорректная ссылка на сессию.':linkedResolution?.kind==='pending'?'Определяю машину сессии. Часть списка ещё не загружена.':undefined);
