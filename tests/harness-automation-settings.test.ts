@@ -111,6 +111,16 @@ describe("session automation selection isolation", () => {
     expect(scoped.sessionAutomationTransition(current,first,{value:a,error:"old failure"})).toEqual(current);
     expect(scoped.sessionAutomationView(second,current).value).toEqual(b);
   });
+  it("refreshes only a revisited logical policy target after an earlier write settles", async () => {
+    const {revisitNeedsAutomationRead} = await import("../src/web-ui/session-activity-panel.js");
+    expect(revisitNeedsAutomationRead(first, first)).toBe(false);
+    expect(revisitNeedsAutomationRead(first, second)).toBe(false);
+    expect(revisitNeedsAutomationRead(first, undefined)).toBe(false);
+    expect(revisitNeedsAutomationRead(first, {...first})).toBe(true);
+    // Existing server policy keys are harness/id; cwd and host are not new grants.
+    expect(revisitNeedsAutomationRead(first, {...first, hostId:"different", cwd:"/other"})).toBe(true);
+    expect(revisitNeedsAutomationRead(first, {...first, harness:"codex"})).toBe(false);
+  });
   it("does not reuse an earlier visit or a foreign reply", async () => {
     const scoped = await import("../src/web-ui/session-activity-panel.js");
     const current = {scope:first, value:a};

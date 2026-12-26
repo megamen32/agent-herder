@@ -196,8 +196,9 @@ try {
     const harness='chatgpt',hostId='scope-fixture';
     const a={id:'chatgpt::11111111-2222-4333-8444-555555555555',harness,hostId,title:'Scope A',cwd:'/fixture/a',status:'idle',messageCount:0,meta:{}};
     const b={...a,id:'chatgpt::11111111-2222-4333-8444-555555555556',title:'Scope B',cwd:'/fixture/b'};
-    const writes=[];
-    const held=new Promise(resolve=>{releaseScoped=resolve;});
+    const writes=[],reads=[];
+    let aEnabled=true;
+    let held=new Promise(resolve=>{releaseScoped=resolve;});
     const targetKey=s=>harness+':'+s.id;
     await scopedPage.route('**/*',async route=>{
       const url=new URL(route.request().url()),method=route.request().method();
@@ -206,10 +207,12 @@ try {
       if(url.pathname.startsWith('/assets/'))return route.fulfill({path:path.join(root,url.pathname)});
       const target=decodeURIComponent(url.pathname).includes(b.id)?b:a;
       if(url.pathname.startsWith('/api/autopilot/sessions/')||url.pathname.startsWith('/api/session-autostart/sessions/')){
-        const state={harness,sessionId:target.id,enabled:true,source:'session',cwd:target.cwd};
-        if(method==='GET')return route.fulfill({json:state});
+        const autopilot=url.pathname.startsWith('/api/autopilot/sessions/');
+        const state={harness,sessionId:target.id,enabled:target===a&&autopilot?aEnabled:true,source:'session',cwd:target.cwd};
+        if(method==='GET'){if(autopilot)reads.push(target.id);return route.fulfill({json:state});}
         writes.push({method,id:target.id,body:route.request().postDataJSON()});
         await held;
+        if(autopilot&&target===a)aEnabled=false;
         return route.fulfill({json:{...state,enabled:false}});
       }
       if(method!=='GET')return route.abort();
@@ -239,10 +242,35 @@ try {
     await toggle.waitFor();
     assert.equal(await toggle.getAttribute('aria-checked'),'true');
     const responses=scopedPage.waitForResponse(res=>res.request().method()==='PUT'&&decodeURIComponent(res.url()).includes(a.id),{timeout:10000});
+    const readsBeforeBSettlement=reads.length;
     releaseScoped();await responses;
     await scopedPage.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
     assert.deepEqual({writes,visible:await toggle.getAttribute('aria-checked')},{writes:[{method:'PUT',id:a.id,body:{enabled:false,cwd:a.cwd}}],visible:'true'},'only one write for A, delayed A receipt cannot overwrite B');
-    console.log('session automation fixture: exactly one write for A and B stays enabled after delayed A receipt');
+    assert.equal(reads.length,readsBeforeBSettlement,'settling A while B selected does not refresh B');
+    // Reset the synthetic server only, then revisit A before its next write commits.
+    aEnabled=true;held=new Promise(resolve=>{releaseScoped=resolve;});
+    const select=async session=>{
+      const response=scopedPage.waitForResponse(res=>res.request().method()==='GET'&&new URL(res.url()).pathname.startsWith('/api/autopilot/sessions/')&&decodeURIComponent(res.url()).includes(session.id),{timeout:10000});
+      await scopedPage.evaluate(hash=>{location.hash=hash;},'/session/'+encodeURIComponent(targetKey(session)));
+      await response;
+      await scopedPage.waitForFunction(title=>document.querySelector('.chat-pane')?.textContent?.includes(title),session.title);
+      if(!await panel.isVisible())await scopedPage.getByRole('button',{name:'Панель сессии'}).click();
+      if(await section.getAttribute('open')===null)await section.locator('summary').click();
+      await toggle.waitFor();
+      await scopedPage.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+    };
+    await select(a);
+    assert.equal(await toggle.getAttribute('aria-checked'),'true');
+    const second=scopedPage.waitForRequest(req=>req.method()==='PUT'&&new URL(req.url()).pathname.startsWith('/api/autopilot/sessions/'),{timeout:10000});
+    await Promise.all([toggle.click(),second]);
+    await select(b);await select(a);
+    assert.equal(await toggle.getAttribute('aria-checked'),'true','revisited A GET precedes original write commit');
+    const settled=scopedPage.waitForResponse(res=>res.request().method()==='PUT'&&decodeURIComponent(res.url()).includes(a.id),{timeout:10000});
+    const readCount=reads.length;
+    releaseScoped();await settled;
+    await scopedPage.waitForFunction(()=>document.querySelector('[aria-label="Автопилот для текущей сессии"]')?.disabled===false);
+    assert.deepEqual({visible:await toggle.getAttribute('aria-checked'),newReads:reads.slice(readCount),writes:writes.length},{visible:'false',newReads:[a.id],writes:2},'revisited A reads committed result once, without repeating write');
+    console.log('session automation fixture: duplicate blocked, B unaffected, revisited A refreshes exactly once after settlement');
   } catch(error){console.error((await scopedPage.locator('body').innerText()).slice(-2500));throw error;} finally {releaseScoped?.();await scopedPage.close();}
   for (const width of [1440, 1180, 1024, 901, 900, 390, 314]) {
     const page = await browser.newPage({viewport:{width,height:820}});
