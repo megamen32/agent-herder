@@ -1346,8 +1346,8 @@ function App() {
       return undefined;
     }
   };
-  // Отмена задачи доставки не гарантирует, что сообщение не ушло: задача может успеть передать
-  // его агенту. Поэтому ждём терминального состояния и удаляем строку только при реальной отмене.
+  // Удаляем строку только при подтверждённой отмене; отсутствие jobId не доказывает недоставку.
+  const cancellationUncertain = { status: "unknown", nonRetryable: true, note: "Не удалось подтвердить задачу доставки. Исход неизвестен — не повторяйте отправку без проверки." } as const;
   const cancelQueuedDelivery = async (entry: OutboxEntry): Promise<CancelOutcome | "no-job"> => {
     const jobId = await resolveOutboxJobId(entry);
     if (!jobId) return "no-job";
@@ -1387,7 +1387,7 @@ function App() {
         if(queueEdit?.inputId===inputId)cancelQueueEdit();
       }
       else if (outcome === "delivered") setOutbox((current) => updateOutboxEntry(current, inputId, { status: "delivered", note: "Сообщение уже доставлено агенту — удалить его нельзя." }));
-      else if (outcome === "no-job") setOutbox((current) => updateOutboxEntry(current, inputId, { status: "failed", error: "Задача доставки не найдена на сервере. Сообщение не отправлено." }));
+      else if (outcome === "no-job") setOutbox((current) => updateOutboxEntry(current, inputId, cancellationUncertain));
       else setOutbox((current) => updateOutboxEntry(current, inputId, { status: entry.status, note: "Не удалось отменить доставку. Сообщение осталось в очереди." }));
     } finally {
       endOutboxCancel(inputId);
@@ -1408,7 +1408,7 @@ function App() {
         return;
       }
       if (outcome !== "cancelled") {
-        setOutbox((current) => updateOutboxEntry(current, inputId, outcome === "no-job" && entry.status === "ready" ? { status: entry.status, note: "Сообщение ещё не отправлялось — просто отправляю его в текущий ход." } : { status: entry.status, note: "Не удалось отменить очередь — режим доставки не изменён." }));
+        setOutbox((current) => updateOutboxEntry(current, inputId, outcome === "no-job" && entry.status === "ready" ? { status: entry.status, note: "Сообщение ещё не отправлялось — просто отправляю его в текущий ход." } : outcome === "no-job" ? cancellationUncertain : { status: entry.status, note: "Не удалось отменить очередь — режим доставки не изменён." }));
         if (outcome !== "no-job" || entry.status !== "ready") return;
       }
       if (attachmentsBlocked(attachmentControlRef.current, {hostId:entry.hostId,harness:splitKey(entry.sessionKey).harness,sessionId:splitKey(entry.sessionKey).id}, entry.images)) return setOutbox(current=>updateOutboxEntry(current,inputId,{status:"ready",note:attachmentUnavailable}));
