@@ -131,6 +131,23 @@ mod tests {
     }
 
     #[test]
+    fn display_activity_requires_exact_tasks_and_explicit_complete_idle() {
+        use crate::adapters::browser::BrowserActivity::{Busy, Idle, Unknown};
+        let row = |status: &str| json!({"id":topic(),"status":status});
+        for (answer, expected) in [
+            (json!({"tasks":[row("in_progress")],"tasksComplete":false}), Busy),
+            (json!({"tasks":[row("complete")],"tasksComplete":true}), Idle),
+            (json!({"tasks":[],"tasksComplete":true}), Idle),
+            (json!({"tasks":[row("needs_attention")],"tasksComplete":true}), Idle),
+            (json!({"tasks":[row("complete")],"tasksComplete":false}), Unknown),
+            (json!({"tasks":[row("complete")]}), Unknown),
+            (json!({"tasks":null,"tasksComplete":true}), Unknown),
+            (json!({"tasks":[row("future")],"tasksComplete":true}), Unknown),
+            (json!({"tasks":[{"id":"bad","status":"in_progress"}],"tasksComplete":true}), Unknown),
+        ] { assert_eq!(display_activity(&answer),expected); }
+    }
+
+    #[test]
     fn table_which_ids_name_a_task() {
         for (id, expected) in [
             (topic(), Some(format!("dottask_{ID}"))),
