@@ -153,3 +153,37 @@ fn an_unreadable_receipt_rejects_in_place_instead_of_reissuing_the_command() {
         assert_eq!(replay_with(CAUGHT, &journal, loader), StepResult::Completed(json!(code)));
     }
 }
+
+/// Pure replay fixture: no external effects except the synthetic step settlement.
+fn assert_step_replay_value(returned: &str, expected: &str, args: Value) {
+    let source = format!(r#"async function main() {{
+        const value = await step("fixture", () => {returned});
+        return value === undefined ? "undefined" : value === null ? "null" : "other";
+    }}"#);
+    let first = pending(replay(&source, &Journal::new()));
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].kind, "step");
+    assert_eq!(first[0].args, args);
+    // The host settles step results as JSON. An absent value (undefined)
+    // becomes null, and a fresh guest sees that same value on continuation.
+    for ordered in [false, true] {
+        let mut journal = Journal::new();
+        let value = first[0].args.get("value").cloned().unwrap_or(Value::Null);
+        stamp_journal(&mut journal, &first[0], ok(value));
+        if ordered { sequence_journal(&mut journal); }
+        assert_eq!(replay(&source, &journal), StepResult::Completed(json!(expected)));
+        let persisted = serde_json::to_string(&journal).unwrap();
+        let restored: Journal = serde_json::from_str(&persisted).unwrap();
+        assert_eq!(replay(&source, &restored), StepResult::Completed(json!(expected)));
+    }
+}
+
+#[test]
+fn step_undefined_normalizes_to_json_null_live_and_restored() {
+    assert_step_replay_value("undefined", "null", json!({}));
+}
+
+#[test]
+fn step_explicit_null_stays_null_live_and_restored() {
+    assert_step_replay_value("null", "null", json!({"value": null}));
+}
