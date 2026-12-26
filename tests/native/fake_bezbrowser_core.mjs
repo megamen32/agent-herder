@@ -289,9 +289,10 @@ export function uploadScript(selector, files) {
       const bytes=Uint8Array.from(atob(file.data),c=>c.charCodeAt(0));
       data.items.add(new File([bytes],file.name,{type:file.mimeType}));
     }
+    const count=data.files.length; // A fixture may consume and clear the shared FileList in its handler.
     input.files=data.files;
     input.dispatchEvent(new Event("change",{bubbles:true}));
-    return data.files.length;
+    return count;
   })()`;
 }
 

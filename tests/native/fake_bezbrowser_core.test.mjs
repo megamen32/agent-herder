@@ -316,6 +316,17 @@ describe("busyRefusal (scope held by another tenant)", () => {
 });
 
 describe("synthetic file input", () => {
+  it("reports a successful file selection even when the page synchronously clears the shared FileList", async () => {
+    const { uploadScript } = await import("./fake_bezbrowser_core.mjs");
+    const { runInNewContext } = await import("node:vm");
+    let observed = [], events = 0;
+    const input = {type:"file",files:[],dispatchEvent(){events++; observed=[...this.files].map(f=>f.name); this.files.splice(0);}};
+    const context = {document:{querySelector:()=>input},File,Uint8Array,atob,Event,
+      DataTransfer:class{constructor(){this.files=[];this.items={add:file=>this.files.push(file)}}}};
+    const result = runInNewContext(uploadScript("#picker",[{name:"fixture.txt",mimeType:"text/plain",data:"aGVsbG8="}]),context);
+    assert.equal(result,1,"fixture acknowledgement counts assigned files, not the cleared input");
+    assert.deepEqual(observed,["fixture.txt"]); assert.equal(events,1);
+  });
   it("passes the literal filename, MIME type and original bytes to the selected input once", async () => {
     const { uploadScript } = await import("./fake_bezbrowser_core.mjs");
     const { runInNewContext } = await import("node:vm");
