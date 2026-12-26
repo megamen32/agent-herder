@@ -85,6 +85,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         herder::process::worker_cli::worker_main();
         return Ok(());
     }
+    // Before the runtime starts its threads.
+    herder::process::arenas::limit_arenas();
     let mut ownership = production::Ownership::default();
     // Drop the runtime (including blocking native calls) before releasing leases.
     let runtime = tokio::runtime::Runtime::new()?;
