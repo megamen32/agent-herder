@@ -185,7 +185,6 @@ impl Sessions {
         }
         let place = task.as_ref().map_or_else(|| remote.to_owned(), crate::adapters::chatgpt::dot_tasks::place);
         let remote = task.as_ref().map_or(remote, |task| task.dot.as_str());
-        let _display_send = super::tasks::display_send(config, remote);
         let writer = match super::super::page::SENDING.scope(true, self.writer_for(config, remote, target)).await {
             Ok(writer) => writer,
             Err(error) => {
