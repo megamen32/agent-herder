@@ -383,14 +383,17 @@ impl WorkflowApplication {
         let result = port
             .call(&host.identity, request)
             .await
-            .ok_or_else(|| if channel { json!({"effect":"none","code":"channel_owner_unavailable"}).to_string() }
-                else { "workflow delivery is unavailable".to_owned() })?;
+            .ok_or_else(|| "workflow delivery is unavailable".to_owned())?;
         if result.is_error == Some(true) {
             return Err(result
                 .structured_content
                 .map(|value| value.to_string())
                 .unwrap_or_else(|| "workflow delivery failed".into()));
         }
-        Ok(result.structured_content.unwrap_or(Value::Null))
+        let content = result.structured_content.unwrap_or(Value::Null);
+        if channel && content["outcome"] != "delivered" {
+            return Err(content.to_string());
+        }
+        Ok(content)
     }
 }

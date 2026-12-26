@@ -116,6 +116,24 @@ test('a lost delivery reply freezes this reset only; another reset can still sta
   await main(); assert.equal(f.asks.length,2);
 });
 
+test('two return ticks share one admission and a rejected mail copy only warns', async () => {
+  const f=setup(); await main(); f.time=reset; f.mailError=true;
+  await Promise.all([main(),main()]);
+  assert.equal(f.rows[0].value.phase,'done');
+  assert.equal(f.deliveries.length,1);
+  assert.equal(f.letters.length,1);
+  assert.equal(f.letters[0].to[0],'coordinator@project');
+  assert.ok(f.warnings.some(w=>w.tool==='mailbox_post'));
+});
+
+test('early clearance returns the last report even during a continuation', async () => {
+  const f=setup(); await main();
+  f.rows[0].value.phase='asking';
+  f.reading={status:'ok'};
+  await main(); assert.equal(f.deliveries.length,1);
+  assert.match(f.deliveries[0].message,/done: sent/);
+});
+
 test('a silent deputy is named after grace, late answers cannot reopen the return', async () => {
   const f=setup();
   let finish, started;
