@@ -335,6 +335,9 @@ async fn stop_uses_sending_anchor_once_with_two_targets() {
 #[cfg(test)]
 mod recovery;
 
+#[cfg(test)]
+mod legacy_draft_read;
+
 #[derive(Default)]
 struct ReleaseGate {
     entered: tokio::sync::Notify,
