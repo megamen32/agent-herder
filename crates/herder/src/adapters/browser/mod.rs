@@ -105,9 +105,11 @@ impl Provider {
     }
 
     /// The bridge gets an event of the page when a turn is over: the tab's lease is held until then (`page::hold`). The
-    /// others are asked, so a hold would only keep their tab until its limit.
-    fn reports_turn_end(self) -> bool {
-        matches!(self, Self::ChatGpt)
+    /// others are asked, so a hold would only keep their tab until its limit. So it was with a Dot and its tasks, whose
+    /// pages report no end: each send kept a tab for 15 minutes, and the next one opened another (live pro100, 26.12.2026).
+    fn reports_turn_end(self, chat: &str) -> bool {
+        use crate::adapters::chatgpt::{dot_tasks, dots};
+        matches!(self, Self::ChatGpt) && !dots::is_session(chat) && !dot_tasks::is_session(chat)
     }
 
     fn supports_attachments(self) -> bool {
@@ -414,6 +416,21 @@ pub async fn run(_: impl Iterator<Item = OsString>) -> Result<(), Box<dyn std::e
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn table_only_a_chat_whose_page_reports_the_end_of_a_turn_keeps_its_tab() {
+        let dot = format!("dot_{}_{}", "a".repeat(64), "b".repeat(32));
+        let task = format!("dottask_{}", "c".repeat(32));
+        let chat = "aaaaaaaa-1111-4111-8111-111111111111";
+        for (provider, id, expected) in [
+            (Provider::ChatGpt, chat, true),
+            (Provider::ChatGpt, dot.as_str(), false),
+            (Provider::ChatGpt, task.as_str(), false),
+            (Provider::DeepSeek, chat, false),
+        ] {
+            assert_eq!(provider.reports_turn_end(id), expected, "{id}");
+        }
+    }
 
     fn bezbrowser_env() -> BTreeMap<String, String> {
         BTreeMap::from([

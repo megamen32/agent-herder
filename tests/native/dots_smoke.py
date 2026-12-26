@@ -135,9 +135,16 @@ def run(bins, output):
             record["task_sent"] = sent
             check(sent.get("ok") is True and sent.get("sessionId") == TASK_SESSION, f"the send into the task was not confirmed: {sent}")
             record["phase"] = "send into the room after the task"
+            # Another chat takes herder's writer tab; the room stays open in the tab that is let go.
+            rpc.call("sendMessage", {"id": "chatgpt::" + setup["seedIds"][0], "options": {"queue": True, "activeTurnOnly": False,
+                                                                                           "message": TEXT, "inputId": "dot-smoke-other"}})
+            open_tabs = lambda: sorted(json.loads((case / "bezbrowser-audit.jsonl.state.json").read_text())["tabs"])
+            before_send = open_tabs()
             again = rpc.call("sendMessage", {"id": session, "options": {"queue": True, "activeTurnOnly": False,
                                                                         "message": TEXT + " 2", "inputId": "dot-smoke-3"}})
             check(again.get("ok") is True, f"the room does not take a message after the task: {again}")
+            # A tab already shows the room: a new one for every send filled the live profile (26.12).
+            exact(open_tabs(), before_send, "tabs after a send into a room that a tab already shows")
             snapshot = fixture.call("snapshot")
             exact(snapshot["dots"]["taskSends"], [TASK_TEXT], "messages the task received")
             exact(snapshot["dots"]["sends"], [TEXT, TEXT + " 2"], "messages the room received")

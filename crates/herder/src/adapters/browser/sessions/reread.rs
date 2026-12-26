@@ -8,6 +8,9 @@ const LOOKS_MS: [u64; 4] = [1_000, 1_500, 2_500, 4_000];
 /// The rows of `chat` after its tab was loaded again, once `shown` accepts them. `None`: no free tab shows the chat, or
 /// the page still does not have what was asked for.
 pub(in crate::adapters::browser) async fn reread(config: &Config, chat: &str, session: &str, limit: usize, shown: impl Fn(&Value) -> bool) -> Option<Value> {
+    if crate::adapters::chatgpt::dots::is_session(chat) {
+        return None; // The rows of a Dot come from its room's history, not from a copy on the page.
+    }
     let mut page = completed::attach_showing(config, chat).await?;
     let mut found = None;
     if let Page::ChatGpt(reader) = &mut page {

@@ -96,6 +96,22 @@ pub(super) fn chat_tabs(listing: &serde_json::Value, browser: Option<&str>) -> V
     tabs
 }
 
+/// Pure: the tabs of this browser on `remote` (a chat or a Dot): free ones before leased ones, the newest first.
+pub(super) fn tabs_on(listing: &serde_json::Value, browser: Option<&str>, remote: &str) -> Vec<u64> {
+    if listing["browserId"].as_str().is_some_and(|b| Some(b) != browser) {
+        return Vec::new();
+    }
+    let id = |tab: &serde_json::Value| tab["tabId"].as_u64().or_else(|| tab["id"].as_u64());
+    let leased = |tab: u64| listing["leases"].as_array().into_iter().flatten().any(|lease| lease["tabId"].as_u64() == Some(tab));
+    let mut tabs: Vec<(bool, u64)> = listing["tabs"].as_array().into_iter().flatten().filter_map(|tab| {
+        let path = tab["url"].as_str()?.strip_prefix("https://chatgpt.com")?;
+        let shown = crate::adapters::chatgpt::dots::remote_of_path(path)?;
+        (shown == remote).then(|| id(tab)).flatten().map(|id| (tab["leased"].as_bool().unwrap_or(false) || leased(id), id))
+    }).collect();
+    tabs.sort_by_key(|(leased, id)| (*leased, std::cmp::Reverse(*id)));
+    tabs.into_iter().map(|(_, id)| id).collect()
+}
+
 /// Pure: `(message id, text)` out of the page's answer to `FIRST_PROMPT`.
 pub(super) fn first_prompt(answer: &serde_json::Value) -> Option<(String, String)> {
     let parsed: serde_json::Value = serde_json::from_str(answer.as_str()?).ok()?;
@@ -170,6 +186,26 @@ mod tests {
         ]});
         assert_eq!(chat_tabs(&listing, Some("b")), vec![(9, route('b')), (5, route('a'))]);
         assert!(chat_tabs(&listing, Some("other")).is_empty());
+    }
+
+    #[test]
+    fn table_tabs_on_a_chat_or_a_dot_come_free_first_then_newest() {
+        let (user, dot) = ("a".repeat(64), "b".repeat(32));
+        let (chat, room) = ("aaaaaaaa-1111-4111-8111-111111111111", format!("dot_{user}_{dot}"));
+        let (chat_url, room_url) = (format!("https://chatgpt.com/c/{chat}"), format!("https://chatgpt.com/dots/{user}~{dot}"));
+        let listing = serde_json::json!({"browserId":"b","leases":[{"tabId":9}],"tabs":[
+            {"tabId":3,"url":room_url}, {"tabId":5,"url":room_url}, {"tabId":9,"url":room_url},
+            {"tabId":8,"url":room_url,"leased":true}, {"tabId":7,"url":chat_url}, {"tabId":6,"url":"https://chatgpt.com/"},
+            {"tabId":4,"url":format!("https://example.org/dots/{user}~{dot}")},
+        ]});
+        for (browser, remote, expected) in [
+            ("b", room.as_str(), vec![5, 3, 9, 8]),
+            ("b", chat, vec![7]),
+            ("b", "bbbbbbbb-1111-4111-8111-111111111111", vec![]),
+            ("other", room.as_str(), vec![]),
+        ] {
+            assert_eq!(tabs_on(&listing, Some(browser), remote), expected, "{browser} {remote}");
+        }
     }
 
     #[test]

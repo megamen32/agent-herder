@@ -108,7 +108,7 @@ impl Sessions {
             }
         };
         // The new chat's turn keeps the tab's lease until the page's `done` (see `page::hold`), not only until the chat is bound.
-        if let Ok((remote, _)) = &submitted && valid_route(remote) && config.provider.reports_turn_end() {
+        if let Ok((remote, _)) = &submitted && valid_route(remote) && config.provider.reports_turn_end(remote) {
             fresh.connection().hold_for_turn(remote, sent_ms);
         }
         let foreign_refusal = if config.provider == Provider::ChatGpt {
