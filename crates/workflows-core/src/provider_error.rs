@@ -43,6 +43,7 @@ pub fn classify(error: &str) -> AskError {
             "usage_limit",
             "usagelimit",
             "plan window",
+            "limit exhausted",
         ])
     {
         AskError::Quota
@@ -164,7 +165,7 @@ mod tests {
 
     #[test]
     fn classification_preserves_quota_permanent_and_transient() {
-        for (error, expected) in [("quota exhausted", AskError::Quota), ("unauthorized 401", AskError::Permanent), ("network timeout", AskError::Transient)] {
+        for (error, expected) in [("quota exhausted", AskError::Quota), ("[1310][Weekly/Monthly Limit Exhausted. Your limit will reset at 2026-10-24 02:06:22]", AskError::Quota), ("unauthorized 401", AskError::Permanent), ("network timeout", AskError::Transient)] {
             assert!(classify(error) == expected, "{error}");
         }
         for (error, expected) in [("reset_at: absent", None), (r#"{\"resetAt\":1700000000}"#, None)] {

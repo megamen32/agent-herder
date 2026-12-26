@@ -100,6 +100,7 @@ pub fn describe(error: &Value) -> Value {
                 "quota_exhausted",
                 "insufficient_quota",
                 "usagelimitexceeded",
+                "limit exhausted",
             ]
             .iter()
             .any(|s| evidence.contains(s)) =>
@@ -147,6 +148,8 @@ mod tests {
             ),
             (json!("HTTP 429 usage limit reached"), "quota_exhausted"),
             (json!({"limit_reached":true}), "quota_exhausted"),
+            (json!({"code":"UNKNOWN_ERROR","message":"[1310][Weekly/Monthly Limit Exhausted. Your limit will reset at 2026-10-24 02:06:22]"}), "quota_exhausted"),
+            (json!("Context limit exceeded"), "other"),
             (json!("HTTP 502 bad gateway"), "provider_unreachable"),
             (json!("connection refused"), "provider_unreachable"),
             (json!({"codex_error_info":"usage_limit"}), "quota_exhausted"),
