@@ -144,6 +144,7 @@ const formatSessionAge = (value: string, now: number) => {
   if (ageMs < hour) return `${Math.floor(ageMs / minute)} мин`;
   if (ageMs < day) return `${Math.floor(ageMs / hour)} ч`;
   if (ageMs < 2 * day) return "вчера";
+  if (ageMs < 31 * day) return `${Math.floor(ageMs / day)} дн`;
   return `${Math.max(1, Math.floor(ageMs / (30 * day)))} мес`;
 };
 const jobStateLabel = (state: HerderJobState) => ({
@@ -170,7 +171,8 @@ type JobsApi = <T>(path: string, init?: RequestInit) => Promise<T>;
 export function useJobs(api: JobsApi) {
   const [jobs, setJobs] = React.useState<HerderJob[]>([]);
   const [jobsLoading, setJobsLoading] = React.useState(false);
-  const [jobsError, setJobsError] = React.useState<string>();
+  const [jobsReadError, setJobsReadError] = React.useState<string>();
+  const [cancelErrors, setCancelErrors] = React.useState<ReadonlyMap<string, string>>(() => new Map());
   const [cancellingJobIds, setCancellingJobIds] = React.useState<ReadonlySet<string>>(() => new Set());
   const pendingCancels = React.useRef(new Set<string>()), request = React.useRef(0);
   const loadJobs = React.useCallback(async () => {
@@ -180,9 +182,9 @@ export function useJobs(api: JobsApi) {
       const result = await api<{ jobs: HerderJob[] }>("/api/jobs?limit=100");
       if (request.current !== id) return;
       setJobs(result.jobs);
-      setJobsError(undefined);
+      setJobsReadError(undefined);
     } catch (error) {
-      if (request.current === id) setJobsError(error instanceof Error ? error.message : String(error));
+      if (request.current === id) setJobsReadError(error instanceof Error ? error.message : String(error));
     } finally {
       if (request.current === id) setJobsLoading(false);
     }
@@ -196,9 +198,21 @@ export function useJobs(api: JobsApi) {
     if (pendingCancels.current.has(jobId)) return;
     pendingCancels.current.add(jobId);
     setCancellingJobIds(new Set(pendingCancels.current));
-    try { await api(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, { method: "POST", body: JSON.stringify({}) }); await loadJobs(); }
-    finally { pendingCancels.current.delete(jobId); setCancellingJobIds(new Set(pendingCancels.current)); }
+    try {
+      try {
+        await api(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, { method: "POST", body: JSON.stringify({}) });
+        setCancelErrors(current => {
+          if (!current.has(jobId)) return current;
+          const next = new Map(current); next.delete(jobId); return next;
+        });
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        setCancelErrors(current => new Map(current).set(jobId, `Отмена задачи ${jobId} не подтверждена. Исход неизвестен. ${detail}`));
+      }
+      await loadJobs();
+    } finally { pendingCancels.current.delete(jobId); setCancellingJobIds(new Set(pendingCancels.current)); }
   };
+  const jobsError = [jobsReadError, ...cancelErrors.values()].filter(Boolean).join("; ") || undefined;
   return {jobs, jobsLoading, jobsError, cancellingJobIds, loadJobs, cancelJob, activeJobsCount: backgroundJobSummary(jobs).active};
 }
 
