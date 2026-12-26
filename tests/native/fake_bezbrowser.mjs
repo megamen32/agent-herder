@@ -16,7 +16,7 @@ import {
   conversationIdFromUrl, historyRefetchScript,
   admitCreate, auditRecord, busyRefusal, claimTab, classifyTool, clearScript, commandGate, focusScript,
   initialState, keyEventParams, openTabCount, parseCall, parseHoldTabs, releaseTab, syncTargets,
-  tabIdFor, tabListing, targetIdFor, themeScript, toolError, toolResult,
+  tabIdFor, tabListing, targetIdFor, themeScript, toolError, toolResult, uploadScript, loseClickAck,
 } from "./fake_bezbrowser_core.mjs";
 
 const DEFAULT_TTL_MS = 5 * 60 * 1000;
@@ -254,7 +254,14 @@ async function main() {
       case "release":
         return handleRelease(args);
       case "cdp":
-        return gated(args, async targetId => cdp.send(args.method, args.params ?? {}, await sessionFor(targetId)));
+        return gated(args, async targetId => {
+          const result = await cdp.send(args.method, args.params ?? {}, await sessionFor(targetId));
+          if (loseClickAck(flags.loseClickAck, args, result)) {
+            renameSync(join(options.flagDir,"lose-click-ack"), join(options.flagDir,"lost-click-ack"));
+            throw Error("fixture click executed; acknowledgement lost");
+          }
+          return result;
+        });
       case "evaluate":
         return gated(args, async targetId => evaluate(targetId, args.expression));
       case "type":
@@ -262,7 +269,11 @@ async function main() {
       case "key":
         return gated(args, targetId => pressKeys(args, targetId));
       case "upload":
-        return toolError("UNSUPPORTED", "fake bezbrowser has no file input support");
+        return gated(args, async targetId => {
+          const result = await evaluate(targetId, uploadScript(args.selector, args.files));
+          if (result.exceptionDetails || result.result?.value !== args.files.length) throw Error("fixture upload failed");
+          return { uploaded: result.result.value };
+        });
       case "script":
         return script(name, args);
       default:
@@ -348,7 +359,7 @@ main().catch(error => {
 // Flags are edge reads: the pure core only sees the booleans.
 function readFlags(dir) {
   const has = name => dir !== null && existsSync(join(dir, name));
-  return { hidden: has("hide-tabs"), busy: has("busy") };
+  return { hidden: has("hide-tabs"), busy: has("busy"), loseClickAck: has("lose-click-ack") };
 }
 
 function trace(path, event) {

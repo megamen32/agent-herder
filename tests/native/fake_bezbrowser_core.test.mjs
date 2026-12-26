@@ -220,6 +220,12 @@ describe("themeScript", () => {
     assert.ok(script.includes(JSON.stringify('local-"x"')));
     assert.ok(script.includes(JSON.stringify("fixture-user")));
   });
+  it("does not overwrite the actual fixture page's account identity", async () => {
+    const { runInNewContext } = await import("node:vm");
+    const dataset = {themeAccountId:"other-account",themeUserId:"other-user"};
+    runInNewContext(themeScript("a","b"),{document:{documentElement:{dataset}}});
+    assert.deepEqual(dataset,{themeAccountId:"other-account",themeUserId:"other-user"});
+  });
   it("defers to DOMContentLoaded when the document root is not there yet", () => {
     assert.ok(themeScript("a", "b").includes('"DOMContentLoaded"'));
   });
@@ -303,5 +309,47 @@ describe("busyRefusal (scope held by another tenant)", () => {
   it("refuses every claim only while the scope is busy", () => {
     assert.deepEqual(busyRefusal(true), { ok: false, code: "TAB_LEASED" });
     assert.deepEqual(busyRefusal(false), { ok: true });
+  });
+});
+
+describe("synthetic file input", () => {
+  it("passes the literal filename, MIME type and original bytes to the selected input once", async () => {
+    const { uploadScript } = await import("./fake_bezbrowser_core.mjs");
+    const { runInNewContext } = await import("node:vm");
+    const selected = { type: "file", files: [], events: [], dispatchEvent(event) { this.events.push(event.type); } };
+    const other = { type: "file", files: [] };
+    const context = {
+      document: { querySelector: selector => selector === "#selected" ? selected : other },
+      File, Uint8Array, atob, Event,
+      DataTransfer: class { constructor() { this.files = []; this.items = { add: file => this.files.push(file) }; } },
+    };
+    const files = [{name: 'fixture-"binary".bin', mimeType:"application/octet-stream", data:"AAH/gA=="}];
+    assert.equal(runInNewContext(uploadScript("#selected", files), context), 1);
+    assert.equal(selected.files.length, 1);
+    assert.equal(selected.files[0].name, files[0].name);
+    assert.equal(selected.files[0].type, files[0].mimeType);
+    assert.deepEqual([...new Uint8Array(await selected.files[0].arrayBuffer())], [0, 1, 255, 128]);
+    assert.deepEqual(selected.events, ["change"]);
+    assert.deepEqual(other.files, []);
+    const absent = { ...context, document: { querySelector: () => null } };
+    assert.throws(() => runInNewContext(uploadScript("#missing", files), absent), /FIXTURE_FILE_INPUT_NOT_FOUND/);
+    const invalid = [{ ...files[0], data: "!" }];
+    assert.throws(() => runInNewContext(uploadScript("#selected", invalid), context));
+    assert.deepEqual(selected.events, ["change"], "failure must not replace or dispatch again");
+    assert.equal(selected.files.length, 1);
+  });
+});
+
+describe("one lost click acknowledgement", () => {
+  it("selects only an executed successful synthetic click", async () => {
+    const { loseClickAck } = await import("./fake_bezbrowser_core.mjs");
+    const click={method:"Runtime.evaluate",params:{expression:"/* herder.chatgpt.click */\nfixture"}};
+    const success={result:{value:{origin:"https://chatgpt.com",value:true}}};
+    for(const [armed,args,result,want] of [
+      [true,click,success,true], [false,click,success,false],
+      [true,click,{result:{value:{value:false}}},false],
+      [true,{...click,params:{expression:"/* herder.chatgpt.receipt */"}},success,false],
+      [true,{...click,method:"Page.navigate"},success,false],
+    ]) assert.equal(loseClickAck(armed,args,result),want);
   });
 });

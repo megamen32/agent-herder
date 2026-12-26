@@ -219,7 +219,7 @@ export function clearScript(selector) {
 export function themeScript(accountId, userId) {
   const account = JSON.stringify(accountId);
   const user = JSON.stringify(userId);
-  return `(()=>{const set=()=>{const d=document.documentElement;d.dataset.themeAccountId=${account};d.dataset.themeUserId=${user}};if(document.documentElement)set();else document.addEventListener("DOMContentLoaded",set,{once:true})})()`;
+  return `(()=>{const set=()=>{const d=document.documentElement;d.dataset.themeAccountId??=${account};d.dataset.themeUserId??=${user}};if(document.documentElement)set();else document.addEventListener("DOMContentLoaded",set,{once:true})})()`;
 }
 
 /** One JSONL audit record of a tool call, without any payload. */
@@ -254,4 +254,26 @@ export function conversationIdFromUrl(url) {
 export function historyRefetchScript(conversationId) {
   const path = "/backend-api/conversation/" + encodeURIComponent(conversationId);
   return `fetch(${JSON.stringify(path)}, {credentials: "same-origin"}).then(r => r.text()).then(() => true, () => false)`;
+}
+
+// Fixture only: put the supplied synthetic bytes into the exact selected file input.
+export function uploadScript(selector, files) {
+  return `(()=>{const input=document.querySelector(${JSON.stringify(selector)});
+    if(!input||input.type!=="file")throw Error("FIXTURE_FILE_INPUT_NOT_FOUND");
+    const data=new DataTransfer();
+    for(const file of ${JSON.stringify(files)}) {
+      const bytes=Uint8Array.from(atob(file.data),c=>c.charCodeAt(0));
+      data.items.add(new File([bytes],file.name,{type:file.mimeType}));
+    }
+    input.files=data.files;
+    input.dispatchEvent(new Event("change",{bubbles:true}));
+    return data.files.length;
+  })()`;
+}
+
+// Inject a lost acknowledgement only after the fixture executed a successful click.
+export function loseClickAck(armed, args, result) {
+  return armed && args.method === "Runtime.evaluate" &&
+    args.params?.expression?.startsWith("/* herder.chatgpt.click */") === true &&
+    result.result?.value?.origin === "https://chatgpt.com" && result.result.value.value === true;
 }
