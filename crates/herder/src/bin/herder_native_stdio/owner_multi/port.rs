@@ -56,10 +56,8 @@ impl herder::mcp::transport::ApplicationPort for FleetPort {
 }
 impl MultiOwner {
     fn cloud_owner(&self, reference: &str) -> Result<&BoundOwner, ErrorData> {
-        use herder::application::claude_web_parent::{cloud_channel, cloud_wait_session};
-        let native = cloud_channel(reference).or_else(|| cloud_wait_session(reference)).unwrap_or(reference);
         let mut owners = self.bindings.iter().filter(|b| herder::application::claude_web_parent::owns_cloud_host(&b.harness, "claude-web") &&
-            super::super::owner_reads::authorize_reference(&b.identity, &b.policy, &b.instance, native).is_ok());
+            super::super::owner_reads::authorize_reference(&b.identity, &b.policy, &b.instance, reference).is_ok());
         let first = owners.next().ok_or_else(unavailable)?;
         if owners.next().is_some() { return Err(unavailable()); }
         Ok(first.as_ref())

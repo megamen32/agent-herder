@@ -43,12 +43,7 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
     }
     let result: ReadResult<Value> = (|| match request {
         Request::Session(Session::Status { session_ref, include_limit: Some(true) }) => {
-            use herder::application::claude_web_parent::{cloud_channel, cloud_wait_session};
-            let native_ref = cloud_channel(session_ref).or_else(|| cloud_wait_session(session_ref));
-            if native_ref.is_some() && !herder::application::claude_web_parent::owns_cloud_host(&policy.harness, "claude-web") {
-                return Err("owner_profile_mismatch");
-            }
-            let (_, address, _) = authorize_reference(identity, policy, instance, native_ref.unwrap_or(session_ref))?;
+            let (_, address, _) = authorize_reference(identity, policy, instance, session_ref)?;
             let id = address.native_session_id;
             let row = native("getSession", json!({"id":id,"options":{"includeLimit":true}})).map_err(|_| "source_unavailable")?;
             if row["id"] != id { return Err("owner_profile_mismatch"); }

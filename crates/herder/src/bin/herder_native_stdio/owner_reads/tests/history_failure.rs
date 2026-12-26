@@ -5,6 +5,7 @@ fn mcp_limit_read_uses_the_authorized_native_session() {
     let mut f = Fixture::new();
     f.policy.harness = "claude".into();
     f.create("alice", "owned", &f.policy.instance, "chan_01Room");
+    assert_eq!(native_reference("claude-web:chan_01Room", &f.policy, &f.policy.instance).as_deref(), Some("chan_01Room"));
     let call = catalog::dispatch("session_status", json!({"session_ref":"claude-web:chan_01Room","include_limit":true})).unwrap();
     assert_eq!(call.access, catalog::Access::Read);
     let data = payload(f.invoke(call.request.into_owner_read(), |method, params| {
