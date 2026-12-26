@@ -78,3 +78,85 @@ pub(super) fn verify(record: &Record, denied: &[PathBuf]) -> Result<String, &'st
     }
     Ok(opened.generation)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{decide_owner_identity, decide_scope_allowed, decide_session_identity, decide_source_identity, decide_sqlite_identity};
+    use crate::domain::address::{InstanceRef, NodeRef};
+    use std::path::Path;
+
+    fn instance(node: &str, instance_id: &str) -> InstanceRef {
+        InstanceRef {
+            node: NodeRef(node.to_owned()),
+            instance_id: instance_id.to_owned(),
+        }
+    }
+
+    #[test]
+    fn owner_identity_accepts_a_match_and_refuses_any_mismatched_field() {
+        let expected = instance("n1", "i1");
+        assert_eq!(
+            decide_owner_identity("p", "codex", &instance("n1", "i1"), "p", "codex", &expected),
+            Ok(())
+        );
+        assert_eq!(
+            decide_owner_identity("p2", "codex", &instance("n1", "i1"), "p", "codex", &expected),
+            Err("RAG owner identity mismatch")
+        );
+        assert_eq!(
+            decide_owner_identity("p", "claude", &instance("n1", "i1"), "p", "codex", &expected),
+            Err("RAG owner identity mismatch")
+        );
+        assert_eq!(
+            decide_owner_identity("p", "codex", &instance("n2", "i1"), "p", "codex", &expected),
+            Err("RAG owner identity mismatch")
+        );
+        assert_eq!(
+            decide_owner_identity("p", "codex", &instance("n1", "i2"), "p", "codex", &expected),
+            Err("RAG owner identity mismatch")
+        );
+    }
+
+    #[test]
+    fn session_identity_requires_ownership_and_resolved_address() {
+        assert_eq!(decide_session_identity(true, true), Ok(()));
+        assert_eq!(
+            decide_session_identity(false, true),
+            Err("RAG session identity mismatch")
+        );
+        assert_eq!(
+            decide_session_identity(true, false),
+            Err("RAG session identity mismatch")
+        );
+    }
+
+    #[test]
+    fn scope_denial_refuses_only_a_denied_project() {
+        assert_eq!(decide_scope_allowed(false), Ok(()));
+        assert_eq!(decide_scope_allowed(true), Err("RAG scope denied"));
+    }
+
+    #[test]
+    fn source_identity_accepts_exact_observation_and_refuses_drift() {
+        assert_eq!(
+            decide_source_identity(Path::new("/h/f"), Path::new("/p"), Path::new("/h/f"), Path::new("/p")),
+            Ok(())
+        );
+        assert_eq!(
+            decide_source_identity(Path::new("/h/g"), Path::new("/p"), Path::new("/h/f"), Path::new("/p")),
+            Err("RAG source identity mismatch")
+        );
+        assert_eq!(
+            decide_source_identity(Path::new("/h/f"), Path::new("/q"), Path::new("/h/f"), Path::new("/p")),
+            Err("RAG source identity mismatch")
+        );
+        assert_eq!(
+            decide_sqlite_identity(Path::new("/h/db.sqlite"), Path::new("/h/db.sqlite")),
+            Ok(())
+        );
+        assert_eq!(
+            decide_sqlite_identity(Path::new("/h/other.sqlite"), Path::new("/h/db.sqlite")),
+            Err("RAG source identity mismatch")
+        );
+    }
+}

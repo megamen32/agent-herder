@@ -225,6 +225,19 @@ impl VectorIndex {
 mod tests {
     use super::*;
     #[test]
+    fn source_count_filter_scopes_counts_to_the_owning_source() {
+        let filter = source_count_filter("codex", "same", "owner-a/sessions_v1", None);
+        let must = filter["filter"]["must"].as_array().unwrap();
+        assert!(must.contains(&json!({"key":"source_scope","match":{"value":"owner-a/sessions_v1"}})));
+        assert!(!serde_json::to_string(&filter).unwrap().contains("source_fingerprint"));
+        // Two authorized sources sharing a native session id never share a count filter.
+        let other = source_count_filter("codex", "same", "owner-b/sessions_v1", None);
+        assert_ne!(filter, other);
+        let scoped = source_count_filter("codex", "same", "owner-a/sessions_v1", Some("fp1"));
+        let must = scoped["filter"]["must"].as_array().unwrap();
+        assert!(must.contains(&json!({"key":"source_fingerprint","match":{"value":"fp1"}})));
+    }
+    #[test]
     fn source_address_and_fingerprint_separate_equal_native_ids_and_changed_contents() {
         let doc = Document {
             harness: "fixture",
