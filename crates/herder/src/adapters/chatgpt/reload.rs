@@ -75,7 +75,7 @@ const reloadPageClear = (doc, streams) => {
     return reloadStreamsClear(streams) && observeEmptyReloadDraft(doc) &&
       ![...doc.querySelectorAll('button')].some(button =>
         (button.getAttribute('data-testid') === 'stop-button' ||
-          /^(Stop generating|Stop response|Остановить)/i.test(button.getAttribute('aria-label') || '')) &&
+          /^(Stop$|Stop generating|Stop response|Остановить)/i.test(button.getAttribute('aria-label') || '')) &&
         !hiddenReloadStop(doc, button));
   } catch {
     return false;

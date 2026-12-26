@@ -31,6 +31,16 @@ pub(super) fn keep_stream_ids(rows: &mut [NormalizedMessage], turns: &mut [Confi
     }
 }
 
+/// Pure: while the page shows its Stop button, the last answer has not ended, whatever its row says. One turn may hold
+/// several final messages, each with an end of its own (live 26.12: the autopilot took the first of them for the result
+/// and wrote into a chat that worked on for half an hour). No button proves nothing: a hidden tab does not draw it.
+pub(super) fn still_writing(rows: &mut [NormalizedMessage], page_busy: bool) {
+    if let Some(last) = rows.last_mut().filter(|last| page_busy && last.role == super::Role::Assistant) {
+        last.end_turn = None;
+        last.completion_status = Some("in_progress".into());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{Role, answer_events::{Answer, overlay_turns}, autopilot_turn::{Status, Turn, classify_turn}};
@@ -86,6 +96,23 @@ mod tests {
             overlay_turns(&mut rows, &turns);
             let (now, limit) = (Duration::from_secs(1), Duration::from_secs(1800));
             assert!(matches!(classify_turn(&rows, Status::Ended, Some("u2"), now, now, limit), Turn::Completed { assistant_id, .. } if assistant_id == "a2"), "{merged}");
+        }
+    }
+
+    /// Live 26.12, chat 6b2f052c: the first of several final messages of one turn, read while the page still showed Stop.
+    #[test]
+    fn table_an_answer_has_not_ended_while_the_page_shows_stop() {
+        let (user, final_part) = (row("u1", Role::User, false), row("a1", Role::Assistant, true));
+        for (name, rows, busy, ended) in [
+            ("the page works on", vec![user.clone(), final_part.clone()], true, false),
+            ("no button: the row stands", vec![user.clone(), final_part.clone()], false, true),
+            ("the prompt of a new turn is left alone", vec![final_part, user], true, false),
+        ] {
+            let mut read = rows.clone();
+            still_writing(&mut read, busy);
+            let last = read.last().unwrap();
+            assert_eq!(last.end_turn == Some(true) && last.completion_status.as_deref() == Some("finished_successfully"), ended, "{name}");
+            if rows.last().is_some_and(|last| last.role == Role::User) { assert_eq!(read, rows, "{name}"); }
         }
     }
 }

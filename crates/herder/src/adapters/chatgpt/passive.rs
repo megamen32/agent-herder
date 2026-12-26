@@ -410,6 +410,7 @@ impl ChatGptReader {
             super::merged_answer::keep_stream_ids(&mut messages, &mut turns, &value["merged"], &mut contiguous_tail_start);
             super::answer_events::overlay_turns(&mut messages, &turns);
             missing = super::old_copy::missing_turn(&messages, &page);
+            super::merged_answer::still_writing(&mut messages, value["page_busy"] == true);
         }
         let live = mounted::turn(&value["watchdog_nodes"]);
         if cache_only && live.is_none() {
