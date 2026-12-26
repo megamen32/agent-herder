@@ -242,8 +242,11 @@ impl WorkflowApplication {
                             return;
                         }
                         event["outcome"] = json!("started");
+                        cancel_pause::count_try(event, unix_ms());
                     } else {
-                        events.push(json!({"kind":"cancel", "key":key, "session_ref":session, "outcome":"started"}));
+                        let mut event = json!({"kind":"cancel", "key":key, "session_ref":session, "outcome":"started"});
+                        cancel_pause::count_try(&mut event, unix_ms());
+                        events.push(event);
                     }
                     started = true;
                 });
