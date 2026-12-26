@@ -7,7 +7,7 @@ import {QuotaRecoveryControls} from "./quota-recovery-controls.js";
 import {dotDisplayActivity, dotDisplayLabel} from "./fleet/RemoteSessionView.js";
 import {emptyInspectorText} from "./session-error-text.js";
 import {modelSourceLabel} from "./model-chip.js";
-import {AUTOPILOT_HARNESS_LABELS, AUTOCONTINUE_HARNESSES, type AutopilotHarness} from "./harness-automation-settings.js";
+import {AUTOPILOT_HARNESS_LABELS, AUTOCONTINUE_HARNESSES, runAutomationWrite, type AutopilotHarness} from "./harness-automation-settings.js";
 import type {DetailAttributes} from "./session-detail-identity.js";
 import type {MeshAddress} from "../mesh/protocol.js";
 import {SessionInspectBlock, type SessionInspectFacts} from "./session-work-target.js";
@@ -91,6 +91,81 @@ export type HerderSession = SessionListSession & {
 };
 export type WebAutopilotSession = { harness: string; sessionId: string; enabled: boolean; source: "session" | "policy" | "plugin-default" | "default"; cwd?: string; updatedAt?: string };
 export type WebSessionAutostart = { harness: string; sessionId: string; enabled: boolean; source: "session" | "harness" | "global" | "default"; cwd?: string; updatedAt?: string };
+type AutomationScope = Pick<HerderSession, "harness" | "id" | "hostId" | "cwd">;
+type SessionAutomationValue = WebAutopilotSession | WebSessionAutostart;
+type SessionAutomationObservation<T> = {scope?: AutomationScope; value?: T; error?: string};
+type SessionAutomationPatch<T> = Partial<Pick<SessionAutomationObservation<T>, "value" | "error">>;
+type AutomationApi = <T>(path: string, init?: RequestInit) => Promise<T>;
+
+export function sessionAutomationView<T extends SessionAutomationValue>(scope: AutomationScope | undefined, observation: SessionAutomationObservation<T>): SessionAutomationPatch<T> {
+  if (!scope || observation.scope !== scope) return {};
+  const value = observation.value;
+  return {value: value?.harness === scope.harness && value.sessionId === scope.id ? value : undefined, error: observation.error};
+}
+export function sessionAutomationTransition<T>(current: SessionAutomationObservation<T>, scope: AutomationScope, patch: SessionAutomationPatch<T>): SessionAutomationObservation<T> {
+  return current.scope === scope ? {...current, ...patch} : current;
+}
+
+function useScopedAutomation<T extends SessionAutomationValue>(api: AutomationApi, scope: AutomationScope | undefined, resource: "autopilot" | "session-autostart", supported: boolean) {
+  const [observation, setObservation] = React.useState<SessionAutomationObservation<T>>({});
+  const [saving, setSaving] = React.useState(false);
+  const gate = React.useRef(false);
+  const current = sessionAutomationView(scope, observation);
+  const path = scope ? `/api/${resource}/sessions/${encodeURIComponent(scope.harness)}/${encodeURIComponent(scope.id)}` : "";
+  const query = scope ? `${path}?cwd=${encodeURIComponent(scope.cwd)}` : "";
+  const apply = (patch: SessionAutomationPatch<T>) => {
+    if (scope) setObservation(previous => sessionAutomationTransition(previous, scope, patch));
+  };
+  React.useEffect(() => {
+    setObservation({scope});
+    if (!scope || !supported) return;
+    let cancelled = false;
+    void api<T>(query).then(value => {
+      if (!cancelled) apply({value, error: undefined});
+    }).catch(error => {
+      if (!cancelled) apply({value: undefined, error: (error as Error).message});
+    });
+    return () => { cancelled = true; };
+  }, [scope, supported]);
+  const refresh = async () => {
+    if (scope) apply({value: await api<T>(query)});
+  };
+  const write = async (inherit: boolean) => {
+    if (!scope || (!inherit && !current.value)) return;
+    await runAutomationWrite(gate, async () => {
+      setSaving(true);
+      apply({error: undefined});
+      try {
+        const value = inherit
+          ? await api<T>(query, {method: "DELETE"})
+          : await api<T>(path, {method: "PUT", body: JSON.stringify({enabled: !current.value!.enabled, cwd: scope.cwd})});
+        apply({value});
+      } catch (error) {
+        apply({error: (error as Error).message});
+      } finally {
+        setSaving(false);
+      }
+    });
+  };
+  return {...current, saving, refresh, toggle: () => write(false), inherit: () => write(true)};
+}
+
+/** Session policy reads and writes keep the selection that originated them, including after global saves. */
+export function useSessionAutomation(api: AutomationApi, session: HerderSession | undefined) {
+  // A new visit gets a new token even when it returns to the same native id.
+  const scope = React.useMemo<AutomationScope | undefined>(() => session ? {
+    harness: session.harness, id: session.id, hostId: session.hostId, cwd: session.cwd,
+  } : undefined, [session?.harness, session?.id, session?.hostId, session?.cwd]);
+  const autopilot = useScopedAutomation<WebAutopilotSession>(api, scope, "autopilot", Boolean(scope && scope.harness in AUTOPILOT_HARNESS_LABELS));
+  const autostart = useScopedAutomation<WebSessionAutostart>(api, scope, "session-autostart", Boolean(scope && AUTOCONTINUE_HARNESSES.has(scope.harness)));
+  return {
+    autopilotSession: autopilot.value, autopilotSessionSaving: autopilot.saving, autopilotSessionError: autopilot.error,
+    toggleAutopilotSession: autopilot.toggle, inheritAutopilotSession: autopilot.inherit, refreshAutopilotSession: autopilot.refresh,
+    sessionAutostart: autostart.value, sessionAutostartSaving: autostart.saving, sessionAutostartError: autostart.error,
+    toggleSessionAutostart: autostart.toggle, inheritSessionAutostart: autostart.inherit, refreshSessionAutostart: autostart.refresh,
+  };
+}
+
 const lastSegment = (value?: string) => {
   if (!value) return "";
   const parts = value.split("/").filter(Boolean);
