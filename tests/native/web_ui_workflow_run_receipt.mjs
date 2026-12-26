@@ -144,16 +144,16 @@ try {
     return route.fulfill({json:{sessions:[],total:0,applied:{},hosts:[],machines:[],jobs:[],items:[],choices:[],requests:[],projects:[],overview:[],adapters:[]}});
    });
    await page.goto(origin+'/?page=workflows');await page.getByRole('textbox',{name:'Код workflow на TypeScript'}).waitFor();await page.getByRole('button',{name:/Активные запуски/}).click();
-   const active=page.getByRole('region',{name:'Активные запуски',exact:true}),cancel=label=>active.getByRole('button',{name:`Отменить запуск ${label}`,exact:true});
+   const active=page.getByRole('region',{name:'Активные запуски',exact:true}),cancel=label=>active.getByRole('button',{name:`Остановить запуск ${label} (${label.toLowerCase()})`,exact:true});
    const buttons=await Promise.all(['cancel-A','cancel-B','cancel-C','cancel-E'].map(label=>cancel(label).count()));await page.getByRole('button',{name:/История запусков/}).click();
-   const terminal=await page.getByRole('region',{name:'История запусков',exact:true}).getByRole('button',{name:'Отменить запуск cancel-D',exact:true}).count();await page.getByRole('button',{name:/Активные запуски/}).click();
+   const terminal=await page.getByRole('region',{name:'История запусков',exact:true}).getByRole('button',{name:'Остановить запуск cancel-D (cancel-d)',exact:true}).count();await page.getByRole('button',{name:/Активные запуски/}).click();
    if(!buttons[0]){cancellations.push({mode,buttons,terminal});continue;}
    if(mode==='accepted-stale-read'){holdRead=true;await active.getByRole('button',{name:/cancel-A Manual/}).click();for(let i=0;i<50&&!oldReadStarted;i++)await new Promise(r=>setTimeout(r,20));assert.equal(oldReadStarted,true);}
    if(mode==='parallel'){
-    await page.evaluate(()=>{const button=n=>document.querySelector(`button[aria-label="Отменить запуск ${n}"]`);button('cancel-A').click();button('cancel-A').click();button('cancel-B').click();});
+    await page.evaluate(()=>{const button=n=>document.querySelector(`button[aria-label="Остановить запуск ${n} (${n.toLowerCase()})"]`);button('cancel-A').click();button('cancel-A').click();button('cancel-B').click();});
     for(let i=0;i<50&&releaseWrites.length<2;i++)await new Promise(r=>setTimeout(r,20));releaseWrites.forEach(fn=>fn());
    }else await cancel('cancel-A').click();
-   if(mode!=='decline'){await page.waitForFunction(()=>(!document.querySelector('button[aria-label="Отменить запуск cancel-A"]')||!document.querySelector('button[aria-label="Отменить запуск cancel-A"]').disabled||document.body.textContent.includes('Исход отмены неизвестен')));await page.waitForTimeout(100);}
+   if(mode!=='decline'){await page.waitForFunction(()=>(!document.querySelector('button[aria-label="Остановить запуск cancel-A (cancel-a)"]')||!document.querySelector('button[aria-label="Остановить запуск cancel-A (cancel-a)"]').disabled||document.body.textContent.includes('Исход отмены неизвестен')));await page.waitForTimeout(100);}
    if(releaseRead){releaseRead();await page.waitForTimeout(100);}
    if(['settled-same-ms','unknown-settled','unknown-older','refused-settled'].includes(mode)){
     settledRead=true;const before=readCount;await active.locator('.workflow-run-row').filter({hasText:'cancel-A'}).click();
