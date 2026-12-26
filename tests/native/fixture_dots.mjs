@@ -69,6 +69,10 @@ function installDot(initial, draft, mountMs, ackMs, tbo, room, twin, locale) {
   setTimeout(() => document.body.append(editor, slot, input, send), mountMs);
   // Somebody's unsent draft, and every change of the composer reported to the fixture.
   editor.textContent = draft;
+  // Under load the page loses its focus between herder's focus call and its typing: the first text typed back is lost
+  // though the typing itself succeeds (1 of 32 runs, 27.12).
+  let lose = draft;
+  editor.addEventListener("beforeinput", event => { if (lose && event.data === lose) { lose = ""; event.preventDefault(); } });
   // One after another: two reports on the way at once could arrive in the wrong order.
   let reported = Promise.resolve();
   const report = () => { reported = reported.then(() => fetch("/__fixture/dots/editor", { method: "POST", body: JSON.stringify({ text: editor.innerText, attachmentCount: slot.querySelectorAll('.group\\/composer-attachment').length }) })); };

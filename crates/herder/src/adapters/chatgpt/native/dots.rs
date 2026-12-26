@@ -380,10 +380,21 @@ impl ChatGptReader {
         let _ = self.dots_op("dotUploadRelease", room.args(json!({"ticket":ticket,"cleanup":cleanup})), None).await;
     }
 
-    /// Put a saved draft back into the Dot composer, only while it is empty (best effort).
+    /// Put a saved draft back into the Dot composer, only while it is empty, and see that it is there.
     async fn restore_dot_draft(&mut self, room: &Room, draft: &str) -> bool {
-        let Ok(state) = self.dots_op("dotComposer", room.args(json!({})), None).await else { return false };
-        dots::composer_plan(&state) == dots::ComposerPlan::Ready && self.type_dot(room, draft, "dot-draft").await.is_ok()
+        let (mut typed, mut looks) = (0, 0);
+        loop {
+            let Ok(state) = self.dots_op("dotComposer", room.args(json!({})), None).await else { return false };
+            match dots::draft_step(&dots::composer_plan(&state), typed, looks) {
+                dots::DraftStep::Done(back) => return back,
+                dots::DraftStep::Look => { looks += 1; sleep(COMPOSER_POLL).await; }
+                dots::DraftStep::Type => {
+                    // A refused typing counts too: the next look tells whether to try again.
+                    let _ = self.type_dot(room, draft, "dot-draft").await;
+                    (typed, looks) = (typed + 1, 0);
+                }
+            }
+        }
     }
 }
 
