@@ -585,3 +585,40 @@ fn artifact_helper_suspends_through_run_step() {
 
 #[path = "resume_frontier_same_value.rs"]
 mod resume_frontier_same_value;
+
+#[test]
+fn slash_in_step_name_survives_source_change_and_matches_rerun_filter() {
+    let source = r#"async function main() {
+            return step("build/test", async s => s.ask("build"));
+        }"#;
+    let changed_source = r#"async function main() {
+            const changed = true;
+            return step("build/test", async s => s.ask(changed ? "build v2" : "build"));
+        }"#;
+    let StepResult::Suspended(call) = run_step(source, &Journal::new(), &Value::Null) else {
+        panic!("step must dispatch its effect")
+    };
+    assert!(call[0].key.starts_with("step:build%2Ftest#1@-/"), "{}", call[0].key);
+    let mut journal = Journal::new();
+    add(&mut journal, &call[0].key, json!("built"));
+    let StepResult::Suspended(done) = run_step(source, &journal, &Value::Null) else {
+        panic!("step completion must be journaled")
+    };
+    assert_eq!(done[0].key, "step:build%2Ftest#1@-");
+    add(&mut journal, &done[0].key, json!("built"));
+    assert!(matches!(run_step(source, &journal, &Value::Null), StepResult::Completed(_)));
+
+    let after_source_change = resume_journal(&journal, true, &[]);
+    assert!(after_source_change.contains_key("step:build%2Ftest#1@-"));
+    assert!(matches!(
+        run_step(changed_source, &after_source_change, &Value::Null),
+        StepResult::Completed(_)
+    ));
+
+    let rerun = resume_journal(&journal, false, &["build/test".into()]);
+    assert!(!rerun.contains_key("step:build%2Ftest#1@-"));
+    let StepResult::Suspended(reissued) = run_step(source, &rerun, &Value::Null) else {
+        panic!("rerun by the original step name must dispatch again")
+    };
+    assert!(reissued[0].key.starts_with("step:build%2Ftest#1@-/"), "{}", reissued[0].key);
+}
