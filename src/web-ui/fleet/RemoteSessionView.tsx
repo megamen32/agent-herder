@@ -6,7 +6,30 @@ import type {MeshAddress} from '../../mesh/protocol.js';
 import type {FleetHost} from '../../mesh/fleet-contract.js';
 import type {CodexHistoryItem,SessionMessageView} from '../../types/index.js';
 import {codexHistoryEvent,codexHistoryImage,type CodexHistoryEvent} from '../codex-history.js';
-import type {NativeTranscriptEvent} from '../../integrator-transcript.js';
+export type NativeTranscriptAuthor = Readonly<{
+  /** Present only when the source supplies an actual author/tool identity. */
+  id?: string;
+  kind: "human" | "assistant" | "tool" | "system" | "unknown";
+  /** Keep native role labels separate from verified person identity. */
+  sourceRole?: string;
+}>;
+
+export type NativeTranscriptEvent = Readonly<{
+  /** Zero-based position in the native session's complete event stream. */
+  sequence: number;
+  /** Stable event identity within the exact native snapshot. */
+  eventId: string;
+  /** Original native ID when the export provides one. */
+  nativeEventId?: string;
+  kind: "message" | "tool_call" | "tool_result";
+  author: NativeTranscriptAuthor;
+  turnId?: string;
+  timestamp?: string;
+  text?: string;
+  toolName?: string;
+  toolCallId?: string;
+  payload?: unknown;
+}>;
 import {createFleetClient} from './client.js';
 import {ComposerSendControl,QueueProcessingControl,VoiceComposerControl,isComposerSubmitShortcut,type QueueProcessingRead,type QueueProcessingResumeResult,type QueueProcessingState,type QueueProcessingTarget} from '../composer-controls.js';
 import type {SessionViewCache} from './view-cache.js';

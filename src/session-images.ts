@@ -5,7 +5,7 @@ import { homedir } from "node:os";
 import lockfile from "proper-lockfile";
 import type { MessageImage } from "./types/index.js";
 
-export interface UploadedImage { id: string; fileName: string; mimeType: string; bytes: number; url: string; kind?: "image" | "file" }
+import type { UploadedImage } from "./web-ui/composer-queue.js"; export type { UploadedImage } from "./web-ui/composer-queue.js";
 interface StoredImage extends UploadedImage { harness: string; sessionId: string; path: string }
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 const MAX_FILE_BYTES = 16 * 1024 * 1024;

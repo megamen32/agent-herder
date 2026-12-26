@@ -3,7 +3,9 @@ import type {FleetHost,FleetSession,FleetHarness,FleetCreateReceipt} from '../..
 import {createFleetClient,FleetClientError,type FleetClient} from './client.js';
 import './fleet.css';
 import {FleetBrowserIntent,type FleetIntent} from './intent.js';
-import type {MeshAddress} from '../../mesh/protocol.js';
+import type {MeshAddress,MeshSession} from '../../mesh/protocol.js';
+export interface InventorySession extends MeshSession {parentAddress?:MeshAddress}
+export interface SessionInventoryPage {hostId:string;sessions:InventorySession[];nextCursor:string|null;observedAt:string|null;warming:boolean;partial:boolean;total:number;/** True when this page was served from the durable cache while one fresh read runs in the background. */stale?:boolean}
 import {fleetSessionLink} from './session-link.js';
 import {machineName,machineStatus,machineReason} from './machine-labels.js';
 import {fleetSessionStatus} from './session-labels.js';

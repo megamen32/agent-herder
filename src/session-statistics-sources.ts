@@ -7,9 +7,9 @@ import {dirname,extname,join,normalize,relative,resolve,sep} from 'node:path';
 
 export type ActivityEvent={at:number;kind:'tool'|'patch';paths?:string[]};
 export type ActivitySession={id:string;harness:'codex'|'opencode'|'zcode';firstAt?:number;lastAt?:number;tokens?:number;model?:string;events:ActivityEvent[]};
-export type ActivitySource={harness:'codex'|'opencode'|'zcode';state:'ready'|'unavailable'|'partial'|'pending';reason?:string;sessions:number;files?:number;revision?:string};
+import type { ActivitySource, ActivityProgress } from "./web-ui/quota-panel.js";
 export type ActivitySources={sessions:ActivitySession[];sources:ActivitySource[]};
-export type ActivityProgress={processed:number;total:number;harness:'codex'|'opencode'|'zcode'};
+export type { ActivitySource, ActivityProgress } from "./web-ui/quota-panel.js";
 type Stamp={dev:number;ino:number;size:number;mtimeMs:number;ctimeMs:number};
 type CachedFile={stamp:string;session:ActivitySession};
 type NativeSessionEntry={envelope:string;session:ActivitySession};
