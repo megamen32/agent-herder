@@ -110,6 +110,9 @@ pub fn topic_link(base: &str, topic: &str, key: &str) -> String {
     format!("{}/mailbox/t/{topic}~{key}", base.trim_end_matches('/'))
 }
 
+/// Told to the writer of a letter that does not wake a chat gone cold.
+const MAY_WAIT: &str = "a chat quiet for long gets this with its next letter, or in a few hours; if you need an answer now, tag it question";
+
 /// How to use the mailbox, for tool results and link pages alike.
 pub fn guide(topic: &str, link: Option<&str>, file: &str) -> String {
     let mut text = format!(
@@ -128,7 +131,7 @@ pub fn guide(topic: &str, link: Option<&str>, file: &str) -> String {
         ));
     }
     text.push_str(&format!(
-        ".\n- Tag every letter: {TAGS}. Reports and logs are folded into one line for readers they do not name"
+        ".\n- Tag every letter: {TAGS}. Reports and logs are folded into one line for readers they do not name. Plans, reports and logs do not wake a chat that has been quiet for long: they come with its next letter, or in a few hours"
     ));
     text.push_str(
         ".\n- Short reading: `mine:true` shows only important letters and those for you, and counts the rest",
@@ -254,6 +257,9 @@ pub fn post_outcome(
             let sleepers = asleep(channel, &post);
             if !sleepers.is_empty() {
                 sent["asleep"] = json!(sleepers);
+            }
+            if post.tag.is_some_and(Tag::can_wait) && sent["wakes"].as_array().is_some_and(|ids| !ids.is_empty()) {
+                sent["mayWait"] = json!(MAY_WAIT);
             }
             Outcome {
                 line: Some(line),

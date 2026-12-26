@@ -131,6 +131,89 @@ fn workflow_artifact_rejects_forged_result_and_outside_spill_paths() {
     );
 }
 
+#[tokio::test]
+async fn workflow_snapshot_keeps_status_artifacts_metadata_authoritative() {
+    for with_metadata in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        let job = application
+            .jobs
+            .start("workflow", "artifact-metadata-test", None)
+            .unwrap();
+        application
+            .jobs
+            .update(&job.id, |job| job.state = JobState::Running)
+            .unwrap();
+
+        let canonical = if with_metadata {
+            Some(
+                application
+                    .store_artifact(
+                        &job.id,
+                        &PendingCall {
+                            key: "0:artifact".into(),
+                            kind: "artifact".into(),
+                            args: json!({"id":"summary","content":"canonical fixture",
+                                "options":{"title":"Canonical","kind":"markdown","primary":true}}),
+                            issued_rev: 0,
+                        },
+                    )
+                    .unwrap(),
+            )
+        } else {
+            None
+        };
+        // Workflow output can have an ordinary field named artifacts. It
+        // does not become an engine-created artifact by being snapshotted.
+        application
+            .jobs
+            .update(&job.id, |job| {
+                job.result = Some(json!({"artifacts":{
+                    "summary":{"id":"summary","title":"Result title","bytes":12,"primary":false},
+                    "extra":{"id":"extra","title":"Result only","bytes":2,"primary":false}
+                }}));
+            })
+            .unwrap();
+
+        let (result, metadata) = application.snapshot(
+            &job.id, "", &Journal::new(), &[], &Value::Null, Some((&[], None)), None,
+        );
+        // Persist only the synthetic snapshots, without advancing any workflow.
+        application
+            .jobs
+            .update(&job.id, |job| {
+                job.result = Some(result.clone());
+                job.metadata = Some(metadata.clone());
+            })
+            .unwrap();
+        let status = application
+            .call(
+                &principal(),
+                catalog::Request::Workflow(catalog::Workflow::Status {
+                    instance_ref: None,
+                    run_id: job.id.clone(),
+                }),
+            )
+            .await
+            .unwrap()
+            .structured_content
+            .unwrap();
+        let expected = canonical.as_ref().map_or_else(
+            || json!([]),
+            |artifact| json!([{"id":artifact["id"],"title":artifact["title"],
+                "bytes":artifact["bytes"],"primary":artifact["primary"]}]),
+        );
+        assert_eq!(status["run"]["artifacts"], expected);
+        assert!(application.artifact_content(&job.id, "extra").is_err());
+        if with_metadata {
+            let artifact = application.artifact_content(&job.id, "summary").unwrap();
+            assert_eq!(artifact["artifact"]["content"], "canonical fixture");
+        } else {
+            assert!(application.artifact_content(&job.id, "summary").is_err());
+        }
+    }
+}
+
 #[test]
 fn replays_three_sequential_calls_and_parallel_calls() {
     let source = r#"async function main() {

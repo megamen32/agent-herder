@@ -483,3 +483,35 @@ async fn http_cross_origin_redirect_never_forwards_secrets() {
         assert!(!destination_task.await.unwrap(), "{credential} was forwarded");
     }
 }
+
+#[tokio::test]
+async fn an_mcp_step_names_the_reason_the_relay_link_is_off() {
+    let directory = tempfile::tempdir().unwrap();
+    let application = Arc::new(
+        WorkflowApplication::open(&directory.path().join("owner.db"))
+            .unwrap()
+            .with_host(WorkflowHost {
+                identity: principal(),
+                create: Arc::new(FakeChild(Arc::default())),
+                create_resolver: None,
+                deliver: Arc::new(FakeChild(Arc::default())),
+                mcp: RelayLink::off(RelayOffReason::FingerprintMismatch),
+                callback: None,
+                reader: Arc::new(NoCompletion),
+                instance_ref: "test-instance".into(),
+                cwd: directory.path().to_string_lossy().into_owned(),
+                reads: OnceLock::new(),
+            }),
+    );
+    let source = "async function main() { return await mcp('target','tool',{}); }";
+    let (run, compiled) = immediate_fixture(&application, "relay-off", source);
+    application
+        .advance(run.id.clone(), compiled, Journal::new())
+        .await;
+    let finished = application.jobs.get(&run.id).unwrap().unwrap();
+    assert_eq!(finished.state, JobState::Failed);
+    assert_eq!(
+        finished.error.as_deref(),
+        Some("gptadmin relay is unavailable: the credential fingerprint does not match the pin")
+    );
+}

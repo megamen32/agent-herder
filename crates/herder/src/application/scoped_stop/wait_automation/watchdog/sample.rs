@@ -1,6 +1,13 @@
 use super::{Digest, Sha256, State, hex};
 use serde_json::Value;
 
+/// One admitted read attempt at the existing native observation boundary.
+pub(super) fn observe(control: &dyn crate::application::scoped_stop::mcp_stop::BrowserInputInterrupt,
+    address: &crate::domain::address::SessionAddress) -> Option<Value> {
+    crate::application::read_census::record_internal(crate::application::read_census::InternalOrigin::WatchdogObserve);
+    control.watchdog_observe(address)
+}
+
 // Keep the sample for diagnosis, never use it as proof for an interrupt.
 pub(super) fn unbound(s: &mut State, v: Option<&Value>, now: u64) -> bool {
     let Some(v) = v.filter(|v| v["status"] == "running" && s.pending.is_none()) else {

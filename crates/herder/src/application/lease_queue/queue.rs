@@ -69,11 +69,21 @@ impl Entry {
             .unwrap_or(self.enqueued_at)
             .saturating_add(self.lasts())
     }
+    /// Wait to the reservation (the offer for a patient waiter), not proof
+    /// the caller resumed. Old holders without a grant time and inconsistent
+    /// timestamps cannot establish a duration.
+    fn queue_wait_seconds(&self, position: usize, now: u64) -> Option<u64> {
+        match (position, self.granted_at) {
+            (0, Some(granted)) if granted <= now => granted.checked_sub(self.enqueued_at),
+            (position, None) if position > 0 => now.checked_sub(self.enqueued_at),
+            _ => None,
+        }
+    }
     pub(super) fn view(&self, position: usize, now: u64) -> Value {
         json!({"session_id": self.session_id, "queue_id": self.queue_id, "position": position,
             "ahead": position, "ttl": self.ttl, "expires_at": self.expiry(), "heartbeat_at": self.heartbeat_at, "offered": self.offered,
             "notification_pending": self.retry_at.is_some(), "notification_attempts":self.attempts, "age_seconds": now.saturating_sub(self.granted_at.unwrap_or(self.enqueued_at)),
-            "holder_info": self.info})
+            "queue_wait_seconds": self.queue_wait_seconds(position, now), "holder_info": self.info})
     }
 }
 

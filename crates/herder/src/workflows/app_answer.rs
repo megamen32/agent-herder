@@ -144,6 +144,8 @@ impl WorkflowApplication {
                             json!(delivery_requires_receipt(&receipt));
                         result["dispatch"][&call.key]["delivery_key"] =
                             json!(format!("{id}:{}:schema:{next_attempt}", call.key));
+                        // The new delivery replaces a probe whose receipt never came.
+                        result["dispatch"][&call.key]["idle_delivery_key"] = Value::Null;
                         result["dispatch"][&call.key]["last_message_id"] =
                             json!(completion.message_id);
                         job.result = Some(result);
@@ -196,7 +198,7 @@ impl WorkflowApplication {
                 issued_rev: 0,
             },
         );
-        self.spawn_advance_from_poll(
+        let settled = self.spawn_advance_from_poll(
             id.to_owned(),
             source.to_owned(),
             completed,
@@ -204,6 +206,9 @@ impl WorkflowApplication {
             dispatch.clone(),
             Some(completion.message_id.clone()),
         );
+        if settled {
+            archive_child(id, call, dispatch, &host);
+        }
     }
 
     /// Park a child question: record it durably, route it to the leader (or
@@ -299,4 +304,23 @@ impl WorkflowApplication {
             self.poll_leader(id, call, dispatch);
         }
     }
+}
+
+/// Best effort beside the run: the answer is saved already, and a session that
+/// could not be archived only spends as before.
+fn archive_child(id: &str, call: &PendingCall, dispatch: &Value, host: &Arc<WorkflowHost>) {
+    let port = if dispatch["remote"] == true { FLEET.get() } else { host.reads.get() };
+    let (Some(port), identity) = (port.cloned(), host.identity.clone()) else { return };
+    // An ask to another instance need not name its harness.
+    let harness = dispatch["child_instance"].as_str().and_then(|instance| port.instance_harness(instance));
+    let named = harness.as_deref().or(dispatch["harness"].as_str());
+    let ask = format!("{id}:{}", call.key);
+    let caps = manifest::caps(named.unwrap_or_default());
+    let Some(request) = ask_target::archive_answered(dispatch, caps, &ask) else { return };
+    tokio::spawn(async move {
+        let archived = port.call(&identity, request).await.is_some_and(|result| result.is_error != Some(true));
+        if !archived {
+            crate::application::log_queue::line(format!("[workflow {ask}] finished child was not archived"));
+        }
+    });
 }

@@ -414,6 +414,24 @@ test('our own text matches after typing even with the suggestion still shown', (
   const editor = editorOf([node('P', {}, [text('первая'), suggestion()]), node('P', {}, [text('вторая')])]);
   assert.equal(composer.draft(editor), 'первая\nвторая');
 });
+// The icon the site draws in front of every link is a widget too: a pasted prompt of several lines with a link read back
+// without its line breaks and was refused (live 26.12, maha).
+test('a text with a link and its icon keeps its line breaks', () => {
+  const literal = (...parts) => node('SPAN', {'data-prompt-literal-paste': ''}, parts);
+  const url = 'https://a.example/b_c';
+  const icon = node('SPAN', {class: 'x ProseMirror-widget', 'aria-hidden': 'true', contenteditable: 'false'}, [node('SPAN', {})]);
+  const link = node('SPAN', {'data-rich-text-generated-autolink': '', 'text-link-href': url}, [node('SPAN', {}, [literal(icon, text(url))])]);
+  const br = () => node('BR', {}), last = () => node('BR', {class: 'ProseMirror-trailingBreak'});
+  for (const [children, expected] of [
+    [[literal(text('раз'), br(), br(), text('два'), br()), link, literal(br(), text('три'))], `раз\n\nдва\n${url}\nтри`],
+    [[literal(text('см. ')), link, literal(br()), last()], `см. ${url}\n`],
+    [[link], url],
+  ]) {
+    const editor = editorOf([node('P', {}, children)]);
+    editor.querySelector = selector => selector.includes('.ProseMirror-widget') ? icon : null;
+    assert.equal(composer.draft(editor), expected);
+  }
+});
 test('a foreign draft is never confused with the suggestion and a plain value editor is unchanged', () => {
   assert.equal(composer.isEmpty({value: ''}), true);
   assert.equal(composer.isEmpty({value: 'чужой'}), false);

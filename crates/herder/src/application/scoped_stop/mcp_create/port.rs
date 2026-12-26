@@ -509,7 +509,7 @@ where
                 } = &outcome
                 {
                     let opted_out = on_complete == Some(catalog::OnComplete::None);
-                    let stored = (*recovered && !opted_out)
+                    let stored = (*recovered && !opted_out && sender.is_none())
                         .then(|| authority.read_attribution(&identity, &principal_id, &session.0).ok())
                         .flatten()
                         .flatten();

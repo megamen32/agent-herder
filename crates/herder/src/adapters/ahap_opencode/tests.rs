@@ -219,6 +219,8 @@ for line in sys.stdin:
  if m=='initialize' and (automatic or os.environ['MODE']=='owner-v2'):v['capabilities'].update({'nativeProtocol':'v2','deliveryModes':['queue','start'],'nativeAutomaticContinuation':'synthetic-queue-v1'})
  if m=='initialize' and harness in ('chatgpt','zai'):v['capabilities']['nativeProtocol']='direct-cdp'
  if m=='initialize' and os.environ['MODE']=='upload-marker':v['capabilities'].update({'nativeProtocol':'direct-cdp','browserFeatures':{'attachments':True}})
+ if m=='initialize' and os.environ['MODE']=='model-warning':v['capabilities']['foreignDraftWarnings']=True
+ if m=='sendMessage' and os.environ['MODE']=='model-warning':v.update({'harness':harness,'inputId':'key','sessionId':session,'warning':{'code':'chatgpt_foreign_draft_restore_failed','text':'draft'}})
  if m=='initialize' and cold:v['capabilities']['methods'].append('getQueuedContinuationState');v['capabilities']['nativeAutomaticContinuation']='cold-queue-subscription-v1'
  print(json.dumps({'jsonrpc':'2.0','id':r['id'],'result':v}),flush=True)
 "##).unwrap();
@@ -446,4 +448,48 @@ fn admitted_failed_turn_retains_receipt_and_reason_without_repeating() {
             assert_eq!(trace.lines().filter(|m| *m=="sendMessage").count(), 1);
         }
     }
+}
+
+#[test]
+fn requested_model_without_switch_is_reported_after_successful_send() {
+    use crate::domain::turn_settings::TurnSettings;
+    let (fixture, adapter) =
+        setup_with_policy("success", "zai", SendMode::Queue, "sesABC").unwrap();
+    let settings = TurnSettings {
+        model: Some("requested-model".into()),
+        ..TurnSettings::default()
+    };
+    let plan = DispatchPlan {
+        target: SessionAddress {
+            instance: adapter.instance.clone(),
+            native_session_id: "sesABC".into(),
+        },
+        mode: SendMode::Queue,
+        expected_turn: None,
+    };
+    let payload = SendPayload::from("hi").with_settings(Some(&settings));
+    let admission = adapter.submit_bounded_payload(plan, payload, &RequestKey("key".into())).unwrap();
+    let wire = fs::read_to_string(fixture.0.join("trace.wire")).unwrap();
+    assert_eq!(wire.lines().count(), 1);
+    let sent: serde_json::Value = serde_json::from_str(wire.trim()).unwrap();
+    assert!(sent["options"].get("model").is_none());
+    assert_eq!(admission.warning.expect("requested model was silently dropped")["code"], "model_not_applied");
+}
+
+#[test]
+fn requested_model_warning_preserves_adapter_warning() {
+    use crate::domain::turn_settings::TurnSettings;
+    let (_fixture, adapter) =
+        setup_with_policy("model-warning", "chatgpt", SendMode::Queue, "sesABC").unwrap();
+    let settings = TurnSettings { model: Some("requested-model".into()), ..TurnSettings::default() };
+    let plan = DispatchPlan {
+        target: SessionAddress { instance: adapter.instance.clone(), native_session_id: "sesABC".into() },
+        mode: SendMode::Queue,
+        expected_turn: None,
+    };
+    let admission = adapter.submit_bounded_payload(plan, SendPayload::from("hi").with_settings(Some(&settings)), &RequestKey("key".into())).unwrap();
+    let warning = admission.warning.unwrap();
+    assert_eq!(warning["code"], "model_not_applied");
+    assert_eq!(warning["previous_warning"]["code"], "chatgpt_foreign_draft_restore_failed");
+    assert_eq!(warning["previous_warning"]["text"], "draft");
 }

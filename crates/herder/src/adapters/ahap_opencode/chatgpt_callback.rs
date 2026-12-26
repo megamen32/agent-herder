@@ -15,13 +15,14 @@ pub(super) fn read(
     session: &str,
     user: &str,
 ) -> Result<Option<NativeTurn>, ReadError> {
-    let history = port.raw_call(
-        "getSessionMessages",
-        json!({
-            "id": session, "limit": 200, "includeIndexObservation": true
-        }),
-    )?;
+    let history = port.raw_call("getSessionMessages", history_request(session))?;
     Ok(completed(&history, session, user))
+}
+
+/// Pure: the read of herder's own round over the chats it waits for. It says so (`background`), so that the runner lets a
+/// read somebody asked for go in between.
+fn history_request(session: &str) -> Value {
+    json!({"id": session, "limit": 200, "includeIndexObservation": true, "background": true})
 }
 
 // Browser history is the active branch. Only explicit non-final commentary
@@ -82,6 +83,11 @@ fn completed(history: &Value, session: &str, user: &str) -> Option<NativeTurn> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_callback_round_names_itself_as_background() {
+        assert_eq!(history_request("chat"), json!({"id":"chat","limit":200,"includeIndexObservation":true,"background":true}));
+    }
 
     #[test]
     fn chatgpt_cloud_completion_uses_one_native_input_for_auto_and_manual_enrollment() {

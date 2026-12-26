@@ -1,10 +1,6 @@
 //! Pure decisions of the limit-handoff recipe (`workflows/limit-handoff.json`).
 //!
-//! Workflow guests cannot call native code, so the recipe carries the same rules in its
-//! `pureDecisions` helpers. This module is the reference for those rules: data in, decision out.
-//! Relay calls, clock reads and state writes stay in the recipe's edges. The e2e tests in
-//! `e2e_tests.rs` run the recipe against a fake relay and check it against these constants.
-#![allow(dead_code)] // The guest carries these rules; this module is their reference and test oracle.
+//! The workflow engine journals these decisions. Relay calls and clock reads stay in the guest.
 
 use serde_json::{Value, json};
 
@@ -56,7 +52,7 @@ pub const UNSETTLED_RELAY_CODES: [&str; 5] = [
 /// Relay error codes that mean "the outcome is unknown and retry is forbidden": a person must confirm.
 pub const MANUAL_RELAY_CODES: [&str; 1] = ["gptadmin_outcome_unknown"];
 
-/// Classifies a relay error text. Matches by containment, like the recipe's `includes`.
+/// Classifies a relay error by containment.
 pub fn classify_relay_error(text: &str) -> RelayErrorClass {
     if text.contains("human_stop_held") {
         RelayErrorClass::Held
@@ -89,7 +85,7 @@ pub fn escalation_error_reply(text: &str) -> EscalationReply {
 
 /// Deadline of the create phase, fixed at the first queued or unavailable reply.
 pub fn create_deadline(reset_at_ms: u64, current_ms: u64) -> u64 {
-    effective_reset(reset_at_ms, current_ms) + WINDOW_MS
+    effective_reset(reset_at_ms, current_ms).saturating_add(WINDOW_MS)
 }
 
 /// The relay's answer to `session_create`, already classified by the edge.
@@ -185,7 +181,7 @@ pub fn callback_step(acked: bool, current_ms: u64, reset_ms: u64, unreadable: u3
     if acked {
         return CallbackStep::Delivered;
     }
-    let left = (reset_ms + WINDOW_MS).saturating_sub(current_ms);
+    let left = reset_ms.saturating_add(WINDOW_MS).saturating_sub(current_ms);
     if left == 0 {
         CallbackStep::Escalate
     } else {

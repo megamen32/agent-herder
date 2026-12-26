@@ -131,6 +131,51 @@ impl ChatGptReader {
         })
     }
 
+    /// The caller's bounded display read: only a room history is paged; task
+    /// transcripts and ordinary conversations keep their existing read path.
+    pub(crate) async fn read_conversation_limited(&mut self, remote: &str, limit: usize) -> Result<Vec<NormalizedMessage>, ChatGptReadError> {
+        if !dots::is_session(remote) { return self.read_conversation(remote).await; }
+        Ok(self.dot_history_snapshot(remote, limit).await?.messages)
+    }
+
+    async fn dot_history_snapshot(&mut self, remote: &str, limit: usize) -> Result<ConversationSnapshot, ChatGptReadError> {
+        use dots::{history::RoomBinding, FirstHistory};
+        let tbo=dots::tbo_id(remote).ok_or(ChatGptReadError::InvalidResponse)?;
+        // Keep the existing cooldown/display fallback on the first read; a
+        // later refusal stops at the last verified suffix and never retries.
+        let file=match gate(self).await {
+            Ok(file)=>file,
+            Err(error)=>{
+                let rows=self.dots_op("dotRows",json!({"tbo":tbo}),None).await.map_err(|_| error)?;
+                return Ok(ConversationSnapshot { messages:dots::rendered(&rows["rows"]), omitted:Some(true), contiguous_tail_start:None });
+            }
+        };
+        let base=json!({"tbo":tbo,"history":true,"limit":20});
+        let first=self.dots_op("dotRead", base.clone(), file).await?;
+        let mut history=match dots::first_history(&tbo,&first["tbo"],&first["page"],limit).map_err(|_|ChatGptReadError::InvalidResponse)? {
+            FirstHistory::Page(history)=>history,
+            FirstHistory::Legacy(messages)=>return Ok(ConversationSnapshot { messages, omitted:Some(true), contiguous_tail_start:None }),
+        };
+        while let Some(before)=history.older_cursor().map(str::to_owned) {
+            let file=match gate(self).await {
+                Ok(file)=>file,
+                Err(_)=>{ let _=history.older_failed(&before); break; }
+            };
+            let mut args=base.clone(); args["before"]=json!(before);
+            let page=match self.dots_op("dotRead",args,file).await {
+                Ok(page)=>page,
+                Err(error @ (ChatGptReadError::AccountMismatch | ChatGptReadError::WrongOrigin))=>return Err(error),
+                Err(_)=>{ let _=history.older_failed(&before); break; }
+            };
+            let Some(observed)=RoomBinding::from_tbo(&tbo,&page["tbo"]) else {
+                let _=history.older_failed(&before); break;
+            };
+            if history.accept_older(&before,&observed,&page["page"]).is_err() { break; }
+        }
+        let result=history.finish().map_err(|_|ChatGptReadError::InvalidResponse)?;
+        Ok(ConversationSnapshot { messages:result.messages, omitted:Some(result.omitted), contiguous_tail_start:None })
+    }
+
     /// What the Dot page open in this tab says about its tasks: it opens the panel (and the task `topic`), looks at what the
     /// page loads for itself, and closes them again. `keep`: the opened task stays open for a send into it.
     async fn dot_tasks(&mut self, tbo: &str, topic: Option<&str>, keep: bool) -> Result<Value, ChatGptReadError> {
@@ -169,6 +214,8 @@ impl ChatGptReader {
         if self.cdp.href().await.ok().as_ref().and_then(Value::as_str) != Some(page.as_str()) {
             return Err(BeforeSend);
         }
+        let started = Instant::now();
+        let mut ends = Vec::new();
         // An opened task takes what is typed: it is the one meant, or it is closed before a send into the room.
         let ready = match topic {
             Some(_) => self.dot_tasks(&tbo, topic, true).await.is_ok_and(|answer| dot_tasks::transcript(&answer).is_some()),
@@ -177,7 +224,10 @@ impl ChatGptReader {
         if !ready {
             return Err(BeforeSend);
         }
-        let outcome = self.submit_opened_dot(&Room { tbo: tbo.clone(), task: topic.is_some() }, text).await;
+        ends.push(("task", started.elapsed().as_millis()));
+        let outcome = self.submit_opened_dot(&Room { tbo: tbo.clone(), task: topic.is_some() }, text, started, &mut ends).await;
+        ends.push(("end", started.elapsed().as_millis()));
+        super::diag::emit(&super::diag::dot_steps(&ends, &outcome));
         if topic.is_some() && !self.close_dot_task(&tbo).await {
             crate::qlog!("warning: chatgpt Dot task was left open after a send");
         }
@@ -188,9 +238,10 @@ impl ChatGptReader {
         self.dots_op("dotTaskClose", json!({"tbo": tbo}), None).await.is_ok_and(|answer| answer["closed"] == true)
     }
 
-    async fn submit_opened_dot(&mut self, room: &Room, text: &str) -> Result<String, BrowserSubmitError> {
+    async fn submit_opened_dot(&mut self, room: &Room, text: &str, started: Instant, ends: &mut Vec<(&'static str, u128)>) -> Result<String, BrowserSubmitError> {
         use BrowserSubmitError::{BeforeSend, Refused};
         let before = self.mounted_composer(room).await.map_err(|_| BeforeSend)?;
+        ends.push(("composer", started.elapsed().as_millis()));
         let draft = match dots::composer_plan(&before) {
             dots::ComposerPlan::Ready => None,
             dots::ComposerPlan::Unavailable => return Err(Refused(Refusal::Editor)),
@@ -204,7 +255,7 @@ impl ChatGptReader {
                 Some(draft)
             }
         };
-        let outcome = self.type_and_send_dot(room, text, &before["rows"]).await;
+        let outcome = self.type_and_send_dot(room, text, &before["rows"], started, ends).await;
         if let Some(draft) = draft
             && !self.restore_dot_draft(room, &draft).await
         {
@@ -235,10 +286,11 @@ impl ChatGptReader {
         self.cdp.site("fill", args, || fill).await.map(|_| ()).map_err(ChatGptReadError::Cdp)
     }
 
-    async fn type_and_send_dot(&mut self, room: &Room, text: &str, before: &Value) -> Result<String, BrowserSubmitError> {
+    async fn type_and_send_dot(&mut self, room: &Room, text: &str, before: &Value, started: Instant, ends: &mut Vec<(&'static str, u128)>) -> Result<String, BrowserSubmitError> {
         use BrowserSubmitError::{BeforeSend, Refused, Unknown};
         let ticket = format!("dot-{}", before.as_array().map_or(0, Vec::len));
         self.type_dot(room, text, &ticket).await.map_err(|_| BeforeSend)?;
+        ends.push(("typed", started.elapsed().as_millis()));
         let click = self.dots_op("dotClick", room.args(json!({"text": text})), None).await.map_err(|error| match error {
             ChatGptReadError::ComposerPreflight(reason) => Refused(reason),
             _ => Unknown,
@@ -247,12 +299,14 @@ impl ChatGptReader {
             crate::qlog!("warning: chatgpt Dot send not clicked: {}", click["reason"]);
             return Err(BeforeSend);
         }
+        ends.push(("clicked", started.elapsed().as_millis()));
         let deadline = Instant::now() + RECEIPT_WINDOW;
         while Instant::now() < deadline {
             sleep(RECEIPT_POLL).await;
             if let Ok(rows) = self.dots_op("dotRows", room.args(json!({})), None).await
                 && let Some(id) = dots::receipt(before, &rows["rows"], text)
             {
+                ends.push(("receipt", started.elapsed().as_millis()));
                 return Ok(id);
             }
         }
@@ -265,3 +319,7 @@ impl ChatGptReader {
         dots::composer_plan(&state) == dots::ComposerPlan::Ready && self.type_dot(room, draft, "dot-draft").await.is_ok()
     }
 }
+
+#[cfg(test)]
+#[path = "dots_history_test.rs"]
+mod history_tests;

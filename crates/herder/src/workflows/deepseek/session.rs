@@ -260,6 +260,9 @@ impl WorkflowApplication {
         call: &ToolCall,
         request_key: Option<&str>,
     ) -> Result<Value, String> {
+        if writes_as_read(&call.tool, &call.arguments) {
+            return Err("herder goal_set is not available to DeepSeek; declare the mcp tool for it".into());
+        }
         let mut args = call.arguments.clone();
         if let (Some(key), Some(object)) = (request_key, args.as_object_mut()) {
             object.entry("requestKey").or_insert_with(|| json!(key));
@@ -273,4 +276,26 @@ impl WorkflowApplication {
         .await
     }
 
+}
+
+/// `herder` calls of DeepSeek run as reads: in parallel, without receipts and
+/// again after a restart. The one write `herder()` knows must not go that way.
+fn writes_as_read(name: &str, args: &Value) -> bool {
+    name == "herder" && args["tool"] == "goal_set"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_write_of_herder_is_kept_out_of_reads() {
+        for (name, tool, expected) in [
+            ("herder", "goal_set", true),
+            ("herder", "goal_list", false),
+            ("mcp", "goal_set", false),
+        ] {
+            assert_eq!(writes_as_read(name, &json!({"tool": tool, "args": {}})), expected, "{name} {tool}");
+        }
+    }
 }

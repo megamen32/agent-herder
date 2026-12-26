@@ -39,7 +39,8 @@ const API_NOTES: &str = r#"// Workflow sandbox API: generated from the engine fa
 //   Codex receives outputSchema; other harnesses receive the schema in the prompt. Invalid answers get
 //   at most two same-session corrections before the route falls back.
 // - herder(tool, args) reads herder's own data in the host process under the caller's rights, for
-//   example herder("session_list", {}). Only operations that read are accepted; 20 s.
+//   example herder("session_list", {}). Only operations that read are accepted,
+//   and goal_set for the shared to-do list; 20 s.
 // Native exec() uses the owner's existing local Rust process runtime, without GPTAdmin or AI sessions.
 // It requires trusted owner policy and an unprivileged user. argv is passed literally; request a shell
 // explicitly when needed. Nonzero exit codes resolve normally; configuration/launch failures reject
@@ -83,6 +84,14 @@ pub(super) fn builtin_workflows() -> Vec<WorkflowDefinition> {
         WorkflowDefinition {
             name: format!("{BUILTIN_PREFIX}bezbrowser-inbox"),
             source: include_str!("../../workflows/bezbrowser-inbox.ts").into(),
+            triggers: None,
+            revision: 1,
+            updated_at_ms: 0,
+            builtin: true,
+        },
+        WorkflowDefinition {
+            name: format!("{BUILTIN_PREFIX}hand-out"),
+            source: include_str!("../../workflows/hand-out.ts").into(),
             triggers: None,
             revision: 1,
             updated_at_ms: 0,

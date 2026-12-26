@@ -46,6 +46,11 @@ impl Tag {
         }
     }
 
+    /// Nobody waits for these, so they need not wake a chat that has gone cold.
+    pub fn can_wait(self) -> bool {
+        matches!(self, Self::Plan | Self::Report | Self::Log)
+    }
+
     /// Reports and logs are counted instead of shown, unless asked for.
     pub fn folds(self) -> bool {
         matches!(self, Self::Report | Self::Log)

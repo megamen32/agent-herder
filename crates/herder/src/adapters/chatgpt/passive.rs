@@ -148,7 +148,7 @@ mod tests {
         );
         assert_eq!(
             classify_read_error(&ChatGptReadError::InvalidResponse),
-            PassiveError::Transport
+            PassiveError::NoData
         );
         assert_eq!(
             classify_read_error(&ChatGptReadError::ProviderStatus(500)),
@@ -230,6 +230,9 @@ pub fn select_target(
 #[derive(Debug, PartialEq, Eq)]
 pub enum PassiveError {
     Transport,
+    /// The browser and the page answered, but the page does not hold the conversation (its data are not loaded yet).
+    /// It says something of this one tab, not of the account.
+    NoData,
     Duplicate,
     AccountChanged,
     /// Refused for a cooldown; `Some` when the refusal names how long it lasts, in ms.
@@ -243,6 +246,7 @@ fn classify_read_error(error: &ChatGptReadError) -> PassiveError {
         ChatGptReadError::RateLimited(retry_after_ms) => PassiveError::RateLimited(Some(*retry_after_ms)),
         ChatGptReadError::ProviderStatus(429) => PassiveError::RateLimited(None),
         ChatGptReadError::Cdp(error) => cdp_passive_error(error),
+        ChatGptReadError::InvalidResponse => PassiveError::NoData,
         _ => PassiveError::Transport,
     }
 }
@@ -406,6 +410,7 @@ impl ChatGptReader {
             super::merged_answer::keep_stream_ids(&mut messages, &mut turns, &value["merged"], &mut contiguous_tail_start);
             super::answer_events::overlay_turns(&mut messages, &turns);
             missing = super::old_copy::missing_turn(&messages, &page);
+            super::merged_answer::still_writing(&mut messages, value["page_busy"] == true);
         }
         let live = mounted::turn(&value["watchdog_nodes"]);
         if cache_only && live.is_none() {
@@ -467,10 +472,11 @@ impl PassiveReader {
         Ok(rows.into_iter().last().filter(|row| row.role == super::Role::Assistant).map(|row| row.text))
     }
     pub async fn read_conversation(&mut self) -> Result<ConversationSnapshot, PassiveError> {
-        self.reader
-            .current_snapshot(&self.conversation)
-            .await
-            .map_err(|error| classify_read_error(&error))
+        self.read_conversation_or_cause().await.map_err(|(error, _)| error)
+    }
+    /// The read, and for a failed one the name of what failed; the names hold no chat text.
+    pub async fn read_conversation_or_cause(&mut self) -> Result<ConversationSnapshot, (PassiveError, String)> {
+        self.reader.current_snapshot(&self.conversation).await.map_err(|error| (classify_read_error(&error), format!("{error:?}")))
     }
     pub async fn close(self) {
         self.reader.close().await;

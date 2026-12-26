@@ -26,7 +26,7 @@ pub(super) struct Heard {
     turns: Vec<Turn>,
     /// The model works with tools: another answer follows this one.
     #[serde(default)]
-    tools: bool,
+    pub(super) tools: bool,
     /// Read off the screen, when neither the page's requests nor its cache tell the chat.
     #[serde(default)]
     drawn: Option<Vec<Message>>,

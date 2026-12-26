@@ -49,12 +49,42 @@ fn author_kind(role: &str) -> &'static str {
     }
 }
 
-/// One history event the UI renders through its `displayMessage`.
-fn event_for(message: &Value, index: usize) -> Value {
+/// Why a turn failed, in the words of the chat.
+fn failure_text(failure: &Value) -> String {
+    let reason = match failure["cause"].as_str() {
+        _ if failure["interrupted"] == true => "ход прерван",
+        Some("no_answer") => {
+            "программа приняла сообщение, но не начала ход. Проверьте, доступна ли ей эта модель"
+        }
+        Some("auth") => "провайдер не принимает вход или ключ",
+        Some("quota_exhausted") => "лимит аккаунта исчерпан",
+        Some("model_capacity") => "модель перегружена",
+        Some("model_unavailable") => "модель недоступна",
+        Some("provider_unreachable") => "провайдер недоступен",
+        _ => "провайдер ответил ошибкой",
+    };
+    let status = failure["httpStatus"].as_u64();
+    let status = status.map_or_else(String::new, |code| format!(" (HTTP {code})"));
+    format!("⚠️ Ответа нет: {reason}{status}.")
+}
+
+/// A message as the UI shows it. A failed turn often has no text of its own,
+/// and without the reason the chat would look silent.
+pub fn displayed(message: &Value) -> Value {
     let mut display = message.clone();
     if let Some(fields) = display.as_object_mut() {
         fields.entry("parts").or_insert_with(|| json!([]));
+        let silent = message["text"].as_str().is_none_or(|text| text.trim().is_empty());
+        if silent && message["terminal_failure"].is_object() {
+            fields.insert("text".into(), json!(failure_text(&message["terminal_failure"])));
+        }
     }
+    display
+}
+
+/// One history event the UI renders through its `displayMessage`.
+fn event_for(message: &Value, index: usize) -> Value {
+    let display = displayed(message);
     let id = message["id"]
         .as_str()
         .map(str::to_owned)
@@ -64,7 +94,7 @@ fn event_for(message: &Value, index: usize) -> Value {
         "eventId": id,
         "kind": "message",
         "author": {"kind": author_kind(role), "sourceRole": role},
-        "text": message["text"].as_str().unwrap_or(""),
+        "text": display["text"].as_str().unwrap_or(""),
         "displayMessage": display,
     });
     if let Some(turn) = message
@@ -179,6 +209,26 @@ mod tests {
             assert_eq!(got, ids, "limit {limit} offset {offset}");
             assert_eq!(cursor.as_deref(), next, "limit {limit} offset {offset}");
         }
+    }
+
+    #[test]
+    fn a_failed_turn_without_text_says_why() {
+        let shown = |failure: Value, text: &str| {
+            let message = json!({"id":"a","role":"assistant","text":text,"terminal_failure":failure});
+            let event = event_for(&message, 0);
+            assert_eq!(event["text"], event["displayMessage"]["text"]);
+            event["text"].as_str().unwrap().to_owned()
+        };
+        for (failure, expected) in [
+            (json!({"cause":"no_answer","httpStatus":null}), "⚠️ Ответа нет: программа приняла сообщение, но не начала ход. Проверьте, доступна ли ей эта модель."),
+            (json!({"cause":"auth","httpStatus":401}), "⚠️ Ответа нет: провайдер не принимает вход или ключ (HTTP 401)."),
+            (json!({"cause":"new","httpStatus":null}), "⚠️ Ответа нет: провайдер ответил ошибкой."),
+            (json!({"cause":"other","httpStatus":null,"interrupted":true}), "⚠️ Ответа нет: ход прерван."),
+        ] {
+            assert_eq!(shown(failure, ""), expected);
+        }
+        assert_eq!(shown(json!({"cause":"auth"}), "partial"), "partial");
+        assert_eq!(event_for(&json!({"id":"a","text":""}), 0)["text"], "", "no failure, no words");
     }
 
     #[test]

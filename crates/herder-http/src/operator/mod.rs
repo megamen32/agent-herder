@@ -10,6 +10,7 @@ mod document;
 mod hooks;
 mod jobs;
 mod settings;
+mod worker_models;
 use axum::{
     Json, Router,
     extract::Request,
@@ -20,6 +21,7 @@ use axum::{
 };
 use std::path::PathBuf;
 
+use herder::application::coordination::channel_store::ChannelStore;
 use herder_http::primary::Primary;
 
 pub fn routes(
@@ -38,6 +40,7 @@ pub fn routes(
             get(settings::get).put(settings::set),
         )
         .with_state(indexing_path)
+        .merge(worker_models::routes(ChannelStore::from_env()))
         .merge(automation::routes(
             home.clone(),
             host.clone(),

@@ -54,8 +54,12 @@ function installDot(initial, draft, mountMs, ackMs, tbo, room, twin) {
     sender.style.cssText = "position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0)";
     sender.textContent = row.own ? "You" : "dot";
     text.className = "message-text";
-    text.textContent = row.text;
+    // The room draws a message as markdown: its marks are not in the text of the row (a word in `code`, a list, bold).
+    text.innerText = row.text.replace(/\*\*|`/g, "").replace(/^(?:> )?(?:- |#+ |\d+\. )?/gm, "");
     body.append(sender, text);
+    // Live 26.12: a row has `content-visibility: auto`, so the browser skips what is off the screen, and the innerText of
+    // a skipped row is empty. The own rows are always skipped here.
+    if (row.own) article.style.contentVisibility = "hidden";
     article.append(body);
     return article;
   });
@@ -137,8 +141,10 @@ function installDot(initial, draft, mountMs, ackMs, tbo, room, twin) {
 }
 
 export function createDots(enabled, getAccount) {
-  let messages = said([], "Fixture Dot, are you there?", Date.UTC(2026, 11, 20, 10));
-  const sends = [], taskSends = [];
+  let messages = [];
+  for (let n = 1; n <= 19; n++) messages = said(messages, "Fixture history " + n, Date.UTC(2026, 11, 20, 9, n));
+  messages = said(messages, "Fixture Dot, are you there?", Date.UTC(2026, 11, 20, 10));
+  const sends = [], taskSends = [], historyReads = [];
   const message = (n, speaker, text) => ({ id: DOT_ROOM + "~t" + String(n).padStart(4, "0"), at: Date.UTC(2026, 11, 24, 10, n) / 1000, speaker, text });
   let task = [message(1, "owner", "Please fix it"), message(2, "dot", "On it")];
   let draft = "", editor = null;
@@ -153,7 +159,13 @@ export function createDots(enabled, getAccount) {
     if (!enabled) return false;
     if (method === "GET" && path === "/backend-api/tbo/" + DOT_TBO) return json(doc), true;
     if (method === "GET" && path === "/backend-api/messaging/rooms/" + DOT_ROOM + "/messages") {
-      return json({ items: messages.slice(-10), prev_cursor: null, next_cursor: null }), true;
+      const url = new URL(request.url, "https://chatgpt.com");
+      const limit = url.searchParams.has("limit") ? Number(url.searchParams.get("limit")) : 10;
+      const before = url.searchParams.get("before");
+      const end = before === null ? messages.length : messages.findIndex(message => message.id === before);
+      historyReads.push({ before, limit });
+      if (!Number.isInteger(limit) || limit < 1 || limit > 20 || end < 0) return json({ error:"invalid history boundary" }, 400), true;
+      return json({ items:messages.slice(Math.max(0,end-limit),end),prev_cursor:null,next_cursor:null }), true;
     }
     if (method === "GET" && path === "/backend-api/tbo/" + DOT_TBO + "/activity/topics") return json({ data: [DOT_TWIN, DOT_TASK], next_cursor: null }), true;
     if (method === "GET" && path === "/backend-api/messaging/rooms/" + DOT_ROOM + "/activity/topics/" + DOT_TOPIC + "/messages") {
@@ -186,5 +198,5 @@ export function createDots(enabled, getAccount) {
     return false;
   }
   // `draft`: what the composer holds when the Dot page next loads.
-  return { route, draft: text => (draft = text, true), snapshot: () => ({ sends: [...sends], taskSends: [...taskSends], messages: messages.length, editor }) };
+  return { route, draft: text => (draft = text, true), snapshot: () => ({ sends: [...sends], taskSends: [...taskSends], messages: messages.length, historyReads: [...historyReads], editor }) };
 }

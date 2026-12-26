@@ -46,7 +46,7 @@ pub(super) fn params(method: &str, mut v: Value, browser: bool) -> Result<Params
         | "setPermissions" => ("id options", ""),
         "stopSession" | "cancelTurn" => ("id", "inputId"),
         "recover" | "forkSession" => ("id", "message"),
-        "respondPermission" => ("id permissionId response", "remember"),
+        "respondPermission" => ("id permissionId response", "remember expectedDetail"),
         "setServiceTier" => ("id tier", ""),
         "changeModel" => ("id model", ""),
         "setSessionPinned" => ("id pinned", ""),
@@ -102,7 +102,7 @@ pub(super) fn params(method: &str, mut v: Value, browser: bool) -> Result<Params
         _ => true,
     };
     let p: Params = serde_json::from_value(v).map_err(|_| PARAMS)?;
-    if !valid || p.limit.is_some_and(|n| n == 0 || (browser && n > 200)) {
+    if !valid || p.expected_detail.as_ref().is_some_and(|detail| !detail.valid() || p.remember == Some(true)) || p.limit.is_some_and(|n| n == 0 || (browser && n > 200)) {
         return Err(PARAMS);
     }
     Ok(p)

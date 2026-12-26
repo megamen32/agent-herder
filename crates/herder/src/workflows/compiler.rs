@@ -33,7 +33,7 @@ if (diagnostics.length) {
 }
 const parsed = program.getSourceFile(typecheckPath);
 const checker = program.getTypeChecker();
-const facadeCalls = new Set(['ask','agent','mcp','deliver','callback','sleep','wait','git','herder','log','phase','now','step','artifact','report','exec']);
+const facadeCalls = new Set(['ask','agent','mcp','deliver','callback','sleep','wait','git','herder','log','phase','now','decide','step','artifact','report','exec']);
 const bareStepCalls = [];
 const isFacadeSymbol = identifier => {
   const symbol = checker.getSymbolAtLocation(identifier);

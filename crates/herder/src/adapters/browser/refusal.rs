@@ -22,6 +22,23 @@ pub(super) fn refusal_line(tool: &str, error: &ParentSinkError) -> String {
     format!("chatgpt bridge refused tool={tool} kind={} message={text}", error.code)
 }
 
+/// Pure: the native-diag line for a call of the bridge that took 2 s or more, `None` for a quick one.
+pub(super) fn slow_line(tool: &str, tab: Option<u64>, ms: u64, ok: bool) -> Option<String> {
+    let tab = tab.map_or_else(String::new, |tab| format!(" tab={tab}"));
+    (ms >= 2_000).then(|| format!("chatgpt bridge slow tool={tool}{tab} ms={ms} ok={ok}"))
+}
+
+#[test]
+fn only_a_slow_bridge_call_is_logged() {
+    for (tab, ms, ok, expected) in [
+        (Some(7), 1_999, true, None),
+        (Some(7), 2_000, true, Some("chatgpt bridge slow tool=browser_evaluate tab=7 ms=2000 ok=true")),
+        (None, 20_004, false, Some("chatgpt bridge slow tool=browser_evaluate ms=20004 ok=false")),
+    ] {
+        assert_eq!(slow_line("browser_evaluate", tab, ms, ok).as_deref(), expected);
+    }
+}
+
 pub(super) fn map_mcp_error(error: ParentSinkError) -> CdpError {
     if let Some(retry_after_ms) = error.retry_after_ms {
         return CdpError::RateLimited { retry_after_ms };

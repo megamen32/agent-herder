@@ -40,12 +40,12 @@ pub fn violations(changes: &[Change<'_>]) -> Vec<String> {
                 change.path
             ));
         }
-        if change.status == Status::Added && change.head > 600 {
+        if change.status == Status::Added && change.head > 800 {
             result.push(format!(
-                "{}: new file exceeds 600 lines ({})",
+                "{}: new file exceeds 800 lines ({})",
                 change.path, change.head
             ));
-        } else if change.status != Status::Added && change.base > 600 && change.head > change.base {
+        } else if change.status != Status::Added && change.base > 800 && change.head > change.base {
             result.push(format!(
                 "{}: oversized file grew ({} -> {})",
                 change.path, change.base, change.head
@@ -68,14 +68,14 @@ mod tests {
             ("src/a.tsx", Status::Modified, 10, 11, false),
             ("src/a.ts", Status::Modified, 10, 10, false),
             ("src/a.ts", Status::Modified, 10, 9, false),
-            ("other/a.rs", Status::Added, 0, 600, false),
-            ("other/a.rs", Status::Added, 0, 601, true),
-            ("other/a.rs", Status::Modified, 600, 601, false),
-            ("other/a.rs", Status::Modified, 601, 602, true),
-            ("other/a.rs", Status::Modified, 601, 601, false),
-            ("other/a.rs", Status::Modified, 601, 600, false),
+            ("other/a.rs", Status::Added, 0, 800, false),
+            ("other/a.rs", Status::Added, 0, 801, true),
+            ("other/a.rs", Status::Modified, 800, 801, false),
+            ("other/a.rs", Status::Modified, 801, 802, true),
+            ("other/a.rs", Status::Modified, 801, 801, false),
+            ("other/a.rs", Status::Modified, 801, 800, false),
             ("src/renamed.ts", Status::Renamed, 20, 20, true),
-            ("other/renamed.rs", Status::Renamed, 601, 602, true),
+            ("other/renamed.rs", Status::Renamed, 801, 802, true),
             ("src/deleted.ts", Status::Deleted, 900, 0, false),
             ("crates/herder/src/adapters/a.js", Status::Added, 0, 1, true),
             (

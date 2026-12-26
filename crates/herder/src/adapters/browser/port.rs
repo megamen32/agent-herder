@@ -403,7 +403,7 @@ impl Page {
     ) -> Result<Value, RpcError> {
         let rows = match self {
             Self::ChatGpt(page) => {
-                let rows = page.read_conversation(remote).await.map_err(|error| match error {
+                let rows = page.read_conversation_limited(remote, limit).await.map_err(|error| match error {
                     ChatGptReadError::ProviderStatus(429) => RpcError::RateLimited(None),
                     ChatGptReadError::RateLimited(ms) => RpcError::RateLimited(Some(ms)),
                     ChatGptReadError::Cdp(crate::adapters::cdp::CdpError::RateLimited { retry_after_ms }) => {
@@ -513,6 +513,17 @@ impl Page {
             Self::DeepSeek(_) if !files.is_empty() => Err(BrowserSubmitError::BeforeSend),
             Self::DeepSeek(page) => page.submit_message(None, text).await,
             Self::Zai(_) => Err(BrowserSubmitError::BeforeSend),
+        }
+    }
+
+    /// The model in this tab may still ask for a call that herder has to press.
+    pub(super) fn tools_run(&self) -> bool {
+        matches!(self, Self::DeepSeek(page) if page.tools_run())
+    }
+
+    pub(super) async fn press_tool(&mut self) {
+        if let Self::DeepSeek(page) = self {
+            page.press_tool().await;
         }
     }
 

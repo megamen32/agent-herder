@@ -10,7 +10,7 @@ pub(super) const READ: &str = r#"(() => {
    conversation:last?.dataset.chatgptSelectionConversationId, selection:last?.dataset.chatgptSelectionMessageId,
    editors:[...document.querySelectorAll('[contenteditable=true],textarea')].map(e=>(e.value||e.textContent||'').length),
    files:[...document.querySelectorAll('input[type=file]')].reduce((n,e)=>n+e.files.length,0),
-   stop:[...document.querySelectorAll('[data-testid=stop-button],[data-testid=stop-generating-button],.result-streaming,[data-testid*=attachment-preview],[data-testid*=remove-file],[aria-label="Stop generating"],[aria-label="Остановить генерацию"]')].map(visible)}
+   stop:[...document.querySelectorAll('[data-testid=stop-button],[data-testid=stop-generating-button],.result-streaming,[data-testid*=attachment-preview],[data-testid*=remove-file],[aria-label="Stop"],[aria-label="Stop generating"],[aria-label="Остановить генерацию"]')].map(visible)}
 })()"#;
 
 /// Busy when a visible busy marker is on the page. A probe without the marker
@@ -48,7 +48,7 @@ mod tests {
     fn page_probe_reads_only_the_marked_state() {
         // The busy selector must stay closed: #449 shipped it truncated, which made
         // every probe a SyntaxError and silently vetoed every eviction.
-        for selector in ["[aria-label=\"Stop generating\"]", "[aria-label=\"Остановить генерацию\"]"] {
+        for selector in ["[aria-label=\"Stop\"]", "[aria-label=\"Stop generating\"]", "[aria-label=\"Остановить генерацию\"]"] {
             assert!(READ.contains(selector), "{selector}");
         }
         // Balance: the object brace must close on the busy line before `})()`.

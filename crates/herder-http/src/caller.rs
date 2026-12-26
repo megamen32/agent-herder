@@ -1,15 +1,13 @@
 //! Whether a request may name the local OpenCode session that calls this owner.
 use herder::local_owner;
-pub(crate) fn has_local_opencode_caller<'a>(
+pub(crate) fn has_local_opencode_caller(
     owner: &local_owner::scoped_profile::OwnerProfile,
-    profiles: impl IntoIterator<Item = &'a local_owner::scoped_profile::OwnerProfile>,
+    kind: &str,
+    node: &str,
+    principal: &str,
 ) -> bool {
     // The header carries a session ID only, so it cannot select a remote node or owner.
-    profiles.into_iter().any(|binding| {
-        binding.kind == "opencode"
-            && binding.node == owner.node
-            && binding.principal == owner.principal
-    })
+    kind == "opencode" && node == owner.node && principal == owner.principal
 }
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
@@ -64,25 +62,18 @@ mod caller_profile_tests {
     #[test]
     fn codex_primary_uses_only_the_same_owner_and_node_opencode_binding() {
         let codex = profile("codex", "local", "owner");
-        let zcode = profile("zcode", "local", "owner");
-        let chatgpt = profile("chatgpt", "local", "owner");
-        let remote = profile("opencode", "remote", "owner");
-        let other_owner = profile("opencode", "local", "other");
         let opencode = profile("opencode", "local", "owner");
-
-        assert!(!has_local_opencode_caller(
-            &codex,
-            [&codex, &zcode, &chatgpt]
-        ));
-        assert!(!has_local_opencode_caller(
-            &codex,
-            [&codex, &remote, &other_owner]
-        ));
-        assert!(has_local_opencode_caller(
-            &codex,
-            [&codex, &zcode, &chatgpt, &opencode]
-        ));
-        assert!(has_local_opencode_caller(&opencode, [&opencode]));
+        for (owner, kind, node, principal, expected) in [
+            (&codex, "codex", "local", "owner", false),
+            (&codex, "zcode", "local", "owner", false),
+            (&codex, "chatgpt", "local", "owner", false),
+            (&codex, "opencode", "remote", "owner", false),
+            (&codex, "opencode", "local", "other", false),
+            (&codex, "opencode", "local", "owner", true),
+            (&opencode, "opencode", "local", "owner", true),
+        ] {
+            assert_eq!(has_local_opencode_caller(owner, kind, node, principal), expected);
+        }
     }
 }
 

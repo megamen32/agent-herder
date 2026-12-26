@@ -72,6 +72,8 @@ pub struct HarnessCaps {
     pub inventory: bool,
     pub reconcile_inventory: bool,
     pub settle_completed: bool,
+    /// A finished session keeps spending until it is archived (OpenCode warms its prompt cache).
+    pub idle_session_costs: bool,
 }
 
 impl HarnessCaps {
@@ -155,6 +157,7 @@ impl HarnessCaps {
             inventory: caps.get("inventory") == Some(&Value::Bool(true)),
             reconcile_inventory: caps.get("reconcileInventory") == Some(&Value::Bool(true)),
             settle_completed: caps.get("settleCompleted") == Some(&Value::Bool(true)),
+            idle_session_costs: flag("idleSessionCosts"),
         })
     }
 }

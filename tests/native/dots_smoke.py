@@ -30,7 +30,9 @@ TASK_SESSION = "chatgpt::dottask_" + "13579bdf02468ace" * 2  # DOT_TOPIC in fixt
 TASK_TEXT = "a word for the task"
 DOT_SESSION = "dot_" + "0123456789abcdef" * 4 + "_" + "fedcba9876543210" * 2  # DOT_TBO in fixture_dots.mjs
 FIRST = "Fixture Dot, are you there?"
-TEXT = "Dot smoke: one message from herder"
+# Live 26.12 (pro100): letters with markdown arrived, but the room drew them without their marks, the send was not
+# recognised, and each held the profile's runner for the whole 20 s of the receipt.
+TEXT = "Dot smoke: **one** message from `herder`, see https://a.example/b_c\n> 1. a quoted step"
 DRAFT = "somebody's unsent words"
 
 
@@ -80,12 +82,24 @@ def run(bins, output):
             check(row, f"the task is not listed: {listed}")
             exact((row["title"], row["parentThreadId"], row["status"]), ("Fixture task", session, "unknown"), "the task under its Dot")
             record["phase"] = "read the room"
-            before = texts(rpc.call("getSessionMessages", {"id": session, "limit": 20}))
-            exact(before, [("user", FIRST), ("assistant", "Dot heard: " + FIRST)], "room transcript by author")
+            rows = rpc.call("getSessionMessages", {"id": session, "limit": 30})
+            before = texts(rows)
+            history = [f"Fixture history {n}" for n in range(6, 20)] + [FIRST]
+            exact(before, [(role, body) for text in history for role, body in [("user", text), ("assistant", "Dot heard: " + text)]], "30 room messages ascending by author")
+            room = "0a1b2c3d4e5f60718293a4b5c6d7e8f9"
+            exact([r["id"] for r in rows], [f"{room}~m{n:04d}" for n in range(11, 41)], "unique native room ids in ascending order")
+            reads = fixture.call("snapshot")["dots"]["historyReads"]
+            exact(reads[-2:], [{"before": None, "limit": 20}, {"before": room + "~m0021", "limit": 20}], "exact older GET despite null cursor fields")
+            count = sum(r["before"] is not None for r in reads)
+            exact(texts(rpc.call("getSessionMessages", {"id": session, "limit": 5})), before[-5:], "a sufficient first page is trimmed")
+            exact(sum(r["before"] is not None for r in fixture.call("snapshot")["dots"]["historyReads"]), count, "no extra older GET for a sufficient first page")
+            exact(rpc.call("getSession", {"id": session})["title"], "Dot", "room title")
             record["phase"] = "list the Dot"
-            ids = [row["id"] for row in rpc.call("listSessions", {"options": {"limit": 20}})]
+            listed = rpc.call("listSessions", {"options": {"limit": 20}})
+            ids = [row["id"] for row in listed]
             record["sessions"] = ids
             check(session in ids, f"the Dot is not listed: {ids}")
+            exact(next(row["title"] for row in listed if row["id"] == session), "Dot", "listed room title")
             record["phase"] = "send into the Dot page past somebody's draft"
             fixture.call("dotDraft", {"text": DRAFT})
             sent = rpc.call("sendMessage", {"id": session, "options": {"queue": True, "activeTurnOnly": False,
@@ -93,6 +107,9 @@ def run(bins, output):
             record["sent"] = sent
             # The room's own row is the receipt: an "unknown" send would leave callers guessing.
             check(sent.get("ok") is True, f"the send was not confirmed by its row in the room: {sent}")
+            steps = [line for line in (home / "native-diag.log").read_text().splitlines() if "Dot send steps" in line]
+            record["steps"] = steps
+            check(len(steps) == 1 and " receipt=" in steps[0] and "outcome=confirmed" in steps[0], f"the time of the steps is not in the log: {steps}")
             snapshot = fixture.call("snapshot")
             exact(snapshot["dots"]["sends"], [TEXT], "messages the Dot page received")
             for _ in range(30):  # the page reports its composer asynchronously
@@ -145,7 +162,7 @@ def main():
     args = parser.parse_args()
     bins = {"herder-browser": (args.bin_dir / "herder-browser").resolve(strict=True)}
     record = run(bins, args.output.resolve())
-    print(json.dumps({k: record[k] for k in ("status", "phase", "error", "fixture", "herder_stderr") if k in record}, ensure_ascii=False), flush=True)
+    print(json.dumps({k: record[k] for k in ("status", "phase", "error", "steps", "fixture", "herder_stderr") if k in record}, ensure_ascii=False), flush=True)
     return 0 if record["status"] == "PASS" else 1
 
 

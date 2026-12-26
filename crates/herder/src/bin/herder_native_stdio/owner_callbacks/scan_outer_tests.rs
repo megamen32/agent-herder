@@ -1,4 +1,6 @@
 use super::*;
+#[path = "../../../../tests/support/read_census_fixture.rs"]
+mod read_census_fixture;
 use herder::{
     application::{
         scoped_stop::{registration::{BoundedSessionProbe, RegistrationRequest}, wait_automation::DependencyRegistry},
@@ -94,6 +96,7 @@ fn register(owner: &BoundOwner, authority: &ScopedAuthority, count: usize) {
 
 #[test]
 fn first_outer_pass_finds_the_only_pending_callback_behind_630_registered_children() {
+    if read_census_fixture::parent(module_path!(), "first_outer_pass_finds_the_only_pending_callback_behind_630_registered_children") { return; }
     let _guard=stopping::test_guard();
     let temp = tempfile::tempdir().unwrap();
     let (owner, authority) = owner(temp.path());
@@ -133,6 +136,8 @@ fn first_outer_pass_finds_the_only_pending_callback_behind_630_registered_childr
     let db = read_store(&owners[0].policy).unwrap();
     let recorded = completion::outbox_status(&db, &completion::outbox_key(&pending_child, "turn")).unwrap();
     assert_eq!(recorded["state"], "acked");
+    assert_eq!(fs::read_to_string(temp.path().join("reads")).unwrap().lines().count(),1);
+    read_census_fixture::finish(&[("callback:history", 1), ("callback:running", 0)]);
 }
 
 /// Release the synthetic runner even when a test assertion fails.
@@ -237,4 +242,29 @@ fn mismatched_receipt_remains_unresolved_at_the_real_discovery_and_delivery_edge
         assert_eq!(unchanged,raw,"unresolved evidence must not be overwritten");
     }
     assert_eq!(completion::deliver_due(&authority,now,|_|panic!("mismatched receipt must not send even an overdue notice"),|_|{}),0);
+}
+
+#[test]
+fn enrolled_cloud_turn_is_not_repeated_by_creator_scan() {
+    let _guard = stopping::test_guard();
+    let temp = tempfile::tempdir().unwrap();
+    let (owner, authority) = owner(temp.path());
+    register(&owner, &authority, 1);
+    let children = tracked_children(&owner).unwrap();
+    assert_eq!(children.len(), 1);
+    let child = &children[0];
+    let record = herder::application::scoped_stop::attribution::AttributionRecord {
+        created_by_session: Some(child.parent.clone()),
+        parent_session: Some(child.parent.clone()),
+        ..Default::default()
+    };
+    authority.callback_store(|w| {
+        w.connection().execute(
+            "INSERT INTO settings(scope,setting_key,value_json,revision,updated_at) VALUES(?1,'created_by',?2,1,'now')",
+            rusqlite::params![json!(["attribution", child.reference]).to_string(), serde_json::to_string(&record).unwrap()],
+        ).unwrap();
+    }).unwrap();
+    let tracked = tracked_children(&owner).unwrap();
+    assert_eq!(tracked.len(), 1, "enrolled turn must not also be tracked as a creator callback");
+    assert!(tracked[0].completion.is_some());
 }

@@ -2,7 +2,25 @@ import * as React from 'react';
 import {createPortal} from 'react-dom';
 import {readSessionPinState, sessionPinStorage, toggleSessionPin, pinStorageKey, sidebarContext, type SidebarSession} from './session-pins.js';
 import {relativeTimeRu, resolveSessionDeepLink, sessionTurnLinkFromHash} from './session-list.js';
+import {activeStatus, isConfirmedActive, type ActiveActivityRow} from './active-activity.js';
+import type {SessionListSession} from './session-list.js';
 import './session-sidebar.css';
+
+/** Display-only override for an already-listed terminal row with fresh, exact activity proof. */
+export function listedActivityStatus(session: SessionListSession, rows: readonly ActiveActivityRow[], nowMs: number): string {
+  if (session.status !== 'stopped' && session.status !== 'completed') return session.status;
+  const host = (typeof session.hostId === 'string' ? session.hostId : '').toLowerCase();
+  if (!host || !Number.isFinite(nowMs)) return session.status;
+  const matches = rows.filter(row => {
+    if (!isConfirmedActive(row) || (typeof row.runtimeHostId === 'string' ? row.runtimeHostId : '').toLowerCase() !== host
+        || row.harness !== session.harness || row.id !== session.id) return false;
+    const observed = Date.parse(row.activity?.observedAt ?? '');
+    const expires = Date.parse(row.activity?.expiresAt ?? '');
+    return Number.isFinite(observed) && observed <= nowMs && Number.isFinite(expires) && expires > nowMs;
+  });
+  const only = matches.length === 1 ? matches[0] : undefined;
+  return only ? activeStatus(only) : session.status;
+}
 
 export function sessionAddress(key: string, hostId?: string, turn?: string) {
   const query = new URLSearchParams();
@@ -72,14 +90,17 @@ export function useSessionPins(scope: string) {
   }};
 }
 
-export function SessionSidebarRow({session, title, selected, pinned, canPin, canMoveToProject, statusClass, statusOverride, autopilotOn, onSelect, onPin, onMoveToProject}: {
-  session:SidebarSession; title:string; selected:boolean; pinned:boolean; canPin:boolean; canMoveToProject?:boolean; statusClass:string; statusOverride?:string; autopilotOn?:boolean; onSelect:()=>void; onPin:()=>void; onMoveToProject?:()=>void;
+export function SessionSidebarRow({session, title, selected, pinned, canPin, canMoveToProject, statusClass, statusOverride, autopilotOn, activityRows = [], activityNowMs = Number.NaN, onSelect, onPin, onMoveToProject}: {
+  session:SidebarSession; title:string; selected:boolean; pinned:boolean; canPin:boolean; canMoveToProject?:boolean; statusClass:string; statusOverride?:string; autopilotOn?:boolean; activityRows?:readonly ActiveActivityRow[]; activityNowMs?:number; onSelect:()=>void; onPin:()=>void; onMoveToProject?:()=>void;
 }) {
   const root = React.useRef<HTMLDivElement>(null), tooltip = React.useRef<HTMLDivElement>(null);
   const [anchor, setAnchor] = React.useState<{left:number; top:number; right:number} | null>(null);
   const [position, setPosition] = React.useState({left:0, top:0});
   const id = React.useId();
-  const context = sidebarContext(session, statusOverride);
+  const displayedStatus = listedActivityStatus(session, activityRows, activityNowMs);
+  const displaySession = displayedStatus === session.status ? session : {...session, status: displayedStatus};
+  const displayClass = statusOverride !== undefined || displayedStatus === session.status ? statusClass : displayedStatus === 'running' ? 'running' : 'waiting';
+  const context = sidebarContext(displaySession, statusOverride);
   const nativeId = !session.remote && typeof session.meta?.nativeSessionId === 'string' ? session.meta.nativeSessionId : session.id;
   const nativeSessionId = nativeId && !nativeId.startsWith('session:') ? nativeId : undefined;
   const machine = machineName(session.hostId, session.hostLabel);
@@ -109,9 +130,9 @@ export function SessionSidebarRow({session, title, selected, pinned, canPin, can
     onKeyDown={event => {if (event.key === 'Escape') {setAnchor(null); event.stopPropagation();}}}>
     <button className={`session-row ${selected ? 'selected' : ''}`} aria-label={`${title}, ${subtitle}, ${context.status}`}
       data-native-session-id={nativeSessionId} data-harness={session.harness}
-      data-status={session.status} data-host-id={session.hostId || undefined}
+      data-status={displayedStatus} data-host-id={session.hostId || undefined}
       aria-describedby={anchor ? id : undefined} onClick={onSelect}>
-      <span className={`status-dot status-${statusClass}`} aria-hidden="true" />
+      <span className={`status-dot status-${displayClass}`} aria-hidden="true" />
       <span className="session-copy"><strong>{title}</strong>{autopilotOn && <svg className="session-autopilot-icon" viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true" role="img" aria-label="Сессия на автопилоте"><path d="M2 12l9-2 1-7 2 1-1 6 7 3v1l-7-1-2 5-2-1 1-4-7-1z" /></svg>}<small className="session-identity">{subtitle}</small>{context.goal && context.goal !== title ? <small className="session-goal">Цель: {context.goal}</small> : null}</span>
     </button>
     <button type="button" className="session-pin" aria-pressed={pinned} aria-label={`${pinned ? 'Открепить' : 'Закрепить'} сессию: ${title}`}

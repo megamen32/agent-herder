@@ -134,7 +134,7 @@ pub fn observe<'a>(
             cap_ms: cron::RATE_CAP_MS,
             jitter_ms,
         },
-        Err(PassiveError::Transport | PassiveError::Duplicate | PassiveError::AccountChanged) => Observation::Missing,
+        Err(PassiveError::Transport | PassiveError::NoData | PassiveError::Duplicate | PassiveError::AccountChanged) => Observation::Missing,
     }
 }
 

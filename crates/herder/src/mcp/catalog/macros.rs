@@ -150,9 +150,9 @@ macro_rules! schema_as {
     };
 }
 macro_rules! actions {
-    ($name:ident { $($variant:ident $( { $($(#[$field_meta:meta])* $field:ident : $ty:ty),* $(,)? } )?),* $(,)? }) => {
+    ($name:ident { $($(#[$variant_meta:meta])* $variant:ident $( { $($(#[$field_meta:meta])* $field:ident : $ty:ty),* $(,)? } )?),* $(,)? }) => {
         #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
         #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
-        pub enum $name { $($variant $( { $($(#[$field_meta])* $field: $ty),* } )?),* }
+        pub enum $name { $($(#[$variant_meta])* $variant $( { $($(#[$field_meta])* $field: $ty),* } )?),* }
     };
 }

@@ -48,6 +48,9 @@ pub trait BoundedNativeHandoff {
         false
     }
 
+    /// A model-only request may be admitted without model switching.
+    fn accepts_model_request(&self) -> bool { self.model_switch() }
+
     /// The mode this adapter prefers when the caller did not name a supported
     /// one. Trusted composition, never an MCP argument.
     fn preferred_delivery_mode(&self) -> Option<crate::domain::adapter::SendMode> {
@@ -58,7 +61,7 @@ pub trait BoundedNativeHandoff {
         if !turn_settings_gate::settings_supported(
             payload.settings,
             self.codex_turn_settings(),
-            self.model_switch(),
+            self.accepts_model_request(),
         ) {
             return Err(GateError::SettingsUnsupported);
         }

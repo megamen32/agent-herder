@@ -64,6 +64,13 @@ actions!(Session {
     Attachment { session_ref: String, message_id: String, attachment_id: String },
     Register { instance_ref: String, native_session_id: String, workspace: Option<SessionWorkspace>, request_key: String, cloud_completion: Option<crate::application::claude_web_parent::CloudCompletion> },
     Workspace { session_ref: String, workspace: Option<SessionWorkspace>, request_key: String },
+    // Internal panel ingress only; no serialized action or public schema.
+    #[serde(skip)]
+    #[schemars(skip)]
+    PermissionStateForPanel { session_ref: String, instance_ref: String, host_id: String, harness: String, native_session_id: String },
+    #[serde(skip)]
+    #[schemars(skip)]
+    PermissionReplyForPanel { session_ref: String, instance_ref: String, host_id: String, harness: String, native_session_id: String, permission_id: String, decision: Option<String>, detail_hash: Option<String> },
     QueueGet { #[serde(rename = "hostId")] host_id: String, harness: String, #[serde(rename = "sessionId")] session_id: String },
     QueueResume { #[serde(rename = "hostId")] host_id: String, harness: String, #[serde(rename = "sessionId")] session_id: String, #[serde(rename = "inputId")] input_id: String, #[serde(rename = "expectedRevision")] expected_revision: u64 },
 });

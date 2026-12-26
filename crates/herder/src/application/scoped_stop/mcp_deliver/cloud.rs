@@ -69,7 +69,7 @@ pub(super) fn cloud_delivery(
     let key = outbox_key(&child.0, request_key);
     let payload = json!({"kind":"explicit_cloud_delivery","message":message});
     let admission = authority
-        .callback_store(|writer| {
+        .enroll_store(|writer| {
             let held: bool = writer
                 .connection()
                 .query_row(
@@ -94,7 +94,7 @@ pub(super) fn cloud_delivery(
         Admission::Accepted | Admission::Duplicate => {}
     }
     let existing = authority
-        .callback_store(|writer| outbox_status(writer.connection(), &key))
+        .enroll_store(|writer| outbox_status(writer.connection(), &key))
         .map_err(|_| "delivery_state_unknown")?;
     if existing
         .as_ref()
@@ -103,7 +103,7 @@ pub(super) fn cloud_delivery(
         return Ok(existing.unwrap());
     }
     let lease = authority
-        .callback_store(|writer| CompletionCore::new(writer, now_ms).acquire_lease(&event, 600_000))
+        .enroll_store(|writer| CompletionCore::new(writer, now_ms).acquire_lease(&event, 600_000))
         .map_err(|_| "delivery_state_unknown")?;
     let Ok(lease) = lease else {
         return cloud_delivery_status(existing.ok_or("delivery_unavailable")?);
@@ -128,7 +128,7 @@ pub(super) fn cloud_delivery(
         return Err("delivery_state_unknown");
     }
     let status = authority
-        .callback_store(|writer| outbox_status(writer.connection(), &key))
+        .enroll_store(|writer| outbox_status(writer.connection(), &key))
         .map_err(|_| "delivery_state_unknown")?
         .ok_or("delivery_state_unknown")?;
     cloud_delivery_status(status)

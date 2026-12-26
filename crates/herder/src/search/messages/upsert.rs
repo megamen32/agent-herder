@@ -70,6 +70,64 @@ pub fn upsert_observation(
     upsert_observation_impl(connection, session_ref, messages, complete, force_partial, expected, false)
 }
 
+// None means the transaction has not looked up the saved state yet.
+fn can_end_early(complete: bool, empty: bool, force_partial: bool, has_saved: Option<bool>) -> bool {
+    !complete && empty && match has_saved {
+        None => !force_partial,
+        Some(exists) => !exists,
+    }
+}
+
+fn needs_order_probe(ordered: bool, complete: bool, empty: bool) -> bool {
+    ordered && !complete && !empty
+}
+
+fn needs_saved_order(
+    unassigned_window: bool,
+    occupied: &[(String, u64)],
+    messages: &[IndexedMessage],
+) -> bool {
+    unassigned_window || order::required(occupied, messages)
+}
+
+fn counts_as_final(flag: bool, text: &str) -> bool {
+    flag && !text.trim().is_empty()
+}
+
+struct ClosingState {
+    truncated: bool,
+    prefix: &'static str,
+    state_changed: bool,
+}
+
+fn closing_state(
+    saved: Option<&(String, bool)>,
+    had_normalized_rows: bool,
+    inserted: usize,
+    complete: bool,
+    force_partial: bool,
+) -> ClosingState {
+    // A legacy or old ambiguous revision cannot establish normalized coverage.
+    // A partial page can retain a full base only when it adds no unseen rows.
+    // Appended native projections may omit reasoning or other intermediate rows.
+    let preserves_full = !force_partial
+        && had_normalized_rows
+        && inserted == 0
+        && saved.is_some_and(|(revision, truncated)| {
+            !*truncated && revision.starts_with(COMPLETE_REVISION)
+        });
+    let truncated = !complete && !preserves_full;
+    let prefix = if truncated { PARTIAL_REVISION } else { COMPLETE_REVISION };
+    let state_changed = saved.is_none_or(|(revision, old_truncated)| {
+        *old_truncated != truncated || !revision.starts_with(prefix)
+    });
+    ClosingState { truncated, prefix, state_changed }
+}
+
+#[cfg(test)]
+#[path = "tests/upsert_tests.rs"]
+mod upsert_tests;
+
 pub(super) fn upsert_observation_impl(
     connection: &mut Connection,
     session_ref: &str,
@@ -83,7 +141,7 @@ pub(super) fn upsert_observation_impl(
         && !complete
         && messages.iter().any(|message| message.message_no == 0);
     validate_messages(session_ref, messages, unassigned_window)?;
-    if !complete && messages.is_empty() && !force_partial {
+    if can_end_early(complete, messages.is_empty(), force_partial, None) {
         return Ok(IndexUpdate::default());
     }
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -101,10 +159,10 @@ pub(super) fn upsert_observation_impl(
         "SELECT EXISTS(SELECT 1 FROM session_search_messages WHERE session_ref=?1 AND message_no>0)",
         [session_ref], |row| row.get(0)
     )?;
-    if !complete && messages.is_empty() && saved.is_none() {
+    if can_end_early(complete, messages.is_empty(), force_partial, Some(saved.is_some())) {
         return Ok(IndexUpdate::default());
     }
-    let order_plan = if ordered && !complete && !messages.is_empty() {
+    let order_plan = if needs_order_probe(ordered, complete, messages.is_empty()) {
         let numbers = serde_json::to_string(&messages.iter().map(|message| message.message_no).collect::<Vec<_>>())
             .map_err(|_| Error::InvalidMessage)?;
         let mut statement = transaction.prepare(
@@ -112,7 +170,7 @@ pub(super) fn upsert_observation_impl(
              AND message_no IN (SELECT value FROM json_each(?2))")?;
         let occupied = statement.query_map(params![session_ref, numbers], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<rusqlite::Result<Vec<(String, u64)>>>()?;
-        if unassigned_window || order::required(&occupied, messages) {
+        if needs_saved_order(unassigned_window, &occupied, messages) {
             let mut statement = transaction.prepare(
                 "SELECT message_id,message_no FROM session_search_messages WHERE session_ref=?1 \
                  AND message_no>0 ORDER BY message_no,message_id")?;
@@ -135,7 +193,7 @@ pub(super) fn upsert_observation_impl(
         }
     }
     for message in messages {
-        let is_final = message.is_final && !message.text.trim().is_empty();
+        let is_final = counts_as_final(message.is_final, &message.text);
         let unchanged = transaction.query_row(
             "SELECT message_no=?3 AND role=?4 AND content=?5 AND finished_at IS ?6 AND timestamp_ms IS ?7 AND is_final=?8 \
              FROM session_search_messages WHERE session_ref=?1 AND message_id=?2",
@@ -192,25 +250,11 @@ pub(super) fn upsert_observation_impl(
     if duplicates {
         return Err(Error::InvalidMessage);
     }
-    // A legacy or old ambiguous revision cannot establish normalized coverage.
-    // A partial page can retain a full base only when it adds no unseen rows.
-    // Appended native projections may omit reasoning or other intermediate rows.
-    let preserves_full = !force_partial
-        && had_normalized_rows
-        && stats.inserted == 0
-        && saved.as_ref().is_some_and(|(revision, truncated)| {
-            !*truncated && revision.starts_with(COMPLETE_REVISION)
-        });
-    let truncated = !complete && !preserves_full;
-    let prefix = if truncated {
-        PARTIAL_REVISION
-    } else {
-        COMPLETE_REVISION
-    };
+    let ClosingState { truncated, prefix, state_changed } = closing_state(
+        saved.as_ref(), had_normalized_rows, stats.inserted, complete, force_partial,
+    );
     stats.deleted = deleted;
-    stats.state_changed = saved.as_ref().is_none_or(|(revision, old_truncated)| {
-        *old_truncated != truncated || !revision.starts_with(prefix)
-    });
+    stats.state_changed = state_changed;
     if stats.changed() > 0 {
         // A revision is allocated only after a real change. Reads and repeated
         // identical snapshots preserve it, so existing pagination stays stable.

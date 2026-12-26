@@ -24,6 +24,7 @@ impl Sessions {
         let Some((remote, saved_target)) = self.bound_route(config.provider, id)? else {
             return Ok(false);
         };
+        self.take_up(config, &remote).await;
         if let Some(hint) = &self.answer_ready
             && hint.binding.conversation == remote
             && let Some(active) = &hint.active
@@ -73,6 +74,7 @@ impl Sessions {
         remote: &str,
         target: Option<&str>,
     ) -> Result<&mut Page, RpcError> {
+        self.take_up(config, remote).await;
         if let Some((route, page)) = &mut self.writer
             && route == remote
         {

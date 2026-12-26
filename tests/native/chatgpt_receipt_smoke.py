@@ -23,6 +23,7 @@ def run(stack, bins, root):
     world = World(root)
     stack.callback(world.close)
     world.flag("limit-after-send", "1")
+    world.flag("rendered-prompt")  # read when a page loads: from the start
     home = root / "home"
     home.mkdir(mode=0o700)
     env = base_env(home)
@@ -41,16 +42,57 @@ def run(stack, bins, root):
     exact(own, [], "no request of ours after the click")
     diag = [line for found in home.rglob("native-diag.log") for line in found.read_text().splitlines()]
     exact([line for line in diag if "cooldown armed" in line], [], "no cooldown of the profile from our own reads")
+    arrives_as_written(rpc, world, created)
     refuse_too_long(rpc, world, created)
-    return {"seconds": round(took, 1)}
+    second = follow_up_drawn_otherwise(rpc, world, home, created)
+    return {"seconds": round(took, 1), "drawn_otherwise_seconds": second}
+
+
+def arrives_as_written(rpc, world, created):
+    """Live 25.12 (pro100): the site's editor sent `\\_\\_init\\_\\_`, `\\*.rs`, `&#x20; \\- nested` and every address twice, so the
+    model read commands and code that nobody wrote. What the site gets is what herder was given."""
+    for key, text in (
+        ("lines", "Ответь: ГОТОВ\nсм. https://a.example/b/pull/1 тут\n\n# не заголовок\n- item\n  - nested\n1. first\n\tls ~/a_b/*.rs | grep __init__\n```rust\nlet x = \"<t>\"; // C:\\\\new\n```\nend & done"),
+        ("end", "Ответь: ГОТОВ, __init__\nи *.rs\n"),
+        ("line", "Ответь: ГОТОВ, см. https://a.example/c_d и `x = a[0]` в __init__"),
+    ):
+        sent = mutate(rpc, "deliver_message", {"session_ref": created["create"]["session_ref"], "request_key": f"literal-{key}", "message": text, "mode": "start"})
+        exact(sent.get("outcome"), "confirmed", f"the text with marks is sent ({key}): {sent}")
+        exact(world.rows("send")[-1]["text"], text.strip(), f"the site gets the text as it was written ({key})")
+
+
+def follow_up_drawn_otherwise(rpc, world, home, created):
+    """A prompt into a known chat, on a tab whose network script says nothing and whose page data lag, drawn by the page not
+    as we typed it. Live 25.12 (maha, 637f7f5b): the receipt read `text_differs` for 45 and 113 seconds, the profile's
+    one runner was held all that time and every other chat waited. The one prompt drawn after the last known one is ours."""
+    for name in ("drop-start", "stale"):
+        world.flag(name)
+    # Twice: at the second one the page's data lack the first, which the tab draws, and it must not pass for the new one.
+    for turn in ("first", "second"):
+        started = time.monotonic()
+        answer, _ = owner_task(rpc, "deliver_message", {"session_ref": created["create"]["session_ref"], "request_key": f"drawn-{turn}",
+                                                        "message": f"Прочитай <run id> {turn} и ответь: ГОТОВ", "mode": "start"})
+        took = time.monotonic() - started
+        sent = answer["result"]["structuredContent"]
+        exact(sent.get("outcome"), "confirmed", f"the drawn prompt is the receipt ({turn}): {sent}")
+        exact(took < 30, True, f"confirmed in seconds ({took:.0f} s)")
+        wait_for(lambda: len(world.rows("send")) == len([row for row in world.rows("event") if row["name"] == "done"]), 30)
+    diag = "\n".join(found.read_text() for found in home.rglob("native-diag.log"))
+    exact("receipt accepted from the only new prompt the tab draws" in diag, True, f"the receipt came from the page, not from the text: {diag[-1500:]}")
+    for name in ("drop-start", "stale"):
+        world.flag(name, on=False)
+    return round(took, 1)
 
 
 def refuse_too_long(rpc, world, created):
     """A text longer than the browser takes is refused before any click, and the sender is told that reason and
     what to do: `browser_before_send` read as a passing trouble of the page, worth one more try with the same text."""
+    fits = mutate(rpc, "deliver_message", {"session_ref": created["create"]["session_ref"], "request_key": "long",
+                                           "message": "я" * 23_990 + " ГОТОВ", "mode": "start"})
+    exact(fits.get("outcome"), "confirmed", f"a text of the longest length is sent: {fits}")
     sent = len(world.rows("event"))
     answer, _ = owner_task(rpc, "deliver_message", {"session_ref": created["create"]["session_ref"], "request_key": "too-long",
-                                                    "message": "я" * 16_001, "mode": "start"})
+                                                    "message": "я" * 24_001, "mode": "start"})
     refusal = answer["result"]["structuredContent"]
     exact([refusal.get(key) for key in ("reason", "field", "effect")], ["message_too_long", "message", "none"], f"the refusal names its reason: {refusal}")
     exact(len(world.rows("event")), sent, "nothing was sent")

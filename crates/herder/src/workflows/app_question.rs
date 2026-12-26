@@ -61,6 +61,7 @@ impl WorkflowApplication {
                 dispatch["last_message_id"] = question["message_id"].clone();
                 dispatch["last_activity_at"] = json!(unix_ms());
                 dispatch["idle_probe"] = Value::Null;
+                dispatch["idle_delivery_key"] = Value::Null;
             }
         });
         true

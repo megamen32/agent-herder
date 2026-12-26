@@ -366,6 +366,39 @@ pub(super) struct GoalSet {
     /// that time herder asks you first; without an answer within an hour any
     /// agent of the project may take it. Empty string: no time.
     due: Option<String>,
+    /// Shared item: ids to close first. Until then nobody is asked to do it;
+    /// then its assignee gets a letter with their results. Name only items
+    /// whose result it needs or that touch the same files.
+    after: Option<Vec<String>>,
+    /// Shared item: S routine, M clear but real work, L hard or unclear.
+    /// Join jobs of a few minutes into one item: every worker pays for its start.
+    size: Option<GoalSize>,
+    /// Shared item started from `goal_list {start}`: what the worker answered.
+    /// herder closes it, gives it to stronger models or returns it to its author.
+    answer: Option<GoalAnswer>,
+}
+#[derive(JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+pub(super) struct GoalAnswer {
+    outcome: GoalOutcome,
+    result: String,
+}
+#[derive(JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[allow(dead_code)]
+pub(super) enum GoalOutcome {
+    Done,
+    NotDone,
+    /// No answer came.
+    Lost,
+}
+#[derive(JsonSchema)]
+#[allow(dead_code)]
+pub(super) enum GoalSize {
+    S,
+    M,
+    L,
 }
 #[derive(JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -403,6 +436,9 @@ pub(super) struct GoalList {
     cwd: Option<String>,
     /// Also done and cancelled goals.
     all: Option<bool>,
+    /// For the program that hands out a plan: only the items of the topic to
+    /// start now, with at most this many in work.
+    start: Option<u32>,
 }
 
 pub(super) fn coordination_schema(name: &str) -> Option<serde_json::Value> {

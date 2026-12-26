@@ -10,7 +10,7 @@ use std::time::Instant;
 
 /// One replay step: runs `main(args)` against the journal; a missing entry suspends the step.
 pub fn run_replay(input: ReplayInput<'_>, controls: ReplayControls) -> StepResult {
-    let ReplayInput { source, journal, args, stable_ask_keys, tool_owners } = input;
+    let ReplayInput { source, journal, args, key_scheme, tool_owners } = input;
     let ReplayControls { cancelled, cpu, native_loader, synchronous_test_gate } = controls;
     let runtime = match Runtime::new() {
         Ok(runtime) => runtime,
@@ -73,7 +73,10 @@ pub fn run_replay(input: ReplayInput<'_>, controls: ReplayControls) -> StepResul
             .set("__lookup", host_lookup)
             .map_err(|error| error.to_string())?;
         ctx.globals()
-            .set("__stableAskKeys", stable_ask_keys)
+            .set("__stableAskKeys", key_scheme.stable_asks)
+            .map_err(|error| error.to_string())?;
+        ctx.globals()
+            .set("__encodedStepNames", key_scheme.encoded_step_names)
             .map_err(|error| error.to_string())?;
         ctx.globals()
             .set("__hash", Func::from(|value: String| digest(value.as_bytes())[..16].to_owned()))

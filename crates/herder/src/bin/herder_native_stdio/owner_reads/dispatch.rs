@@ -10,6 +10,16 @@ pub async fn call(
     policy: &Arc<OwnerPolicy>,
     instance: &InstanceRef,
 ) -> Option<CallToolResult> {
+    if matches!(request, catalog::Request::Session(catalog::Session::PermissionStateForPanel { .. })) {
+        use herder::application::scoped_stop::BoundedFreshRootCreate;
+        let supported = adapter.instance() == instance
+            && adapter.capabilities()["methods"].as_array()
+                .is_some_and(|methods| methods.iter().any(|method| method == "getPermissionState"));
+        return Some(permission_state::read(identity, policy, instance, request, supported, &|address| {
+            adapter.owner_read("getPermissionState", json!({"id":address.native_session_id}))
+                .map_err(|_| "source_unavailable")
+        }));
+    }
     let mut result = handle(
         identity,
         caller_session,

@@ -25,6 +25,7 @@ function drawnText(node) {
   return labels.reverse().reduce((text, label) => text.endsWith(label) ? text.slice(0, -label.length).trim() : text, (node.innerText ?? '').trim());
 }
 async function readChatGpt(request, {list, activity, conversation, newestFirst, messageText, validId, publicMessage, readFailedBoundary, filesOf, sameAccount, fail, exact, surface}) {
+  const pageBusy = () => { try { return exact(request.id) && surface().busy; } catch { return false; } }; // An aid: no word of it, no change.
   if (request.op === 'list') {
     const ids = new Set();
     const size = Math.min(100, request.limit);
@@ -157,7 +158,7 @@ async function readChatGpt(request, {list, activity, conversation, newestFirst, 
     }
     if (extra.length) {
       if (!exact(id) || !await sameAccount()) fail('account');
-      return {id, messages:messages.map(item=>item.message).concat(extra), ...(merged.length && {merged}), omitted:true, contiguous_tail_start:null};
+      return {id, messages:messages.map(item=>item.message).concat(extra), page_busy:pageBusy(), ...(merged.length && {merged}), omitted:true, contiguous_tail_start:null};
     }
   }
   let watchdog_nodes;
@@ -184,7 +185,7 @@ async function readChatGpt(request, {list, activity, conversation, newestFirst, 
   let page_nodes = [];
   if (!request.watchdogCacheOnly && exact(id)) try { page_nodes = pageNodes(); } catch {}
   if (!await sameAccount()) fail('account');
-  return {id, messages: messages.map(item => item.message), ...(page_nodes.length && {page_nodes}), ...(merged.length && {merged}), omitted: count === 180 || messages.length !== count || traversed === 1024,
+  return {id, messages: messages.map(item => item.message), page_busy: pageBusy(), ...(page_nodes.length && {page_nodes}), ...(merged.length && {merged}), omitted: count === 180 || messages.length !== count || traversed === 1024,
     contiguous_tail_start: contiguousTailStart(messages), ...(watchdog_nodes && {watchdog_nodes})};
 }
 return readChatGpt;

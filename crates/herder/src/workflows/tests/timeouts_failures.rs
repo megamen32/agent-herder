@@ -162,8 +162,9 @@ async fn workflow_wall_timeout_waits_for_correction_before_stopping() {
                             json!({"outcome":"confirmed","native_receipt_id":"T2"}),
                         ));
                     }
-                    catalog::Request::Stop(catalog::Stop::Stop { request_key, .. }) => {
+                    catalog::Request::Stop(catalog::Stop::Stop { request_key, expected_delivery_key, .. }) => {
                         assert!(request_key.ends_with(":schema:1"));
+                        assert_eq!(expected_delivery_key.as_ref(), Some(request_key));
                     }
                     _ => {}
                 }
@@ -216,7 +217,10 @@ async fn workflow_wall_timeout_waits_for_correction_before_stopping() {
     application
         .jobs
         .update(&run.id, |job| {
-            job.result.as_mut().unwrap()["dispatch"]["0:agent.ask"]["started_at"] = json!(1);
+            let dispatch = &mut job.result.as_mut().unwrap()["dispatch"]["0:agent.ask"];
+            dispatch["started_at"] = json!(1);
+            dispatch["idle_probe"] = json!(true); // an earlier probe whose receipt never came
+            dispatch["idle_delivery_key"] = json!("earlier-probe");
         })
         .unwrap();
     application.tick();

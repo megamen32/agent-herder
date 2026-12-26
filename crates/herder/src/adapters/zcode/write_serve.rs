@@ -288,7 +288,18 @@ impl Writes {
     /// before the boundary clears the mark; an unknown outcome stays pending.
     fn cold(&self, rt: &Runtime, journal: &Journal, session: &str, options: &Value, cwd: &str) -> Reply {
         let input = options["inputId"].as_str().unwrap_or_default();
+        let mark = cold_key(options, session, cwd).ok_or_else(|| refused(COLD_ENVELOPE))?;
         if cold_handoff::send::repeats(&journal.sessions, input) {
+            if journal.pending.as_deref() != Some(&mark)
+                && journal.sessions.get(&mark).is_some_and(|owner| owner == session)
+                && let Some(saved) = journal.receipts.get(&mark)
+                && let Ok(receipt) = serde_json::from_str::<Value>(saved)
+                && receipt["ok"] == true
+                && receipt["admitted"] == true
+                && receipt["inputId"] == input
+            {
+                return Ok(receipt);
+            }
             return Err(refused(write_route::REPEATED_INPUT));
         }
         cold_handoff::send::gate(
@@ -301,7 +312,6 @@ impl Writes {
         .map_err(|reason| refused(&reason))?;
         // Attachments are checked before the mark and the boundary: a refusal here is proven.
         send_attachments::check(&options["images"]).map_err(|error| refused(&send_attachments::refusal_reason(&error)))?;
-        let mark = cold_key(options, session, cwd).ok_or_else(|| refused(COLD_ENVELOPE))?;
         let mut outcome = None;
         let fenced = self.store.send(journal, session, &mark, || {
             let result = self.cold_attempt(rt, journal, session, options, cwd);

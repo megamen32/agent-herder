@@ -133,3 +133,52 @@ fn failed_turn_retains_existing_native_message_from_exact_session_and_command() 
     let fault=sync_reply(outcome,"i",receipt).unwrap_err();
     assert_eq!(fault.data.unwrap()["nativeInputMessageId"],"expected");
 }
+
+#[test]
+fn cold_repeat_returns_saved_receipt() {
+    use crate::domain::address::{InstanceRef, NodeRef};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path(), "test-host", "test-instance").unwrap();
+    let mut journal = store.load().unwrap();
+    let options = json!({"inputId": "repeat-input", "message": "hello", "queue": true});
+    let mark = cold_key(&options, "session", "/workspace").expect("valid cold envelope");
+    let receipt = json!({"ok": true, "admitted": true, "inputId": "repeat-input", "pending": true, "nonRetryable": true});
+    journal.sessions.insert(mark.clone(), "session".into());
+    journal.receipts.insert(mark.clone(), receipt.to_string());
+    let instance = ZcodeInstance::new(
+        InstanceRef { node: NodeRef("test-node".into()), instance_id: "test-instance".into() },
+        dir.path().to_path_buf(),
+    ).unwrap();
+    let effects = std::sync::Arc::new(AtomicUsize::new(0));
+    let observed = effects.clone();
+    let writes = Writes {
+        instance,
+        default_cwd: "/workspace".into(),
+        created: Mutex::new(HashMap::new()),
+        native: dir.path().join("absent-native.sqlite"),
+        store,
+        generation: journal.generation,
+        pin: None,
+        hold: Box::new(move |_| {
+            observed.fetch_add(1, Ordering::SeqCst);
+            panic!("repeat must not enter the send effect")
+        }),
+    };
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let before = serde_json::to_value(writes.store.load().unwrap()).unwrap();
+    let mut changed = options.clone();
+    changed["message"] = json!("different content");
+    let mut unknown = journal.clone();
+    unknown.receipts.remove(&mark);
+    let mut pending = unknown.clone();
+    pending.pending = Some(mark.clone());
+    for (state, request) in [(&journal, &changed), (&unknown, &options), (&pending, &options)] {
+        let fault = writes.cold(&rt, state, "session", request, "/workspace").unwrap_err();
+        assert_eq!(fault.data, Some(json!({"reason": write_route::REPEATED_INPUT})));
+    }
+    let actual = writes.cold(&rt, &journal, "session", &options, "/workspace");
+    assert_eq!(effects.load(Ordering::SeqCst), 0);
+    assert_eq!(serde_json::to_value(writes.store.load().unwrap()).unwrap(), before);
+    assert_eq!(actual.ok(), Some(receipt));
+}

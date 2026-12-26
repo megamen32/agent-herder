@@ -50,14 +50,17 @@ jobs:
         run: |
           python3 tests/native/test_browser_fixture_needed.py
           run=true
+          permission_ui=true
           if [ -n "$PR" ]; then
             gh api "repos/${{ github.repository }}/pulls/$PR/files" --paginate --jq '.[].filename' > "$RUNNER_TEMP/changed.txt"
             run=$(python3 scripts/browser-fixture-needed.py "$LABELS" < "$RUNNER_TEMP/changed.txt")
+            permission_ui=$(python3 scripts/browser-fixture-needed.py "$LABELS" permission-ui < "$RUNNER_TEMP/changed.txt")
           fi
           echo "run=$run" >> "$GITHUB_OUTPUT"
-          echo "browser fixture needed: $run"
+          echo "permission_ui=$permission_ui" >> "$GITHUB_OUTPUT"
+          echo "browser fixture needed: $run; permission UI: $permission_ui"
       - uses: actions/setup-node@v4
-        if: steps.needed.outputs.run == 'true'
+        if: steps.needed.outputs.run == 'true' || steps.needed.outputs.permission_ui == 'true'
         with:
           node-version: '22'
       - name: Fetch browser-chat-kit next to the checkout (build.mjs reads ../browser-chat-kit)
@@ -79,6 +82,9 @@ jobs:
           fi
           npm install --prefix "$RUNNER_TEMP/herder-recovery-cli" --ignore-scripts --no-save --no-audit --no-fund \
             'codex-native@npm:@openai/codex@0.170.0-linux-x64' '@opencode/cli-linux-x64@2.3.0' 'playwright-core@1.61.1'
+      - name: Install only the pinned Playwright for permission UI changes
+        if: steps.needed.outputs.run != 'true' && steps.needed.outputs.permission_ui == 'true'
+        run: npm install --prefix "$RUNNER_TEMP/herder-recovery-cli" --ignore-scripts --no-save --no-audit --no-fund 'playwright-core@1.61.1'
       # A PR only reads the cache of main: a cache saved by a PR is invisible to other PRs and evicts the shared one.
       - uses: Swatinem/rust-cache@v2
         if: steps.needed.outputs.run == 'true'
@@ -95,13 +101,25 @@ jobs:
           cargo build --locked --manifest-path deploy/fleet/owner-bootstrap/Cargo.toml
           cargo test --locked --manifest-path crates/herder/Cargo.toml --test browser_registration --no-run
       - name: Install the pinned Chromium
-        if: steps.needed.outputs.run == 'true'
+        if: steps.needed.outputs.run == 'true' || steps.needed.outputs.permission_ui == 'true'
         shell: bash
         run: |
           echo "PLAYWRIGHT_MODULE=$RUNNER_TEMP/herder-recovery-cli/node_modules/playwright-core/index.mjs" >> "$GITHUB_ENV"
           echo "PLAYWRIGHT_BROWSERS_PATH=$RUNNER_TEMP/herder-playwright-browsers" >> "$GITHUB_ENV"
           PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/herder-playwright-browsers" \
             node "$RUNNER_TEMP/herder-recovery-cli/node_modules/playwright-core/cli.js" install chromium --no-shell
+      - name: Verify informed ordered permission panel using the pinned Chromium
+        if: steps.needed.outputs.permission_ui == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
+          npm ci --ignore-scripts
+          npm run build:core
+          npx --no-install vite build --config vite.config.ts
+          export HERDER_FIXTURE_CHROMIUM="$(node --input-type=module -e 'const {chromium}=await import(process.env.PLAYWRIGHT_MODULE); console.log(chromium.executablePath())')"
+          mkdir -p "$RUNNER_TEMP/browser-fixture"
+          node tests/native/web_ui_permission_reply.mjs | tee "$RUNNER_TEMP/browser-fixture/permission-panel.log"
       - name: Deliveries, recovery, sends and pages at once
         if: steps.needed.outputs.run == 'true'
         shell: bash
@@ -109,7 +127,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/browser-fixture"
           BIN_DIR="$CARGO_TARGET_DIR/debug" OUT="$RUNNER_TEMP/browser-fixture" tests/native/browser_fixture_lanes.sh
       - name: Keep fixture receipts for diagnosis
-        if: always() && steps.needed.outputs.run == 'true'
+        if: always() && (steps.needed.outputs.run == 'true' || steps.needed.outputs.permission_ui == 'true')
         uses: actions/upload-artifact@v4
         with:
           name: browser-fixture-receipts

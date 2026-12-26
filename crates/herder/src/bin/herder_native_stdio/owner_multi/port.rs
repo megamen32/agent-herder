@@ -1,5 +1,6 @@
 use super::*;
 use super::roster::{Roster, snapshot};
+use herder::workflows::fleet_route::{FleetTarget, fleet_route};
 
 /// Lets a workflow `ask` route step create, prompt and read a child session
 /// on any owner instance of this process. Each call runs through that
@@ -20,43 +21,14 @@ impl FleetPort {
     }
 }
 
-/// The owner one fleet call goes to.
-#[derive(Debug, PartialEq, Eq)]
-enum FleetTarget<'a> {
-    Instance(&'a str),
-    Session(&'a str),
-}
-
-/// Pure: the owner and the access of one workflow call. None for a call this port does not carry,
-/// such as a list that names no instance: it would have no single owner to answer it.
-fn fleet_route(
-    request: &herder::mcp::catalog::Request,
-) -> Option<(FleetTarget<'_>, herder::mcp::catalog::Access)> {
-    use herder::mcp::catalog::{Access, Create, Deliver, Request, Session, Sessions, Stop};
-    match request {
-        Request::Create(Create::Named { instance_ref, .. }) => {
-            Some((FleetTarget::Instance(instance_ref), Access::Mutate))
-        }
-        Request::Sessions(Sessions::List {
-            instance_ref: Some(instance_ref),
-            ..
-        }) => Some((FleetTarget::Instance(instance_ref), Access::Read)),
-        Request::Deliver(Deliver::Session { session_ref, .. })
-        | Request::Stop(Stop::Stop { session_ref, .. }) => {
-            Some((FleetTarget::Session(session_ref), Access::Mutate))
-        }
-        Request::Deliver(Deliver::Receipt { session_ref, .. })
-        | Request::Session(
-            Session::Status { session_ref }
-            | Session::Messages { session_ref, .. }
-            | Session::Search { session_ref, .. }
-            | Session::LastAssistant { session_ref },
-        ) => Some((FleetTarget::Session(session_ref), Access::Read)),
-        _ => None,
-    }
-}
-
 impl herder::mcp::transport::ApplicationPort for FleetPort {
+    fn instance_harness(&self, instance_ref: &str) -> Option<String> {
+        let owner = MultiOwner {
+            bindings: snapshot(&self.bindings)?,
+        };
+        owner.by_instance(instance_ref).ok().map(|binding| binding.harness.clone())
+    }
+
     fn call<'a>(
         &'a self,
         _identity: &'a herder::auth::identity::ConnectionIdentity,
@@ -98,39 +70,5 @@ pub(super) fn native_reference_unavailable(
         CallToolResult::structured_error(value).into()
     } else {
         denied("session_unavailable")
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use herder::mcp::catalog::{Access, Request, Session, Sessions};
-
-    fn list(instance_ref: Option<&str>) -> Request {
-        Request::Sessions(Sessions::List {
-            project_ref: None,
-            node_ref: None,
-            instance_ref: instance_ref.map(str::to_owned),
-            cursor: None,
-            scope: None,
-            archived: None,
-            parent: None,
-            panel_snapshot: false,
-            limit: Some(50),
-            status: None,
-        })
-    }
-
-    #[test]
-    fn fleet_route_carries_the_reads_of_the_session_autopilot() {
-        // The autopilot lists one instance and reads its sessions through this port. A call that is not
-        // carried comes back as no answer at all (seen live 23.12.2026 as `no_port`).
-        assert_eq!(
-            fleet_route(&list(Some("opencode-local"))).map(|(target, access)| (target, access == Access::Read)),
-            Some((FleetTarget::Instance("opencode-local"), true))
-        );
-        assert!(fleet_route(&list(None)).is_none(), "a list without an instance has no single owner");
-        let status = Request::Session(Session::Status { session_ref: "session:a".into() });
-        assert_eq!(fleet_route(&status).map(|(target, _)| target), Some(FleetTarget::Session("session:a")));
     }
 }

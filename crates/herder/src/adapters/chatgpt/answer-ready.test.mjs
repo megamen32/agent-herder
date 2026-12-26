@@ -30,7 +30,7 @@ function fixture() {
     document: {documentElement: {}, querySelectorAll: selector => {
       domReads++;
       return selector === 'button'
-        ? (busy ? [{getAttribute: name => name === 'data-testid' ? 'stop-button' : null}] : [])
+        ? (busy ? [{getAttribute: name => name === 'aria-label' ? 'Stop' : null}] : [])
         : (messageId ? [{getAttribute: () => messageId}] : []);
     }},
     MutationObserver: class {

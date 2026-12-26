@@ -95,3 +95,28 @@ fn a_wait_for_the_disk_does_not_take_a_thread_of_the_server() {
     });
     assert!(seen.recv().unwrap(), "nothing else ran while the disk was slow");
 }
+
+/// Live 26.12 05:46: a cancelled run with 42 finished commands recorded each of
+/// them again every second. Nothing in it changed, yet the whole store was
+/// written each time, 43 MB/s without an end.
+#[cfg(unix)]
+#[test]
+fn a_change_that_changes_nothing_is_not_written() {
+    use std::os::unix::fs::MetadataExt;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("jobs.json");
+    let registry = JobRegistry::open(&path).unwrap();
+    let job = registry.start("workflow", "same", None).unwrap();
+    let note = |text: &str| {
+        let text = text.to_owned();
+        registry.update(&job.id, move |job| job.status_message = Some(text)).unwrap().unwrap()
+    };
+    let saved = note("stopped");
+    // Every save replaces the file; while this one is open its inode is not used again.
+    let kept = std::fs::File::open(&path).unwrap();
+    let is_kept = || std::fs::metadata(&path).unwrap().ino() == kept.metadata().unwrap().ino();
+    assert_eq!(note("stopped"), saved, "nothing happened to the job, so its time stands still too");
+    assert!(is_kept(), "the store was written again");
+    assert_eq!(note("stopped again").status_message.as_deref(), Some("stopped again"));
+    assert!(!is_kept());
+}

@@ -372,3 +372,65 @@ export function StateSeparationRows({
     </section>
   );
 }
+
+// Named session evidence is intentionally separate from the fleet summary and
+// native runtime status. Request only on an explicit click: the existing
+// diagnostic route also probes the other four dimensions.
+type NamedStopTarget = {hostId:string;harness:string;sessionId:string};
+type NamedStopValue = "held" | "clear" | "unknown";
+export function namedStopPath(target:NamedStopTarget):string|undefined {
+  const valid=(value:string)=>typeof value==="string" && Boolean(value) && value===value.trim()
+    && new TextEncoder().encode(value).length<=4096 && !/[\x00-\x1f\x7f-\x9f]/u.test(value);
+  if(![target.hostId,target.harness,target.sessionId].every(valid))return undefined;
+  return STATE_SEPARATION_ENDPOINT+"?"+new URLSearchParams({hostId:target.hostId,harness:target.harness,sessionId:target.sessionId});
+}
+export function decodeNamedStop(raw:unknown):NamedStopValue {
+  if(!raw||typeof raw!=="object"||Array.isArray(raw))return "unknown";
+  const view=raw as SeparatedStateView;
+  if(view.ok!==true||!Array.isArray(view.dimensions))return "unknown";
+  const rows=view.dimensions.filter(row=>row?.key==="session_stop");
+  if(rows.length!==1)return "unknown";
+  const row=rows[0];
+  if(row.known!==true||row.source!=="session_context (human_stop.held)")return "unknown";
+  if(row.state==="active"&&row.active===true&&row.facts?.held===true)return "held";
+  if(row.state==="inactive"&&row.active===false&&row.facts?.held===false)return "clear";
+  return "unknown";
+}
+export function NamedSessionStopStatus({target,verified}:{target:NamedStopTarget;verified:boolean}):React.ReactElement {
+  const path=verified?namedStopPath(target):undefined;
+  return <NamedStopReading key={JSON.stringify([target.hostId,target.harness,target.sessionId,path??null])} path={path}/>;
+}
+function NamedStopReading({path}:{path?:string}):React.ReactElement {
+  const [result,setResult]=React.useState<NamedStopValue|"loading"|"unread"|"failed">("unread");
+  const [readAt,setReadAt]=React.useState<Date|null>(null);
+  const [now,setNow]=React.useState(()=>new Date());
+  const pending=React.useRef<AbortController|null>(null);
+  React.useEffect(()=>()=>pending.current?.abort(),[]);
+  React.useEffect(()=>{
+    if(!readAt)return;
+    const timer=window.setInterval(()=>setNow(new Date()),10_000);
+    return ()=>window.clearInterval(timer);
+  },[readAt]);
+  const read=async()=>{
+    if(!path||pending.current)return;
+    const controller=new AbortController();pending.current=controller;
+    setReadAt(null);setResult("loading");
+    try{
+      const response=await fetch(path,{method:"GET",cache:"no-store",signal:controller.signal});
+      if(!response.ok)throw Error("named stop unavailable");
+      const value=decodeNamedStop(await response.json());
+      if(controller.signal.aborted)return;
+      const at=new Date();setNow(at);setReadAt(at);setResult(value);
+    }catch{
+      if(!controller.signal.aborted)setResult("failed");
+    }finally{if(pending.current===controller)pending.current=null;}
+  };
+  const stale=readAt!==null&&now.getTime()-readAt.getTime()>=STATE_SEPARATION_STALE_MS;
+  const message=!path?"Владелец сессии не подтверждён":result==="loading"?"Состояние читается…":stale?"Данные устарели — состояние неизвестно":result==="held"?"Остановка действует":result==="clear"?"Остановка не действует":result==="unknown"?"Состояние неизвестно":result==="failed"?"Состояние не прочитано":"Состояние ещё не запрошено";
+  return <section className="settings-block" aria-label="Явная остановка сессии">
+    <span className="eyebrow">ЯВНАЯ ОСТАНОВКА СЕССИИ</span>
+    <p role="status">{message}</p>
+    <small className="settings-hint">Только состояние удержания у владельца сессии, не режим работы агента.{readAt? " "+stateSeparationReadAtText(readAt,now):""}</small>
+    <button type="button" className="quiet-button" disabled={!path||result==="loading"} onClick={()=>void read()}>Проверить остановку</button>
+  </section>;
+}

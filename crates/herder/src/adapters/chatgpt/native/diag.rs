@@ -2,6 +2,10 @@
 //! journal. The page reports short codes only; a CDP failure carries its own message (for
 //! example "Another debugger is already attached"). Never the draft, an answer or a handle.
 
+use crate::adapters::browser::BrowserSubmitError;
+#[cfg(test)]
+use crate::adapters::browser::Refusal;
+
 /// The runner's stderr is /dev/null under the launcher, so the line goes to a file in its working
 /// directory (the instance home) as well. Best effort: a log must never fail a send.
 const FILE: &str = "native-diag.log";
@@ -56,6 +60,22 @@ fn kind(value: &serde_json::Value, key: &str) -> &'static str {
     }
 }
 
+/// Where the time of a send into a Dot went: how long each step took, from the moments it ended at (ms since the start).
+pub(super) fn dot_steps(ends: &[(&str, u128)], outcome: &Result<String, BrowserSubmitError>) -> String {
+    let outcome = match outcome {
+        Ok(_) => "confirmed",
+        Err(BrowserSubmitError::Unknown) => "unknown",
+        Err(_) => "not_sent",
+    };
+    let mut from = 0;
+    let steps = ends.iter().map(|(step, end)| {
+        let took = end.saturating_sub(from);
+        from = *end;
+        format!(" {step}={took}")
+    });
+    format!("chatgpt Dot send steps ms:{} outcome={outcome}", steps.collect::<String>())
+}
+
 /// The shape (never the ids) of one first-send receipt read, for the steps that did not end the wait.
 pub(super) fn receipt(attempt: u64, read: Option<&serde_json::Value>) -> String {
     match read {
@@ -107,6 +127,10 @@ fn only_codes_and_short_messages_reach_the_journal() {
         (5, Some(json!({"id": null})), "chatgpt native op=receipt attempt=5 id=null messageId=absent"),
     ] {
         assert_eq!(receipt(attempt, read.as_ref()), expected);
+    }
+    assert_eq!(dot_steps(&[("task", 90), ("composer", 2_090), ("typed", 2_500)], &Err(BrowserSubmitError::Unknown)), "chatgpt Dot send steps ms: task=90 composer=2000 typed=410 outcome=unknown");
+    for (outcome, word) in [(Ok("room~id".to_owned()), "confirmed"), (Err(BrowserSubmitError::BeforeSend), "not_sent"), (Err(BrowserSubmitError::Refused(Refusal::Editor)), "not_sent")] {
+        assert_eq!(dot_steps(&[], &outcome), format!("chatgpt Dot send steps ms: outcome={word}"));
     }
     let long = "x".repeat(500);
     assert!(cdp("click", &long).is_some_and(|line| line.len() < 220));
