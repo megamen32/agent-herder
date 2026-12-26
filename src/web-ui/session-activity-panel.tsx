@@ -106,26 +106,41 @@ export function sessionAutomationTransition<T>(current: SessionAutomationObserva
   return current.scope === scope ? {...current, ...patch} : current;
 }
 
+/** The server stores policy by harness/id. A different visit needs a read, not the earlier receipt. */
+export function revisitNeedsAutomationRead(origin: AutomationScope, current: AutomationScope | undefined): boolean {
+  return Boolean(current && current !== origin && current.harness === origin.harness && current.id === origin.id);
+}
+
 function useScopedAutomation<T extends SessionAutomationValue>(api: AutomationApi, scope: AutomationScope | undefined, resource: "autopilot" | "session-autostart", supported: boolean) {
   const [observation, setObservation] = React.useState<SessionAutomationObservation<T>>({});
   const [saving, setSaving] = React.useState(false);
   const gate = React.useRef(false);
+  const readEpoch = React.useRef(0);
+  const latest = React.useRef<{scope: AutomationScope; read: () => Promise<void>} | undefined>(undefined);
   const current = sessionAutomationView(scope, observation);
   const path = scope ? `/api/${resource}/sessions/${encodeURIComponent(scope.harness)}/${encodeURIComponent(scope.id)}` : "";
   const query = scope ? `${path}?cwd=${encodeURIComponent(scope.cwd)}` : "";
   const apply = (patch: SessionAutomationPatch<T>) => {
     if (scope) setObservation(previous => sessionAutomationTransition(previous, scope, patch));
   };
+  const read = async () => {
+    const epoch = ++readEpoch.current;
+    try {
+      const value = await api<T>(query);
+      if (epoch === readEpoch.current) apply({value, error: undefined});
+    } catch (error) {
+      if (epoch === readEpoch.current) apply({value: undefined, error: (error as Error).message});
+    }
+  };
+  React.useLayoutEffect(() => {
+    latest.current = scope && supported ? {scope, read} : undefined;
+    return () => { latest.current = undefined; };
+  }, [scope, supported]);
   React.useEffect(() => {
     setObservation({scope});
     if (!scope || !supported) return;
-    let cancelled = false;
-    void api<T>(query).then(value => {
-      if (!cancelled) apply({value, error: undefined});
-    }).catch(error => {
-      if (!cancelled) apply({value: undefined, error: (error as Error).message});
-    });
-    return () => { cancelled = true; };
+    void read();
+    return () => { readEpoch.current++; };
   }, [scope, supported]);
   const refresh = async () => {
     if (scope) apply({value: await api<T>(query)});
@@ -143,6 +158,8 @@ function useScopedAutomation<T extends SessionAutomationValue>(api: AutomationAp
       } catch (error) {
         apply({error: (error as Error).message});
       } finally {
+        const visit = latest.current;
+        if (visit && revisitNeedsAutomationRead(scope, visit.scope)) await visit.read();
         setSaving(false);
       }
     });

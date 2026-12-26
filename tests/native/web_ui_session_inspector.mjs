@@ -253,7 +253,7 @@ try {
       const response=scopedPage.waitForResponse(res=>res.request().method()==='GET'&&new URL(res.url()).pathname.startsWith('/api/autopilot/sessions/')&&decodeURIComponent(res.url()).includes(session.id),{timeout:10000});
       await scopedPage.evaluate(hash=>{location.hash=hash;},'/session/'+encodeURIComponent(targetKey(session)));
       await response;
-      await scopedPage.waitForFunction(title=>document.querySelector('.chat-pane')?.textContent?.includes(title),session.title);
+      await scopedPage.waitForFunction(({title,id})=>{const pane=document.querySelector('.chat-pane');return pane?.textContent?.includes(title)&&pane.dataset.detailsVerified==='true'&&pane.dataset.nativeSessionId===id;},{title:session.title,id:session.id});
       if(!await panel.isVisible())await scopedPage.getByRole('button',{name:'Панель сессии'}).click();
       if(await section.getAttribute('open')===null)await section.locator('summary').click();
       await toggle.waitFor();
