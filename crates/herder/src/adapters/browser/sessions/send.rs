@@ -198,7 +198,7 @@ impl Sessions {
         super::super::protocol::quiet_poll::forget(remote);
         let sent_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
         writer.set_model(model);
-        let submitted = writer.submit(Some(&place), text, files, recovery, input).await;
+        let submitted = writer.submit(Some(&place), text, files, recovery).await;
         // The tab keeps its lease while the turn runs: the events of the page script need it (see `page::hold`). Also
         // when the outcome is unknown (the click happened, nothing confirmed it): that is where the events are needed most.
         if matches!(submitted, Ok(_) | Err(Unknown)) && config.provider.reports_turn_end(remote) {

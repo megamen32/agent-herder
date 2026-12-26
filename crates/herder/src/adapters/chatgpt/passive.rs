@@ -577,7 +577,7 @@ async fn observe_mode(
     )
     .await
     .map_err(|error| cdp_passive_error(&error))?;
-    let mut reader = ChatGptReader::from_extension(connection, &read_account_pin(account), false);
+    let mut reader = ChatGptReader::from_connection(connection, &read_account_pin(account), false);
     let href = match reader.connection_mut().href().await {
         Ok(href) => href,
         Err(error) => {

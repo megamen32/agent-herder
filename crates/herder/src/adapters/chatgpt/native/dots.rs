@@ -98,7 +98,7 @@ impl ChatGptReader {
             Ok(ids)
         });
         // The account's Dots lead the list (fail open: none when they cannot be listed now).
-        let dots = if self.cdp.is_extension() { Vec::new() } else { self.dot_sessions().await };
+        let dots = self.dot_sessions().await;
         dots::listing(dots, chats, limit)
     }
 

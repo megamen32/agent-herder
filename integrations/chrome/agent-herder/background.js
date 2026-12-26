@@ -5,10 +5,8 @@ import "./task-worker.js";
 const peers = new Map();
 const anchors = new Map();
 const created = new Map();
-const recovering = new Set();
 const retry = "herder-reconnect";
 const heartbeat = JSON.stringify({ type: "heartbeat" });
-const unknown = { status: "unknown" };
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const originOf = (url) => {
@@ -83,56 +81,6 @@ async function projection(provider, tab, op, params) {
   return JSON.parse(injection.result);
 }
 
-async function hash(value) {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(value)));
-  return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
-}
-
-async function receiptKey(provider, { scope, id, requestKey }) {
-  return "receipt:" + await hash([provider, scope, id, requestKey]);
-}
-
-async function recover(provider, tab, params) {
-  const { scope, id, recovery, text, requestKey } = params;
-  const nativeId = value => typeof value === "string" && /^[A-Za-z0-9_-]{1,128}$/u.test(value);
-  if (provider !== "chatgpt" || !nativeId(id) || !nativeId(recovery?.turnId) || !nativeId(recovery?.inputItemId)
-      || recovery.turnId === recovery.inputItemId || !/^[a-f0-9]{64}$/u.test(scope)
-      || typeof text !== "string" || !text.trim() || text.length > 8000
-      || typeof requestKey !== "string" || !requestKey || requestKey.length > 4096) {
-    return { status: "not_sent" };
-  }
-  const key = "recovery:" + await hash([provider, scope, id, recovery.turnId, recovery.inputItemId]);
-  const digest = await hash([requestKey, text]);
-  // A reconnect may arrive before the previous socket's handler finishes.
-  if (recovering.has(key)) return unknown;
-  recovering.add(key);
-  try {
-    const previous = (await chrome.storage.local.get(key))[key];
-    if (previous) return previous.digest === digest ? previous.result : unknown;
-
-    // Record admission before the click. After a worker restart the same
-    // failed turn remains fenced until its result is known.
-    await chrome.storage.local.set({ [key]: { digest, result: unknown } });
-    const result = await projection(provider, tab, "recover", {
-      scope, id, recovery, text, ticket: digest,
-    });
-    if (result?.status === "not_sent") {
-      await chrome.storage.local.remove(key);
-      return result;
-    }
-    if (result?.status === "sent" && result.id === id && nativeId(result.messageId)) {
-      await chrome.storage.local.set({
-        [key]: { digest, result },
-        [await receiptKey(provider, params)]: result.messageId,
-      });
-      return result;
-    }
-    return unknown;
-  } finally {
-    recovering.delete(key);
-  }
-}
-
 async function dispatch(provider, operation, args) {
   if (operation === "create") return newTab(provider);
   if (operation === "list") {
@@ -152,19 +100,6 @@ async function dispatch(provider, operation, args) {
   if (operation === "location") {
     const url = new URL(href);
     return { href, origin: url.origin, path: url.pathname };
-  }
-  if (args.op === "recover") {
-    if (args.tab === null) throw new Error("invalid_tab");
-    return recover(provider, tab, args.params);
-  }
-  if (args.op === "recovery-receipt" && provider === "chatgpt") {
-    const account = await projection(provider, tab, "account", null);
-    if (account?.origin !== providers[provider] ||
-        ![account.scope, account.userioScope].includes(args.params.scope)) {
-      throw new Error("wrong_account");
-    }
-    const key = await receiptKey(provider, args.params);
-    return (await chrome.storage.local.get(key))[key] ?? null;
   }
   return projection(provider, tab, args.op, args.params);
 }

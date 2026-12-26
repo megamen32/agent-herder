@@ -176,28 +176,6 @@ impl ChatGptReader {
             .ok_or(ChatGptReadError::InvalidResponse)
     }
 
-    pub(crate) async fn recovery_receipt(
-        &mut self,
-        id: &str,
-        key: &str,
-    ) -> Result<Option<String>, ChatGptReadError> {
-        check_id(id)?;
-        if !self.cdp.is_extension() {
-            return Ok(None);
-        }
-        let params = json!({"scope": self.account_scope, "id": id, "requestKey": key});
-        let value = self
-            .cdp
-            .site("recovery-receipt", params, String::new)
-            .await
-            .map_err(ChatGptReadError::Cdp)?;
-        match value {
-            Value::Null => Ok(None),
-            Value::String(id) if native_id(&id) => Ok(Some(id)),
-            _ => Err(ChatGptReadError::InvalidResponse),
-        }
-    }
-
     /// Clears the shared home draft only when it is exactly `text`.
     pub(crate) async fn clear_home_draft(&mut self, text: &str) -> Result<bool, ChatGptReadError> {
         let value = self
@@ -323,7 +301,7 @@ impl ChatGptReader {
         text: &str,
         attachments: &[BrowserAttachment],
     ) -> Result<(String, String), BrowserSubmitError> {
-        self.submit_guarded(conversation_id, text, attachments, None, None)
+        self.submit_guarded(conversation_id, text, attachments, None)
             .await
     }
 
@@ -333,7 +311,6 @@ impl ChatGptReader {
         text: &str,
         attachments: &[BrowserAttachment],
         recovery: Option<&RecoveryInput>,
-        request_key: Option<&str>,
         prior_homes: Option<(Vec<String>, i64)>,
         arm_attempt: Option<&mut dyn FnMut(&[String], &str) -> Result<(), BrowserSubmitError>>,
     ) -> Result<(String, String), BrowserSubmitError> {
@@ -352,30 +329,6 @@ impl ChatGptReader {
             return if attachments.is_empty() && recovery.is_none() { self.submit_dot(remote, text).await } else { Err(BeforeSend) };
         }
         self.verify_chat_mode().await.map_err(|_| BeforeSend)?;
-        if let Some(recovery) = recovery
-            && self.cdp.is_extension()
-        {
-            let id = conversation_id.ok_or(BeforeSend)?;
-            let request_key = request_key.ok_or(BeforeSend)?;
-            let args = json!({ "scope": self.account_scope, "id": id, "text": text,
-                "recovery": recovery, "requestKey": request_key });
-            let response = self
-                .cdp
-                .site("recover", args, String::new)
-                .await
-                .map_err(|_| Unknown)?;
-            if response["status"] == "not_sent" {
-                return Err(BeforeSend);
-            }
-            if response["status"] != "sent" || response["id"].as_str() != Some(id) {
-                return Err(Unknown);
-            }
-            let message = response["messageId"]
-                .as_str()
-                .filter(|id| native_id(id))
-                .ok_or(Unknown)?;
-            return Ok((id.into(), message.into()));
-        }
         // Independent readers can share a Chrome target. Bind all stages to
         // this invocation, including two submissions with identical content.
         let ticket = RandomState::new().hash_one(()).to_string();

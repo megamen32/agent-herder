@@ -1,5 +1,4 @@
 export const providers = {
-  chatgpt: "https://chatgpt.com",
   zai: "https://chat.z.ai",
 };
 

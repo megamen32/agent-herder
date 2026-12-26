@@ -1,4 +1,3 @@
-import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import { expect, test, vi } from 'vitest';
 
@@ -10,23 +9,21 @@ vi.mock('node:fs/promises', async (original) => ({
   writeFile: async (_path: string, value: string) => { built.site = value; },
 }));
 
-test('built extension resolves the ChatGPT reader for each read operation', async () => {
+test('Herder extension refuses retired ChatGPT transport and retains Z.ai', async () => {
+  const { providers } = await import('../integrations/chrome/agent-herder/connection.js');
   const { build } = await import('../integrations/chrome/agent-herder/build.mjs');
   await build('/unused');
-  expect(readFileSync(new URL('../crates/herder/src/adapters/chatgpt/read.js', import.meta.url), 'utf8')).toContain('return readChatGpt;');
+  expect(Object.keys(providers)).toEqual(['zai']);
   const execute = runInNewContext(built.site.replace('export async function', 'async function') + '\nexecuteSite', { location: { origin: 'https://example.com' } });
-  for (const op of ['list', 'read', 'activity', 'recovery']) {
-    expect(JSON.parse(await execute('chatgpt', op, '{}'))).toEqual({ origin: 'https://example.com', error: 'origin' });
-  }
+  await expect(execute('chatgpt', 'read', '{}')).rejects.toThrow('unsupported_page_operation');
+  expect(built.site).toContain('zaiPage');
 });
 
-// The page scripts name the markup of the site with placeholders (dom_selectors.rs). The server fills them in; a package
-// built without that has a stop that never finds the message of the user, so it never presses the button.
-test('built extension carries the selectors of the page, not their placeholders', async () => {
+test('Herder extension bundle leaves the native ChatGPT page scripts out', async () => {
   const { build } = await import('../integrations/chrome/agent-herder/build.mjs');
   await build('/unused');
   expect(built.site).not.toMatch(/__[A-Z]+(?:_[A-Z]+)*__/);
-  expect(built.site).toContain(`querySelectorAll('[data-message-author-role="user"],[data-user-message-bubble]')`);
+  expect(built.site).not.toContain('readChatGpt');
 });
 
 test('selectors are filled in from the Rust source and an unknown one stops the build', async () => {

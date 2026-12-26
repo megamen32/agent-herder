@@ -300,7 +300,6 @@ pub(super) async fn admit(
     r: &mut Value,
 ) -> Result<Admission, ChatGptReadError> {
     let op = r["op"].as_str().ok_or(InvalidResponse)?;
-    let extension = reader.cdp.is_extension();
     if reader.cdp.is_bezbrowser() && request::mounted_followup(r) {
         return Ok(Admission::Native(None));
     }
@@ -327,9 +326,6 @@ pub(super) async fn admit(
         let dom_only = r["op"] == "model";
         r["gateDenied"] = json!(cache_only || local_only || dom_only || (gated && gate.is_none()));
         return Ok(Admission::Native(gate));
-    }
-    if extension {
-        return Ok(Admission::Native(None));
     }
     match next {
         Action::Native => return Ok(Admission::Native(gate)),

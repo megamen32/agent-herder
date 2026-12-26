@@ -44,7 +44,7 @@ impl BrowserMcp for Fake {
 async fn fixture_reader(fake:Arc<Fake>,profile:&str)->ChatGptReader {
     let identity=CdpTargetIdentity {node_id:"fixture".into(),instance_id:"fixture".into(),browser_context_id:profile.into(),target_id:String::new()};
     let connection=PageConnection::claim_bezbrowser(fake.clone(),profile.into(),identity,Some("bezbrowser-tab-5"),"https://chatgpt.com",None,None).await.unwrap();
-    ChatGptReader::from_extension(connection,&fake.scope,false)
+    ChatGptReader::from_connection(connection,&fake.scope,false)
 }
 #[tokio::test]
 async fn limited_dot_reader_uses_two_exact_pages_and_no_unnecessary_third_read() {

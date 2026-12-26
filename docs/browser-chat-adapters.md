@@ -1,36 +1,19 @@
 # Browser chat providers
 
-## Production route through the extension
+## Native browser routes
 
-BezHarness's Chrome extension uses the existing signed-in Chrome profile on
-server100. It reads and acts on the provider site and communicates directly
-with BezHarness. Existing site authorization stays in that profile.
-Bezbrowser is a tool for development and debugging. UserIO remains a
-compatibility route for existing profiles.
+ChatGPT uses the protected BezBrowser binding. Z.ai retains the Herder Chrome
+extension transport. UserIO remains a separate compatibility route for
+existing profiles; direct CDP is an explicit isolated test route.
 
-One Rust `SessionRecovery` owns the decision of when to recover. It checks
-HumanStop and pending human requests, keeps the exact original chat and model,
-and does not switch providers or models without an explicit supported
-capability. Before acting, the extension confirms the exact account, chat,
-failed turn and input. A continuation uses one request key and a native
-receipt. An unknown outcome or lost acknowledgement is resolved by readback of
-the same input and receipt, never by replaying an uncertain action. A stale
-or ambiguous binding fails closed.
+One Rust `SessionRecovery` owns recovery decisions, checks HumanStop and pending
+requests, preserves the exact account/chat and model, and never replays an
+uncertain action. ChatGPT's fake 429, receipt, stop and attachment scenarios
+run on the production-shaped BezBrowser fixture. Z.ai's extension supports
+read/create/send; recovery requires an exact native failure signal. Installed
+runtime and real consumer readback remain separate acceptance evidence.
 
-ChatGPT supports this recovery flow. Z.ai exposes `last_run.status` and
-the history cursor separately. Z.ai can read, create and send through the
-extension. Recovery for Z.ai requires a provider signal linking a failed
-message to its user input.
-
-Release acceptance must exercise the fake 429 provider through BezHarness's
-own extension, not just a direct-CDP fixture. CI must cover HumanStop, a
-pending request, stale account/chat/turn/input, lost acknowledgement and a
-failed retry, including no unintended resend or fallback. Direct-CDP tests
-remain useful isolated fixtures; they do not establish the extension route.
-Installed-runtime and real consumer readback are separate release evidence.
-This is the target contract, not a claim that the extension route is deployed.
-
-### Local extension package and owner profile
+### Local extension package and owner profile (Z.ai only)
 
 From the repository root, build into a new directory and load that directory
 with Chrome's **Load unpacked** in the intended signed-in profile:
@@ -39,13 +22,13 @@ with Chrome's **Load unpacked** in the intended signed-in profile:
 node integrations/chrome/agent-herder/build.mjs /new/extension-dir
 ```
 
-In the extension options, select the provider and enter the Herder WebSocket
+In the Herder transport options, select Z.ai and enter the Herder WebSocket
 URL and connection token. When Chrome can reach the Rust listener on loopback,
 use `ws://127.0.0.1:<port>/browser-extension`. For a browser on another host,
 use a `wss` reverse proxy that preserves the WebSocket upgrade and
 `/browser-extension` path and forwards to the Rust listener.
 
-Set these fields in the protected provider owner profile's `owner.ahap_env`:
+Set these fields only in the protected Z.ai owner profile's `owner.ahap_env`:
 
 | Field | Value |
 | --- | --- |

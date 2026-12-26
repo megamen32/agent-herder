@@ -130,7 +130,7 @@ pub(super) fn validate_native_browser(owner: &OwnerProfile) -> io::Result<()> {
     {
         return Err(invalid_browser_binding());
     }
-    herder::adapters::browser::validate_native_browser_env(&owner.ahap_env)
+    herder::adapters::browser::validate_native_browser_provider_env(&owner.kind, &owner.ahap_env)
         .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))
 }
 

@@ -265,6 +265,14 @@ pub fn validate_native_browser_env(env: &BTreeMap<String, String>) -> Result<(),
     Ok(())
 }
 
+/// A provider can retire a transport without weakening the shared binding checks.
+pub fn validate_native_browser_provider_env(kind: &str, env: &BTreeMap<String, String>) -> Result<(), &'static str> {
+    if kind == "chatgpt" && env.get("AHAP_BROWSER_TRANSPORT").map(String::as_str) == Some("herder-extension") {
+        return Err("retired ChatGPT extension transport; use bezbrowser");
+    }
+    validate_native_browser_env(env)
+}
+
 fn valid_config_path(value: &str) -> bool {
     let path = std::path::Path::new(value);
     path.is_absolute()
@@ -318,7 +326,7 @@ impl Config {
             .chain(OWNER_ENV.iter())
             .filter_map(|&k| std::env::var(k).ok().map(|v| (k.to_owned(), v)))
             .collect();
-        validate_native_browser_env(&binding_only(&env))?;
+        validate_native_browser_provider_env(provider.name(), &binding_only(&env))?;
         let (
             extension,
             browser_id,
@@ -441,6 +449,19 @@ mod tests {
                 "/home/herder/.config/bezbrowser.json".into(),
             ),
         ])
+    }
+
+    #[test]
+    fn native_provider_transport_keeps_zai_extension_and_chatgpt_bezbrowser() {
+        let extension = BTreeMap::from([
+            ("AHAP_BROWSER_TRANSPORT".into(), "herder-extension".into()),
+            ("AHAP_BROWSER_ACCOUNT_SCOPE".into(), "a".repeat(64)),
+            ("AHAP_BROWSER_EXTENSION_LISTEN".into(), "127.0.0.1:12345".into()),
+            ("AHAP_BROWSER_EXTENSION_TOKEN_FILE".into(), "/fixture/token".into()),
+        ]);
+        for (kind, env, accepted) in [("chatgpt", &extension, false), ("zai", &extension, true), ("chatgpt", &bezbrowser_env(), true)] {
+            assert_eq!(validate_native_browser_provider_env(kind, env).is_ok(), accepted);
+        }
     }
 
     #[test]

@@ -200,22 +200,6 @@ impl Sessions {
         if let SessionId::Draft(key) = config.provider.parse_id(id)? {
             if self.drafts.get(&key).is_ok_and(|d| foreign_draft::receipt_input_matches(d.chatgpt_attempt.as_ref().map(|a| a.input.as_str()), input)) { self.recover_foreign_on_access(config, &key).await; }
         }
-        if config.extension.is_some() {
-            let Some((remote, _)) = self.bound_route(Provider::ChatGpt, id)? else {
-                return Ok(json!([]));
-            };
-            let Page::ChatGpt(page) = &mut self.anchor else {
-                return Err(RpcError::Identity);
-            };
-            let Some(message) = page.recovery_receipt(&remote, input).await? else {
-                return Ok(json!([]));
-            };
-            return Ok(
-                json!([{"id":message,"nativeMessageId":message,"role":"user",
-                "sessionId":id,"inputId":input}]),
-            );
-        }
-
         let SessionId::Draft(key) = config.provider.parse_id(id)? else {
             return Ok(json!([]));
         };

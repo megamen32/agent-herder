@@ -320,7 +320,7 @@ mod listener_tests {
     async fn busy_port_preserves_startup_and_recovers_on_demand() {
         let occupied = crate::test_ports::loopback_listener_async();
         let address = occupied.local_addr().unwrap();
-        let link = ExtensionLink::open_listener(address, [0; 32], "chatgpt")
+        let link = ExtensionLink::open_listener(address, [0; 32], "zai")
             .await
             .unwrap();
         assert!(matches!(
@@ -343,7 +343,7 @@ mod listener_tests {
     async fn a_released_port_is_taken_without_a_command() {
         let occupied = crate::test_ports::loopback_listener_async();
         let address = occupied.local_addr().unwrap();
-        let _link = ExtensionLink::open_listener(address, [0; 32], "chatgpt").await.unwrap();
+        let _link = ExtensionLink::open_listener(address, [0; 32], "zai").await.unwrap();
         drop(occupied);
         let connected = timeout(Duration::from_secs(5), async {
             while TcpStream::connect(address).await.is_err() {
