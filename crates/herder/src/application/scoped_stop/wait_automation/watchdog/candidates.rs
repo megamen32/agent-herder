@@ -84,12 +84,12 @@ fn the_sessions_to_look_at_are_found_without_reading_every_intent() {
 #[test]
 fn rename_neither_makes_a_session_sent_nor_wakes_a_parked_session() {
     let db=crate::store::unfenced_schema();
-    db.execute_batch("INSERT INTO session_bindings VALUES('rename-only','n','i','one'),('parked','n','i','two'),('spoof','n','i','three');
+    db.execute_batch(r#"INSERT INTO session_bindings VALUES('rename-only','n','i','one'),('parked','n','i','two'),('spoof','n','i','three');
        INSERT INTO lineage SELECT session_ref,'p',NULL,NULL,'' FROM session_bindings;
        INSERT INTO humanstop_sessions SELECT session_ref,'g',session_ref,'' FROM session_bindings;
        INSERT INTO settings VALUES('stall','parked','{"due":1800000000}',1,'1796000000');
        INSERT INTO intents VALUES('old','old','p','parked','old','sha256-dispatch-v1:old','confirmed',NULL,'2026-12-01','2026-12-01','');
-       INSERT INTO intents VALUES('mcp-delivery-intent:spoof','spoof','p','spoof','panel-rename-v1:bbbbbbbb-bbbb-4ccc-8ddd-eeeeeeeeeeee','sha256-dispatch-v1:spoof','unknown',NULL,'2026-12-02','2026-12-02','');").unwrap();
+       INSERT INTO intents VALUES('mcp-delivery-intent:spoof','spoof','p','spoof','panel-rename-v1:bbbbbbbb-bbbb-4ccc-8ddd-eeeeeeeeeeee','sha256-dispatch-v1:spoof','unknown',NULL,'2026-12-02','2026-12-02','');"#).unwrap();
     for (session,digit,key) in [("rename-only","a","11111111-2222-4333-8444-555555555555"),("parked","b","aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee")] {
         let id=format!("rename:{}",digit.repeat(64));
         db.execute("INSERT INTO intents VALUES(?1,?2,'p',?3,?4,?5,'unknown',NULL,'2026-12-02T00:00:00Z','2026-12-02T00:00:00Z','')",
