@@ -10,7 +10,8 @@ import {SESSION_LIST_SHOW_COMPLETED_ARIA, SESSION_LIST_SHOW_COMPLETED_HINT, SESS
 import {RescanButton} from './rescan-button.js';
 import type {ViewCacheSettings} from './fleet/view-cache.js';
 import {dotDisplayActivity, dotDisplayLabel} from './fleet/RemoteSessionView.js';
-import {SessionWorkTarget, cleanSessionTitle, statusLabel, statusClass, formatLoadTiming, type WorkTargetHost} from './session-work-target.js';
+import {SessionWorkTarget, type WorkTargetHost} from './session-work-target.js';
+import {cleanSessionTitle, statusLabel, statusClass, formatLoadTiming} from './session-activity-panel.js';
 import type {PanelLayout} from './ui-layout.js';
 import type {MeshAddress} from '../mesh/protocol.js';
 import './session-sidebar.css';

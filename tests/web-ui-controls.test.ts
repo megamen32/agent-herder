@@ -17,7 +17,7 @@ import {
 import { readSessionQueueProcessing, submitSessionQueueProcessing } from "../src/web-ui/fleet/RemoteSessionView.js";
 
 const main = readFileSync(new URL("../src/web-ui/main.tsx", import.meta.url), "utf8");
-const inspectorSource = readFileSync(new URL("../src/web-ui/session-work-target.tsx", import.meta.url), "utf8");
+const inspectorSource = readFileSync(new URL("../src/web-ui/session-activity-panel.tsx", import.meta.url), "utf8");
 const automationSettings = readFileSync(new URL("../src/web-ui/harness-automation-settings.tsx", import.meta.url), "utf8");
 const sidebar = readFileSync(new URL("../src/web-ui/session-sidebar.tsx", import.meta.url), "utf8");
 const codexNavigation = readFileSync(new URL("../src/web-ui/codex-navigation.tsx", import.meta.url), "utf8");
@@ -55,9 +55,9 @@ describe("mobile chat and session controls", () => {
   });
 
   it("keeps recovery settings without mounting the retired Herder auto-compact panel", () => {
-    expect(main).toContain('Восстановление сессий');
-    expect(main).not.toContain('AutoCompactSettingsPanel');
-    expect(main).not.toContain('compact-tab');
+    expect(automationSettings).toContain('Восстановление сессий');
+    expect(main + automationSettings).not.toContain('AutoCompactSettingsPanel');
+    expect(main + automationSettings).not.toContain('compact-tab');
     expect(readFileSync(new URL("../crates/herder-http/src/panel/autostart.rs", import.meta.url), "utf8")).not.toContain('/api/session-autocompact');
   });
 
@@ -88,35 +88,35 @@ describe("mobile chat and session controls", () => {
     expect(main).not.toContain('/api/autopilot/choices?status=pending');
     expect(main).not.toContain('/api/autopilot/choices/select');
     expect(main).toContain('AutopilotChoiceStatus');
-    expect(main).toContain('role="switch"');
+    expect(automationSettings).toContain('role="switch"');
     expect(main).toContain('/api/autopilot/sessions/');
     expect(inspectorSource).toContain('aria-label="Автопилот для текущей сессии"');
     expect(main).toContain('/api/session-autostart/sessions/');
     expect(main).toContain('loadAutocontinueHarnesses(api)');
     expect(inspectorSource).toContain('aria-label="Автопродолжение для текущей сессии"');
-    expect(main).toContain('Где разрешено восстановление');
-    expect(main).toContain('Если автопилот выключен, восстановление после сбоя всё равно работает');
-    expect(main).toContain('aria-label="Общее автопродолжение"');
-    expect(main).toContain('Восстановление после сбоя');
-    expect(main).toContain('После ошибки выполнения');
-    expect(main).toContain('После разрыва соединения');
-    expect(main).toContain('recoverOnFailure');
-    expect(main).toContain('recoverOnDisconnect');
-    expect(main).toContain('явно остановленные человеком');
+    expect(automationSettings).toContain('Где разрешено восстановление');
+    expect(automationSettings).toContain('Если автопилот выключен, восстановление после сбоя всё равно работает');
+    expect(automationSettings).toContain('aria-label="Общее автопродолжение"');
+    expect(automationSettings).toContain('Восстановление после сбоя');
+    expect(automationSettings).toContain('После ошибки выполнения');
+    expect(automationSettings).toContain('После разрыва соединения');
+    expect(automationSettings).toContain('recoverOnFailure');
+    expect(automationSettings).toContain('recoverOnDisconnect');
+    expect(automationSettings).toContain('явно остановленные человеком');
     expect(inspectorSource).toContain('className="autopilot-control session-autostart-control"');
-    expect(main).toContain('Восстанавливать зависшую работу по таймауту');
-    expect(main).toContain('только после заданного времени без прогресса');
-    expect(main).toContain('Модель автопилота');
+    expect(automationSettings).toContain('Восстанавливать зависшую работу по таймауту');
+    expect(automationSettings).toContain('только после заданного времени без прогресса');
+    expect(automationSettings).toContain('Модель автопилота');
     expect(main).toContain('/api/models?harness=');
     expect(main).toContain('/api/autopilot/policy');
     expect(main).toContain('new EventSource(`/api/events/stream?after=${cursor}`)');
     expect(main).toContain('agent-herder.event-cursor');
     expect(main).toContain('30_000');
-    expect(main).toContain('Общий автопилот');
-    expect(main).toContain('{timeoutMinutes} мин без ответа');
-    expect(main).toContain('Последний запрос пользователя');
-    expect(main).toContain('Последний ответ агента');
-    expect(main).toContain('Почему нужен выбор');
+    expect(automationSettings).toContain('Общий автопилот');
+    expect(automationSettings).toContain('{timeoutMinutes} мин без ответа');
+    expect(automationSettings).toContain('Последний запрос пользователя');
+    expect(automationSettings).toContain('Последний ответ агента');
+    expect(automationSettings).toContain('Почему нужен выбор');
     for (const harness of ["Codex", "Claude Code", "OpenCode", "Hermes"]) expect(automationSettings.slice(automationSettings.indexOf("export const AUTOPILOT_HARNESS_LABELS"))).toContain(harness);
   });
 
@@ -221,7 +221,7 @@ describe("mobile chat and session controls", () => {
     const inspectorStart = main.indexOf('<SessionInspector data=');
     expect(inspectorStart).toBeGreaterThan(composerStart);
     expect(inspectorSource.slice(inspectorSource.indexOf('<aside className="inspector-pane"'))).toContain('className="autopilot-control session-autostart-control"');
-    expect(main.slice(main.indexOf('if (section === "autocontinue")'), main.indexOf("if (!draft)"))).not.toContain("session-autostart-control");
+    expect(automationSettings.slice(automationSettings.indexOf('if (section === "autocontinue")'), automationSettings.indexOf("if (!draft)"))).not.toContain("session-autostart-control");
     expect(styles).toContain('.composer-stack { position: relative; width: min(860px, calc(100% - 40px)); margin: 0 auto 22px;');
   });
 
@@ -262,37 +262,37 @@ describe("mobile chat and session controls", () => {
   });
 
   it("addresses focus-group ambiguity around scope, saving, and the active timeout", () => {
-    expect(main).toContain("Настроить текущую сессию");
-    expect(main).toContain("переопределяет общую только для этой сессии");
+    expect(automationSettings).toContain("Настроить текущую сессию");
+    expect(automationSettings).toContain("переопределяет общую только для этой сессии");
     expect(inspectorSource).toContain("Нажатие создаст исключение только для этой сессии и применится сразу");
-    expect(main).toContain("Модель сохранится общей кнопкой");
-    expect(main).toContain("Сохранить настройки автопилота");
-    expect(main).toContain("Текущие настройки загружены");
-    expect(main).toContain("Сначала действует настройка конкретной сессии");
-    expect(main).toContain("Если автопилот выключен, восстановление после сбоя всё равно работает");
-    expect(main).toContain("Карточка заранее покажет варианты и рекомендацию");
+    expect(automationSettings).toContain("Модель сохранится общей кнопкой");
+    expect(automationSettings).toContain("Сохранить настройки автопилота");
+    expect(automationSettings).toContain("Текущие настройки загружены");
+    expect(automationSettings).toContain("Сначала действует настройка конкретной сессии");
+    expect(automationSettings).toContain("Если автопилот выключен, восстановление после сбоя всё равно работает");
+    expect(automationSettings).toContain("Карточка заранее покажет варианты и рекомендацию");
     expect(inspectorSource).toContain("выключен в общих настройках сред");
-    expect(main).toContain("Закрытие оставит их в форме до сохранения или перезагрузки страницы");
-    expect(main).not.toContain("Доступно моделей:");
-    expect(main).not.toContain("Сохранить модель");
-    expect(main).not.toContain("30 минут без ответа (сейчас");
+    expect(automationSettings).toContain("Закрытие оставит их в форме до сохранения или перезагрузки страницы");
+    expect(main + automationSettings).not.toContain("Доступно моделей:");
+    expect(main + automationSettings).not.toContain("Сохранить модель");
+    expect(main + automationSettings).not.toContain("30 минут без ответа (сейчас");
   });
 
   it("keeps automation dialogs and long settings usable", () => {
-    expect(main).toContain('role="dialog" aria-modal="true" aria-label="Настройки автоматизации"');
+    expect(automationSettings).toContain('role="dialog" aria-modal="true" aria-label="Настройки автоматизации"');
     expect(main).toContain('const trapFocus = (event: KeyboardEvent) => {');
     expect(main).toContain('summary, [href]');
     expect(main).toContain('element.getClientRects().length > 0');
-    expect(main).toContain('openSessionInspector(automationSettings === "autocontinue" ? "autocontinue" : "autopilot")');
+    expect(automationSettings).toContain('openSessionInspector(automationSettings === "autocontinue" ? "autocontinue" : "autopilot")');
     expect(main).toContain('if (sessionSettingsReturn) setAutomationSettings(sessionSettingsReturn)');
-    expect(main).toContain('className="settings-save-row settings-footer"');
-    expect(main).toContain('className="settings-advanced"');
+    expect(automationSettings).toContain('className="settings-save-row settings-footer"');
+    expect(automationSettings).toContain('className="settings-advanced"');
     expect(styles).toContain('.settings-footer { position: sticky;');
   });
 
   it("opens automation from every top-level view and explains harness capability limits", () => {
     expect(main).toContain('setShowJobs(false); setShowStatistics(false); setShowQuota(false); setAutomationSettings("autopilot")');
-    expect(main).toContain('Автопродолжение после сбоя для ${AUTOPILOT_HARNESS_LABELS[activeSession.harness as AutopilotHarness]} пока недоступно');
+    expect(automationSettings).toContain('Автопродолжение после сбоя для ${AUTOPILOT_HARNESS_LABELS[activeSession.harness as AutopilotHarness]} пока недоступно');
     expect(main).toContain('<span className="chat-menu-section">Вид переписки</span>');
     expect(main).toContain('<span className="chat-menu-section">Автоматизация</span>');
     expect(main).toContain('<span className="chat-menu-section">Разделы</span>');
@@ -313,14 +313,14 @@ describe("mobile chat and session controls", () => {
   });
 
   it("uses plain Russian for user-facing automation settings", () => {
-    expect(main).toContain("Это общий переключатель");
-    expect(main).toContain("BezHarness не снимает закрепление после завершения");
-    expect(main).toContain("после подтверждённой ошибки");
-    expect(main).toContain("ожидание ответа или разрешения человека");
-    expect(main).toContain("Автопилот решает");
-    expect(main).toContain("рекомендованный разрешённый шаг");
+    expect(automationSettings).toContain("Это общий переключатель");
+    expect(automationSettings).toContain("BezHarness не снимает закрепление после завершения");
+    expect(automationSettings).toContain("после подтверждённой ошибки");
+    expect(automationSettings).toContain("ожидание ответа или разрешения человека");
+    expect(automationSettings).toContain("Автопилот решает");
+    expect(automationSettings).toContain("рекомендованный разрешённый шаг");
     for (const jargon of ["глобальный master", "этот pin", "Judge решает", "рекомендованный Judge вариант", "native process/turn", "Наследуется от harness policy", "Наследовать policy"]) {
-      expect(main).not.toContain(jargon);
+      expect(main + automationSettings).not.toContain(jargon);
     }
   });
 
@@ -343,7 +343,7 @@ describe("mobile chat and session controls", () => {
   });
 
   it("exposes active-session pinning as an autocontinue setting", () => {
-    const autocontinue = main.slice(main.indexOf('if (section === "autocontinue")'), main.indexOf("if (!draft)"));
+    const autocontinue = automationSettings.slice(automationSettings.indexOf('if (section === "autocontinue")'), automationSettings.indexOf("if (!draft)"));
 
     expect(autocontinue).toContain("Сразу закреплять активные сессии");
     expect(autocontinue).toContain("pinActiveSessions");
@@ -352,7 +352,7 @@ describe("mobile chat and session controls", () => {
   });
 
   it("limits autocontinue to same-session crash recovery and preserves hidden legacy values", () => {
-    const autocontinue = main.slice(main.indexOf('if (section === "autocontinue")'), main.indexOf("if (!draft)"));
+    const autocontinue = automationSettings.slice(automationSettings.indexOf('if (section === "autocontinue")'), automationSettings.indexOf("if (!draft)"));
     const runtimeSave = main.slice(main.indexOf("const saveRuntimeSettings = async"), main.indexOf("const loadCreateModels"));
 
     expect(autocontinue).toContain("recoverOnFailure: event.target.checked");
@@ -372,7 +372,7 @@ describe("mobile chat and session controls", () => {
     expect(main).toContain("Promise.allSettled");
     expect(main).toContain("setContinuationHarnessError(continuationResult.reason");
     expect(main).toContain("setRuntimeSettingsError(runtimeResult.reason");
-    expect(main.indexOf('if (section === "autocontinue")')).toBeLessThan(main.indexOf("if (!draft)"));
+    expect(automationSettings.indexOf('if (section === "autocontinue")')).toBeLessThan(automationSettings.indexOf("if (!draft)"));
   });
 
   it("uses quick detail refreshes for SSE instead of continuously rehydrating full history", () => {

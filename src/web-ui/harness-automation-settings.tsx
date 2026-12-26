@@ -1,5 +1,10 @@
 import * as React from "react";
-import {AUTOCONTINUE_HARNESS_IDS} from "./autocontinue-harnesses.js";
+import {AUTOCONTINUE_HARNESS_IDS, type AutocontinueHarness, type WebSessionAutostartHarness} from "./autocontinue-harnesses.js";
+import {QuotaRecoveryControls} from "./quota-recovery-controls.js";
+import {CodexQuotaSettings} from "./codex-quota-settings.js";
+import {LaunchPolicySettings} from "./launch-policy-settings.js";
+import {FallbackModelsSettings} from "./fallback-models-controls.js";
+import type {HerderSession, WebAutopilotSession, WebSessionAutostart} from "./session-activity-panel.js";
 export type AutopilotHarness = "codex" | "opencode" | "claude" | "hermes" | "zcode" | "chatgpt" | "zai";
 
 const HARNESSES = [
@@ -52,3 +57,120 @@ export const AUTOPILOT_HARNESS_LABELS: Record<AutopilotHarness, string> = {
   zai: "Z.ai",
 };
 export const AUTOCONTINUE_HARNESSES = new Set<string>(AUTOCONTINUE_HARNESS_IDS);
+
+export type WebAutopilotPolicy = {
+  schemaVersion: 1;
+  enabled: boolean;
+  harnesses: AutopilotHarness[];
+  scope: { mode: "all_ingress" } | { mode: "allowlist"; selectors: unknown[] };
+  maxContinuationsPerSession: number;
+  timeout: { mode: "hold" | "auto_continue"; delayMs: number };
+  card: { includeUserMessage: boolean; includeAssistantMessage: boolean; includeReason: boolean };
+};
+export type WebAutopilotPolicyState = { policy: WebAutopilotPolicy; source: "persisted" | "legacy" | "default" | "error"; revision: string; coverage: string; error?: string };
+export type WebSessionRuntimeSettings = { version: number; enabled: boolean; pinActiveSessions?: boolean; rolloverExpiredCache?: boolean; movePinnedOnRollover?: boolean; inventoryWindowHours: number; evidenceMessageCount: number; recoverOnFailure?: boolean; recoverOnDisconnect?: boolean; recoverWithinMinutes?: number; watchdogEnabled?: boolean; watchdogIntervalSeconds?: number; stalledTurnMinutes?: number; judgeModel: string; autopilotJudgeModel: string; source: "persisted" | "default" };
+export type WebModelOption = { model: string; harness: string };
+function AutomationSettings({ section, state, draft, saving, error, saved, continuation, continuationSaving, continuationFailed, continuationError, runtimeState, runtimeDraft, runtimeSaving, runtimeSaved, runtimeError, modelOptions, sessionControlAvailable, sessionControlStatus, capabilityNote, onChange, onSave, onGlobalContinuationToggle, onContinuationToggle, onRuntimeChange, onRuntimeSave, onOpenSessionControl }: {
+  section: "autocontinue" | "autopilot";
+  state?: WebAutopilotPolicyState;
+  draft?: WebAutopilotPolicy;
+  saving: boolean;
+  error?: string;
+  saved: boolean;
+  continuation: Partial<Record<AutocontinueHarness, WebSessionAutostartHarness>>;
+  continuationSaving?: AutocontinueHarness;
+  continuationFailed?: ReadonlySet<string>;
+  continuationError?: string;
+  runtimeState?: WebSessionRuntimeSettings;
+  runtimeDraft?: WebSessionRuntimeSettings;
+  runtimeSaving: boolean;
+  runtimeSaved: boolean;
+  runtimeError?: string;
+  modelOptions: WebModelOption[];
+  sessionControlAvailable: boolean;
+  sessionControlStatus?: string;
+  capabilityNote?: string;
+  onChange: (next: WebAutopilotPolicy) => void;
+  onSave: () => void;
+  onGlobalContinuationToggle: () => void;
+  onContinuationToggle: (harness: AutocontinueHarness) => void;
+  onRuntimeChange: (next: WebSessionRuntimeSettings) => void;
+  onRuntimeSave: () => void;
+  onOpenSessionControl: () => void;
+}) {
+  if (section === "autocontinue") return <section className="global-autopilot-card" aria-label="Общие настройки автопродолжения">
+    <div className="global-autopilot-head">
+      <div><span className="eyebrow">АВТОПРОДОЛЖЕНИЕ</span><h3>Восстановление сессий</h3><p>Восстанавливает ту же сессию после подтверждённой ошибки, обрыва связи или зависания. Незавершённые задачи оценивает и продолжает автопилот.</p></div>
+      {runtimeDraft && <button className={`switch-control large ${runtimeDraft.enabled ? "enabled" : ""}`} role="switch" aria-checked={runtimeDraft.enabled} aria-label="Общее автопродолжение" disabled={runtimeSaving} onClick={onGlobalContinuationToggle}><span /></button>}
+    </div>
+    {runtimeDraft && <div className={`autopilot-state-banner ${runtimeDraft.enabled ? "enabled" : ""}`}><strong>{runtimeDraft.enabled ? "Автопродолжение включено" : "Автопродолжение выключено"}</strong><span>Это общий переключатель. Настройки каждой среды и активной сессии могут его переопределить; автопилот не изменяется.</span></div>}
+    {sessionControlAvailable && <div className="settings-save-row session-settings-link"><span><strong>{sessionControlStatus || "Только для текущей сессии"}</strong><small>Отдельная настройка применяется сразу и переопределяет общую только для этой сессии.</small></span><button className="quiet-button" onClick={onOpenSessionControl}>Настроить текущую сессию</button></div>}
+    {runtimeDraft && <details className="settings-advanced"><summary>Дополнительно: закрепление сессий</summary><fieldset className="settings-group"><legend>Закрепление сессий</legend><label className="runtime-toggle-setting timeout-setting"><span><strong>Сразу закреплять активные сессии</strong><small>Сессия Codex или ZCode закрепляется при начале работы или успешном автопродолжении. BezHarness не снимает закрепление после завершения — снимите его сами после проверки результата.</small></span><input type="checkbox" checked={runtimeDraft.pinActiveSessions ?? true} onChange={(event) => onRuntimeChange({ ...runtimeDraft, pinActiveSessions: event.target.checked })} /></label></fieldset></details>}
+    <p className="settings-help">Общий переключатель и выбор агента применяются сразу. Параметры восстановления, проверки зависания и закрепления — после «Сохранить автопродолжение».</p>
+    <fieldset className="settings-group"><legend>Где разрешено восстановление</legend><HarnessAutomationSettings mode="autocontinue" available={AUTOCONTINUE_HARNESSES} enabled={new Set(Object.values(continuation).filter((setting) => setting?.enabled).map((setting) => setting!.harness))} loaded={new Set(Object.keys(continuation))} failed={continuationFailed} saving={continuationSaving} onToggle={(harness) => onContinuationToggle(harness as AutocontinueHarness)} /><p className="settings-help">Сначала действует настройка конкретной сессии. Если её нет — настройка агента, затем общая. Автопродолжение восстанавливает аварийно прерванную работу. Если автопилот выключен, восстановление после сбоя всё равно работает, но обычные незавершённые задачи не запускаются.</p>{continuationError && <small className="autopilot-error">{continuationError}</small>}</fieldset>
+    <QuotaRecoveryControls />
+
+    {runtimeDraft && <><fieldset className="settings-group"><legend>Восстановление после сбоя</legend><label className="runtime-toggle-setting timeout-setting"><span><strong>После ошибки выполнения</strong><small>BezHarness повторно запускает работу только в той же сессии после подтверждённой ошибки агента.</small></span><input type="checkbox" checked={runtimeDraft.recoverOnFailure ?? true} onChange={(event) => onRuntimeChange({ ...runtimeDraft, recoverOnFailure: event.target.checked })} /></label><label className="runtime-toggle-setting timeout-setting"><span><strong>После разрыва соединения</strong><small>BezHarness восстанавливает ту же сессию, если связь с её процессом аварийно оборвалась.</small></span><input type="checkbox" checked={runtimeDraft.recoverOnDisconnect ?? true} onChange={(event) => onRuntimeChange({ ...runtimeDraft, recoverOnDisconnect: event.target.checked })} /></label><div className="context-options runtime-settings-grid"><label><span><strong>Не позже чем через, минут</strong><small>Отсчёт идёт от последней работы сессии. Более старые сессии herder сам не поднимает.</small></span><input type="number" min="1" max="2880" value={runtimeDraft.recoverWithinMinutes ?? 60} onChange={(event) => onRuntimeChange({ ...runtimeDraft, recoverWithinMinutes: Math.min(2880, Math.max(1, Number(event.target.value) || 60)) })} /></label></div><p className="settings-help">Завершённые и работающие сессии, ожидание ответа или разрешения человека и сессии, явно остановленные человеком, исключены. Незавершённые задачи разбирает автопилот.</p></fieldset><fieldset className="settings-group"><legend>Контроль зависания</legend><label className="runtime-toggle-setting timeout-setting"><span><strong>Восстанавливать зависшую работу по таймауту</strong><small>Дополнительная проверка включается отдельно и продолжает ту же сессию только после заданного времени без прогресса.</small></span><input type="checkbox" checked={runtimeDraft.watchdogEnabled ?? false} onChange={(event) => onRuntimeChange({ ...runtimeDraft, watchdogEnabled: event.target.checked })} /></label><div className="context-options runtime-settings-grid"><label><span><strong>Интервал проверки, секунд</strong></span><input type="number" min="5" max="300" disabled={!(runtimeDraft.watchdogEnabled ?? false)} value={runtimeDraft.watchdogIntervalSeconds ?? 10} onChange={(event) => onRuntimeChange({ ...runtimeDraft, watchdogIntervalSeconds: Math.min(300, Math.max(5, Number(event.target.value) || 10)) })} /></label><label><span><strong>Без прогресса, минут</strong></span><input type="number" min="1" max="120" disabled={!(runtimeDraft.watchdogEnabled ?? false)} value={runtimeDraft.stalledTurnMinutes ?? 2} onChange={(event) => onRuntimeChange({ ...runtimeDraft, stalledTurnMinutes: Math.min(120, Math.max(1, Number(event.target.value) || 2)) })} /></label></div></fieldset><div className="settings-save-row settings-footer"><span>{runtimeError ? <small className="autopilot-error">{runtimeError}</small> : runtimeSaved ? <small className="settings-saved">Настройки автопродолжения сохранены</small> : runtimeState && JSON.stringify(runtimeDraft) !== JSON.stringify(runtimeState) ? <small>Изменения ещё не применены. Закрытие оставит их в форме до сохранения или перезагрузки страницы.</small> : <small>Текущие настройки загружены. Здесь сохраняются восстановление, проверки зависания и закрепление.</small>}</span><button className="primary-button" disabled={runtimeSaving || !runtimeDraft.judgeModel.trim()} onClick={onRuntimeSave}>{runtimeSaving ? "Сохраняю…" : "Сохранить автопродолжение"}</button></div></>}
+  </section>;
+
+  if (!draft) return <section className="global-autopilot-card"><span className="settings-loading">Загрузка настроек автопилота…</span></section>;
+  const policyDirty = Boolean(state && JSON.stringify(draft) !== JSON.stringify(state.policy));
+  const modelDirty = Boolean(runtimeState && runtimeDraft && runtimeDraft.autopilotJudgeModel !== runtimeState.autopilotJudgeModel);
+  const timeoutMinutes = Math.max(1, Math.round(draft.timeout.delayMs / 60_000));
+  const setHarness = (harness: AutopilotHarness, enabled: boolean) => onChange(withAutopilotHarness(draft, harness, enabled));
+  const setCard = (key: keyof WebAutopilotPolicy["card"], enabled: boolean) => onChange({ ...draft, card: { ...draft.card, [key]: enabled } });
+  return <section className="global-autopilot-card" aria-label="Общие настройки автопилота">
+    <div className="global-autopilot-head">
+      <div><span className="eyebrow">АВТОПИЛОТ</span><h3>Работа до результата</h3><p>Автопилот решает: продолжить работу, завершить её или показать вам варианты. Эта настройка не включает автопродолжение.</p></div>
+      <button className={`switch-control large ${draft.enabled ? "enabled" : ""}`} role="switch" aria-checked={draft.enabled} aria-label="Общий автопилот" onClick={() => onChange({ ...draft, enabled: !draft.enabled })}><span /></button>
+    </div>
+    <div className={`autopilot-state-banner ${draft.enabled ? "enabled" : ""}`}><strong>{draft.enabled ? "Автопилот включён" : "Автопилот выключен"}</strong><span>{draft.enabled ? "Работает в выбранных средах; настройки отдельных сессий могут переопределить режим." : "Стоп-сигнал: автопилот выключен везде. Включите общий переключатель, чтобы выбрать среды — настройки ниже станут активными."}</span></div>
+    {sessionControlAvailable && <div className="settings-save-row session-settings-link"><span><strong>{sessionControlStatus || "Только для текущей сессии"}</strong><small>Отдельная настройка применяется сразу и переопределяет общую только для этой сессии.</small></span><button className="quiet-button" onClick={onOpenSessionControl}>Настроить текущую сессию</button></div>}
+    {capabilityNote && <div className="autopilot-state-banner"><strong>Доступные функции этой среды</strong><span>{capabilityNote}</span></div>}
+
+    {runtimeDraft && <details className="settings-advanced"><summary>Дополнительно: модель автопилота</summary><fieldset className="settings-group"><legend>Модель автопилота</legend><div className="context-options runtime-settings-grid">
+      <label><span><strong>Модель автопилота</strong><small>Можно выбрать модель из списка или ввести её идентификатор. Если не знаете, оставьте текущее значение.</small></span><input list="all-herder-models" value={runtimeDraft.autopilotJudgeModel} onChange={(event) => onRuntimeChange({ ...runtimeDraft, autopilotJudgeModel: event.target.value })} /></label>
+      <datalist id="all-herder-models">{[...new Set([runtimeDraft.autopilotJudgeModel, ...modelOptions.map((item) => item.model)])].map((model) => <option value={model} key={`autopilot-${model}`} />)}</datalist>
+    </div><p className="settings-help">Модель сохранится общей кнопкой «Сохранить настройки автопилота» ниже.</p></fieldset></details>}
+
+    <fieldset className="settings-group"><legend>Где работает</legend><HarnessAutomationSettings mode="autopilot" available={new Set(Object.keys(AUTOPILOT_HARNESS_LABELS))} enabled={new Set(draft.harnesses)} disabledAll={!draft.enabled} onToggle={(harness) => setHarness(harness as AutopilotHarness, !draft.harnesses.includes(harness as AutopilotHarness))} /><p className="settings-help">Сначала действует настройка конкретной сессии. Если её нет — выбор агента, затем общая. Для одной сессии режим можно переопределить кнопкой «Настроить текущую сессию» выше.</p></fieldset>
+
+    <fieldset className="settings-group"><legend>Если вы не ответили</legend><label className="timeout-setting"><input type="checkbox" checked={draft.timeout.mode === "auto_continue"} onChange={(event) => onChange({ ...draft, timeout: { ...draft.timeout, mode: event.target.checked ? "auto_continue" : "hold" } })} /><span><strong>{timeoutMinutes} мин без ответа → выбрать следующий шаг автоматически</strong><small>Карточка заранее покажет варианты и рекомендацию. Таймер начинается при показе вариантов. После него автопилот выполнит рекомендованный разрешённый шаг. Если выключить — сессия ждёт вас без таймера.</small></span></label><label className="minutes-control">Через <input type="number" min="1" max="10080" value={timeoutMinutes} disabled={draft.timeout.mode === "hold"} onChange={(event) => onChange({ ...draft, timeout: { ...draft.timeout, delayMs: Math.max(1, Number(event.target.value) || 1) * 60_000 } })} /> минут</label></fieldset>
+
+    <details className="settings-advanced"><summary>Дополнительно: что показывать в вопросе автопилота</summary><fieldset className="settings-group"><legend>Что показывать вам в сообщении автопилота</legend><p className="settings-help">Это карточка следующего шага в этом чате BezHarness. Эти настройки меняют содержимое карточки.</p><div className="context-options">
+      <label><input type="checkbox" checked={draft.card.includeUserMessage} onChange={(event) => setCard("includeUserMessage", event.target.checked)} /> Последний запрос пользователя</label>
+      <label><input type="checkbox" checked={draft.card.includeAssistantMessage} onChange={(event) => setCard("includeAssistantMessage", event.target.checked)} /> Последний ответ агента</label>
+      <label><input type="checkbox" checked={draft.card.includeReason} onChange={(event) => setCard("includeReason", event.target.checked)} /> Почему нужен выбор</label>
+    </div></fieldset></details>
+
+    <div className="settings-save-row settings-footer"><span>{error || runtimeError ? <small className="autopilot-error">{error || runtimeError}</small> : saved && runtimeSaved ? <small className="settings-saved">Настройки сохранены</small> : policyDirty || modelDirty ? <small>Изменения ещё не применены. Закрытие оставит их в форме до сохранения или перезагрузки страницы.</small> : <small>Текущие настройки загружены</small>}</span><button className="primary-button" disabled={saving || runtimeSaving || !runtimeDraft?.autopilotJudgeModel.trim()} onClick={() => { onRuntimeSave(); onSave(); }}>{saving || runtimeSaving ? "Сохраняю…" : "Сохранить настройки автопилота"}</button></div>
+  </section>;
+}
+
+/** App-owned automation settings state and callbacks; the App retains the dialog focus effect. */
+type AutomationSettingsDialogData = {
+  automationSettings: "autocontinue" | "autopilot" | "launch-policy";
+  automationDialogRef: React.RefObject<HTMLDivElement | null>;
+  setAutomationSettings: React.Dispatch<React.SetStateAction<"autocontinue" | "autopilot" | "launch-policy" | undefined>>;
+  setShowProjects: React.Dispatch<React.SetStateAction<boolean>>;
+  autopilotPolicy?: WebAutopilotPolicyState; autopilotPolicyDraft?: WebAutopilotPolicy;
+  autopilotPolicySaving: boolean; autopilotPolicyError?: string; autopilotPolicySaved: boolean;
+  continuationHarnesses: Partial<Record<AutocontinueHarness, WebSessionAutostartHarness>>;
+  continuationHarnessSaving?: AutocontinueHarness; continuationHarnessFailed: ReadonlySet<string>; continuationHarnessError?: string;
+  runtimeSettingsState?: WebSessionRuntimeSettings; runtimeSettingsDraft?: WebSessionRuntimeSettings;
+  runtimeSettingsSaving: boolean; runtimeSettingsSaved: boolean; runtimeSettingsError?: string; runtimeModelOptions: WebModelOption[];
+  sessionAutostart?: WebSessionAutostart; autopilotSession?: WebAutopilotSession; activeSession?: HerderSession;
+  activeHarnessSupportsAutocontinue: boolean; activeHarnessSupportsAutopilot: boolean;
+  setAutopilotPolicyDraft: React.Dispatch<React.SetStateAction<WebAutopilotPolicy | undefined>>;
+  setAutopilotPolicySaved: React.Dispatch<React.SetStateAction<boolean>>;
+  saveAutopilotPolicy: () => Promise<void>; toggleGlobalContinuation: () => Promise<void>;
+  toggleContinuationHarness: (harness: AutocontinueHarness) => Promise<void>;
+  setRuntimeSettingsDraft: React.Dispatch<React.SetStateAction<WebSessionRuntimeSettings | undefined>>;
+  setRuntimeSettingsSaved: React.Dispatch<React.SetStateAction<boolean>>; saveRuntimeSettings: () => Promise<void>;
+  openSessionInspector: (returnTo?: "autocontinue" | "autopilot") => void;
+};
+
+export function AutomationSettingsDialog({data}: {data: AutomationSettingsDialogData}) {
+  const {automationSettings, automationDialogRef, setAutomationSettings, setShowProjects, autopilotPolicy, autopilotPolicyDraft, autopilotPolicySaving, autopilotPolicyError, autopilotPolicySaved, continuationHarnesses, continuationHarnessSaving, continuationHarnessFailed, continuationHarnessError, runtimeSettingsState, runtimeSettingsDraft, runtimeSettingsSaving, runtimeSettingsSaved, runtimeSettingsError, runtimeModelOptions, sessionAutostart, autopilotSession, activeSession, activeHarnessSupportsAutocontinue, activeHarnessSupportsAutopilot, setAutopilotPolicyDraft, setAutopilotPolicySaved, saveAutopilotPolicy, toggleGlobalContinuation, toggleContinuationHarness, setRuntimeSettingsDraft, setRuntimeSettingsSaved, saveRuntimeSettings, openSessionInspector} = data;
+  return <div className="autopilot-settings-overlay" ref={automationDialogRef} role="dialog" aria-modal="true" aria-label="Настройки автоматизации"><div className="autopilot-settings-shell"><header className="settings-dialog-header"><div className="settings-dialog-title"><span>Автоматизация</span><h2>{automationSettings === "autocontinue" ? "Автопродолжение" : automationSettings === "autopilot" ? "Автопилот" : "Запуск сессий"}</h2></div><button className="settings-close" aria-label={`Закрыть настройки ${automationSettings === "launch-policy" ? "запуска новых сессий" : automationSettings === "autocontinue" ? "автопродолжения" : "автопилота"}`} onClick={() => setAutomationSettings(undefined)}>×</button></header><div className="settings-dialog-body">{automationSettings === "launch-policy" ? <><CodexQuotaSettings /><LaunchPolicySettings onOpenProjects={() => { setAutomationSettings(undefined); setShowProjects(true); }} /><FallbackModelsSettings /></> : <AutomationSettings section={automationSettings} state={autopilotPolicy} draft={autopilotPolicyDraft} saving={autopilotPolicySaving} error={autopilotPolicyError} saved={autopilotPolicySaved} continuation={continuationHarnesses} continuationSaving={continuationHarnessSaving} continuationFailed={continuationHarnessFailed} continuationError={continuationHarnessError} runtimeState={runtimeSettingsState} runtimeDraft={runtimeSettingsDraft} runtimeSaving={runtimeSettingsSaving} runtimeSaved={runtimeSettingsSaved} runtimeError={runtimeSettingsError} modelOptions={runtimeModelOptions} sessionControlAvailable={automationSettings === "autocontinue" ? Boolean(sessionAutostart) : Boolean(autopilotSession)} sessionControlStatus={automationSettings === "autocontinue" ? `Текущая сессия: автопродолжение ${!activeSession || !activeHarnessSupportsAutocontinue ? "для этой среды недоступно" : sessionAutostart === undefined ? "(уточняется…)" : sessionAutostart.enabled ? "включено" : "выключено"}` : `Текущая сессия: автопилот ${!activeSession || !activeHarnessSupportsAutopilot ? "для этой среды недоступен" : autopilotSession === undefined ? "(уточняется…)" : autopilotSession.enabled ? "включён" : "выключен"}`} capabilityNote={activeSession && !activeHarnessSupportsAutocontinue ? `Автопродолжение после сбоя для ${AUTOPILOT_HARNESS_LABELS[activeSession.harness as AutopilotHarness]} пока недоступно. Автопилот может оценивать завершение задач и продолжать их по своей политике.` : undefined} onChange={(next) => { setAutopilotPolicyDraft(next); setAutopilotPolicySaved(false); }} onSave={() => void saveAutopilotPolicy()} onGlobalContinuationToggle={() => void toggleGlobalContinuation()} onContinuationToggle={(harness) => void toggleContinuationHarness(harness)} onRuntimeChange={(next) => { setRuntimeSettingsDraft(next); setRuntimeSettingsSaved(false); }} onRuntimeSave={() => void saveRuntimeSettings()} onOpenSessionControl={() => openSessionInspector(automationSettings === "autocontinue" ? "autocontinue" : "autopilot")} />}</div></div></div>;
+}
