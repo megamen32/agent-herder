@@ -53,7 +53,7 @@ fn idle_session(request: &Request) -> Reply {
     }
 }
 
-fn session(id: &str) -> Value {
+pub(super) fn session(id: &str) -> Value {
     json!({"id":id,"projectID":"project","location":{"directory":"/"},
         "model":{"providerID":"fixture","id":"main"},"time":{"created":1000,"updated":1010,"idle":1010}})
 }
