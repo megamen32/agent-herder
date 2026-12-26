@@ -1,37 +1,27 @@
 import { afterEach, expect, test, vi } from "vitest";
-import main, { advance, decideChecks } from "../crates/herder/workflows/hand-out.js";
+import main, { advance } from "../crates/herder/workflows/hand-out.js";
 
 afterEach(() => vi.unstubAllGlobals());
 
 const pr = "https://github.com/team/project/pull/8";
 const done = { outcome: "done", result: "pushed", pr };
-const bad = { id: 1, name: "build", status: "completed", conclusion: "failure", details_url: "https://example.org/build" };
-const good = { ...bad, id: 2, conclusion: "success" };
+const empty = { state: "OPEN", checks: { passed: 0, failed: [], pending: [] } };
+const bad = { state: "OPEN", checks: { ...empty.checks, failed: [{ name: "build", detailsUrl: "https://example.org/build" }] } };
+const good = { state: "OPEN", checks: { ...empty.checks, passed: 1 } };
 const failure = "build: https://example.org/build";
-test.each([
-  [[], "wait"],
-  [[bad, { ...good, name: "lint", status: "queued" }], "wait"],
-  [[good, bad], "green"],
-  [[bad, good], "green"],
-  [[good, { ...good, name: "lint", conclusion: "neutral" }, { ...good, name: "docs", conclusion: "skipped" }], "green"],
-  [[bad, { ...good, name: "lint" }], failure],
-] as [typeof bad[], string][])("decide checks %#", (runs, expected) => {
-  expect(decideChecks(runs)).toBe(expected);
-});
-
-const page = (...check_runs: typeof bad[]) => ({ status: 200, json: { check_runs } });
-const base = { deadlineMs: 5400000, delayMs: 600000, errors: 0, repairs: 0, base: `pushed\n${pr}\n` };
+const base = { deadlineMs: 5400000, delayMs: 300000, errors: 0, repairs: 0, base: `pushed\n${pr}\n` };
 test.each([
   [{}, { kind: "woke", nowMs: 600000 }, { move: "read", next: base }],
   [{}, { kind: "woke", nowMs: 5400000 }, { move: "finish", outcome: "done", result: `pushed\n${pr}\nchecks were not followed: 90 minutes elapsed` }],
-  [{}, { kind: "read", error: "HTTP 404" }, { move: "sleep", next: { ...base, errors: 1, delayMs: 300000 } }],
+  [{}, { kind: "read", error: "not found" }, { move: "sleep", next: { ...base, errors: 1, delayMs: 180000 } }],
   [{ errors: 2 }, { kind: "read", error: "HTTP 403" }, { move: "finish", outcome: "done", result: `pushed\n${pr}\nchecks were not followed: HTTP 403` }],
-  [{}, { kind: "read", runs: [] }, { move: "sleep", next: { ...base, delayMs: 300000 } }],
-  [{}, { kind: "read", runs: [good] }, { move: "finish", outcome: "done", result: `pushed\n${pr}\nall checks green` }],
-  [{}, { kind: "read", runs: [bad] }, { move: "repair", note: failure, next: base }],
-  [{ repairs: 2 }, { kind: "read", runs: [bad] }, { move: "finish", outcome: "not_done", result: `pushed\n${pr}\nFailed checks:\n${failure}` }],
+  [{}, { kind: "read", pull: empty }, { move: "sleep", next: { ...base, delayMs: 180000 } }],
+  [{}, { kind: "read", pull: { ...bad, state: "MERGED" } }, { move: "finish", outcome: "done", result: `pushed\n${pr}\nall checks green` }],
+  [{}, { kind: "read", pull: { ...empty, state: "CLOSED" } }, { move: "finish", outcome: "done", result: `pushed\n${pr}\nthe PR was closed` }],
+  [{}, { kind: "read", pull: bad }, { move: "repair", note: failure, next: base }],
+  [{ repairs: 2 }, { kind: "read", pull: bad }, { move: "finish", outcome: "not_done", result: `pushed\n${pr}\nFailed checks:\n${failure}` }],
   [{}, { kind: "repaired", outcome: "not_done", result: "tests fail" }, { move: "finish", outcome: "not_done", result: "tests fail" }],
-  [{}, { kind: "repaired", outcome: "done", result: "again" }, { move: "sleep", next: { ...base, repairs: 1, delayMs: 600000 } }],
+  [{}, { kind: "repaired", outcome: "done", result: "again" }, { move: "sleep", next: { ...base, repairs: 1, delayMs: 180000 } }],
 ] as [Partial<typeof base>, any, any][])("what the follower decides %#", (over, seen, expected) => {
   expect(advance({ ...base, ...over }, seen)).toEqual(expected);
 });
@@ -39,47 +29,47 @@ async function follow(looks: unknown[], answers = [done]) {
   let time = 0;
   vi.stubGlobal("now", async () => time);
   const sleep = vi.fn(async (ms: number) => { time += ms; });
-  const http = vi.fn(async () => {
+  const git = vi.fn(async () => {
     const look = looks.shift();
     if (look instanceof Error) throw look;
     return look;
   });
   vi.stubGlobal("sleep", sleep);
-  vi.stubGlobal("http", http);
+  vi.stubGlobal("git", git);
   const { sets, asked } = await run(["a"], answers);
-  return { answer: sets[1].answer, asked, sleep, http };
+  return { answer: sets[1].answer, asked, sleep, git };
 }
 
-test("two looks use one worker and one GET each", async () => {
-  const { answer, asked, http, sleep } = await follow([page(), page(good)]);
+test("two looks use one worker and one pull read each", async () => {
+  const { answer, asked, git, sleep } = await follow([empty, good]);
   expect(asked).toHaveLength(1);
-  expect(sleep.mock.calls).toEqual([[600000], [300000]]);
-  expect(http).toHaveBeenCalledTimes(2);
-  expect(http).toHaveBeenCalledWith(expect.objectContaining({ method: "GET", url: "https://api.github.com/repos/team/project/commits/refs%2Fpull%2F8%2Fhead/check-runs?per_page=100" }));
+  expect(sleep.mock.calls).toEqual([[300000], [180000]]);
+  expect(git).toHaveBeenCalledTimes(2);
+  expect(git).toHaveBeenCalledWith({ op: "pull", url: pr });
   expect(answer).toMatchObject({ outcome: "done", result: expect.stringContaining("all checks green") });
 });
 
 test("repair the same PR and follow the new head", async () => {
-  const { answer, asked } = await follow([page(bad), page(good)], [done, done]);
+  const { answer, asked } = await follow([bad, good], [done, done]);
   expect(asked).toHaveLength(2);
   for (const text of ["do a", pr, failure, "same branch"]) expect(asked[1].prompt).toContain(text);
   expect(answer.result).toContain("all checks green");
 });
 
 test("stop after two repairs", async () => {
-  const { answer, asked } = await follow(Array(3).fill(page(bad)), [done, done, done]);
+  const { answer, asked } = await follow(Array(3).fill(bad), [done, done, done]);
   expect(asked).toHaveLength(3);
   expect(answer).toMatchObject({ outcome: "not_done", result: expect.stringContaining(failure) });
 });
 
 test("three consecutive read failures leave the item done", async () => {
-  const { answer, http } = await follow([{ status: 404 }, page(), new Error("offline"), { status: 404 }, { status: 403 }]);
-  expect(http).toHaveBeenCalledTimes(5);
+  const { answer, git } = await follow([new Error("offline"), empty, new Error("offline"), new Error("not found"), new Error("HTTP 403")]);
+  expect(git).toHaveBeenCalledTimes(5);
   expect(answer).toMatchObject({ outcome: "done", result: expect.stringContaining("checks were not followed: HTTP 403") });
 });
 
 test("pending checks time out after 90 minutes", async () => {
-  const { answer, sleep } = await follow(Array(18).fill(page()));
+  const { answer, sleep } = await follow(Array(30).fill({ state: "OPEN", checks: { ...bad.checks, pending: ["lint"] } }));
   expect(sleep.mock.calls.reduce((sum, [ms]) => sum + ms, 0)).toBe(5400000);
   expect(answer.result).toContain("checks were not followed: 90 minutes");
 });

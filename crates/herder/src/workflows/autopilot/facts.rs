@@ -63,19 +63,24 @@ pub fn named(text: &str) -> Named {
 }
 
 /// Pure: the answer of `gh pr view` as the leader sees it.
-fn pull_fact(url: &str, answer: Option<&Value>) -> Value {
-    let Some(answer) = answer else {
-        return json!({"url": url, "state": "unknown"});
-    };
+fn pull_fact(url: &str, answer: &Value) -> Value {
+    let mut newest = std::collections::BTreeMap::<&str, &Value>::new();
+    if answer["state"] == "OPEN" {
+        for check in answer["statusCheckRollup"].as_array().into_iter().flatten() {
+            let name = check["name"].as_str().or(check["context"].as_str()).unwrap_or("check");
+            if newest.get(name).is_none_or(|old| old["startedAt"].as_str() <= check["startedAt"].as_str()) {
+                newest.insert(name, check);
+            }
+        }
+    }
     let (mut passed, mut failed, mut pending) = (0usize, Vec::new(), Vec::new());
-    for check in answer["statusCheckRollup"].as_array().into_iter().flatten() {
-        let name = check["name"].as_str().or(check["context"].as_str()).unwrap_or("check").to_owned();
+    for (name, check) in newest {
         // A check run has a conclusion once completed; a commit status has only a state.
         let result = check["conclusion"].as_str().filter(|text| !text.is_empty()).or(check["state"].as_str());
         match result {
             Some("SUCCESS" | "NEUTRAL" | "SKIPPED") => passed += 1,
             None | Some("PENDING" | "EXPECTED") => pending.push(name),
-            Some(_) => failed.push(name),
+            Some(_) => failed.push(json!({"name": name, "detailsUrl": check["detailsUrl"].as_str().or(check["targetUrl"].as_str())})),
         }
     }
     json!({
@@ -103,16 +108,39 @@ pub fn claimed_text(snapshot: &ConversationSnapshot, goal: Option<&Goal>) -> Str
     declared.chain(answer).collect::<Vec<_>>().join("\n")
 }
 
-async fn pull(url: &str) -> Value {
-    let command = tokio::process::Command::new("gh")
+fn leader_fact(url: &str, result: Result<Value, String>) -> Value {
+    let Ok(mut fact) = result else { return json!({"url": url, "state": "unknown"}) };
+    if let Some(failed) = fact["checks"]["failed"].as_array_mut() {
+        for check in failed {
+            *check = check["name"].take();
+        }
+    }
+    fact
+}
+
+pub(crate) async fn pull(url: &str, gh: &Path) -> Result<Value, String> {
+    if pull_url(url).as_deref() != Some(url) || url.contains("/pull/0")
+        || url.split('/').nth(3).is_some_and(|owner| owner.contains(['.', '_']))
+        || url.split('/').any(|part| matches!(part, "." | "..")) {
+        return Err("invalid PR address: expected https://github.com/OWNER/REPO/pull/N".into());
+    }
+    let command = tokio::process::Command::new(gh)
         .args(["pr", "view", url, "--json", "state,isDraft,headRefName,mergeable,statusCheckRollup"])
         .env("GH_PROMPT_DISABLED", "1")
         .stdin(Stdio::null())
         .kill_on_drop(true)
         .output();
-    let output = tokio::time::timeout(TIMEOUT, command).await.ok().and_then(Result::ok);
-    let answer = output.filter(|output| output.status.success()).and_then(|output| serde_json::from_slice(&output.stdout).ok());
-    pull_fact(url, answer.as_ref())
+    let output = tokio::time::timeout(TIMEOUT, command).await
+        .map_err(|_| "gh pr view timed out")?
+        .map_err(|error| format!("could not run gh: {error}"))?;
+    if !output.status.success() {
+        return Err(format!("gh pr view failed ({}): {}", output.status, String::from_utf8_lossy(&output.stderr).trim()));
+    }
+    let answer: Value = serde_json::from_slice(&output.stdout).map_err(|error| format!("invalid gh response: {error}"))?;
+    if !matches!(answer["state"].as_str(), Some("OPEN" | "MERGED" | "CLOSED")) {
+        return Err("invalid gh response: missing or unsupported PR state".into());
+    }
+    Ok(pull_fact(url, &answer))
 }
 
 /// The checkout the session was opened in. Agents may work in another one, so the folder is named.
@@ -132,7 +160,7 @@ pub async fn collect(cwd: Option<&str>, text: &str) -> Option<Value> {
     let named = named(text);
     let mut pulls = Vec::new();
     for url in &named.pulls {
-        pulls.push(pull(url).await);
+        pulls.push(leader_fact(url, pull(url, Path::new("gh")).await));
     }
     let files: Vec<Value> = named.files.iter().filter_map(|file| {
         let path = Path::new(cwd.unwrap_or("/")).join(file);
@@ -163,13 +191,56 @@ mod tests {
     }
 
     #[test]
+    fn newest_run_and_terminal_states() {
+        for (state, passed, failed) in [
+            ("OPEN", 1, json!([{"name":"build", "detailsUrl":"new"}])),
+            ("MERGED", 0, json!([])),
+            ("CLOSED", 0, json!([])),
+        ] {
+            let answer = json!({"state":state, "statusCheckRollup":[
+                {"name":"build","startedAt":"2026-02-01","conclusion":"FAILURE","detailsUrl":"new"},
+                {"name":"build","startedAt":"2026-01-01","conclusion":"SUCCESS"},
+                {"name":"test","startedAt":"2026-01-01","conclusion":"FAILURE"},
+                {"name":"test","startedAt":"2026-02-01","conclusion":"SUCCESS"}
+            ]});
+            let fact = pull_fact("u", &answer);
+            assert_eq!(fact["state"], state);
+            assert_eq!(fact["checks"], json!({"passed":passed,"failed":failed,"pending":[]}));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pull_operation_uses_gh_and_reports_errors() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let gh = dir.path().join("gh");
+        let url = "https://github.com/a/b/pull/12";
+        assert!(pull(url, &gh).await.unwrap_err().contains("gh"));
+        fs::write(&gh, r#"#!/bin/sh
+if [ "$1 $2 $3 $4" = 'pr view https://github.com/a/b/pull/12 --json' ]; then
+  echo '{"state":"OPEN","headRefName":"topic"}'
+else
+  echo 'not signed in' >&2; exit 1
+fi
+"#).unwrap();
+        fs::set_permissions(&gh, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(pull(url, &gh).await.unwrap()["branch"], "topic");
+        assert!(pull("https://github.com/a/b/pull/1", &gh).await.unwrap_err().contains("not signed in"));
+        for invalid in ["https://example.com/a/b/pull/1", "https://github.com/a/b/pull/0", "https://github.com/a/b/pull/1/files"] {
+            assert!(pull(invalid, &gh).await.unwrap_err().contains("invalid"));
+        }
+    }
+
+    #[test]
     fn checks_are_told_apart() {
         let answer = json!({"state": "OPEN", "isDraft": false, "headRefName": "f", "mergeable": "MERGEABLE", "statusCheckRollup": [
             {"name": "unit", "conclusion": "SUCCESS"}, {"name": "e2e", "conclusion": "FAILURE"},
             {"name": "lint", "conclusion": "", "status": "IN_PROGRESS"}, {"context": "legacy", "state": "ERROR"}, {"name": "skip", "conclusion": "SKIPPED"},
         ]});
-        assert_eq!(pull_fact("u", Some(&answer))["checks"], json!({"passed": 2, "failed": ["e2e", "legacy"], "pending": ["lint"]}));
-        assert_eq!(pull_fact("u", None), json!({"url": "u", "state": "unknown"}));
+        let fact = pull_fact("u", &answer);
+        assert_eq!(leader_fact("u", Ok(fact))["checks"], json!({"passed": 2, "failed": ["e2e", "legacy"], "pending": ["lint"]}));
+        assert_eq!(leader_fact("u", Err("offline".into())), json!({"url": "u", "state": "unknown"}));
     }
     fn message(id: &str, role: Role, text: &str) -> crate::adapters::chatgpt::NormalizedMessage {
         crate::adapters::chatgpt::NormalizedMessage {

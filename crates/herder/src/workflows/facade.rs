@@ -106,6 +106,11 @@ declare const REVIEW_SCHEMA: object;
 declare function review(options: { path: string; base: string; head: string; files?: string[]; focus: string; acceptance: string; route?: AskStep[]; schema?: object; mode?: "bounded" | "full" }): Promise<{ verdict: "approve" | "request_changes"; findings: Array<{ file: string; line: number; severity: "blocker" | "major" | "minor"; message: string; fix: string }> }>;
 interface GitDiffFile { path: string; status: string; additions: number; deletions: number; }
 interface GitDiff { base_commit: string; head_commit: string; files: GitDiffFile[]; diff: string; truncated: boolean; omitted: string[]; }
+interface GitPull {
+  url: string; state: "OPEN" | "MERGED" | "CLOSED"; draft: boolean; branch: string; mergeable: string;
+  checks: { passed: number; failed: { name: string; detailsUrl: string | null }[]; pending: string[] };
+}
+declare function git(operation: { op: "pull"; url: string }): Promise<GitPull>;
 /** Read-only git for one repository on this host. */
 declare function git(operation: { op: "branches"; path: string; main?: string }): Promise<GitBranches>;
 declare function git(operation: { op: "diff"; path: string; base: string; head: string; files?: string[]; max_bytes?: number; full?: boolean }): Promise<GitDiff>;
