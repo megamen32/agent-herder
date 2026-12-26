@@ -50,10 +50,11 @@ impl ScopedMessageReader for MessageReader {
         let target = target.clone();
         thread_block_on(async move { reader.messages(&target).await }).map(page).map_err(|_| ())
     }
-    fn read_turn_messages(&mut self, target: &SessionAddress) -> Result<serde_json::Value, ()> {
+    fn read_turn_messages(&mut self, target: &SessionAddress, turn: Option<&str>) -> Result<serde_json::Value, ()> {
         let reader = self.0.lock().map_err(|_| ())?.clone();
         let target = target.clone();
-        thread_block_on(async move { reader.reader.workflow_turn_messages(&target).await })
+        let prompt = turn.map(herder::workflows::opencode_prompt_id);
+        thread_block_on(async move { reader.reader.workflow_messages_through(&target, prompt.as_deref()).await })
             .map(page)
             .map_err(|_| ())
     }

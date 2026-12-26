@@ -2,33 +2,42 @@ use serde_json::Value;
 
 pub(super) fn normalize(status: &mut Value, messages: &mut Value, turn: Option<&str>) -> bool {
     let Some(turn) = turn else { return false };
+    if messages["page"]["ended_message_ids"].is_array() || status["cacheMiss"] == "no_mounted_tab" {
+        return false;
+    }
     let Some(items) = messages["page"]["messages"].as_array_mut() else {
         return false;
     };
-    let Some(user_index) = items.iter().position(|item| item["role"] == "user") else {
-        return false;
-    };
-    if items[user_index]["id"] == turn
-        && items
-            .first()
-            .is_some_and(|item| item["role"] == "assistant")
-        && items
-            .first()
-            .and_then(|item| item["created"].as_f64())
-            .zip(items[user_index]["created"].as_f64())
-            .is_some_and(|(answer, prompt)| answer > prompt)
+    // Browser replies carry their own end evidence and keep separate user windows.
+    if status["turn_at_ms"].is_u64() || status["turn"].is_string()
+        || items.iter().any(|row| row.get("endTurn").is_some())
+        || !items.iter().any(|row| row["role"] == "assistant" && row["created"].is_number()
+            && (row.get("completed").is_some() || row.get("partial").is_some()))
     {
-        let finished = items
-            .first()
-            .is_some_and(|item| item["phase"] == "stop" && !item["completed"].is_null());
-        items.truncate(user_index + 1);
-        items.reverse();
-        if status["status"] == "idle" && finished {
-            status["event"] = Value::String("completed".into());
-        }
-        return true;
+        return false;
     }
-    false
+    let prompt = super::opencode_prompt_id(turn);
+    let Some(index) = items.iter().position(|row| row["role"] == "user" && row["id"] == prompt) else {
+        // A stale OpenCode page cannot answer this ask.
+        items.clear();
+        return true;
+    };
+    if items.first().and_then(|r| r["created"].as_f64()) > items.last().and_then(|r| r["created"].as_f64()) {
+        items.truncate(index + 1);
+        items.reverse();
+    } else {
+        items.drain(..index);
+    }
+    let len = super::opencode_turn_len(items.iter().skip(1).map(|row| (
+        row["role"] == "user", row["role"] == "assistant" && row["phase"] == "stop",
+    )));
+    items.truncate(1 + len);
+    if status["status"] == "idle" && items.iter().rev().find(|r| r["role"] == "assistant")
+        .is_some_and(|row| row["phase"] == "stop" && !row["completed"].is_null())
+    {
+        status["event"] = Value::String("completed".into());
+    }
+    true
 }
 
 #[cfg(test)]
@@ -57,7 +66,7 @@ mod tests {
     }
 
     #[test]
-    fn descending_page_only_normalizes_the_latest_turn() {
+    fn descending_page_keeps_mail_before_stop() {
         let mut status = json!({"status":"idle"});
         let mut messages = json!({"page":{"messages":[
             {"role":"assistant","id":"answer2","phase":"stop","created":140,"completed":141},
@@ -65,10 +74,9 @@ mod tests {
             {"role":"assistant","id":"answer1","created":120},
             {"role":"user","id":"prompt1","created":100}
         ]}});
-        let original = messages.clone();
-        normalize(&mut status, &mut messages, Some("prompt1"));
-        assert_eq!(messages, original);
-        assert!(status.get("event").is_none());
+        let mut first = messages.clone();
+        normalize(&mut status, &mut first, Some("prompt1"));
+        assert_eq!(first["page"]["messages"][3]["id"], "answer2");
 
         normalize(&mut status, &mut messages, Some("prompt2"));
         assert_eq!(
@@ -109,26 +117,37 @@ mod tests {
     }
 
     #[test]
-    fn unknown_turn_is_not_reordered_or_completed() {
+    fn unknown_turn_cannot_use_a_stale_answer() {
         let mut status = json!({"status":"idle", "complete":true});
         let mut messages = json!({"page":{"messages":[{"role":"assistant","created":120},{"role":"user","id":"other","created":100}]}});
-        let original = messages.clone();
         normalize(&mut status, &mut messages, Some("prompt"));
-        assert_eq!(messages, original);
+        assert_eq!(messages["page"]["messages"], json!([]));
         assert!(status.get("event").is_none());
     }
 
     #[test]
-    fn newer_user_turn_is_not_mistaken_for_the_requested_turn() {
-        let mut status = json!({"status":"idle"});
-        let mut messages = json!({"page":{"messages":[
+    fn newer_user_after_stop_is_a_separate_turn() {
+        let status = json!({"status":"idle"});
+        let messages = json!({"page":{"messages":[
             {"role":"assistant","phase":"stop","created":120,"completed":123},
-            {"role":"user","id":"newer","created":110}, {"role":"user","id":"prompt","created":100}
+            {"role":"user","id":"newer","created":110},
+            {"role":"assistant","id":"first","phase":"stop","created":105,"completed":106},
+            {"role":"user","id":"prompt","created":100}
         ]}});
-        let original = messages.clone();
-        normalize(&mut status, &mut messages, Some("prompt"));
-        assert_eq!(messages, original);
-        assert!(status.get("event").is_none());
+        let answer = super::super::remote_answer(&status, &messages, None, Some("prompt"))
+            .unwrap().unwrap();
+        assert_eq!(answer.message_id, "first");
+    }
+
+    #[test]
+    fn mail_without_a_stop_waits_even_with_idle_status() {
+        let status = json!({"status":"idle","complete":true,"finishedAt":"140"});
+        let messages = json!({"page":{"messages":[
+            {"role":"user","id":"prompt","created":100},
+            {"role":"user","id":"mail","created":110},
+            {"role":"assistant","id":"tool","created":120,"completed":140,"text":"working"}
+        ]}});
+        assert_eq!(super::super::remote_answer(&status, &messages, None, Some("prompt")), Ok(None));
     }
 
     #[test]

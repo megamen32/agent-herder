@@ -179,7 +179,7 @@ impl<R: ScopedMessageReader + 'static> ApplicationPort for ScopedReadApplication
                             json!({"workflow_turn":turn["turns"][0]["id"],"observation":observation})
                         }
                         None => {
-                            let page = reader.read_turn_messages(&address).map_err(|_| WorkflowReadError::ConnectionUnavailable)?;
+                            let page = reader.read_turn_messages(&address, expected_turn.as_deref()).map_err(|_| WorkflowReadError::ConnectionUnavailable)?;
                             let rows = page["messages"].as_array().map(|rows| crate::search::observation::message_observations(rows)).unwrap_or_default();
                             if let Some(expected) = &index_revision {
                                 let _ = index_authority.observe_message_observations_at(&index_identity, &index_grants, &session, &index_instance, &rows, page["complete"] == true, expected);
