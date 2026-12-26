@@ -107,6 +107,15 @@ test('a second reset can start once the first report has gone back', async () =>
   await main(); assert.equal(f.asks.length,2); assert.equal(f.rows.length,2);
 });
 
+test('a lost delivery reply freezes this reset only; another reset can still start', async () => {
+  const f=setup(); await main();
+  f.rows[0].value.phase='returning';
+  await main(); assert.equal(f.deliveries.length,0);
+  f.time=reset; f.reading={...limited,resets_at_ms:reset+3600000};
+  globalThis.ask=async (prompt,options)=>{f.asks.push({prompt,options});return 'next report'};
+  await main(); assert.equal(f.asks.length,2);
+});
+
 test('a silent deputy is named after grace, late answers cannot reopen the return', async () => {
   const f=setup();
   let finish, started;

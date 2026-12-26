@@ -73,7 +73,7 @@ export default async function main() {
   const reading: Reading = (await read("session_status", { session_ref: c.channel, include_limit: true }))?.limit ?? null;
   const prefix = `handover:${c.channel}:`;
   const rows: Row[] = (await state.list()).filter(row => row.key.startsWith(prefix));
-  const row = rows.find(r => !["done", "unknown"].includes(r.value.phase))
+  const row = rows.find(r => !["done", "unknown", "returning"].includes(r.value.phase))
     ?? rows.find(r => r.key === prefix + reading?.resets_at_ms);
   const item = row?.value ?? null;
   const move = nextMove(item, reading, await now());
