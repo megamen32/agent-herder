@@ -489,4 +489,62 @@ try {
     console.log('named HumanStop exact mock GET states and manual refresh');
     console.log('label fixture: verified host, deferred read retained typed project, one partial mock save');
   } catch(error){console.error((await page.locator("body").innerText()).slice(-1500));throw error;} finally {await page.close();}
+  // No-job cancellation is not evidence that an already pending delivery never reached the agent.
+  const uncertainCancelResults=[];
+  for(const [status,lookup] of [['deferred',503],['pending',404],['deferred',200]]){
+    const cancelPage=await browser.newPage({viewport:{width:1363,height:820}});
+    cancelPage.setDefaultTimeout(10000);
+    try {
+      const hostId='cancel-fixture',harness='chatgpt',id='chatgpt::11111111-2222-4333-8444-555555555555';
+      const session={id,harness,hostId,title:'Cancellation uncertainty fixture',cwd:'/fixture',status:'idle',messageCount:0,meta:{}};
+      const inputId='uncertain-'+lookup,sessionKey=harness+':'+id;
+      const text='May already have reached agent '+lookup;
+      const writes=[],lookups=[];let cancelArmed=false;
+      await cancelPage.addInitScript(({hostId,sessionKey,inputId,text,status})=>localStorage.setItem('agent-herder.outbox',JSON.stringify([
+        {inputId,sessionKey,hostId,text,mode:'queue',createdAt:Date.now(),status}
+      ])),{hostId,sessionKey,inputId,text,status});
+      await cancelPage.route('**/*',async route=>{
+        const url=new URL(route.request().url()),method=route.request().method();
+        if(url.origin!==origin)return route.abort();
+        if(url.pathname==='/')return route.fulfill({contentType:'text/html',body:await fs.readFile(path.join(root,'index.html'))});
+        if(url.pathname.startsWith('/assets/'))return route.fulfill({path:path.join(root,url.pathname)});
+        if(url.pathname.endsWith('/message-status')){
+          assert.equal(method,'GET');assert.equal(url.searchParams.get('inputId'),inputId);assert.equal(url.searchParams.get('hostId'),hostId);
+          const code=cancelArmed?lookup:200;lookups.push({cancelArmed,code});
+          const receipt={inputId,...(status==='deferred'?{delivery:'deferred'}:{pending:true})};
+          return route.fulfill({status:code,json:code===200?receipt:{error:'synthetic receipt unavailable'}});
+        }
+        if(method!=='GET'){writes.push([method,url.pathname]);return route.abort();}
+        if(url.pathname==='/api/fleet/hosts')return route.fulfill({json:{hosts:[],complete:true,defaultHostId:hostId,scopeKey:'fixture'}});
+        if(url.pathname==='/api/fleet/inventory')return route.fulfill({json:{hosts:[],pages:[],scopeKey:'fixture'}});
+        if(url.pathname.endsWith('/details'))return route.fulfill({json:{session,messages:[],history:{complete:true}}});
+        if(url.pathname==='/api/adapters')return route.fulfill({json:{adapters:[{id:harness,active:true,capabilities:{}}]}});
+        return route.fulfill({json:{sessions:[session],total:1,applied:{},hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
+      });
+      await cancelPage.goto(origin+'/#/session/'+encodeURIComponent(sessionKey));
+      const row=cancelPage.locator('.composer-queue-item').filter({hasText:text});
+      await row.waitFor();
+      await row.getByRole('button',{name:'Подробнее о сообщении очереди'}).click();
+      const cancel=row.getByRole('button',{name:'Отменить сообщение очереди'});
+      await cancel.waitFor();
+      const receipt=cancelPage.waitForResponse(res=>res.request().method()==='GET'&&new URL(res.url()).pathname.endsWith('/message-status'),{timeout:10000});
+      cancelArmed=true;
+      await Promise.all([cancel.click(),receipt]);
+      await cancelPage.waitForFunction(({inputId,status})=>{
+        const entry=JSON.parse(localStorage.getItem('agent-herder.outbox')||'[]').find(row=>row.inputId===inputId);
+        return entry&&entry.status!==status;
+      },{inputId,status});
+      const record=await cancelPage.evaluate(inputId=>JSON.parse(localStorage.getItem('agent-herder.outbox')||'[]').find(row=>row.inputId===inputId),inputId);
+      uncertainCancelResults.push({status,lookup,actual:record.status,retry:await row.getByRole('button',{name:'Повторить',exact:true}).count(),claimsNotSent:String(record.error||'').includes('Сообщение не отправлено')});
+      assert.ok(lookups.some(entry=>entry.cancelArmed&&entry.code===lookup));
+      assert.deepEqual(writes,[],'no delivery or cancellation POST when job identity is unavailable');
+      assert.equal(record.text,text,'original text retained');
+    } finally {await cancelPage.close();}
+  }
+  assert.deepEqual(uncertainCancelResults,[
+    {status:'deferred',lookup:503,actual:'unknown',retry:0,claimsNotSent:false},
+    {status:'pending',lookup:404,actual:'unknown',retry:0,claimsNotSent:false},
+    {status:'deferred',lookup:200,actual:'unknown',retry:0,claimsNotSent:false},
+  ],'no job identity or receipt does not prove non-delivery');
+  console.log('cancel uncertainty fixture: no repeat and retained text on missing job identity');
 } finally { await browser.close(); }
