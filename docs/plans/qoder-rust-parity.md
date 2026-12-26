@@ -20,7 +20,7 @@
 | `respondPermission` → `{ok:false, error}` | `plan` → `control(PERMISSION_PROMPTS)` | портировано (раньше метод отсутствовал в профиле AHAP) |
 | `setPermissions` → `{ok:false, error}` | `plan` → `control(PERMISSIONS_AT_STARTUP)` | портировано (раньше отсутствовал) |
 | `changeModel(sessionId, model)`: пустой id меняет модель по умолчанию | `plan` `changeModel` → `Set` / `SetDefault` | портировано. Раньше пустой id давал «not found», а отсутствие модели вызывало `unwrap` и падение процесса |
-| `listModels()`: `--list-models`, парсер `parseQoderListModels` | `plan` `listModels`, `models()` | портировано (правила фильтра совпадают). Расхождение: таймаут 3 с вместо 2400 мс |
+| `listModels()`: `--list-models`, парсер `parseQoderListModels` | `plan` `listModels`, `models()` | портировано (правила фильтра совпадают). Таймаут 2400 мс, как в TS |
 | `resumeSession(id)` | `plan` `resumeSession` | портировано |
 | `getTranscript(id)` → текст `User:`/`Assistant:`, срез 2000 символов | `plan` `getTranscript` → `claude::native::transcript` | портировано (тот же формат). Расхождение: в Rust попадают только строки user/assistant, TS берёт любую строку с текстом как Assistant |
 | `getRawTranscript(id)` → байты JSONL, `native-file` | `runtime` ветка `getRawTranscript` → `native::raw` | портировано; профиль AHAP теперь объявляет метод для Qoder (раньше ветка была недостижима) |
@@ -48,7 +48,7 @@
 ## Открыто (не в этом PR)
 
 - `qoderArgs`, `cwd` и `env` из конструктора TS не переносятся: Rust читает только `QODER_BIN`, `QODER_DIR`, `QODER_CWD`, `QODER_MODEL`, `HOME`.
-- Таймаут `listModels` (2400 мс в TS, 3 с в Rust) и слотовый лимит у `init` оставлены как есть.
+- Слотовый лимит у `init` оставлен как есть.
 - Удаление `src/adapters/qoder.ts` выполнено вместе с `src/model-catalog/qoder.ts` (единственный импортёр), парсером `parseQoderListModels` и его тестами. Живых вызовов TS-класса не было. Правило `ts-removal-with-port` выполнено.
 - Непокрытое Rust-тестами правило фильтра `--list-models` (строки `Model`, `----`, `error reading model list`) было проверено только TS-тестом, который удалён. Нужен Rust-тест на `qoder_port::models`, см. `ROADMAP.md`.
-- Общий runner `runtime::run` (Codex и Claude-маршрут) по-прежнему режет stdout на 64 КБ. Для Claude это тот же риск длинного ответа; здесь не меняется, чтобы не трогать чужой маршрут.
+- Общий runner `runtime::run` (Codex) ограничивает stdout 1 МиБ; отдельный Claude-маршрут сохраняет лимит 64 КБ.

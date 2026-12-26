@@ -3,7 +3,6 @@ mod activity;
 mod health;
 mod logs;
 mod quota_guard;
-mod quota_recovery;
 mod quota_store;
 mod state_separation;
 use axum::{
@@ -274,7 +273,6 @@ pub fn routes(home: PathBuf, _host: String, _server: Primary) -> Router {
             "/api/codex-quota-guard",
             get(quota_guard::read).put(quota_guard::write),
         )
-        .route("/api/quota-recovery/waits", get(quota_recovery::waits))
         .route(
             "/api/quota-recovery/operator-cohort/enroll",
             post(unavailable),

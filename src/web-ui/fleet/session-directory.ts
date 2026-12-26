@@ -1,4 +1,4 @@
-import type {InventorySession} from '../../mesh/session-page.js';
+import type {InventorySession} from './FleetCabinet.js';
 import type {FleetHost} from '../../mesh/fleet-contract.js';
 import type {SessionListSession} from '../session-list.js';
 export function directorySession(s:InventorySession,host:FleetHost,localHostId:string):SessionListSession {

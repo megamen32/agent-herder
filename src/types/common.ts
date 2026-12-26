@@ -91,7 +91,7 @@ export interface CodexHistoryItem {
 }
 export type CodexHistoryPage =
   | { data: CodexHistoryItem[]; nextCursor?: string | null }
-  | { events: Omit<import("../integrator-transcript.js").NativeTranscriptEvent, "sequence">[]; nextCursor: string | null };
+  | { events: Omit<import("../web-ui/fleet/RemoteSessionView.js").NativeTranscriptEvent, "sequence">[]; nextCursor: string | null };
 
 /** A native history page whose completeness is backed by its owner store. */
 export interface SessionMessageHistoryPage {

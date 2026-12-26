@@ -1,3 +1,4 @@
+import ts from "typescript";
 import { existsSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { matchesSessionQuery } from "../src/web-ui/session-list.js";
@@ -668,4 +669,33 @@ it("keeps wide chat work-target controls clickable inside the transparent header
   expect(wide).toMatch(/\.chat-header-chat:not\(\.chat-header-noactive\)\s*\{[^}]*pointer-events:\s*none/);
   expect(wide).toMatch(/\.chat-header-chat:not\(\.chat-header-noactive\) \.work-target\s*\{[^}]*pointer-events:\s*auto/);
   expect(wide).toMatch(/\.header-actions\s*\{[^}]*pointer-events:\s*auto/);
+});
+
+// UI wire contracts must be declarations at the consuming boundary, not
+// imports from the former server-side implementation. Runtime consumers are
+// exercised above and in the existing fleet/composer/transcript fixtures.
+it("imports shared UI contracts only as types from the UI boundary", () => {
+  const root = new URL("../src/", import.meta.url);
+  const ast = (file: string) => ts.createSourceFile(file, readFileSync(new URL(file, root), "utf8"), ts.ScriptTarget.Latest, true);
+  const importedType = (file: string, symbol: string, from: string) => ast(file).statements.some(node => {
+    if (!ts.isImportDeclaration(node) || !ts.isStringLiteral(node.moduleSpecifier) || node.moduleSpecifier.text !== from) return false;
+    const clause = node.importClause, bindings = clause?.namedBindings;
+    return !!bindings && ts.isNamedImports(bindings) && bindings.elements.some(part => (part.propertyName ?? part.name).text === symbol && (clause?.isTypeOnly || part.isTypeOnly));
+  });
+  expect(importedType("web-ui/main.tsx", "AutopilotHarness", "./harness-automation-settings.js")).toBe(true);
+  for (const [file, symbol, from] of [
+    ["web-ui/fleet/client.ts", "SessionInventoryPage", "./FleetCabinet.js"],
+    ["web-ui/fleet/session-directory.ts", "InventorySession", "./FleetCabinet.js"],
+    ["web-ui/fleet/use-directory.ts", "InventorySession", "./FleetCabinet.js"],
+    ["web-ui/composer-delivery.ts", "UploadedImage", "./composer-queue.js"],
+    ["web-ui/main.tsx", "UploadedImage", "./composer-queue.js"],
+    ["web-ui/main.tsx", "AgentActivityStatistics", "./quota-panel.js"],
+  ]) expect(importedType(file!, symbol!, from!), `${file}: ${symbol}`).toBe(true);
+  for (const [file, names] of [
+    ["web-ui/harness-automation-settings.tsx", ["AutopilotHarness"]],
+    ["web-ui/fleet/FleetCabinet.tsx", ["InventorySession", "SessionInventoryPage"]],
+    ["web-ui/composer-queue.tsx", ["UploadedImage"]],
+    ["web-ui/quota-panel.tsx", ["AgentActivityStatistics", "DistributionSummary", "ActivitySource", "ActivityProgress"]],
+    ["web-ui/fleet/RemoteSessionView.tsx", ["NativeTranscriptEvent", "NativeTranscriptAuthor"]],
+  ] as const) for (const name of names) expect(ast(file).statements.some(node => (ts.isTypeAliasDeclaration(node) || ts.isInterfaceDeclaration(node)) && node.name.text === name && node.modifiers?.some(m => m.kind === ts.SyntaxKind.ExportKeyword)), `${file}: ${name}`).toBe(true);
 });

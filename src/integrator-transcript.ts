@@ -12,30 +12,8 @@ export type TranscriptSessionScope = Readonly<{
   nativeSessionId: string;
 }>;
 
-export type NativeTranscriptAuthor = Readonly<{
-  /** Present only when the source supplies an actual author/tool identity. */
-  id?: string;
-  kind: "human" | "assistant" | "tool" | "system" | "unknown";
-  /** Keep native role labels separate from verified person identity. */
-  sourceRole?: string;
-}>;
-
-export type NativeTranscriptEvent = Readonly<{
-  /** Zero-based position in the native session's complete event stream. */
-  sequence: number;
-  /** Stable event identity within the exact native snapshot. */
-  eventId: string;
-  /** Original native ID when the export provides one. */
-  nativeEventId?: string;
-  kind: "message" | "tool_call" | "tool_result";
-  author: NativeTranscriptAuthor;
-  turnId?: string;
-  timestamp?: string;
-  text?: string;
-  toolName?: string;
-  toolCallId?: string;
-  payload?: unknown;
-}>;
+import type { NativeTranscriptAuthor, NativeTranscriptEvent } from "./web-ui/fleet/RemoteSessionView.js";
+export type { NativeTranscriptAuthor, NativeTranscriptEvent } from "./web-ui/fleet/RemoteSessionView.js";
 
 export type NativeTranscriptPage = Readonly<{
   scope: TranscriptSessionScope;

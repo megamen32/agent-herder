@@ -121,6 +121,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/browser-fixture"
           node tests/native/web_ui_permission_reply.mjs | tee "$RUNNER_TEMP/browser-fixture/permission-panel.log"
           node tests/native/web_ui_session_inspector.mjs | tee "$RUNNER_TEMP/browser-fixture/session-inspector.log"
+          node tests/native/web_ui_quota_wait.mjs | tee "$RUNNER_TEMP/browser-fixture/quota-wait.log"
       - name: Deliveries, recovery, sends and pages at once
         if: steps.needed.outputs.run == 'true'
         shell: bash

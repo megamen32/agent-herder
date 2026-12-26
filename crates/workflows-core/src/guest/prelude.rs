@@ -75,6 +75,8 @@ const __ask = async (call, prompt, options = {}, schemaConstraint) => {
   const route = mutating ? steps.slice(0, 1) : steps;
   let previous = null;
   let lastError;
+  const guarded = options.onlyUnsent === true;
+  const failed = () => Object.assign(new Error(lastError), guarded ? {unsent:true} : {});
   const legacyErrors = [];
   for (const [index, step] of route.entries()) {
     for (let attempt = 1; ; attempt++) {
@@ -103,9 +105,12 @@ const __ask = async (call, prompt, options = {}, schemaConstraint) => {
           const failure = JSON.parse(lastError.slice("workflow_ask:".length));
           lastError = failure.error;
           if (mutating) throw new Error(lastError);
+          if (guarded && failure.unsent !== true) throw new Error(lastError);
           if (failure.action === "retry") continue;
-          if (failure.action === "fail") throw new Error(lastError);
-          if (failure.action === "model_fallback" && !/^gpt-/i.test(route[index + 1]?.model ?? "")) throw new Error(lastError);
+          if (failure.action === "fail") throw failed();
+          if (failure.action === "model_fallback" && !/^gpt-/i.test(route[index + 1]?.model ?? "")) throw failed();
+        } else if (guarded) {
+          throw new Error(lastError);
         } else if (askKey === null) {
           // Raw errors predate stable keys and consumed sleep/log journal entries.
           previous = null;
@@ -122,6 +127,7 @@ const __ask = async (call, prompt, options = {}, schemaConstraint) => {
       }
     }
   }
+  if (guarded && lastError !== undefined) throw failed();
   throw new Error(legacyErrors.length ? `ask failed on every route step: ${legacyErrors.join("; ")}` : lastError);
 };
 const makeFacade = call => {

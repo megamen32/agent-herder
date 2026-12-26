@@ -6,7 +6,7 @@ import { GoalStore, type GoalIdentity } from "./goal-store.js";
 import { AUTOPILOT_HARNESSES } from "./policy.js";
 import { isHealthPlanId, parseNoticeIncident, type HealthPlanId, type NoticeIncidentBinding } from "./notice-incident.js";
 
-export type AutopilotHarness = "codex" | "opencode" | "claude" | "hermes" | "zcode" | "chatgpt" | "zai";
+import type { AutopilotHarness } from "../web-ui/harness-automation-settings.js"; export type { AutopilotHarness } from "../web-ui/harness-automation-settings.js";
 export function isAutopilotHarness(value: unknown): value is AutopilotHarness {
   return AUTOPILOT_HARNESSES.some(harness => harness === value);
 }

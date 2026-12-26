@@ -1,5 +1,5 @@
 import * as React from "react";
-import type { AutopilotHarness } from "../autopilot/session-store.js";
+export type AutopilotHarness = "codex" | "opencode" | "claude" | "hermes" | "zcode" | "chatgpt" | "zai";
 
 const HARNESSES = [
   ["codex", "Codex"], ["zcode", "ZCode"], ["claude", "Claude Code"],

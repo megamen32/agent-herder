@@ -1,7 +1,78 @@
 // Панель «Линза квоты»: окна Codex, расход по моделям и ключам, история основного окна.
 // Включается на сервере; когда панель выключена, ручки отдают enabled:false.
 import React from "react";
-import type { AgentActivityStatistics, DistributionSummary as StatisticsDistribution } from "../session-statistics.js";
+export type ActivitySource={harness:'codex'|'opencode'|'zcode';state:'ready'|'unavailable'|'partial'|'pending';reason?:string;sessions:number;files?:number;revision?:string};
+export type ActivityProgress={processed:number;total:number;harness:'codex'|'opencode'|'zcode'};
+
+export type DistributionSummary = {
+  count: number;
+  percentilesSec: { p50: number; p75: number; p90: number; p95: number; p99: number };
+  coverage: Array<{ seconds: number; count: number; percent: number }>;
+  histogram: Array<{ label: string; minSec: number; maxSec?: number; count: number; percent: number }>;
+};
+
+
+export type NumericSummary = {
+  count: number; mean: number; median: number; p75: number; p90: number; p95: number; p99: number; min: number; max: number;
+};
+export type RankedCount = { name: string; count: number; percent: number };
+export type SessionPortfolioStatistics = {
+  observedSessions: number; tokenCoveragePercent: number; durationCoveragePercent: number; modelCoveragePercent: number;
+  harnesses: RankedCount[]; models: RankedCount[]; tokens: NumericSummary; durationSec: NumericSummary;
+  sessionsByDay: Array<{ day: string; count: number }>; caveat: string;
+};
+export type CodexDeepStatistics = {
+  sessions: number; tokenCoveragePercent: number; modelCoveragePercent: number; durationCoveragePercent: number;
+  tokens: NumericSummary; durationSec: NumericSummary; models: RankedCount[]; sessionsByDay: Array<{ day: string; count: number }>;
+};
+
+export type AgentActivityStatistics = {
+  schemaVersion: 2;
+  generatedAt: string;
+  windowDays: number;
+  source: {
+    harness: "mixed";
+    sessionRoot: string;
+    writeSignal: "apply_patch";
+    confidence: "high" | "medium";
+    caveat: string;
+    caveatRu: string;
+    harnesses: Array<{ harness: string; state: "ready" | "unavailable" | "partial" | "pending"; reason?: string }>;
+  };
+  sample: {
+    sessionFiles: number;
+    sessionsWithPatches: number;
+    toolCalls: number;
+    toolIntervals: number;
+    patchCalls: number;
+    pathWriteEvents: number;
+    sameFileSeries: number;
+    repeatedFileSeries: number;
+  };
+  activityGaps: DistributionSummary;
+  sameFileRevisits: DistributionSummary;
+  sameDirectoryRevisits: DistributionSummary;
+  recommendation: {
+    inactivityLeaseSec: number;
+    basis: string;
+    sameFileCoverageAtLeasePercent: number;
+  };
+  codexDeep: CodexDeepStatistics;
+  deep: CodexDeepStatistics;
+  byHarness: Array<{
+    harness: "codex" | "opencode" | "zcode";
+    sample: AgentActivityStatistics["sample"];
+    deep: CodexDeepStatistics;
+    activityGaps: DistributionSummary;
+    sameFileRevisits: DistributionSummary;
+    sameDirectoryRevisits: DistributionSummary;
+    source: ActivitySource;
+  }>;
+  refreshing?: boolean;
+  refreshError?: string;
+  progress?: ActivityProgress;
+  portfolio?: SessionPortfolioStatistics;
+};
 
 type Summary = { model: string; provider: string; calls: number; tokens: number; keys: number; errors: number };
 type KeySummary = { key: string; calls: number; tokens: number };
@@ -291,7 +362,7 @@ const formatStatDuration = (seconds: number) => {
 };
 const formatStatCount = (value: number) => new Intl.NumberFormat(undefined, { notation: value >= 10_000 ? "compact" : "standard", maximumFractionDigits: 1 }).format(value);
 const formatPercent = (value: number) => `${value.toFixed(value >= 10 ? 0 : 1)}%`;
-const coverageFor = (distribution: StatisticsDistribution, seconds: number) => distribution.coverage.find((item) => item.seconds === seconds)?.percent || 0;
+const coverageFor = (distribution: DistributionSummary, seconds: number) => distribution.coverage.find((item) => item.seconds === seconds)?.percent || 0;
 
 export function StatisticsView({ statistics, loading, error, days, onDays, onRefresh }: {
   statistics?: AgentActivityStatistics; loading: boolean; error?: string; days: number; onDays: (days: number) => void; onRefresh: () => void;

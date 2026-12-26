@@ -46,6 +46,18 @@ async fn workflow_catalog_refusal_retries_or_uses_explicit_fallback() {
     }
     for (code, route, expected, state) in [
         (
+            "502",
+            "[{ model: 'gpt-6.1-terra', retries: 0 }, { model: 'gpt-6.2-sol' }]",
+            vec!["gpt-6.1-terra", "gpt-6.2-sol"],
+            JobState::Completed,
+        ),
+        (
+            "busy",
+            "[{ model: 'gpt-6.1-terra', retries: 0 }, { model: 'gpt-6.2-sol' }]",
+            vec!["gpt-6.1-terra"],
+            JobState::Failed,
+        ),
+        (
             "model_catalog_unavailable",
             "[{ model: 'gpt-6.1-terra', retries: 2, backoffMs: 1 }]",
             vec!["gpt-6.1-terra", "gpt-6.1-terra"],
@@ -81,8 +93,9 @@ async fn workflow_catalog_refusal_retries_or_uses_explicit_fallback() {
         Arc::get_mut(application.host.as_mut().unwrap())
             .unwrap()
             .create = catalog.clone();
+        let guarded = matches!(code, "502" | "busy");
         let source = format!(
-            "async function main() {{ return await ask('work', {{ route: {route} }}); }}"
+            "async function main() {{ return await ask('work', {{ onlyUnsent: {guarded}, route: {route} }}); }}"
         );
         compile_workflow(&source).unwrap();
         let run = application

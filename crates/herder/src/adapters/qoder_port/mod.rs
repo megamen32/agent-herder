@@ -64,8 +64,8 @@ fn plan<'a>(
     let opts = p.options.as_ref().unwrap_or(&Value::Null);
     match method {
         "init" | "listModels" if busy || count >= 4 => Unavailable,
-        "init" => Run(vec!["--version"], 10, false),
-        "listModels" => Run(vec!["--list-models"], 3, false),
+        "init" => Run(vec!["--version"], 10_000, false),
+        "listModels" => Run(vec!["--list-models"], 2400, false),
         "listSessions" => {
             let mut list: Vec<_> = rows
                 .values_mut()
@@ -103,7 +103,7 @@ fn plan<'a>(
         _ if !rows.contains_key(id) => Reply(control(Some("CLI session not found"))),
         "resumeSession" => Reply(control(None)),
         "sendMessage" => match resume_args(id, opts, model, busy, count) {
-            Ok(args) => Run(args, 300, opts["queue"] == true),
+            Ok(args) => Run(args, 300_000, opts["queue"] == true),
             Err(e) => Reply(control(Some(e))),
         },
         _ => Unavailable,

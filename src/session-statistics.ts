@@ -5,75 +5,8 @@ import { Worker } from "node:worker_threads";
 import type { AgentSession } from "./types/index.js";
 import { readActivitySources, type ActivityProgress, type ActivitySession, type ActivitySource } from "./session-statistics-sources.js";
 
-export type DistributionSummary = {
-  count: number;
-  percentilesSec: { p50: number; p75: number; p90: number; p95: number; p99: number };
-  coverage: Array<{ seconds: number; count: number; percent: number }>;
-  histogram: Array<{ label: string; minSec: number; maxSec?: number; count: number; percent: number }>;
-};
-
-
-export type NumericSummary = {
-  count: number; mean: number; median: number; p75: number; p90: number; p95: number; p99: number; min: number; max: number;
-};
-export type RankedCount = { name: string; count: number; percent: number };
-export type SessionPortfolioStatistics = {
-  observedSessions: number; tokenCoveragePercent: number; durationCoveragePercent: number; modelCoveragePercent: number;
-  harnesses: RankedCount[]; models: RankedCount[]; tokens: NumericSummary; durationSec: NumericSummary;
-  sessionsByDay: Array<{ day: string; count: number }>; caveat: string;
-};
-export type CodexDeepStatistics = {
-  sessions: number; tokenCoveragePercent: number; modelCoveragePercent: number; durationCoveragePercent: number;
-  tokens: NumericSummary; durationSec: NumericSummary; models: RankedCount[]; sessionsByDay: Array<{ day: string; count: number }>;
-};
-
-export type AgentActivityStatistics = {
-  schemaVersion: 2;
-  generatedAt: string;
-  windowDays: number;
-  source: {
-    harness: "mixed";
-    sessionRoot: string;
-    writeSignal: "apply_patch";
-    confidence: "high" | "medium";
-    caveat: string;
-    caveatRu: string;
-    harnesses: Array<{ harness: string; state: "ready" | "unavailable" | "partial" | "pending"; reason?: string }>;
-  };
-  sample: {
-    sessionFiles: number;
-    sessionsWithPatches: number;
-    toolCalls: number;
-    toolIntervals: number;
-    patchCalls: number;
-    pathWriteEvents: number;
-    sameFileSeries: number;
-    repeatedFileSeries: number;
-  };
-  activityGaps: DistributionSummary;
-  sameFileRevisits: DistributionSummary;
-  sameDirectoryRevisits: DistributionSummary;
-  recommendation: {
-    inactivityLeaseSec: number;
-    basis: string;
-    sameFileCoverageAtLeasePercent: number;
-  };
-  codexDeep: CodexDeepStatistics;
-  deep: CodexDeepStatistics;
-  byHarness: Array<{
-    harness: "codex" | "opencode" | "zcode";
-    sample: AgentActivityStatistics["sample"];
-    deep: CodexDeepStatistics;
-    activityGaps: DistributionSummary;
-    sameFileRevisits: DistributionSummary;
-    sameDirectoryRevisits: DistributionSummary;
-    source: ActivitySource;
-  }>;
-  refreshing?: boolean;
-  refreshError?: string;
-  progress?: ActivityProgress;
-  portfolio?: SessionPortfolioStatistics;
-};
+import type { DistributionSummary, NumericSummary, RankedCount, SessionPortfolioStatistics, CodexDeepStatistics, AgentActivityStatistics } from "./web-ui/quota-panel.js";
+export type { DistributionSummary, NumericSummary, RankedCount, SessionPortfolioStatistics, CodexDeepStatistics, AgentActivityStatistics } from "./web-ui/quota-panel.js";
 
 type TimedPath = { timestampSec: number; path: string };
 type CacheEntry = { expiresAt: number; value: AgentActivityStatistics };

@@ -13,6 +13,7 @@ pub(in crate::adapters::browser) mod dead_targets;
 pub(in crate::adapters::browser) mod idle_tabs;
 #[cfg(unix)]
 mod tab_capacity;
+mod tab_spare;
 mod tab_choice;
 #[cfg(unix)]
 #[path = "drafts/tab_memory.rs"]

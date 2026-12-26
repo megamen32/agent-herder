@@ -137,7 +137,7 @@ test('a send is neither held nor refused when the mode switch is gone', async ()
   assert.equal(clicked, 1);
 });
 test('a fill retries while a fresh editor ignores the insert and gives up only after the last try', async () => {
-  for (const [ignored, filled] of [[0, true], [3, true], [50, false]]) {
+  for (const [ignored, filled] of [[0, true], [3, true], [50, 'refused:input_ignored']]) {
     let listener, calls = 0;
     const form = {querySelector: () => null, addEventListener() {}};
     const editor = {innerText: '', textContent: '', closest: () => form, getAttribute: () => null,

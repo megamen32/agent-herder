@@ -126,6 +126,7 @@ impl SessionRecovery {
         let native = self.control.as_ref();
         let harness = native.harness();
         let instance = native.instance();
+        observed_quota::clear(&self.authority, principal, instance, session);
         let Some(grants) = self.grants(principal, instance, session) else {
             return Ok(false);
         };
@@ -136,6 +137,7 @@ impl SessionRecovery {
         if self.waits.human_stop_active(identity, &address) {
             return Ok(false);
         }
+        let observed_at = now_ms();
         let Some((settings, boundary)) = self.eligible_boundary(&address)? else {
             return Ok(false);
         };
@@ -183,7 +185,7 @@ impl SessionRecovery {
         let Some(attempt) = attempt else {
             return Ok(false);
         };
-        let Some(route) = select_route(
+        let (route, waiting) = profile::select_route_observed(
             &self.profile,
             &settings,
             &quota_policy,
@@ -191,7 +193,12 @@ impl SessionRecovery {
             &boundary,
             native,
             attempt.stage,
-        ) else {
+        );
+        let Some(route) = route else {
+            if waiting && !self.waits.human_stop_active(identity, &address)
+                && let Some(at) = observed_at {
+                observed_quota::record(&self.authority, principal, session, &address, &scope, &boundary, at);
+            }
             return Ok(false);
         };
         if self.waits.human_stop_active(identity, &address) {

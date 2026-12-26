@@ -116,12 +116,12 @@ Inventory from `src/web-ui/main.tsx`, panel components, settings clients and `fl
 | Size | Calls and dependency |
 |---|---|
 | M | POST sessions (UI creates an empty named session with cwd/model/tier), :s/{stop,resume,model,inspect,visualization,transcript}, sessions/{label,active,activity/goals}, session-target. The create dialog differs from MCP create-with-prompt. |
-| M | :s/message-queue/:inputId, :s/permissions[/:requestId], :s/convert, sessions/codex/:id/service-tier, sessions/zcode/:id/queue-processing, sessions/minimax-code/:id/herder-exec-policy, sessions/chatgpt/rescan. Queue edits, provider controls and permission receipts need native support. |
+| M | :s/permissions[/:requestId], :s/convert, sessions/codex/:id/service-tier, sessions/zcode/:id/queue-processing, sessions/minimax-code/:id/herder-exec-policy, sessions/chatgpt/rescan. Queue edits, provider controls and permission receipts need native support. |
 | L | events/stream (SSE), transcript cursors and older history; session-images[/:id], session-files[/:id], composer/transcription. |
 | L | fleet/{hosts,inventory,sessions,session,control,create}, session-target remote routing, jobs[/:id[/cancel]], scheduled-tasks[/:kind/:id]. |
 | M | adapters, models, model-launch-verdict, fs/dirs, harness-runtime, statistics/activity, logs, resources/s21-lease, state-separation. |
 | L | autopilot/{choices,choices/select,overview,policy,goals/:h/:id,sessions/:h/:id}, automation/{launch-policy,project-launch}, session-autostart[/{harnesses/:h,sessions/:h/:id}]. |
-| M | quota-lens/{codex,forecast,status,timeline,keys,rows,summary}, quota-recovery/waits, codex-quota-guard, hooks, hooks/prohibitions. |
+| M | quota-lens/{codex,forecast,status,timeline,keys,rows,summary}, codex-quota-guard, hooks, hooks/prohibitions. |
 | L | settings (including audit, rollback, common/{opt-in,sync,restore}, background-indexing, connections/{check,revoke}, fleet-confirmation and automation/{disarm,stop-current}), mcp-connection, rag/{index,search/stream,settings}. |
 | M | Browser authorization-code login with PKCE, state, callback, protected session cookie and logout. Use local or forward-auth mode for the interactive panel today. |
 

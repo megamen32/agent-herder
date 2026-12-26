@@ -25,7 +25,7 @@ fn queued_and_sync_share_a_deadline_and_slots() {
         let p = serde_json::from_value(json!({"id":"s","options":{"queue":queue,"message":"m"}}))
             .unwrap();
         let action = plan("sendMessage", &p, &mut rows, None, false, 3, false);
-        assert!(matches!(action, Plan::Run(_, 300, q) if q == queue));
+        assert!(matches!(action, Plan::Run(_, 300_000, q) if q == queue));
         let full = plan("sendMessage", &p, &mut rows, None, false, 4, false);
         assert!(matches!(full, Plan::Reply(v) if v["ok"] == false));
     }
@@ -243,4 +243,29 @@ fn models_filters_non_model_lines() {
     for (raw, expected) in cases {
         assert_eq!(models(raw), expected, "input: {raw:?}");
     }
+}
+
+#[tokio::test]
+async fn shared_run_preserves_large_cli_output() {
+    let child = tokio::process::Command::new("head")
+        .args(["-c", "200000", "/dev/zero"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn head");
+    let (_keep, stop) = tokio::sync::oneshot::channel();
+    let output = runtime::run(child, stop, 10_000).await.ok();
+    assert_eq!(output.as_ref().map(String::len), Some(200000));
+    assert!(output.unwrap().bytes().all(|byte| byte == 0));
+}
+
+#[test]
+fn list_models_deadline_is_2400_milliseconds() {
+    let params = Params::default();
+    let action = plan("listModels", &params, &mut Sessions::new(), None, false, 0, false);
+    let Plan::Run(args, deadline, queued) = action else {
+        panic!("expected CLI plan");
+    };
+    assert_eq!(args, vec!["--list-models"]);
+    assert!(!queued);
+    assert_eq!(deadline, 2400);
 }

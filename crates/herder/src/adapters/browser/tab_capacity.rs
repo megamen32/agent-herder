@@ -41,6 +41,8 @@ pub(super) enum Use {
     Unread,
     /// Not provably herder's: the owner's own tab or one herder forgot.
     Foreign,
+    /// A copy of a Dot that another tab shows too (see `tab_spare`).
+    Spare,
     /// A conversation a caller of herder says it still needs open (see `tab_pins`): never closed to make room.
     Pinned,
 }
@@ -71,7 +73,7 @@ impl Slot {
 /// then conversations a page probe must prove finished.
 fn rank(used: Use) -> u8 {
     match used {
-        Use::Home => 0,
+        Use::Home | Use::Spare => 0,
         Use::Read => 1,
         Use::Unread => 2,
         Use::Foreign => 3,
@@ -258,8 +260,8 @@ fn state(slot: &Slot) -> &'static str {
         (Use::Unread, _) => "unread",
         (Use::Home, Lease::Live | Lease::Herder) => "home_leased",
         (Use::Home, _) => "home",
-        (Use::Foreign, Lease::Live | Lease::Herder) => "manual_leased",
-        (Use::Foreign, _) => "manual",
+        (Use::Foreign | Use::Spare, Lease::Live | Lease::Herder) => "manual_leased",
+        (Use::Foreign | Use::Spare, _) => "manual",
     }
 }
 
@@ -269,7 +271,7 @@ fn ask_rank(slot: &Slot) -> (u64, u8, u64) {
     let class = match slot.used {
         Use::Reserved => 0,
         Use::Read | Use::Home => 1,
-        Use::Unread | Use::Foreign | Use::Anchor | Use::Pinned => 2,
+        Use::Unread | Use::Foreign | Use::Spare | Use::Anchor | Use::Pinned => 2,
     };
     (slot.read_at, class, slot.id)
 }
@@ -290,7 +292,7 @@ pub(super) fn ask_details(slots: &[Slot]) -> Value {
             .filter(|slot| !evictable(slot) && slot.herder && slot.used != Use::Anchor)
             .min_by_key(|slot| ask_rank(slot))
             .map(view),
-        "blockers": slots.iter().filter(|slot| !evictable(slot)).map(view).collect::<Vec<_>>(),
+        "blockers": slots.iter().filter(|slot| !evictable(slot)).take(crate::adapters::ahap::tab_limit::MAX_BLOCKERS).map(view).collect::<Vec<_>>(),
     })
 }
 
@@ -592,5 +594,23 @@ mod tests {
         assert_eq!(ask_details(&without_draft)["oldest"]["tab_id"], 4);
         let only_manual: Vec<_> = tabs.iter().filter(|slot| !slot.herder).cloned().collect();
         assert!(ask_details(&only_manual)["oldest"].is_null());
+    }
+
+    /// Live 26.12.2026: the owner side knew only a limit of 8, no pinned tab and no Dot address, took the answer for an
+    /// unknown outcome and forbade the retry, although no tab had been opened.
+    #[test]
+    fn the_owner_side_understands_what_a_full_profile_answers() {
+        let dot = "/dots/35ff2d12a14b7a36af7b888a77fa7c540775de6088f229e28fa98cd2db28cf17~6b194f3b506081929df3a21f625fe807";
+        let mut tabs = vec![
+            slot(1, "/", Use::Anchor, Lease::Live, true, 0),
+            slot(2, dot, Use::Pinned, Lease::Live, true, 0),
+            slot(3, "/c/local-chatgpt%3A51b8edb0-c708-459f-b32a-fdedb9c34a92", Use::Home, Lease::Live, true, 0),
+        ];
+        tabs.extend((4..=20).map(|id| slot(id, dot, Use::Foreign, Lease::Live, false, 0)));
+        for count in [3, 8, 20] {
+            let details = ask_details(&tabs[..count]);
+            let frame = json!({"jsonrpc": "2.0", "id": 1, "error": crate::adapters::ahap::tab_limit::ask(&details)});
+            assert_eq!(crate::adapters::ahap::tab_limit::told(&frame), Some(details), "{count} tabs");
+        }
     }
 }

@@ -7,7 +7,9 @@ use tokio::time::{Instant, sleep};
 
 use super::super::{ChatGptReadError, ChatGptReader, NormalizedMessage, dot_tasks, dots, passive::ConversationSnapshot, throttle};
 use super::{NATIVE, ORIGIN, native_id, rendered};
-use std::collections::HashSet;
+use super::super::dots::history::Remembered;
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
 use crate::adapters::browser::{BrowserActivity, BrowserSubmitError, Refusal};
 
 const DOTS: &str = super::dots_page::PAGE;
@@ -19,6 +21,13 @@ const COMPOSER_WINDOW: Duration = Duration::from_secs(15);
 const COMPOSER_POLL: Duration = Duration::from_millis(250);
 /// How long a tab reuses the account's Dot list before it asks again.
 const DOT_LIST_REUSE_MS: u64 = 600_000;
+
+/// The rooms this runner has read, by account scope and Dot.
+static ROOMS: Mutex<Option<HashMap<(String, String), Remembered>>> = Mutex::new(None);
+
+fn rooms<T>(with: impl FnOnce(&mut HashMap<(String, String), Remembered>) -> T) -> T {
+    with(ROOMS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get_or_insert_with(HashMap::new))
+}
 
 /// Provider requests go through the profile's gate: `None` means "no gate here" (go on), an `Err`
 /// that the profile is cooling down. Room reads and the Dot list only respect a 429 cooldown: the
@@ -156,6 +165,10 @@ impl ChatGptReader {
             FirstHistory::Page(history)=>history,
             FirstHistory::Legacy(messages)=>return Ok(ConversationSnapshot { messages, omitted:Some(true), contiguous_tail_start:None }),
         };
+        let started=Instant::now();
+        let room=(self.account_scope.clone(),tbo.clone());
+        let known=rooms(|map|map.get(&room).cloned());
+        if let Some(known)=&known { history.recall(known); }
         while let Some(before)=history.older_cursor().map(str::to_owned) {
             let file=match gate(self).await {
                 Ok(file)=>file,
@@ -171,7 +184,10 @@ impl ChatGptReader {
                 let _=history.older_failed(&before); break;
             };
             if history.accept_older(&before,&observed,&page["page"]).is_err() { break; }
+            if let Some(known)=&known { history.recall(known); }
         }
+        if let Some(line)=super::diag::dot_pages(history.pages(),started.elapsed().as_millis()) { super::diag::emit(&line); }
+        if let Some(seen)=history.remember() { rooms(|map|map.insert(room,seen)); }
         let result=history.finish().map_err(|_|ChatGptReadError::InvalidResponse)?;
         Ok(ConversationSnapshot { messages:result.messages, omitted:Some(result.omitted), contiguous_tail_start:None })
     }

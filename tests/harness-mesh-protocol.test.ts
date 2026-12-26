@@ -1,3 +1,4 @@
+import { existsSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { addressKey, projectObservation, compactSession, parseNativeReceipt } from "../src/mesh/protocol.js";
 
@@ -34,4 +35,17 @@ describe("mesh address and current project (fast unit; expected 2s, maximum 30s)
     expect(parseNativeReceipt({ok:false,notSubmitted:true,error:"control transport is not published"},"i")).toMatchObject({state:"not_attempted",inputId:"i",retryable:true});
     expect(parseNativeReceipt({content:[{type:"text",text:"Failed to send message: timeout"}]},"i").state).toBe("unknown");
   });
+});
+
+// The retired standalone JS peer must not return as an advertised build root.
+it("does not advertise a TypeScript leaf whose entrypoints were removed", () => {
+  const root = new URL("../", import.meta.url);
+  expect(existsSync(new URL("src/mesh/build-peer.mjs", root))).toBe(false);
+  for (const path of ["docs/harness-mesh.md", "docs/native-minimax-code-sessions.md"]) {
+    expect(readFileSync(new URL(path, root), "utf8")).not.toMatch(/node src\/mesh\/build-peer\.mjs/);
+  }
+  // Retained consumers keep their actual protocol and fleet contracts.
+  for (const path of ["src/mesh/protocol.ts", "src/mesh/fleet-contract.ts", "src/mesh/fleet-session-control.ts", "src/mesh/fleet-direct-transport.ts", "src/mesh/native-codex.ts", "src/mesh/native-minimax-code.ts", "src/mesh/delivery-ledger.ts"]) {
+    expect(existsSync(new URL(path, root))).toBe(true);
+  }
 });
