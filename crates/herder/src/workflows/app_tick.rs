@@ -34,7 +34,7 @@ impl WorkflowApplication {
                 continue;
             }
             if job.state == JobState::Cancelling {
-                self.cancel(&job.id);
+                self.cancel_children(&job.id, |job, child| cancel_pause::is_due(job.metadata.as_ref(), child, unix_ms()));
                 continue;
             }
             if job.state == JobState::Queued {

@@ -93,6 +93,7 @@ mod resume_dispatch_guard;
 mod app_tick;
 mod app_resource;
 mod app_cancel;
+mod cancel_pause;
 mod app_record;
 mod app_immediate;
 

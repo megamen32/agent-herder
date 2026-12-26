@@ -3,6 +3,11 @@ use super::*;
 impl WorkflowApplication {
     /// Finish a requested cancellation; a terminal run is left as it is.
     pub(super) fn cancel(&self, id: &str) {
+        self.cancel_children(id, |_, _| true);
+    }
+
+    /// Asks only the children that are `due` to stop; the others stay open.
+    pub(super) fn cancel_children(&self, id: &str, due: fn(&JobRecord, &str) -> bool) {
         self.abort(id);
         let Some(job) = self.jobs.get(id).ok().flatten() else {
             return;
@@ -147,6 +152,12 @@ impl WorkflowApplication {
             return;
         }
         drop(inflight);
+        let open = children.len();
+        let children: Vec<_> = children.into_iter().filter(|(key, ..)| due(&job, key)).collect();
+        if children.is_empty() {
+            return;
+        }
+        let every_child = children.len() == open;
         let claim = format!("cancel:{id}");
         {
             let mut inflight = self
@@ -161,7 +172,7 @@ impl WorkflowApplication {
         let application = self.clone_for_task();
         let id = id.to_owned();
         tokio::spawn(async move {
-            let mut reconciled = true;
+            let mut reconciled = every_child;
             for (key, mut session, remote, create, expected_delivery_key) in children {
                 if session.is_none() {
                     let Some(request) = create else {
@@ -242,8 +253,11 @@ impl WorkflowApplication {
                             return;
                         }
                         event["outcome"] = json!("started");
+                        cancel_pause::count_try(event, unix_ms());
                     } else {
-                        events.push(json!({"kind":"cancel", "key":key, "session_ref":session, "outcome":"started"}));
+                        let mut event = json!({"kind":"cancel", "key":key, "session_ref":session, "outcome":"started"});
+                        cancel_pause::count_try(&mut event, unix_ms());
+                        events.push(event);
                     }
                     started = true;
                 });

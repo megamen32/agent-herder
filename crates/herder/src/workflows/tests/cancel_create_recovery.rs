@@ -27,6 +27,49 @@ async fn cancellation_waits_when_active_turn_stop_is_unconfirmed() {
     assert_eq!(job.state, JobState::Cancelling);
 }
 
+/// Live 26.12: a chat that was gone never confirmed its stop, and the stop was
+/// asked for every second for a day, with two writes of the job store each time.
+#[tokio::test]
+async fn an_unconfirmed_stop_is_not_asked_for_on_every_tick() {
+    struct NeverStops(AtomicUsize);
+    impl ApplicationPort for NeverStops {
+        fn call<'a>(&'a self, _: &'a ConnectionIdentity, _: catalog::Request) -> ApplicationFuture<'a> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Some(CallToolResult::structured(json!({"outcome":"accepted"}))) })
+        }
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let port = Arc::new(NeverStops(AtomicUsize::new(0)));
+    let application = hosted(directory.path(), port.clone());
+    application.attach_reads(port.clone());
+    let job = application.jobs.start("workflow", "never-stops", None).unwrap();
+    application.jobs.update(&job.id, |job| {
+        job.state = JobState::Cancelling;
+        job.result = Some(json!({"pending":[{"key":"0:agent.ask"}], "dispatch":{"0:agent.ask":{"session_ref":"session:child"}}, "journal":{}}));
+    }).unwrap();
+    for _ in 0..30 {
+        application.tick();
+        while application.inflight.lock().unwrap().contains_key(&format!("cancel:{}", job.id)) {
+            tokio::task::yield_now().await;
+        }
+    }
+    let asked = port.0.load(Ordering::SeqCst);
+    assert!((5..10).contains(&asked), "asked {asked} times in 30 ticks");
+    // Another child whose session is known only now does not wait for that pause.
+    application.jobs.update(&job.id, |job| {
+        let metadata = job.metadata.as_mut().unwrap();
+        metadata["events"][0]["tries"] = json!(100);
+        let result = job.result.as_mut().unwrap();
+        result["pending"].as_array_mut().unwrap().push(json!({"key":"1:agent.ask"}));
+        result["dispatch"]["1:agent.ask"] = json!({"session_ref":"session:late"});
+    }).unwrap();
+    application.tick();
+    wait_for_cancel_attempt(&application, &job.id).await;
+    let run = application.jobs.get(&job.id).unwrap().unwrap();
+    assert_eq!(run.metadata.unwrap()["events"][1]["session_ref"], "session:late");
+    assert_eq!((port.0.load(Ordering::SeqCst), run.state), (asked + 1, JobState::Cancelling));
+}
+
 #[tokio::test]
 async fn cancellation_waits_for_admitted_child_create() {
     let directory = tempfile::tempdir().unwrap();
