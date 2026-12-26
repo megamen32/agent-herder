@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { probeRevokedLaunch as readSavedConnection, revokeEffectText } from "../src/web-ui/settings/connections-section.js";
+import { classifySavedConnectionRead, readSavedConnection, revokeEffectText } from "../src/web-ui/settings/connections-section.js";
 import { connectionRead } from "../src/web-ui/settings/mcp-connection-section.js";
 
 // edge.json is what herder-http answers on /api/mcp-connection (pinned by the Rust
@@ -25,6 +25,14 @@ describe("the MCP connection section", () => {
 describe("Notice Place saved revocation is not launch authority", () => {
   const saved = { centerUrl: "https://fixture.test", purpose: "noticeplace.health-analysis", permissions: [], state: "revoked", connectedAt: "2026-12-01T00:00:00Z", revokedAt: "2026-12-02T00:00:00Z" };
   const envelope = { ok: true, connection: saved };
+  it.each([401,403,404,503,302])("classifies exact non-200 saved-record status %i before body", status=>{
+    expect(classifySavedConnectionRead(status,false,envelope)).toEqual({kind:"unknown",status});
+  });
+  it("uses only a well-typed saved record and explicit absence",()=>{
+    expect(classifySavedConnectionRead(200,false,{...envelope,connection:{...saved,token:"not projected"}})).toEqual({kind:"record",connection:{...saved,tokenFingerprint:undefined}});
+    expect(classifySavedConnectionRead(200,false,{ok:true,connection:null})).toEqual({kind:"record",connection:null});
+    expect(classifySavedConnectionRead(200,true,envelope)).toEqual({kind:"unknown",status:200});
+  });
   it.each([401, 403, 404, 503, 302])("does not claim launch authorization on saved-record HTTP %i", async (status) => {
     const fetcher = vi.fn(async () => new Response(JSON.stringify({ code: "connection_revoked", ...envelope }), { status }));
     const result = await readSavedConnection(fetcher as typeof fetch);

@@ -12,7 +12,7 @@ try {
   settingsPage.on("pageerror", error=>console.error(error.message));
   try {
     const calls=[];
-    const record={state:'revoked',centerUrl:'https://center.fixture',purpose:'noticeplace.health-analysis',permissions:[],connectedAt:'2026-12-01T00:00:00Z',revokedAt:'2026-12-02T00:00:00Z'};
+    let record={state:'revoked',centerUrl:'https://center.fixture',purpose:'noticeplace.health-analysis',permissions:[],connectedAt:'2026-12-01T00:00:00Z',revokedAt:'2026-12-02T00:00:00Z'};
     await settingsPage.route('**/*',async route=>{
       const url=new URL(route.request().url()),method=route.request().method();
       if(url.origin!==origin)return route.abort();
@@ -21,6 +21,12 @@ try {
       if(url.pathname==='/api/settings')return route.fulfill({json:{ok:true,etag:'fixture',records:[],profiles:[],projects:[],secrets:[],environment:{present:false,values:{}},fleetNode:{hostId:'fixture',managedKeys:[],config:null},launchPolicy:{state:'missing'},audit:[]}});
       if(url.pathname==='/api/settings/connections'){
         calls.push([method,url.pathname]);
+        return route.fulfill({json:{ok:true,connection:record}});
+      }
+      if(url.pathname==='/api/settings/connections/revoke'){
+        calls.push([method,url.pathname]);
+        assert.equal(method,'POST');
+        record={...record,state:'revoked',revokedAt:'2026-12-03T00:00:00Z'};
         return route.fulfill({json:{ok:true,connection:record}});
       }
       if(url.pathname==='/api/settings/audit')return route.fulfill({json:{records:[]}});
@@ -44,7 +50,15 @@ try {
     assert.deepEqual(calls,[['GET','/api/settings/connections'],['GET','/api/settings/connections']],'repeat checks only the saved record, never launch');
     assert.equal(await section.getByRole('textbox',{name:'Адрес центра уведомлений'}).inputValue(),'https://unsaved.fixture','recheck does not overwrite unsaved draft');
     assert.ok((await section.innerText()).includes('Разрешение ключа для запуска не проверено'));
-    console.log('Notice Place revocation fixture: GET-only saved-record check; actual key unknown; draft retained');
+    record={...record,state:'connected',revokedAt:null};
+    await button.click();
+    await section.getByText(/В herder подключение записано как действующее/).waitFor();
+    await section.getByRole('button',{name:'Отозвать',exact:true}).click();
+    await section.getByRole('button',{name:'Точно отозвать',exact:true}).click();
+    await section.getByText(/В herder сохранена запись об отзыве/).waitFor();
+    assert.deepEqual(calls,[['GET','/api/settings/connections'],['GET','/api/settings/connections'],['GET','/api/settings/connections'],['POST','/api/settings/connections/revoke']], 'only explicit mocked local revoke writes; no launch probe');
+    assert.ok((await section.innerText()).includes('Разрешение ключа для запуска не проверено'));
+    console.log('Notice Place revocation fixture: GET-only saved-record check; actual key unknown; draft retained; one explicit local revoke');
   } catch(error){console.error((await settingsPage.locator("body").innerText()).slice(0,1800));throw error;} finally {await settingsPage.close();}
   for (const width of [1440, 1180, 1024, 901, 900, 390, 314]) {
     const page = await browser.newPage({viewport:{width,height:820}});
