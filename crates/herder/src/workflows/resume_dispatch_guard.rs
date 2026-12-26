@@ -41,6 +41,85 @@ fn settled_accepted(
     })
 }
 
+const RESUME_CALL_HASH: &str = "resume_call_hash";
+const FAILED_CALL_HASH: &str = "failed_call_hash";
+
+fn call_hash(call: &Value) -> Option<String> {
+    let key = call.get("key")?.as_str()?;
+    let kind = call.get("kind")?.as_str()?;
+    let args = call.get("args")?;
+    Some(workflows_core::exec_receipt::options_hash(
+        &serde_json::json!({"key": key, "kind": kind, "args": args}),
+    ))
+}
+
+/// Retained positional slots need the old descriptor identity, not a second
+/// evaluation of the new source. Null marks unavailable/ambiguous provenance.
+pub(super) fn positional_resume_marks(
+    source_changed: bool,
+    snapshot: &Value,
+    live: Option<&Value>,
+    dropped: &[String],
+) -> Vec<(String, Value)> {
+    if !source_changed {
+        return Vec::new();
+    }
+    snapshot["dispatch"].as_object().into_iter().flatten().filter_map(|(key, slot)| {
+        if !slot.is_object()
+            || !key.split_once(':').is_some_and(|(position, _)| position.parse::<u64>().is_ok())
+            || dropped.contains(key)
+        {
+            return None;
+        }
+        let mark = live
+            .filter(|saved| saved["dispatch"].get(key) == Some(slot))
+            .and_then(|saved| {
+                // A previous mark belongs to the retained original slot.
+                if let Some(mark) = slot.get(RESUME_CALL_HASH).or_else(|| slot.get(FAILED_CALL_HASH)) {
+                    return Some(mark.clone());
+                }
+                let mut matches = saved["pending"].as_array()?.iter()
+                    .filter(|call| call["key"].as_str() == Some(key.as_str()));
+                let call = matches.next()?;
+                if matches.next().is_some() { return None; }
+                call_hash(call).map(Value::String)
+            }).unwrap_or(Value::Null);
+        Some((key.clone(), mark))
+    }).collect()
+}
+
+/// Keep inert evidence before the normal Failed record clears pending calls.
+pub(super) fn retain_failed_call_hashes(result: &mut Value, metadata: &mut Value) {
+    for (key, mark) in positional_resume_marks(true, result, Some(result), &[]) {
+        // Conflicting views are not provenance for the retained slot.
+        if result["dispatch"].get(&key) == metadata["dispatch"].get(&key) {
+            result["dispatch"][&key][FAILED_CALL_HASH] = mark.clone();
+            metadata["dispatch"][&key][FAILED_CALL_HASH] = mark;
+        }
+    }
+}
+
+pub(super) fn apply_positional_resume_marks(saved: &mut Value, marks: &[(String, Value)]) {
+    for (key, mark) in marks {
+        saved["dispatch"][key][RESUME_CALL_HASH] = mark.clone();
+    }
+}
+
+/// Check the descriptors produced by the already-controlled normal replay,
+/// before any of them consume a retained dispatch slot.
+pub(super) fn positional_call_requires_reconciliation(
+    saved: &Value,
+    pending: &[super::PendingCall],
+) -> bool {
+    pending.iter().any(|call| {
+        saved["dispatch"][&call.key].get(RESUME_CALL_HASH).is_some_and(|mark| {
+            mark.as_str() != call_hash(&serde_json::json!({
+                "key": call.key, "kind": call.kind, "args": call.args,
+            })).as_deref()
+        })
+    })
+}
+
 pub(super) fn dispatch_requires_reconciliation(
     snapshot: &Value,
     live_result: Option<&Value>,
@@ -86,6 +165,58 @@ pub(super) fn dispatch_requires_reconciliation(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn retained_positional_descriptor_comparison_preserves_exact_calls() {
+        let old = super::super::PendingCall {
+            key: "0:agent.ask".into(), kind: "agent.ask".into(),
+            args: json!({"prompt":"apples"}), issued_rev: 0,
+        };
+        let mut changed = old.clone();
+        changed.args = json!({"prompt":"pears"});
+        let mut saved = json!({"dispatch":{"0:agent.ask":{"stage":"awaiting"}},"pending":[old]});
+        let marks = positional_resume_marks(true, &saved, Some(&saved), &[]);
+        assert_eq!(marks.len(), 1);
+        assert!(positional_resume_marks(false, &saved, Some(&saved), &[]).is_empty());
+        assert!(positional_resume_marks(true, &saved, Some(&saved), &["0:agent.ask".into()]).is_empty());
+        assert!(positional_resume_marks(true, &json!({"dispatch":{"step:a#0/0:agent.ask":{}}}), None, &[]).is_empty());
+        let missing = positional_resume_marks(true, &saved, None, &[]);
+        apply_positional_resume_marks(&mut saved, &marks);
+        assert!(!positional_call_requires_reconciliation(&saved, &[old]));
+        assert!(positional_call_requires_reconciliation(&saved, &[changed.clone()]));
+        assert!(!positional_call_requires_reconciliation(&saved, &[]));
+        apply_positional_resume_marks(&mut saved, &missing);
+        assert!(positional_call_requires_reconciliation(&saved, &[changed]));
+    }
+
+    #[test]
+    fn failed_descriptor_evidence_requires_matching_slots_and_does_not_activate() {
+        let old = super::super::PendingCall {
+            key: "0:agent.ask".into(), kind: "agent.ask".into(),
+            args: json!({"prompt":"apples"}), issued_rev: 0,
+        };
+        let mut changed = old.clone();
+        changed.args = json!({"prompt":"pears"});
+        let original = json!({"dispatch":{"0:agent.ask":{"stage":"awaiting"}},"pending":[old]});
+        let mut saved = original.clone();
+        let mut metadata = original.clone();
+        retain_failed_call_hashes(&mut saved, &mut metadata);
+        saved["pending"] = json!([]);
+        assert!(!positional_call_requires_reconciliation(&saved, &[changed.clone()]));
+        let marks = positional_resume_marks(true, &metadata, Some(&saved), &[]);
+        apply_positional_resume_marks(&mut saved, &marks);
+        assert!(positional_call_requires_reconciliation(&saved, &[changed.clone()]));
+
+        let mut saved = original.clone();
+        let mut metadata = original;
+        metadata["dispatch"]["0:agent.ask"]["session_ref"] = json!("different");
+        retain_failed_call_hashes(&mut saved, &mut metadata);
+        assert!(saved["dispatch"]["0:agent.ask"].get(FAILED_CALL_HASH).is_none());
+        saved["pending"] = json!([]);
+        let marks = positional_resume_marks(true, &metadata, Some(&saved), &[]);
+        apply_positional_resume_marks(&mut saved, &marks);
+        assert!(positional_call_requires_reconciliation(&saved, &[changed]));
+    }
 
     #[test]
     fn orphan_reconcile_without_journal_entry_is_not_reopened() {

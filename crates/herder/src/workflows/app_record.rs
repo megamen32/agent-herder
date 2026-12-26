@@ -250,6 +250,9 @@ impl WorkflowApplication {
             }
             if failed {
                 let mut terminal_result = job.result.clone().unwrap_or_else(|| json!({}));
+                if result.is_none() {
+                    resume_dispatch_guard::retain_failed_call_hashes(&mut terminal_result, &mut metadata);
+                }
                 terminal_result["pending"] = json!([]);
                 job.result = Some(terminal_result);
             }
