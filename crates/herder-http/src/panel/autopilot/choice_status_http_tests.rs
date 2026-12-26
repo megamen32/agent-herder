@@ -6,35 +6,76 @@ use herder::{
     mcp::transport::{ApplicationFuture, ApplicationPort},
 };
 use rmcp::model::CallToolResult;
-use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 
 #[derive(Default)]
-struct ChoiceOwner { reads: AtomicUsize, variant: AtomicUsize }
+struct ChoiceOwner {
+    reads: AtomicUsize,
+    variant: AtomicUsize,
+}
 impl ApplicationPort for ChoiceOwner {
-    fn call<'a>(&'a self, identity: &'a ConnectionIdentity, request: catalog::Request) -> ApplicationFuture<'a> {
+    fn call<'a>(
+        &'a self,
+        identity: &'a ConnectionIdentity,
+        request: catalog::Request,
+    ) -> ApplicationFuture<'a> {
         Box::pin(async move {
             assert!(matches!(identity.caller(), Caller::Principal(p) if p.id.0 == "fixture-owner"));
             let result = match request {
-                catalog::Request::Session(catalog::Session::Resolve { harness, native_session_id, node_ref }) => {
-                    if harness != "codex" || native_session_id != "fixture-session" || node_ref.as_deref() != Some("fixture-host") {
-                        return Some(CallToolResult::structured_error(json!({"code":"native_session_not_registered","effect":"none"})));
+                catalog::Request::Session(catalog::Session::Resolve {
+                    harness,
+                    native_session_id,
+                    node_ref,
+                }) => {
+                    if harness != "codex"
+                        || native_session_id != "fixture-session"
+                        || node_ref.as_deref() != Some("fixture-host")
+                    {
+                        return Some(CallToolResult::structured_error(
+                            json!({"code":"native_session_not_registered","effect":"none"}),
+                        ));
                     }
                     json!({"session_ref":"session:fixture","owner":{"instance_ref":"fixture-instance","node_ref":"fixture-host","harness":"codex","native_session_id":"fixture-session"}})
                 }
-                catalog::Request::Automation(catalog::Automation::List { session_ref, cursor }) => {
+                catalog::Request::Automation(catalog::Automation::List {
+                    session_ref,
+                    cursor,
+                }) => {
                     assert_eq!(session_ref.as_deref(), Some("session:fixture"));
                     assert!(cursor.is_none());
                     self.reads.fetch_add(1, Ordering::SeqCst);
                     let mut rule = json!({"rule_ref":format!("autopilot-rule:{}","a".repeat(64)),"kind":"autopilot","session_ref":"session:fixture",
                         "rule":{"kind":"autopilot","instructions":"not projected"},"phase":"choice","status":"choice","enabled":true});
                     match self.variant.load(Ordering::SeqCst) {
-                        0 => json!({"rules":[rule]}),
-                        1 => { rule["session_ref"]=json!("session:foreign"); json!({"rules":[rule]}) },
-                        2 => json!({"rules":[rule.clone(),rule]}),
-                        3 => { rule["phase"]=json!("human");rule["status"]=json!("human");json!({"rules":[rule]}) },
-                        4 => { rule["enabled"]=json!(false);json!({"rules":[rule]}) },
-                        5 => { rule["status"]=json!("held");json!({"rules":[rule]}) },
-                        6 => return Some(CallToolResult::structured_error(json!({"code":"session_grant_required","effect":"none"}))),
+                        0 => json!({"complete":true,"rules":[rule]}),
+                        1 => {
+                            rule["session_ref"] = json!("session:foreign");
+                            json!({"complete":true,"rules":[rule]})
+                        }
+                        2 => json!({"complete":true,"rules":[rule.clone(),rule]}),
+                        3 => {
+                            rule["phase"] = json!("human");
+                            rule["status"] = json!("human");
+                            json!({"complete":true,"rules":[rule]})
+                        }
+                        4 => {
+                            rule["enabled"] = json!(false);
+                            json!({"complete":true,"rules":[rule]})
+                        }
+                        5 => {
+                            rule["status"] = json!("held");
+                            json!({"complete":true,"rules":[rule]})
+                        }
+                        6 => {
+                            return Some(CallToolResult::structured_error(
+                                json!({"code":"session_grant_required","effect":"none"}),
+                            ));
+                        }
+                        7 => json!({"complete":false,"rules":[rule]}),
+                        8 => json!({"rules":[rule]}),
                         _ => panic!("unexpected variant"),
                     }
                 }
@@ -48,29 +89,80 @@ impl ApplicationPort for ChoiceOwner {
 #[tokio::test]
 async fn selected_modern_choice_status_is_exact_and_read_only() {
     let dir = tempfile::tempdir().unwrap();
-    let authority = Arc::new(ScopedAuthority::new(dir.path().join("db"),dir.path().join("gate"),"fixture".into()).unwrap());
+    let authority = Arc::new(
+        ScopedAuthority::new(
+            dir.path().join("db"),
+            dir.path().join("gate"),
+            "fixture".into(),
+        )
+        .unwrap(),
+    );
     let fixture = Arc::new(ChoiceOwner::default());
-    let owner = Arc::new(ScopedTaskServer::new(ConnectionIdentity::new(Caller::Principal(VerifiedPrincipal { id: PrincipalId("fixture-owner".into()) }),None),vec![],authority,fixture.clone()));
-    let panel = Panel { sources: crate::panel::fixed_sources(vec![crate::panel::Source::new("fixture-instance","fixture-host","codex",owner.clone())]),server:owner.into(),harness:"codex".into(),host:"fixture-host".into() };
+    let owner = Arc::new(ScopedTaskServer::new(
+        ConnectionIdentity::new(
+            Caller::Principal(VerifiedPrincipal {
+                id: PrincipalId("fixture-owner".into()),
+            }),
+            None,
+        ),
+        vec![],
+        authority,
+        fixture.clone(),
+    ));
+    let panel = Panel {
+        sources: crate::panel::fixed_sources(vec![crate::panel::Source::new(
+            "fixture-instance",
+            "fixture-host",
+            "codex",
+            owner.clone(),
+        )]),
+        server: owner.into(),
+        harness: "codex".into(),
+        host: "fixture-host".into(),
+    };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}",listener.local_addr().unwrap());
-    let server = tokio::spawn(async move { axum::serve(listener,crate::panel::routes(panel,None,false,false)).await.unwrap() });
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, crate::panel::routes(panel, None, false, false))
+            .await
+            .unwrap()
+    });
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
-    let url = format!("{base}/api/autopilot/sessions/codex/fixture-session/choice-status?hostId=fixture-host");
-    let response=client.get(&url).send().await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap();
-    assert_eq!(response,json!({"target":{"hostId":"fixture-host","harness":"codex","sessionId":"fixture-session","instanceRef":"fixture-instance"},
-        "message":"Автопилот ждёт вашего выбора. Ответьте в этом чате, и он продолжит."}));
-    for variant in 1..=6 {
-        fixture.variant.store(variant,Ordering::SeqCst);
-        let reply=client.get(&url).send().await.unwrap();
-        let body=reply.json::<Value>().await.unwrap();
-        assert!(body["message"].is_null(),"{variant}: {body}");
+    let url = format!(
+        "{base}/api/autopilot/sessions/codex/fixture-session/choice-status?hostId=fixture-host"
+    );
+    let response = client
+        .get(&url)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(
+        response,
+        json!({"target":{"hostId":"fixture-host","harness":"codex","sessionId":"fixture-session","instanceRef":"fixture-instance"},
+        "message":"Автопилот ждёт вашего выбора. Ответьте в этом чате, и он продолжит."})
+    );
+    for variant in 1..=8 {
+        fixture.variant.store(variant, Ordering::SeqCst);
+        let reply = client.get(&url).send().await.unwrap();
+        let body = reply.json::<Value>().await.unwrap();
+        assert!(body["message"].is_null(), "{variant}: {body}");
     }
-    let reads=fixture.reads.load(Ordering::SeqCst);
-    for suffix in ["?hostId=wrong-host",""] {
-        let response=client.get(format!("{base}/api/autopilot/sessions/codex/fixture-session/choice-status{suffix}")).send().await.unwrap();
+    let reads = fixture.reads.load(Ordering::SeqCst);
+    for suffix in ["?hostId=wrong-host", ""] {
+        let response = client
+            .get(format!(
+                "{base}/api/autopilot/sessions/codex/fixture-session/choice-status{suffix}"
+            ))
+            .send()
+            .await
+            .unwrap();
         assert!(!response.status().is_success());
     }
-    assert_eq!(fixture.reads.load(Ordering::SeqCst),reads);
+    assert_eq!(fixture.reads.load(Ordering::SeqCst), reads);
     server.abort();
 }
