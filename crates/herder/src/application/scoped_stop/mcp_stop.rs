@@ -263,7 +263,8 @@ impl ScopedAuthority {
         let latest = browser_input::latest_input(writer.connection(), &session.0)?;
         let sent = writer.connection().query_row(
             "SELECT EXISTS(SELECT 1 FROM intents i JOIN humanstop_dispatches d ON d.intent_id=i.intent_id
-             WHERE i.principal=?1 AND i.target=?2 AND i.request_key=?3 AND d.phase IN ('handing_off','finished'))",
+             WHERE i.principal=?1 AND i.target=?2 AND i.request_key=?3
+               AND i.state IN ('dispatching','admitted','confirmed','unknown') AND d.phase IN ('handing_off','finished'))",
             params![principal.id.0, session.0, expected],
             |row| row.get(0),
         ).map_err(|_| GateError::Store)?;

@@ -460,6 +460,9 @@ async fn late_stop_of_an_older_delivery_leaves_the_newer_one_alone() {
     struct Turn(&'static str);
     impl BoundedNativeHandoff for Turn {
         fn submit_bounded(&self, p: DispatchPlan, _: &str, _: &RequestKey) -> Result<Admission, SubmitError> {
+            if self.0.is_empty() {
+                return Err(SubmitError::DefinitelyNotSent { reason: "refused".into() });
+            }
             Ok(Admission::from(NativeReceipt { target: p.target, native_id: self.0.into() }))
         }
     }
@@ -472,10 +475,8 @@ async fn late_stop_of_an_older_delivery_leaves_the_newer_one_alone() {
         f.prepare(intent, key, &p);
         let b = binding(&a, intent, key);
         assert!(f.authority().claim(&identity(), &grants(), &b, "scope-1", &p, "message", "t").unwrap());
-        assert!(matches!(
-            f.authority().handoff(&identity(), &grants(), &b, "scope-1", p, "message", "t", &Turn(turn)).unwrap(),
-            DurableDispatch::Admitted(_)
-        ));
+        let sent = f.authority().handoff(&identity(), &grants(), &b, "scope-1", p, "message", "t", &Turn(turn));
+        assert_eq!(matches!(sent, Ok(DurableDispatch::Admitted(_))), !turn.is_empty());
     };
     let interrupt = Arc::new(Interrupt { calls: AtomicUsize::new(0), lost: false });
     let mut stop_grants = grants();
@@ -503,6 +504,11 @@ async fn late_stop_of_an_older_delivery_leaves_the_newer_one_alone() {
     deliver("i2", "new", "turn-1");
     assert_eq!(stop("old").await, "required_or_reconcile");
     assert_eq!((held(), interrupt.calls.load(Ordering::SeqCst)), (0, 0));
+
+    // Nothing came after a refused delivery: its stop still holds the session.
+    deliver("i3", "refused", "");
+    assert_eq!(stop("refused").await, "required_or_reconcile");
+    assert_eq!((held(), interrupt.calls.load(Ordering::SeqCst)), (1, 0));
 
     // The stop of the current delivery works as before.
     assert_eq!(stop("new").await, "acknowledged");
