@@ -120,4 +120,77 @@ for (const [width,harness] of [[1363,'chatgpt'],[390,'opencode'],[1363,'codex']]
     console.log(width+'px '+harness+': unfinished link; native command fixtures '+mutations.length+'; unsupported/empty local refusal; zero obsolete reads');
   } catch(error) { console.error((await page.locator('body').innerText()).slice(-900)); throw error; } finally { await page.context().close(); }
 }
+// New local session form: all reads and the create mutation are synthetic intercepted HTTP.
+const createPage=await browser.newPage({viewport:{width:1363,height:820}});
+createPage.setDefaultTimeout(10000);
+let releaseOldCwd, releaseCreate;
+try {
+  const old={id:'old-fixture',harness:'codex',hostId,title:'Previous chat',cwd:'/fixture',status:'idle',messageCount:0,meta:{}};
+  const created={...old,id:'created-fixture',title:'Created chat',cwd:'/fixture/current'};
+  const reads=[],writes=[];
+  let createdVisible=false;
+  const heldCwd=new Promise(resolve=>{releaseOldCwd=resolve;});
+  const heldCreate=new Promise(resolve=>{releaseCreate=resolve;});
+  await createPage.route('**/*',async route=>{
+    const url=new URL(route.request().url()),method=route.request().method();
+    if(url.origin!==origin)return route.abort();
+    if(url.pathname==='/')return route.fulfill({contentType:'text/html',body:await fs.readFile(path.join(root,'index.html'))});
+    if(url.pathname.startsWith('/assets/'))return route.fulfill({path:path.join(root,url.pathname)});
+    if(url.pathname==='/api/sessions'&&method==='POST'){
+      writes.push(route.request().postDataJSON());
+      await heldCreate;createdVisible=true;
+      return route.fulfill({json:{sessionId:created.id}});
+    }
+    if(method!=='GET')return route.abort();
+    if(url.pathname==='/api/fleet/hosts')return route.fulfill({json:{hosts:[],complete:true,defaultHostId:hostId,scopeKey:'fixture'}});
+    if(url.pathname==='/api/fleet/inventory')return route.fulfill({json:{hosts:[],pages:[],scopeKey:'fixture'}});
+    if(url.pathname==='/api/adapters'){
+      reads.push('adapters');
+      return route.fulfill({json:{adapters:[{id:'fast-agent',name:'Fast Agent',active:true,ready:true,status:'active'},{id:'codex',name:'Codex',active:true,ready:true,status:'active'}]}});
+    }
+    if(url.pathname==='/api/models'){
+      reads.push('models:'+url.searchParams.get('harness'));
+      return route.fulfill({json:{models:['fixture/model'],refreshing:false}});
+    }
+    if(url.pathname==='/api/fs/dirs'){
+      const cwd=url.searchParams.get('path');reads.push('dirs:'+cwd);
+      if(cwd==='/fixture/old'){
+        await heldCwd;return route.fulfill({json:{dirs:[{name:'old-folder',path:'/fixture/old-folder'}]}});
+      }
+      return route.fulfill({json:{dirs:cwd==='/fixture/current'?[{name:'current-folder',path:'/fixture/current-folder'}]:[]}});
+    }
+    if(url.pathname.endsWith('/details'))return route.fulfill({json:{session:decodeURIComponent(url.pathname).includes(created.id)?created:old,messages:[],history:{complete:true}}});
+    if(url.pathname.endsWith('/inspect'))return route.fulfill({status:503,json:{error:'fixture unavailable'}});
+    return route.fulfill({json:{sessions:createdVisible?[created,old]:[old],total:createdVisible?2:1,applied:{},hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
+  });
+  await createPage.goto(origin+'/#/session/'+encodeURIComponent('codex:'+old.id));
+  await createPage.getByText('Previous chat',{exact:true}).first().waitFor();
+  await createPage.getByRole('button',{name:'Новый чат',exact:true}).first().click();
+  const form=createPage.locator('.composer-create-panel');
+  await form.waitFor();
+  const models=createPage.waitForResponse(res=>new URL(res.url()).pathname==='/api/models'&&new URL(res.url()).searchParams.get('harness')==='codex',{timeout:10000});
+  await Promise.all([form.locator('.composer-create-row select').first().selectOption('codex'),models]);
+  await form.getByRole('option',{name:'fixture/model'}).waitFor({state:'attached'});
+  await form.getByLabel('Режим Codex').selectOption('fast');
+  const cwd=form.locator('.cwd-picker input');
+  const oldRead=createPage.waitForRequest(req=>new URL(req.url()).pathname==='/api/fs/dirs'&&new URL(req.url()).searchParams.get('path')==='/fixture/old',{timeout:10000});
+  await Promise.all([cwd.fill('/fixture/old'),oldRead]);
+  await cwd.fill('/fixture/current');
+  await form.getByText('current-folder',{exact:true}).waitFor();
+  const oldResponse=createPage.waitForResponse(res=>new URL(res.url()).pathname==='/api/fs/dirs'&&new URL(res.url()).searchParams.get('path')==='/fixture/old',{timeout:10000});
+  releaseOldCwd();await oldResponse;
+  await createPage.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+  const folders={old:await form.getByText('old-folder',{exact:true}).count(),current:await form.getByText('current-folder',{exact:true}).count()};
+  const submit=form.getByRole('button',{name:'Создать',exact:true});
+  const first=createPage.waitForRequest(req=>req.method()==='POST'&&new URL(req.url()).pathname==='/api/sessions',{timeout:10000});
+  await Promise.all([submit.evaluate(button=>{button.click();button.click();}),first]);
+  await createPage.waitForFunction(()=>document.querySelector('.composer-create-submit')?.disabled===true);
+  releaseCreate();
+  await createPage.waitForFunction(id=>document.querySelector('.chat-pane')?.dataset.nativeSessionId===id,created.id);
+  assert.deepEqual({folders,writes:writes.length},{folders:{old:0,current:1},writes:1},'late old folder response ignored and same-tick create submitted once');
+  assert.deepEqual({...writes[0],name:undefined},{harness:'codex',name:undefined,cwd:'/fixture/current',model:'fixture/model',serviceTier:'fast'});
+  assert.match(writes[0].name,/^codex-\d{14}-[0-9a-f]{8}$/);
+  assert.ok(reads.includes('models:fast-agent')&&reads.includes('models:codex'));
+  console.log('create session fixture: latest folder choices, one POST, original payload, exact created chat selected');
+} catch(error){console.error((await createPage.locator('body').innerText()).slice(-1600));throw error;} finally {releaseOldCwd?.();releaseCreate?.();await createPage.close();}
 await browser.close();
