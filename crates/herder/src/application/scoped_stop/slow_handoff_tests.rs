@@ -81,3 +81,44 @@ fn sending_a_message_does_not_hold_the_writer_for_a_slow_disk() {
     let synchronous: i64 = writer.connection().query_row("PRAGMA synchronous", [], |r| r.get(0)).unwrap();
     assert_eq!(synchronous, 2);
 }
+
+#[test]
+fn uncertain_rename_does_not_block_delivery_but_spoofed_delivery_key_does() {
+    use crate::{adapters::ahap_contract::Target, application::scoped_stop::session_rename::{Change,Rename}, store::intents::NewIntent};
+    let (_root,path,gate)=v4_fixture();
+    drop(gate);
+    let authority=ScopedAuthority::new(path.clone(),path.with_file_name("gate"),"v5-fixture".into()).unwrap();
+    let alice=PrincipalId("alice".into());
+    let identity=ConnectionIdentity::new(Caller::Principal(VerifiedPrincipal{id:alice.clone()}),None);
+    let session=SessionRef("issued".into());
+    let instance=address().instance;
+    let grants=[
+      Grant{principal:alice.clone(),resource:PrivateResource::Session(session.clone()),action:Action::Write},
+      Grant{principal:alice.clone(),resource:PrivateResource::Session(session.clone()),action:Action::Read},
+      Grant{principal:alice.clone(),resource:PrivateResource::Resource(format!("instance:{}",serde_json::to_string(&instance).unwrap())),action:Action::Write},
+    ];
+    let root=Root(instance.clone());
+    authority.create_fresh_root(&identity,&grants,&root,&root,&root,CreateRequest{
+        intent_id:"create",task_id:"create-task",request_key:"create-key",specification:"isolated",now:"now",retain_until:"later",
+    }).unwrap();
+    let target=Target{host_id:"node".into(),harness:"opencode".into(),session_id:"native-root".into()};
+    let result=authority.session_rename(&identity,&grants,Rename{session:&session,instance:&instance,target:&target,
+      change:Some(Change{operation:"11111111-2222-4333-8444-555555555555",previous:"old",title:"new",prior_unknown_acknowledged:false})},
+      ||true,||Ok(serde_json::json!({"id":"native-root","hostId":"node","harness":"opencode","title":"old"})),|_|Err(())).unwrap();
+    assert_eq!(result["state"],"unknown");
+    let destination=address();
+    let binding=ReceiptBinding{intent_id:"mcp-delivery-intent:after-rename",principal:"alice",target_ref:"issued",request_key:"message-after-rename",address:&destination};
+    let plan=||DispatchPlan{target:address(),mode:SendMode::Start,expected_turn:None};
+    let now=chrono::Utc::now().to_rfc3339();
+    assert_eq!(authority.prepare(&identity,&grants,&binding,"scope-1",&plan(),"message","task-after-rename",&now,"9999-12-31T23:59:59Z").unwrap().as_deref(),Some(binding.intent_id));
+    assert!(authority.claim(&identity,&grants,&binding,"scope-1",&plan(),"message",&now).unwrap());
+    assert!(matches!(authority.handoff(&identity,&grants,&binding,"scope-1",plan(),"message",&now,&Native(Cell::new(0))).unwrap(),DurableDispatch::Admitted(_)));
+    // A caller controls the request key, not the generated intent namespace.
+    let mut w=Writer::open_file(&path).unwrap();
+    w.prepare_intent(&NewIntent{intent_id:"mcp-delivery-intent:spoof",task_id:"task:spoof",principal:"alice",target:"issued",
+      request_key:"panel-rename-v1:aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",payload_hash:"sha256-dispatch-v1:spoof",now:&now,retain_until:"9999-12-31T23:59:59Z"}).unwrap();
+    w.connection().execute("UPDATE intents SET state='unknown' WHERE intent_id='mcp-delivery-intent:spoof'",[]).unwrap();
+    drop(w);
+    let next=ReceiptBinding{intent_id:"mcp-delivery-intent:next",request_key:"next",..binding};
+    assert_eq!(authority.prepare(&identity,&grants,&next,"scope-1",&plan(),"message","task-next",&now,"9999-12-31T23:59:59Z").unwrap(),None);
+}

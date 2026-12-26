@@ -530,3 +530,24 @@ fn browser_interrupt_requires_a_configured_native_browser_and_advertised_control
     );
     assert!(f.calls().is_empty());
 }
+
+#[test]
+fn title_change_alone_is_not_a_possible_stop_handoff() {
+    use crate::application::scoped_stop::StopDisposition;
+    let f=Fixture::new("opencode");
+    let mut w=f.writer();
+    let i=format!("rename:{}","a".repeat(64));
+    w.prepare_intent(&NewIntent{intent_id:&i,task_id:&format!("task:{i}"),principal:"owner",target:"s",
+        request_key:"panel-rename-v1:11111111-2222-4333-8444-555555555555",
+        payload_hash:&format!("rename-v1:{}","b".repeat(64)),now:"now",retain_until:"later"}).unwrap();
+    w.connection().execute("UPDATE intents SET state='unknown' WHERE intent_id=?1",[&i]).unwrap();
+    drop(w);
+    let authority=ScopedAuthority::new(f.dir.join("state.db"),f.dir.join("gate"),"authority".into()).unwrap();
+    let grants=[Grant{principal:PrincipalId("owner".into()),action:Action::Write,resource:PrivateResource::Session(SessionRef("s".into()))}];
+    assert_eq!(authority.stop(&identity("owner"),&grants,"session:s","test","now").unwrap(),StopDisposition::HeldBeforeHandoff);
+    // A real handoff still counts even with otherwise rename-shaped metadata.
+    let w=f.writer();
+    w.connection().execute("INSERT INTO humanstop_dispatches VALUES(?1,'generation','handing_off','now')",[&i]).unwrap();
+    drop(w);
+    assert_eq!(authority.stop(&identity("owner"),&grants,"session:s","test","now").unwrap(),StopDisposition::InterruptOrReconcileRequired);
+}

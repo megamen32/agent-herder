@@ -70,3 +70,22 @@ fn only_old_unknown_continuations_of_the_session_are_settled() {
     let phase: String = c.query_row("SELECT phase FROM humanstop_dispatches WHERE intent_id='fresh'", [], |r| r.get(0)).unwrap();
     assert_eq!(phase, "handing_off");
 }
+
+
+#[test]
+fn old_rename_is_not_settled_as_a_send_but_spoofed_key_is() {
+    let c=crate::store::unfenced_schema();
+    let id=format!("rename:{}","a".repeat(64));
+    let task=format!("task:{id}");
+    let key="panel-rename-v1:11111111-2222-4333-8444-555555555555";
+    let payload=format!("rename-v1:{}","b".repeat(64));
+    let at="2026-12-18T05:40:00Z";
+    c.execute("INSERT INTO intents VALUES(?1,?2,'p','s',?3,?4,'unknown',NULL,?5,?5,'')",
+        params![id,task,key,payload,at]).unwrap();
+    c.execute("INSERT INTO intents VALUES('mcp-delivery-intent:spoof','spoof','p','s','panel-rename-v1:aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee','sha256-dispatch-v1:spoof','unknown',NULL,?1,?1,'')",[at]).unwrap();
+    assert_eq!(stale_unknown(&c,"p","s","create-prompt:",1_797_573_000).unwrap(),1);
+    let state:String=c.query_row("SELECT state FROM intents WHERE intent_id=?1",[&id],|r|r.get(0)).unwrap();
+    assert_eq!(state,"unknown");
+    let delivery:String=c.query_row("SELECT state FROM intents WHERE intent_id='mcp-delivery-intent:spoof'",[],|r|r.get(0)).unwrap();
+    assert_eq!(delivery,"rejected");
+}

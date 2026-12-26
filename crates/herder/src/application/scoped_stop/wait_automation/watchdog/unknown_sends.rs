@@ -190,3 +190,17 @@ impl WaitAutomationApplication {
             .map_err(|_| "store_unavailable")
     }
 }
+
+
+#[test]
+fn only_delivery_unknowns_enter_watchdog_reconciliation() {
+    let db=crate::store::unfenced_schema();
+    db.execute_batch("INSERT INTO session_bindings VALUES('s','n','i','native');
+       INSERT INTO intents VALUES('mcp-delivery-intent:spoof','spoof','p','s','panel-rename-v1:aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee','sha256-dispatch-v1:spoof','unknown',NULL,'2026-12-16T10:20:00Z','2026-12-16T10:20:00Z','');").unwrap();
+    let id=format!("rename:{}","a".repeat(64));
+    db.execute("INSERT INTO intents VALUES(?1,?2,'p','s','panel-rename-v1:11111111-2222-4333-8444-555555555555',?3,'unknown',NULL,'2026-12-16T10:21:00Z','2026-12-16T10:21:00Z','')",
+        rusqlite::params![id,format!("task:{id}"),format!("rename-v1:{}","b".repeat(64))]).unwrap();
+    let instance=InstanceRef{node:crate::domain::address::NodeRef("n".into()),instance_id:"i".into()};
+    let (oldest,newest)=window(1_797_416_980).unwrap();
+    assert_eq!(recent_unknown(&db,"p",&instance,&oldest,&newest,&stamp(1_797_416_980-WINDOW_SECS-SLACK_SECS).unwrap()).unwrap(),[("spoof".into(),"s".into())]);
+}
