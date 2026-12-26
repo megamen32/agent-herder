@@ -129,6 +129,66 @@ fn digest(v: Value) -> String {
         .collect()
 }
 
+/// Decide from the retained journal only. This must precede pending native
+/// observation, including a hold or changed order after an earlier dispatch.
+#[derive(Debug, PartialEq)]
+enum RetainedDecision {
+    Fresh,
+    Replay(Value),
+    Refuse(&'static str),
+}
+
+fn decide_retained(
+    previous: Option<(&str, Option<&str>)>,
+    payload: Option<&str>,
+) -> RetainedDecision {
+    let Some((hash, result)) = previous else {
+        return RetainedDecision::Fresh;
+    };
+    if payload.is_some_and(|p| p != hash) {
+        return RetainedDecision::Refuse("not_attempted");
+    }
+    if payload.is_none() {
+        return RetainedDecision::Refuse("unknown");
+    }
+    // An absent or malformed retained result remains a one-shot fence.
+    result
+        .and_then(|r| serde_json::from_str(r).ok())
+        .map(RetainedDecision::Replay)
+        .unwrap_or(RetainedDecision::Refuse("unknown"))
+}
+
+/// Decide only from observations made before a durable claim. UNKNOWN after
+/// any native dispatch remains a journal receipt, not a new pending decision.
+#[derive(Debug, PartialEq, Eq)]
+enum PendingDecision {
+    Refuse(&'static str),
+    Show,
+    Changed,
+    Send,
+}
+
+fn decide_pending(
+    held: bool,
+    has_payload: bool,
+    expected_hash: Option<&str>,
+    observed_hash: Option<&str>,
+) -> PendingDecision {
+    if held {
+        return PendingDecision::Refuse("unsupported");
+    }
+    let Some(observed) = observed_hash else {
+        return PendingDecision::Refuse("not_attempted");
+    };
+    if !has_payload {
+        return PendingDecision::Show;
+    }
+    if expected_hash != Some(observed) {
+        return PendingDecision::Changed;
+    }
+    PendingDecision::Send
+}
+
 pub struct Reply<'a> {
     pub session: &'a SessionRef,
     pub instance: &'a InstanceRef,
@@ -286,56 +346,66 @@ impl ScopedAuthority {
             "SELECT i.payload_hash,t.result_json FROM intents i JOIN tasks t ON t.task_id=i.task_id WHERE i.principal=?1 AND i.target=?2 AND i.request_key=?3",
             params![principal.id.0,session.0,request_key], |r|Ok((r.get(0)?,r.get(1)?))
         ).optional().map_err(|_|GateError::Store)?;
-        if let Some((hash, result)) = previous {
-            if payload.as_ref().is_some_and(|p| p != &hash) {
-                return Ok(answer("not_attempted"));
-            }
-            if decision.is_none() {
-                return Ok(answer("unknown"));
-            }
-            // A retained unknown is an irreversible fence for both choices.
-            return Ok(result
-                .and_then(|r| serde_json::from_str(&r).ok())
-                .unwrap_or_else(|| answer("unknown")));
+        match decide_retained(
+            previous
+                .as_ref()
+                .map(|(hash, result)| (hash.as_str(), result.as_deref())),
+            payload.as_deref(),
+        ) {
+            RetainedDecision::Replay(result) => return Ok(result),
+            RetainedDecision::Refuse(state) => return Ok(answer(state)),
+            RetainedDecision::Fresh => {}
         }
-        if scope_held(writer.connection(), &binding)? {
-            return Ok(answer("unsupported"));
-        }
-        let detail = if let Some(selection) = &read_selection {
-            selection.detail.clone()
+        // Native observation still occurs only after the retained check and
+        // never while a hold is present. The write gate remains pinned.
+        let held = scope_held(writer.connection(), &binding)?;
+        let detail = if held {
+            None
+        } else if let Some(selection) = &read_selection {
+            Some(selection.detail.clone())
         } else {
-            // The displayed ID remains the only possible mutation target,
-            // even if the native queue has gained, lost or reordered rows.
-            let Some(raw) = read.take().and_then(|r| r().ok()) else {
-                return Ok(answer("not_attempted"));
-            };
-            match select(raw, target, Some(permission_id)) {
-                Ok(selection) => selection.detail,
-                Err(_) => return Ok(answer("not_attempted")),
+            // The displayed ID remains the only possible mutation target.
+            read.take()
+                .and_then(|r| r().ok())
+                .and_then(|raw| select(raw, target, Some(permission_id)).ok())
+                .map(|selection| selection.detail)
+        };
+        let displayed_hash = detail.as_ref().map(|detail| {
+            digest(json!([
+                address,
+                self.generation,
+                generation,
+                target,
+                permission_id,
+                detail
+            ]))
+        });
+        match decide_pending(
+            held,
+            payload.is_some(),
+            detail_hash,
+            displayed_hash.as_deref(),
+        ) {
+            PendingDecision::Refuse(state) => return Ok(answer(state)),
+            PendingDecision::Show => {
+                let mut result = answer("actionable");
+                result["detail"] = json!(detail);
+                result["detailHash"] = json!(displayed_hash);
+                return Ok(result);
             }
-        };
-        let displayed_hash = digest(json!([
-            address,
-            self.generation,
-            generation,
-            target,
-            permission_id,
-            detail
-        ]));
-        let Some(payload) = payload else {
-            let mut result = answer("actionable");
-            result["detail"] = json!(detail);
-            result["detailHash"] = json!(displayed_hash);
-            return Ok(result);
-        };
-        if detail_hash != Some(displayed_hash.as_str()) {
-            // Only this before-claim receipt proves no native reply was sent.
-            let mut result = answer("detail_changed");
-            result["detailHash"] = json!(detail_hash);
-            result["response"] = json!(decision);
-            result["nonRetryable"] = json!(false);
-            return Ok(result);
+            PendingDecision::Changed => {
+                // Only this before-claim receipt proves no native reply was sent.
+                let mut result = answer("detail_changed");
+                result["detailHash"] = json!(detail_hash);
+                result["response"] = json!(decision);
+                result["nonRetryable"] = json!(false);
+                return Ok(result);
+            }
+            PendingDecision::Send => {}
         }
+        let (Some(payload), Some(detail)) = (payload, detail) else {
+            return Err(GateError::Invalid);
+        };
         let now = chrono::Utc::now().to_rfc3339();
         let prepared = writer
             .prepare_intent(&NewIntent {
@@ -384,6 +454,113 @@ impl ScopedAuthority {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn retained_decision_table_preserves_replay_precedence() {
+        let cases = [
+            (None, Some("admitted"), RetainedDecision::Fresh),
+            (None, None, RetainedDecision::Fresh),
+            (
+                Some(("old", Some("{\"state\":\"request_gone\"}"))),
+                Some("different"),
+                RetainedDecision::Refuse("not_attempted"),
+            ),
+            (
+                Some(("old", Some("not JSON"))),
+                Some("different"),
+                RetainedDecision::Refuse("not_attempted"),
+            ),
+            (
+                Some(("old", Some("{\"state\":\"request_gone\"}"))),
+                None,
+                RetainedDecision::Refuse("unknown"),
+            ),
+            (
+                Some(("old", Some("{\"state\":\"request_gone\"}"))),
+                Some("old"),
+                RetainedDecision::Replay(json!({"state":"request_gone"})),
+            ),
+            (
+                Some(("old", Some("{\"state\":\"unknown\"}"))),
+                Some("old"),
+                RetainedDecision::Replay(json!({"state":"unknown"})),
+            ),
+            (
+                Some(("old", None)),
+                Some("old"),
+                RetainedDecision::Refuse("unknown"),
+            ),
+            (
+                Some(("old", Some("not JSON"))),
+                Some("old"),
+                RetainedDecision::Refuse("unknown"),
+            ),
+            (
+                Some(("old", Some("null"))),
+                Some("old"),
+                RetainedDecision::Replay(Value::Null),
+            ),
+        ];
+        for (previous, payload, expected) in cases {
+            assert_eq!(decide_retained(previous, payload), expected);
+        }
+    }
+
+    #[test]
+    fn pending_decision_table_preserves_before_claim_outcomes() {
+        let cases = [
+            (
+                true,
+                false,
+                None,
+                None,
+                PendingDecision::Refuse("unsupported"),
+            ),
+            (
+                true,
+                true,
+                Some("same"),
+                Some("same"),
+                PendingDecision::Refuse("unsupported"),
+            ),
+            (
+                false,
+                true,
+                Some("old"),
+                None,
+                PendingDecision::Refuse("not_attempted"),
+            ),
+            (false, false, None, Some("current"), PendingDecision::Show),
+            (
+                false,
+                false,
+                Some("old"),
+                Some("current"),
+                PendingDecision::Show,
+            ),
+            (
+                false,
+                true,
+                Some("old"),
+                Some("current"),
+                PendingDecision::Changed,
+            ),
+            (false, true, None, Some("current"), PendingDecision::Changed),
+            (
+                false,
+                true,
+                Some("current"),
+                Some("current"),
+                PendingDecision::Send,
+            ),
+        ];
+        for (held, has_payload, expected_hash, observed_hash, expected) in cases {
+            assert_eq!(
+                decide_pending(held, has_payload, expected_hash, observed_hash),
+                expected
+            );
+        }
+    }
+
     #[test]
     fn native_actionability_only_exact_unique_pending() {
         let target = Target {
