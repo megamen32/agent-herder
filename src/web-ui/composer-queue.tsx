@@ -11,6 +11,13 @@ export function pinnedHost(pin: DetailPin | undefined, key: string, scope: unkno
 
 export const draftKey = (sessionKey?: string, hostId?: string) => JSON.stringify([sessionKey, hostId]);
 
+/** A selection round-trip (A → B → A) still invalidates pending preparation. */
+export function useAttachmentEpoch(sessionKey?:string,hostId?:string){
+  const epoch=React.useRef(0);
+  React.useLayoutEffect(()=>{epoch.current++;},[sessionKey,hostId]);
+  return epoch;
+}
+
 // Capture the address in the setter too: an upload may finish after a host switch.
 export function useHostDraft<T>(sessionKey: string | undefined, hostId: string | undefined, initial: T) {
   const key = draftKey(sessionKey, hostId);
