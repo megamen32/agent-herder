@@ -47,7 +47,6 @@ pub fn startable(channel: &Channel, topic: &str, models: &WorkerModels, parallel
 
 /// What the worker needs and nothing else.
 fn prompt(channel: &Channel, topic: &str, task: &Task, follows_checks: bool) -> String {
-    let _ = follows_checks;
     let before = task.after.iter().filter_map(|id| channel.tasks.get(&id.trim().to_lowercase()));
     let left: String = before
         .filter_map(|task| Some(format!("\n- {}: {}", task.id, task.goal.note.as_deref()?)))
@@ -59,7 +58,7 @@ fn prompt(channel: &Channel, topic: &str, task: &Task, follows_checks: bool) -> 
         part("Results of the items before it:", Some(&left)),
         part("Said about this item earlier: ", task.goal.note.as_deref()),
         Some("Work in the current folder and follow its AGENTS.md. Do only this item. Other agents work beside you: use your own git worktree and branch for changes. One check of the result is enough. Do not ask the owner and do not change the shared list; that is done for you.".into()),
-        Some("If the item ends in a PR, answer as soon as it is open and pushed, with its address (https://github.com/OWNER/REPO/pull/N) in pr. Do not wait for CI. Herder follows the checks and comes back if a check fails.".into()),
+        follows_checks.then(|| "If the item ends in a PR, answer as soon as it is open and pushed, with its address (https://github.com/OWNER/REPO/pull/N) in pr. Do not wait for CI. Herder follows the checks and comes back if a check fails.".to_string()),
         Some("Answer outcome done with a result others can build on (what changed, where, the output of the check). If you could not finish, answer outcome not_done and say in result what stopped you.".into()),
     ];
     parts.into_iter().flatten().collect::<Vec<_>>().join("\n\n")

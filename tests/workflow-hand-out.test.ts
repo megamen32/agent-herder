@@ -1,5 +1,5 @@
 import { afterEach, expect, test, vi } from "vitest";
-import main, { decideChecks } from "../crates/herder/workflows/hand-out.js";
+import main, { advance, decideChecks } from "../crates/herder/workflows/hand-out.js";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -20,6 +20,21 @@ test.each([
 });
 
 const page = (...check_runs: typeof bad[]) => ({ status: 200, json: { check_runs } });
+const base = { deadlineMs: 5400000, delayMs: 600000, errors: 0, repairs: 0, base: `pushed\n${pr}\n` };
+test.each([
+  [{}, { kind: "woke", nowMs: 600000 }, { move: "read", next: base }],
+  [{}, { kind: "woke", nowMs: 5400000 }, { move: "finish", outcome: "done", result: `pushed\n${pr}\nchecks were not followed: 90 minutes elapsed` }],
+  [{}, { kind: "read", error: "HTTP 404" }, { move: "sleep", next: { ...base, errors: 1, delayMs: 300000 } }],
+  [{ errors: 2 }, { kind: "read", error: "HTTP 403" }, { move: "finish", outcome: "done", result: `pushed\n${pr}\nchecks were not followed: HTTP 403` }],
+  [{}, { kind: "read", runs: [] }, { move: "sleep", next: { ...base, delayMs: 300000 } }],
+  [{}, { kind: "read", runs: [good] }, { move: "finish", outcome: "done", result: `pushed\n${pr}\nall checks green` }],
+  [{}, { kind: "read", runs: [bad] }, { move: "repair", note: failure, next: base }],
+  [{ repairs: 2 }, { kind: "read", runs: [bad] }, { move: "finish", outcome: "not_done", result: `pushed\n${pr}\nFailed checks:\n${failure}` }],
+  [{}, { kind: "repaired", outcome: "not_done", result: "tests fail" }, { move: "finish", outcome: "not_done", result: "tests fail" }],
+  [{}, { kind: "repaired", outcome: "done", result: "again" }, { move: "sleep", next: { ...base, repairs: 1, delayMs: 600000 } }],
+] as [Partial<typeof base>, any, any][])("what the follower decides %#", (over, seen, expected) => {
+  expect(advance({ ...base, ...over }, seen)).toEqual(expected);
+});
 async function follow(looks: unknown[], answers = [done]) {
   let time = 0;
   vi.stubGlobal("now", async () => time);
@@ -78,11 +93,12 @@ test("without a PR the original answer passes straight through", async () => {
 async function run(ids: string[], answers: Array<Record<string, string> | Error>, heldBy?: string) {
   const sets: any[] = [];
   const asked: any[] = [];
+  const lists: any[] = [];
   const start = ids.map((id) => ({ id, me: "herder-hands-1", prompt: `do ${id}`, route: [{ instance: "oc", model: "glm" }], folder: "/srv/p" }));
   vi.stubGlobal("state", { get: async () => ({ enabled: true, topics: ["p"] }) });
   vi.stubGlobal("retry", (_: number, fn: (attempt: number) => unknown) => fn(1));
   vi.stubGlobal("herder", async (tool: string, args: any) => {
-    if (tool === "goal_list") return { start };
+    if (tool === "goal_list") { lists.push(args); return { start }; }
     sets.push(args);
     return { heldBy: heldBy ?? null };
   });
@@ -92,8 +108,13 @@ async function run(ids: string[], answers: Array<Record<string, string> | Error>
     if (answer instanceof Error) throw answer;
     return answer;
   });
-  return { result: await main(), sets, asked };
+  return { result: await main(), sets, asked, lists };
 }
+
+test("the saved workflow says that it follows checks itself", async () => {
+  const { lists } = await run(["a"], [{ outcome: "not_done", result: "x" }, { outcome: "done", result: "PR 8" }]);
+  expect(lists).toEqual([{ topic: "p", start: 4, followsChecks: true }]);
+});
 
 test("an item is taken, tried twice in its folder and answered", async () => {
   const { result, sets, asked } = await run(["a"], [{ outcome: "not_done", result: "tests fail" }, { outcome: "done", result: "PR 8" }]);
