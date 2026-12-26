@@ -223,19 +223,22 @@ it("preserves the scheduled next attempt separately from the provider reset hint
  await expect(readQuotaWaitStatus(session)).resolves.toMatchObject({kind:"reported",wait:{resetAt:"2026-10-24T18:00:00Z",nextAttemptAt:"2026-10-23T01:00:00Z"}});
 });
 
-it("shows only a fresh exact scanner waiting receipt, never an eventual continuation promise", async () => {
+it("shows a fresh scoped scanner observation independently of loaded history length", async () => {
   const { quotaStopText } = await import("../src/web-ui/quota-recovery-controls.js");
-  const proof = {state:"waiting_for_quota", messageId:"terminal", observedAtMs:1000};
-  for (const [value, latest, now, pending, expected] of [
-    [proof,"terminal",1001,false,"Лимит исчерпан. Автопродолжение ждёт обновления лимита."],
-    [proof,"newer",1001,false,undefined],
-    [proof,"terminal",121000,false,undefined],
-    [proof,"terminal",999,false,undefined],
-    [proof,"terminal",1001,true,undefined],
-    [{...proof,messageId:""}, "terminal",1001,false,undefined],
-    [{...proof,observedAtMs:"1000"}, "terminal",1001,false,undefined],
-    [{...proof,state:"unknown"},"terminal",1001,false,undefined],
-    [undefined,"terminal",1001,false,undefined],
-  ] as const) expect(quotaStopText(value,latest,now,pending,false)).toBe(expected);
-  for (const held of [true, undefined, null, "false", 0]) expect(quotaStopText(proof,"terminal",1001,false,held)).toBeUndefined();
+  const proof = {state:"waiting_for_quota", observedAtMs:1000};
+  const older = new Date(999).toISOString(), newer = new Date(1001).toISOString();
+  const label = "Лимит исчерпан. Автопродолжение ждёт обновления лимита.";
+  for (const [value, timestamps, now, pending, expected] of [
+    [proof,[older],1001,false,label],
+    [proof,[],1001,false,label],
+    [proof,[undefined,"unknown",older],1001,false,label],
+    [proof,[older,newer],1001,false,undefined],
+    [proof,[older],121000,false,undefined],
+    [proof,[older],999,false,undefined],
+    [proof,[older],1001,true,undefined],
+    [{...proof,observedAtMs:"1000"}, [older],1001,false,undefined],
+    [{...proof,state:"unknown"},[older],1001,false,undefined],
+    [undefined,[older],1001,false,undefined],
+  ] as const) expect(quotaStopText(value,timestamps,now,pending,false)).toBe(expected);
+  for (const held of [true, undefined, null, "false", 0]) expect(quotaStopText(proof,[older],1001,false,held)).toBeUndefined();
 });
