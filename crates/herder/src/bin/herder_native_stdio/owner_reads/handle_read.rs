@@ -140,8 +140,14 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
                 return Err("unsupported_cursor");
             }
             let revision = observation_revision(identity, policy, &canonical).ok();
-            let include_observation = super::super::owner_enroll::profiles::profile(&policy.harness).observe_messages;
-            let mut params = json!({"id":address.native_session_id,"limit":200});
+            let profile = super::super::owner_enroll::profiles::profile(&policy.harness);
+            let include_observation = profile.observe_messages;
+            let last = match request {
+                Request::Session(Session::Messages { last, .. }) => *last,
+                _ => None,
+            };
+            let limit = native_message_limit(last, profile.native_message_tail);
+            let mut params = json!({"id":address.native_session_id,"limit":limit});
             if include_observation {
                 params["includeIndexObservation"] = json!(true);
             }
@@ -155,11 +161,15 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
             if let Some(expected) = &revision {
                 observe_messages_at(identity, policy, &canonical, &rows, false, expected);
             }
+            let mut limitations = vec!["Показаны последние сообщения. Прежний API не предоставляет курсор для проверки полноты истории.".to_owned()];
+            if limit < 200 {
+                limitations.push(format!("Requested at most {limit} newest messages; older messages may be omitted."));
+            }
             Ok(json!({"session_ref":canonical.0,"requested_reference":session_ref,
                     "reference_kind":if native_reference{"native_session_id"}else{"session_ref"},
                     "native_session_id":address.native_session_id,
                     "page":{"messages":messages,"ended_message_ids":ended,"next_cursor":null,
-                    "complete":false,"limitations":["Показаны последние сообщения. Прежний API не предоставляет курсор для проверки полноты истории."]}}))
+                    "complete":false,"limitations":limitations}}))
         }
         Request::Session(Session::Context { session_ref }) => {
             let (session, address, native_reference) = match session_ref {
@@ -582,4 +592,18 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
         }
         Err(code) => error(code),
     })
+}
+
+fn native_message_limit(last: Option<usize>, supports_visible_tail: bool) -> usize {
+    if supports_visible_tail { last.unwrap_or(200) } else { 200 }
+}
+
+#[test]
+fn native_message_limit_preserves_legacy_adapters_and_unspecified_reads() {
+    for (last, supported, expected) in [
+        (None, false, 200), (None, true, 200), (Some(20), true, 20),
+        (Some(20), false, 200), (Some(1), true, 1), (Some(200), true, 200),
+    ] {
+        assert_eq!(native_message_limit(last, supported), expected);
+    }
 }

@@ -86,3 +86,27 @@ fn before_mode_is_capped_even_when_every_short_page_progresses() {
     assert_eq!(result.pages_read,MAX_PAGES);
     assert!(result.omitted);
 }
+
+#[test]
+fn newest_twenty_of_ten_pages_requires_only_the_first_page() {
+    let page = |first:u32, last:u32| json!({
+        "items":(first..=last).map(|n|json!({
+            "id":id(n),"created_at":format!("2026-12-20T10:{:02}:{:02}Z",n/60,n%60),
+            "account_user_id":"owner","content":{"text":format!("row {n}")},"deleted_at":null
+        })).collect::<Vec<_>>(),"prev_cursor":null,"next_cursor":null
+    });
+    let mut full=RoomHistory::start_before(room(), &page(181,200), 200).unwrap();
+    for first in [161,141,121,101,81,61,41,21,1] {
+        let before=id(first+20);
+        assert_eq!(full.older_cursor(),Some(before.as_str()));
+        full.accept_older(&before,&room(),&page(first,first+19)).unwrap();
+    }
+    assert_eq!(full.older_cursor(),None);
+    let full=full.finish().unwrap();
+    assert_eq!(full.pages_read,10);
+    let short=RoomHistory::start_before(room(), &page(181,200), 20).unwrap();
+    assert_eq!(short.older_cursor(),None);
+    let short=short.finish().unwrap();
+    assert_eq!(short.pages_read,1);
+    assert_eq!(short.messages,full.messages[180..]);
+}

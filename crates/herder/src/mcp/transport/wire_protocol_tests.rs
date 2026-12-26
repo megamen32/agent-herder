@@ -336,19 +336,19 @@ async fn legacy_initialize_handshake_negotiates_a_revision_and_serves_without_in
 
 #[tokio::test]
 async fn session_messages_last_keeps_only_the_newest_rows_at_the_wire_boundary() {
-    struct HistoryPage { page: Value, calls: AtomicUsize }
+    struct HistoryPage { page: Value, calls: std::sync::Mutex<Vec<Option<usize>>> }
     impl ApplicationPort for HistoryPage {
         fn call<'a>(&'a self, _: &'a ConnectionIdentity, request: catalog::Request) -> ApplicationFuture<'a> {
             Box::pin(async move {
-                assert!(matches!(request, catalog::Request::Session(catalog::Session::Messages { last: None, .. })));
-                self.calls.fetch_add(1, Ordering::SeqCst);
+                let catalog::Request::Session(catalog::Session::Messages { last, .. }) = request else { panic!("expected message read") };
+                self.calls.lock().unwrap().push(last);
                 Some(CallToolResult::structured(self.page.clone()))
             })
         }
     }
     let rows: Vec<_> = (1..=200).map(|id| json!({"id":id,"role":"user","text":format!("synthetic message {id}")})).collect();
     let page = json!({"session_ref":"fixture","page":{"messages":rows,"complete":true,"next_cursor":null,"limitations":["Existing adapter limitation"]}});
-    let app = Arc::new(HistoryPage {page:page.clone(),calls:AtomicUsize::new(0)});
+    let app = Arc::new(HistoryPage {page:page.clone(),calls:std::sync::Mutex::new(Vec::new())});
     let caller = Caller::Principal(VerifiedPrincipal { id: PrincipalId("alice".into()) });
     let server = NativeServer::with_application(caller, app.clone());
     let (client, io) = tokio::io::duplex(65536);
@@ -378,7 +378,7 @@ async fn session_messages_last_keeps_only_the_newest_rows_at_the_wire_boundary()
         let returned_text: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(&returned_text, content);
     }
-    assert_eq!(app.calls.load(Ordering::SeqCst), 4, "invalid requests never reach the adapter");
+    assert_eq!(*app.calls.lock().unwrap(), [None, Some(20), Some(200), Some(1)], "last reaches the adapter; invalid requests never do");
     drop(write); drop(lines); task.await.unwrap();
 }
 

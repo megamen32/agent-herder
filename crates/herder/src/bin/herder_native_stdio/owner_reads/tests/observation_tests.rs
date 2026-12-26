@@ -281,3 +281,51 @@ use super::*;
         let result = payload(f.invoke(request, never));
         assert_eq!(result["session_ref"], "owned", "{result}");
     }
+
+    #[test]
+    fn explicit_last_requests_only_the_native_tail_and_preserves_indexed_older_rows() {
+        let mut f = Fixture::new();
+        f.policy.harness = "chatgpt".into();
+        let address = f.own();
+        f.index_v5();
+        let rows = (1..=200).map(|n| json!({
+            "id":format!("room~m{n:04}"),"role":"user","text":format!("fixture {n}"),
+            "timestamp":format!("2026-12-20T10:{:02}:{:02}Z",n/60,n%60)
+        })).collect::<Vec<_>>();
+        let read = |last: Option<usize>| {
+            let pages = Cell::new(0);
+            let result = payload(f.invoke(catalog::Request::Session(catalog::Session::Messages {
+                session_ref:"owned".into(), cursor:None, last,
+            }), |method, params| {
+                assert_eq!(method,"getSessionMessages");
+                assert_eq!(params["includeIndexObservation"], true);
+                let limit=params["limit"].as_u64().unwrap() as usize;
+                let mut collected=Vec::new();
+                for page in rows.rchunks(20).take(limit.div_ceil(20)) {
+                    pages.set(pages.get()+1);
+                    collected.splice(0..0,page.iter().cloned());
+                }
+                let suffix=collected.len().saturating_sub(limit);
+                Ok(json!(&collected[suffix..]))
+            }));
+            (result,pages.get())
+        };
+        let (short,pages)=read(Some(20));
+        assert_eq!(pages,1,"a bounded room read should request only one native page");
+        assert_eq!(short["page"]["messages"],json!(&rows[180..]));
+        assert_eq!(short["page"]["complete"],false);
+        let (full,pages)=read(None);
+        assert_eq!(pages,10);
+        assert_eq!(full["page"]["messages"],json!(rows));
+        assert_eq!(full["page"]["complete"],false);
+        let (again,pages)=read(Some(20));
+        assert_eq!(pages,1);
+        assert_eq!(again["page"]["messages"],short["page"]["messages"]);
+        let db=Connection::open(&f.policy.db).unwrap();
+        let key=index::canonical_session_ref(&address).unwrap();
+        let retained:i64=db.query_row(
+            "SELECT COUNT(*) FROM session_search_messages WHERE session_ref=?1 AND message_no>0",
+            [key],|row|row.get(0)
+        ).unwrap();
+        assert_eq!(retained,200,"a partial native tail cannot delete the older indexed rows");
+    }

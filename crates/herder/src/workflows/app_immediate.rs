@@ -139,7 +139,7 @@ impl WorkflowApplication {
                 };
                 let input = Value::Object(arguments.clone());
                 let deprecated = catalog::legacy_deprecation(tool, &input);
-                let mut dispatched = match catalog::dispatch(tool, input) {
+                let dispatched = match catalog::dispatch(tool, input) {
                     Ok(dispatched) => dispatched,
                     Err(catalog::DispatchError::InvalidInput(error)) => {
                         return Err(format!("herder {tool} read is not valid: {error}"));
@@ -160,7 +160,7 @@ impl WorkflowApplication {
                     catalog::Session::Status { include_limit: Some(true), .. }));
                 let reads = FLEET.get().filter(|_| fleet_limit).or_else(|| host.reads.get())
                     .ok_or_else(|| "herder reads are unavailable".to_owned())?;
-                let last = crate::mcp::transport::take_message_last(&mut dispatched.request);
+                let last = crate::mcp::transport::message_last(&dispatched.request);
                 let result = tokio::time::timeout(
                     HERDER_READ_TIMEOUT,
                     reads.call(&host.identity, dispatched.request),
