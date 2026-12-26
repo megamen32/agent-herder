@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
@@ -32,9 +32,9 @@ pub(super) struct Side {
     writer: Mutex<Option<Writer>>,
     waiters: Mutex<HashMap<u64, mpsc::SyncSender<Value>>>,
     next: AtomicU64,
-    // A timed-out bounded public inventory may still answer. Keep its exact ID until
-    // that response arrives or this runner is replaced; never queue another.
-    list_pending: AtomicU64,
+    // Keep the exact outstanding public list ID until its reply or the runner deadline.
+    list_pending: Mutex<Option<(u64, Instant)>>,
+    list_available: Condvar,
     instance: String,
     // Set once herder has ended the runner itself.
     ended: AtomicBool,
@@ -57,7 +57,8 @@ impl Side {
             writer: Mutex::new(Some(writer)),
             waiters: Mutex::new(HashMap::new()),
             next: AtomicU64::new(BASE),
-            list_pending: AtomicU64::new(0),
+            list_pending: Mutex::new(None),
+            list_available: Condvar::new(),
             instance: instance.to_owned(),
             ended: AtomicBool::new(false),
             active: AtomicUsize::new(0),
@@ -123,11 +124,31 @@ impl Side {
     }
 
     fn release_list(&self, id: u64) {
-        let _ = self.list_pending.compare_exchange(id, 0, Ordering::SeqCst, Ordering::SeqCst);
+        if let Ok(mut pending) = self.list_pending.lock() {
+            if pending.is_some_and(|(current, _)| current == id) {
+                *pending = None;
+                self.list_available.notify_all();
+            }
+        }
     }
 
-    pub(super) fn read(&self, method: &str, params: Value, timeout: Duration, bounded_list: bool) -> Result<Value, AhapError> {
-        if bounded_list && timeout.is_zero() { return Err(AhapError::Read(ReadFailure::QueueTimeout)); }
+    fn claim_list(&self, id: u64, deadline: Instant, ttl: Duration) -> Result<(), AhapError> {
+        let unavailable = || AhapError::Read(ReadFailure::Unavailable);
+        let mut pending = self.list_pending.lock().map_err(|_| unavailable())?;
+        loop {
+            let now = Instant::now();
+            match list_admission(*pending, now, deadline) {
+                ListAdmission::Claim => { *pending = Some((id, now + ttl)); return Ok(()); }
+                ListAdmission::Wait(wait) => {
+                    (pending, _) = self.list_available.wait_timeout(pending, wait).map_err(|_| unavailable())?;
+                }
+                ListAdmission::Deadline => return Err(AhapError::Read(ReadFailure::QueueTimeout)),
+            }
+        }
+    }
+
+    pub(super) fn read(&self, method: &str, params: Value, timeout: Duration, list_ttl: Option<Duration>) -> Result<Value, AhapError> {
+        if list_ttl.is_some() && timeout.is_zero() { return Err(AhapError::Read(ReadFailure::QueueTimeout)); }
         let deadline = Instant::now() + timeout;
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let mut data = serde_json::to_vec(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
@@ -136,8 +157,8 @@ impl Side {
         if data.len() as u64 > MAX_FRAME {
             return Err(AhapError::Read(ReadFailure::Unavailable));
         }
-        if bounded_list && method == "listSessions" && self.list_pending.compare_exchange(0, id, Ordering::SeqCst, Ordering::SeqCst).is_err() {
-            return Err(AhapError::Read(ReadFailure::QueueTimeout));
+        if let Some(ttl) = list_ttl.filter(|_| method == "listSessions") {
+            self.claim_list(id, deadline, ttl)?;
         }
         let (answer, answered) = mpsc::sync_channel(1);
         let Ok(mut waiters) = self.waiters.lock() else {
@@ -177,5 +198,38 @@ impl Side {
             }
             _ => Err(unavailable()),
         }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ListAdmission {
+    Claim,
+    Wait(Duration),
+    Deadline,
+}
+
+fn list_admission(pending: Option<(u64, Instant)>, now: Instant, deadline: Instant) -> ListAdmission {
+    if now >= deadline {
+        return ListAdmission::Deadline;
+    }
+    match pending {
+        Some((_, expires)) if expires > now => ListAdmission::Wait(expires.min(deadline) - now),
+        _ => ListAdmission::Claim,
+    }
+}
+
+#[test]
+fn list_admission_waits_only_until_the_earliest_deadline() {
+    let start = Instant::now();
+    let at = |s| start + Duration::from_secs(s);
+    for (pending, now, deadline, expected) in [
+        (None, 0, 3, ListAdmission::Claim),
+        (Some((7, at(12))), 1, 4, ListAdmission::Wait(Duration::from_secs(3))),
+        (Some((7, at(4))), 3, 6, ListAdmission::Wait(Duration::from_secs(1))),
+        (Some((7, at(4))), 4, 6, ListAdmission::Claim),
+        (Some((7, at(4))), 4, 4, ListAdmission::Deadline),
+        (None, 3, 3, ListAdmission::Deadline),
+    ] {
+        assert_eq!(list_admission(pending, at(now), at(deadline)), expected);
     }
 }

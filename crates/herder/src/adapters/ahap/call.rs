@@ -46,7 +46,7 @@ impl AhapClient {
         if self.swapping.load(Ordering::SeqCst) || !Arc::ptr_eq(&before, &self.live()) {
             return None;
         }
-        let result = before.side.read(method, params.clone(), timeout, bounded_list);
+        let result = before.side.read(method, params.clone(), timeout, bounded_list.then_some(self.timeout));
         drop(read);
         Some(result)
     }

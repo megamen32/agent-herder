@@ -100,7 +100,7 @@ impl AhapClient {
             // frame the next operation as its own answer.
             let result = if bounded_list && self.live().concurrent_reads {
                 let _read = state.side.begin().ok_or(AhapError::Read(ReadFailure::Unavailable))?;
-                let result = state.side.read(method, params.clone(), timeout, bounded_list);
+                let result = state.side.read(method, params.clone(), timeout, Some(self.timeout));
                 // Only a proved dead connection follows existing recovery;
                 // a slow or missing list answer does not poison it.
                 if state.eof.load(Ordering::Acquire) { state.close_before_send(); }
