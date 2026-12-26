@@ -232,7 +232,11 @@ export function createDots(enabled, getAccount, locale = "en") {
       const { text, files } = await body();
       sends.push(text); sentFiles.push(files);
       // The synthetic provider can store only the caption despite an apparently ready upload.
-      const saved = files.filter(file => file.ready && file.name !== "dropped.txt" && file.name !== "retained.txt").map(file => ({name: file.name}));
+      const saved = files.filter(file => file.ready && file.name !== "dropped.txt" && file.name !== "retained.txt").map((file,index) => ({
+        attachment_id: `fixture-private-attachment-${index}`, type: "file", file_id: `fixture-private-id-${index}`,
+        file: {id:`fixture-private-id-${index}`,file_id:`fixture-private-id-${index}`,status:"ROOM_PUBLISHED",
+          permission_set:{fixture:"private"},download_url:"https://fixture.invalid/private-file",mime_type:file.name.endsWith(".png")?"image/png":"text/plain",image_metadata:null,name:file.name}
+      }));
       messages = said(messages, text, Date.now(), saved);
       if (text === "Dot fixture delayed history") omitNext = messages.at(-2).id;
       return json(rows()), true;

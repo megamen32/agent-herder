@@ -7,7 +7,7 @@
 //!
 //! In herder a Dot is the session `dot_<prefix>_<id>`: a `~` is not a valid route, `_` never occurs in
 //! either part. Every function here is pure: it decides over JSON the page already loaded.
-use super::{NormalizedMessage, Role};
+use super::{BrowserAttachment, BrowserFile, NormalizedMessage, Role};
 use serde_json::{Value, json};
 
 const SESSION: &str = "dot_";
@@ -95,7 +95,7 @@ pub fn room_id(tbo: &Value) -> Option<&str> {
 
 /// Room messages (oldest first, as the endpoint answers) as transcript rows. `own` is the
 /// `account_user_id` of the person: their rows are `user`, the Dot's rows are `assistant`. Deleted
-/// rows and rows without text or id are skipped; unknown shapes never fail the read.
+/// rows and rows without readable text or file metadata or id are skipped; unknown shapes never fail the read.
 pub fn messages(page: &Value, own: &str) -> Vec<NormalizedMessage> {
     let Some(items) = page["items"].as_array() else { return Vec::new() };
     let mut seen = std::collections::HashSet::new();
@@ -103,15 +103,41 @@ pub fn messages(page: &Value, own: &str) -> Vec<NormalizedMessage> {
         .filter(|row| seen.insert(row.id.clone())).collect()
 }
 
+/// Metadata-only display IDs cannot pass the native download ID validation.
+/// Each ordinal is scoped to its message, with no provider ID or URL exposed.
+fn attachment_metadata(content: &Value) -> Vec<BrowserFile> {
+    content["attachments"].as_array().into_iter().flatten().enumerate().filter_map(|(index, entry)| {
+        let file = &entry["file"];
+        let mut metadata = BrowserAttachment {
+            name: file["name"].as_str()?.to_owned(),
+            mime_type: file["mime_type"].as_str().unwrap_or("application/octet-stream").to_owned(),
+            data_base64: String::new(),
+        };
+        // An absent or invalid MIME is unknown; it must not hide a valid name.
+        if metadata.validate().is_err() {
+            metadata.mime_type = "application/octet-stream".into();
+            metadata.validate().ok()?;
+        }
+        Some(BrowserFile {id: format!("dot-display:{index}"), name: metadata.name,
+            mime_type: metadata.mime_type, image: false})
+    }).collect()
+}
+
 fn message_row(item: &Value, own: &str) -> Option<NormalizedMessage> {
     if !item["deleted_at"].is_null() { return None; }
-    let (id, text) = (item["id"].as_str().filter(|id| !id.is_empty())?, item["content"]["text"].as_str()?);
+    let id = item["id"].as_str().filter(|id| !id.is_empty())?;
+    let attachments = attachment_metadata(&item["content"]);
+    let text = match item["content"]["text"].as_str() {
+        Some(text) => text,
+        None if !attachments.is_empty() => "",
+        None => return None,
+    };
     let role = if item["account_user_id"].as_str() == Some(own) { Role::User } else { Role::Assistant };
     Some(NormalizedMessage {
         id: id.to_owned(),
         role,
         text: text.to_owned(),
-        attachments: Vec::new(),
+        attachments,
         create_time: item["created_at"].as_str().and_then(seconds),
         model: None,
         phase: None,
@@ -559,6 +585,45 @@ mod tests {
         let rows = messages(&page,"person");
         let ids: Vec<_> = rows.iter().map(|row| row.id.as_str()).collect();
         assert_eq!(ids,["m1","m2","m3","m4"],"overlap must not duplicate native message IDs");
+    }
+
+    #[test]
+    fn saved_room_attachments_project_only_readable_file_metadata() {
+        let mut named = item("m1", "person", "caption");
+        named["content"]["attachments"] = json!([
+            {"file":{"name":"fixture.txt","mime_type":"text/plain","download_url":"private-url","permission_set":{"secret":"private"}}},
+            {"file":{"name":"fixture.png","mime_type":"image/png"}},
+            {"file":{"name":"unknown.bin"}},
+            {"file":{"name":7,"mime_type":"text/plain"}}, {}, null,
+        ]);
+        let page = json!({"items":[named,item("m2","dot","plain")]});
+        let rows = messages(&page,"person");
+        let files:Vec<_> = rows[0].attachments.iter().map(|f|(f.name.as_str(),f.mime_type.as_str())).collect();
+        assert_eq!(files,[("fixture.txt","text/plain"),("fixture.png","image/png"),("unknown.bin","application/octet-stream")]);
+        assert!(rows[1].attachments.is_empty());
+        assert!(!serde_json::to_string(&rows).unwrap().contains("private"));
+        assert_eq!(rows[0].attachments.iter().map(|f|&f.id).collect::<std::collections::HashSet<_>>().len(),3);
+        assert!(rows[0].attachments.iter().all(|file| !super::super::native::native_id(&file.id)), "display IDs must never be downloadable native IDs");
+    }
+
+    #[test]
+    fn captionless_file_rows_remain_visible_without_changing_unreadable_rows() {
+        let mut named=item("file-only","person","ignored");
+        named["content"]=json!({"attachments":[{"file":{"name":"only.txt","mime_type":"text/plain"}}]});
+        let mut invalid=named.clone(); invalid["id"]=json!("invalid"); invalid["content"]["attachments"][0]["file"]["name"]=json!(7);
+        let page=json!({"items":[named.clone(),invalid],"prev_cursor":null,"next_cursor":null});
+        let rows=messages(&page,"person");
+        assert_eq!(rows.len(),1);
+        assert_eq!(rows[0].text,"");
+        assert_eq!(rows[0].attachments[0].name,"only.txt");
+        let tbo=format!("{HEX64}~{TAIL}");
+        let doc=json!({"id":tbo,"messaging_room_id":TAIL,"owner_account_user_id":"person"});
+        named["id"]=json!(format!("{TAIL}~file-only"));
+        let strict=json!({"items":[named],"prev_cursor":null,"next_cursor":null});
+        let FirstHistory::Page(history)=first_history(&tbo,&doc,&strict,20).unwrap() else {panic!("strict history must remain strict")};
+        let visible=history.finish().unwrap().messages;
+        assert_eq!(visible.len(),1);
+        assert_eq!(visible[0].attachments[0].name,"only.txt");
     }
 
     #[test]

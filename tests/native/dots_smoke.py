@@ -161,6 +161,11 @@ def run(bins, output, locale="en"):
             exact(snapshot["dots"]["sentFiles"][-1], [{"name": "fixture.txt", "ready": True, "text": "hello"}],
                   "the file arrived once, after its upload completed")
             exact(snapshot["dots"]["savedAttachmentCounts"][-1], 1, "one persisted attachment")
+            history = rpc.call("getSessionMessages", {"id":session,"limit":20})
+            stored = next(row for row in history if row.get("text") == "Dot fixture attachment")
+            files = [part for part in stored["parts"] if part.get("type") in ("file","image")]
+            exact([(part.get("name"),part.get("mime_type")) for part in files], [("fixture.txt","text/plain")], "saved file name and type in history")
+            check("fixture-private-id" not in json.dumps(stored) and "private-file" not in json.dumps(stored) and "permission_set" not in json.dumps(stored), "no provider data leaked into history")
             record["phase"] = "persisted row absent on first receipt read"
             previous_reads = len(snapshot["dots"]["historyReads"])
             delayed = attachment_send("fixture.txt", "Dot fixture delayed history", "dot-smoke-delayed")
