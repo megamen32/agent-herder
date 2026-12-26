@@ -62,12 +62,22 @@ try {
     let releaseRead, seenRead;
     const delayed=new Promise(resolve=>{releaseRead=resolve});
     const readStarted=new Promise(resolve=>{seenRead=resolve});
-    const writes=[];
+    const writes=[], stopReads=[];
+    let stopState='active';
     await page.route('**/*',async route=>{
       const url=new URL(route.request().url()),method=route.request().method();
       if(url.origin!==origin)return route.abort();
       if(url.pathname==='/')return route.fulfill({contentType:'text/html',body:await fs.readFile(path.join(root,'index.html'))});
       if(url.pathname.startsWith('/assets/'))return route.fulfill({path:path.join(root,url.pathname)});
+      if(url.pathname==='/api/state-separation'){
+        assert.equal(method,'GET');
+        assert.equal(url.searchParams.get('hostId'),hostId);
+        assert.equal(url.searchParams.get('harness'),'chatgpt');
+        assert.equal(url.searchParams.get('sessionId'),id);
+        stopReads.push(stopState);
+        const known=stopState!=='unknown', held=stopState==='active';
+        return route.fulfill({json:{ok:true,dimensions:[{key:'session_stop',known,state:stopState,active:held,source:'session_context (human_stop.held)',facts:known?{held}:{}}]}});
+      }
       if(url.pathname==='/api/sessions/label'){
         if(method==='GET'){
           assert.equal(url.searchParams.get('hostId'),hostId);assert.equal(url.searchParams.get('sessionId'),id);
@@ -95,6 +105,19 @@ try {
     await labels.getByRole('button',{name:'Сохранить',exact:true}).click();
     await labels.getByText(/Метка сохранена/).waitFor();
     assert.deepEqual(writes,[{sessionId:id,harness:'chatgpt',hostId,project:'typed draft'}]);
+    const stop=page.getByRole('region',{name:'Явная остановка сессии'});
+    await stop.waitFor({timeout:3000});
+    await stop.getByRole('button',{name:'Проверить остановку'}).click();
+    await stop.getByText('Остановка действует',{exact:true}).waitFor();
+    stopState='inactive';
+    await stop.getByRole('button',{name:'Проверить остановку'}).click();
+    await stop.getByText('Остановка не действует',{exact:true}).waitFor();
+    stopState='unknown';
+    await stop.getByRole('button',{name:'Проверить остановку'}).click();
+    await stop.getByText('Состояние неизвестно',{exact:true}).waitFor();
+    assert.deepEqual(stopReads,['active','inactive','unknown']);
+    assert.equal(writes.length,1,'only prior label save, no Stop/resume');
+    console.log('named HumanStop exact mock GET states and manual refresh');
     console.log('label fixture: verified host, deferred read retained typed project, one partial mock save');
   } catch(error){console.error((await page.locator("body").innerText()).slice(-1500));throw error;} finally {await page.close();}
 } finally { await browser.close(); }
