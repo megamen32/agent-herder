@@ -296,6 +296,7 @@ jobs:
               cargo test --locked --manifest-path "$m" --lib --bins --test ahap_opencode_lifecycle --no-fail-fast
               # The watchdog and auto-continue scenarios live in an integration target that no other job runs.
               cargo test --locked --manifest-path "$m" --test canonical_waits
+              cargo test --locked --manifest-path "$m" --test scoped_stop_gate create_callback_failure
               # Calls between machines over a real pair of sockets.
               cargo test --locked --manifest-path "$m" --test meshd_fleet
               # Runs unprivileged (GitHub runner user): root skips default native exec.

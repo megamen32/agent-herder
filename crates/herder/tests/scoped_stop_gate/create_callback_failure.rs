@@ -2,6 +2,25 @@ use super::*;
 
 #[tokio::test]
 async fn native_create_reports_callback_enrollment_conflict() {
+    callback_case(true, true, false).await;
+}
+
+#[tokio::test]
+async fn native_create_successful_callback_has_no_warning() {
+    callback_case(false, true, false).await;
+}
+
+#[tokio::test]
+async fn native_create_opted_out_has_no_callback_warning() {
+    callback_case(true, false, false).await;
+}
+
+#[tokio::test]
+async fn native_create_preserves_model_warning_with_callback_failure() {
+    callback_case(true, true, true).await;
+}
+
+async fn callback_case(reject: bool, notify: bool, model_warning: bool) {
     use herder::application::scoped_stop::{
         create_prompt::NoAdditionalGrant, mcp_create::ScopedCreateApplication,
     };
@@ -72,7 +91,9 @@ async fn native_create_reports_callback_enrollment_conflict() {
         native_session_id: "session_01abc".into(),
     };
     let db = Connection::open(&f.db).unwrap();
-    db.execute_batch("CREATE TRIGGER reject_cloud_completion BEFORE INSERT ON settings WHEN NEW.scope LIKE '%cloud-completion%' BEGIN SELECT RAISE(ABORT, 'fixture callback failure'); END;").unwrap();
+    if reject {
+        db.execute_batch("CREATE TRIGGER reject_cloud_completion BEFORE INSERT ON settings WHEN NEW.scope LIKE '%cloud-completion%' BEGIN SELECT RAISE(ABORT, 'fixture callback failure'); END;").unwrap();
+    }
     let server = ScopedTaskServer::new(identity, grants(), authority, Arc::new(app));
     let (client, io) = tokio::io::duplex(65536);
     let job = tokio::spawn(async move { server.serve(io).await.unwrap().waiting().await.unwrap() });
@@ -82,7 +103,8 @@ async fn native_create_reports_callback_enrollment_conflict() {
         "jsonrpc":"2.0", "id":1, "method":"tools/call",
         "params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"fixture","version":"1"}},"name":"session_create", "arguments":{
             "instance_ref":"isolated", "prompt":"prompt", "request_key":"callback-parent",
-            "on_complete":"notify_parent", "sender":cloud
+            "model":if model_warning { Some("unsupported-fixture-model") } else { None },
+            "on_complete":if notify { "notify_parent" } else { "none" }, "sender":cloud
         }}
     })).await;
     let data = &reply["result"]["structuredContent"];
@@ -90,7 +112,19 @@ async fn native_create_reports_callback_enrollment_conflict() {
     assert_ne!(reply["result"]["isError"], true, "{reply}");
     assert_eq!(creator.1.load(Ordering::SeqCst), 1);
     job.abort();
+    if !reject || !notify {
+        assert!(data.get("warnings").is_none(), "{data}");
+        let count: i64 = db.query_row(
+            "SELECT count(*) FROM settings WHERE scope LIKE '%cloud-completion%'",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(count, if notify { 1 } else { 0 });
+        return;
+    }
     let warnings = data["warnings"].as_array().expect("callback enrollment failure must warn caller");
+    if model_warning {
+        assert!(warnings.iter().any(|w| w["model"] == "unsupported-fixture-model" && w["effect"] == "default_model"), "{data}");
+    }
     assert!(warnings.iter().any(|w| {
         let message = w["message"].as_str().unwrap_or_default().to_lowercase();
         message.contains("callback") && message.contains("not enrolled") && message.contains("session") && (message.contains("yourself") || message.contains("manually"))
