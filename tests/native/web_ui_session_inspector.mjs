@@ -62,25 +62,48 @@ try {
     let releaseRead, seenRead;
     const delayed=new Promise(resolve=>{releaseRead=resolve});
     const readStarted=new Promise(resolve=>{seenRead=resolve});
-    const writes=[];
+    const writes=[], stopReads=[], unexpected=[];
+    let stopState='active', delayStop=false, releaseStop, seenStop, releaseHostB, seenHostB, settledStop;
+    const heldStop=new Promise(resolve=>{releaseStop=resolve});
+    const stopStarted=new Promise(resolve=>{seenStop=resolve});
+    const stopSettled=new Promise(resolve=>{settledStop=resolve});
+    const heldHostB=new Promise(resolve=>{releaseHostB=resolve});
+    const hostBStarted=new Promise(resolve=>{seenHostB=resolve});
+    const hostB='fixture-host-B';
     await page.route('**/*',async route=>{
       const url=new URL(route.request().url()),method=route.request().method();
       if(url.origin!==origin)return route.abort();
       if(url.pathname==='/')return route.fulfill({contentType:'text/html',body:await fs.readFile(path.join(root,'index.html'))});
       if(url.pathname.startsWith('/assets/'))return route.fulfill({path:path.join(root,url.pathname)});
+      if(url.pathname==='/api/state-separation'){
+        assert.equal(method,'GET');
+        const host=url.searchParams.get('hostId');assert.ok([hostId,hostB].includes(host));
+        assert.equal(url.searchParams.get('harness'),'chatgpt');
+        assert.equal(url.searchParams.get('sessionId'),id);
+        const state=host===hostB?'inactive':stopState;
+        stopReads.push([host,state]);
+        if(host===hostId&&delayStop){seenStop();await heldStop;}
+        const known=state!=='unknown', held=state==='active';
+        await route.fulfill({json:{ok:true,dimensions:[{key:'session_stop',known,state,active:held,source:'session_context (human_stop.held)',facts:known?{held}:{}}]}}).catch(()=>{});
+        if(host===hostId&&delayStop)settledStop();return;
+      }
       if(url.pathname==='/api/sessions/label'){
         if(method==='GET'){
+          if(url.searchParams.get('hostId')===hostB)return route.fulfill({json:{label:{}}});
           assert.equal(url.searchParams.get('hostId'),hostId);assert.equal(url.searchParams.get('sessionId'),id);
           seenRead();await delayed;return route.fulfill({json:{label:{project:'prior',goal:'stored goal'}}});
         }
         const body=route.request().postDataJSON();writes.push(body);
         return route.fulfill({json:{ok:true,renamed:false,label:{project:body.project,goal:'stored goal'}}});
       }
-      if(method!=='GET')return route.abort();
+      if(method!=='GET'){unexpected.push([method,url.pathname]);return route.abort();}
       if(url.pathname==='/api/fleet/hosts')return route.fulfill({json:{hosts:[],complete:true,defaultHostId:hostId,scopeKey:'fixture'}});
       if(url.pathname==='/api/fleet/inventory')return route.fulfill({json:{hosts:[],pages:[],scopeKey:'fixture'}});
       if(url.pathname.endsWith('/inspect'))return route.fulfill({status:503,json:{error:'fixture unavailable'}});
-      if(url.pathname.startsWith('/api/sessions/')&&url.pathname.endsWith('/details'))return route.fulfill({json:{session,messages:[]}});
+      if(url.pathname.startsWith('/api/sessions/')&&url.pathname.endsWith('/details')){
+        if(url.searchParams.get('runtimeHostId')===hostB){seenHostB();await heldHostB;return route.fulfill({json:{session:{...session,hostId:hostB,title:'Same native ID host B'},messages:[]}});}
+        return route.fulfill({json:{session,messages:[]}});
+      }
       return route.fulfill({json:{sessions:[session],total:1,applied:{},hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
     });
     await page.goto(origin+'/#/session/'+encodeURIComponent(key));
@@ -95,6 +118,37 @@ try {
     await labels.getByRole('button',{name:'Сохранить',exact:true}).click();
     await labels.getByText(/Метка сохранена/).waitFor();
     assert.deepEqual(writes,[{sessionId:id,harness:'chatgpt',hostId,project:'typed draft'}]);
+    const stop=page.getByRole('region',{name:'Явная остановка сессии'});
+    await stop.waitFor({timeout:3000});
+    assert.equal(stopReads.length,0,'opening inspector never automatically probes the global diagnostic');
+    await stop.getByRole('button',{name:'Проверить остановку'}).click();
+    await stop.getByText('Остановка действует',{exact:true}).waitFor();
+    stopState='inactive';
+    await stop.getByRole('button',{name:'Проверить остановку'}).click();
+    await stop.getByText('Остановка не действует',{exact:true}).waitFor();
+    stopState='unknown';
+    await stop.getByRole('button',{name:'Проверить остановку'}).click();
+    await stop.getByText('Состояние неизвестно',{exact:true}).waitFor();
+    assert.deepEqual(stopReads,[[hostId,'active'],[hostId,'inactive'],[hostId,'unknown']]);
+    delayStop=true;stopState='active';
+    await stop.getByRole('button',{name:'Проверить остановку'}).click();
+    await stopStarted;
+    await page.evaluate(hash=>{location.hash=hash},'#/session/'+encodeURIComponent(key)+'?hostId='+encodeURIComponent(hostB));
+    await hostBStarted;
+    assert.equal(stopReads.length,4,'unverified B must not read');
+    releaseHostB();
+    await page.getByText('Same native ID host B',{exact:true}).first().waitFor();
+    const check=stop.getByRole('button',{name:'Проверить остановку'});
+    await page.waitForFunction(()=>[...document.querySelectorAll('button')].some(b=>b.textContent==='Проверить остановку'&&!b.disabled));
+    await check.click();
+    await stop.getByText('Остановка не действует',{exact:true}).waitFor();
+    releaseStop();await stopSettled;
+    await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+    assert.deepEqual(stopReads,[[hostId,'active'],[hostId,'inactive'],[hostId,'unknown'],[hostId,'active'],[hostB,'inactive']]);
+    assert.equal(await stop.getByText('Остановка действует',{exact:true}).count(),0,'late A cannot overwrite B');
+    assert.equal(writes.length,1,'only prior label save, no Stop/resume');
+    assert.deepEqual(unexpected,[],'no extra mutation');
+    console.log('named HumanStop exact mock GET states and manual refresh');
     console.log('label fixture: verified host, deferred read retained typed project, one partial mock save');
   } catch(error){console.error((await page.locator("body").innerText()).slice(-1500));throw error;} finally {await page.close();}
 } finally { await browser.close(); }

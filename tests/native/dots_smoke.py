@@ -107,6 +107,9 @@ def run(bins, output):
             record["sent"] = sent
             # The room's own row is the receipt: an "unknown" send would leave callers guessing.
             check(sent.get("ok") is True, f"the send was not confirmed by its row in the room: {sent}")
+            steps = [line for line in (home / "native-diag.log").read_text().splitlines() if "Dot send steps" in line]
+            record["steps"] = steps
+            check(len(steps) == 1 and " receipt=" in steps[0] and "outcome=confirmed" in steps[0], f"the time of the steps is not in the log: {steps}")
             snapshot = fixture.call("snapshot")
             exact(snapshot["dots"]["sends"], [TEXT], "messages the Dot page received")
             for _ in range(30):  # the page reports its composer asynchronously
@@ -159,7 +162,7 @@ def main():
     args = parser.parse_args()
     bins = {"herder-browser": (args.bin_dir / "herder-browser").resolve(strict=True)}
     record = run(bins, args.output.resolve())
-    print(json.dumps({k: record[k] for k in ("status", "phase", "error", "fixture", "herder_stderr") if k in record}, ensure_ascii=False), flush=True)
+    print(json.dumps({k: record[k] for k in ("status", "phase", "error", "steps", "fixture", "herder_stderr") if k in record}, ensure_ascii=False), flush=True)
     return 0 if record["status"] == "PASS" else 1
 
 
