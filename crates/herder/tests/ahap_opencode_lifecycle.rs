@@ -188,7 +188,10 @@ fn one_shot_permission_receipt_requires_exact_post_readback() {
                     ("GET",[_])=>json!({"id":if id=="ses_foreign"&&submitted {"ses_other"}else{id}}),
                     ("GET",[_, "permission"])=>{
                         if !submitted {
-                            if id.starts_with("ses_bound_"){json!([{"id":"req_a","sessionID":id,"action":"Fixture tool","message":"Fixture reason","resources":[if id=="ses_bound_changed"{"printf changed"}else{"printf fixture"}]}])}
+                            if id.starts_with("ses_bound_"){
+                                let resources=match id {"ses_bound_collision"=>json!(["a","b"]),"ses_bound_single"=>json!(["a, b"]),"ses_bound_changed"=>json!(["printf changed"]),_=>json!(["printf fixture"])};
+                                json!([{"id":"req_a","sessionID":id,"action":"Fixture tool","message":"Fixture reason","resources":resources}])
+                            }
                             else{json!([{"id":"req_a","sessionID":id}])}
                         }
                         else{ match id {
@@ -242,17 +245,25 @@ fn one_shot_permission_receipt_requires_exact_post_readback() {
         let reply=call("respondPermission",json!({"id":id,"permissionId":"req_a","response":choice,"remember":false}));
         outcomes.push((id,choice,expected,ack,reply));
     }
-    let expected_detail=json!({"toolName":"Fixture tool","reason":"Fixture reason","command":"printf fixture"});
+    let separate=call("getPermissionState",json!({"id":"ses_bound_collision"}));
+    let joined=call("getPermissionState",json!({"id":"ses_bound_single"}));
+    assert_eq!(separate["pendingRequests"][0]["command"],joined["pendingRequests"][0]["command"]);
+    assert_eq!(separate["pendingRequests"][0]["resources"],json!(["a","b"]));
+    assert_eq!(joined["pendingRequests"][0]["resources"],json!(["a, b"]));
+    let expected_detail=json!({"toolName":"Fixture tool","reason":"Fixture reason","command":"printf fixture","resources":["printf fixture"]});
     let matched=call("respondPermission",json!({"id":"ses_bound_match","permissionId":"req_a","response":"allow","remember":false,"expectedDetail":expected_detail}));
     assert_eq!(matched["permissionReplyReceipt"]["state"],"request_gone");
     drop(call);
     writeln!(input,"{}",json!({"jsonrpc":"2.0","method":"respondPermission","params":{"id":"ses_bound_changed","permissionId":"req_a","response":"allow","remember":false,"expectedDetail":expected_detail},"id":"changed"})).unwrap();
     let changed:Value=serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
     assert!(changed.get("error").is_some(),"changed same-ID native detail must be refused: {changed}");
+    writeln!(input,"{}",json!({"jsonrpc":"2.0","method":"respondPermission","params":{"id":"ses_bound_collision","permissionId":"req_a","response":"allow","remember":false,"expectedDetail":{"toolName":"Fixture tool","reason":"Fixture reason","command":"a, b","resources":["a, b"]}},"id":"collision"})).unwrap();
+    let collision:Value=serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+    assert!(collision.get("error").is_some(),"a different resource list must not pass just because the joined text matches: {collision}");
     drop(input);assert!(process.wait().unwrap().success());
     drop(TcpStream::connect(addr).unwrap());
     let posts=server.join().unwrap();
-    assert_eq!(posts.len(),11);assert!(!posts.contains_key("ses_bound_changed"));assert!(posts.values().all(|n|*n==1),"{posts:?}");
+    assert_eq!(posts.len(),11);assert!(!posts.contains_key("ses_bound_changed"));assert!(!posts.contains_key("ses_bound_collision"));assert!(posts.values().all(|n|*n==1),"{posts:?}");
     for (id,choice,expected,ack,reply) in outcomes {
         assert_eq!(reply["permissionReplyReceipt"],json!({"receiptType":"permission-reply-readback-v1","sessionId":id,
             "permissionId":"req_a","response":choice,"acknowledged":ack,"state":expected}),"{id}: {reply}");
@@ -260,4 +271,5 @@ fn one_shot_permission_receipt_requires_exact_post_readback() {
         if expected=="unknown"{assert_eq!(reply["nonRetryable"],true);}
     }
     assert_eq!(caps["capabilities"]["permissionReplyReadbackV1"],true);
+    assert_eq!(caps["capabilities"]["permissionReplyDetailV1"],true);
 }
