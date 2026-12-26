@@ -45,27 +45,48 @@ function formatTime(value: string | null): string {
 }
 
 
+type ScheduledIdentity = {kind:string;id:string};
+export const scheduleKey = (task: ScheduledIdentity): string => JSON.stringify([task.kind, task.id]);
+export function isScheduledCancelReceipt(expected: ScheduledIdentity, body: unknown): boolean {
+  const task = (body as {task?: Partial<ScheduledTask>} | undefined)?.task;
+  return task?.kind === expected.kind && task.id === expected.id && task.state === "cancelled" && Array.isArray(task.actions) && task.actions.length === 0;
+}
+const scheduledTerminal = (task: {state:string}) => ["cancelled", "confirmed", "rejected", "failed"].includes(task.state);
+export function visibleScheduledCancelWarnings(tasks: readonly (ScheduledIdentity & {state:string})[], warnings: ReadonlyMap<string,string>): string[] {
+  const terminal = new Set(tasks.filter(scheduledTerminal).map(scheduleKey));
+  return [...warnings].filter(([key]) => !terminal.has(key)).map(([, warning]) => warning);
+}
+const knownScheduleRefusal = (status: number | undefined, detail: string) => status === 409 && ["schedule_changed", "schedule_not_cancellable"].includes(detail);
+export function scheduledCancellationMessage(task: ScheduledIdentity, status: number | undefined, detail: string): string {
+  return knownScheduleRefusal(status,detail) ? `Отмена расписания ${task.id} отклонена: ${detail}` : `Отмена расписания ${task.id} не подтверждена. Исход неизвестен. ${detail}`;
+}
+
 export function ScheduledTasksPanel() {
   const [tasks, setTasks] = React.useState<ScheduledTask[]>([]);
   const [errors, setErrors] = React.useState<ScheduledTasksResponse["errors"]>([]);
   const [loading, setLoading] = React.useState(true);
   const [error, setError] = React.useState<string>();
   const [saving, setSaving] = React.useState<string>();
+  const [cancelErrors, setCancelErrors] = React.useState<ReadonlyMap<string,string>>(() => new Map());
+  const cancelGate = React.useRef(false), readSequence = React.useRef(0);
 
   const load = React.useCallback(async () => {
-    setLoading(true);
+    const request = ++readSequence.current; setLoading(true);
     try {
       const response = await fetch("/api/scheduled-tasks", { cache: "no-store", signal: AbortSignal.timeout(15_000) });
       const body = await response.json().catch(() => undefined) as ScheduledTasksResponse | { error?: string } | undefined;
       if (!response.ok) throw new Error((body && "error" in body && body.error) || "Не удалось прочитать расписания.");
+      if (request !== readSequence.current) return;
       const result = body as ScheduledTasksResponse;
-      setTasks(Array.isArray(result.tasks) ? result.tasks : []);
+      const rows = Array.isArray(result.tasks) ? result.tasks : [];
+      setTasks(rows);
+      setCancelErrors(current => { const next = new Map(current); for (const task of rows) if (scheduledTerminal(task)) next.delete(scheduleKey(task)); return next; });
       setErrors(Array.isArray(result.errors) ? result.errors : []);
       setError(undefined);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
+      if (request === readSequence.current) setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
-      setLoading(false);
+      if (request === readSequence.current) setLoading(false);
     }
   }, []);
 
@@ -76,9 +97,14 @@ export function ScheduledTasksPanel() {
   }, [load]);
 
   const control = async (task: ScheduledTask, action: ScheduledTaskAction) => {
-    const key = task.kind + ":" + task.id;
-    setSaving(key);
-    setError(undefined);
+    if (cancelGate.current) return;
+    cancelGate.current = true;
+    const key = scheduleKey(task); setSaving(key);
+    const rememberFailure = (status: number | undefined, detail: string) => setCancelErrors(current => {
+      // A documented refusal now cannot resolve uncertainty from an earlier attempt.
+      if (knownScheduleRefusal(status,detail) && current.has(key)) return current;
+      return new Map(current).set(key, scheduledCancellationMessage(task,status,detail));
+    });
     try {
       const response = await fetch("/api/scheduled-tasks/" + task.kind + "/" + encodeURIComponent(task.id), {
         method: "POST",
@@ -87,12 +113,17 @@ export function ScheduledTasksPanel() {
         body: JSON.stringify({ action }),
       });
       const body = await response.json().catch(() => undefined) as { error?: string } | undefined;
-      if (!response.ok) throw new Error(body?.error || "Действие над расписанием не подтверждено.");
+      if (!response.ok) { rememberFailure(response.status, typeof body?.error === "string" ? body.error : "Действие над расписанием не подтверждено."); return; }
+      if (isScheduledCancelReceipt(task,body)) {
+        ++readSequence.current;
+        setTasks(current => current.map(row => scheduleKey(row) === key ? {...row,state:"cancelled",actions:[],overdue:false} : row));
+        setCancelErrors(current => { const next = new Map(current); next.delete(key); return next; });
+      } else rememberFailure(undefined,"Квитанция отмены расписания не подтверждена.");
       await load();
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
+      rememberFailure(undefined,cause instanceof Error ? cause.message : String(cause));
     } finally {
-      setSaving(undefined);
+      cancelGate.current = false; setSaving(undefined);
     }
   };
 
@@ -102,12 +133,13 @@ export function ScheduledTasksPanel() {
       <button className="quiet-button" disabled={loading} onClick={() => void load()} aria-label="Обновить расписание">{loading ? "Читаю…" : "Обновить"}</button>
     </div>
     {error && <div className="scheduled-tasks-error" role="alert">{error}</div>}
+    {visibleScheduledCancelWarnings(tasks,cancelErrors).map(warning => <div className="scheduled-tasks-warning" role="alert" key={warning}>{warning}</div>)}
     {errors?.map((item) => <div className="scheduled-tasks-warning" key={item.source}>Источник {item.source} недоступен: {item.error}</div>)}
     {loading && tasks.length === 0 && <div className="scheduled-tasks-empty">Загружаю расписание…</div>}
     {!loading && tasks.length === 0 && !errors?.length && <div className="scheduled-tasks-empty">Запланированных задач нет.</div>}
     <div className="scheduled-tasks-list">
       {tasks.map((task) => {
-        const key = task.kind + ":" + task.id;
+        const key = scheduleKey(task);
         const due = task.dueAt ? formatTime(task.dueAt) : "после завершения зависимостей";
         return <article className={"scheduled-task-card" + (task.overdue ? " scheduled-task-overdue" : "")} key={key}>
           <div className="scheduled-task-head">
