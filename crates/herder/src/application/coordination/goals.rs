@@ -60,6 +60,9 @@ struct ListArgs {
     #[serde(default)]
     all: bool,
     start: Option<usize>,
+    /// The calling workflow follows the PR checks itself, so workers may answer
+    /// the PR address instead of waiting for CI.
+    follows_checks: Option<bool>,
 }
 
 /// The named topic, else the one of the working folder.
@@ -355,7 +358,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
             if let (Some(parallel), Some(topic)) = (args.start, &picked) {
                 let channel = store.read(&store.topic_path(topic).ok_or("invalid_topic")?).map_err(io)?;
                 let (models, _) = worker_models::file::read(store);
-                let start = hand_out::startable(&channel, topic, &models, parallel, ctx.now_ms, &ctx.new_id);
+                let start = hand_out::startable(&channel, topic, &models, parallel, ctx.now_ms, &ctx.new_id, args.follows_checks.unwrap_or(false));
                 return Ok(json!({"start": start}));
             }
             let harnesses = lists_json(&(ctx.harnesses)(), picked.as_deref());
