@@ -119,7 +119,6 @@ pub fn routes(home: PathBuf, host: String, server: Primary) -> Router {
             "/api/sessions/{harness}/{id}/move-to-project",
             post(unavailable),
         )
-        .route("/api/rag/index", post(unavailable).delete(unavailable))
         .route("/api/scheduled-tasks", get(scheduled::list))
         .route("/api/scheduled-tasks/{kind}/{id}", post(scheduled::cancel))
         .with_state(Owner {
