@@ -181,6 +181,29 @@ fn observes_only_the_finished_assistant_message_of_the_requested_turn() {
     assert!(failed.outcome.is_err());
 }
 
+/// The prompt gets a row that ended with a provider error, then a letter and a good answer: the ask ends with the
+/// error, not with the answer of the letter.
+#[test]
+fn an_errored_row_ends_the_ask_before_the_later_good_answer() {
+    let mut errored = message("errored", "assistant", "", 2.0, None);
+    errored.completed = Some(3.0);
+    errored.error = Some(json!({"status":503,"message":"provider unavailable"}));
+    let page = OpenCodeSessionMessages {
+        session_id: "ses_fixture".into(), previous: None, next: None,
+        messages: vec![
+            message("prompt", "user", "Work", 1.0, None),
+            errored,
+            message("letter", "user", "Mail", 3.0, None),
+            message("good", "assistant", "PONG", 4.0, Some("stop")),
+        ],
+    };
+    let observation = opencode_observation(Ok(page), Some("prompt"), None, false);
+    assert!(observation.terminal_turn);
+    let error = observation.outcome.unwrap().unwrap_err();
+    assert!(error.contains("503"), "{error}");
+    assert!(!error.contains("PONG"), "{error}");
+}
+
 #[test]
 fn callback_turn_uses_the_enrolled_user_message_id() {
     let mut messages = vec![

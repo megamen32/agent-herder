@@ -1,5 +1,12 @@
 use serde_json::Value;
 
+/// A serialized OpenCode row ends its turn when it stopped, or when it completed with a provider error.
+fn finished_row(row: &Value) -> bool {
+    row["role"] == "assistant"
+        && ((row["phase"] == "stop" && row["partial"] != true)
+            || (!row["completed"].is_null() && !row["terminal_failure"].is_null()))
+}
+
 pub(super) fn normalize(status: &mut Value, messages: &mut Value, turn: Option<&str>) -> bool {
     let Some(turn) = turn else { return false };
     if messages["page"]["ended_message_ids"].is_array() || status["cacheMiss"] == "no_mounted_tab" {
@@ -29,7 +36,7 @@ pub(super) fn normalize(status: &mut Value, messages: &mut Value, turn: Option<&
         items.drain(..index);
     }
     let len = super::opencode_turn_len(items.iter().skip(1).map(|row| (
-        row["role"] == "user", row["role"] == "assistant" && row["phase"] == "stop",
+        row["role"] == "user", finished_row(row),
     )));
     items.truncate(1 + len);
     if status["status"] == "idle" && items.iter().rev().find(|r| r["role"] == "assistant")
@@ -119,7 +126,7 @@ mod tests {
     #[test]
     fn unknown_turn_cannot_use_a_stale_answer() {
         let mut status = json!({"status":"idle", "complete":true});
-        let mut messages = json!({"page":{"messages":[{"role":"assistant","created":120},{"role":"user","id":"other","created":100}]}});
+        let mut messages = json!({"page":{"messages":[{"role":"assistant","created":120,"completed":123,"partial":false},{"role":"user","id":"other","created":100}]}});
         normalize(&mut status, &mut messages, Some("prompt"));
         assert_eq!(messages["page"]["messages"], json!([]));
         assert!(status.get("event").is_none());
@@ -167,5 +174,23 @@ mod tests {
             super::super::remote_answer(&status, &messages, None, Some("prompt")),
             Ok(None)
         );
+    }
+
+    /// The prompt gets a row that ended with a provider error, then a letter and a good answer: the ask ends with the
+    /// error, not with the answer of the letter.
+    #[test]
+    fn an_errored_row_ends_the_ask_before_the_later_good_answer() {
+        let status = json!({"status":"idle","complete":true,"finishedAt":"170"});
+        let messages = json!({"page":{"messages":[
+            {"role":"user","id":"prompt","created":100},
+            {"role":"assistant","id":"errored","created":120,"completed":130,
+             "terminal_failure":{"cause":"other","httpStatus":503}},
+            {"role":"user","id":"letter","created":140},
+            {"role":"assistant","id":"good","phase":"stop","created":160,"completed":170,"text":"PONG"}
+        ]}});
+        let error = super::super::remote_answer(&status, &messages, None, Some("prompt"))
+            .unwrap_err();
+        assert!(error.contains("503"), "{error}");
+        assert!(!error.contains("PONG"), "{error}");
     }
 }

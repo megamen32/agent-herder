@@ -135,6 +135,10 @@ fn remote_answer_bound(
     }) else {
         return Ok(None);
     };
+    // A turn that ended with a provider error answers the ask with that error: a later answer belongs to another turn.
+    if !message["terminal_failure"].is_null() {
+        return Err(format!("OpenCode turn reported an error: {}", message["terminal_failure"]));
+    }
     // The end of the stream says the turn ended, not that the text read from a page that may lag is the whole answer: a
     // reply of a chat with no tab, or of a status that carries the time of its stream's end, must say itself that it ended.
     let text = message["text"].as_str().unwrap_or_default().trim();
@@ -186,12 +190,12 @@ pub fn opencode_prompt_id(turn: &str) -> String {
     receipt_message_id(turn).unwrap_or_else(|| turn.to_owned())
 }
 
-/// Count chronological rows after the prompt. Mail joins the work until a stop.
+/// Count chronological rows after the prompt. Mail joins the work until the turn finishes.
 pub fn opencode_turn_len(rows: impl Iterator<Item = (bool, bool)>) -> usize {
     let mut finished = false;
-    rows.take_while(|&(user, stop)| {
+    rows.take_while(|&(user, row_finished)| {
         let belongs = !user || !finished;
-        finished |= stop;
+        finished |= row_finished;
         belongs
     }).count()
 }
