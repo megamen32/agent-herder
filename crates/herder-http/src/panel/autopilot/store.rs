@@ -36,10 +36,6 @@ pub(super) fn sessions_path() -> PathBuf {
     state_dir().join("sessions.json")
 }
 
-pub(super) fn choices_path() -> PathBuf {
-    state_dir().join("choices.json")
-}
-
 /// `Ok(None)` when the file does not exist; an unreadable or malformed file is an error.
 fn read(path: &Path) -> Result<Option<Value>, String> {
     match fs::read(path) {
