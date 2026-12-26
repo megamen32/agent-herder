@@ -179,6 +179,28 @@ pub fn composer_plan(state: &Value) -> ComposerPlan {
     }
 }
 
+/// What to do next about a saved draft that goes back into the composer.
+#[derive(Debug, PartialEq, Eq)]
+pub enum DraftStep {
+    Type,
+    /// Typed already, and the page has had no time to show it.
+    Look,
+    Done(bool),
+}
+
+/// `typed`: how often the draft was typed, `looks`: how often the composer was seen empty since. Typing can succeed and be lost
+/// (the page had no focus at that moment), so only a composer that holds text ends it well. Text nobody typed here is a person's.
+pub fn draft_step(plan: &ComposerPlan, typed: u8, looks: u8) -> DraftStep {
+    match plan {
+        ComposerPlan::SaveDraft(_) => DraftStep::Done(typed > 0),
+        ComposerPlan::Unavailable => DraftStep::Done(false),
+        ComposerPlan::Ready if typed == 0 => DraftStep::Type,
+        ComposerPlan::Ready if looks < 2 => DraftStep::Look,
+        ComposerPlan::Ready if typed < 3 => DraftStep::Type,
+        ComposerPlan::Ready => DraftStep::Done(false),
+    }
+}
+
 /// The room answer has more messages than the page of it that was read.
 pub fn more_before(page: &Value) -> bool {
     !page["prev_cursor"].is_null() || !page["next_cursor"].is_null()
@@ -414,6 +436,23 @@ mod tests {
             (json!({}), Unavailable),
         ] {
             assert_eq!(composer_plan(&state), expected, "{state}");
+        }
+    }
+
+    #[test]
+    fn table_a_draft_is_typed_again_only_while_the_composer_stays_empty() {
+        let text = || ComposerPlan::SaveDraft("words".into());
+        for (plan, typed, looks, expected) in [
+            (ComposerPlan::Ready, 0, 0, DraftStep::Type),
+            (ComposerPlan::Ready, 1, 0, DraftStep::Look),
+            (ComposerPlan::Ready, 1, 2, DraftStep::Type),
+            (ComposerPlan::Ready, 3, 1, DraftStep::Look),
+            (ComposerPlan::Ready, 3, 2, DraftStep::Done(false)),
+            (text(), 1, 0, DraftStep::Done(true)),
+            (text(), 0, 0, DraftStep::Done(false)), // a person began to write meanwhile
+            (ComposerPlan::Unavailable, 1, 0, DraftStep::Done(false)),
+        ] {
+            assert_eq!(draft_step(&plan, typed, looks), expected, "{plan:?} {typed} {looks}");
         }
     }
 
