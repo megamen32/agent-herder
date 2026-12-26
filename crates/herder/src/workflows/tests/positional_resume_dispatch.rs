@@ -38,6 +38,7 @@ async fn latest_changed_positional_ask_does_not_inherit_unfinished_dispatch() {
         job.state = JobState::Failed;
         job.metadata = Some(json!({
             "workflow_name": "positional-resume", "source": compiled,
+            "stable_ask_keys": true, "encoded_step_names": true,
             "journal": journal, "dispatch": dispatch, "events": [],
         }));
         job.result = Some(json!({
@@ -45,13 +46,18 @@ async fn latest_changed_positional_ask_does_not_inherit_unfinished_dispatch() {
         }));
     }).unwrap().unwrap();
 
-    // No evidence settles the old call. The edit must not reopen that slot
-    // under the new prompt. Reconciliation, not a new send, is required.
-    assert_eq!(
-        application.resume_run(&job.id, catalog::WorkflowResumeSource::Latest, &[]).await,
-        Err("workflow_resume_requires_reconciliation"),
-    );
-    assert_eq!(application.jobs.get(&job.id).unwrap().unwrap(), before);
+    // Acceptance does not execute a second preview. The normal controlled
+    // replay sees the changed descriptor and must stop before consumption.
+    let accepted = application.resume_run(
+        &job.id, catalog::WorkflowResumeSource::Latest, &[],
+    ).await.unwrap();
+    assert_eq!(accepted.state, JobState::Waiting);
+    let stopped = terminal(&application, &job.id).await;
+    assert_eq!(stopped.state, JobState::Failed);
+    assert_eq!(stopped.error.as_deref(), Some("workflow_resume_requires_reconciliation"));
+    let saved = stopped.result.as_ref().unwrap();
+    assert_eq!(saved["dispatch"][&key]["session_ref"], before.result.as_ref().unwrap()["dispatch"][&key]["session_ref"]);
+    assert_eq!(saved["journal"], json!(Journal::new()));
 }
 
 #[tokio::test]
@@ -88,6 +94,7 @@ async fn latest_unchanged_positional_ask_preserves_unfinished_dispatch() {
         job.state = JobState::Failed;
         job.metadata = Some(json!({
             "workflow_name": "positional-resume", "source": compiled,
+            "stable_ask_keys": true, "encoded_step_names": true,
             "journal": journal, "dispatch": dispatch, "events": [],
         }));
         job.result = Some(json!({
@@ -102,5 +109,6 @@ async fn latest_unchanged_positional_ask_preserves_unfinished_dispatch() {
     ).await.unwrap();
     let result = accepted.result.as_ref().unwrap();
     assert_eq!(result["source"], latest_compiled);
-    assert_eq!(result["dispatch"], dispatch);
+    assert_eq!(result["dispatch"][&key]["session_ref"], dispatch[&key]["session_ref"]);
+    assert!(!resume_dispatch_guard::positional_call_requires_reconciliation(result, &latest));
 }

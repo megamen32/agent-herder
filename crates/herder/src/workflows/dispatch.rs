@@ -152,6 +152,16 @@ impl WorkflowApplication {
                     return;
                 }
                 StepResult::Suspended(pending) => {
+                    if stored.as_ref().and_then(|job| job.result.as_ref()).is_some_and(|saved| {
+                        resume_dispatch_guard::positional_call_requires_reconciliation(saved, &pending)
+                    }) {
+                        let (_, metadata) = self.snapshot(
+                            &id, &source, &journal, &events, &args, None, completion_cursor,
+                        );
+                        self.record(&id, JobState::Failed,
+                            Some("workflow_resume_requires_reconciliation".into()), None, metadata);
+                        return;
+                    }
                     if let Some(kind) = pending
                         .iter()
                         .filter(|call| call.kind == "wait")

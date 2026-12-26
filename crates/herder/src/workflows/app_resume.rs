@@ -110,11 +110,9 @@ impl WorkflowApplication {
             .filter(|key| !kept.contains_key(*key))
             .cloned()
             .collect();
-        if resume_dispatch_guard::changed_source_requires_positional_reconciliation(
-            source_changed, snapshot, &dropped,
-        ) {
-            return Err("workflow_resume_requires_reconciliation");
-        }
+        let positional_marks = resume_dispatch_guard::positional_resume_marks(
+            source_changed, snapshot, job.result.as_ref(), &dropped,
+        );
         if resume_dispatch_guard::dispatch_requires_reconciliation(
             snapshot, job.result.as_ref(), |key, receipt| {
                 kept.get(key).is_some_and(|value| value.is_ok() && value.native_receipt().is_none()
@@ -196,7 +194,9 @@ impl WorkflowApplication {
                 if let Some(dispatch) = next["dispatch"].as_object_mut() {
                     dispatch.retain(|key, _| !dropped.contains(key));
                 }
+                resume_dispatch_guard::apply_positional_resume_marks(&mut next, &positional_marks);
                 let metadata = job.metadata.get_or_insert_with(|| json!({}));
+                resume_dispatch_guard::apply_positional_resume_marks(metadata, &positional_marks);
                 if let Some(resolution) = resolution {
                     metadata["journal"] = json!(kept);
                     metadata["external_reconciled"] = json!(true);
