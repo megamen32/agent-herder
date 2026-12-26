@@ -131,6 +131,64 @@ try {
     assert.deepEqual(compactRequests,[],'no request to retired settings endpoint');
     console.log('recovery settings fixture: no retired auto-compact controls or HTTP calls');
   } finally {await recoveryPage.close();}
+  // Global settings hook: exact synthetic load, held first save, failed draft retained, explicit retry only.
+  const automationPage=await browser.newPage({viewport:{width:1363,height:820}});
+  let releasePolicy;
+  try {
+    const policy={schemaVersion:1,enabled:true,harnesses:['codex'],scope:{mode:'all_ingress'},maxContinuationsPerSession:3,timeout:{mode:'hold',delayMs:60000},card:{includeUserMessage:true,includeAssistantMessage:true,includeReason:true}};
+    const policyState={policy,source:'persisted',revision:'7',coverage:'fixture'};
+    const runtime={version:1,enabled:true,source:'persisted',inventoryWindowHours:24,evidenceMessageCount:20,judgeModel:'fixture',autopilotJudgeModel:'fixture'};
+    const policyWrites=[],runtimeWrites=[];
+    let policyStarted,runtimeStarted;
+    const started=new Promise(resolve=>{policyStarted=resolve;});
+    const runtimeAdmitted=new Promise(resolve=>{runtimeStarted=resolve;});
+    const held=new Promise(resolve=>{releasePolicy=resolve;});
+    await automationPage.route('**/*',async route=>{
+      const url=new URL(route.request().url()),method=route.request().method();
+      if(url.origin!==origin)return route.abort();
+      if(url.pathname==='/')return route.fulfill({contentType:'text/html',body:await fs.readFile(path.join(root,'index.html'))});
+      if(url.pathname.startsWith('/assets/'))return route.fulfill({path:path.join(root,url.pathname)});
+      if(url.pathname==='/api/autopilot/policy'){
+        if(method==='GET')return route.fulfill({json:policyState});
+        if(method==='PUT'){
+          const body=route.request().postDataJSON();policyWrites.push(body);
+          if(policyWrites.length===1){policyStarted();await held;return route.fulfill({status:409,json:{error:'409 fixture conflict'}});}
+          return route.fulfill({json:{...policyState,revision:'8',policy:body.policy}});
+        }
+      }
+      if(url.pathname==='/api/session-autostart'){
+        if(method==='GET')return route.fulfill({json:runtime});
+        if(method==='PUT'){const body=route.request().postDataJSON();runtimeWrites.push(body);runtimeStarted();return route.fulfill({json:{...runtime,...body}});}
+      }
+      if(method==='GET'&&url.pathname.startsWith('/api/session-autostart/harnesses/'))return route.fulfill({json:{harness:url.pathname.split('/').at(-1),enabled:true,source:'global'}});
+      if(method!=='GET')return route.abort();
+      return route.fulfill({json:{sessions:[],total:0,applied:{},hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
+    });
+    await automationPage.goto(origin+'/?page=autopilot');
+    const toggle=automationPage.getByRole('switch',{name:'Общий автопилот',exact:true});
+    await toggle.waitFor();
+    assert.equal(await toggle.getAttribute('aria-checked'),'true','loaded policy fills the visible draft');
+    await toggle.click();
+    assert.equal(await toggle.getAttribute('aria-checked'),'false','edit changes draft only');
+    assert.deepEqual(policyWrites,[]);assert.deepEqual(runtimeWrites,[]);
+    const save=automationPage.getByRole('button',{name:'Сохранить настройки автопилота',exact:true});
+    const firstPolicy=automationPage.waitForRequest(req=>req.method()==='PUT'&&new URL(req.url()).pathname==='/api/autopilot/policy',{timeout:10000});
+    const firstRuntime=automationPage.waitForRequest(req=>req.method()==='PUT'&&new URL(req.url()).pathname==='/api/session-autostart',{timeout:10000});
+    await Promise.all([save.evaluate(button=>{button.click();button.click();}),firstPolicy,firstRuntime,started,runtimeAdmitted]);
+    await automationPage.getByRole('button',{name:'Сохраняю…',exact:true}).waitFor();
+    assert.equal(policyWrites.length,1,'two same-tick clicks admit one held policy write');
+    assert.equal(runtimeWrites.length,1,'same click pair admits one runtime write');
+    assert.deepEqual(policyWrites[0],{expectedRevision:'7',policy:{...policy,enabled:false}});
+    releasePolicy();
+    await automationPage.getByText('Настройки изменились в другом окне. Обновите страницу и повторите.',{exact:true}).waitFor();
+    assert.equal(await toggle.getAttribute('aria-checked'),'false','failed save retains edited draft');
+    assert.equal(policyWrites.length,1,'failed save is not retried automatically');
+    await save.click();
+    await automationPage.getByText('Настройки сохранены',{exact:true}).waitFor();
+    assert.deepEqual(policyWrites,[{expectedRevision:'7',policy:{...policy,enabled:false}},{expectedRevision:'7',policy:{...policy,enabled:false}}]);
+    assert.equal(runtimeWrites.length,2,'only explicit second save sends the paired runtime write');
+    console.log('automation hook fixture: loaded draft; one write for same-tick clicks; refused draft retained; explicit retry only');
+  } finally {releasePolicy?.();await automationPage.close();}
   for (const width of [1440, 1180, 1024, 901, 900, 390, 314]) {
     const page = await browser.newPage({viewport:{width,height:820}});
     try {

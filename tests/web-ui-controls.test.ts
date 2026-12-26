@@ -93,7 +93,7 @@ describe("mobile chat and session controls", () => {
     expect(main).toContain('/api/autopilot/sessions/');
     expect(inspectorSource).toContain('aria-label="Автопилот для текущей сессии"');
     expect(main).toContain('/api/session-autostart/sessions/');
-    expect(main).toContain('loadAutocontinueHarnesses(api)');
+    expect(automationSettings).toContain('loadAutocontinueHarnesses(api)');
     expect(inspectorSource).toContain('aria-label="Автопродолжение для текущей сессии"');
     expect(automationSettings).toContain('Где разрешено восстановление');
     expect(automationSettings).toContain('Если автопилот выключен, восстановление после сбоя всё равно работает');
@@ -109,7 +109,7 @@ describe("mobile chat and session controls", () => {
     expect(automationSettings).toContain('только после заданного времени без прогресса');
     expect(automationSettings).toContain('Модель автопилота');
     expect(main).toContain('/api/models?harness=');
-    expect(main).toContain('/api/autopilot/policy');
+    expect(automationSettings).toContain('/api/autopilot/policy');
     expect(main).toContain('new EventSource(`/api/events/stream?after=${cursor}`)');
     expect(main).toContain('agent-herder.event-cursor');
     expect(main).toContain('30_000');
@@ -333,9 +333,9 @@ describe("mobile chat and session controls", () => {
   });
 
   it("keeps autocontinue and autopilot mutations on separate endpoints and state", () => {
-    const autopilotHandler = main.slice(main.indexOf("const saveAutopilotPolicy = async () => {"), main.indexOf("const toggleContinuationHarness = async"));
-    const autocontinueHandler = main.slice(main.indexOf("const toggleContinuationHarness = async"), main.indexOf("const loadRuntimeModels = React.useCallback"));
-    const globalAutocontinueHandler = main.slice(main.indexOf("const toggleGlobalContinuation = async"), main.indexOf("const saveRuntimeSettings = async"));
+    const autopilotHandler = automationSettings.slice(automationSettings.indexOf("const saveAutopilotPolicy = async ("), automationSettings.indexOf("const toggleContinuationHarness = async"));
+    const autocontinueHandler = automationSettings.slice(automationSettings.indexOf("const toggleContinuationHarness = async"), automationSettings.indexOf("const loadRuntimeModels = React.useCallback"));
+    const globalAutocontinueHandler = automationSettings.slice(automationSettings.indexOf("const toggleGlobalContinuation = async"), automationSettings.indexOf("const saveRuntimeSettings = async"));
 
     expect(autopilotHandler).toContain("/api/autopilot/policy");
     expect(autopilotHandler).not.toContain("/api/session-autostart/harnesses/");
@@ -351,12 +351,12 @@ describe("mobile chat and session controls", () => {
     expect(autocontinue).toContain("Сразу закреплять активные сессии");
     expect(autocontinue).toContain("pinActiveSessions");
     expect(autocontinue).toContain("BezHarness не снимает закрепление после завершения");
-    expect(main.slice(main.indexOf("const saveRuntimeSettings = async"))).toContain("pinActiveSessions: runtimeSettingsDraft.pinActiveSessions ?? true");
+    expect(automationSettings.slice(automationSettings.indexOf("const saveRuntimeSettings = async"))).toContain("pinActiveSessions: runtimeSettingsDraft.pinActiveSessions ?? true");
   });
 
   it("limits autocontinue to same-session crash recovery and preserves hidden legacy values", () => {
     const autocontinue = automationSettings.slice(automationSettings.indexOf('if (section === "autocontinue")'), automationSettings.indexOf("if (!draft)"));
-    const runtimeSave = main.slice(main.indexOf("const saveRuntimeSettings = async"), main.indexOf("const loadCreateModels"));
+    const runtimeSave = automationSettings.slice(automationSettings.indexOf("const saveRuntimeSettings = async"), automationSettings.indexOf("const editAutopilotPolicy"));
 
     expect(autocontinue).toContain("recoverOnFailure: event.target.checked");
     expect(autocontinue).toContain("recoverOnDisconnect: event.target.checked");
@@ -372,9 +372,9 @@ describe("mobile chat and session controls", () => {
   });
 
   it("loads autocontinue independently when the autopilot policy endpoint fails", () => {
-    expect(main).toContain("Promise.allSettled");
-    expect(main).toContain("setContinuationHarnessError(continuationResult.reason");
-    expect(main).toContain("setRuntimeSettingsError(runtimeResult.reason");
+    expect(automationSettings).toContain("Promise.allSettled");
+    expect(automationSettings).toContain("setContinuationHarnessError(continuationResult.reason");
+    expect(automationSettings).toContain("setRuntimeSettingsError(runtimeResult.reason");
     expect(automationSettings.indexOf('if (section === "autocontinue")')).toBeLessThan(automationSettings.indexOf("if (!draft)"));
   });
 
