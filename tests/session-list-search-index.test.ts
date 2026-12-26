@@ -8,7 +8,7 @@ import { ragIndexNoticeRu } from "../src/web-ui/rag-search-view.js";
  * не выглядит обратным действием.
  */
 
-const main = readFileSync(new URL("../src/web-ui/main.tsx", import.meta.url), "utf8");
+const sidebar = readFileSync(new URL("../src/web-ui/session-sidebar.tsx", import.meta.url), "utf8");
 const rag = readFileSync(new URL("../src/web-ui/rag-search-view.tsx", import.meta.url), "utf8");
 
 describe("статус индекса поиска", () => {
@@ -48,22 +48,22 @@ describe("статус индекса поиска", () => {
 
 describe("панель списка сессий", () => {
   it("показывает число строк и полный размер серверной выборки", () => {
-    expect(main).toContain("показано ${Math.min(entries.length,windowSize)} из ${total}");
+    expect(sidebar).toContain("показано ${Math.min(entries.length,windowSize)} из ${total}");
   });
 
   it("ждёт серверной выборки перед пустым состоянием", () => {
-    expect(main).toContain('pending || total!==0 ? "Загрузка…" : "Нет сессий"');
+    expect(sidebar).toContain('pending || total!==0 ? "Загрузка…" : "Нет сессий"');
   });
 
   it("подписывает переключатель прямо и объясняет значение по умолчанию", () => {
-    expect(main).toContain("SESSION_LIST_SHOW_COMPLETED_LABEL");
-    expect(main).toContain("SESSION_LIST_SHOW_COMPLETED_HINT");
-    expect(main).toContain("SESSION_LIST_SHOW_COMPLETED_ARIA");
-    expect(main).not.toContain('aria-label="Показывать все сессии"');
+    expect(sidebar).toContain("SESSION_LIST_SHOW_COMPLETED_LABEL");
+    expect(sidebar).toContain("SESSION_LIST_SHOW_COMPLETED_HINT");
+    expect(sidebar).toContain("SESSION_LIST_SHOW_COMPLETED_ARIA");
+    expect(sidebar).not.toContain('aria-label="Показывать все сессии"');
   });
 
   it("говорит владельцу, по чему идёт поиск", () => {
-    expect(main).toContain("Поиск по всем сессиям выбранной области");
+    expect(sidebar).toContain("Поиск по всем сессиям выбранной области");
   });
 });
 
