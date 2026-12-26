@@ -221,11 +221,23 @@ async fn permission_reply(panel:Panel,harness:String,id:String,request_id:String
     let Some(value)=value else{return Ok(ok(unknown()))};
     let state=value["state"].as_str().unwrap_or("unknown");
     let mut projected=json!({"target":target,"permissionId":value["permissionId"],"state":state,"ok":false});
+    // Read receipts may expose a verified count, not a list. Malformed count
+    // is unknown; an actionable ordinal must belong to that exact total.
+    if decision.is_none() {
+        if let Some(raw)=value.get("pendingCount") {
+            let Some(count)=raw.as_u64().filter(|n|*n<=u32::MAX as u64) else{return Ok(ok(unknown()))};
+            projected["pendingCount"]=json!(count);
+        }
+    }
+
     match state {
         "actionable" if decision.is_none() => {
             use herder::adapters::ahap_contract::PermissionReplyDetail;
             let Some(detail)=serde_json::from_value::<PermissionReplyDetail>(value["detail"].clone()).ok().filter(|d|d.valid()) else{return Ok(ok(unknown()))};
             let Some(hash)=value["detailHash"].as_str().filter(|h|herder::application::scoped_stop::permission_reply::valid_detail_hash(h)) else{return Ok(ok(unknown()))};
+            let Some(count)=projected["pendingCount"].as_u64() else{return Ok(ok(unknown()))};
+            let Some(position)=value["position"].as_u64().filter(|n|*n>=1&&*n<=count) else{return Ok(ok(unknown()))};
+            projected["position"]=json!(position);
             projected["detail"]=json!(detail);projected["detailHash"]=json!(hash);
         }
         "detail_changed" | "request_gone" if decision.as_ref().is_some_and(|d|value["response"]==*d)
