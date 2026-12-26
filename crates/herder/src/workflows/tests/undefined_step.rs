@@ -62,14 +62,21 @@ async fn undefined_step_journal_replays_after_workflow_registry_restart() {
     let directory = tempfile::tempdir().unwrap();
     let database = directory.path().join("owner.db");
     let source = r#"async function main() {
+        const legacy = await step("legacy", async () => { throw new Error("legacy result must replay"); });
         const value = await step("empty", async () => {});
         await sleep(60000);
-        return value === undefined ? "undefined" : "not-undefined";
+        return legacy === null && value === undefined ? "ok" : "not-ok";
     }"#;
     let application = WorkflowApplication::open(&database).unwrap();
     let job = application
-        .start_run("undefined-restart".into(), source.into(), Value::Null)
+        .jobs
+        .start("workflow", "undefined-restart", None)
         .unwrap();
+    let legacy: JournalValue = serde_json::from_value(json!({"ok": true, "value": null})).unwrap();
+    let initial = Journal::from([("step:legacy#1@-".into(), legacy)]);
+    application
+        .advance(job.id.clone(), source.into(), initial)
+        .await;
     for _ in 0..100 {
         if application.jobs.get(&job.id).unwrap().unwrap().state == JobState::Waiting {
             break;
@@ -83,6 +90,11 @@ async fn undefined_step_journal_replays_after_workflow_registry_restart() {
         .as_object()
         .unwrap()
         .keys()
+        .any(|key| key.starts_with("step:legacy#1@")));
+    assert!(saved_journal
+        .as_object()
+        .unwrap()
+        .keys()
         .any(|key| key.starts_with("step:empty#1@")));
     drop(application);
 
@@ -90,6 +102,19 @@ async fn undefined_step_journal_replays_after_workflow_registry_restart() {
     let recovered = reopened.jobs.get(&job.id).unwrap().unwrap();
     let journal: Journal =
         serde_json::from_value(recovered.result.unwrap()["journal"].clone()).unwrap();
+    let legacy_step = journal
+        .iter()
+        .find(|(key, _)| key.starts_with("step:legacy#1@"))
+        .unwrap();
+    assert_eq!(
+        legacy_step.1,
+        &JournalValue::Ok {
+            ok: true,
+            value: Value::Null,
+            rev: 0,
+            issued_rev: 0
+        }
+    );
     let saved_step = journal
         .iter()
         .find(|(key, _)| key.starts_with("step:empty#1@"))
