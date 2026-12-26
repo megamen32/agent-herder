@@ -146,6 +146,7 @@ impl WorkflowApplication {
             "definition_revision": definition_revision,
             "definition_lifetime": lifetime,
             "stable_ask_keys": true,
+            "encoded_step_names": true,
             "requested_cpu_limit_ms": cpu_limit,
             "cpu_limit_ms": cpu_limit,
             "cpu_ms": 0

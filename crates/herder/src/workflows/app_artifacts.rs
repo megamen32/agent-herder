@@ -201,7 +201,7 @@ impl WorkflowApplication {
             .unwrap_or("workflow");
         let step = key.strip_prefix("step:").and_then(|key| {
             key.split_once('@')
-                .map(|(path, _)| path.replace('#', " · #"))
+                .map(|(path, _)| workflows_core::resume::decode_step_name(&path.replace('#', " · #")))
         });
         let phase = step.as_deref().or_else(|| {
             job.as_ref()

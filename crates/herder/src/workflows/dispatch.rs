@@ -11,10 +11,7 @@ impl WorkflowApplication {
     ) {
         let stored = self.jobs.get(&id).ok().flatten();
         // Existing runs need the scheme that generated their journal keys.
-        let stable_ask_keys = stored
-            .as_ref()
-            .and_then(|job| job.metadata.as_ref())
-            .is_some_and(|metadata| metadata["stable_ask_keys"] == true);
+        let key_scheme = key_scheme(stored.as_ref().and_then(|job| job.metadata.as_ref()));
         let stable_exec_order = stored
             .as_ref()
             .and_then(|job| job.metadata.as_ref())
@@ -92,7 +89,7 @@ impl WorkflowApplication {
                     &step_source,
                     &step_journal,
                     &step_args,
-                    stable_ask_keys,
+                    key_scheme,
                     abort,
                     Some((used, step_limit)),
                     Some(native_loader),
