@@ -71,6 +71,14 @@ class Needed(unittest.TestCase):
         self.assertEqual(workflow.count("node tests/native/web_ui_outbox_poll.mjs | tee"),1)
         self.assertEqual(workflow.count("npm run build:core"),1)
 
+    def test_session_pagination_uses_same_static_browser_lane(self):
+        for f in ("tests/native/web_ui_session_pagination.mjs", "src/web-ui/session-sidebar.tsx", "src/web-ui/main.tsx"):
+            self.assertTrue(m.permission_needed([f], []), f)
+        self.assertFalse(m.needed(["src/web-ui/session-sidebar.tsx"], []))
+        workflow=(ROOT / ".github/workflows/fleet-session-browser.yml").read_text()
+        self.assertEqual(workflow.count("node tests/native/web_ui_session_pagination.mjs | tee"),1)
+        self.assertEqual(workflow.count("npm run build:core"),1)
+
     def test_permission_browser_does_not_trigger_unrelated_heavy_changes(self):
         for f in ("docs/overview.md", "src/web-ui/unrelated.tsx",
                   "tests/native/other_fixture.py", "crates/herder/src/other.rs",
