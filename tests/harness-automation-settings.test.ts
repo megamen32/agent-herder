@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { HarnessAutomationSettings, withAutopilotHarness } from "../src/web-ui/harness-automation-settings.js";
+import * as automation from "../src/web-ui/harness-automation-settings.js";
+import type { WebAutopilotPolicyState } from "../src/web-ui/harness-automation-settings.js";
 import {AUTOCONTINUE_HARNESS_IDS,loadAutocontinueHarnesses} from '../src/web-ui/autocontinue-harnesses.js';
 
 describe("separate mechanism pages with independent harness settings", () => {
@@ -52,5 +54,47 @@ describe("separate mechanism pages with independent harness settings", () => {
     expect(withAutopilotHarness(policy, "opencode", true)).toEqual({ ...policy, harnesses: ["zcode", "hermes", "opencode"] });
     expect(withAutopilotHarness(policy, "hermes", false)).toEqual({ ...policy, harnesses: ["zcode"] });
     expect(policy.harnesses).toEqual(["zcode", "hermes"]);
+  });
+});
+
+
+describe("automation settings hook ownership", () => {
+  const loaded: WebAutopilotPolicyState = { source: "persisted", revision: "7", coverage: "fixture", policy: {
+    schemaVersion: 1, enabled: true, harnesses: ["codex"], scope: {mode: "all_ingress"},
+    maxContinuationsPerSession: 3, timeout: {mode: "hold", delayMs: 60000},
+    card: {includeUserMessage: true, includeAssistantMessage: true, includeReason: true},
+  }};
+  it("exports the hook and loads the authoritative policy into its draft", () => {
+    expect(typeof automation.useAutomationSettings).toBe("function");
+    const state = automation.automationPolicyTransition(automation.initialAutomationPolicy(), {type: "loaded", value: loaded});
+    expect(state.policy).toEqual(loaded);
+    expect(state.draft).toEqual(loaded.policy);
+    expect(state.error).toBeUndefined();
+  });
+  it("keeps the edited draft and the original revision when a save fails", () => {
+    const initial = automation.automationPolicyTransition(automation.initialAutomationPolicy(), {type: "loaded", value: loaded});
+    const draft = {...loaded.policy, enabled: false};
+    const edited = automation.automationPolicyTransition(initial, {type: "edited", draft});
+    const busy = automation.automationPolicyTransition(edited, {type: "begin"});
+    const failed = automation.automationPolicyTransition(busy, {type: "failed", error: "fixture refusal"});
+    const finished = automation.automationPolicyTransition(failed, {type: "finish"});
+    expect(busy.saving).toBe(true);
+    expect(finished.policy).toEqual(loaded);
+    expect(finished.draft).toEqual(draft);
+    expect(finished.error).toBe("fixture refusal");
+    expect(finished.saved).toBe(false);
+    expect(finished.saving).toBe(false);
+  });
+  it("admits only one save while the first same-render action is in flight", async () => {
+    const gate = {current: false};
+    let writes = 0;
+    let release!: () => void;
+    const deferred = new Promise<void>(resolve => { release = resolve; });
+    const first = automation.runAutomationWrite(gate, async () => { writes++; await deferred; });
+    await automation.runAutomationWrite(gate, async () => { writes++; });
+    expect(writes).toBe(1);
+    release(); await first;
+    await automation.runAutomationWrite(gate, async () => { writes++; });
+    expect(writes).toBe(2);
   });
 });
