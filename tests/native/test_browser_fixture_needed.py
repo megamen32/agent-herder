@@ -41,6 +41,17 @@ class Needed(unittest.TestCase):
                          "permission-only UI changes must not start heavy native build")
         self.assertTrue(m.permission_needed(["docs/x.md"], ["full-ci"]))
 
+    def test_inspector_rename_fixture_uses_same_static_browser_lane(self):
+        for f in ("src/web-ui/session-metadata.tsx", "tests/native/web_ui_session_inspector.mjs",
+                  "tests/l69-ui-label-hint.test.ts", "crates/herder-http/src/panel/actions/session_rename.rs",
+                  "crates/herder-http/tests/fixtures/session_rename_cases.rs",
+                  "crates/herder/src/application/scoped_stop/session_rename.rs"):
+            self.assertTrue(m.permission_needed([f], []), f)
+        self.assertFalse(m.needed(["src/web-ui/session-metadata.tsx"], []))
+        workflow=(ROOT / ".github/workflows/fleet-session-browser.yml").read_text()
+        self.assertIn("node tests/native/web_ui_session_inspector.mjs | tee", workflow)
+        self.assertEqual(workflow.count("npm run build:core"),1)
+
     def test_permission_browser_does_not_trigger_unrelated_heavy_changes(self):
         for f in ("docs/overview.md", "src/web-ui/unrelated.tsx",
                   "tests/native/other_fixture.py", "crates/herder/src/other.rs",
