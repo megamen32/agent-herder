@@ -201,7 +201,7 @@ impl Sessions {
         let submitted = writer.submit(Some(&place), text, files, recovery, input).await;
         // The tab keeps its lease while the turn runs: the events of the page script need it (see `page::hold`). Also
         // when the outcome is unknown (the click happened, nothing confirmed it): that is where the events are needed most.
-        if matches!(submitted, Ok(_) | Err(Unknown)) && config.provider.reports_turn_end() {
+        if matches!(submitted, Ok(_) | Err(Unknown)) && config.provider.reports_turn_end(remote) {
             writer.connection().hold_for_turn(remote, sent_ms);
         }
         let (confirmed, message) = submitted?;
