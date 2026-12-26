@@ -23,7 +23,7 @@ try{
       const nativeRows=long?allRows.slice(-12):codex?[{...messages[0],turn_id:'failed-turn'}]:messages;
       const newer={id:'n',role:'user',text:'Fixture newer',timestamp:new Date(observedAtMs+1).toISOString(),parts:[],...(codex?{turn_id:'new-turn'}:{})};
       let rows=!long&&mode.endsWith('newer')?[...nativeRows,newer]:nativeRows;
-      const writes=[];
+      const writes=[], oldWaitReads=[], settingReads=[];
       let held=mode==='hold-unknown'?undefined:false, detailReads=0, transcriptReads=0;
       await page.addInitScript(()=>{
         window.EventSource=class {
@@ -40,6 +40,9 @@ try{
         if(url.pathname==='/api/fleet/hosts')return route.fulfill({json:{hosts:[],complete:true,defaultHostId:hostId,scopeKey:'fixture'}});
         if(url.pathname==='/api/fleet/inventory')return route.fulfill({json:{hosts:[],pages:[],scopeKey:'fixture'}});
         if(url.pathname==='/api/adapters')return route.fulfill({json:{adapters:[{id:fixtureHarness,active:true,capabilities:{}}]}});
+        if(url.pathname==='/api/quota-recovery/waits'){oldWaitReads.push(url.pathname);return route.fulfill({json:{available:false,reason:'not_ported',wait:null,waits:[]}});}
+        if(url.pathname.startsWith('/api/session-autostart/sessions/')){settingReads.push(url.pathname);return route.fulfill({json:{enabled:true,source:'session',waitForQuota:true,waitForQuotaSource:'session',fallbackForQuota:false}});}
+        if(url.pathname.endsWith('/inspect'))return route.fulfill({status:503,json:{available:false}});
         if(url.pathname.endsWith('/details')){detailReads++;return route.fulfill({json:{session:{...fixtureSession,meta:{humanStopHeld:held}},messages:rows}});}
         if(url.pathname.endsWith('/transcript')){transcriptReads++;return route.fulfill({json:{session:fixtureSession,transcript:{scope:{hostId,harness:fixtureHarness,nativeSessionId:fixtureId},events:(long?allRows.slice(0,100):rows).map(event),order:'latest',complete:!long,nativeComplete:!codex,nextCursor:long?'tail:100':null,totalEvents:long?300:rows.length,source:codex?'codex-rollout':'native-complete-export',quotaStop:proof},steerEndpoint:''}});}
         return route.fulfill({json:{sessions:[fixtureSession],total:1,applied:{},hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
@@ -58,6 +61,16 @@ try{
         if(mode!=='long-newer')assert.equal(transcriptReads,previousTranscripts,'hold-only details refresh must suppress old identical transcript');
       }
       else if(mode!=='confirmed'&&mode!=='codex-confirmed'&&mode!=='codex-error') {await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));assert.equal(await page.getByText(label,{exact:true}).count(),0);}
+      if(mode==='confirmed'){
+        const inspector=page.getByRole('button',{name:'Панель сессии'});
+        if(await inspector.getAttribute('aria-pressed')!=='true')await inspector.click();
+        await page.locator('summary').filter({hasText:'Управление и автопилот'}).click();
+        await page.getByRole('switch',{name:'Ожидание квоты для текущей сессии'}).waitFor();
+        assert.equal(await page.getByRole('switch',{name:'Ожидание квоты для текущей сессии'}).isChecked(),true);
+        assert.ok(settingReads.length>0,'existing wait setting endpoint is still read');
+        assert.equal(await page.getByText('Состояние ожидания',{exact:true}).count(),0,'dead status subpanel is absent');
+        assert.deepEqual(oldWaitReads,[],'never request the retired diagnostic');
+      }
       assert.equal(await page.getByText(/Продолжу сам, когда/).count(),0);
       assert.deepEqual(writes,[]);
       console.log('quota wait '+mode+': PASS');
