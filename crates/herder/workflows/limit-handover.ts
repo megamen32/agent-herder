@@ -57,6 +57,9 @@ function deliveryFailure(error: unknown) {
   catch { return "unknown"; }
 }
 
+// The letter wakes the coordinator too, so it only stands in for an unconfirmed channel send.
+export const needsLetter = (phase: Item["phase"]) => phase === "unknown";
+
 async function handBack(c: Config, key: string, item: Item, revision: number) {
   const message = item.message ?? `Deputy ${item.child ?? "(session unavailable)"}: ${item.report || "no answer received"}`;
   const claim = await save(key, { ...item, message, phase: "returning" }, revision);
@@ -67,7 +70,7 @@ async function handBack(c: Config, key: string, item: Item, revision: number) {
     phase = deliveryFailure(error);
     await log({ warning: String(error), phase });
   }
-  if (phase !== "retry") {
+  if (needsLetter(phase)) {
     await read("mailbox_post", { topic: c.project, me: "limit-deputy", to: [`coordinator@${c.project}`],
       text: message, nonce: key, tag: "report" });
   }
