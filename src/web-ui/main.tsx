@@ -4,7 +4,6 @@ import { latestHistoryHarnesses, shouldLoadOlder } from "../core/history/older-h
 import { detailQuery, resolveDetailHost, verifiedDetailAttributes } from './session-detail-identity.js';
 import {AUTOCONTINUE_HARNESS_IDS,loadAutocontinueHarnesses,saveAutocontinueHarness,type AutocontinueHarness,type WebSessionAutostartHarness} from "./autocontinue-harnesses.js";
 import * as React from "react";
-import { AutopilotChoiceStatus } from "./autopilot-choice-status.js";
 import { requestBrowserStop } from "./browser-stop.js";
 import type { AgentActivityStatistics } from "../session-statistics.js";
 import { createRoot } from "react-dom/client";
@@ -20,7 +19,7 @@ import { ScheduledTasksPanel } from "./scheduled-tasks.js";
 import { LaunchPolicySettings } from "./launch-policy-settings.js";
 import { FallbackModelsSettings } from "./fallback-models-controls.js";
 import { SettingsScreen } from "./settings/settings-screen.js";
-import { SessionMetadata, AppErrorBoundary, hasModelSource, detailsHostId, nextListSettings } from "./session-metadata.js"; import { NamedSessionStopStatus } from "./state-separation-rows.js";
+import { SessionMetadata, AppErrorBoundary, hasModelSource, detailsHostId, nextListSettings } from "./session-metadata.js"; import { NamedSessionStopStatus, AutopilotChoiceStatus } from "./state-separation-rows.js";
 import { ServiceTierControl, ServiceTierPanel, useServiceTierControl } from "./service-tier-control.js";
 import { AutopilotGoalPanel, UnfinishedGoalLink, parseComposerGoal, supportsComposerGoal, composerGoalDecision, prefillComposerGoal } from "./autopilot-goal-panel.js";
 import { NativePermissionStrip, decodeReadonlyPermissionMode, ReadonlyPermissionModeFacts } from "./native-permission.js";

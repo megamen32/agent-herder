@@ -1,7 +1,7 @@
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { AutopilotChoiceStatusView, decodeChoiceStatus, readChoiceStatus } from "../src/web-ui/autopilot-choice-status.js";
+import { AutopilotChoiceStatusView, decodeChoiceStatus, readChoiceStatus } from "../src/web-ui/state-separation-rows.js";
 
 const target = {hostId:"host",harness:"codex",sessionId:"session"};
 const message = "Автопилот ждёт вашего выбора. Ответьте в этом чате, и он продолжит.";
