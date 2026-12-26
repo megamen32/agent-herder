@@ -2,7 +2,7 @@ import {chatFilters} from "../chat-filters.js";
 import type {ChatPage} from "../web/chat-query.js";
 import { latestHistoryHarnesses, shouldLoadOlder } from "../core/history/older-history.js";
 import { detailQuery, resolveDetailHost, verifiedDetailAttributes } from './session-detail-identity.js';
-import {loadAutocontinueHarnesses,saveAutocontinueHarness,type AutocontinueHarness,type WebSessionAutostartHarness} from "./autocontinue-harnesses.js";
+import {type AutocontinueHarness} from "./autocontinue-harnesses.js";
 import * as React from "react";
 import { requestBrowserStop } from "./browser-stop.js";
 import type { AgentActivityStatistics } from "./quota-panel.js";
@@ -21,7 +21,7 @@ import { NativePermissionStrip, decodeReadonlyPermissionMode } from "./native-pe
 import { ComposerStack, splitKey, canEditQueuedEntry, continuationEntries, deliveryHost, draftKey, hostOutbox, useHostDraft, pinnedHost, attachmentControls, attachmentsBlocked, attachmentUnavailable, sameAttachmentOwner, uploadComposerAttachments, useAttachmentEpoch, type AttachmentControls, type DetailPin } from "./composer-queue.js";
 import {useHistoryUpdates,useHistoryScroll} from "./use-history-scroll.js";
 import { pausesDetailPolling, sessionDetailsErrorText } from "./session-error-text.js";
-import { AutomationSettingsDialog, AUTOPILOT_HARNESS_LABELS, AUTOCONTINUE_HARNESSES, type AutopilotHarness, type WebAutopilotPolicy, type WebAutopilotPolicyState, type WebSessionRuntimeSettings, type WebModelOption } from "./harness-automation-settings.js";
+import { AutomationSettingsDialog, useAutomationSettings, AUTOPILOT_HARNESS_LABELS, AUTOCONTINUE_HARNESSES, type AutopilotHarness } from "./harness-automation-settings.js";
 import "./styles.css";
 import "./codex-theme.css";
 import "./interface-polish.css";
@@ -468,17 +468,8 @@ function App() {
   const [permissionModeError, setPermissionModeError] = React.useState<string>();
   const [permissionModeAttempts, setPermissionModeAttempts] = React.useState<PermissionModeAttempt[]>([]);
   const permissionModeReadOwner = React.useRef<string | undefined>(undefined);
-  const [continuationHarnesses, setContinuationHarnesses] = React.useState<Partial<Record<AutocontinueHarness, WebSessionAutostartHarness>>>({});
-  const [continuationHarnessSaving, setContinuationHarnessSaving] = React.useState<AutocontinueHarness>();
-  const [continuationHarnessError, setContinuationHarnessError] = React.useState<string>();
-  const [continuationHarnessFailed, setContinuationHarnessFailed] = React.useState<ReadonlySet<string>>(new Set());
-  const [runtimeSettingsState, setRuntimeSettingsState] = React.useState<WebSessionRuntimeSettings>();
-  const [runtimeSettingsDraft, setRuntimeSettingsDraft] = React.useState<WebSessionRuntimeSettings>();
-  const [runtimeSettingsSaving, setRuntimeSettingsSaving] = React.useState(false);
-  const [runtimeSettingsSaved, setRuntimeSettingsSaved] = React.useState(false);
-  const [runtimeSettingsError, setRuntimeSettingsError] = React.useState<string>();
-  const [runtimeModelOptions, setRuntimeModelOptions] = React.useState<WebModelOption[]>([]);
-  const [autopilotPolicy, setAutopilotPolicy] = React.useState<WebAutopilotPolicyState>();
+  const automation = useAutomationSettings(api);
+  const {autopilotPolicyDraft, runtimeSettingsDraft, loadAutopilotPolicy, loadRuntimeModels} = automation;
   const [autopilotOverview, setAutopilotOverview] = React.useState<{ global: boolean; harnesses: string[]; sessions: Array<{ harness: string; sessionId: string }> }>({ global: false, harnesses: [], sessions: [] });
   const autopilotOnByKey = React.useMemo(() => {
     const map = new Map<string, boolean>();
@@ -489,10 +480,6 @@ function App() {
     if (autopilotOverview.sessions.some((s) => s.harness === harness && s.sessionId === id)) return true;
     return autopilotOverview.global && autopilotOverview.harnesses.includes(harness);
   }, [autopilotOverview]);
-  const [autopilotPolicyDraft, setAutopilotPolicyDraft] = React.useState<WebAutopilotPolicy>();
-  const [autopilotPolicySaving, setAutopilotPolicySaving] = React.useState(false);
-  const [autopilotPolicyError, setAutopilotPolicyError] = React.useState<string>();
-  const [autopilotPolicySaved, setAutopilotPolicySaved] = React.useState(false);
   const [automationSettings, setAutomationSettings] = React.useState<"autocontinue" | "autopilot" | "launch-policy" | undefined>(() => ["autocontinue","autopilot","launch-policy"].includes(readPage()) ? readPage() as "autocontinue" | "autopilot" | "launch-policy" : undefined);
   const [collapsedChildren, setCollapsedChildren] = React.useState<Set<string>>(new Set());
   const draftHost = details?.session && keyOf(details.session) === activeKey ? details.session.hostId : undefined;
@@ -716,28 +703,6 @@ function App() {
     const timer = window.setInterval(() => void loadAutopilotOverview(), 15_000);
     return () => window.clearInterval(timer);
   }, [loadAutopilotOverview]);
-  const loadAutopilotPolicy = React.useCallback(async () => {
-    const [autopilotResult, continuationResult, runtimeResult] = await Promise.allSettled([
-      api<WebAutopilotPolicyState>("/api/autopilot/policy"),
-      loadAutocontinueHarnesses(api),
-      api<WebSessionRuntimeSettings>("/api/session-autostart"),
-    ]);
-    if (autopilotResult.status === "fulfilled") {
-      setAutopilotPolicy(autopilotResult.value);
-      setAutopilotPolicyDraft(autopilotResult.value.policy);
-      setAutopilotPolicyError(autopilotResult.value.error);
-    } else setAutopilotPolicyError(autopilotResult.reason instanceof Error ? autopilotResult.reason.message : String(autopilotResult.reason));
-    if (continuationResult.status === "fulfilled") {
-      setContinuationHarnesses(continuationResult.value.settings);
-      setContinuationHarnessFailed(new Set(continuationResult.value.failed));
-      setContinuationHarnessError(continuationResult.value.failed.length ? "Некоторые настройки не удалось загрузить. Обновите страницу, чтобы повторить проверку." : undefined);
-    } else setContinuationHarnessError(continuationResult.reason instanceof Error ? continuationResult.reason.message : String(continuationResult.reason));
-    if (runtimeResult.status === "fulfilled") {
-      setRuntimeSettingsState(runtimeResult.value);
-      setRuntimeSettingsDraft(runtimeResult.value);
-      setRuntimeSettingsError(undefined);
-    } else setRuntimeSettingsError(runtimeResult.reason instanceof Error ? runtimeResult.reason.message : String(runtimeResult.reason));
-  }, []);
   React.useEffect(() => { void loadAutopilotPolicy(); }, [loadAutopilotPolicy]);
 
   React.useEffect(() => {
@@ -1160,114 +1125,17 @@ function App() {
       setSessionAutostartSaving(false);
     }
   };
-  const saveAutopilotPolicy = async () => {
-    if (!autopilotPolicy || !autopilotPolicyDraft || autopilotPolicySaving) return;
-    setAutopilotPolicySaving(true);
-    setAutopilotPolicyError(undefined);
-    setAutopilotPolicySaved(false);
-    try {
-      const saved = await api<WebAutopilotPolicyState>("/api/autopilot/policy", {
-        method: "PUT",
-        body: JSON.stringify({ expectedRevision: autopilotPolicy.source === "persisted" ? autopilotPolicy.revision : null, policy: autopilotPolicyDraft }),
-      });
-      setAutopilotPolicy(saved);
-      setAutopilotPolicyDraft(saved.policy);
-      setAutopilotPolicySaved(true);
-      if (activeSession) {
-        const state = await api<WebAutopilotSession>(`/api/autopilot/sessions/${encodeURIComponent(activeSession.harness)}/${encodeURIComponent(activeSession.id)}?cwd=${encodeURIComponent(activeSession.cwd)}`);
-        setAutopilotSession(state);
-      }
-    } catch (error) {
-      setAutopilotPolicyError((error as Error).message.includes("409") ? "Настройки изменились в другом окне. Обновите страницу и повторите." : (error as Error).message);
-    } finally {
-      setAutopilotPolicySaving(false);
-    }
-  };
-  const toggleContinuationHarness = async (harness: AutocontinueHarness) => {
-    const current = continuationHarnesses[harness];
-    if (!current || continuationHarnessSaving) return;
-    setContinuationHarnessSaving(harness);
-    setContinuationHarnessError(undefined);
-    try {
-      const saved = await saveAutocontinueHarness(api, harness, !current.enabled);
-      setContinuationHarnesses((values) => ({ ...values, [harness]: saved }));
-      if (activeSession?.harness === harness) {
-        setSessionAutostart(await api<WebSessionAutostart>(`/api/session-autostart/sessions/${encodeURIComponent(activeSession.harness)}/${encodeURIComponent(activeSession.id)}?cwd=${encodeURIComponent(activeSession.cwd)}`));
-      }
-    } catch (error) {
-      setContinuationHarnessError((error as Error).message);
-    } finally {
-      setContinuationHarnessSaving(undefined);
-    }
-  };
-  const loadRuntimeModels = React.useCallback(async () => {
-    const registry = await api<{ adapters: Array<{ id: string; active: boolean }> }>("/api/adapters");
-    const catalogs = await Promise.all(registry.adapters.filter((adapter) => adapter.active).map(async (adapter) => {
-      const result = await api<{ models?: string[] }>(`/api/models?harness=${encodeURIComponent(adapter.id)}`).catch(() => ({ models: [] as string[] }));
-      return (result.models || []).map((model) => ({ model, harness: adapter.id }));
-    }));
-    setRuntimeModelOptions([...new Map(catalogs.flat().map((item) => [item.model, item])).values()].sort((left, right) => left.model.localeCompare(right.model)));
-  }, []);
+  const saveAutopilotPolicy = () => automation.saveAutopilotPolicy(activeSession ? async () => {
+    const state = await api<WebAutopilotSession>(`/api/autopilot/sessions/${encodeURIComponent(activeSession.harness)}/${encodeURIComponent(activeSession.id)}?cwd=${encodeURIComponent(activeSession.cwd)}`);
+    setAutopilotSession(state);
+  } : undefined);
+  const toggleContinuationHarness = (harness: AutocontinueHarness) => automation.toggleContinuationHarness(harness, activeSession?.harness === harness ? async () => {
+    setSessionAutostart(await api<WebSessionAutostart>(`/api/session-autostart/sessions/${encodeURIComponent(activeSession.harness)}/${encodeURIComponent(activeSession.id)}?cwd=${encodeURIComponent(activeSession.cwd)}`));
+  } : undefined);
   React.useEffect(() => { if (automationSettings) void loadRuntimeModels(); }, [automationSettings, loadRuntimeModels]);
-  const toggleGlobalContinuation = async () => {
-    if (!runtimeSettingsDraft || runtimeSettingsSaving) return;
-    setRuntimeSettingsSaving(true);
-    setRuntimeSettingsError(undefined);
-    setRuntimeSettingsSaved(false);
-    try {
-      const saved = await api<WebSessionRuntimeSettings>("/api/session-autostart", {
-        method: "PUT",
-        body: JSON.stringify({ enabled: !runtimeSettingsDraft.enabled }),
-      });
-      setRuntimeSettingsState(saved);
-      setRuntimeSettingsDraft((current) => current ? { ...current, enabled: saved.enabled } : saved);
-      const result = await loadAutocontinueHarnesses(api);
-      setContinuationHarnesses(result.settings);
-      setContinuationHarnessFailed(new Set(result.failed));
-      setContinuationHarnessError(result.failed.length ? "Некоторые настройки не удалось загрузить. Обновите страницу, чтобы повторить проверку." : undefined);
-      if (activeSession && AUTOCONTINUE_HARNESSES.has(activeSession.harness)) {
-        setSessionAutostart(await api<WebSessionAutostart>(`/api/session-autostart/sessions/${encodeURIComponent(activeSession.harness)}/${encodeURIComponent(activeSession.id)}?cwd=${encodeURIComponent(activeSession.cwd)}`));
-      }
-      setRuntimeSettingsSaved(true);
-    } catch (error) {
-      setRuntimeSettingsError((error as Error).message);
-    } finally {
-      setRuntimeSettingsSaving(false);
-    }
-  };
-  const saveRuntimeSettings = async () => {
-    if (!runtimeSettingsDraft || runtimeSettingsSaving) return;
-    setRuntimeSettingsSaving(true);
-    setRuntimeSettingsError(undefined);
-    setRuntimeSettingsSaved(false);
-    try {
-      const saved = await api<WebSessionRuntimeSettings>("/api/session-autostart", {
-        method: "PUT",
-        body: JSON.stringify({
-          enabled: runtimeSettingsDraft.enabled,
-          pinActiveSessions: runtimeSettingsDraft.pinActiveSessions ?? true,
-          rolloverExpiredCache: runtimeSettingsDraft.rolloverExpiredCache ?? false,
-          movePinnedOnRollover: runtimeSettingsDraft.movePinnedOnRollover ?? false,
-          inventoryWindowHours: runtimeSettingsDraft.inventoryWindowHours,
-          evidenceMessageCount: runtimeSettingsDraft.evidenceMessageCount,
-          recoverOnFailure: runtimeSettingsDraft.recoverOnFailure ?? true,
-          recoverOnDisconnect: runtimeSettingsDraft.recoverOnDisconnect ?? true, recoverWithinMinutes: runtimeSettingsDraft.recoverWithinMinutes,
-          watchdogEnabled: runtimeSettingsDraft.watchdogEnabled ?? false,
-          watchdogIntervalSeconds: runtimeSettingsDraft.watchdogIntervalSeconds ?? 10,
-          stalledTurnMinutes: runtimeSettingsDraft.stalledTurnMinutes ?? 2,
-          judgeModel: runtimeSettingsDraft.judgeModel.trim(),
-          autopilotJudgeModel: runtimeSettingsDraft.autopilotJudgeModel.trim(),
-        }),
-      });
-      setRuntimeSettingsState(saved);
-      setRuntimeSettingsDraft(saved);
-      setRuntimeSettingsSaved(true);
-    } catch (error) {
-      setRuntimeSettingsError((error as Error).message);
-    } finally {
-      setRuntimeSettingsSaving(false);
-    }
-  };
+  const toggleGlobalContinuation = () => automation.toggleGlobalContinuation(activeSession && AUTOCONTINUE_HARNESSES.has(activeSession.harness) ? async () => {
+    setSessionAutostart(await api<WebSessionAutostart>(`/api/session-autostart/sessions/${encodeURIComponent(activeSession.harness)}/${encodeURIComponent(activeSession.id)}?cwd=${encodeURIComponent(activeSession.cwd)}`));
+  } : undefined);
   const loadCreateModels = async (harness: string, preferCurrent = false, pollAttempt = 0) => {
     const requestId = ++createModelRequestRef.current;
     try {
@@ -2017,7 +1885,7 @@ function App() {
       {showJobs && <JobsView jobs={jobs} loading={jobsLoading} error={jobsError} cancellingJobId={cancellingJobId} onRefresh={() => void loadJobs()} onCancel={(jobId) => void cancelJob(jobId)} />}
       {showQuota && <><CodexQuotaSettings /><QuotaPanel /></>}
       {showStatistics && <StatisticsView statistics={statistics} loading={statisticsLoading} error={statisticsError} days={statisticsDays} onDays={changeStatisticsDays} onRefresh={() => void loadStatistics(statisticsDays, true)} />}
-      {!showWorkflows && !showStatistics && !showJobs && !showQuota && automationSettings && <AutomationSettingsDialog data={{automationSettings, automationDialogRef, setAutomationSettings, setShowProjects, autopilotPolicy, autopilotPolicyDraft, autopilotPolicySaving, autopilotPolicyError, autopilotPolicySaved, continuationHarnesses, continuationHarnessSaving, continuationHarnessFailed, continuationHarnessError, runtimeSettingsState, runtimeSettingsDraft, runtimeSettingsSaving, runtimeSettingsSaved, runtimeSettingsError, runtimeModelOptions, sessionAutostart, autopilotSession, activeSession, activeHarnessSupportsAutocontinue, activeHarnessSupportsAutopilot, setAutopilotPolicyDraft, setAutopilotPolicySaved, saveAutopilotPolicy, toggleGlobalContinuation, toggleContinuationHarness, setRuntimeSettingsDraft, setRuntimeSettingsSaved, saveRuntimeSettings, openSessionInspector}} />}
+      {!showWorkflows && !showStatistics && !showJobs && !showQuota && automationSettings && <AutomationSettingsDialog data={{automationSettings, automationDialogRef, setAutomationSettings, setShowProjects, sessionAutostart, autopilotSession, activeSession, activeHarnessSupportsAutocontinue, activeHarnessSupportsAutopilot, openSessionInspector, settings: {...automation, saveAutopilotPolicy, toggleGlobalContinuation, toggleContinuationHarness}}} />}
       {!showWorkflows && !showStatistics && !showJobs && !showQuota && !!details?.children?.length && <details className="subagents-panel"><summary>Субагенты <span>{details.children.length}</span></summary><div className="subagents-list">{details.children.map((child) => <button className="subagent-row" key={keyOf(child)} onClick={() => { selectSession(keyOf(child)); setMobileView("chat"); }}><span className={`status-dot status-${statusClass(child.status)}`} /><span><strong>{child.title || child.id}</strong><small>{typeof child.meta?.agentRole === "string" ? child.meta.agentRole : statusLabel(child.status)} · {child.id}</small></span></button>)}</div></details>}
       {!showCreateSession && !showWorkflows && !showStatistics && !showJobs && !showQuota && <div className="chat-scroll" ref={chatScrollRef} onScroll={handleChatScroll}
         onWheel={event=>{if(event.deltaY<0&&event.currentTarget.scrollTop===0)readOlderLocalPage();}}>
