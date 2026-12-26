@@ -87,7 +87,7 @@ fn rename_neither_makes_a_session_sent_nor_wakes_a_parked_session() {
     db.execute_batch(r#"INSERT INTO session_bindings VALUES('rename-only','n','i','one'),('parked','n','i','two'),('spoof','n','i','three');
        INSERT INTO lineage SELECT session_ref,'p',NULL,NULL,'' FROM session_bindings;
        INSERT INTO humanstop_sessions SELECT session_ref,'g',session_ref,'' FROM session_bindings;
-       INSERT INTO settings VALUES('stall','parked','{"due":1800000000}',1,'1796000000');
+       INSERT INTO settings VALUES('stall','parked','{"due":1800000000}',1,'1796100000');
        INSERT INTO intents VALUES('old','old','p','parked','old','sha256-dispatch-v1:old','confirmed',NULL,'2026-12-01','2026-12-01','');
        INSERT INTO intents VALUES('mcp-delivery-intent:spoof','spoof','p','spoof','panel-rename-v1:bbbbbbbb-bbbb-4ccc-8ddd-eeeeeeeeeeee','sha256-dispatch-v1:spoof','unknown',NULL,'2026-12-02','2026-12-02','');"#).unwrap();
     for (session,digit,key) in [("rename-only","a","11111111-2222-4333-8444-555555555555"),("parked","b","aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee")] {
