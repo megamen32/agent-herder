@@ -192,6 +192,9 @@ fn one_shot_permission_receipt_requires_exact_post_readback() {
                             "ses_still"=>json!([{"id":"req_a","sessionID":id}]),
                             "ses_partial"=>json!({"data":[],"cursor":{"next":"next"}}),
                             "ses_malformed"=>json!([{"id":"req_other","sessionID":"ses_other"}]),
+                            "ses_wrapper_foreign"=>json!({"sessionID":"ses_other","data":[],"complete":true}),
+                            "ses_wrapper_malformed"=>json!({"sessionId":7,"data":[]}),
+                            "ses_wrapper_match"=>json!({"sessionId":id,"sessionID":id,"data":[],"complete":true}),
                             _=>json!([]),
                         }}
                     }
@@ -229,6 +232,9 @@ fn one_shot_permission_receipt_requires_exact_post_readback() {
         ("ses_still","allow","unknown",true),("ses_foreign","allow","unknown",true),
         ("ses_partial","allow","unknown",true),("ses_malformed","allow","unknown",true),
         ("ses_lost","allow","unknown",false),
+        ("ses_wrapper_foreign","allow","unknown",true),
+        ("ses_wrapper_malformed","allow","unknown",true),
+        ("ses_wrapper_match","allow","request_gone",true),
     ]{
         let reply=call("respondPermission",json!({"id":id,"permissionId":"req_a","response":choice,"remember":false}));
         outcomes.push((id,choice,expected,ack,reply));
@@ -236,7 +242,7 @@ fn one_shot_permission_receipt_requires_exact_post_readback() {
     drop(input);assert!(process.wait().unwrap().success());
     drop(TcpStream::connect(addr).unwrap());
     let posts=server.join().unwrap();
-    assert_eq!(posts.len(),7);assert!(posts.values().all(|n|*n==1),"{posts:?}");
+    assert_eq!(posts.len(),10);assert!(posts.values().all(|n|*n==1),"{posts:?}");
     for (id,choice,expected,ack,reply) in outcomes {
         assert_eq!(reply["permissionReplyReceipt"],json!({"receiptType":"permission-reply-readback-v1","sessionId":id,
             "permissionId":"req_a","response":choice,"acknowledged":ack,"state":expected}),"{id}: {reply}");
