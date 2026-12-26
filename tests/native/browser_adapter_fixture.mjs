@@ -14,10 +14,11 @@ import { build as buildExtension } from "../../integrations/chrome/agent-herder/
 
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright-core");
 const [harness, originPort, evidenceDir, ...options] = process.argv.slice(2);
-let useExtension = false, useBezbrowser = false, modelPicker = false, dotsOn = false, replyMode;
+let useExtension = false, useBezbrowser = false, modelPicker = false, dotsOn = false, dotsLocale = "en", replyMode;
 for (let i = 0; i < options.length; i++) {
   if (["--echo", "--repeat"].includes(options[i])) replyMode = options[i];
   else if (options[i] === "--extension") useExtension = true; else if (options[i] === "--bezbrowser") useBezbrowser = true; else if (options[i] === "--model-picker") modelPicker = true; else if (options[i] === "--dots") dotsOn = true;
+  else if (options[i] === "--dots-ru") { dotsOn = true; dotsLocale = "ru"; }
   else throw Error("unknown fixture option: " + options[i]);
 }
 const origin = { chatgpt: "https://chatgpt.com", zai: "https://chat.z.ai" }[harness];
@@ -31,7 +32,7 @@ const seedIds = [
   "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
 ];
 const accountName = "local-" + harness + "-fixture";
-let account = accountName; const dots = createDots(dotsOn, () => account);
+let account = accountName; const dots = createDots(dotsOn, () => account, dotsLocale);
 const chats = new Map(), chatCreated = new Map();
 const sends = [];
 const files = new Map();

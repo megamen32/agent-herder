@@ -161,3 +161,36 @@ test("a mixed Dot upload waits for the image progressbar and accepts the image a
     assert.equal(await run("dotUploadReady"),true,"image alt identifies the completed chip");
   } finally { Object.assign(globalThis,old); }
 });
+
+test("refused Dot upload removes only a uniquely identified own chip in any locale", async () => {
+  const rust = await readFile(new URL("../../crates/herder/src/adapters/chatgpt/native/dots_page.rs", import.meta.url), "utf8");
+  const operation = new Function("return " + rust.slice(rust.indexOf('r#"') + 3, rust.lastIndexOf('"#')))();
+  for (const [labels,expected] of [
+    [["file.txt","Remove file.txt"],1],
+    [["file.txt","Удалить file.txt"],1],
+    [["file.txt","Удалить «file.txt»"],1],
+    [["file.txt","Удалить file.txt из сообщения"],1],
+    [["file.txt","Удалить file.txt","Скачать file.txt"],0],
+    [["file.txt","Удалить other.txt"],0],
+  ]) {
+    let chips=[],changed,observe,clicks=0;
+    const chip={querySelector:selector=>selector==="span.truncate"?{textContent:"file.txt"}:null,
+      querySelectorAll:()=>labels.map(label=>({getAttribute:()=>label,click:()=>{clicks++;chips=[]}}))};
+    const slot={get children(){return chips},querySelectorAll:()=>chips,querySelector:()=>({})};
+    const input={multiple:true,disabled:false,files:[],setAttribute(){},removeAttribute(){},addEventListener:(_,f)=>{changed=f},removeEventListener(){}};
+    const old={document:globalThis.document,location:globalThis.location,MutationObserver:globalThis.MutationObserver};
+    try {
+      globalThis.location={pathname:"/dots/"+DOT_TBO,search:"",hash:""};
+      globalThis.document={querySelectorAll:selector=>selector==='input[type="file"]'?[input]:selector==='[data-composer-attachments]'?[slot]:[]};
+      globalThis.MutationObserver=class{constructor(f){observe=f}observe(){}disconnect(){}};
+      const args={scope:"cleanup-"+labels.join("|"),tbo:DOT_TBO,ticket:"test",names:["file.txt"],cleanup:true};
+      const run=op=>operation({...args,op},{fail:reason=>{throw Error(reason)},visible:()=>true});
+      assert.ok(await run("dotPicker"));
+      input.files=[{name:"file.txt"}];changed();input.files=[];chips=[chip];observe();
+      assert.equal(await run("dotUploadReady"),false);
+      assert.equal(await run("dotUploadRelease"),true);
+      assert.equal(clicks,expected,labels.join(" | "));
+      assert.equal(chips.length,1-expected,"the refused own upload is cleared only if one remove action is proved");
+    } finally {Object.assign(globalThis,old);}
+  }
+});

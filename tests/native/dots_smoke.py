@@ -41,7 +41,7 @@ def texts(rows):
             for row in rows]
 
 
-def run(bins, output):
+def run(bins, output, locale="en"):
     output.mkdir(mode=0o700, parents=True)
     record = {"phase": "fixture", "status": "FAIL"}
     rpc = None
@@ -52,7 +52,7 @@ def run(bins, output):
         case = output / "chatgpt-dots"
         case.mkdir(mode=0o700)
         fixture = JsonLines([shutil.which("node"), HERE / "browser_adapter_fixture.mjs", "chatgpt",
-                             os.environ.get("FIXTURE_ORIGIN_PORT", "9222"), str(case), "--dots"], env, home)
+                             os.environ.get("FIXTURE_ORIGIN_PORT", "9222"), str(case), "--dots-ru" if locale == "ru" else "--dots"], env, home)
         stack.callback(fixture.close)
         try:
             setup = fixture.call("setup")
@@ -192,7 +192,13 @@ def run(bins, output):
             record["phase"] = "upload never completes"
             failed = attachment_send("never-ready.txt", "Dot fixture pending", "dot-smoke-pending")
             check(failed.get("notSubmitted") is True, f"upload failure must refuse before click: {failed}")
-            exact(fixture.call("snapshot")["dots"]["sends"], snapshot["dots"]["sends"], "no message on upload failure")
+            for _ in range(30):
+                refused_snapshot = fixture.call("snapshot")["dots"]
+                if refused_snapshot["attachmentCount"] == 0:
+                    break
+                time.sleep(0.1)
+            exact(refused_snapshot["sends"], snapshot["dots"]["sends"], "no message on upload failure")
+            exact(refused_snapshot["attachmentCount"], 0, "refused upload leaves the attachment slot empty")
             record["phase"] = "caption appeared but own chip remained"
             unknown = attachment_send("retained.txt", "Dot fixture unknown", "dot-smoke-retained")
             check(unknown.get("admissionUnknown") is True, f"uncleared chip means unknown, not confirmed: {unknown}")
@@ -217,9 +223,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin-dir", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True, help="fresh receipt directory")
+    parser.add_argument("--locale", choices=["en","ru"], default="en")
     args = parser.parse_args()
     bins = {"herder-browser": (args.bin_dir / "herder-browser").resolve(strict=True)}
-    record = run(bins, args.output.resolve())
+    record = run(bins, args.output.resolve(), args.locale)
     print(json.dumps({k: record[k] for k in ("status", "phase", "error", "steps", "fixture", "herder_stderr") if k in record}, ensure_ascii=False), flush=True)
     return 0 if record["status"] == "PASS" else 1
 

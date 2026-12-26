@@ -25,7 +25,9 @@ def messages():
  return json.load(open(events)) if os.path.exists(events) else []
 for line in sys.stdin:
  r=json.loads(line);m=r['method'];p=r.get('params',{})
- if m=='initialize':v={'harness':harness,'capabilities':{'methods':['init','createSession','sendMessage','getSession','getSessionMessages','getRawTranscript','listSessions','archiveSession'],'deliveryModes':['start'] if harness=='opencode' else ['queue']}}
+ if m=='initialize':
+  v={'harness':harness,'capabilities':{'methods':['init','createSession','sendMessage','getSession','getSessionMessages','getRawTranscript','listSessions','archiveSession'],'deliveryModes':['start'] if harness=='opencode' else ['queue']}}
+  if harness=='chatgpt':v['capabilities']['foreignDraftWarnings']=True
  elif m=='init':v=None
  elif m=='createSession':v={'id':'sesABC','harness':harness}
  elif m=='getSession':v={'id':'sesABC','harness':harness,'status':'idle','cwd':home}
@@ -42,6 +44,7 @@ for line in sys.stdin:
   with open(events,'w') as out:json.dump(rows,out)
   with open(os.path.join(home,'sent'),'a') as out:out.write('1')
   v={'ok':True,'admitted':True,'nativeInputMessageId':mid,'inputId':p['options']['inputId']}
+  if harness=='chatgpt' and p['options']['message']=='secondmarker':v.update({'harness':harness,'sessionId':p['id'],'warning':{'code':'chatgpt_dot_attachment_count_mismatch','expected':1,'observed':0,'message':'untrusted free-form text','path':'untrusted extra path','previous_warning':{'code':'chatgpt_foreign_draft_restore_failed','text':'draft'}}})
   if p['options']['message']=='unknownmarker':v={'ok':True,'admitted':True}
  elif m=='getSessionMessages':v=messages()
  elif m=='archiveSession':
@@ -161,6 +164,17 @@ for line in sys.stdin:
         "{second_result}"
     );
     assert_eq!(fs::read_to_string(f.root.join("sent")).unwrap(), "11");
+    if kind == "chatgpt" {
+        let receipt = &second_result["result"]["result"]["structuredContent"];
+        assert_eq!(receipt["outcome"], "confirmed", "the caption is admitted independently of the warning");
+        assert!(receipt["native_receipt_id"].as_str().is_some_and(|id| id.contains("msg_ABC1")), "exact accepted message receipt: {receipt}");
+        let warning = &receipt["warning"];
+        assert_eq!(warning["code"], "chatgpt_dot_attachment_count_mismatch", "owner must receive the missing-file fact: {receipt}");
+        assert_eq!((warning["expected"].as_u64(), warning["observed"].as_u64()), (Some(1),Some(0)));
+        assert!(warning["message"].as_str().is_some_and(|m| m.contains('0') && m.contains('1') && !m.contains("untrusted")));
+        assert!(warning.get("path").is_none(), "no arbitrary runner data");
+        assert_eq!(warning["previous_warning"]["code"], "chatgpt_foreign_draft_restore_failed");
+    }
     let duplicate = call(
         &mut input,
         &mut output,
