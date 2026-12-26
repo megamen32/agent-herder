@@ -1,9 +1,20 @@
 //! Actual Rust HTTP launcher and declared synthetic AHAP owner, no real permission effects.
 #![cfg(unix)]
-use serde_json::{Value,json};
-use std::{fs,io::{BufRead,BufReader},os::unix::fs::{MetadataExt,PermissionsExt},path::Path,process::{Child,Command,Stdio}};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::{BufRead, BufReader},
+    os::unix::fs::{MetadataExt, PermissionsExt},
+    path::Path,
+    process::{Child, Command, Stdio},
+};
 struct Server(Child);
-impl Drop for Server{fn drop(&mut self){let _=self.0.kill();let _=self.0.wait();}}
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
 fn seed(root: &Path, harness: &'static str) {
     use herder::{
         application::{
@@ -74,10 +85,13 @@ fn seed(root: &Path, harness: &'static str) {
         .unwrap();
     writer.migrate_search_v4(&pin).unwrap();
     drop(pin);
-    let probe = Probe(InstanceRef {
-        node: NodeRef("fixture-host".into()),
-        instance_id: "fixture-instance".into(),
-    }, harness);
+    let probe = Probe(
+        InstanceRef {
+            node: NodeRef("fixture-host".into()),
+            instance_id: "fixture-instance".into(),
+        },
+        harness,
+    );
     let principal = PrincipalId("owner".into());
     let who = ConnectionIdentity::new(
         Caller::Principal(VerifiedPrincipal {
@@ -111,14 +125,14 @@ fn seed(root: &Path, harness: &'static str) {
     }
 }
 
-
-const ADAPTER:&str=r#"import json,os,sys
+const ADAPTER: &str = r#"import json,os,sys
 from pathlib import Path
 home=Path(os.environ['HOME'])
+scenario=(home/'scenario').read_text()
 session={'id':'http-session','harness':'chatgpt','title':'Synthetic permission fixture','status':'idle','meta':{'nativeStateObserved':True},'cwd':os.getcwd(),'lastActivity':'2026-12-25T00:00:00Z'}
 for line in sys.stdin:
  r=json.loads(line); m=r['method']; params=r.get('params',{})
- if m=='initialize': v={'harness':'chatgpt','capabilities':{'methods':['init','listSessions','getSession','getSessionMessages','getPermissionState','respondPermission','sendMessage'],'deliveryModes':['queue'],'permissionReplyReadbackV1':True,'controlCapabilities':{'permissionReply':True}}}
+ if m=='initialize': v={'harness':'chatgpt','capabilities':{'methods':['init','listSessions','getSession','getSessionMessages','getPermissionState','respondPermission','sendMessage'],'deliveryModes':['queue'],'permissionReplyReadbackV1':scenario!='unsupported','controlCapabilities':{'permissionReply':True}}}
  elif m=='init':v=None
  elif m=='listSessions':v=[session]
  elif m=='getSession':v=session
@@ -126,57 +140,288 @@ for line in sys.stdin:
  elif m=='getPermissionState':
   assert params.get('id')=='http-session',params
   (home/'permission_read_marker').write_text('read')
-  v={'target':{'hostId':'fixture-host','harness':'chatgpt','sessionId':'http-session'},'scope':'session','canSetMode':False,'pendingRequests':[] if (home/'synthetic_respond_marker').exists() else [{'id':'synthetic-pending','canRespond':True}],'observedAt':'2026-12-25T00:00:00Z'}
+  mode=(home/'mode').read_text() if (home/'mode').exists() else ''
+  pending=[] if (home/'synthetic_respond_marker').exists() and scenario in ('gone','deny') else [{'id':'synthetic-pending','canRespond':True}]
+  if mode=='multiple':pending.append({'id':'synthetic-extra','canRespond':True})
+  v={'target':{'hostId':'foreign' if mode=='foreign' else 'fixture-host','harness':'chatgpt','sessionId':'http-session'},'scope':'session','canSetMode':False,'pendingRequests':pending,'observedAt':'2026-12-25T00:00:00Z'}
  elif m=='respondPermission':
-  (home/'synthetic_respond_marker').write_text(json.dumps(params))
-  assert params=={'id':'http-session','permissionId':'synthetic-pending','response':'allow','remember':False},params
-  v={'ok':True,'sessionId':'http-session','permissionReplyReceipt':{'receiptType':'permission-reply-readback-v1','sessionId':'http-session','permissionId':'synthetic-pending','response':'allow','acknowledged':True,'state':'request_gone'}}
+  with (home/'synthetic_respond_marker').open('a') as marker:marker.write(json.dumps(params)+'\n')
+  assert params=={'id':'http-session','permissionId':'synthetic-pending','response':'deny' if scenario=='deny' else 'allow','remember':False},params
+  v={'ok':True,'sessionId':'http-session','permissionReplyReceipt':{'receiptType':'permission-reply-readback-v1','sessionId':'http-session','permissionId':'synthetic-pending','response':'deny' if scenario=='deny' else 'allow','acknowledged':True,'state':'request_gone' if scenario in ('gone','deny') else 'unknown'}}
  else:raise Exception(m)
  print(json.dumps({'jsonrpc':'2.0','id':r['id'],'result':v}),flush=True)
 "#;
 
-#[tokio::test]
-async fn explicit_permission_button_reaches_registered_declared_ahap_owner() {
-    let root=tempfile::Builder::new().prefix("herder-permission-red-")
-        .tempdir_in(std::env::var_os("HOME").unwrap()).unwrap();
-    fs::set_permissions(root.path(),fs::Permissions::from_mode(0o700)).unwrap();
-    seed(root.path(),"chatgpt");
-    fs::write(root.path().join("adapter.py"),ADAPTER).unwrap();
+fn launch(root: &Path, profile: &Path) -> (Server, String) {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_herder-http"));
+    child
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", root)
+        .args(["--listen", "127.0.0.1:0", "--trusted-owner-profile"])
+        .arg(profile)
+        .stderr(Stdio::piped());
+    let mut server = Server(child.spawn().unwrap());
+    let mut logs = BufReader::new(server.0.stderr.take().unwrap())
+        .lines()
+        .map(Result::unwrap);
+    let addr = logs
+        .by_ref()
+        .inspect(|l| eprintln!("{l}"))
+        .find_map(|l| {
+            Some(
+                l.strip_prefix("herder-http: listening on ")?
+                    .trim()
+                    .to_owned(),
+            )
+        })
+        .expect("fixture failed to start");
+    std::thread::spawn(move || {
+        for line in logs {
+            eprintln!("{line}")
+        }
+    });
+    (server, addr)
+}
+
+async fn run_case(scenario: &str) {
+    let root = tempfile::Builder::new()
+        .prefix("herder-permission-red-")
+        .tempdir_in(std::env::var_os("HOME").unwrap())
+        .unwrap();
+    fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    seed(root.path(), "chatgpt");
+    fs::write(root.path().join("scenario"), scenario).unwrap();
+    fs::write(root.path().join("adapter.py"), ADAPTER).unwrap();
     // The cloud sandbox maps system executable ownership to overflow UID.
     // Use a private exact copy in this test root, never relax launch trust.
-    let executable=root.path().join("fixture-python");
-    fs::copy(fs::canonicalize("/usr/bin/python3").unwrap(),&executable).unwrap();
-    fs::set_permissions(&executable,fs::Permissions::from_mode(0o700)).unwrap();
-    let profile=root.path().join("owner.json");
-    let cfg=json!({"database":root.path().join("state.db"),"gate":root.path().join("gate"),"generation":"generation","owner":{
+    let executable = root.path().join("fixture-python");
+    fs::copy(fs::canonicalize("/usr/bin/python3").unwrap(), &executable).unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    let profile = root.path().join("owner.json");
+    let cfg = json!({"database":root.path().join("state.db"),"gate":root.path().join("gate"),"generation":"generation","owner":{
         "kind":"chatgpt","principal":"owner","node":"fixture-host","instance":"fixture-instance","code_home":root.path(),"cwd":root.path(),
         "executable":executable,"ahap_script":root.path().join("adapter.py"),"ahap_env":{"AHAP_BROWSER_PAGE_ID":"fixture"}}});
-    fs::write(&profile,cfg.to_string()).unwrap();
-    fs::set_permissions(&profile,fs::Permissions::from_mode(0o600)).unwrap();
-    let mut child=Command::new(env!("CARGO_BIN_EXE_herder-http"));
-    child.env_clear().env("PATH","/usr/bin:/bin").env("HOME",root.path())
-        .args(["--listen","127.0.0.1:0","--trusted-owner-profile"]).arg(profile).stderr(Stdio::piped());
-    let mut server=Server(child.spawn().unwrap());
-    let mut logs=BufReader::new(server.0.stderr.take().unwrap()).lines().map(Result::unwrap);
-    let addr=logs.by_ref().inspect(|l|eprintln!("{l}")).find_map(|l|Some(l.strip_prefix("herder-http: listening on ")?.trim().to_owned())).expect("fixture failed to start");
-    std::thread::spawn(move||for line in logs{eprintln!("{line}")});
-    let client=reqwest::Client::builder().no_proxy().timeout(std::time::Duration::from_secs(10)).build().unwrap();
-    let endpoint=format!("http://{addr}/api/sessions/chatgpt/http-session/permissions");
-    let read=client.get(format!("{endpoint}?hostId=fixture-host")).send().await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap();
+    fs::write(&profile, cfg.to_string()).unwrap();
+    fs::set_permissions(&profile, fs::Permissions::from_mode(0o600)).unwrap();
+    let (server, addr) = launch(root.path(), &profile);
+    let choice = if scenario == "deny" { "deny" } else { "allow" };
+    let other = if choice == "allow" { "deny" } else { "allow" };
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let endpoint = format!("http://{addr}/api/sessions/chatgpt/http-session/permissions");
+    let read = client
+        .get(format!("{endpoint}?hostId=fixture-host"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
     eprintln!("exact declared fake owner permission state: {read}");
-    assert_eq!(read["available"],true);
-    assert_eq!(read["permissionState"]["pendingCount"],1);
+    assert_eq!(read["available"], true);
+    assert_eq!(read["permissionState"]["pendingCount"], 1);
     assert!(read["permissionState"].get("pendingRequests").is_none());
     assert!(root.path().join("permission_read_marker").exists());
-    let response=client.post(format!("{endpoint}/synthetic-pending")).json(&json!({"hostId":"fixture-host","response":"allow","remember":false})).send().await.unwrap();
-    let code=response.status();let body=response.json::<Value>().await.unwrap();
-    let reached=root.path().join("synthetic_respond_marker").exists();
-    eprintln!("actual owner POST status={code} body={body} synthetic_adapter_respond_reached={reached}");
-    assert!(code.is_success()&&body["state"]=="request_gone"&&reached,"declared synthetic pending request did not reach actual owner: {body}, reached={reached}");
-    let same=client.post(format!("{endpoint}/synthetic-pending")).json(&json!({"hostId":"fixture-host","response":"allow","remember":false})).send().await.unwrap().json::<Value>().await.unwrap();
-    assert_eq!(same["state"],"request_gone");
-    let opposite=client.post(format!("{endpoint}/synthetic-pending")).json(&json!({"hostId":"fixture-host","response":"deny","remember":false})).send().await.unwrap().json::<Value>().await.unwrap();
-    assert_eq!(opposite["state"],"not_attempted");
-    let read=client.get(format!("{endpoint}?hostId=fixture-host")).send().await.unwrap().json::<Value>().await.unwrap();
-    assert_eq!(read["permissionState"]["pendingCount"],0);
+    let discovery = format!(
+        "http://{addr}/api/sessions/chatgpt/http-session/permissions-actionable?hostId=fixture-host"
+    );
+    let response = client.get(&discovery).send().await.unwrap();
+    assert!(
+        response.status().is_success(),
+        "exact selected-session discovery status={}",
+        response.status()
+    );
+    let action = response.json::<Value>().await.unwrap();
+    if scenario == "unsupported" {
+        assert_eq!(action["state"], "unsupported");
+        assert_eq!(action["permissionId"], "");
+        let refused = client
+            .post(format!("{endpoint}/synthetic-pending"))
+            .json(&json!({"hostId":"fixture-host","response":choice,"remember":false}))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(refused["state"], "unsupported");
+        assert!(!root.path().join("synthetic_respond_marker").exists());
+        return;
+    }
+    assert_eq!(action["state"], "actionable");
+    assert_eq!(action["permissionId"], "synthetic-pending");
+    let targeted = client
+        .get(format!("{endpoint}/synthetic-pending?hostId=fixture-host"))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(targeted["state"], "actionable");
+    for mode in ["multiple", "foreign"] {
+        fs::write(root.path().join("mode"), mode).unwrap();
+        let action = client
+            .get(&discovery)
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_ne!(action["state"], "actionable");
+        assert_eq!(action["permissionId"], "");
+    }
+    fs::remove_file(root.path().join("mode")).unwrap();
+    let foreign = client
+        .post(format!("{endpoint}/synthetic-pending"))
+        .json(&json!({"hostId":"foreign","response":choice,"remember":false}))
+        .send()
+        .await
+        .unwrap();
+    assert!(!foreign.status().is_success());
+    let absent = client
+        .post(format!("{endpoint}/foreign-request"))
+        .json(&json!({"hostId":"fixture-host","response":choice,"remember":false}))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(absent["state"], "not_attempted");
+    assert!(!root.path().join("synthetic_respond_marker").exists());
+    for remember in [json!(true), json!("false"), Value::Null] {
+        let refused = client
+            .post(format!("{endpoint}/synthetic-pending"))
+            .json(&json!({"hostId":"fixture-host","response":choice,"remember":remember}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), reqwest::StatusCode::BAD_REQUEST);
+    }
+    assert!(!root.path().join("synthetic_respond_marker").exists());
+    let response = client
+        .post(format!("{endpoint}/synthetic-pending"))
+        .json(&json!({"hostId":"fixture-host","response":choice,"remember":false}))
+        .send()
+        .await
+        .unwrap();
+    let code = response.status();
+    let body = response.json::<Value>().await.unwrap();
+    let reached = root.path().join("synthetic_respond_marker").exists();
+    eprintln!(
+        "actual owner POST status={code} body={body} synthetic_adapter_respond_reached={reached}"
+    );
+    let expected = if scenario == "gone" || scenario == "deny" {
+        "request_gone"
+    } else {
+        "unknown"
+    };
+    assert!(
+        code.is_success() && body["state"] == expected && reached,
+        "declared synthetic pending request did not reach actual owner: {body}, reached={reached}"
+    );
+    let same = client
+        .post(format!("{endpoint}/synthetic-pending"))
+        .json(&json!({"hostId":"fixture-host","response":choice,"remember":false}))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(same["state"], expected);
+    let opposite = client
+        .post(format!("{endpoint}/synthetic-pending"))
+        .json(&json!({"hostId":"fixture-host","response":other,"remember":false}))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(opposite["state"], "not_attempted");
+    let read = client
+        .get(format!("{endpoint}?hostId=fixture-host"))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(
+        read["permissionState"]["pendingCount"],
+        if scenario == "gone" || scenario == "deny" {
+            0
+        } else {
+            1
+        }
+    );
+    let action = client
+        .get(&discovery)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_ne!(action["state"], "actionable");
+    assert_eq!(
+        fs::read_to_string(root.path().join("synthetic_respond_marker"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    if scenario == "unknown" {
+        drop(server);
+        let (_restarted, addr) = launch(root.path(), &profile);
+        let endpoint = format!(
+            "http://{addr}/api/sessions/chatgpt/http-session/permissions/synthetic-pending"
+        );
+        for (choice, expected) in [(choice, "unknown"), (other, "not_attempted")] {
+            let body = client
+                .post(&endpoint)
+                .json(&json!({"hostId":"fixture-host","response":choice,"remember":false}))
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap();
+            assert_eq!(body["state"], expected);
+        }
+        assert_eq!(
+            fs::read_to_string(root.path().join("synthetic_respond_marker"))
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
+async fn explicit_permission_button_reaches_registered_declared_ahap_owner() {
+    run_case("gone").await;
+}
+#[tokio::test]
+async fn unknown_is_never_replayed_or_changed() {
+    run_case("unknown").await;
+}
+#[tokio::test]
+async fn without_declared_capability_no_id_or_native_reply() {
+    run_case("unsupported").await;
+}
+
+#[tokio::test]
+async fn explicit_deny_is_also_exact_and_nonremembered() {
+    run_case("deny").await;
 }

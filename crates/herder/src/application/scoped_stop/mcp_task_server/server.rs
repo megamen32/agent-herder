@@ -287,6 +287,19 @@ impl ScopedTaskServer {
         }).await
     }
 
+    /// Internal owner-bound permission action only (not a public MCP schema).
+    pub async fn panel_permission_reply(
+        &self, session_ref: String, instance_ref: String, host_id: String,
+        harness: String, native_session_id: String, permission_id: String, decision: Option<String>,
+    ) -> Option<CallToolResult> {
+        let access = if decision.is_some() { catalog::Access::Mutate } else { catalog::Access::Read };
+        self.inner.call_application_entry(catalog::Dispatched {
+            request: catalog::Request::Session(catalog::Session::PermissionReplyForPanel {
+                session_ref, instance_ref, host_id, harness, native_session_id, permission_id, decision,
+            }), access,
+        }).await
+    }
+
     /// Deliver a verified webhook event through the same owner application
     /// used by the native MCP path.
     pub async fn workflow_trigger(&self, event: Value) -> Option<CallToolResult> {

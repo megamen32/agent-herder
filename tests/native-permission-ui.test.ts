@@ -1,20 +1,21 @@
 import {expect,it,vi} from 'vitest';
 import {createElement} from 'react';
 import {renderToStaticMarkup} from 'react-dom/server';
-import {createNativePermissionApproval,nativePermissionActionability,decodeReadonlyPermissionMode,ReadonlyPermissionModeFacts} from '../src/web-ui/native-permission.js';
+import {createNativePermissionApproval,nativePermissionActionability,nativePermissionRequestId,decodeReadonlyPermissionMode,ReadonlyPermissionModeFacts} from '../src/web-ui/native-permission.js';
 const target={hostId:'host-a',harness:'zcode',sessionId:'native/id',requestId:'permission/id'};
 
 it('requires an exact fresh native request that the harness says is answerable',()=>{
- const state={target:{hostId:'host-a',harness:'zcode',sessionId:target.sessionId},pendingRequests:[{id:target.requestId,canRespond:true}]};
+ const state={target:{hostId:'host-a',harness:'zcode',sessionId:target.sessionId},permissionId:target.requestId,state:'actionable'};
  expect(nativePermissionActionability(state,target)).toBe('actionable');
- expect(nativePermissionActionability({...state,pendingRequests:[{id:target.requestId,canRespond:false,unsupportedReason:'native subset required'}]},target)).toBe('unsupported');
+ expect(nativePermissionActionability({...state,state:'unsupported'},target)).toBe('unsupported');
  expect(nativePermissionActionability({...state,target:{...state.target,hostId:'host-b'}},target)).toBe('stale');
- expect(nativePermissionActionability({...state,pendingRequests:[{id:'different-request',canRespond:true}]},target)).toBe('stale');
+ expect(nativePermissionActionability({...state,permissionId:'different-request'},target)).toBe('stale');
+ expect(nativePermissionActionability({...state,state:'unknown'},target)).toBe('unavailable');
  expect(nativePermissionActionability(null,target)).toBe('unavailable');
 });
 
 it('answers the captured exact request once, without granting persistent rights',async()=>{
- const fetcher=vi.fn(async()=>new Response(JSON.stringify({ok:true}),{status:200}));
+ const fetcher=vi.fn(async()=>new Response(JSON.stringify({ok:true,target:{hostId:target.hostId,harness:target.harness,sessionId:target.sessionId},permissionId:target.requestId,state:'request_gone',response:'allow'}),{status:200}));
  const approve=createNativePermissionApproval(fetcher as typeof fetch);
  const [first,second]=await Promise.all([approve(target),approve(target)]);
  expect(first.state).toBe('sent');expect(second.state).toBe('sent');
@@ -33,7 +34,7 @@ it('does not replay a lost reply, including after the UI is remounted',async()=>
 });
 
 it('can send one exact denial and will not admit the opposite answer afterwards',async()=>{
- const fetcher=vi.fn(async()=>new Response(JSON.stringify({ok:true}),{status:200}));
+ const fetcher=vi.fn(async()=>new Response(JSON.stringify({ok:true,target:{hostId:target.hostId,harness:target.harness,sessionId:target.sessionId},permissionId:target.requestId,state:'request_gone',response:'deny'}),{status:200}));
  const approve=createNativePermissionApproval(fetcher as typeof fetch);
  expect((await approve(target,'deny')).state).toBe('sent');
  expect(fetcher).toHaveBeenCalledTimes(1);
@@ -67,4 +68,21 @@ it('reads the exact mode and pending count without enabling any permission mutat
   expect(decodeReadonlyPermissionMode({available:true,permissionState:invalid},exact).available).toBe(false);
  }
  expect(decodeReadonlyPermissionMode({available:false,reason:'unsupported'},exact)).toEqual({available:false,reason:'unsupported'});
+});
+
+it('never calls a bare transport acknowledgement or a foreign receipt sent',async()=>{
+ for(const body of [{ok:true},{ok:true,target:{hostId:'other',harness:target.harness,sessionId:target.sessionId},permissionId:target.requestId,state:'request_gone',response:'allow'}]){
+  const fetcher=vi.fn(async()=>new Response(JSON.stringify(body),{status:200}));
+  expect((await createNativePermissionApproval(fetcher as typeof fetch)(target)).state).toBe('unknown');
+ }
+});
+
+it('selects an ID only from an exact selected-session actionable receipt',()=>{
+ const exact={hostId:'host-a',harness:'opencode',sessionId:'native'};
+ const state={target:exact,permissionId:'native-pending',state:'actionable'};
+ expect(nativePermissionRequestId(state,exact)).toBe('native-pending');
+ expect(nativePermissionRequestId({...state,target:{...exact,hostId:'foreign'}},exact)).toBeUndefined();
+ expect(nativePermissionRequestId({...state,state:'unknown'},exact)).toBeUndefined();
+ expect(nativePermissionRequestId({...state,permissionId:'../x'},exact)).toBeUndefined();
+ expect(nativePermissionRequestId({...state,permissionId:''},exact)).toBeUndefined();
 });
