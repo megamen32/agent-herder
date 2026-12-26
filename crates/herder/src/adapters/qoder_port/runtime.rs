@@ -92,9 +92,9 @@ impl State {
 pub(crate) async fn run(
     child: Child,
     stop: oneshot::Receiver<()>,
-    seconds: u64,
+    milliseconds: u64,
 ) -> Result<String, Fault> {
-    run_capped(child, stop, seconds, process::LEGACY_OUTPUT).await
+    run_capped(child, stop, milliseconds, process::MAX_QODER_OUTPUT).await
 }
 
 /// `qodercli` processes that `pgrep` sees, as session id to pid. A failing or missing `pgrep`
@@ -126,7 +126,7 @@ fn terminate(pid: u32) -> Value {
 pub(crate) async fn run_capped(
     mut child: Child,
     stop: oneshot::Receiver<()>,
-    seconds: u64,
+    milliseconds: u64,
     cap: usize,
 ) -> Result<String, Fault> {
     let mut bytes = vec![];
@@ -146,7 +146,7 @@ pub(crate) async fn run_capped(
     let result = tokio::select! {
         biased;
         _ = stop => Err(FAILURE),
-        r = timeout(Duration::from_secs(seconds),wait) => r.unwrap_or(Err(FAILURE))
+        r = timeout(Duration::from_millis(milliseconds),wait) => r.unwrap_or(Err(FAILURE))
     };
     if result.is_err() {
         let _ = child.kill().await;
@@ -339,7 +339,7 @@ async fn serve_cli(claude: bool) -> io::Result<()> {
                     }
                 }
                 Plan::Unavailable => Err(FAILURE),
-                Plan::Run(args, seconds, queued) => {
+                Plan::Run(args, milliseconds, queued) => {
                     let cwd = rows
                         .get(&key)
                         .and_then(|r| r.0["cwd"].as_str())
@@ -374,7 +374,7 @@ async fn serve_cli(claude: bool) -> io::Result<()> {
                                 (Some((rpc, call)), None)
                             };
                             tasks.push(async move {
-                                let r = run_capped(child, stop, seconds, cap).await;
+                                let r = run_capped(child, stop, milliseconds, cap).await;
                                 let frame = match method {
                                     "init" => r.map(|_| Value::Null),
                                     "listModels" => r.map(|s| json!(models(&s))),

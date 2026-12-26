@@ -5,7 +5,7 @@ use std::{collections::HashMap, sync::LazyLock};
 /// TS `execFile` default `maxBuffer` (1 MiB). Qoder sync output above it fails, as it does in TS.
 pub(crate) const MAX_QODER_OUTPUT: usize = 1024 * 1024;
 
-/// Stdout cap of the shared CLI runner, kept for the Claude route and Codex callers.
+/// Legacy stdout cap retained for the separate Claude route.
 pub(crate) const LEGACY_OUTPUT: usize = 64 * 1024;
 
 static RUNNING: LazyLock<Regex> = LazyLock::new(|| {
