@@ -7,11 +7,12 @@ const root = path.resolve(process.env.BUILD_DIR || 'dist/web-static');
 const origin='https://bezharness-permission-fixture.test';
 const browser=await chromium.launch({executablePath:process.env.HERDER_FIXTURE_CHROMIUM,args:['--no-sandbox']});
 try {
-  for (const outcomeA of ['request_gone','unknown','detail_changed','missing_detail','long_detail','resource_detail','long_resources','ordered','ordered_all']) {
+  for (const outcomeA of ['request_gone','unknown','detail_changed','missing_detail','long_detail','resource_detail','long_resources','ordered','ordered_all','stale_metadata']) {
     const hostId='fixture-host',harness='opencode',id='ses_fixture';
     const target={hostId,harness,sessionId:id};
     const session={id,harness,hostId,title:'Synthetic permission',cwd:'/workspace/fixture',status:'needs_input',needsPermission:true,meta:{}};
-    let pending='permission_A',finishA,changed=false;
+    let pending='permission_A',finishA,changed=false,blocked=true;
+    if(outcomeA==='stale_metadata')session.permissionDetails={id:'permission_B',toolName:'Stale metadata'};
     const holdA=new Promise(resolve=>{finishA=resolve});
     const posts=[];
     const page=await browser.newPage({viewport:{width:1280,height:850}});
@@ -37,6 +38,9 @@ try {
           return route.fulfill({json:{target,permissionId,state,response:body.response,detailHash:body.detailHash,ok:state==='request_gone'}});
         }
         if(method!=='GET')throw Error('unexpected mutation '+method+' '+p);
+        if(outcomeA==='stale_metadata'&&p.endsWith('/permissions/permission_B')){
+          return route.fulfill({json:blocked?{target,permissionId:'permission_B',state:'unsupported',pendingCount:3}:{target,permissionId:'permission_B',state:'actionable',pendingCount:2,position:2,detail:{toolName:'Fixture tool',command:'printf permission_B'},detailHash:'b'.repeat(64)}});
+        }
         if(p.endsWith('/permissions-actionable')){
           if(pending==='native_only'||pending==='none')return route.fulfill({json:{target,permissionId:'',state:pending==='native_only'?'unsupported':'stale',pendingCount:pending==='native_only'?1:0}});
           const detail=outcomeA==='long_resources'?{toolName:'Fixture tool',command:'resource list',resources:['x'.repeat(150)+pending,'suffix-resource']}:outcomeA==='resource_detail'?{toolName:'Fixture tool',command:'a, b',resources:['a','b']}:outcomeA==='missing_detail'?{}:{toolName:'Fixture tool',reason:'Fixture reason',command:outcomeA==='long_detail'?'printf '+'x'.repeat(150)+pending:'printf '+pending+(changed&&pending==='permission_A'?' changed':'')};
@@ -50,6 +54,18 @@ try {
       await page.goto(origin+'/#/session/'+encodeURIComponent(harness+':'+id));
       const strip=page.getByRole('region',{name:'Запрос разрешения'});
       const allow=strip.getByRole('button',{name:'Разрешить',exact:true});
+      if(outcomeA==='stale_metadata'){
+        await strip.getByText('Ответьте в нативном окне',{exact:true}).waitFor();
+        assert.equal(await allow.count(),0);assert.equal(posts.length,0);
+        blocked=false;
+        await strip.getByRole('button',{name:'Обновить'}).click();
+        await strip.getByText('Запрос 2 из 2',{exact:true}).waitFor();
+        await allow.waitFor();
+        const sent=page.waitForRequest(r=>r.method()==='POST'&&r.url().endsWith('/permission_B'));
+        await allow.click();await sent;
+        assert.equal(posts.length,1);
+        console.log('PASS stale targeted metadata cannot skip pending earlier request');continue;
+      }
       if(outcomeA==='missing_detail'){
         await strip.getByText('Ответьте в нативном окне',{exact:true}).waitFor();
         assert.equal(await allow.count(),0);assert.equal(posts.length,0);

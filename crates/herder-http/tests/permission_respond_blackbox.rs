@@ -388,6 +388,34 @@ async fn run_case(scenario: &str) {
                     .unwrap()
             }
         };
+        fs::write(root.path().join("mode"), "remove_first").unwrap();
+        let b = client
+            .get(format!("{endpoint}/request-B?hostId=fixture-host"))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(b["state"], "actionable");
+        let b_hash = b["detailHash"].as_str().unwrap().to_owned();
+        fs::remove_file(root.path().join("mode")).unwrap();
+        let blocked = client
+            .get(format!("{endpoint}/request-B?hostId=fixture-host"))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        let early = answer("request-B", "allow", &b_hash).await;
+        assert_eq!(
+            early["state"], "not_attempted",
+            "B own genuine hash must not bypass earlier A"
+        );
+        assert_ne!(blocked["state"], "actionable");
+        assert!(blocked.get("detailHash").is_none() && blocked.get("detail").is_none());
+        assert!(!root.path().join("synthetic_respond_marker").exists());
         // A selected request disappearing or changing must never turn into B.
         fs::write(root.path().join("mode"), "remove_first").unwrap();
         assert_eq!(
@@ -402,7 +430,7 @@ async fn run_case(scenario: &str) {
         fs::remove_file(root.path().join("mode")).unwrap();
         assert_eq!(
             answer("request-B", "allow", &hash).await["state"],
-            "detail_changed"
+            "not_attempted"
         );
         assert!(!root.path().join("synthetic_respond_marker").exists());
         let first = answer("request-A", "allow", &hash).await;
@@ -425,6 +453,21 @@ async fn run_case(scenario: &str) {
             assert_eq!(next["permissionId"], "request-B");
             assert_eq!(next["pendingCount"], 2);
             assert_eq!(next["position"], 2);
+            let b = client
+                .get(format!("{endpoint}/request-B?hostId=fixture-host"))
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap();
+            assert_eq!(b["state"], "actionable");
+            assert_eq!(b["detailHash"], b_hash);
+            assert_eq!(
+                answer("request-A", "allow", &hash).await["state"],
+                "request_gone",
+                "prior exact replay is retained after A disappears"
+            );
             assert_eq!(next["detail"]["command"], "printf request-B");
             assert_eq!(
                 fs::read_to_string(root.path().join("synthetic_respond_marker"))
@@ -454,6 +497,20 @@ async fn run_case(scenario: &str) {
             assert_eq!(
                 next["state"], "unknown",
                 "uncertain A remains ordered; no advance to B"
+            );
+            let blocked = client
+                .get(format!("{endpoint}/request-B?hostId=fixture-host"))
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap();
+            assert_ne!(blocked["state"], "actionable");
+            assert!(blocked.get("detailHash").is_none() && blocked.get("detail").is_none());
+            assert_eq!(
+                answer("request-B", "allow", &b_hash).await["state"],
+                "not_attempted"
             );
             assert_eq!(next["pendingCount"], 3);
             assert_eq!(next["permissionId"], "");
