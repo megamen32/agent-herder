@@ -171,7 +171,7 @@ function render(id) {
   return `<!doctype html><html data-theme-account-id="${account}" data-theme-user-id="${user}"><meta charset="utf-8"><title>Fixture</title><main></main>
   <form><div id="prompt-textarea" contenteditable="true" role="textbox" data-composer-markdown style="min-height:20px;white-space:pre-wrap"></div>
   <input id="upload-files" type="file" multiple hidden><button id="composer-submit-button" data-testid="send-button" aria-label="Send message" type="submit">Send</button>
-  <button type="button" data-stop data-testid="stop-button" aria-label="Stop generating" hidden>Stop</button></form><script>(${pageMain})(...${args})</script></html>`;
+  <button type="button" data-stop data-composer-primary-action="" aria-label="Stop" hidden>Stop</button></form><script>(${pageMain})(...${args})</script></html>`;
 }
 const requests = {};
 // A reply Chrome refuses (it repeats a dropped connection by itself).
