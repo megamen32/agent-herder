@@ -562,6 +562,25 @@ mod tests {
     }
 
     #[test]
+    fn captionless_file_rows_remain_visible_without_changing_unreadable_rows() {
+        let mut named=item("file-only","person","ignored");
+        named["content"]=json!({"attachments":[{"file":{"name":"only.txt","mime_type":"text/plain"}}]});
+        let mut invalid=named.clone(); invalid["id"]=json!("invalid"); invalid["content"]["attachments"][0]["file"]["name"]=json!(7);
+        let page=json!({"items":[named.clone(),invalid],"prev_cursor":null,"next_cursor":null});
+        let rows=messages(&page,"person");
+        assert_eq!(rows.len(),1);
+        assert_eq!(rows[0].text,"");
+        assert_eq!(rows[0].attachments[0].name,"only.txt");
+        let tbo=format!("{HEX64}~{TAIL}");
+        let doc=json!({"id":tbo,"messaging_room_id":TAIL,"owner_account_user_id":"person"});
+        let strict=json!({"items":[named],"prev_cursor":null,"next_cursor":null});
+        let FirstHistory::Page(history)=first_history(&tbo,&doc,&strict,20).unwrap() else {panic!("strict history must remain strict")};
+        let visible=history.finish().unwrap().messages;
+        assert_eq!(visible.len(),1);
+        assert_eq!(visible[0].attachments[0].name,"only.txt");
+    }
+
+    #[test]
     fn table_room_messages_become_a_transcript_by_author() {
         let page = json!({"items": [
             item("m1", "person", "hello"),
