@@ -138,6 +138,7 @@ for line in sys.stdin:
 async fn explicit_permission_button_reaches_registered_declared_ahap_owner() {
     let root=tempfile::Builder::new().prefix("herder-permission-red-")
         .tempdir_in(std::env::var_os("HOME").unwrap()).unwrap();
+    fs::set_permissions(root.path(),fs::Permissions::from_mode(0o700)).unwrap();
     seed(root.path(),"chatgpt");
     fs::write(root.path().join("adapter.py"),ADAPTER).unwrap();
     let profile=root.path().join("owner.json");
