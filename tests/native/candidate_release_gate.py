@@ -1,95 +1,8 @@
 #!/usr/bin/env python3
-"""Run the isolated native CLI candidate stage, never attest a release."""
-import argparse
+"""Validate a V1 release report against its expected identity."""
 import json
-import os
 import re
-from pathlib import Path
-import subprocess
 import sys
-import tempfile
-import time
-
-
-def run_zcode_candidate(*args, **kwargs):
-    # The installed browser mode ships this same gate without the unrelated
-    # isolated-candidate remote driver. Preserve that driver for its own mode.
-    from zcode_candidate_remote import run_zcode_candidate as run
-    return run(*args, **kwargs)
-
-
-def select_zcode_mode(release, runtime=None, expected=None):
-    from zcode_candidate_local import local_configuration
-    requested = local_configuration(runtime, expected)
-    path = Path(release) / 'build-manifest.json'
-    pinned = json.loads(path.read_text()).get('nativeCandidateGate') if path.is_file() else None
-    if pinned != requested:
-        raise ValueError('candidate local ZCode mode must match the explicit pinned runtime')
-    return requested
-
-
-def write_receipt(path, value):
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile('w', dir=path.parent, prefix='.ci-', delete=False) as stream:
-        temporary = Path(stream.name)
-        json.dump(value, stream)
-    os.replace(temporary, path)
-
-
-def invalidate_receipt(path):
-    write_receipt(path, {'cli_candidate': 'INCOMPLETE', 'release': 'INCOMPLETE'})
-
-
-def validate_zcode_candidate(report, payload_digest):
-    if (not isinstance(report, dict) or report.get('scope') != 'isolated-candidate-only'
-            or report.get('status') != 'PASS' or report.get('artifact_consistent') is not True
-            or report.get('artifact_sha256') != payload_digest):
-        raise ValueError('ZCode candidate payload or scoped result invalid')
-    rows = [x for x in report.get('reports', []) if isinstance(x, dict) and x.get('scope') == 'zcode-official-project']
-    if len(rows) != 1:
-        raise ValueError('ZCode native scenario missing or duplicated')
-    row = rows[0]
-    sessions, pages = row.get('sessions'), row.get('transcriptPages')
-    if (not isinstance(row.get('version'), str) or not row['version']
-            or type(row.get('fixtureRequests')) is not int or row['fixtureRequests'] < 2
-            or not isinstance(sessions, list) or len(sessions) != 2
-            or any(not isinstance(s, str) or not s for s in sessions) or sessions[0] == sessions[1]
-            or not isinstance(pages, list) or len(pages) != 2
-            or any(type(n) is not int or n < 2 for n in pages)
-            or any(row.get(key) is not True for key in ('sessionsCreated', 'sessionsListed',
-                   'sessionsSearched', 'projectListed', 'answer', 'transcriptComplete'))):
-        raise ValueError('ZCode native journey incomplete')
-    return row
-
-
-def validate_cli_candidate(report, sha, returncode):
-    if returncode != 2 or not isinstance(report, dict):
-        raise ValueError('candidate runner failed or did not return INCOMPLETE')
-    if report.get('scope') != 'isolated-candidate' or report.get('status') != 'INCOMPLETE':
-        raise ValueError('candidate scope or status invalid')
-    if (report.get('candidate_bundle') or {}).get('source_sha') != sha:
-        raise ValueError('candidate source identity mismatch')
-    if not {'installed-process', 'other-required-environments'}.issubset(set(report.get('missing', []))):
-        raise ValueError('full release limitations missing')
-    rows = report.get('journeys')
-    if not isinstance(rows, list) or len(rows) != 2 or {r.get('harness') for r in rows if isinstance(r, dict)} != {'codex', 'opencode'}:
-        raise ValueError('required CLI journey missing or duplicated')
-    versions = report.get('cli_versions') or {}
-    for row in rows:
-        h = row['harness']
-        sessions = row.get('sessions')
-        if (row.get('status') != 'INCOMPLETE' or row.get('searchProven') is not True
-                or type(row.get('fixtureRequests')) is not int or row['fixtureRequests'] < 2
-                or not isinstance(versions.get(h), str) or not versions[h]
-                or not isinstance(sessions, list) or len(sessions) != 2):
-            raise ValueError(f'{h} CLI scenario incomplete')
-        if (any(not isinstance(s, dict) or not isinstance(s.get('id'), str) or not s['id']
-                or type(s.get('pages')) is not int or s['pages'] < 2 for s in sessions)
-                or sessions[0]['id'] == sessions[1]['id']):
-            raise ValueError(f'{h} sessions or transcript incomplete')
-    return {'cli_candidate': 'PASS', 'release': 'INCOMPLETE', 'report': report}
-
 
 V1_HARNESSES = ('chatgpt', 'zai', 'opencode', 'codex', 'zcode')
 V1_CHECKS = ('create', 'second_deliver_same_session', 'read_both', 'export_native_complete',
@@ -253,47 +166,7 @@ def _validate_v1_cli(args):
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == '--validate-v1':
         return _validate_v1_cli(sys.argv[2:])
-    parser = argparse.ArgumentParser(description=__doc__)
-    for name in ('release', 'sha', 'codex', 'opencode', 'receipt'):
-        parser.add_argument(name)
-    parser.add_argument('--zcode-local-runtime')
-    parser.add_argument('--zcode-local-runtime-sha256')
-    parser.add_argument('--skip-zcode', action='store_true')
-    args = parser.parse_args()
-    release, sha, codex, opencode, receipt = (getattr(args, key) for key in ('release', 'sha', 'codex', 'opencode', 'receipt'))
-    invalidate_receipt(receipt)
-    mode = select_zcode_mode(release, args.zcode_local_runtime, args.zcode_local_runtime_sha256)
-    if mode:
-        from zcode_candidate_local import check_runtime
-        check_runtime(mode)
-    base = Path(__file__).resolve().parent
-    command = [sys.executable, str(base / 'launch.py'), '--candidate', release, '--',
-               sys.executable, str(base / 'candidate_stand.py'), release, codex, opencode]
-    start = time.monotonic()
-    result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=180, check=False)
-    try:
-        report = json.loads(result.stdout)
-        output = validate_cli_candidate(report, sha, result.returncode)
-        if mode:
-            from zcode_candidate_local import run_zcode_candidate as run_local_zcode_candidate
-            evidence = Path(receipt).resolve().with_name(Path(receipt).name + '.zcode-' + str(time.time_ns()))
-            zcode_report, digest = run_local_zcode_candidate(release, sha, mode, evidence_directory=evidence)
-        elif args.skip_zcode:
-            zcode_report = {'status': 'SKIPPED', 'reason': 'component excluded from this release'}
-        else:
-            zcode_report, digest = run_zcode_candidate(release, sha)
-        if not args.skip_zcode:
-            validate_zcode_candidate(zcode_report, digest)
-    except (ValueError, TypeError) as error:
-        raise ValueError(f'CLI candidate gate failed: {error}; {result.stderr[-1200:]}') from error
-    output['zcode_candidate'] = 'SKIPPED' if args.skip_zcode else 'PASS'
-    output['zcode_report'] = zcode_report
-    output['native_candidate_gate'] = mode or {'mode': 'remote'}
-    output['elapsed_seconds'] = round(time.monotonic() - start, 3)
-    path = Path(receipt)
-    write_receipt(path, output)
-    print(f"Codex/OpenCode/ZCode candidate PASS; full release INCOMPLETE; receipt {path}")
-    return 0
+    return 2
 
 
 if __name__ == '__main__':

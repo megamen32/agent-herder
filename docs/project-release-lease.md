@@ -232,7 +232,7 @@ separate; no owner runtime is changed by this refactor.
 
 ## Deploy guard: only main reaches live
 
-Rollout (build-release-candidate.py, rollout-candidate.py node and controller paths, via
+Rollout (rollout-candidate.py node and controller paths, via
 ReleaseGate.candidate_descends_from) enforces in deploy/fleet/main_guard.py, with no flag bypass:
 
 1. After a fresh fetch, the candidate commit must be reachable from origin/main. Otherwise:

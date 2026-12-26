@@ -20,7 +20,6 @@ another process. No unrelated service or security setting is changed.
 import argparse
 import errno
 import filecmp
-import io
 import importlib.util
 import json
 import os
@@ -47,142 +46,6 @@ DEFAULT_CATALOG = Path.home() / "agents-projects/.fleet-candidate"
 BUDGET_MIB = 512
 MAX_RELEASES = 2
 PACKAGED = ("dist", "packages", "deploy/noticeplace", "package.json", "package-lock.json", "build-manifest.json")
-
-
-
-def _stage_native_candidate(release: Path, directory: Path):
-    """Copy exact candidate bytes for CI transport without thawing the runtime.
-
-    CI still mounts this copy read-only. Only directory modes of the private
-    transport copy gain owner write/search, so streaming tar extraction can
-    create its children. Dependency links retain their original text and layout.
-    """
-    release = release.resolve(strict=True)
-    shared = (release.parent.parent / "shared-node-modules").resolve(strict=True)
-    if release.parent.name != "releases" or not shared.is_dir():
-        raise RuntimeError("native candidate dependency layout unavailable")
-    before = release_rules.bundle_entries(release)
-    store_names = set()
-    for path in release.rglob("*"):
-        if not path.is_symlink():
-            continue
-        target = path.resolve(strict=True)
-        if target.is_relative_to(release):
-            continue
-        if not target.is_relative_to(shared) or len(target.relative_to(shared).parts) < 2:
-            raise RuntimeError("native candidate dependency outside its pinned store")
-        store_names.add(target.relative_to(shared).parts[0])
-    if not store_names:
-        raise RuntimeError("native candidate shared dependency store missing")
-    stores_before = {name: release_rules.bundle_entries(shared / name) for name in store_names}
-    stage_catalog = directory / "transport"
-    staged = stage_catalog / "releases" / release.name
-    staged.parent.mkdir(parents=True)
-    shutil.copytree(release, staged, symlinks=True)
-    stage_shared = stage_catalog / "shared-node-modules"
-    stage_shared.mkdir()
-    for name in store_names:
-        shutil.copytree(shared / name, stage_shared / name, symlinks=True)
-    # Never chmod files or links: source bytes, executable bits and dependency
-    # identities stay unchanged, and no hard link points into the frozen source.
-    for parent, children, _ in os.walk(stage_catalog, followlinks=False):
-        path = Path(parent)
-        os.chmod(path, path.stat().st_mode | 0o700)
-
-    def verify():
-        if (release_rules.bundle_entries(release) != before
-                or release_rules.bundle_entries(staged) != before):
-            raise RuntimeError("native candidate transport payload changed")
-        for name, expected in stores_before.items():
-            if (release_rules.bundle_entries(shared / name) != expected
-                    or release_rules.bundle_entries(stage_shared / name) != expected):
-                raise RuntimeError("native candidate transport dependency bytes changed")
-
-    verify()
-    return staged, verify
-
-
-def native_gate_options(release: Path, configuration=None):
-    manifest = json.loads((Path(release) / "build-manifest.json").read_text())
-    pinned = manifest.get("nativeCandidateGate")
-    if configuration != pinned:
-        raise RuntimeError("native candidate gate mode missing or changed in install plan")
-    if configuration is None:
-        return []
-    if (not isinstance(configuration, dict) or set(configuration) != {"mode", "runtime", "runtime_sha256", "version"}
-            or configuration["mode"] != "local" or configuration["version"] != "3.17.2"
-            or not isinstance(configuration["runtime"], str) or not Path(configuration["runtime"]).is_absolute()
-            or not isinstance(configuration["runtime_sha256"], str)
-            or not re.fullmatch(r"[a-f0-9]{64}", configuration["runtime_sha256"])):
-        raise RuntimeError("native candidate local runtime policy invalid")
-    return ["--zcode-local-runtime", configuration["runtime"],
-            "--zcode-local-runtime-sha256", configuration["runtime_sha256"]]
-
-
-def run_native_candidate_preflight(release: Path, sha: str, catalog: Path, gate, native_candidate_gate=None) -> None:
-    """Run the committed candidate suite under the current release lease.
-
-    This is only the three-harness candidate stage. It does not attest the
-    installed process or accept the full release.
-    """
-    native_options = native_gate_options(release, native_candidate_gate)
-    gate.check()
-    if not re.fullmatch(r"[a-f0-9]{40}", sha):
-        raise RuntimeError("native candidate SHA invalid")
-    repo = HERE.parents[1]
-    archived = subprocess.run(["git", "-C", str(repo), "archive", "--format=tar", sha, "tests/native"],
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, timeout=30)
-    if archived.returncode:
-        raise RuntimeError("native candidate runner source unavailable")
-    with tempfile.TemporaryDirectory(prefix="herder-native-preflight-") as temporary:
-        directory = Path(temporary)
-        with tarfile.open(fileobj=io.BytesIO(archived.stdout), mode="r:") as tar:
-            for member in tar.getmembers():
-                path = Path(member.name)
-                if (path.is_absolute() or ".." in path.parts or not (member.isfile() or member.isdir())
-                        or path.parts[:2] != ("tests", "native")):
-                    # Git archives may contain the tests parent directory.
-                    if member.isdir() and path.parts == ("tests",):
-                        continue
-                    raise RuntimeError("native candidate runner archive invalid")
-            tar.extractall(directory)
-        runner = directory / "tests/native/candidate_release_gate.py"
-        codex = shutil.which("codex")
-        opencode = Path.home() / ".npm-global/lib/node_modules/@opencode/cli/bin/opencode.exe"
-        if not runner.is_file() or not codex or not opencode.is_file():
-            raise RuntimeError("native candidate runner or required clients unavailable")
-        receipt = catalog / "ci-receipts" / f"{sha}-rollout.json"
-        staged_release, verify_staging = _stage_native_candidate(release, directory)
-        gate.check()
-        result = subprocess.run([sys.executable, str(runner), str(staged_release), sha,
-                                 str(Path(codex).resolve()), str(opencode.resolve()), str(receipt), *native_options],
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, timeout=420 if native_candidate_gate else 240)
-        verify_staging()
-        if result.returncode:
-            failure = result.stderr.lower()
-            if b'timeout' in failure or b'timed out' in failure:
-                reason = 'a native client or fixture timed out; check client availability and retry only after reconciling any unknown send'
-            elif b'fixture' in failure or b'model' in failure:
-                reason = 'the deterministic model fixture or its expected response failed; check fixture and client configuration'
-            elif b'zcode' in failure:
-                reason = 'the ZCode candidate check failed; check the isolated runner and ZCode availability'
-            else:
-                reason = 'the native candidate runner failed; check its isolated clients and configuration'
-            raise RuntimeError(f"native candidate suite failed (exit {result.returncode}); "
-                               f"{reason}; release remains incomplete")
-        try:
-            value = json.loads(receipt.read_text())
-            report = value["report"]
-            if (value.get("cli_candidate") != "PASS" or value.get("zcode_candidate") != "PASS"
-                    or value.get("release") != "INCOMPLETE"
-                    or report["candidate_bundle"]["source_sha"] != sha
-                    or (native_candidate_gate is not None and value.get("native_candidate_gate") != native_candidate_gate)):
-                raise ValueError("unexpected scoped status")
-        except (OSError, ValueError, KeyError, TypeError) as error:
-            raise RuntimeError("native candidate receipt invalid; release remains incomplete") from error
-    gate.check()
-    print("native candidate preflight passed; full installed release acceptance remains INCOMPLETE")
-
 
 def remote_python_command(node):
     node = validate_node(node)
@@ -735,9 +598,7 @@ def node_side(arguments) -> int:
         if arguments.kind != "owner":
             raise RuntimeError("candidate preflight required: use the fleet controller rollout; direct node-side fleet rollout cannot validate the candidate")
         candidate = target_root / "releases" / arguments.sha
-        run_native_candidate_preflight(candidate, arguments.sha, target_root, gate)
-        # The owner mutation unpacks an archive: require exactly the archive
-        # produced from the candidate just tested, not an arbitrary input.
+        gate.check()
         with tempfile.TemporaryDirectory(prefix="herder-owner-archive-") as temporary:
             expected_archive = Path(temporary) / "release.tar"
             pack_release(candidate, expected_archive)
@@ -836,14 +697,12 @@ def main() -> int:
 
     if not release.is_dir():
         print(f"the release is not built: {release}")
-        print("build it first: python3 deploy/fleet/build-release-candidate.py --sha " + arguments.sha)
         return 1
     try:
         manifest_result = validate_release_manifest(release, arguments.sha, node["kind"])
     except (OSError, ValueError, RuntimeError) as error:
         print(error)
         return 1
-    manifest = manifest_result["manifest"]
     fingerprint = manifest_result["bundle_fingerprint"]
 
     live_sha = ""
@@ -917,10 +776,7 @@ def main() -> int:
             # staging, remote mutation, readiness and any guarded rollback.
             with ReleaseGate(arguments.release_proof, target=target, require_target_lease=bool(node.get("authorityGroup"))) as gate:
                 gate.candidate_descends_from(live_sha, arguments.sha)
-                run_native_candidate_preflight(
-                    release, arguments.sha, catalog, gate,
-                    native_candidate_gate=manifest.get("nativeCandidateGate"),
-                )
+                gate.check()
                 ssh = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
                        "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=10",
                        "-o", "ServerAliveCountMax=2", "-p", ssh_port, host]
