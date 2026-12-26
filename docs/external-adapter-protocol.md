@@ -235,7 +235,7 @@ reread target state. A JSON-RPC ID is not a deduplication key.
 | `listActiveSessions` | — | AgentSession[] | O | read |
 | `getSessionSnapshotReceipt` | — | SessionSnapshotReceipt | O | read |
 | `findNamedSessions` | name, cwd | AgentSession[] | O | read |
-| `getSession` | id, options?:{includeMetrics?:boolean, includeLimit?:boolean} | AgentSession? (Claude Web: meta.limit on request) | R | read |
+| `getSession` | id, options?:{includeMetrics?:boolean, includeLimit?:boolean, attachmentDeliveryOnly?:boolean} | AgentSession? (Claude Web: meta.limit on request); SessionAttachmentMetadata only with the opt-in attachment option | R | read |
 | `getNativeWorkspaceDirectory` | id | {hostId,harness,sessionId,cwd}? | O | read |
 | `getParent` | id | AgentSession? | O | read |
 | `listChildren` | id | AgentSession[] | O | read |

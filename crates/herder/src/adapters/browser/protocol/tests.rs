@@ -537,5 +537,8 @@ async fn exact_session_attachment_metadata_read_does_not_open_a_browser() {
     let metadata = runner.dispatch_once("getSession", &json!({"id":id,"options":{"attachmentDeliveryOnly":true}})).await.unwrap();
     assert_eq!(metadata["id"], id);
     assert_eq!(metadata["meta"]["attachmentDelivery"]["imageInput"], true);
+    assert!(jsonschema::is_valid(&crate::adapters::ahap_contract::by_name("getSession").unwrap().result_schema(), &metadata));
+    let typed = serde_json::from_value::<crate::adapters::ahap_contract::GetSessionResult>(metadata.clone()).unwrap();
+    assert_eq!(serde_json::to_value(typed).unwrap(), metadata);
     assert!(runner.sessions.is_none());
 }
