@@ -1,9 +1,7 @@
-//! `GET /api/sessions/active` and `GET /api/sessions/activity/goals`: the
-//! "working now" inventory the web UI reads. The panel's session list is the
-//! only source: a session whose list status is `running` or `needs_input` is
-//! active, observed at the moment of the read. Goals have no Rust source yet,
-//! so the goals route says so and the UI reads it as no goals. The session
-//! target routes (`/api/session-target`) live in `active/target.rs`.
+//! `GET /api/sessions/active`: the "working now" inventory the web UI reads.
+//! The panel's session list is the only source: a session whose list status is
+//! `running` or `needs_input` is active, observed at the moment of the read.
+//! The session target routes (`/api/session-target`) live in `active/target.rs`.
 use super::*;
 use chrono::{DateTime, SecondsFormat};
 
@@ -243,19 +241,9 @@ pub(super) async fn list_active(
     )))
 }
 
-/// The goals of the sessions have no Rust source yet: the UI reads this as no goals.
-pub(super) fn goals_body() -> Value {
-    json!({"goals": [], "source": "unavailable", "reason": "runtime_state_unavailable"})
-}
-
-async fn goals() -> Json<Value> {
-    Json(goals_body())
-}
-
 pub(super) fn routes() -> Router<Panel> {
     Router::new()
         .route("/api/sessions/active", get(list_active))
-        .route("/api/sessions/activity/goals", get(goals))
         .merge(target::routes())
         .merge(shared_tasks::routes())
         .merge(unfinished::routes())
@@ -476,13 +464,5 @@ mod tests {
         ] {
             assert!(parse(limit, offset).is_err(), "{limit:?} {offset:?}");
         }
-    }
-
-    #[test]
-    fn goals_are_unavailable_until_a_runtime_source_exists() {
-        assert_eq!(
-            goals_body(),
-            json!({"goals": [], "source": "unavailable", "reason": "runtime_state_unavailable"})
-        );
     }
 }

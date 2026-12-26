@@ -2,7 +2,6 @@
 //! The durable state is the files the Rust judge already reads (`autopilot-policy.json`,
 //! `sessions.json` in the autopilot state directory). The decisions are
 //! in the pure sibling modules; these handlers read, decide, write and respond.
-//! Goal control has no Rust backend yet and answers as unavailable.
 mod choice_status;
 #[cfg(test)]
 mod choice_status_http_tests;
@@ -24,7 +23,6 @@ pub(super) fn routes() -> Router<Panel> {
         .route("/api/autopilot/overview", get(overview))
         .route("/api/autopilot/sessions/{harness}/{id}/choice-status", get(choice_status::get))
         .route("/api/autopilot/policy", get(get_policy).put(put_policy))
-        .route("/api/autopilot/goals/{harness}/{id}", get(goal).put(put_goal))
         .route(
             "/api/autopilot/sessions/{harness}/{id}",
             get(session).put(put_session).delete(delete_session),
@@ -96,17 +94,6 @@ async fn put_policy(Json(body): Json<Value>) -> Reply {
             }
         }
     })
-}
-
-async fn goal() -> Reply {
-    Ok(Json(json!({"available": false, "goal": null, "reason": "goal_control_not_ported"})))
-}
-
-async fn put_goal() -> Reply {
-    Err((
-        StatusCode::NOT_IMPLEMENTED,
-        Json(json!({"available": false, "error": "goal_control_not_ported"})),
-    ))
 }
 
 #[derive(Deserialize)]
