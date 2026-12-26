@@ -76,6 +76,11 @@ pub(super) fn dot_steps(ends: &[(&str, u128)], outcome: &Result<String, BrowserS
     format!("chatgpt Dot send steps ms:{} outcome={outcome}", steps.collect::<String>())
 }
 
+/// A read of a Dot room that had to ask for older pages; the newest page alone says nothing.
+pub(super) fn dot_pages(pages: usize, older_ms: u128) -> Option<String> {
+    (pages > 1).then(|| format!("chatgpt Dot room read: pages={pages} older_ms={older_ms}"))
+}
+
 /// The shape (never the ids) of one first-send receipt read, for the steps that did not end the wait.
 pub(super) fn receipt(attempt: u64, read: Option<&serde_json::Value>) -> String {
     match read {
@@ -152,4 +157,10 @@ fn an_unknown_step_names_itself_and_stays_short() {
     assert_eq!(unknown_step("click", &click), "chatgpt native op=click unknown result=Ok(String(\"unknown\"))");
     let long = unknown_step("fill", &"x\n".repeat(400));
     assert!(long.len() < 200 && !long.contains('\n'));
+}
+
+#[test]
+fn only_a_room_read_with_older_pages_leaves_a_line() {
+    assert_eq!(dot_pages(1, 0), None);
+    assert_eq!(dot_pages(3, 4100).as_deref(), Some("chatgpt Dot room read: pages=3 older_ms=4100"));
 }
