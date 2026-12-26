@@ -131,9 +131,92 @@ export async function composerAttachmentBody(file: File): Promise<string> {
   });
 }
 
+type AttachmentKind = "image" | "file";
+type FileFacts = {size:number;type:string};
+type PhotoAction = {action:"keep"|"shrink";maxBytes:number};
+type AttachmentPlan = {kind:"ready";plan:PhotoAction[]}|{kind:"refuse";error:string};
+const MAX_PHOTO_DECODE_BYTES=16*1024*1024;
+
+export function planComposerAttachments(controls:AttachmentControls,existing:readonly number[],files:readonly FileFacts[],kind:AttachmentKind):AttachmentPlan {
+  const refuse=(error:string):AttachmentPlan=>({kind:"refuse",error});
+  if(!controls.target||!controls.instanceRef||!controls.sessionRef||!(kind==="image"?controls.imageInput:controls.fileInput))return refuse(attachmentUnavailable);
+  const sizes=[...existing,...files.map(file=>file.size)];
+  const error=attachmentBudgetError(controls,sizes);
+  if(!error)return {kind:"ready",plan:files.map(file=>({action:"keep",maxBytes:file.size}))};
+  if(!controls.maxBytes||!controls.maxFiles||sizes.length>controls.maxFiles||sizes.some(size=>!Number.isSafeInteger(size)||size<0)||kind!=="image")return refuse(error);
+  const jpeg=files.map((file,index)=>({file,index})).filter(({file})=>file.type==="image/jpeg"&&file.size<=MAX_PHOTO_DECODE_BYTES).sort((a,b)=>a.file.size-b.file.size);
+  const resizable=new Set(jpeg.map(({index})=>index));
+  let remaining=controls.maxBytes-existing.reduce((a,b)=>a+b,0)-files.reduce((sum,file,index)=>sum+(resizable.has(index)?0:file.size),0);
+  if(!jpeg.length||remaining<=0)return refuse(error);
+  const plan:PhotoAction[]=files.map(file=>({action:"keep",maxBytes:file.size}));
+  for(let offset=0;offset<jpeg.length;offset++){
+    const {file,index}=jpeg[offset],share=Math.floor(remaining/(jpeg.length-offset));
+    const maxBytes=Math.min(file.size,share);
+    if(maxBytes<=0&&file.size>0)return refuse(error);
+    plan[index]={action:file.size<=share?"keep":"shrink",maxBytes};
+    remaining-=maxBytes;
+  }
+  return {kind:"ready",plan};
+}
+
+export function photoDimensions(width:number,height:number,maxEdge:number):{width:number;height:number}{
+  if(!positiveInteger(width)||!positiveInteger(height)||!positiveInteger(maxEdge))throw new Error("Не удалось определить размер фото.");
+  const scale=Math.min(1,maxEdge/Math.max(width,height));
+  return {width:Math.max(1,Math.round(width*scale)),height:Math.max(1,Math.round(height*scale))};
+}
+
+/** Decode with EXIF orientation applied, then render pixels to JPEG locally.
+ * No image bytes leave the composer unless the complete selection fits. */
+export async function shrinkComposerPhoto(file:File,maxBytes:number):Promise<File>{
+  if(file.type!=="image/jpeg"||file.size>MAX_PHOTO_DECODE_BYTES||!positiveInteger(maxBytes))throw new Error("Не удалось уменьшить фото.");
+  const signature=new Uint8Array(await file.slice(0,3).arrayBuffer());
+  if(signature[0]!==255||signature[1]!==216||signature[2]!==255)throw new Error("Содержимое файла не соответствует формату JPEG.");
+  const bitmap=await createImageBitmap(file,{imageOrientation:"from-image"});
+  try{
+    if(bitmap.width*bitmap.height>40_000_000)throw new Error("Фото слишком большое для обработки в браузере.");
+    const canvas=document.createElement("canvas"),context=canvas.getContext("2d");
+    if(!context)throw new Error("Не удалось уменьшить фото.");
+    let edge=Math.min(2000,Math.max(bitmap.width,bitmap.height));
+    for(let attempt=0;attempt<4;attempt++){
+      const dimensions=photoDimensions(bitmap.width,bitmap.height,edge);
+      canvas.width=dimensions.width;canvas.height=dimensions.height;
+      context.drawImage(bitmap,0,0,canvas.width,canvas.height);
+      const blob=await new Promise<Blob|null>(resolve=>canvas.toBlob(resolve,"image/jpeg",0.85));
+      if(!blob||blob.type!=="image/jpeg"||!blob.size)throw new Error("Не удалось уменьшить фото.");
+      if(blob.size<=maxBytes&&blob.size<file.size)return new File([blob],file.name,{type:"image/jpeg",lastModified:file.lastModified});
+      if(edge<=640)break;
+      edge=Math.max(640,Math.min(edge-1,Math.floor(edge*Math.min(0.85,Math.sqrt(maxBytes/blob.size)*0.95))));
+    }
+    throw new Error("Фото не помещается в оставшийся лимит вложений.");
+  }finally{bitmap.close();}
+}
+
+export const photoReductionLabel=(bytes:number)=>`Фото уменьшено до ${(bytes/(1024*1024)).toLocaleString("ru-RU",{maximumFractionDigits:2})} МБ`;
+
+type PreparedAttachment={file:File;reducedBytes?:number};
+type UploadOptions={kind:AttachmentKind;current:()=>AttachmentControls|undefined;resize?:(file:File,maxBytes:number)=>Promise<File>};
+
 export async function uploadComposerAttachments<T>(files: FileList, controls: AttachmentControls, existing: readonly {bytes:number}[],
-  send: (file: File, dataBase64: string) => Promise<T>, saved: (item: T) => void): Promise<void> {
-  const selected=Array.from(files), error=attachmentBudgetError(controls,[...existing.map(f=>f.bytes),...selected.map(f=>f.size)]);
-  if(error) throw new Error(error);
-  for (const file of selected) saved(await send(file, await composerAttachmentBody(file)));
+  send: (file: File, dataBase64: string) => Promise<T>, saved: (item: T, prepared:PreparedAttachment) => void,options:UploadOptions): Promise<void> {
+  const selected=Array.from(files),prior=existing.map(file=>file.bytes),plan=planComposerAttachments(controls,prior,selected,options.kind);
+  if(plan.kind==="refuse")throw new Error(plan.error);
+  const current=()=>{const value=options.current();if(!value||!sameAttachmentOwner(controls,value)||!(options.kind==="image"?value.imageInput:value.fileInput))throw new Error(attachmentUnavailable);return value;};
+  const prepared:PreparedAttachment[]=[];
+  for(const [index,file] of selected.entries()){
+    current();
+    const action=plan.plan[index];
+    if(action.action==="keep"){prepared.push({file});continue;}
+    const reduced=await (options.resize??shrinkComposerPhoto)(file,action.maxBytes);
+    current();
+    if(reduced.type!=="image/jpeg"||!reduced.size||reduced.size>action.maxBytes||reduced.size>=file.size)throw new Error("Фото не помещается в оставшийся лимит вложений.");
+    prepared.push({file:reduced,reducedBytes:reduced.size});
+  }
+  const validate=()=>{const error=attachmentBudgetError(current(),[...prior,...prepared.map(item=>item.file.size)]);if(error)throw new Error(error);};
+  // Prepare the entire batch before any upload. Keep existing draft entries on a failure.
+  validate();
+  for(const item of prepared){
+    const body=await composerAttachmentBody(item.file);
+    validate();
+    saved(await send(item.file,body),item);
+  }
 }
