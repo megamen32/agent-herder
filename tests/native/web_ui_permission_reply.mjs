@@ -7,7 +7,7 @@ const root = path.resolve(process.env.BUILD_DIR || 'dist/web-static');
 const origin='https://bezharness-permission-fixture.test';
 const browser=await chromium.launch({executablePath:process.env.HERDER_FIXTURE_CHROMIUM,args:['--no-sandbox']});
 try {
-  for (const outcomeA of ['request_gone','unknown','detail_changed','missing_detail','long_detail','resource_detail']) {
+  for (const outcomeA of ['request_gone','unknown','detail_changed','missing_detail','long_detail','resource_detail','long_resources']) {
     const hostId='fixture-host',harness='opencode',id='ses_fixture';
     const target={hostId,harness,sessionId:id};
     const session={id,harness,hostId,title:'Synthetic permission',cwd:'/workspace/fixture',status:'needs_input',needsPermission:true,meta:{}};
@@ -26,7 +26,7 @@ try {
           const permissionId=p.split('/').at(-1),body=req.postDataJSON();
           posts.push([permissionId,body]);
           if(permissionId==='permission_A')await holdA;
-          const state=permissionId==='permission_A'?(outcomeA==='detail_changed'&&changed?'request_gone':outcomeA):'request_gone';
+          const state=permissionId==='permission_A'?(['long_detail','long_resources'].includes(outcomeA)||outcomeA==='detail_changed'&&changed?'request_gone':outcomeA):'request_gone';
           if(state==='detail_changed'){
             changed=true;
             return route.fulfill({json:{target,permissionId,state,response:body.response,detailHash:body.detailHash,nonRetryable:false,ok:false}});
@@ -38,7 +38,7 @@ try {
         }
         if(method!=='GET')throw Error('unexpected mutation '+method+' '+p);
         if(p.endsWith('/permissions-actionable')){
-          const detail=outcomeA==='resource_detail'?{toolName:'Fixture tool',command:'a, b',resources:['a','b']}:outcomeA==='missing_detail'?{}:{toolName:'Fixture tool',reason:'Fixture reason',command:outcomeA==='long_detail'?'printf '+'x'.repeat(200):'printf '+pending+(changed&&pending==='permission_A'?' changed':'')};
+          const detail=outcomeA==='long_resources'?{toolName:'Fixture tool',command:'resource list',resources:['x'.repeat(150)+pending,'suffix-resource']}:outcomeA==='resource_detail'?{toolName:'Fixture tool',command:'a, b',resources:['a','b']}:outcomeA==='missing_detail'?{}:{toolName:'Fixture tool',reason:'Fixture reason',command:outcomeA==='long_detail'?'printf '+'x'.repeat(150)+pending:'printf '+pending+(changed&&pending==='permission_A'?' changed':'')};
           return route.fulfill({json:{target,permissionId:pending,state:'actionable',detail,detailHash:pending==='permission_A'?(changed?'c':'a').repeat(64):'b'.repeat(64)}});
         }
         if(p==='/api/fleet/hosts')return route.fulfill({json:{hosts:[],complete:true,defaultHostId:hostId,scopeKey:'fixture'}});
@@ -54,19 +54,28 @@ try {
         assert.equal(await allow.count(),0);assert.equal(posts.length,0);
         console.log('PASS missing meaningful detail native window');continue;
       }
+      if(outcomeA==='long_detail'||outcomeA==='long_resources'){
+        const longText=outcomeA==='long_detail'?'printf '+'x'.repeat(150)+'permission_A':JSON.stringify(['x'.repeat(150)+'permission_A','suffix-resource']);
+        await strip.getByText(Array.from(longText).slice(0,120).join('')+'…',{exact:true}).waitFor();
+        assert.equal(await allow.count(),0,'truncated native facts cannot expose Allow until full exact detail is inspected');
+        assert.equal(posts.length,0);
+        await strip.getByRole('button',{name:/Нужно разрешение/}).click();
+        if(outcomeA==='long_detail')await strip.getByText(longText,{exact:true}).waitFor();
+        else assert.deepEqual(JSON.parse(await strip.locator('[aria-label="Точные ресурсы полностью"]').innerText()),['x'.repeat(150)+'permission_A','suffix-resource']);
+        await allow.waitFor();
+        const sent=page.waitForRequest(r=>r.method()==='POST'&&r.url().endsWith('/permission_A'));
+        await allow.click();await sent;finishA();
+        await strip.getByText(/Запрос: permission_B/).waitFor();
+        assert.equal(await allow.count(),0,'new exact hash with same truncated prefix requires fresh full inspection');
+        assert.equal(posts.length,1);
+        console.log('PASS full bound inspection before Allow and reset for new hash '+outcomeA);continue;
+      }
       await allow.waitFor();
       if(outcomeA==='resource_detail'){
         const shown=strip.locator('[aria-label="Точные ресурсы"]');await shown.waitFor();assert.equal(await shown.innerText(),'["a","b"]');
         await strip.getByRole('button',{name:/Нужно разрешение/}).click();
         assert.deepEqual(JSON.parse(await strip.locator('[aria-label="Точные ресурсы полностью"]').innerText()),['a','b']);
         assert.equal(posts.length,0);console.log('PASS exact unjoined resource list visible');continue;
-      }
-      if(outcomeA==='long_detail'){
-        const command='printf '+'x'.repeat(200);
-        await strip.getByText(Array.from(command).slice(0,120).join('')+'…',{exact:true}).waitFor();
-        await strip.getByRole('button',{name:/Нужно разрешение/}).click();
-        await strip.getByText(command,{exact:true}).waitFor();
-        assert.equal(posts.length,0);console.log('PASS bounded summary and full literal detail');continue;
       }
       // Informed approval must show native details in the collapsed controls.
       await strip.getByText('Fixture tool',{exact:true}).waitFor();
