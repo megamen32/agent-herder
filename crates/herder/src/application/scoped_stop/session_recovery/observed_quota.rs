@@ -208,4 +208,55 @@ mod tests {
         rows().lock().unwrap().remove(&key);
     }
 
+    #[test]
+    fn actual_codex_error_only_native_serialization_matches_both_ids_and_explicit_end() {
+        use crate::{adapters::codex::{connection::CodexInstance, read::CodexReader},
+            application::scoped_stop::mcp_read::ScopedMessageReader, domain::address::NodeRef};
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("app-server"), r#"#!/usr/bin/python3
+import json, os, sys
+for line in sys.stdin:
+    req=json.loads(line)
+    if 'id' not in req: continue
+    if req['method']=='initialize':
+        result={'codexHome':os.path.realpath(os.environ['CODEX_HOME'])}
+    elif req['method']=='thread/items/list':
+        p=req['params']
+        assert p['sortDirection']=='asc' and p['cursor'] is None
+        mode=p['threadId']
+        user={'turnId':'failed-turn','item':{'type':'userMessage','id':'input','content':[{'type':'text','text':'fixture'}]}}
+        error={'turnId':'failed-turn','item':{'type':'error','id':'failure'}}
+        rows=[user,error]
+        if mode=='wrong-turn':user['turnId']='old-turn'
+        if mode=='newer':rows.append({'turnId':'new-turn','item':{'type':'userMessage','id':'new','content':[]}})
+        if mode=='assistant':rows.append({'turnId':'failed-turn','item':{'type':'agentMessage','id':'answer','text':'partial'}})
+        if mode=='duplicate':rows.append(user)
+        result={'data':rows,'nextCursor':None,'backwardsCursor':None}
+        if mode=='missing-end':del result['nextCursor']
+        if mode=='older-page':result['nextCursor']='next'
+        if mode=='backwards-page':result['backwardsCursor']='earlier'
+    else:raise AssertionError(req)
+    print(json.dumps({'id':req['id'],'result':result}),flush=True)
+"#).unwrap();
+        let mut reader = CodexReader::open(CodexInstance {
+            instance_id:"fixture".into(), executable:"/usr/bin/python3".into(), code_home:home.path().into(),
+            cwd:home.path().into(), socket_path:None,
+        }, Duration::from_secs(2)).unwrap();
+        let waiting = Waiting { observed_at_ms:1000, turn:"failed-turn".into(), input:"input".into() };
+        for (mode, expected) in [
+            ("complete",Some("input")), ("missing-end",None), ("older-page",None), ("backwards-page",None),
+            ("wrong-turn",None), ("newer",None), ("assistant",None), ("duplicate",None),
+        ] {
+            let address=SessionAddress{instance:InstanceRef{node:NodeRef("fixture-host".into()),instance_id:"fixture".into()},native_session_id:mode.into()};
+            let page=ScopedMessageReader::read_messages(&mut reader,&address).unwrap();
+            if mode=="complete" {
+                assert_eq!(page["messages"],json!([{"id":"input","turn_id":"failed-turn","role":"user","text":"fixture"}]));
+                assert!(!page.as_object().unwrap().contains_key("complete"),"ordinary completeness contract is unchanged");
+            }
+            assert_eq!(message_for_page(&page,&waiting).as_deref(),expected,"{mode}");
+            let public=crate::search::observation::public_page(page);
+            assert!(!public.as_object().unwrap().contains_key("_herder_quota_complete_ascending"));
+        }
+    }
+
 }
