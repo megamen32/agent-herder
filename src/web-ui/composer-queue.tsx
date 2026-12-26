@@ -85,3 +85,46 @@ export function ComposerQueue({entries,busy,pending,canSteer,onSteer,onCancel,on
     </div>}
   </div>)}</div>;
 }
+
+/** Attachment delivery requires an explicit declaration from the resolved
+ * session owner, not the first instance advertising this kind of harness. */
+type Target = { hostId?: string; harness?: string; sessionId?: string };
+export type AttachmentControls = { target?: Required<Target>; imageInput: boolean; fileInput: boolean };
+const unavailable: AttachmentControls = { imageInput: false, fileInput: false };
+export const attachmentUnavailable = "Передача вложений недоступна для выбранной сессии. Черновик сохранён.";
+
+const exact = (value: unknown, target: Target): value is Required<Target> => {
+  if (!value || typeof value !== "object" || !target.hostId || !target.harness || !target.sessionId) return false;
+  const v = value as Target;
+  return v.hostId === target.hostId && v.harness === target.harness && v.sessionId === target.sessionId;
+};
+
+export function attachmentControls(declaration: unknown, target: Target, verified: boolean): AttachmentControls {
+  if (!verified || !declaration || typeof declaration !== "object") return unavailable;
+  const d = declaration as {target?: unknown; instanceRef?: unknown; available?: unknown; imageInput?: unknown; fileInput?: unknown};
+  if (d.available !== true || !exact(d.target, target) || typeof d.instanceRef !== "string" || !d.instanceRef.trim()) return unavailable;
+  return { target: d.target, imageInput: d.imageInput === true, fileInput: d.fileInput === true };
+}
+
+/** Recheck the exact target before an existing draft or outbox entry is sent. */
+export function attachmentsBlocked(controls: AttachmentControls, target: Target, files?: readonly {kind?: string}[]): boolean {
+  return Boolean(files?.length && (!exact(controls.target, target) || files.some(file =>
+    file.kind === "file" ? !controls.fileInput : file.kind === undefined || file.kind === "image" ? !controls.imageInput : true)));
+}
+
+/** Read only the file explicitly selected in this composer. */
+export async function composerAttachmentBody(file: File, kind: "image" | "file"): Promise<string> {
+  if (file.size > (kind === "image" ? 5 : 16) * 1024 * 1024) throw new Error(kind === "image" ? "Изображение должно быть не больше 5 МБ." : "Файл должен быть не больше 16 МБ.");
+  return new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result).split(",")[1]);
+    reader.onerror = () => reject(new Error("Не удалось прочитать файл."));
+    reader.readAsDataURL(file);
+  });
+}
+
+export async function uploadComposerAttachments<T>(files: FileList, kind: "image" | "file", count: number,
+  send: (file: File, dataBase64: string) => Promise<T>, saved: (item: T) => void): Promise<void> {
+  if (count + files.length > 4) throw new Error("Можно прикрепить до четырёх файлов.");
+  for (const file of Array.from(files)) saved(await send(file, await composerAttachmentBody(file, kind)));
+}
