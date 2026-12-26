@@ -236,5 +236,6 @@ it("shows only a fresh exact scanner waiting receipt, never an eventual continua
     [{...proof,observedAtMs:"1000"}, "terminal",1001,false,undefined],
     [{...proof,state:"unknown"},"terminal",1001,false,undefined],
     [undefined,"terminal",1001,false,undefined],
-  ] as const) expect(quotaStopText(value,latest,now,pending)).toBe(expected);
+  ] as const) expect(quotaStopText(value,latest,now,pending,false)).toBe(expected);
+  for (const held of [true, undefined, null, "false", 0]) expect(quotaStopText(proof,"terminal",1001,false,held)).toBeUndefined();
 });
