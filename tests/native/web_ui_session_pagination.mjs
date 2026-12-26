@@ -14,7 +14,7 @@ const origin = 'http://bezharness-fixture.test';
   try {
    const hostId='pagination-fixture',harness='chatgpt',scope='pagination-fixture-scope';
    const rows=Array.from({length:firstSize+10},(_,i)=>({id:'chatgpt::pagination-'+i,harness,hostId,title:'Pagination fixture '+String(i).padStart(3,'0'),cwd:'/fixture',status:'idle',messageCount:1,meta:{}}));
-   const reads=[],writes=[];let phase=0;
+   const reads=[],writes=[];let phase=0,failRefresh=false;
    await pagination.addInitScript(()=>{
     const streams=new Set();
     window.EventSource=class {constructor(){streams.add(this);}close(){streams.delete(this);}};
@@ -30,6 +30,7 @@ const origin = 'http://bezharness-fixture.test';
     if(p==='/api/fleet/inventory')return r.fulfill({json:{hosts:[],pages:[],scopeKey:scope}});
     if(p==='/api/fleet/chats'||p==='/api/sessions'){
      const cursor=u.searchParams.get('cursor');reads.push({cursor,phase});
+     if(failRefresh&&!cursor)return r.fulfill({status:503,json:{error:"synthetic refresh failed"}});
      const ordered=phase>=2?rows.slice(1):rows;
      const offset=cursor==='page-2'?firstSize:cursor==='page-3'?firstSize+5:0;
      const first=ordered.slice(0,firstSize).map((row,i)=>phase&&i===0?{...row,title:phase===1?'Updated first row':'Unexpected paginated replacement'}:row);
@@ -67,12 +68,19 @@ const origin = 'http://bezharness-fixture.test';
    }
    await refresh.waitFor({timeout:2000});
    assert.equal(await pagination.getByRole('button',{name:/Догрузить ещё с сервера/}).count(),0,'stale offset cannot be used');
+   failRefresh=true;
+   const failedFallback=pagination.waitForResponse(res=>new URL(res.url()).pathname==='/api/sessions'&&res.status()===503);
+   await refresh.click();await failedFallback;
+   await pagination.waitForTimeout(100);
+   assert.equal(await refresh.count(),1,'failed explicit refresh keeps stale cursor action');
+   assert.equal(await older.count(),1);
+   failRefresh=false;
    await refresh.click();
    await pagination.getByRole('button',{name:/Догрузить ещё с сервера/}).waitFor();
    await pagination.getByRole('button',{name:/Догрузить ещё с сервера/}).click();
    const skipped=pagination.locator('.session-row').filter({hasText:rows[firstSize+5].title});
    await skipped.waitFor();
-   assert.deepEqual(reads.slice(beforeReads).map(row=>row.cursor),[null,'page-2'],'explicit reload uses fresh first page before next offset');
+   assert.deepEqual(reads.slice(beforeReads).map(row=>row.cursor),[null,null,null,'page-2'],'explicit reload uses fresh first page before next offset');
    assert.deepEqual(writes,[]);
    console.log('stale cursor refresh fixture',JSON.stringify({firstSize,reached:rows[firstSize+5].title,reads:reads.slice(beforeReads)}));
   } finally {await pagination.close();}

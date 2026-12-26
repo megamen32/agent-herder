@@ -167,7 +167,7 @@ export function EmptyChatActions({ onCreate, onShowAll, filtered }: { onCreate: 
   return <div className="empty-chat-actions"><button type="button" className="quiet-button" onClick={onCreate}>Новый чат</button>{filtered && <button type="button" className="quiet-button" onClick={onShowAll}>Показать все чаты</button>}</div>;
 }
 
-export function SessionList({ scope,onScope,onClearFilters,onCreate,error,pending,entries, activityRows, pins, pinScope, onPin, pinError, activeKey, activeHost, loading, refreshing, settings, settingsOpen, searchOpen, searchQuery, options, collapsedChildren, onSearchChange, onSettingsChange, onSettingsToggle, onToggleChildren, onSelect, onAdvancedSearch, cacheSettings, onCacheSettings, onCacheClear, directoryStatus, onLoadMore, loadedCount, total, onLoadMoreSessions, quickCounts, quickStatus, onQuickStatusChange, isSessionOnAutopilot, }: {
+export function SessionList({ scope,onScope,onClearFilters,onCreate,error,pending,entries, activityRows, pins, pinScope, onPin, pinError, activeKey, activeHost, loading, refreshing, settings, settingsOpen, searchOpen, searchQuery, options, collapsedChildren, onSearchChange, onSettingsChange, onSettingsToggle, onToggleChildren, onSelect, onAdvancedSearch, cacheSettings, onCacheSettings, onCacheClear, directoryStatus, onLoadMore, loadedCount, total, cursorStale, onLoadMoreSessions, quickCounts, quickStatus, onQuickStatusChange, isSessionOnAutopilot, }: {
   entries: SessionListEntry[]; activityRows: readonly ActiveActivityRow[];
   pins:readonly string[]; pinScope:string; onPin:(key:string)=>void; pinError:string;
   activeKey?: string;
@@ -192,6 +192,7 @@ export function SessionList({ scope,onScope,onClearFilters,onCreate,error,pendin
   loadedCount: number;
   total?: number;
 
+  cursorStale?: boolean;
   onLoadMoreSessions?: () => void;
   /** Быстрые фильтры: работают / ждут задачи / среда. */
   quickCounts?: SessionQuickFilterCounts;
@@ -245,7 +246,7 @@ export function SessionList({ scope,onScope,onClearFilters,onCreate,error,pendin
         </div>;
       })}
       {entries.length>windowSize&&<button className="quiet-button" onClick={()=>setWindowSize(n=>n+150)}>Показать ещё · всего {entries.length}</button>}
-      {onLoadMoreSessions&&<button className="quiet-button" onClick={()=>{setWindowSize(n=>n+150);onLoadMoreSessions?.();}}>Догрузить ещё с сервера · всего {total}</button>}
+      {onLoadMoreSessions&&<button className="quiet-button" onClick={()=>{if(!cursorStale)setWindowSize(n=>n+150);onLoadMoreSessions?.();}}>{cursorStale?"Обновить список чатов":`Догрузить ещё с сервера · всего ${total}`}</button>}
       {!entries.length && <div className="empty-list" role="status">{error || (pending || total!==0 ? "Загрузка…" : "Нет сессий")}</div>}
     </div>
     {!pending && !loading && !error && !entries.length && <div className="empty-chat-mobile-actions"><EmptyChatActions filtered={Boolean(period || labels.length)} onCreate={onCreate} onShowAll={clear}/></div>}
