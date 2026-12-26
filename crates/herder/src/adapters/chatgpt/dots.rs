@@ -210,9 +210,12 @@ fn seen(text: &str) -> String {
     text.lines()
         .map(str::trim)
         .filter(|line| !line.starts_with("```"))
-        .map(|line| match line.split_once(". ") {
-            Some((number, item)) if !number.is_empty() && number.chars().all(|c| c.is_ascii_digit()) => item,
-            _ => line,
+        // The number of a list item, also inside a quote ("> 1. ").
+        .map(|line| {
+            let item = line.trim_start_matches(|c: char| c.is_whitespace() || ">-*+".contains(c));
+            let rest = item.trim_start_matches(|c: char| c.is_ascii_digit());
+            let end = rest.strip_prefix(". ").or_else(|| rest.strip_prefix(") "));
+            end.filter(|_| rest.len() < item.len()).unwrap_or(line)
         })
         .map(|line| {
             let mut parts = line.split("](");
@@ -441,8 +444,8 @@ mod tests {
             assert_eq!(receipt(&before, &rows, text).as_deref(), expected, "{before} {text}");
         }
         // The room draws markdown (live 26.12, pro100): the marks are not in the row; another message is still not ours.
-        let sent = "**PR 12** is `red`, not `x != 1`:\n1. see [the log](https://a.example/x)\n- fix *.rs\n```sh\nls\n```";
-        let drawn = json!([{"id": "a", "own": true, "text": "PR 12 is red, `x = 1`: see the log fix *.rs ls"}, {"id": "b", "own": true, "text": "PR 12 is red, not x != 1:\nsee the log\nfix *.rs\nls"}]);
+        let sent = "**PR 12** is `red`, not `x != 1`:\n1. see [the log](https://a.example/x)\n- fix *.rs\n```sh\nls\n```\n> 2. take 3. again";
+        let drawn = json!([{"id": "a", "own": true, "text": "PR 12 is red, `x = 1`: see the log fix *.rs ls"}, {"id": "b", "own": true, "text": "PR 12 is red, not x != 1:see the logfix *.rslstake 3. again"}]);
         assert_eq!(receipt(&json!([]), &drawn, sent).as_deref(), Some("b"));
         assert_eq!(receipt(&json!(["b"]), &drawn, sent), None);
         assert_eq!(receipt(&json!([]), &json!([{"id": "c", "own": true, "text": "PR"}, {"id": "d", "own": true, "text": "**"}]), sent), None);
