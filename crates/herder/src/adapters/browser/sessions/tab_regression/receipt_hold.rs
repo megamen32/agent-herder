@@ -29,6 +29,14 @@ impl BrowserMcp for Late {
     }
 }
 
+#[test]
+fn a_recovery_read_gives_up_long_before_a_fresh_click_would() {
+    let now = Instant::now();
+    let budget = receipt_read_deadline(now) - now;
+    assert_eq!(budget, Duration::from_secs(8));
+    assert!(budget < crate::adapters::browser::BROWSER_RPC_TIMEOUT / 4, "other chats of the profile wait for it");
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_recovery_read_frees_the_profile_soon_and_a_repeat_finds_the_receipt_without_a_second_send() {
     let home = tempfile::tempdir().unwrap();

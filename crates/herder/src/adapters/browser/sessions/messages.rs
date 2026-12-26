@@ -196,7 +196,7 @@ impl Sessions {
         id: &str,
         input: &str,
     ) -> Result<Value, RpcError> {
-        let deadline = Instant::now() + RECEIPT_READ_BUDGET;
+        let deadline = receipt_read_deadline(Instant::now());
         if let SessionId::Draft(key) = config.provider.parse_id(id)? {
             if self.drafts.get(&key).is_ok_and(|d| foreign_draft::receipt_input_matches(d.chatgpt_attempt.as_ref().map(|a| a.input.as_str()), input)) { self.recover_foreign_on_access(config, &key).await; }
         }
