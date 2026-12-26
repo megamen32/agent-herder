@@ -62,22 +62,40 @@ pub fn named(text: &str) -> Named {
     }
 }
 
+/// Pure: the result of a check: a check run has a conclusion once completed; a commit status has only a state.
+fn check_result(check: &Value) -> Option<&str> {
+    check["conclusion"].as_str().filter(|text| !text.is_empty()).or(check["state"].as_str())
+}
+
+/// Pure: a check that has not finished yet: no conclusion and no final state.
+fn not_finished(check: &Value) -> bool {
+    matches!(check_result(check), None | Some("PENDING" | "EXPECTED"))
+}
+
+/// Pure: whether the run `new` is the one to keep over the run `old` of the same name: a run that has
+/// not finished always wins over a finished one, and between two finished runs the later start wins.
+fn newer(old: &Value, new: &Value) -> bool {
+    match (not_finished(old), not_finished(new)) {
+        (false, true) => true,
+        (true, false) => false,
+        _ => new["startedAt"].as_str() >= old["startedAt"].as_str(),
+    }
+}
+
 /// Pure: the answer of `gh pr view` as the leader sees it.
 fn pull_fact(url: &str, answer: &Value) -> Value {
     let mut newest = std::collections::BTreeMap::<&str, &Value>::new();
     if answer["state"] == "OPEN" {
         for check in answer["statusCheckRollup"].as_array().into_iter().flatten() {
             let name = check["name"].as_str().or(check["context"].as_str()).unwrap_or("check");
-            if newest.get(name).is_none_or(|old| old["startedAt"].as_str() <= check["startedAt"].as_str()) {
+            if newest.get(name).is_none_or(|old| newer(old, check)) {
                 newest.insert(name, check);
             }
         }
     }
     let (mut passed, mut failed, mut pending) = (0usize, Vec::new(), Vec::new());
     for (name, check) in newest {
-        // A check run has a conclusion once completed; a commit status has only a state.
-        let result = check["conclusion"].as_str().filter(|text| !text.is_empty()).or(check["state"].as_str());
-        match result {
+        match check_result(check) {
             Some("SUCCESS" | "NEUTRAL" | "SKIPPED") => passed += 1,
             None | Some("PENDING" | "EXPECTED") => pending.push(name),
             Some(_) => failed.push(json!({"name": name, "detailsUrl": check["detailsUrl"].as_str().or(check["targetUrl"].as_str())})),
