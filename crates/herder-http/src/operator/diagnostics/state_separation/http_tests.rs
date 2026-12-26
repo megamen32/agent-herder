@@ -8,13 +8,14 @@ use rmcp::model::CallToolResult;
 use std::sync::{Arc,atomic::{AtomicUsize,Ordering}};
 
 #[derive(Default)]
-struct Owner { resolves: AtomicUsize, contexts: AtomicUsize }
+struct Counts { resolves: AtomicUsize, contexts: AtomicUsize }
+struct Owner { host: &'static str, counts: Arc<Counts> }
 impl ApplicationPort for Owner {
     fn call<'a>(&'a self, _: &'a ConnectionIdentity, request: catalog::Request) -> ApplicationFuture<'a> {
         Box::pin(async move {
             let result=match request {
                 catalog::Request::Session(catalog::Session::Resolve {harness,native_session_id,node_ref}) => {
-                    self.resolves.fetch_add(1,Ordering::SeqCst);
+                    self.counts.resolves.fetch_add(1,Ordering::SeqCst);
                     let Some(host @ ("a"|"b"))=node_ref.as_deref() else {
                         return Some(CallToolResult::structured_error(json!({"code":"unverified_owner"})));
                     };
@@ -22,12 +23,14 @@ impl ApplicationPort for Owner {
                     if harness!="codex" || id=="denied" {
                         return Some(CallToolResult::structured_error(json!({"code":"unauthorized"})));
                     }
-                    json!({"complete":true,"session_ref":format!("ref-{host}-{id}"),"owner":{
+                    if id=="ambiguous" {return Some(CallToolResult::structured_error(json!({"code":"ambiguous_native_session"})));}
+                    json!({"complete":id!="incomplete","session_ref":format!("ref-{host}-{id}"),"owner":{
                         "node_ref":host,"instance_ref":format!("instance-{host}"),"harness":harness,"native_session_id":id}})
                 }
                 catalog::Request::Session(catalog::Session::Context {session_ref:Some(reference)}) => {
-                    self.contexts.fetch_add(1,Ordering::SeqCst);
+                    self.counts.contexts.fetch_add(1,Ordering::SeqCst);
                     let (host,id)=reference.strip_prefix("ref-").unwrap().split_once('-').unwrap();
+                    assert_eq!(self.host,host,"context must go to selected owner, not primary");
                     if id=="failed" {return Some(CallToolResult::structured_error(json!({"code":"scope_unavailable","human_stop":{"held":false}})));}
                     let held=if id=="malformed" {json!("false")} else {json!(host=="a")};
                     json!({"session_ref":reference,"node_ref":if id=="mismatch" {"other"} else {host},
@@ -45,9 +48,11 @@ impl ApplicationPort for Owner {
 async fn named_stop_reads_exact_host_and_rejects_unknown_or_foreign_context() {
     let temp=tempfile::tempdir().unwrap();
     let authority=Arc::new(ScopedAuthority::new(temp.path().join("db"),temp.path().join("gate"),"fixture".into()).unwrap());
-    let fake=Arc::new(Owner::default());
-    let server=Arc::new(ScopedTaskServer::new(ConnectionIdentity::new(Caller::Principal(VerifiedPrincipal{id:PrincipalId("synthetic".into())}),None),vec![],authority,fake.clone()));
-    let panel=Panel{sources:fixed_sources(vec![Source::new("instance-a","a","codex",server.clone()),Source::new("instance-b","b","codex",server.clone())]),
+    let fake=Arc::new(Counts::default());
+    let make_owner=|host| Arc::new(ScopedTaskServer::new(ConnectionIdentity::new(Caller::Principal(VerifiedPrincipal{id:PrincipalId("synthetic".into())}),None),vec![],authority.clone(),Arc::new(Owner{host,counts:fake.clone()})));
+    let server=make_owner("a");
+    let peer=make_owner("b");
+    let panel=Panel{sources:fixed_sources(vec![Source::new("instance-a","a","codex",server.clone()),Source::new("instance-b","b","codex",peer)]),
         server:server.clone().into(),host:"a".into(),harness:"codex".into()};
     let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url=format!("http://{}/api/state-separation",listener.local_addr().unwrap());
@@ -64,6 +69,9 @@ async fn named_stop_reads_exact_host_and_rejects_unknown_or_foreign_context() {
         ("?hostId=b&harness=codex&sessionId=failed","unknown",5,5),
         ("?hostId=b&harness=codex&sessionId=denied","unknown",6,5),
         ("?hostId=foreign&harness=codex&sessionId=same","unknown",7,5),
+        ("?hostId=b&harness=codex&sessionId=ambiguous","unknown",8,5),
+        ("?hostId=b&harness=codex&sessionId=incomplete","unknown",9,5),
+        ("?hostId=%20b&harness=codex&sessionId=same","unknown",9,5),
     ] {
         let body:Value=client.get(format!("{url}{suffix}")).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
         assert_eq!(body["dimensions"].as_array().unwrap().len(),5);

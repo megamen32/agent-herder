@@ -11,6 +11,7 @@ mod attachment_delivery_tests;
 mod chats;
 mod listing;
 mod session_filter;
+mod session_stop_read;
 mod neighbour_rows;
 #[cfg(test)]
 mod listing_integration;
