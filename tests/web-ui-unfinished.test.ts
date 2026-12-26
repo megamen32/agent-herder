@@ -11,8 +11,8 @@ const item = (patch: Partial<UnfinishedItem> = {}): UnfinishedItem => ({
   harness: "codex", id: "t1", title: "Магазин", goal: "Запустить магазин", state: "blocked", cwd: "/work/shop", project: "shop",
   movedAtMs: 1_797_000_000_000, remaining: [], openCount: 0, doneCount: 0, ...patch,
 });
-const render = (answer: Partial<UnfinishedAnswer>, limit = 50): string => renderToStaticMarkup(createElement(UnfinishedList, {
-  answer: { items: [], degraded: [], readAtMs: 1, ...answer }, filter: { harness: "", project: "" }, onFilter: () => undefined, limit, onMore: () => undefined,
+const render = (answer: Partial<UnfinishedAnswer>, limit = 50, filter = { harness: "", project: "" }): string => renderToStaticMarkup(createElement(UnfinishedList, {
+  answer: { items: [], degraded: [], readAtMs: 1, ...answer }, filter, onFilter: () => undefined, limit, onMore: () => undefined,
 }));
 
 describe("unfinished work decisions", () => {
@@ -51,6 +51,19 @@ describe("unfinished work screen", () => {
     const html = render({ items: [item()], degraded });
     expect(html).toContain(degradedText(degraded[0]!));
     expect(html).toContain("Запустить магазин");
+  });
+  it("does not claim an absolute empty result when a source is unreadable", () => {
+    const degraded = [{ harness: "zcode", error: "store_unreadable", lastReadAtMs: null }];
+    const empty = render({ degraded });
+    const filtered = render({ items: [item()], degraded }, 50, { harness: "zcode", project: "" });
+    for (const html of [empty, filtered]) {
+      expect(html).toContain("В прочитанных данных незаконченной работы не нашлось.");
+      expect(html).not.toContain(">Незаконченной работы не нашлось.<");
+      expect(html).toContain(degradedText(degraded[0]!));
+      expect(html).not.toContain("Запустить магазин");
+    }
+    expect(render({})).toContain(">Незаконченной работы не нашлось.<");
+    expect(render({ items: [item()], degraded })).toContain("Запустить магазин");
   });
   it("offers no way to resume a session", () => {
     expect(render({ items: [item()] })).not.toMatch(/возобнов|продолжить/i);
