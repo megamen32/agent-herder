@@ -108,6 +108,21 @@ pub(super) fn failed_history(error: Value) -> Vec<Value> {
 }
 
 #[test]
+fn archived_observation_allows_only_busy_boundary() {
+    let pending = [input()];
+    let failed = failed_history(json!({"type":"provider.internal","status":503}));
+    for (idle, outcome, archived, history, expected) in [
+        (None, None, Some(1100), pending.as_slice(), true),
+        (Some(1040), Some("failed"), Some(1100), failed.as_slice(), false),
+        (Some(1040), Some("failed"), None, failed.as_slice(), true),
+    ] {
+        let mut current = session(idle, outcome);
+        current.time.archived = archived;
+        assert_eq!(derive_observation(current, history, None).is_some(), expected);
+    }
+}
+
+#[test]
 fn failed_scoped_synthetic_is_the_next_exact_input() {
     let key = format!("opencode-recovery:{}:primary", "a".repeat(64));
     let id = recovery_id(SESSION, &key).unwrap();
