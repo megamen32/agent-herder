@@ -1,7 +1,7 @@
 //! Actual Rust HTTP launcher and declared synthetic AHAP owner, no real permission effects.
 #![cfg(unix)]
 use serde_json::{Value,json};
-use std::{fs,io::{BufRead,BufReader},os::unix::fs::PermissionsExt,path::Path,process::{Child,Command,Stdio}};
+use std::{fs,io::{BufRead,BufReader},os::unix::fs::{MetadataExt,PermissionsExt},path::Path,process::{Child,Command,Stdio}};
 struct Server(Child);
 impl Drop for Server{fn drop(&mut self){let _=self.0.kill();let _=self.0.wait();}}
 fn seed(root: &Path, harness: &'static str) {
