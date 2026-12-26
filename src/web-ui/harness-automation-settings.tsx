@@ -155,12 +155,25 @@ type AutomationPolicyEvent =
   | {type: "failed"; error: string}
   | {type: "begin" | "finish"};
 export const initialAutomationPolicy = (): AutomationPolicyState => ({saving: false, saved: false});
+/** A 200 response is an effective-policy readback, not necessarily a persisted receipt. */
+export function autopilotPolicySaveError(value: WebAutopilotPolicyState): string | undefined {
+  const policy = value?.policy;
+  const valid = value?.source === "persisted" && typeof value.revision === "string" && value.revision.trim().length > 0
+    && !["invalid", "default", "legacy"].includes(value.revision) && typeof value.coverage === "string"
+    && policy?.schemaVersion === 1 && typeof policy.enabled === "boolean" && Array.isArray(policy.harnesses)
+    && policy.harnesses.every(harness => typeof harness === "string") && Number.isSafeInteger(policy.maxContinuationsPerSession)
+    && (policy.scope?.mode === "all_ingress" || policy.scope?.mode === "allowlist" && Array.isArray(policy.scope.selectors))
+    && (policy.timeout?.mode === "hold" || policy.timeout?.mode === "auto_continue") && Number.isSafeInteger(policy.timeout.delayMs)
+    && typeof policy.card?.includeUserMessage === "boolean" && typeof policy.card.includeAssistantMessage === "boolean" && typeof policy.card.includeReason === "boolean";
+  if (valid && value.error === undefined) return undefined;
+  return typeof value?.error === "string" && value.error.trim() ? value.error : "Не удалось подтвердить сохранение настроек автопилота";
+}
 export function automationPolicyTransition(state: AutomationPolicyState, event: AutomationPolicyEvent): AutomationPolicyState {
   switch (event.type) {
     case "loaded": return {...state, policy: event.value, draft: event.value.policy, error: event.value.error};
     case "edited": return {...state, draft: event.draft, saved: false};
     case "begin": return {...state, saving: true, saved: false, error: undefined};
-    case "saved": return {...state, policy: event.value, draft: event.value.policy, saved: true};
+    case "saved": { const error = autopilotPolicySaveError(event.value); return error ? {...state, saved: false, error} : {...state, policy: event.value, draft: event.value.policy, saved: true, error: undefined}; }
     case "failed": return {...state, error: event.error};
     case "finish": return {...state, saving: false};
   }
@@ -218,7 +231,7 @@ export function useAutomationSettings(api: AutomationApi) {
           body: JSON.stringify({ expectedRevision: autopilotPolicy.source === "persisted" ? autopilotPolicy.revision : null, policy: autopilotPolicyDraft }),
         });
         dispatchPolicy({type: "saved", value: saved});
-        if (afterSave) await afterSave();
+        if (!autopilotPolicySaveError(saved) && afterSave) await afterSave();
       } catch (error) {
         dispatchPolicy({type: "failed", error: (error as Error).message.includes("409") ? "Настройки изменились в другом окне. Обновите страницу и повторите." : (error as Error).message});
       } finally {
