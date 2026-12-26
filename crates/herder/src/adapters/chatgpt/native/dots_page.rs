@@ -232,7 +232,12 @@ async function chatGptDots(request, {get, fail, sameAccount, visible}) {
     // Remove only tracked chips of this batch and never touch an ambiguous replacement or a pre-existing draft.
     if (request.cleanup && upload.state === 'captured' && slot() === upload.slot && chips().every(chip => upload.seen.has(chip) && upload.names.includes(chipName(chip)))) {
       for (const chip of chips()) {
-        const button = Array.from(chip.querySelectorAll('button')).find(b => b.getAttribute('aria-label') === 'Remove ' + chipName(chip)); button?.click();
+        const name = chipName(chip);
+        const buttons = Array.from(chip.querySelectorAll('button')).filter(button => {
+          const label = button.getAttribute('aria-label');
+          return !!name && !!label && label !== name && label.endsWith(name);
+        });
+        if (buttons.length === 1) buttons[0].click();
       }
     }
     return true;

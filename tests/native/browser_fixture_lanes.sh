@@ -30,6 +30,7 @@ lane_sends() {
   node --test "$native/fixture_model_picker.test.mjs" "$native/fixture_dots.test.mjs" "$native/fake_bezbrowser_core.test.mjs"
   smoke model_picker_smoke.py browser-model-picker
   smoke dots_smoke.py browser-dots
+  smoke dots_smoke.py browser-dots-ru --locale ru
   smoke bezbrowser_smoke.py browser-recovery-bezbrowser
   cargo test --locked --manifest-path crates/herder/Cargo.toml --test browser_registration \
     auto_continue_repeat_notifies_parent_after_exactly_one_prompt -- --ignored

@@ -30,13 +30,14 @@ export function said(messages, text, now, attachments = []) {
     { id: next(2), role: "user", account_user_id: DOT_SELF, content: { text: dotReply(text), attachments: [] }, created_at: at, deleted_at: null }];
 }
 
-function installDot(initial, draft, mountMs, ackMs, tbo, room, twin) {
+function installDot(initial, draft, mountMs, ackMs, tbo, room, twin, locale) {
+  const ru = locale === "ru", sendLabel = ru ? "Отправить" : "Send";
   const main = document.querySelector("main"), editor = document.createElement("div"), send = document.createElement("button");
   Object.assign(editor, { contentEditable: "true", style: "min-height:20px" });
   editor.setAttribute("role", "textbox");
-  editor.setAttribute("aria-label", "Message");
-  Object.assign(send, { type: "button", textContent: "Send" });
-  send.setAttribute("aria-label", "Send");
+  editor.setAttribute("aria-label", ru ? "Сообщение" : "Message");
+  Object.assign(send, { type: "button", textContent: sendLabel });
+  send.setAttribute("aria-label", sendLabel);
   send.setAttribute("data-composer-primary-action", "");
   const input = document.createElement("input"), slot = document.createElement("div");
   input.type = "file";
@@ -54,9 +55,9 @@ function installDot(initial, draft, mountMs, ackMs, tbo, room, twin) {
       const image = file.type.startsWith("image/");
       const chip = document.createElement("span"), name = document.createElement(image ? "img" : "span"), loading = document.createElement("span"), remove = document.createElement("button");
       chip.className = "group/composer-attachment";
-      if (image) { name.alt = file.name; loading.setAttribute("role", "progressbar"); loading.setAttribute("aria-label", "Uploading " + file.name); }
-      else { name.className = "truncate"; name.textContent = file.name; loading.setAttribute("data-loading-indicator", ""); loading.textContent = "Uploading"; }
-      remove.setAttribute("aria-label", "Remove " + file.name);
+      if (image) { name.alt = file.name; loading.setAttribute("role", "progressbar"); loading.setAttribute("aria-label", (ru ? "Загрузка " : "Uploading ") + file.name); }
+      else { name.className = "truncate"; name.textContent = file.name; loading.setAttribute("data-loading-indicator", ""); loading.textContent = ru ? "Загрузка" : "Uploading"; }
+      remove.setAttribute("aria-label", (ru ? "Удалить " : "Remove ") + file.name);
       const entry = {file, chip, ready: false, text: null};
       remove.onclick = () => { pending = pending.filter(item => item !== entry); chip.remove(); if (!pending.length) uploads.remove(); };
       pending.push(entry); chip.append(name, loading, remove); row.append(chip); slot.append(uploads);
@@ -70,8 +71,9 @@ function installDot(initial, draft, mountMs, ackMs, tbo, room, twin) {
   editor.textContent = draft;
   // One after another: two reports on the way at once could arrive in the wrong order.
   let reported = Promise.resolve();
-  const report = () => { reported = reported.then(() => fetch("/__fixture/dots/editor", { method: "POST", body: JSON.stringify({ text: editor.innerText }) })); };
+  const report = () => { reported = reported.then(() => fetch("/__fixture/dots/editor", { method: "POST", body: JSON.stringify({ text: editor.innerText, attachmentCount: slot.querySelectorAll('.group\\/composer-attachment').length }) })); };
   new MutationObserver(report).observe(editor, { childList: true, characterData: true, subtree: true });
+  new MutationObserver(report).observe(slot, { childList: true, subtree: true });
   const drawn = rows => rows.map(row => {
     const article = document.createElement("article");
     article.className = "message-row" + (row.own ? " self" : "");
@@ -111,8 +113,8 @@ function installDot(initial, draft, mountMs, ackMs, tbo, room, twin) {
 
   // The panel of tasks and the task opened beside the room.
   const summary = document.createElement("button"), panel = document.createElement("aside");
-  Object.assign(summary, { type: "button", textContent: "Summary" });
-  summary.setAttribute("aria-label", "Summary");
+  Object.assign(summary, { type: "button", textContent: ru ? "Сводка" : "Summary" });
+  summary.setAttribute("aria-label", summary.textContent);
   summary.setAttribute("aria-expanded", "false");
   document.body.append(summary, panel);
   const openTask = async task => {
@@ -123,12 +125,12 @@ function installDot(initial, draft, mountMs, ackMs, tbo, room, twin) {
     dialog.setAttribute("role", "dialog");
     dialog.setAttribute("aria-label", task.title);
     // English on pro100, Russian on maha (live, 25.12.2026); the button stands outside the dialog.
-    close.setAttribute("aria-label", task.id === twin.id ? "Close replies" : "Закрыть ветку ответов");
+    close.setAttribute("aria-label", task.id === twin.id ? (ru ? "Закрыть ответы" : "Close replies") : "Закрыть ветку ответов");
     Object.assign(words, { contentEditable: "true", style: "min-height:20px" });
     words.setAttribute("role", "textbox");
-    words.setAttribute("aria-label", "Message");
-    Object.assign(post, { type: "button", textContent: "Send" });
-    post.setAttribute("aria-label", "Send");
+    words.setAttribute("aria-label", ru ? "Сообщение" : "Message");
+    Object.assign(post, { type: "button", textContent: sendLabel });
+    post.setAttribute("aria-label", sendLabel);
     dialog.append(log, words, post);
     document.body.append(close, dialog);
     close.textContent = "x";
@@ -171,19 +173,19 @@ function installDot(initial, draft, mountMs, ackMs, tbo, room, twin) {
   };
 }
 
-export function createDots(enabled, getAccount) {
+export function createDots(enabled, getAccount, locale = "en") {
   let messages = [];
   for (let n = 1; n <= 19; n++) messages = said(messages, "Fixture history " + n, Date.UTC(2026, 11, 20, 9, n));
   messages = said(messages, "Fixture Dot, are you there?", Date.UTC(2026, 11, 20, 10));
   const sends = [], taskSends = [], historyReads = [], sentFiles = [];
   const message = (n, speaker, text) => ({ id: DOT_ROOM + "~t" + String(n).padStart(4, "0"), at: Date.UTC(2026, 11, 24, 10, n) / 1000, speaker, text });
   let task = [message(1, "owner", "Please fix it"), message(2, "dot", "On it")];
-  let draft = "", editor = null, omitNext = null, delayedHistoryReads = 0;
+  let draft = "", editor = null, attachmentCount = 0, omitNext = null, delayedHistoryReads = 0;
   const doc = { id: DOT_TBO, is_primary: true, status: "active", messaging_room_id: DOT_ROOM, owner_account_user_id: DOT_OWNER };
   const rows = () => messages.map(m => ({ id: m.id, own: m.account_user_id === DOT_OWNER, text: m.content.text }));
   const page = () => `<!doctype html><html data-theme-account-id="${getAccount()}" data-theme-user-id="fixture-user">
     <meta charset="utf-8"><title>Dot</title><main></main>
-    <script>(${installDot})(${JSON.stringify(rows()).replaceAll("<", "\\u003c")}, ${JSON.stringify(draft).replaceAll("<", "\\u003c")}, ${DOT_MOUNT_MS}, ${DOT_ACK_MS}, "${DOT_TBO}", "${DOT_ROOM}", ${JSON.stringify(DOT_TWIN)});</script>`;
+    <script>(${installDot})(${JSON.stringify(rows()).replaceAll("<", "\\u003c")}, ${JSON.stringify(draft).replaceAll("<", "\\u003c")}, ${DOT_MOUNT_MS}, ${DOT_ACK_MS}, "${DOT_TBO}", "${DOT_ROOM}", ${JSON.stringify(DOT_TWIN)}, ${JSON.stringify(locale)});</script>`;
   // Answers one fixture request; false when it is not a Dot request.
   async function route(method, path, request, json, response) {
     if (method === "GET" && path === "/backend-api/tbo") return json({ cursor: null, items: enabled ? [doc] : [] }), true;
@@ -215,7 +217,7 @@ export function createDots(enabled, getAccount) {
       for await (const chunk of request) chunks.push(chunk);
       return JSON.parse(Buffer.concat(chunks).toString("utf8"));
     };
-    if (method === "POST" && path === "/__fixture/dots/editor") return editor = (await body()).text, json({}), true;
+    if (method === "POST" && path === "/__fixture/dots/editor") { const update = await body(); editor = update.text; attachmentCount = update.attachmentCount; return json({}), true; }
     if (method === "POST" && path === "/__fixture/dots/task") {
       const { text, topic } = await body();
       taskSends.push(topic === DOT_TOPIC ? text : "to the other task: " + text);
@@ -234,5 +236,5 @@ export function createDots(enabled, getAccount) {
     return false;
   }
   // `draft`: what the composer holds when the Dot page next loads.
-  return { route, draft: text => (draft = text, true), snapshot: () => ({ sends: [...sends], sentFiles: [...sentFiles], savedAttachmentCounts: messages.filter(m => m.account_user_id === DOT_OWNER).map(m => m.content.attachments.length), taskSends: [...taskSends], messages: messages.length, historyReads: [...historyReads], delayedHistoryReads, editor }) };
+  return { route, draft: text => (draft = text, true), snapshot: () => ({ sends: [...sends], sentFiles: [...sentFiles], savedAttachmentCounts: messages.filter(m => m.account_user_id === DOT_OWNER).map(m => m.content.attachments.length), taskSends: [...taskSends], messages: messages.length, historyReads: [...historyReads], delayedHistoryReads, editor, attachmentCount }) };
 }
