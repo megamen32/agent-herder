@@ -333,6 +333,7 @@ try {
         if(method==='PUT'){
           const body=route.request().postDataJSON();policyWrites.push(body);
           if(policyWrites.length===1){policyStarted();await held;return route.fulfill({status:409,json:{error:'409 fixture conflict'}});}
+          if(policyWrites.length===2)return route.fulfill({json:{source:'error',revision:'invalid',coverage:'none',error:'Fixture policy unreadable',policy:{...policy,enabled:false,harnesses:['codex','opencode','claude','hermes','zcode','chatgpt','zai'],timeout:{mode:'auto_continue',delayMs:1800000},judgeMode:'llm'}}});
           return route.fulfill({json:{...policyState,revision:'8',policy:body.policy}});
         }
       }
@@ -363,10 +364,14 @@ try {
     await automationPage.getByText('Настройки изменились в другом окне. Обновите страницу и повторите.',{exact:true}).waitFor();
     assert.equal(await toggle.getAttribute('aria-checked'),'false','failed save retains edited draft');
     assert.equal(policyWrites.length,1,'failed save is not retried automatically');
-    await save.click();
-    await automationPage.getByText('Настройки сохранены',{exact:true}).waitFor();
-    assert.deepEqual(policyWrites,[{expectedRevision:'7',policy:{...policy,enabled:false}},{expectedRevision:'7',policy:{...policy,enabled:false}}]);
-    assert.equal(runtimeWrites.length,2,'only explicit second save sends the paired runtime write');
+    await automationPage.getByRole('checkbox',{name:/мин без ответа/}).click(); const minutes=automationPage.locator('.minutes-control input'); await minutes.fill('7');
+    const typed={expectedRevision:'7',policy:{...policy,enabled:false,timeout:{mode:'auto_continue',delayMs:420000}}};
+    await save.click();await save.waitFor();await automationPage.waitForFunction(()=>[...document.querySelectorAll('button')].some(button=>button.textContent==='Сохранить настройки автопилота'&&!button.disabled));
+    const fallback={minutes:await minutes.inputValue(),saved:await automationPage.getByText('Настройки сохранены',{exact:true}).count(),error:await automationPage.getByText('Fixture policy unreadable',{exact:true}).count(),policyWrites:policyWrites.length};console.log('automation 200 fallback receipt',JSON.stringify(fallback));
+    assert.deepEqual(fallback,{minutes:'7',saved:0,error:1,policyWrites:2});assert.deepEqual(policyWrites[1],typed);
+    await save.click();await automationPage.getByText('Настройки сохранены',{exact:true}).waitFor();
+    assert.deepEqual(policyWrites,[{expectedRevision:'7',policy:{...policy,enabled:false}},typed,typed]);
+    assert.equal(runtimeWrites.length,3,'only explicit saves send the paired runtime write');
     console.log('automation hook fixture: loaded draft; one write for same-tick clicks; refused draft retained; explicit retry only');
   } finally {releasePolicy?.();await automationPage.close();}
   // Scoped automation: two rapid edits and a delayed old-session receipt.
