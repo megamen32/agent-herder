@@ -12,6 +12,7 @@ import { sessionKeyFromHash } from "../src/web-ui/session-list.js";
 import {
   WorkflowInspection,
   WorkflowWorkspace,
+  cancellableWorkflowRun, projectWorkflowCancel,
 } from "../src/web-ui/workflow-screen.js";
 
 const definition: WorkflowDefinition = {
@@ -451,5 +452,26 @@ describe("workflow first-screen layout", () => {
     expect(html.indexOf('aria-label="Схема workflow"')).toBeLessThan(html.indexOf('aria-label="Код workflow на TypeScript"'));
     expect(html.indexOf('Трасса и состояние запуска')).toBeGreaterThan(html.indexOf('aria-label="Код workflow на TypeScript"'));
     expect(html).not.toContain('placeholder="review-release"');
+  });
+});
+
+
+describe("workflow cancellation receipts", () => {
+  const current = {...overview.activeRuns[0], updatedAtMs:1000};
+  it("offers cancellation only for actual active cancellable states and addressable exact runs", () => {
+    for (const status of ["queued","running","waiting","cancelling","completed","failed","cancelled","interrupted"] as const)
+      expect(cancellableWorkflowRun({...current,status})).toBe(["queued","running","waiting"].includes(status));
+    expect(cancellableWorkflowRun({...current,id:".."})).toBe(false);
+    expect(cancellableWorkflowRun({...current,workflowName:""})).toBe(false);
+  });
+  it("keeps exact accepted receipt over stale reads, without replacing another run or a newer terminal observation", () => {
+    const receipt = {...current,status:"cancelling" as const,updatedAtMs:2000};
+    const facts=new Map([[current.id,{kind:"accepted" as const,receipt}]]);
+    expect(projectWorkflowCancel(current,facts)).toMatchObject({status:"cancelling",updatedAtMs:2000});
+    const other={...current,id:"other"},foreign={...current,workflowName:"other"};
+    expect(projectWorkflowCancel(other,facts)).toBe(other);
+    expect(projectWorkflowCancel(foreign,facts)).toBe(foreign);
+    const terminal={...current,status:"cancelled" as const,updatedAtMs:3000};
+    expect(projectWorkflowCancel(terminal,facts)).toBe(terminal);
   });
 });
