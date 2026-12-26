@@ -25,24 +25,20 @@ pub(super) fn directory() -> Directory {
     Directory(store::directory())
 }
 
-async fn capabilities(panel: &Panel, scope: &Scope) -> Capabilities {
-    panel
-        .call("discover_instances", json!({"node_ref":scope.host}))
-        .await
-        .ok()
-        .map(|v| Capabilities::declared(scope, &v))
-        .unwrap_or_default()
-}
-/// An opened chat must not wait for a slow machine: past this the page says the
-/// capabilities are not known yet; upload and send ask the owner again.
-const DETAIL_LOOKUP: std::time::Duration = std::time::Duration::from_secs(2);
+/// Neither an opened chat, an upload nor a send may wait for a slow machine.
+const LOOKUP: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// `None` = the owner has not answered in time.
+async fn capabilities(panel: &Panel, scope: &Scope) -> Option<Capabilities> {
+    let answer = panel.call("discover_instances", json!({"node_ref":scope.host}));
+    let answer = tokio::time::timeout(LOOKUP, answer).await.ok()?;
+    Some(answer.map_or_else(|_| Capabilities::default(), |v| Capabilities::declared(scope, &v)))
+}
 pub(super) async fn detail_view(panel: &Panel, harness: &str, id: &str, mapping: &Value) -> Value {
     let Some(scope) = Scope::verified(&panel.host, harness, id, mapping) else {
         return json!({"available":false,"reason":"unverified_owner"});
     };
-    let known = tokio::time::timeout(DETAIL_LOOKUP, capabilities(panel, &scope)).await;
-    owner::detail(&scope, known.ok())
+    owner::detail(&scope, capabilities(panel, &scope).await)
 }
 fn refused(code: &str, message: &str) -> Error {
     (
@@ -70,7 +66,7 @@ pub(super) async fn resolve_files(
 ) -> Result<Vec<InlineAttachment>, Error> {
     let scope = Scope::verified(&panel.host, harness, id, mapping)
         .ok_or_else(|| refused("attachment_reattach", "Прикрепите файл заново."))?;
-    let caps = capabilities(panel, &scope).await;
+    let caps = owner::assumed(capabilities(panel, &scope).await);
     if !(caps.file || caps.image) {
         return Err(refused(
             "attachment_unavailable",
@@ -156,7 +152,7 @@ async fn upload(
     let scope = Scope::verified(&panel.host, &request.harness, &request.session_id, &mapping)
         .filter(|scope| scope.matches_upload(&body))
         .ok_or_else(|| refused("attachment_reattach", "Прикрепите файл заново."))?;
-    if !capabilities(&panel, &scope).await.accepts(kind) {
+    if !owner::assumed(capabilities(&panel, &scope).await).accepts(kind) {
         return Err(refused(
             "attachment_unavailable",
             "Передача вложений недоступна для выбранной сессии.",

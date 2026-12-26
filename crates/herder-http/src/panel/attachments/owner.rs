@@ -80,14 +80,17 @@ impl Capabilities {
         json!({"target":{"hostId":scope.host,"harness":scope.harness,"sessionId":scope.session},"instanceRef":scope.instance,"sessionRef":scope.session_ref,"available":self.image || self.file,"imageInput":self.image,"fileInput":self.file,"maxBytes":MAX_ATTACHMENT_BYTES,"maxFiles":MAX_ATTACHMENTS,"reason":if self.image || self.file { None } else { Some("attachment_delivery_not_ported") }})
     }
 }
-/// What the opened chat shows. `None` = the owner has not answered in time: the
-/// controls stay offered, because upload and send ask the owner again.
-pub(super) fn detail(scope: &Scope, known: Option<Capabilities>) -> Value {
-    let unknown = Capabilities {
+/// Unknown is not a refusal: an owner that has not answered in time is treated as
+/// taking files, and the delivery itself still refuses what it cannot carry.
+pub(super) fn assumed(known: Option<Capabilities>) -> Capabilities {
+    known.unwrap_or(Capabilities {
         image: true,
         file: true,
-    };
-    let mut view = known.unwrap_or(unknown).view(scope);
+    })
+}
+/// What the opened chat shows. `None` = the owner has not answered in time.
+pub(super) fn detail(scope: &Scope, known: Option<Capabilities>) -> Value {
+    let mut view = assumed(known).view(scope);
     if known.is_none() {
         view["reason"] = json!("attachment_capabilities_unknown");
     }
