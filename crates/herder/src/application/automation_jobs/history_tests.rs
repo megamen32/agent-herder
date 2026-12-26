@@ -137,3 +137,24 @@ fn a_torn_history_line_loses_nothing_else() {
     assert_eq!(registry.live().unwrap().len(), 2);
     assert_eq!(registry.list().unwrap().len(), 2 * FINISHED + 2);
 }
+
+#[test]
+fn a_selection_of_the_history_is_the_same_part_of_the_list() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("jobs.json");
+    yesterday(&path, FINISHED);
+    let registry = open(&path);
+    registry.start("workflow", "cron:live", None).unwrap();
+    registry.start("workflow", "other", None).unwrap();
+    // One record of another shape does not hide the others.
+    let history = path.with_extension("history.jsonl");
+    let foreign = b"{\"id\":\"job-x\",\"request_key\":\"cron:x\"}\n";
+    std::io::Write::write_all(&mut fs::OpenOptions::new().append(true).open(&history).unwrap(), foreign).unwrap();
+    let expected: Vec<_> = registry.list().unwrap().into_iter().filter(|job| job.request_key.starts_with("cron:")).collect();
+    assert_eq!(expected.len(), FINISHED + 1);
+    assert_eq!(registry.list_with_prefix("cron:").unwrap(), expected);
+    // A history that cannot be read is an error, not a shorter answer.
+    fs::remove_file(&history).unwrap();
+    fs::create_dir(&history).unwrap();
+    assert!(registry.list_with_prefix("cron:").is_err());
+}

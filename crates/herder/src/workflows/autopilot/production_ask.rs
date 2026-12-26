@@ -9,6 +9,7 @@ use super::{
 };
 use crate::{application::automation_jobs::JobRecord, workflows::WorkflowApplication};
 
+/// Pure: what the ask decisions see of one job.
 fn view_of(job: &JobRecord) -> RunView {
     RunView {
         kind: job.kind.clone(),
@@ -68,6 +69,26 @@ mod tests {
     use crate::workflows::autopilot::{ask_queue::Role, chat_run, production_edges::run_request_key};
     use serde_json::{Value, json};
     use std::{fs, path::Path};
+
+    #[test]
+    fn a_job_is_seen_with_its_args_answer_and_deliveries() {
+        let job = |state: &str, metadata: Value, result: Value| -> JobRecord {
+            serde_json::from_value(json!({
+                "id": "job-1", "kind": "workflow", "request_key": "k", "state": state, "created_at_ms": 1, "updated_at_ms": 9,
+                "owner_session_id": null, "progress": 0, "status_message": null, "result": result, "metadata": metadata, "error": null,
+            })).unwrap()
+        };
+        let refused = json!({"code": "adapter_refused", "effect": "none"});
+        for (name, job, phase, args, result, dispatches) in [
+            ("nothing recorded", job("waiting", Value::Null, Value::Null), ask_run::Phase::Open, Value::Null, Value::Null, vec![]),
+            ("no args", job("failed", json!({"cpu_ms": 1}), Value::Null), ask_run::Phase::Ended, Value::Null, Value::Null, vec![]),
+            ("answered", job("completed", json!({"args": {"a": 1}}), json!("да")), ask_run::Phase::Completed, json!({"a": 1}), json!("да"), vec![]),
+            ("refused", job("failed", Value::Null, json!({"dispatch": {"0": refused}})), ask_run::Phase::Ended, Value::Null, json!({"dispatch": {"0": refused}}), vec![refused.clone()]),
+        ] {
+            let expected = RunView { kind: "workflow".into(), request_key: "k".into(), phase, args, result, dispatches, updated_ms: 9 };
+            assert_eq!(view_of(&job), expected, "{name}");
+        }
+    }
 
     /// What this thread has read from files, in bytes.
     fn bytes_read() -> u64 {

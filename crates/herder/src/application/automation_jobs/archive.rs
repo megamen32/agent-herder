@@ -129,11 +129,11 @@ struct Identity {
     request_key: String,
 }
 
-fn read_line(file: &mut File, place: &Place) -> io::Result<JobRecord> {
+fn read_line(file: &mut File, place: &Place) -> io::Result<Vec<u8>> {
     let mut line = vec![0; place.length];
     file.seek(SeekFrom::Start(place.offset))?;
     file.read_exact(&mut line)?;
-    serde_json::from_slice(&line).map_err(super::helpers::invalid_store)
+    Ok(line)
 }
 
 impl Index {
@@ -157,7 +157,8 @@ impl Index {
 
     pub(super) fn find(&mut self, store: &Path, id: &str) -> io::Result<Option<JobRecord>> {
         let Some(mut file) = self.refresh(store)? else { return Ok(None) };
-        self.at.get(id).map(|place| read_line(&mut file, place)).transpose()
+        let Some(place) = self.at.get(id) else { return Ok(None) };
+        serde_json::from_slice(&read_line(&mut file, place)?).map(Some).map_err(super::helpers::invalid_store)
     }
 
     /// The archived jobs whose request key starts with `prefix`, in the order of the file.
@@ -165,8 +166,12 @@ impl Index {
         let Some(mut file) = self.refresh(store)? else { return Ok(Vec::new()) };
         let mut places: Vec<_> = self.at.values().filter(|place| place.request_key.starts_with(prefix)).collect();
         places.sort_by_key(|place| place.offset);
-        // As in `read_all`, one unreadable record does not hide the others.
-        Ok(places.into_iter().filter_map(|place| read_line(&mut file, place).ok()).collect())
+        let mut jobs = Vec::new();
+        for place in places {
+            // As in `read_all`: a record of another shape is left out, a failed read is an error.
+            jobs.extend(serde_json::from_slice::<JobRecord>(&read_line(&mut file, place)?));
+        }
+        Ok(jobs)
     }
 }
 
