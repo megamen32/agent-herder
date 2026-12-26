@@ -249,4 +249,42 @@ try {
     {mode:'stale-read',state:'отменено',cancel:0,posts:['wait-rule:a'],reads:3},
     {mode:'same-tick',admitted:['wait-rule:a'],aEnabled:false,posts:['wait-rule:a']},
   ]);
+  // Read coverage must not turn an unavailable or malformed schedule snapshot into a verified empty list.
+  const coverage=[];
+  for(const mode of ['initial-failed','healthy-empty','partial-empty','malformed-after-row']){
+    const page=await browser.newPage({viewport:{width:1363,height:820}});
+    const task={id:'wait-rule:retained',kind:'resume-after',state:'scheduled',harness:'codex',sessionId:'fixture-session',sessionTitle:null,project:null,requestId:null,message:'Retained schedule',createdAt:'2026-01-01T00:00:00Z',dueAt:'2026-01-02T00:00:00Z',lastWakeAt:null,sequence:null,reason:null,overdue:false,actions:['cancel']};
+    let reads=0;const writes=[];
+    try {
+      await page.route('**/*',async route=>{
+        const u=new URL(route.request().url()),m=route.request().method(),p=u.pathname;
+        if(u.origin!==origin)return route.abort();
+        if(p==='/')return route.fulfill({contentType:'text/html',body:await fs.readFile(path.join(root,'index.html'))});
+        if(p.startsWith('/assets/'))return route.fulfill({path:path.join(root,p)});
+        if(m!=='GET'){writes.push([m,p]);return route.abort();}
+        if(p==='/api/scheduled-tasks'){
+          reads++;
+          if(mode==='initial-failed')return route.fulfill({status:503,json:{error:'Synthetic schedule unavailable'}});
+          if(mode==='partial-empty')return route.fulfill({json:{tasks:[],errors:[{source:'fixture',error:'Unread source'}]}});
+          if(mode==='malformed-after-row')return route.fulfill({json:reads===1?{tasks:[task],errors:[]}:reads===2?{errors:[]}:{tasks:'invalid',errors:[]}});
+          return route.fulfill({json:{tasks:[],errors:[]}});
+        }
+        if(p==='/api/jobs')return route.fulfill({json:{jobs:[]}});
+        return route.fulfill({json:{sessions:[],total:0,applied:{},hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
+      });
+      await page.goto(origin+'/?page=jobs');const refresh=page.getByRole('button',{name:'Обновить расписание'});await refresh.waitFor();
+      const settled=()=>page.waitForFunction(()=>{const button=document.querySelector('button[aria-label="Обновить расписание"]');return button&&!button.disabled;});
+      const snapshot=async()=>({empty:await page.getByText('Запланированных задач нет.',{exact:true}).count(),row:await page.locator('.scheduled-task-card').filter({hasText:task.id}).count(),error:(await page.locator('.scheduled-tasks-error').allTextContents()).join(''),partial:await page.getByText(/Источник fixture недоступен/).count()});
+      await settled();const snapshots=[await snapshot()];
+      if(mode==='malformed-after-row')for(let n=0;n<2;n++){const response=page.waitForResponse(res=>new URL(res.url()).pathname==='/api/scheduled-tasks');await refresh.click();await response;await settled();snapshots.push(await snapshot());}
+      coverage.push({mode,snapshots,reads,writes});
+    }finally{await page.close();}
+  }
+  console.log('scheduled list coverage fixture',JSON.stringify(coverage));
+  assert.deepEqual(coverage,[
+    {mode:'initial-failed',snapshots:[{empty:0,row:0,error:'Synthetic schedule unavailable',partial:0}],reads:1,writes:[]},
+    {mode:'healthy-empty',snapshots:[{empty:1,row:0,error:'',partial:0}],reads:1,writes:[]},
+    {mode:'partial-empty',snapshots:[{empty:0,row:0,error:'',partial:1}],reads:1,writes:[]},
+    {mode:'malformed-after-row',snapshots:[{empty:0,row:1,error:'',partial:0},...Array(2).fill({empty:0,row:1,error:'Не удалось прочитать расписания: некорректный ответ.',partial:0})],reads:3,writes:[]},
+  ]);
 } finally { await browser.close(); }

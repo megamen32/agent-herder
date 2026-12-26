@@ -99,3 +99,10 @@ it("accepts only the exact cancelled schedule receipt and preserves independent 
   expect(scheduledCancellationMessage(a,409,"fixture unknown")).toContain("Исход неизвестен");
   expect(scheduledCancellationMessage(a,503,"fixture unavailable")).toContain(a.id);
 });
+
+it("requires explicit scheduled task and source-error arrays before replacing the last list", async () => {
+  const {isScheduledTasksResponse}=await import("../src/web-ui/scheduled-tasks.js");
+  expect(isScheduledTasksResponse({tasks:[],errors:[]})).toBe(true);
+  expect(isScheduledTasksResponse({tasks:[],errors:[{source:"fixture",error:"unread"}]})).toBe(true);
+  for(const value of [undefined,null,{}, {errors:[]},{tasks:[]},{tasks:"malformed",errors:[]},{tasks:[],errors:null}])expect(isScheduledTasksResponse(value)).toBe(false);
+});
