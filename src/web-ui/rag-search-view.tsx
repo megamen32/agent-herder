@@ -7,8 +7,8 @@ type RagSettings = { enabled: boolean; harnesses: Record<Harness, boolean>; mode
 type SearchTimings = { exactMs?: number; semanticMs?: number; totalMs?: number };
 const labels: Record<Harness, string> = { codex: "Codex", zcode: "ZCode", opencode: "OpenCode" };
 
-async function api(path: string, method = "GET", body?: unknown): Promise<any> {
-  const response = await fetch(path, { method, headers: body ? { "content-type": "application/json" } : undefined, body: body ? JSON.stringify(body) : undefined });
+async function api(path: string): Promise<any> {
+  const response = await fetch(path);
   const value = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(value.error || `HTTP ${response.status}`);
   return value;
@@ -91,13 +91,6 @@ export function RagSearchView({ initialQuery, onInitialQueryApplied, onOpenSessi
   }, [settings?.enabled, settings?.run?.status, refresh]);
 
   const toggleHarness = (harness: Harness) => setSelected((current) => current.includes(harness) ? current.filter((item) => item !== harness) : [...current, harness]);
-  const enable = async () => {
-    setBusy(true); setError("");
-    try {
-      setSettings(await api("/api/rag/settings", "PUT", { enabled: true, harnesses: { codex: selected.includes("codex"), zcode: selected.includes("zcode"), opencode: selected.includes("opencode") } }));
-    } catch (reason) { setError(reason instanceof Error ? reason.message : "Не удалось включить поиск"); }
-    finally { setBusy(false); }
-  };
   const search = async (event: React.FormEvent) => {
     event.preventDefault(); setBusy(true); setSearchStage("exact"); setTimings(undefined); setExactResults([]); setSemanticResults([]); setError("");
     try {
@@ -145,12 +138,6 @@ export function RagSearchView({ initialQuery, onInitialQueryApplied, onOpenSessi
     } catch (reason) { setError(reason instanceof Error ? reason.message : "Поиск не выполнен"); }
     finally { setBusy(false); setSearchStage(null); }
   };
-  const disable = async () => {
-    setBusy(true); setError("");
-    try { setSettings(await api("/api/rag/settings", "PUT", { enabled: false })); }
-    catch (reason) { setError(reason instanceof Error ? reason.message : "Не удалось выключить индексацию"); }
-    finally { setBusy(false); }
-  };
   const renderHits = (hits: SearchHit[]) => hits.map((hit, index) => <article className="rag-result" key={`${hit.harness}:${hit.session_id}:${hit.message_id}:${index}`}><div className="rag-result-meta"><span>{labels[hit.harness] || hit.harness}</span><time>{hit.timestamp ? new Date(hit.timestamp).toLocaleDateString("ru-RU") : ""}</time></div><h3><button className="rag-result-open" onClick={() => onOpenSession?.(hit.harness, hit.session_id)}>{hit.title || hit.session_id} ↗</button></h3>{hit.directory && <small>{hit.directory}</small>}<p>{hit.text}</p></article>);
   const exactPending = busy && searchStage === "exact" && timings?.exactMs === undefined;
   const semanticPending = busy && searchStage !== null && timings?.semanticMs === undefined;
@@ -158,11 +145,10 @@ export function RagSearchView({ initialQuery, onInitialQueryApplied, onOpenSessi
 
   return <section className="rag-search-page" aria-label="Расширенный поиск">
     <header className="rag-search-heading"><div><span className="eyebrow">AGENT HERDER · QDRANT</span><h1>Поиск по сессиям</h1><p>Ищите по тексту и смыслу в разговорах Codex, ZCode и OpenCode.</p></div>
-      {settings?.enabled && <div className="rag-index-actions"><button className="quiet-button" onClick={() => void disable()} disabled={busy}>Приостановить</button></div>}
     </header>
     {indexNotice && <div className="rag-index-status" role="status">{indexNotice.text}</div>}
     {settings?.run?.status === "error" && <div className="rag-index-error" role="alert" title={settings.run.error || ""}>Индексация остановилась — поиск по тексту и смыслу сейчас не работает. Ищите по списку сессий.</div>}
-    {!settings?.enabled ? <div className="rag-opt-in-card"><h2>Семантический поиск выключен</h2><p>При включении BezHarness проиндексирует выбранные истории. Векторы и текст фрагментов хранятся в отдельной коллекции локального Qdrant; эмбеддинги создаёт внутренний Qwen gateway. В индекс попадают текстовые сообщения пользователя и агента, без результатов инструментов. Отключение приостанавливает обновление. Ручное обновление и удаление индекса из этой панели недоступны.</p><fieldset><legend>Источники</legend>{(Object.keys(labels) as Harness[]).map((harness) => <label key={harness}><input type="checkbox" checked={selected.includes(harness)} onChange={() => toggleHarness(harness)} /> {labels[harness]}</label>)}</fieldset><div className="rag-index-actions"><button className="primary-button" disabled={busy || selected.length === 0} onClick={() => void enable()}>{busy ? "Подключение…" : "Включить и проиндексировать"}</button></div></div> : <>
+    {!settings?.enabled ? <div className="rag-opt-in-card"><h2>Семантический поиск выключен</h2><p>Эта панель показывает состояние семантического поиска, сообщённое сервером. Включение, приостановка, ручное обновление и удаление индекса из неё недоступны. Фоновая индексация настраивается отдельно и не включает семантический поиск автоматически.</p></div> : <>
       <form className="rag-search-form" onSubmit={(event) => void search(event)}>
         <label className="rag-query-label">Что ищем?<input autoFocus value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Например: как мы восстанавливали подключение ZCode" /></label>
         <div className="rag-filter-row"><fieldset><legend>Среды</legend>{(Object.keys(labels) as Harness[]).map((harness) => <label key={harness}><input type="checkbox" checked={selected.includes(harness)} onChange={() => toggleHarness(harness)} /> {labels[harness]}</label>)}</fieldset>

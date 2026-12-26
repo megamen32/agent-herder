@@ -1,0 +1,94 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+
+const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || 'playwright-core');
+const root = path.resolve(process.env.BUILD_DIR || 'dist/web-static');
+const origin = 'https://bezharness-inspector-fixture.test';
+const browser = await chromium.launch({executablePath:process.env.HERDER_FIXTURE_CHROMIUM});
+try {
+  // Statistics keeps the existing selected-period abort, polling and forced refresh contract.
+  const statsPage=await browser.newPage({viewport:{width:1363,height:820}});
+  let releaseOldStats;
+  try {
+    const statsReads=[];
+    const held=new Promise(resolve=>{releaseOldStats=resolve;});
+    await statsPage.route('**/*',async route=>{
+      const url=new URL(route.request().url());
+      if(url.origin!==origin||route.request().method()!=='GET')return route.abort();
+      if(url.pathname==='/')return route.fulfill({contentType:'text/html',body:await fs.readFile(path.join(root,'index.html'))});
+      if(url.pathname.startsWith('/assets/'))return route.fulfill({path:path.join(root,url.pathname)});
+      if(url.pathname==='/api/statistics/activity'){
+        const days=url.searchParams.get('days'),force=url.searchParams.get('refresh');statsReads.push([days,force]);
+        if(days==='30'){await held;return route.fulfill({status:503,json:{error:'old period'}}).catch(()=>{});}
+        if(statsReads.filter(([d])=>d==='7').length===1)return route.fulfill({json:{windowDays:7,refreshing:true,sample:{sessionFiles:0},progress:{harness:'codex',processed:1,total:2}}});
+        return route.fulfill({status:503,json:{error:force?'forced fixture refusal':'poll fixture refusal'}});
+      }
+      return route.fulfill({json:{sessions:[],total:0,applied:{},hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
+    });
+    const first=statsPage.waitForRequest(req=>new URL(req.url()).pathname==='/api/statistics/activity',{timeout:10000});
+    await statsPage.goto(origin+'/?page=statistics');await first;
+    await statsPage.getByRole('button',{name:'7 дн.',exact:true}).click();
+    await statsPage.getByText('poll fixture refusal',{exact:true}).waitFor({timeout:10000});
+    releaseOldStats();
+    await statsPage.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+    assert.equal(await statsPage.getByText('old period',{exact:true}).count(),0);
+    await statsPage.getByRole('button',{name:'Повторить',exact:true}).click();
+    await statsPage.getByText('forced fixture refusal',{exact:true}).waitFor();
+    assert.deepEqual(statsReads,[['30',null],['7',null],['7',null],['7','1']]);
+    assert.equal(await statsPage.getByRole('button',{name:'7 дн.',exact:true}).getAttribute('aria-pressed'),'true');
+    console.log('statistics fixture: old period aborted, current polling, explicit forced refresh only');
+  } finally {releaseOldStats?.();await statsPage.close();}
+  // Background operations: old refresh response cannot win and duplicate cancel must remain per-job guarded.
+  const jobsPage=await browser.newPage({viewport:{width:1363,height:820}});
+  let releaseOldJobs,releaseCancels;
+  try {
+    const rows=['job-a','job-b'].map(id=>({id,kind:'fixture',state:'running',createdAt:'2026-01-01T00:00:00Z',updatedAt:'2026-01-01T00:00:01Z',resultRef:'result:'+id}));
+    const cancels=[];let reads=0;
+    const heldOld=new Promise(resolve=>{releaseOldJobs=resolve;});
+    const heldCancel=new Promise(resolve=>{releaseCancels=resolve;});
+    await jobsPage.addInitScript(()=>{
+      const streams=new Set();
+      window.EventSource=class {constructor(){streams.add(this);}close(){streams.delete(this);}};
+      window.emitFixtureJobs=()=>{for(const stream of streams)stream.onmessage?.({data:JSON.stringify({uri:'herder://jobs/fixture',action:'updated'})});};
+    });
+    await jobsPage.route('**/*',async route=>{
+      const url=new URL(route.request().url()),method=route.request().method();
+      if(url.origin!==origin)return route.abort();
+      if(url.pathname==='/')return route.fulfill({contentType:'text/html',body:await fs.readFile(path.join(root,'index.html'))});
+      if(url.pathname.startsWith('/assets/'))return route.fulfill({path:path.join(root,url.pathname)});
+      if(url.pathname==='/api/jobs'&&method==='GET'){
+        assert.equal(url.searchParams.get('limit'),'100');
+        const n=++reads;
+        if(n===2){await heldOld;return route.fulfill({json:{jobs:rows.map(r=>({...r,statusMessage:'old refresh'}))}});}
+        return route.fulfill({json:{jobs:rows.map(r=>({...r,statusMessage:n===1?'initial refresh':'new refresh'}))}});
+      }
+      if(method==='POST'&&/^\/api\/jobs\/job-[ab]\/cancel$/.test(url.pathname)){
+        cancels.push({id:url.pathname.split('/')[3],body:route.request().postDataJSON()});
+        await heldCancel;return route.fulfill({json:{ok:true}});
+      }
+      if(method!=='GET')return route.abort();
+      if(url.pathname==='/api/scheduled-tasks')return route.fulfill({json:{tasks:[],errors:[]}});
+      return route.fulfill({json:{sessions:[],total:0,applied:{},hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
+    });
+    await jobsPage.goto(origin+'/?page=jobs');
+    await jobsPage.getByText('initial refresh',{exact:true}).first().waitFor();
+    const refresh=jobsPage.getByRole('button',{name:'Обновить фоновые операции'});
+    const oldRead=jobsPage.waitForRequest(req=>new URL(req.url()).pathname==='/api/jobs',{timeout:10000});
+    await Promise.all([refresh.click(),oldRead]);
+    await jobsPage.evaluate(()=>window.emitFixtureJobs());
+    await jobsPage.getByText('new refresh',{exact:true}).first().waitFor();
+    const oldResponse=jobsPage.waitForResponse(res=>new URL(res.url()).pathname==='/api/jobs',{timeout:10000});
+    releaseOldJobs();await oldResponse;
+    await jobsPage.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+    const visible={old:await jobsPage.getByText('old refresh',{exact:true}).count(),current:await jobsPage.getByText('new refresh',{exact:true}).count()};
+    const firstA=jobsPage.waitForRequest(req=>req.method()==='POST'&&new URL(req.url()).pathname==='/api/jobs/job-a/cancel',{timeout:10000});
+    const firstB=jobsPage.waitForRequest(req=>req.method()==='POST'&&new URL(req.url()).pathname==='/api/jobs/job-b/cancel',{timeout:10000});
+    await Promise.all([jobsPage.locator('.jobs-list').evaluate(list=>{const buttons=list.querySelectorAll('button.danger-button');buttons[0].click();buttons[0].click();buttons[1].click();}),firstA,firstB]);
+    releaseCancels();
+    await jobsPage.waitForFunction(()=>[...document.querySelectorAll('.jobs-list button.danger-button')].every(button=>!button.disabled));
+    await jobsPage.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+    assert.deepEqual({visible,cancels},{visible:{old:0,current:2},cancels:[{id:'job-a',body:{}},{id:'job-b',body:{}}]},'newest job refresh and exact per-job cancel admission');
+    console.log('jobs fixture: newer poll retained, duplicate A suppressed, unrelated B admitted');
+  } catch(error){console.error((await jobsPage.locator('body').innerText()).slice(-2000));throw error;} finally {releaseOldJobs?.();releaseCancels?.();await jobsPage.close();}
+} finally { await browser.close(); }
