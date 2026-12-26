@@ -8,6 +8,30 @@ const origin = 'https://bezharness-inspector-fixture.test';
 const key = 'chatgpt:chatgpt::11111111-2222-4333-8444-555555555555';
 const browser = await chromium.launch({executablePath:process.env.HERDER_FIXTURE_CHROMIUM});
 try {
+  // Recovery is still available, but the retired Herder compaction settings never request their old endpoint.
+  const recoveryPage=await browser.newPage({viewport:{width:1363,height:820}});
+  try {
+    const compactRequests=[];
+    await recoveryPage.route('**/*',async route=>{
+      const url=new URL(route.request().url());
+      if(url.origin!==origin)return route.abort();
+      if(url.pathname==='/')return route.fulfill({contentType:'text/html',body:await fs.readFile(path.join(root,'index.html'))});
+      if(url.pathname.startsWith('/assets/'))return route.fulfill({path:path.join(root,url.pathname)});
+      if(url.pathname==='/api/session-autocompact'){
+        compactRequests.push(route.request().method());
+        return route.fulfill({json:{available:false,supportedHarnesses:[],operations:[],settings:{enabled:false,harnesses:['zcode'],idleSeconds:45,maxAgeSeconds:300,minContextPercent:35,minHumanMessages:5,maxPerHour:6}}});
+      }
+      if(route.request().method()!=='GET')return route.abort();
+      return route.fulfill({json:{sessions:[],total:0,applied:{},hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
+    });
+    await recoveryPage.goto(origin+'/?page=autocontinue');
+    await recoveryPage.getByRole('heading',{name:'Восстановление сессий'}).waitFor();
+    await recoveryPage.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+    assert.equal(await recoveryPage.getByRole('tab',{name:'Автокомпакт'}).count(),0,'retired settings tab is absent');
+    assert.equal(await recoveryPage.locator('.compact-panel').count(),0,'retired controls never mount');
+    assert.deepEqual(compactRequests,[],'no request to retired settings endpoint');
+    console.log('recovery settings fixture: no retired auto-compact controls or HTTP calls');
+  } finally {await recoveryPage.close();}
   for (const width of [1440, 1180, 1024, 901, 900, 390, 314]) {
     const page = await browser.newPage({viewport:{width,height:820}});
     try {
