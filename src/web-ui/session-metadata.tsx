@@ -201,7 +201,7 @@ function NativeLabelRename({target,verified,label}:{target:RenameTarget;verified
     const operationId=crypto.randomUUID(),title=proposed,expectedPriorTitle=current;
     const c=new AbortController();pending.current=c;setState("sending");setMessage("");
     try{
-      const response=await fetch(nativeRenamePath(target),{method:"POST",headers:{"Content-Type":"application/json"},signal:c.signal,body:JSON.stringify({hostId:target.hostId,operationId,title,expectedPriorTitle})});
+      const response=await fetch(nativeRenamePath(target),{method:"POST",headers:{"Content-Type":"application/json"},signal:c.signal,body:JSON.stringify({hostId:target.hostId,operationId,title,expectedPriorTitle,priorUnknownAcknowledged:priorUnknown})});
       const value=await response.json();
       if(c.signal.aborted)return;
       if(response.ok&&matchingRenameTarget(value,target)&&value.operationId===operationId&&value.state==="confirmed"&&value.title===title&&value.previousTitle===expectedPriorTitle){

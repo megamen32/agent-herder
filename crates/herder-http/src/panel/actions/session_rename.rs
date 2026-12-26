@@ -17,6 +17,8 @@ struct Change {
     operation_id: String,
     expected_prior_title: String,
     title: String,
+    #[serde(default)]
+    prior_unknown_acknowledged: bool,
 }
 pub(super) async fn post(
     State(panel): State<Panel>,
@@ -75,6 +77,9 @@ async fn run(
             change.as_ref().map(|c| c.operation_id.clone()),
             change.as_ref().map(|c| c.expected_prior_title.clone()),
             change.as_ref().map(|c| c.title.clone()),
+            change
+                .as_ref()
+                .is_some_and(|c| c.prior_unknown_acknowledged),
         )
         .await;
     let Some(value) = result

@@ -32,6 +32,7 @@ pub(super) fn call(
         operation_id,
         expected_prior_title,
         title,
+        prior_unknown_acknowledged,
     }) = request
     else {
         return unavailable();
@@ -73,6 +74,7 @@ pub(super) fn call(
             operation,
             previous,
             title,
+            prior_unknown_acknowledged: *prior_unknown_acknowledged,
         }),
         _ => return unavailable(),
     };

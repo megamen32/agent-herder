@@ -97,6 +97,7 @@ pub struct Change<'a> {
     pub operation: &'a str,
     pub previous: &'a str,
     pub title: &'a str,
+    pub prior_unknown_acknowledged: bool,
 }
 impl Change<'_> {
     fn valid(&self) -> bool {
@@ -203,18 +204,24 @@ impl ScopedAuthority {
             return Ok(preview);
         }
         let change = change.expect("mutation");
-        let payload = format!(
-            "rename-v1:{}",
-            digest(json!([
-                address,
-                self.generation,
-                generation,
-                target,
-                change.operation,
-                change.previous,
-                change.title
-            ]))
-        );
+        let mut fields = json!([
+            address,
+            self.generation,
+            generation,
+            target,
+            change.operation,
+            change.previous,
+            change.title
+        ]);
+        // Omitted/false keeps the original payload digest for exact replay.
+        // Acknowledged uncertainty is a distinct explicit request.
+        if change.prior_unknown_acknowledged {
+            fields
+                .as_array_mut()
+                .expect("rename payload array")
+                .push(json!(true));
+        }
+        let payload = format!("rename-v1:{}", digest(fields));
         let (_gate, mut writer) = self.lock_wait()?;
         verify(&writer)?;
         let previous:Option<(String,Option<String>)>=writer.connection().query_row(
@@ -235,6 +242,14 @@ impl ScopedAuthority {
             return Ok(answer(state));
         }
         if scope_held(writer.connection(), &binding)? {
+            return Ok(answer("not_attempted"));
+        }
+        // A second browser may have produced a new unknown after this caller
+        // previewed the same title. The warning must be acknowledged before
+        // any new claim; an existing operation replay was already handled.
+        if !change.prior_unknown_acknowledged
+            && prior_unknown(writer.connection(), &principal.id.0, &session.0)?
+        {
             return Ok(answer("not_attempted"));
         }
         let observed = read().ok();

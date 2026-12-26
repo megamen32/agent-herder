@@ -67,6 +67,8 @@ async fn rename_case(scenario:&str) {
     assert_eq!(send("Fixture current",first_id).await,first);
     assert_eq!(send("Changed prior",first_id).await["state"],"not_attempted");
     if scenario=="unknown" {
+        let changed_ack=json!({"hostId":"fixture-host","title":"Explicit title","expectedPriorTitle":"Fixture current","operationId":first_id,"priorUnknownAcknowledged":true});
+        assert_eq!(client.post(&endpoint).json(&changed_ack).send().await.unwrap().json::<Value>().await.unwrap()["state"],"not_attempted");
         // A preview made before the uncertain effect cannot acknowledge it.
         // The native title remains unchanged, so prior-title equality alone is insufficient.
         let stale_tab=json!({"hostId":"fixture-host","title":"Later explicit title","expectedPriorTitle":"Fixture current","operationId":"bbbbbbbb-bbbb-4ccc-8ddd-eeeeeeeeeeee","priorUnknownAcknowledged":false});

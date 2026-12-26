@@ -73,7 +73,7 @@ actions!(Session {
     PermissionReplyForPanel { session_ref: String, instance_ref: String, host_id: String, harness: String, native_session_id: String, permission_id: String, decision: Option<String>, detail_hash: Option<String> },
     #[serde(skip)]
     #[schemars(skip)]
-    RenameForPanel { session_ref: String, instance_ref: String, host_id: String, harness: String, native_session_id: String, operation_id: Option<String>, expected_prior_title: Option<String>, title: Option<String> },
+    RenameForPanel { session_ref: String, instance_ref: String, host_id: String, harness: String, native_session_id: String, operation_id: Option<String>, expected_prior_title: Option<String>, title: Option<String>, prior_unknown_acknowledged: bool },
     QueueGet { #[serde(rename = "hostId")] host_id: String, harness: String, #[serde(rename = "sessionId")] session_id: String },
     QueueResume { #[serde(rename = "hostId")] host_id: String, harness: String, #[serde(rename = "sessionId")] session_id: String, #[serde(rename = "inputId")] input_id: String, #[serde(rename = "expectedRevision")] expected_revision: u64 },
 });
