@@ -94,7 +94,9 @@ async fn callback_case(reject: bool, notify: bool, model_warning: bool) {
     if reject {
         db.execute_batch("CREATE TRIGGER reject_cloud_completion BEFORE INSERT ON settings WHEN NEW.scope LIKE '%cloud-completion%' BEGIN SELECT RAISE(ABORT, 'fixture callback failure'); END;").unwrap();
     }
-    let server = ScopedTaskServer::new(identity, grants(), authority, Arc::new(app));
+    let app = Arc::new(app);
+    let server = ScopedTaskServer::new(identity, grants(), authority, app.clone())
+        .with_create_queue(app);
     let (client, io) = tokio::io::duplex(65536);
     let job = tokio::spawn(async move { server.serve(io).await.unwrap().waiting().await.unwrap() });
     let (r, mut w) = tokio::io::split(client);
