@@ -62,6 +62,7 @@ impl WorkflowApplication {
         let generation = saved_result["generations"][&call.key].as_u64().unwrap_or(0);
         let dispatch = &saved_result["dispatch"];
         let current = &dispatch[&call.key];
+        let unsent = |error: &str| self.finish_ask_failure(&id, &source, &journal, &call, error, true, None, true);
         let previous_key = args["continue_key"].as_str();
         let previous = previous_key
             .map(|key| &dispatch[key])
@@ -86,7 +87,11 @@ impl WorkflowApplication {
             Some(ask_target::Port::Fleet) => FLEET.get().map(|fleet| (fleet, fleet)),
             None => None,
         }) else {
-            fail("workflow child instance is unreachable");
+            if saved_job.is_some() && current["create_request"].is_null() {
+                unsent("workflow child instance is unreachable");
+            } else {
+                fail("workflow child instance is unreachable");
+            }
             return;
         };
         let instance = remote_instance.unwrap_or(&host.instance_ref);
@@ -258,7 +263,7 @@ impl WorkflowApplication {
                     .unwrap_or_else(|| "create session returned no session_ref".into());
                 // A missing create receipt is ambiguous. A new journal key would authorize another create.
                 if create_effect_is_none(&content) {
-                    fail(&error);
+                    unsent(&error);
                 } else {
                     reconcile_create();
                 }
@@ -384,7 +389,7 @@ impl WorkflowApplication {
             if role_session {
                 self.record_refusal(&id, &call.key, Some(ask_target::not_sent(None)));
             }
-            fail("deliver unsupported");
+            if role_session { unsent("deliver unsupported"); } else { fail("deliver unsupported"); }
             return;
         };
         let no_effect = super::ask_accepted::reconcile::direct_refusal(&result) && !delivery_may_have_landed(&result);
@@ -436,10 +441,11 @@ impl WorkflowApplication {
             {
                 self.confirm_repair_worker(&id, &call.key);
             }
-            fail(&format!(
+            let error = format!(
                 "deliver failed: {}",
                 result.structured_content.unwrap_or_default()
-            ));
+            );
+            if role_session && no_effect { unsent(&error); } else { fail(&error); }
             return;
         }
         let turn_id = native_delivery_id(&result);

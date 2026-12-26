@@ -5,20 +5,33 @@ const minute = 60000;
 type Config = { enabled: boolean; channel: string; project: string; brief: string; folder: string;
   route: { instance_ref: string; model: string }[] };
 type Reading = { status: string; resets_at_ms: number } | null;
-type Item = { reset: number; phase: "asking" | "answered" | "returning" | "retry" | "done" | "unknown";
+type Item = { reset: number; phase: "asking" | "pending" | "answered" | "returning" | "retry" | "done" | "unknown";
+  failures?: number; retryAt?: number;
   rounds: number; report: string; prompt: string; child?: string; message?: string };
 type Row = { key: string; value: Item; revision: number; last_writer_run: string | null };
+
+export function afterFailure(active: Item, failures: number, error: unknown, time: number): Item | null {
+  if ((error as {unsent?: boolean})?.unsent !== true) return null;
+  const delay = [1, 2, 5, 10][Math.min(failures, 3)];
+  return { ...active, phase: active.child ? "answered" : "pending", rounds: active.child ? active.rounds - 1 : 0,
+    failures: failures + 1, retryAt: time + delay * minute };
+}
 
 export function nextMove(item: Item | null, reading: Reading, time: number) {
   if (!item) return reading?.status === "limited" && Number.isSafeInteger(reading.resets_at_ms)
     && reading.resets_at_ms - time >= 10 * minute ? "start" : "wait";
   if (item.phase === "retry") return "return";
+  if (item.phase === "pending") {
+    if (time >= item.reset || reading?.status === "ok" || reading?.status === "limited" && reading.resets_at_ms !== item.reset) return "close";
+    return !item.child && reading?.status === "limited" && item.reset - time >= 10 * minute
+      && time >= (item.retryAt ?? 0) ? "start" : "wait";
+  }
   if (item.phase !== "asking" && item.phase !== "answered") return "wait";
   const left = item.reset - time;
   if (left <= -15 * minute || reading?.status === "ok" && left > 0) return "return";
   if (!item.report) return "wait";
   if (left <= 0 || reading?.status === "ok") return "return";
-  return item.phase === "answered" && item.rounds < 6 && left > 10 * minute
+  return item.phase === "answered" && time >= (item.retryAt ?? 0) && item.rounds < 6 && left > 10 * minute
     && reading?.status === "limited" && reading.resets_at_ms === item.reset ? "continue" : "wait";
 }
 
@@ -80,24 +93,29 @@ export default async function main() {
   if (move === "wait") return "waiting";
   const reset = item?.reset ?? reading!.resets_at_ms;
   const key = prefix + reset;
+  if (move === "close" && item && row) return save(key, { ...item, phase: "done" }, row.revision);
   let child = item?.child;
-  if (!child && row?.last_writer_run) {
+  if (move !== "start" && !child && row?.last_writer_run) {
     child = (await read("workflow_status", { run_id: row.last_writer_run }))?.run?.child_session_ref;
   }
   if (move === "return" && item && row) return handBack(c, key, { ...item, child }, row.revision);
-  if (item && !child) { await log({ warning: "Cannot continue without the original deputy" }); return "waiting"; }
+  if (move === "continue" && !child) { await log({ warning: "Cannot continue without the original deputy" }); return "waiting"; }
   const prompt = item?.prompt ?? brief(c, reset, await read("goal_list", { topic: c.project }),
     await read("mailbox_read", { topic: c.project, unreadRole: "coordinator" }));
-  const active: Item = { phase: "asking", reset, prompt, child, report: item?.report ?? "", rounds: item ? item.rounds + 1 : 0 };
+  const active: Item = { phase: "asking", reset, prompt, child, report: item?.report ?? "", rounds: child && item ? item.rounds + 1 : 0 };
   const left = reset - await now();
   if (left < 10 * minute) return "waiting";
   const claim = await save(key, active, row?.revision ?? 0);
   if (!claim) return "already claimed";
   const route = c.route.map(place => ({ instance: place.instance_ref, model: place.model, cwd: c.folder, retries: 0 }));
   try {
-    const answer = await ask(prompt + (item ? "\nContinue. Last report:\n" + item.report : ""),
-      { route, session: child, questions: false, maxMs: left + 15 * minute });
+    const answer = await ask(prompt + (child ? "\nContinue. Last report:\n" + active.report : ""),
+      { route, session: child, onlyUnsent: true, questions: false, maxMs: left + 15 * minute });
     if (answer?.trim()) await save(key, { ...active, phase: "answered", report: answer }, claim.revision);
-  } catch (error) { await log({ warning: String(error), key }); }
+  } catch (error) {
+    const retry = afterFailure(active, item?.failures ?? 0, error, await now());
+    if (retry) await save(key, retry, claim.revision);
+    await log({ warning: String(error), key });
+  }
   return "asked";
 }

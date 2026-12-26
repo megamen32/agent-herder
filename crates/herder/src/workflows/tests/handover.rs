@@ -108,3 +108,20 @@ fn keys_survive_ticks_but_are_private_to_the_owner_and_recipe() {
     assert_ne!(first, key("p", "j", "a"));
     assert_ne!(first, key("p", "i", "b"));
 }
+#[test]
+fn handover_zero_retries_only_advances_on_proven_unsent_fallback() {
+    let source = "async function main() { try { return await ask('work', {onlyUnsent:true, retries:0, route:[{model:'first'},{model:'second'}]}); } catch(e) { return e.unsent === true; } }";
+    for (action, unsent) in [("fallback", true), ("fallback", false), ("fail", true)] {
+        let mut journal = Journal::new();
+        let StepResult::Suspended(first) = run_step(source, &journal, &Value::Null) else { panic!() };
+        let failure = JournalValue::Err { ok:false, rev:0, issued_rev:0,
+            error:format!("workflow_ask:{}", json!({"action":action,"unsent":unsent,"error":"opaque"})) };
+        journal.insert(first[0].key.clone(), failure.clone());
+        if unsent && action == "fallback" {
+            let StepResult::Suspended(second) = run_step(source, &journal, &Value::Null) else { panic!() };
+            assert_eq!(second[0].args["model"], "second");
+            journal.insert(second[0].key.clone(), failure);
+        }
+        assert!(matches!(run_step(source, &journal, &Value::Null), StepResult::Completed(v) if v == unsent));
+    }
+}

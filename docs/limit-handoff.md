@@ -35,6 +35,16 @@ same session while more than ten minutes remain. A clear reading hands back
 early. With no answer at reset, the recipe waits fifteen more minutes and then
 names the silent session if known.
 
+The recipe asks with `onlyUnsent: true`. A route can advance only when the
+engine proves no child was created and no message sent, or the existing
+session refused a continuation before delivery. A transient refusal (including
+502 with explicit no effect) can fall through with zero retries; a permanent
+refusal stops the route. An ambiguous outcome keeps `asking` claimed.
+After a proven refusal, `pending` retries the same reset after 1, 2, 5, then
+10 minutes per attempt while at least ten minutes remain. Clearance or expiry
+closes an unstarted handover without a report. A refused continuation restores
+`answered`, its report and round budget, with the same backoff.
+
 `returning` claims the channel send. The delivery key is scoped to the owner,
 instance and saved workflow. Only an explicit no-effect refusal enters `retry`;
 the next tick resolves the channel again. `unknown` and interrupted `returning`
