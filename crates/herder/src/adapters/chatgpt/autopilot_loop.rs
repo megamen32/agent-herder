@@ -12,6 +12,10 @@ pub const PAUSE_SECONDS: u64 = 24 * 60 * 60;
 pub const MAX_CORRECTIONS: usize = 60;
 /// Results in a row that change nothing before the run pauses and asks.
 pub const MAX_SAME_RESULTS: usize = 3;
+/// Turns in a row that end without a final answer and are only told to go on; at the next one the run pauses and asks.
+pub const MAX_BROKEN_TURNS: usize = 3;
+/// What the executor is told when its turn broke off.
+const GO_ON_AFTER_BREAK: &str = "Прошлый ответ оборвался. Проверь, что из него уже сделано, не повторяй сделанное и продолжай с этого места.";
 /// Done or blocked claims of the executor the leader returns before the run pauses and asks.
 pub const MAX_RETURNED_CLAIMS: usize = 5;
 /// Minutes the run waits for a tool that is down or a check that runs before the executor tries again, wait after wait: two hours in all.
@@ -66,6 +70,12 @@ pub struct State {
     /// The leader has named a stop by the owner that no message of the owner backs, for the current result.
     #[serde(default)]
     pub owner_stop_refused: bool,
+    /// Turns in a row that ended without a final answer.
+    #[serde(default)]
+    pub broken_turns: usize,
+    /// Since when the page has not worked on the open turn.
+    #[serde(default)]
+    pub idle_since: Option<u64>,
     /// Waits for a tool in a row.
     #[serde(default)]
     pub outage_waits: usize,
@@ -80,7 +90,7 @@ pub struct State {
 impl State {
     pub fn new(run_key: String, at: u64) -> Self {
         Self { run_key, phase: Phase::Waiting, corrections: Vec::new(), results: Vec::new(),
-            correction_count: 0, repeats: 0, series_from: 0, returned_claims: 0, owner_stop_refused: false, outage_waits: 0, resume: None, last_progress_at: at, pause_started_at: None, pause_deadline: None }
+            correction_count: 0, repeats: 0, series_from: 0, returned_claims: 0, owner_stop_refused: false, outage_waits: 0, broken_turns: 0, idle_since: None, resume: None, last_progress_at: at, pause_started_at: None, pause_deadline: None }
     }
 }
 
@@ -95,6 +105,8 @@ pub enum Event {
     HumanInput { at: u64 },
     CommandOff,
     TurnFailed,
+    /// The turn on the message `input` ended without a final answer.
+    TurnBrokeOff { input: String, at: u64 },
     TimedOut,
     LeaderTimedOut,
     PauseExpired { at: u64 },
@@ -189,6 +201,7 @@ pub fn advance(mut state: State, event: Event) -> (State, Action) {
             state.pause_deadline = None;
             state.resume = None;
             state.outage_waits = 0;
+            state.broken_turns = 0;
             state.correction_count = 0;
             state.repeats = 0;
             state.returned_claims = 0;
@@ -204,6 +217,7 @@ pub fn advance(mut state: State, event: Event) -> (State, Action) {
             let seen = state.results.iter().skip(state.series_from).any(|(_, seen)| *seen == fingerprint);
             state.repeats = if seen { state.repeats + 1 } else { 0 };
             state.owner_stop_refused = false;
+            state.broken_turns = 0;
             state.results.push((id.clone(), fingerprint));
             state.last_progress_at = at;
             if state.repeats + 1 >= MAX_SAME_RESULTS {
@@ -256,6 +270,15 @@ pub fn advance(mut state: State, event: Event) -> (State, Action) {
                 state.last_progress_at = at;
                 return correct(state, resume.result_id, resume.text, at);
             }
+        }
+        Event::TurnBrokeOff { input, at } if matches!(state.phase, Phase::Waiting) => {
+            state.broken_turns += 1;
+            state.idle_since = None;
+            state.last_progress_at = at;
+            if state.broken_turns > MAX_BROKEN_TURNS {
+                return pause(state, format!("ответ обрывается {} раза подряд; напишите в сессию, что делать дальше", MAX_BROKEN_TURNS + 1), at);
+            }
+            return correct(state, format!("broke-off:{input}"), GO_ON_AFTER_BREAK.into(), at);
         }
         Event::TurnFailed => return stop(state, "turn failed"),
         Event::TimedOut if !matches!(state.phase, Phase::Paused { .. }) => return stop(state, "progress timed out"),

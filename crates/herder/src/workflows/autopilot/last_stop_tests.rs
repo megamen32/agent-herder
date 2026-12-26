@@ -114,3 +114,51 @@ fn autopilot_last_stop_an_old_copy_of_the_chat_does_not_end_the_run() {
     let (chat, _) = read(chat, &["u1", "r1", "u3", "r3"], 1_800_000);
     assert_eq!(chat.last_stop.map(|stop| stop.reason).as_deref(), Some("progress timed out"));
 }
+
+/// Live 26.12.2026 10:19-10:49, chat 6b2f55f2: the answer to a correction broke off after one sentence, and the run waited
+/// half an hour and stopped with "progress timed out". It is told to go on once the page has been idle for five minutes.
+#[test]
+fn a_run_whose_answer_broke_off_goes_on_instead_of_timing_out() {
+    use crate::adapters::chatgpt::BROKE_OFF;
+    let row = |id: &str, role: Role, status: Option<&str>| NormalizedMessage {
+        id: id.into(), role, text: id.into(), attachments: vec![], create_time: None, model: None, phase: None, completion_status: status.map(str::to_owned), end_turn: None,
+    };
+    let roles = Reservation { worker: "p/c".into(), summarizer: "s".into(), leader: "l".into() };
+    let see = |chat: ChatRecord, messages: Vec<NormalizedMessage>, minute: u64| {
+        let snapshot = ConversationSnapshot { messages, omitted: Some(false), contiguous_tail_start: None };
+        let view = Observation::View { snapshot: &snapshot, status: Status::Running, roles: &roles, others: &[], callback: None, receipt: None, entry_cursor: None, declared: None };
+        tick::tick(chat, view, minute * 60_000)
+    };
+    let turn = |status| vec![row("cmd", Role::User, None), row("u", Role::User, None), row("a", Role::Assistant, status)];
+    let look = |chat, status, minute| see(chat, turn(status), minute);
+    let mut chat = running("k");
+    chat.cursor = Some("u".into());
+    let run = chat.runtime.run.as_mut().unwrap();
+    (run.expected_user, run.cursor) = (Some("u".into()), "u".into());
+    let start = look(chat, None, 1).0;
+
+    // A long tool call without new text; the page looks idle for a moment, then works again.
+    let (chat, effects) = look(start.clone(), None, 12);
+    assert!(effects.is_empty(), "{effects:?}");
+    let (chat, effects) = look(chat, Some(BROKE_OFF), 13);
+    assert!(effects.is_empty(), "one idle look is not enough: {effects:?}");
+    let chat = look(chat, None, 14).0;
+    let (chat, effects) = look(chat, Some(BROKE_OFF), 18);
+    assert!(effects.is_empty(), "the wait starts anew: {effects:?}");
+    let (chat, effects) = look(chat, Some(BROKE_OFF), 23);
+    assert!(matches!(effects.as_slice(), [Effect::SendCorrection { text, .. }] if text.contains("оборвался")), "{effects:?}");
+    // The word to go on is on its way: it is not said twice, and the run lives on.
+    let (chat, effects) = look(chat, Some(BROKE_OFF), 42);
+    assert!(effects.is_empty() && chat.active.is_some(), "{effects:?}");
+
+    // The broken answer belongs to the next task in the queue, not to this run.
+    let command = NormalizedMessage { text: "/autopilot another".into(), ..row("next", Role::User, None) };
+    let queued = || [turn(None), vec![command.clone(), row("b", Role::Assistant, Some(BROKE_OFF))]].concat();
+    let mut chat = start;
+    for minute in 2..=10 {
+        let (after, effects) = see(chat, queued(), minute);
+        assert!(!effects.iter().any(|effect| matches!(effect, Effect::SendCorrection { .. })), "minute {minute}: {effects:?}");
+        chat = after;
+    }
+    assert_eq!(chat.queue.len(), 1, "the second task waits in the queue");
+}

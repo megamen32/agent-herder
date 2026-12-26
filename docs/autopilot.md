@@ -87,6 +87,8 @@ The goal is kept: its run begins with the first answer in that session. A turn a
 - A tool or service the executor works through may be down for a while (429, 502, 503, 504, `owner_unavailable`), or a CI check may still
   be running with nothing else to do. The leader answers `wait`, and the run goes on by itself after 2, 5, 10, 20, 30 and 60 minutes in a row; nobody is asked before that. A message in
   the session goes on at once. After the last wait the run pauses and asks.
+- An answer may break off: the site ends the turn without a final message. When the page has not worked on the turn for five minutes, the
+  executor is told to go on from what is done, without asking the leader. After three such words in a row the next broken turn pauses the run and asks.
 - A long prompt or reason of the leader is cut, never refused.
 - A question to the leader or the summarizer always fits one message (15000 of the 24000 UTF-16 units a page takes). What is too long
   loses its oldest corrections first, then the middle of the result, and the middle of the goal last; a gap names its size.
