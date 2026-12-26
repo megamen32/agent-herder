@@ -91,7 +91,7 @@ export type HerderSession = SessionListSession & {
 };
 export type WebAutopilotSession = { harness: string; sessionId: string; enabled: boolean; source: "session" | "policy" | "plugin-default" | "default"; cwd?: string; updatedAt?: string };
 export type WebSessionAutostart = { harness: string; sessionId: string; enabled: boolean; source: "session" | "harness" | "global" | "default"; cwd?: string; updatedAt?: string };
-type AutomationScope = Pick<HerderSession, "harness" | "id" | "hostId" | "cwd">;
+type AutomationScope = Pick<HerderSession, "harness" | "id">;
 type SessionAutomationValue = WebAutopilotSession | WebSessionAutostart;
 type SessionAutomationObservation<T> = {scope?: AutomationScope; value?: T; error?: string};
 type SessionAutomationPatch<T> = Partial<Pick<SessionAutomationObservation<T>, "value" | "error">>;
@@ -111,31 +111,36 @@ export function revisitNeedsAutomationRead(origin: AutomationScope, current: Aut
   return Boolean(current && current !== origin && current.harness === origin.harness && current.id === origin.id);
 }
 
-function useScopedAutomation<T extends SessionAutomationValue>(api: AutomationApi, scope: AutomationScope | undefined, resource: "autopilot" | "session-autostart", supported: boolean) {
+function useScopedAutomation<T extends SessionAutomationValue>(api: AutomationApi, scope: AutomationScope | undefined, cwd: string, resource: "autopilot" | "session-autostart", supported: boolean) {
   const [observation, setObservation] = React.useState<SessionAutomationObservation<T>>({});
   const [saving, setSaving] = React.useState(false);
   const gate = React.useRef(false);
   const readEpoch = React.useRef(0);
-  const latest = React.useRef<{scope: AutomationScope; read: () => Promise<void>} | undefined>(undefined);
+  const latest = React.useRef<{scope: AutomationScope; cwd: string; read: () => Promise<void>} | undefined>(undefined);
   const current = sessionAutomationView(scope, observation);
   const path = scope ? `/api/${resource}/sessions/${encodeURIComponent(scope.harness)}/${encodeURIComponent(scope.id)}` : "";
-  const query = scope ? `${path}?cwd=${encodeURIComponent(scope.cwd)}` : "";
+  // Metadata may arrive later for the same legacy policy key without starting a new visit.
+  const currentCwd = () => {
+    const visit = latest.current;
+    return visit && visit.scope === scope ? visit.cwd : cwd;
+  };
+  const query = () => `${path}?cwd=${encodeURIComponent(currentCwd())}`;
   const apply = (patch: SessionAutomationPatch<T>) => {
     if (scope) setObservation(previous => sessionAutomationTransition(previous, scope, patch));
   };
   const read = async () => {
     const epoch = ++readEpoch.current;
     try {
-      const value = await api<T>(query);
+      const value = await api<T>(query());
       if (epoch === readEpoch.current) apply({value, error: undefined});
     } catch (error) {
       if (epoch === readEpoch.current) apply({value: undefined, error: (error as Error).message});
     }
   };
   React.useLayoutEffect(() => {
-    latest.current = scope && supported ? {scope, read} : undefined;
+    latest.current = scope && supported ? {scope, cwd, read} : undefined;
     return () => { latest.current = undefined; };
-  }, [scope, supported]);
+  }, [scope, supported, cwd]);
   React.useEffect(() => {
     setObservation({scope});
     if (!scope || !supported) return;
@@ -143,7 +148,7 @@ function useScopedAutomation<T extends SessionAutomationValue>(api: AutomationAp
     return () => { readEpoch.current++; };
   }, [scope, supported]);
   const refresh = async () => {
-    if (scope) apply({value: await api<T>(query)});
+    if (scope) apply({value: await api<T>(query())});
   };
   const write = async (inherit: boolean) => {
     if (!scope || (!inherit && !current.value)) return;
@@ -152,8 +157,8 @@ function useScopedAutomation<T extends SessionAutomationValue>(api: AutomationAp
       apply({error: undefined});
       try {
         const value = inherit
-          ? await api<T>(query, {method: "DELETE"})
-          : await api<T>(path, {method: "PUT", body: JSON.stringify({enabled: !current.value!.enabled, cwd: scope.cwd})});
+          ? await api<T>(query(), {method: "DELETE"})
+          : await api<T>(path, {method: "PUT", body: JSON.stringify({enabled: !current.value!.enabled, cwd: currentCwd()})});
         apply({value});
       } catch (error) {
         apply({error: (error as Error).message});
@@ -171,10 +176,10 @@ function useScopedAutomation<T extends SessionAutomationValue>(api: AutomationAp
 export function useSessionAutomation(api: AutomationApi, session: HerderSession | undefined) {
   // A new visit gets a new token even when it returns to the same native id.
   const scope = React.useMemo<AutomationScope | undefined>(() => session ? {
-    harness: session.harness, id: session.id, hostId: session.hostId, cwd: session.cwd,
-  } : undefined, [session?.harness, session?.id, session?.hostId, session?.cwd]);
-  const autopilot = useScopedAutomation<WebAutopilotSession>(api, scope, "autopilot", Boolean(scope && scope.harness in AUTOPILOT_HARNESS_LABELS));
-  const autostart = useScopedAutomation<WebSessionAutostart>(api, scope, "session-autostart", Boolean(scope && AUTOCONTINUE_HARNESSES.has(scope.harness)));
+    harness: session.harness, id: session.id,
+  } : undefined, [session?.harness, session?.id]);
+  const autopilot = useScopedAutomation<WebAutopilotSession>(api, scope, session?.cwd ?? "", "autopilot", Boolean(scope && scope.harness in AUTOPILOT_HARNESS_LABELS));
+  const autostart = useScopedAutomation<WebSessionAutostart>(api, scope, session?.cwd ?? "", "session-autostart", Boolean(scope && AUTOCONTINUE_HARNESSES.has(scope.harness)));
   return {
     autopilotSession: autopilot.value, autopilotSessionSaving: autopilot.saving, autopilotSessionError: autopilot.error,
     toggleAutopilotSession: autopilot.toggle, inheritAutopilotSession: autopilot.inherit, refreshAutopilotSession: autopilot.refresh,

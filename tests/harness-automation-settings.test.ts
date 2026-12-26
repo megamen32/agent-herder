@@ -118,7 +118,8 @@ describe("session automation selection isolation", () => {
     expect(revisitNeedsAutomationRead(first, undefined)).toBe(false);
     expect(revisitNeedsAutomationRead(first, {...first})).toBe(true);
     // Existing server policy keys are harness/id; cwd and host are not new grants.
-    expect(revisitNeedsAutomationRead(first, {...first, hostId:"different", cwd:"/other"})).toBe(true);
+    const laterVisit = {...first, hostId:"different", cwd:"/other"};
+    expect(revisitNeedsAutomationRead(first, laterVisit)).toBe(true);
     expect(revisitNeedsAutomationRead(first, {...first, harness:"codex"})).toBe(false);
   });
   it("does not reuse an earlier visit or a foreign reply", async () => {
