@@ -53,7 +53,7 @@ fn prompt(channel: &Channel, topic: &str, task: &Task) -> String {
         .collect();
     let part = |title: &str, text: Option<&str>| text.filter(|text| !text.is_empty()).map(|text| format!("{title}{text}"));
     let parts = [
-        Some(format!("You do one item of the shared list \"{topic}\": {}.\n\n{}", task.id, task.goal.text)),
+        Some(format!("{}: you do this one item of the shared list \"{topic}\".\n\n{}", task.id, task.goal.text)),
         part("Done when: ", task.goal.check.as_deref()),
         part("Results of the items before it:", Some(&left)),
         part("Said about this item earlier: ", task.goal.note.as_deref()),
