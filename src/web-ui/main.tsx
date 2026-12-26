@@ -23,7 +23,7 @@ import { SessionMetadata, AppErrorBoundary, hasModelSource, detailsHostId, nextL
 import { ServiceTierControl, ServiceTierPanel, useServiceTierControl } from "./service-tier-control.js";
 import { AutopilotGoalPanel, UnfinishedGoalLink, parseComposerGoal, supportsComposerGoal, composerGoalDecision, prefillComposerGoal } from "./autopilot-goal-panel.js";
 import { NativePermissionStrip, decodeReadonlyPermissionMode, ReadonlyPermissionModeFacts } from "./native-permission.js";
-import { ComposerQueue, canEditQueuedEntry, continuationEntries, deliveryHost, draftKey, hostOutbox, UnaddressedQueue, useHostDraft, pinnedHost, type DetailPin } from "./composer-queue.js";
+import { ComposerQueue, canEditQueuedEntry, continuationEntries, deliveryHost, draftKey, hostOutbox, UnaddressedQueue, useHostDraft, pinnedHost, attachmentControls, attachmentsBlocked, attachmentUnavailable, uploadComposerAttachments, type AttachmentControls, type DetailPin } from "./composer-queue.js";
 import {useHistoryUpdates,useHistoryScroll} from "./use-history-scroll.js";
 import { emptyInspectorText, pausesDetailPolling, sessionDetailsErrorText } from "./session-error-text.js";
 import { HarnessAutomationSettings, withAutopilotHarness } from "./harness-automation-settings.js";
@@ -87,7 +87,7 @@ type HerderSession = SessionListSession & {
 };
 type SessionMessage = SessionMessageView;
 type CabinetAdapter = { id: string; active?: boolean; capabilities?: Partial<HarnessCapabilities> | null };
-type SessionDetails = { session: HerderSession; lineage?: { kind?: string; parentId?: string; role?: string; task?: string }; children?: HerderSession[]; messages: SessionMessage[]; history?: { source: string; complete: boolean } };
+type SessionDetails = { session: HerderSession; attachmentDelivery?: unknown; lineage?: { kind?: string; parentId?: string; role?: string; task?: string }; children?: HerderSession[]; messages: SessionMessage[]; history?: { source: string; complete: boolean } };
 type PermissionModeRead = ReturnType<typeof decodeReadonlyPermissionMode>;
 type PermissionModeAttempt = { inputId: string; expectedCurrentMode: string; mode: string; status: "unknown" | "accepted"; at: string };
 type MinimaxExecPolicyMode = "unset" | "smart" | "full" | "off";
@@ -1988,21 +1988,15 @@ function App() {
   const activeOutbox = chatDelivery.pending.slice().sort((left, right) => right.createdAt - left.createdAt);
   const nativeCapabilities = harnessAdapters.find(adapter => adapter.id === activeSession?.harness)?.capabilities;
   const supportsSteer = activeSession?.harness === "codex" || nativeCapabilities?.steer === true;
-  const supportsImages = nativeCapabilities?.imageInput === true;
-  const supportsFiles = nativeCapabilities?.fileInput === true;
+  const attachmentTarget = {hostId:activeSession?.hostId,harness:activeSession?.harness,sessionId:activeSession?.id};
+  const attachmentControlRef = React.useRef<AttachmentControls>({imageInput:false,fileInput:false});
+  const {imageInput:supportsImages,fileInput:supportsFiles} = attachmentControlRef.current = attachmentControls(details?.attachmentDelivery, attachmentTarget, Boolean(!readOnlySession && details?.session && details.session.hostId === attachmentTarget.hostId && keyOf(details.session) === activeKey));
   const uploadImages = async (files: FileList | null, kind: "image" | "file" = "image") => {
-    if (!files?.length || !activeKey || imageUploading) return;
+    if (!files?.length || !activeKey || imageUploading || attachmentsBlocked(attachmentControlRef.current, attachmentTarget, [{kind}])) return;
     const targetKey = activeKey, { harness, id } = splitKey(targetKey);
     setImageUploading(true); setImageError(undefined);
-    try {
-      if (composerImages.length + files.length > 4) throw new Error("Можно прикрепить до четырёх файлов.");
-      for (const file of Array.from(files)) {
-        if (file.size > (kind === "image" ? 5 : 16) * 1024 * 1024) throw new Error(kind === "image" ? "Изображение должно быть не больше 5 МБ." : "Файл должен быть не больше 16 МБ.");
-        const dataBase64 = await new Promise<string>((resolve, reject) => { const reader = new FileReader(); reader.onload = () => resolve(String(reader.result).split(",")[1]); reader.onerror = () => reject(new Error("Не удалось прочитать файл.")); reader.readAsDataURL(file); });
-        const image = await api<UploadedImage>(kind === "image" ? "/api/session-images" : "/api/session-files", { method: "POST", body: JSON.stringify({ harness, sessionId: id, fileName: file.name, mimeType: file.type || "application/octet-stream", dataBase64 }) });
-        if (activeKeyRef.current === targetKey) setComposerImages(current => current.some(item => item.id === image.id) ? current : [...current, image]);
-      }
-    } catch (error) { if (activeKeyRef.current === targetKey) setImageError((error as Error).message); }
+    try { await uploadComposerAttachments(files, kind, composerImages.length, (file, dataBase64) => api<UploadedImage>(kind === "image" ? "/api/session-images" : "/api/session-files", { method: "POST", body: JSON.stringify({ harness, sessionId: id, fileName: file.name, mimeType: file.type || "application/octet-stream", dataBase64 }) }), image => { if (activeKeyRef.current === targetKey) setComposerImages(current => current.some(item => item.id === image.id) ? current : [...current, image]); }); }
+    catch (error) { if (activeKeyRef.current === targetKey) setImageError((error as Error).message); }
     finally { setImageUploading(false); if (imageInputRef.current) imageInputRef.current.value = ""; if (fileInputRef.current) fileInputRef.current.value = ""; }
   };
   // пока режим не выбран вручную — steer там, где харнесс его понимает (codex), иначе очередь
@@ -2042,6 +2036,7 @@ function App() {
     const selectedHost = detailsVerified && details?.session?.harness === harness && details.session.id === id ? details.session.hostId : undefined;
     const hostId = deliveryHost(prior, selectedHost, resolveDetailHost(sessionCatalogRef.current, harness, id));
     if (prior && !hostId) return setOutbox(current => updateOutboxEntry(current, inputId, { status: "failed", nonRetryable: true, error: "В сохранённой записи нет адреса машины. Откройте нужный чат и создайте новое сообщение." }));
+    if (attachmentsBlocked(attachmentControlRef.current, {hostId,harness,sessionId:id}, images)) return setOutbox(current => prior ? updateOutboxEntry(current, prior.inputId, {status:prior.status,note:attachmentUnavailable}) : current);
     const next = appendOutboxEntry(outboxRef.current, { inputId, sessionKey, ...(hostId && { hostId }), text, images, mode, createdAt: Date.now(), status: "ready" });
     setOutbox(next);
     if (!writeStoredOutbox(window.localStorage, next)) {
@@ -2053,6 +2048,7 @@ function App() {
     await messageDispatcherRef.current.run(draftKey(sessionKey, hostId), async () => {
     const latestEntry=outboxRef.current.find(item=>item.inputId===inputId);
     if(latestEntry){text=latestEntry.text;images=latestEntry.images;}
+    if (attachmentsBlocked(attachmentControlRef.current, {hostId,harness,sessionId:id}, images)) return setOutbox(current => updateOutboxEntry(current,inputId,{status:"ready",note:attachmentUnavailable}));
     const attempted = beginOutboxAttempt(window.localStorage, outboxRef.current, inputId);
     if (!attempted) {
       setOutbox((current) => updateOutboxEntry(current, inputId, { status: "ready", note: "Не удалось сохранить состояние отправки. Сообщение не отправлено; повторите после освобождения места." }));
@@ -2078,6 +2074,7 @@ function App() {
   const sendMessage = async (mode: DeliveryMode = effectiveDeliveryMode) => {
     if (!activeKey || !draftHost || draftHost !== activeSession?.hostId || readOnlySession || imageUploading || (!composer.trim() && !composerImages.length)) return;
     if(queueEdit){await saveQueueEdit();return;}
+    if (attachmentsBlocked(attachmentControlRef.current, attachmentTarget, composerImages)) return setImageError(attachmentUnavailable);
     const draft = composer;
     const text = draft.trim() || (activeSession?.harness === "chatgpt" && nativeCapabilities?.stableInputIdRequired ? "" : "Посмотрите прикреплённый файл.");
     const images = composerImages; setComposerImages([]);
@@ -2230,6 +2227,7 @@ function App() {
   const steerOutboxEntry = async (inputId: string) => {
     const entry = outboxRef.current.find((item) => item.inputId === inputId);
     if (entry && !deliveryHost(entry)) return setOutbox(current => updateOutboxEntry(current, inputId, { status: entry.status, note: "Нет адреса исходной машины. Очередь не изменена." }));
+    if (entry && attachmentsBlocked(attachmentControlRef.current, {hostId:entry.hostId,harness:splitKey(entry.sessionKey).harness,sessionId:splitKey(entry.sessionKey).id}, entry.images)) return setOutbox(current => updateOutboxEntry(current,inputId,{status:entry.status,note:attachmentUnavailable}));
     if (!entry || !canSteerOutboxEntry(entry, splitKey(entry.sessionKey).harness, harnessAdapters.find(adapter => adapter.id === splitKey(entry.sessionKey).harness)?.capabilities?.steer === true) || !beginOutboxCancel(inputId)) return;
     messageDispatcherRef.current.cancelInput(draftKey(entry.sessionKey, entry.hostId), inputId);
     try {
@@ -2242,6 +2240,7 @@ function App() {
         setOutbox((current) => updateOutboxEntry(current, inputId, outcome === "no-job" && entry.status === "ready" ? { status: entry.status, note: "Сообщение ещё не отправлялось — просто отправляю его в текущий ход." } : { status: entry.status, note: "Не удалось отменить очередь — режим доставки не изменён." }));
         if (outcome !== "no-job" || entry.status !== "ready") return;
       }
+      if (attachmentsBlocked(attachmentControlRef.current, {hostId:entry.hostId,harness:splitKey(entry.sessionKey).harness,sessionId:splitKey(entry.sessionKey).id}, entry.images)) return setOutbox(current=>updateOutboxEntry(current,inputId,{status:"ready",note:attachmentUnavailable}));
       dismissOutboxEntry(inputId);
       await submitOutboxEntry(entry.sessionKey, entry.text, "steer", newInputId(), entry.images, entry);
     } finally {
