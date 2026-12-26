@@ -501,3 +501,91 @@ async fn create_with_a_model_outside_the_instance_catalog_starts_on_the_default_
         assert_eq!(creator.calls.load(Ordering::SeqCst), 1, "{value}");
     }
 }
+
+#[tokio::test]
+async fn loaded_busy_zcode_queues_once_without_inventing_a_native_turn() {
+    use herder::{
+        adapters::{ahap::{AhapClient, AhapConfig}, ahap_opencode::{AhapOpenCode, AhapPortPolicy}},
+        application::scoped_stop::mcp_deliver::ScopedDeliverApplication,
+        domain::adapter::{NativeSessionReader, SessionActivity},
+    };
+    let f = Fixture::new();
+    create(&f);
+    let target = address();
+    let script = f.root.join("zcode-fixture.py");
+    // A real stdio exchange with a synthetic AHAP peer, not a native runtime.
+    fs::write(&script, r#"import json, pathlib, sys
+for line in sys.stdin:
+    r=json.loads(line); m=r['method']; p=r.get('params',{})
+    state=pathlib.Path('status').read_text()
+    with open('trace','a') as trace: trace.write(m+'\n')
+    if m=='initialize':
+        v={'harness':'zcode','capabilities':{'methods':['init','getSession','getSessionMessages','getQueuedContinuationState','sendMessage'],'deliveryModes':['queue'],'nativeAutomaticContinuation':'cold-queue-subscription-v1'}}
+    elif m=='init': v=None
+    elif m=='getQueuedContinuationState':
+        assert p['id']=='native-root'
+        if state=='unreadable':
+            print(json.dumps({'jsonrpc':'2.0','id':r['id'],'error':{'code':-32000,'message':'fixture unavailable'}}),flush=True); continue
+        v={'id':'native-root','harness':'zcode','status':'running','meta':{'nativeLoaded':True,'nativeStateObserved':True,'humanStop':state=='held'}}
+    elif m=='getSessionMessages':
+        v=[{'id':'msg_fixture','role':'user','text':'hi','inputId':'key'}] if pathlib.Path('wire').exists() else []
+    elif m=='sendMessage':
+        assert state=='busy' and p['id']=='native-root'
+        with open('wire','a') as wire: wire.write(json.dumps(p)+'\n')
+        v={'ok':True,'admitted':True,'nativeInputMessageId':'msg_fixture'}
+    else: raise Exception(m)
+    print(json.dumps({'jsonrpc':'2.0','id':r['id'],'result':v}),flush=True)
+"#).unwrap();
+    fs::write(f.root.join("status"), "busy").unwrap();
+    let client = AhapClient::open(AhapConfig {
+        instance_id: target.instance.instance_id.clone(),
+        harness: "zcode".into(),
+        executable: fs::canonicalize("/usr/bin/python3").unwrap(),
+        args: vec![script.to_string_lossy().into_owned()],
+        cwd: f.root.clone(),
+        env: vec![],
+        timeout: std::time::Duration::from_secs(3),
+    }).unwrap();
+    let adapter = Arc::new(AhapOpenCode::new_with_policy(
+        Arc::new(client), target.instance.clone(), f.root.clone(), "fixture".into(),
+        AhapPortPolicy { harness: "zcode".into(), initial_delivery_mode: SendMode::Queue },
+    ).unwrap());
+    let snapshot = adapter.snapshot(&target).await.unwrap();
+    assert_eq!(snapshot.activity, SessionActivity::Unknown);
+    assert!(snapshot.capabilities.iter().any(|c| c.name == "deliver.queue"
+        && c.supported == herder::domain::address::Support::Supported
+        && c.available == herder::domain::address::Availability::Available
+        && c.authorized == herder::domain::address::Authorization::Authorized));
+    let mut allowed = grants();
+    allowed.push(Grant { principal: PrincipalId("alice".into()), resource: PrivateResource::Session(SessionRef("issued".into())), action: Action::Read });
+    let app = ScopedDeliverApplication::new(Arc::new(f.authority()), target.instance.clone(), allowed, adapter.clone(), adapter, "later".into()).unwrap();
+    let request = |mode, expected_turn| catalog::Request::Deliver(catalog::Deliver::Session {
+        settings: None, session_ref: "issued".into(), message: "hi".into(), attachments: None,
+        mode, request_key: "key".into(), sender: None, expected_turn,
+    });
+    for state in ["unreadable", "held"] {
+        fs::write(f.root.join("status"), state).unwrap();
+        let refused = app.call(&identity(), request(catalog::DeliveryMode::Queue, None)).await.unwrap();
+        assert_eq!(refused.is_error, Some(true), "{state}");
+        assert!(!f.root.join("wire").exists());
+    }
+    fs::write(f.root.join("status"), "busy").unwrap();
+    let refused = app.call(&identity(), request(catalog::DeliveryMode::Current, Some("unverified-turn".into()))).await.unwrap();
+    assert_eq!(refused.is_error, Some(true));
+    assert!(!f.root.join("wire").exists());
+    let first = app.call(&identity(), request(catalog::DeliveryMode::Queue, None)).await.unwrap();
+    assert_eq!(first.is_error, Some(false), "{first:?}");
+    let second = app.call(&identity(), request(catalog::DeliveryMode::Queue, None)).await.unwrap();
+    assert_eq!(first.structured_content, second.structured_content);
+    let wire = fs::read_to_string(f.root.join("wire")).unwrap();
+    assert_eq!(wire.lines().count(), 1);
+    let sent: serde_json::Value = serde_json::from_str(wire.trim()).unwrap();
+    assert_eq!(sent["options"]["queue"], true);
+    assert_eq!(sent["options"]["activeTurnOnly"], false);
+    assert_ne!(sent["options"]["start"], true);
+    assert_ne!(sent["options"]["steer"], true);
+    assert_eq!(sent["options"]["inputId"], "key");
+    let trace = fs::read_to_string(f.root.join("trace")).unwrap();
+    assert_eq!(trace.lines().filter(|m| *m == "sendMessage").count(), 1);
+    assert!(!trace.lines().any(|m| m == "getCoordinationActiveTurnId"));
+}

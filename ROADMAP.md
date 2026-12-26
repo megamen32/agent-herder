@@ -194,7 +194,7 @@
 - [x] Объявление: `nativeAutomaticContinuation: cold-queue-subscription-v1` и `getQueuedContinuationState` объявляются вместе с записью (`bin/herder_zcode_ahap.rs` задаёт `cold_queue`); TS объявляет то же при `nativeColdContinuationSupported`. Синтетическая метка больше не перетирает явно заданное значение (`ahap_dispatch`).
 - [ ] Ветка черновика: authority при отказе attach восстанавливается (см. выше). `generation` не нужен: один процесс Writer имеет одно поколение.
 - [ ] Первое сообщение нового черновика, от которого ZCode явно отказался (`failed`/`modelUnavailable`): причина видна, журнал свободен, но authority черновика не возвращается, и следующий ввод в эту же пустую сессию отклоняется. Обход: создать новую сессию. Нужна живая проверка, остаётся ли нативный черновик черновиком после отказа (#1006).
-- [ ] Отправка в занятую сессию ZCode отклоняется с `activity_unknown`: адаптер не объявляет `getCoordinationActiveTurnId` (так же было в TS).
+- [ ] Отправка в занятую сессию ZCode: текущий исходный путь допускает Queue при объявленной доступной очереди даже без `getCoordinationActiveTurnId`; точный Current требует доказанного хода. Добавлен синтетический scoped-owner тест `loaded_busy_zcode_queues_once_without_inventing_a_native_turn`; живая проверка не выполнена.
 - [ ] Живая проверка `prepare` на dev-инстансе не выполнена. Юнит-тестов на край нет (нужен настоящий WebSocket-сервер ZCode); покрыты решения `plan.rs`, `cold_send.rs`, `queue_json` и `snapshot_json`.
 
 ### Tab capacity vs the autopilot (22.12)
