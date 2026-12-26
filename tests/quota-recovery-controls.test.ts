@@ -239,6 +239,9 @@ it("shows a fresh scoped scanner observation independently of loaded history len
     [{...proof,observedAtMs:"1000"}, [older],1001,false,undefined],
     [{...proof,state:"unknown"},[older],1001,false,undefined],
     [undefined,[older],1001,false,undefined],
-  ] as const) expect(quotaStopText(value,timestamps,now,pending,false)).toBe(expected);
-  for (const held of [true, undefined, null, "false", 0]) expect(quotaStopText(proof,[older],1001,false,held)).toBeUndefined();
+  ] as const) expect(quotaStopText(value,timestamps,now,pending,false,"idle")).toBe(expected);
+  for (const held of [true, undefined, null, "false", 0]) expect(quotaStopText(proof,[older],1001,false,held,"idle")).toBeUndefined();
+  expect(quotaStopText(proof,[older],1001,false,false,"error")).toBe(label);
+  expect(quotaStopText(proof,[older],1001,false,false,"running")).toBeUndefined();
+  expect(quotaStopText(proof,[older],1001,false,false,undefined)).toBeUndefined();
 });

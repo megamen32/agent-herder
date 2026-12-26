@@ -12,11 +12,11 @@ const event=m=>({eventId:m.id,kind:'message',author:{kind:m.role==='user'?'human
 const label='Лимит исчерпан. Автопродолжение ждёт обновления лимита.';
 const browser=await chromium.launch({executablePath:process.env.HERDER_FIXTURE_CHROMIUM});
 try{
-  for(const mode of ['long-newer','long-held','confirmed','absent','stale','newer','held-refresh','hold-unknown','codex-confirmed','codex-newer']){
+  for(const mode of ['codex-error','codex-running','long-newer','long-held','confirmed','absent','stale','newer','held-refresh','hold-unknown','codex-confirmed','codex-newer']){
     const page=await browser.newPage({viewport:{width:1363,height:820}});
     try{
       const long=mode.startsWith('long-'), codex=long||mode.startsWith('codex-'), fixtureHarness=codex?'codex':harness, fixtureId=codex?'thr_quota_fixture':id;
-      const fixtureSession={...session,id:fixtureId,harness:fixtureHarness,messageCount:long?300:codex?1:2};
+      const fixtureSession={...session,id:fixtureId,harness:fixtureHarness,messageCount:long?300:codex?1:2,status:mode==='codex-error'?'error':mode==='codex-running'?'running':'idle'};
       const observedAtMs=Date.now()-(mode==='stale'?120_001:0);
       const proof=mode==='absent'?undefined:{state:'waiting_for_quota',...(long?{}:{messageId:codex?'u':'a'}),observedAtMs};
       const allRows=long?Array.from({length:300},(_,i)=>({id:'m'+i,role:i%2?'assistant':'user',text:'Fixture item '+i,timestamp:new Date(observedAtMs-60000+(i*100)).toISOString(),parts:[]})):undefined;
@@ -46,7 +46,7 @@ try{
       });
       await page.goto(origin+'/#/session/'+encodeURIComponent(fixtureHarness+':'+fixtureId));
       await page.getByText(long?'Fixture item 99':codex?'Fixture question':'Fixture failed answer',{exact:true}).first().waitFor({timeout:12000});
-      if(long||mode==='confirmed'||mode==='held-refresh'||mode==='codex-confirmed')await page.getByText(label,{exact:true}).waitFor({timeout:10000});
+      if(long||mode==='confirmed'||mode==='held-refresh'||mode==='codex-confirmed'||mode==='codex-error')await page.getByText(label,{exact:true}).waitFor({timeout:10000});
       if(long||mode==='held-refresh'){
         const previousDetails=detailReads, previousTranscripts=transcriptReads;
         if(mode==='long-newer')rows=[...rows,newer];else held=true;
@@ -57,7 +57,7 @@ try{
         await page.getByText(label,{exact:true}).waitFor({state:'hidden',timeout:3000});
         if(mode!=='long-newer')assert.equal(transcriptReads,previousTranscripts,'hold-only details refresh must suppress old identical transcript');
       }
-      else if(mode!=='confirmed'&&mode!=='codex-confirmed') {await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));assert.equal(await page.getByText(label,{exact:true}).count(),0);}
+      else if(mode!=='confirmed'&&mode!=='codex-confirmed'&&mode!=='codex-error') {await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));assert.equal(await page.getByText(label,{exact:true}).count(),0);}
       assert.equal(await page.getByText(/Продолжу сам, когда/).count(),0);
       assert.deepEqual(writes,[]);
       console.log('quota wait '+mode+': PASS');
