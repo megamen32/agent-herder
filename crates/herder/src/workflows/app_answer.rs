@@ -144,6 +144,8 @@ impl WorkflowApplication {
                             json!(delivery_requires_receipt(&receipt));
                         result["dispatch"][&call.key]["delivery_key"] =
                             json!(format!("{id}:{}:schema:{next_attempt}", call.key));
+                        // The new delivery replaces a probe whose receipt never came.
+                        result["dispatch"][&call.key]["idle_delivery_key"] = Value::Null;
                         result["dispatch"][&call.key]["last_message_id"] =
                             json!(completion.message_id);
                         job.result = Some(result);

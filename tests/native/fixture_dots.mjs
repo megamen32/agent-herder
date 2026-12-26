@@ -54,7 +54,8 @@ function installDot(initial, draft, mountMs, ackMs, tbo, room, twin) {
     sender.style.cssText = "position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0)";
     sender.textContent = row.own ? "You" : "dot";
     text.className = "message-text";
-    text.textContent = row.text;
+    // The room draws a message as markdown: its marks are not in the text of the row (a word in `code`, a list, bold).
+    text.innerText = row.text.replace(/\*\*|`/g, "").replace(/^(?:- |#+ |\d+\. )/gm, "");
     body.append(sender, text);
     article.append(body);
     return article;
