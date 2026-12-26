@@ -34,9 +34,11 @@ pub(crate) fn error(ids: &[u32]) -> Value {
 
 /// Fail open: nothing was sent and the owner decides instead of a refusal.
 const ASK_PREFIX: &str = "ChatGPT tab limit reached before draft creation; ask=";
-const STATES: [&str; 10] = ["anchor", "reserved", "leased", "read", "answering_leased", "unread",
+const STATES: [&str; 11] = ["anchor", "reserved", "pinned", "leased", "read", "answering_leased", "unread",
     "home_leased", "home", "manual_leased", "manual"];
 const MAX_DETAILS: usize = 4096;
+/// How many blocking tabs an answer names; a profile can hold more.
+pub(crate) const MAX_BLOCKERS: usize = 16;
 
 pub(crate) fn ask(details: &Value) -> Value {
     json!({"code": -32000, "message": "ChatGPT tab limit reached",
@@ -49,29 +51,32 @@ fn blocker(value: &Value) -> bool {
         && value["state"].as_str().is_some_and(|s| STATES.contains(&s))
         && value["title"].as_str().is_some_and(|s| s.chars().count() <= 120 && !s.chars().any(char::is_control))
         && value["route"].as_str().is_some_and(|r| r.starts_with('/') && r.len() <= 128
-            && r.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-')))
+            && r.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'~' | b'%')))
 }
 
 fn details(value: &Value) -> bool {
     value.as_object().is_some_and(|o| o.len() == 6)
-        && value["limit"] == 8
+        && value["limit"].as_u64().is_some_and(|n| (1..=64).contains(&n))
         && value["open"].as_u64().is_some_and(|n| n <= 64)
         && value["manual_tabs"].as_u64().is_some_and(|n| n <= 64)
         && value["waited_seconds"].as_u64().is_some_and(|n| n <= 3600)
         && (value["oldest"].is_null() || blocker(&value["oldest"]))
-        && value["blockers"].as_array().is_some_and(|a| a.len() <= 16 && a.iter().all(blocker))
+        && value["blockers"].as_array().is_some_and(|a| a.len() <= MAX_BLOCKERS && a.iter().all(blocker))
 }
 
+/// Nothing was opened, whatever the details say: details that cannot be shown leave the plain refusal, never an
+/// unknown outcome (which would forbid the retry).
 fn ask_reason(error: &Value) -> Option<String> {
     let data = &error["data"];
     (error["code"] == -32000
         && error["message"] == "ChatGPT tab limit reached"
         && data["outcome"] == "not_submitted"
         && data["reason"] == "chatgpt_tab_limit"
-        && data["ask"] == true
-        && data["details"].to_string().len() <= MAX_DETAILS
-        && details(&data["details"]))
-        .then(|| format!("{ASK_PREFIX}{}", data["details"]))
+        && data["ask"] == true)
+        .then(|| {
+            let shown = data["details"].to_string();
+            if shown.len() <= MAX_DETAILS && details(&data["details"]) { format!("{ASK_PREFIX}{shown}") } else { REASON.into() }
+        })
 }
 
 /// The stored ask reason back to its bounded details.
@@ -115,6 +120,12 @@ pub(super) fn rejected(harness: &str, method: &str, frame: &Map<String, Value>) 
     (valid(&ids) && value == &error(&ids)).then(|| format!("{REASON}; leased={}", json!(ids)))
 }
 
+/// What the owner is told about a refused create, from the runner's frame.
+#[cfg(test)]
+pub(crate) fn told(frame: &Value) -> Option<Value> {
+    ask_details(&rejected("chatgpt", "createSession", frame.as_object()?)?)
+}
+
 #[test]
 fn tab_ask_is_recognized_only_as_an_exact_bounded_create_refusal() {
     let blocker = json!({"tab_id": 7, "title": "Ревью PR", "route": "/c/abc", "state": "leased"});
@@ -134,7 +145,7 @@ fn tab_ask_is_recognized_only_as_an_exact_bounded_create_refusal() {
         let mut changed = details.clone();
         changed["oldest"] = bad.clone();
         frame["error"] = ask(&changed);
-        assert!(recognize(frame.as_object().unwrap()).is_none(), "{bad}");
+        assert_eq!(recognize(frame.as_object().unwrap()).as_deref(), Some(REASON), "{bad}");
     }
     for changed in [
         json!({"limit": 8, "open": 8, "waited_seconds": 60, "manual_tabs": 0, "oldest": null, "blockers": []}),
@@ -144,7 +155,7 @@ fn tab_ask_is_recognized_only_as_an_exact_bounded_create_refusal() {
         assert_eq!(ask_details(&recognize(frame.as_object().unwrap()).unwrap()), Some(changed));
     }
     frame["error"] = ask(&Value::Null);
-    assert!(recognize(frame.as_object().unwrap()).is_none());
+    assert_eq!(recognize(frame.as_object().unwrap()).as_deref(), Some(REASON));
     frame["error"] = ask(&details);
     frame["error"]["data"]["outcome"] = json!("unknown");
     assert!(recognize(frame.as_object().unwrap()).is_none());
