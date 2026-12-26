@@ -12,6 +12,7 @@ import { sessionKeyFromHash } from "../src/web-ui/session-list.js";
 import {
   WorkflowInspection,
   WorkflowWorkspace,
+  cancellableWorkflowRun, projectWorkflowCancel, settleWorkflowCancels,
 } from "../src/web-ui/workflow-screen.js";
 
 const definition: WorkflowDefinition = {
@@ -418,7 +419,8 @@ describe("workflow code and inspection", () => {
     const navigation = readFileSync(new URL("../src/web-ui/codex-navigation.tsx", import.meta.url), "utf8");
     expect(source).toContain('role="status"');
     expect(source).toContain('role="alert"');
-    expect(source).toContain('client.list(selectedExecution?.id)');
+    expect(source).toContain('readOverview(selectedExecution?.id)');
+    expect(source).toContain('next=await client.list(id)');
     expect(source).toContain('clearInterval(timer)');
     expect(source).toContain('await client.getDefinition(saved.name)');
     expect(source).toContain('selectionVersion.current += 1');
@@ -451,5 +453,33 @@ describe("workflow first-screen layout", () => {
     expect(html.indexOf('aria-label="Схема workflow"')).toBeLessThan(html.indexOf('aria-label="Код workflow на TypeScript"'));
     expect(html.indexOf('Трасса и состояние запуска')).toBeGreaterThan(html.indexOf('aria-label="Код workflow на TypeScript"'));
     expect(html).not.toContain('placeholder="review-release"');
+  });
+});
+
+
+describe("workflow cancellation receipts", () => {
+  const current = {...overview.activeRuns[0], updatedAtMs:1000};
+  it("offers cancellation only for actual active cancellable states and addressable exact runs", () => {
+    for (const status of ["queued","running","waiting","cancelling","completed","failed","cancelled","interrupted"] as const)
+      expect(cancellableWorkflowRun({...current,status})).toBe(["queued","running","waiting"].includes(status));
+    expect(cancellableWorkflowRun({...current,id:".."})).toBe(false);
+    expect(cancellableWorkflowRun({...current,workflowName:""})).toBe(false);
+  });
+  it("keeps exact accepted receipt over stale reads, without replacing another run or a newer terminal observation", () => {
+    const receipt = {...current,status:"cancelling" as const,updatedAtMs:2000};
+    const facts=new Map([[current.id,{kind:"accepted" as const,receipt}]]);
+    expect(projectWorkflowCancel(current,facts)).toMatchObject({status:"cancelling",updatedAtMs:2000});
+    const other={...current,id:"other"},foreign={...current,workflowName:"other"};
+    expect(projectWorkflowCancel(other,facts)).toBe(other);
+    expect(projectWorkflowCancel(foreign,facts)).toBe(foreign);
+    const terminal={...current,status:"cancelled" as const,updatedAtMs:2000};
+    const read={...overview,activeRuns:[],executions:[terminal]};
+    expect(projectWorkflowCancel(terminal,facts).status).toBe("cancelling");
+    expect(settleWorkflowCancels(facts,new Map(),read)).toBe(facts);
+    const settled=settleWorkflowCancels(facts,facts,read);
+    expect(projectWorkflowCancel(current,settled).status).toBe("cancelled");
+    const unknown=new Map([[current.id,{kind:"unknown" as const,original:current,message:"unknown"}]]);
+    expect(settleWorkflowCancels(unknown,unknown,{...read,executions:[{...terminal,updatedAtMs:999}]})).toBe(unknown);
+    expect(settleWorkflowCancels(unknown,unknown,read).get(current.id)).toMatchObject({kind:"accepted",receipt:terminal});
   });
 });
