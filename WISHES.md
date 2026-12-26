@@ -8,6 +8,8 @@
 
 ## Требования владельца
 
+- OpenCode background jobs keep asks, status and stall detection busy until result delivery, with age limits and no change to human message delivery.
+
 ### Само управляет агентами и харнессами
 
 - 2026-12-05 · Колбэки от herder надёжно доходят до координирующей сессии; это приоритет №1.
