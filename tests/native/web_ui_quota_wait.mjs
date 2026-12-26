@@ -24,7 +24,7 @@ try{
       const newer={id:'n',role:'user',text:'Fixture newer',timestamp:new Date(observedAtMs+1).toISOString(),parts:[],...(codex?{turn_id:'new-turn'}:{})};
       let rows=!long&&mode.endsWith('newer')?[...nativeRows,newer]:nativeRows;
       const writes=[], oldWaitReads=[], settingReads=[];
-      let held=mode==='hold-unknown'?undefined:false, detailReads=0, transcriptReads=0;
+      let held=mode==='hold-unknown'?undefined:false, detailReads=0, transcriptReads=0, pinnedRead=false;
       let releaseBusy, busyStarted;const busyRelease=new Promise(resolve=>{releaseBusy=resolve;}), busyRead=new Promise(resolve=>{busyStarted=resolve;});
       await page.addInitScript(()=>{
         window.EventSource=class {
@@ -46,9 +46,12 @@ try{
         if(url.pathname.endsWith('/inspect'))return route.fulfill({status:503,json:{available:false}});
         if(url.pathname.endsWith('/details')){
           const json={session:{...fixtureSession,meta:{humanStopHeld:held}},messages:rows};
+          // The page opens the session once more when the machine list arrives; only that read names
+          // the machine in its first request, and it cancels the one before. Hold the read that counts.
+          if(url.searchParams.get('limit')==='12'&&url.searchParams.has('runtimeHostId'))pinnedRead=true;
           // held-busy: this read already took the old state, the event comes before its answer.
           detailReads++;
-          if(mode==='held-busy'&&url.searchParams.get('limit')==='50'){busyStarted();await busyRelease;}
+          if(mode==='held-busy'&&pinnedRead&&url.searchParams.get('limit')==='50'){busyStarted();await busyRelease;}
           return route.fulfill({json});
         }
         if(url.pathname.endsWith('/transcript')){transcriptReads++;return route.fulfill({json:{session:fixtureSession,transcript:{scope:{hostId,harness:fixtureHarness,nativeSessionId:fixtureId},events:(long?allRows.slice(0,100):rows).map(event),order:'latest',complete:!long,nativeComplete:!codex,nextCursor:long?'tail:100':null,totalEvents:long?300:rows.length,source:codex?'codex-rollout':'native-complete-export',quotaStop:proof},steerEndpoint:''}});}

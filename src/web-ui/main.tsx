@@ -587,7 +587,6 @@ function App() {
     window.addEventListener("hashchange", followHash);
     return () => window.removeEventListener("hashchange", followHash);
   }, []);
-
   const loadDetails = React.useCallback(async (key: string, hydrateFull = true, pendingLookup = false, poll = false) => {
     const requestId = detailsReadGateRef.current.begin(key, hydrateFull, poll);
     if (requestId === undefined) return;
@@ -625,6 +624,7 @@ function App() {
       if (!hydrateFull) return;
       setDetailsHydrating(true);
       await new Promise((resolve) => window.setTimeout(resolve, 40));
+      if (!detailsReadGateRef.current.isCurrent(requestId)) return;
       const hydrateStartedAt = performance.now();
       const full = await api<SessionDetails>(`${base}?${detailQuery(50, false, latest.session.hostId)}`);
       full.messages = normalizeSessionMessages(full.messages);
