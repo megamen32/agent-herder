@@ -24,6 +24,19 @@ impl WorkflowApplication {
             .get(id)
             .map_err(|_| "workflow_store_unavailable")?
             .ok_or("workflow_run_not_found")?;
+        self.resume_observed_job(id, job, source_mode, rerun, resolution, principal)
+            .await
+    }
+
+    async fn resume_observed_job(
+        &self,
+        id: &str,
+        job: JobRecord,
+        source_mode: catalog::WorkflowResumeSource,
+        rerun: &[String],
+        resolution: Option<&catalog::WorkflowExternalResolution>,
+        principal: Option<&str>,
+    ) -> Result<JobRecord, &'static str> {
         if !(matches!(job.state, JobState::Failed | JobState::Cancelled)
             || job.state == JobState::Completed && !rerun.is_empty())
         {
@@ -218,11 +231,10 @@ impl WorkflowApplication {
         {
             return Err("workflow_run_changed");
         }
+        // The accepted plan is the committed reopen snapshot, not later
+        // scheduler progress. Keep the existing wake without rereading it.
         self.tick();
-        self.jobs
-            .get(id)
-            .map_err(|_| "workflow_store_unavailable")?
-            .ok_or("workflow_run_not_found")
+        Ok(reopened)
     }
 
     pub(super) fn tick_finding(&self, job: &JobRecord, jobs: &[JobRecord]) {
@@ -334,5 +346,42 @@ impl WorkflowApplication {
             Err(error) => job.error = Some(error.clone()),
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod acceptance_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stale_reopen_does_not_receive_the_winners_acceptance() {
+        let directory = tempfile::tempdir().unwrap();
+        let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        let job = application.jobs.start("workflow", "resume-acceptance-race", None).unwrap();
+        let observed = application.jobs.update(&job.id, |job| {
+            job.state = JobState::Failed;
+            job.metadata = Some(json!({
+                "source": "async function main() { return 7; }",
+                "journal": Journal::new(), "dispatch": {}, "events": [],
+            }));
+        }).unwrap().unwrap();
+
+        // Both readers observed the same failed record before either reopen.
+        // Drive the real post-read compare-and-reopen boundary deterministically;
+        // the first admission and subsequent scheduler claim are unchanged.
+        let winner = application.resume_observed_job(
+            &job.id, observed.clone(), catalog::WorkflowResumeSource::Same, &[], None, None,
+        ).await;
+        assert!(winner.is_ok());
+        let before = application.jobs.get(&job.id).unwrap().unwrap();
+        assert_eq!(before.state, JobState::Running);
+        let loser = application.resume_observed_job(
+            &job.id, observed, catalog::WorkflowResumeSource::Same, &[], None, None,
+        ).await;
+        assert_eq!(loser, Err("workflow_run_changed"));
+        let after = application.jobs.get(&job.id).unwrap().unwrap();
+        assert_eq!(after.state, before.state);
+        assert_eq!(after.result, before.result);
+        assert_eq!(after.metadata, before.metadata);
     }
 }

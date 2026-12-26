@@ -49,3 +49,35 @@ async fn latest_changed_compiled_source_still_refuses_native_receipt_replay() {
         Err("exec_idempotency_conflict"));
     assert_eq!(application.jobs.get(&job.id).unwrap().unwrap(), job);
 }
+
+#[tokio::test]
+async fn resume_returns_the_accepted_plan_before_scheduler_progress() {
+    let directory = tempfile::tempdir().unwrap();
+    let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+    let job = application.jobs.start("workflow", "resume-acceptance-fixture", None).unwrap();
+    let journal = Journal::new();
+    application.jobs.update(&job.id, |job| {
+        job.state = JobState::Failed;
+        job.metadata = Some(json!({
+            "source": SOURCE, "journal": journal, "dispatch": {}, "events": [],
+        }));
+    }).unwrap();
+
+    // A real local registry claim is synchronous; its spawned advance cannot
+    // be polled before these assertions on this single-thread test runtime.
+    // The guest is a pure constant expression and no external host is attached.
+    let accepted = application.resume_run(
+        &job.id, catalog::WorkflowResumeSource::Same, &[],
+    ).await.unwrap();
+    let current = application.jobs.get(&job.id).unwrap().unwrap();
+    assert_eq!(current.state, JobState::Running);
+    assert_eq!(accepted.state, JobState::Waiting);
+    assert_eq!(accepted.status_message.as_deref(), Some("workflow resumed"));
+    let plan = accepted.result.as_ref().unwrap();
+    assert_eq!(plan["source"], SOURCE);
+    assert_eq!(plan["journal"], json!(Journal::new()));
+    assert_eq!(plan["resume_intent"], true);
+    assert_eq!(accepted.metadata.as_ref().unwrap()["events"], json!([
+        {"kind":"resume", "from_state":JobState::Failed, "kept":0, "dropped":0}
+    ]));
+}
