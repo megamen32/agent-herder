@@ -135,23 +135,21 @@ pub fn read_instance_sources(paths: &[PathBuf]) -> Vec<InstanceSource> {
         .collect()
 }
 
-/// Edge: the text of a private profile file. Profiles hold authority material, so a file that
-/// other users can read or that is not a plain file is never used.
+/// The largest owner profile, the same limit as the launcher has.
+const MAX_PROFILE_BYTES: usize = 16_384;
+
+/// Edge: the text of a private profile file. Profiles hold authority material, so the rules of the
+/// launcher apply: a private plain file in a directory that other users cannot replace.
+#[cfg(unix)]
+fn read_private_document(path: &Path) -> Option<String> {
+    crate::protected_read::read_trusted_text(path, MAX_PROFILE_BYTES).ok()
+}
+
+#[cfg(not(unix))]
 fn read_private_document(path: &Path) -> Option<String> {
     let metadata = std::fs::symlink_metadata(path).ok()?;
-    if !metadata.is_file() {
-        return None;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        // SAFETY: geteuid has no preconditions and cannot fail.
-        let uid = unsafe { libc::geteuid() };
-        if metadata.uid() != uid || metadata.mode() & 0o077 != 0 {
-            return None;
-        }
-    }
-    std::fs::read_to_string(path).ok()
+    let plain = metadata.is_file() && metadata.len() <= MAX_PROFILE_BYTES as u64;
+    plain.then(|| std::fs::read_to_string(path).ok()).flatten()
 }
 
 #[cfg(test)]
@@ -327,6 +325,13 @@ mod tests {
         };
         write_list(&[]);
         assert_eq!(config_path("maha", &read()), Ok(PathBuf::from("/launch.json")));
+        let open_dir = dir.path().join("open");
+        std::fs::create_dir(&open_dir).unwrap();
+        std::fs::set_permissions(&open_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let exposed = profile("open/exposed.json", "chatgpt-maha-srv", "/exposed.json");
+        write_list(&[&exposed]);
+        assert_eq!(config_path("maha", &read()), Ok(PathBuf::from("/launch.json")),
+            "a listed profile that others can replace is not used");
         write_list(&[&replacement, &added]);
         let sources = read();
         assert_eq!(config_path("pro100", &sources), Ok(PathBuf::from("/added.json")), "new account must appear on next read");
