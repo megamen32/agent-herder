@@ -60,10 +60,14 @@ impl NativeSessionReader for AhapOpenCode {
                 });
             }
         };
-        let messages = self.messages(&receipt.target, 200)?;
+        let messages = if self.policy.harness == "chatgpt" {
+            self.raw_call("getSessionMessages", chatgpt_callback::receipt_request(&receipt.target.native_session_id, &message_id))?
+        } else {
+            self.messages(&receipt.target, 200)?
+        };
         let matches: Vec<_> = messages
             .as_array()
-            .unwrap()
+            .ok_or_else(|| ReadError("AHAP messages incomplete or unavailable".into()))?
             .iter()
             .filter(|m| m.get("id").and_then(Value::as_str) == Some(message_id.as_str()))
             .collect();

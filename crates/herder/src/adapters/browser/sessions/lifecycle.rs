@@ -1,4 +1,91 @@
 use super::*;
+use std::future::Future;
+use tokio::task::JoinHandle;
+
+async fn wait_close<F: Future>(deadline: Option<Instant>, work: F) -> Result<F::Output, RpcError> {
+    match deadline {
+        Some(deadline) => timeout_at(deadline, work).await.map_err(|_| RpcError::Unavailable),
+        None => Ok(work.await),
+    }
+}
+
+/// Keep the current release handle and all not-yet-released pages across RPCs.
+/// Once a page release has started it cannot be undone; retry joins that same task.
+#[derive(Default)]
+pub(in crate::adapters::browser) enum CloseProgress {
+    #[default]
+    Idle,
+    Preparing,
+    Ready,
+    Releasing(JoinHandle<()>),
+    Anchor(JoinHandle<()>),
+    Failed,
+}
+
+impl CloseProgress {
+    pub(in crate::adapters::browser) fn active(&self) -> bool {
+        !matches!(self, Self::Idle)
+    }
+
+    pub(in crate::adapters::browser) async fn shutdown(
+        &mut self, sessions: &mut Option<Sessions>,
+    ) -> Result<(), RpcError> {
+        self.close_until(sessions, Some(Instant::now() + CLEANUP_BUDGET)).await
+    }
+
+    /// A disconnected caller cannot retry. Keep the owner until the existing
+    /// operation finishes, as transport cleanup did before bounded shutdown.
+    pub(in crate::adapters::browser) async fn finish(
+        &mut self, sessions: &mut Option<Sessions>,
+    ) -> Result<(), RpcError> {
+        self.close_until(sessions, None).await
+    }
+
+    async fn close_until(
+        &mut self, sessions: &mut Option<Sessions>, deadline: Option<Instant>,
+    ) -> Result<(), RpcError> {
+        loop {
+            let anchor = matches!(self, Self::Anchor(_));
+            match self {
+                Self::Idle => *self = Self::Preparing,
+                Self::Preparing => {
+                    if let Some(current) = sessions.as_mut() {
+                        current.prepare_close_until(deadline).await?;
+                    }
+                    *self = Self::Ready;
+                }
+                Self::Ready => {
+                    let Some(current) = sessions.as_mut() else {
+                        *self = Self::Idle;
+                        return Ok(());
+                    };
+                    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                        return Err(RpcError::Unavailable);
+                    }
+                    if let Some(page) = current.take_close_page() {
+                        *self = Self::Releasing(tokio::spawn(page.release()));
+                    } else {
+                        let current = sessions.take().expect("session to close");
+                        *self = Self::Anchor(tokio::spawn(current.close_anchor()));
+                    }
+                }
+                Self::Releasing(task) | Self::Anchor(task) => {
+                    let joined = wait_close(deadline, task).await?;
+                    if joined.is_err() {
+                        *self = Self::Failed;
+                        return Err(RpcError::Unavailable);
+                    }
+                    if anchor {
+                        *self = Self::Idle;
+                        return Ok(());
+                    }
+                    *self = Self::Ready;
+                }
+                Self::Failed => return Err(RpcError::Unavailable),
+            }
+        }
+    }
+}
 
 impl Sessions {
     pub(in crate::adapters::browser) async fn open(config: &Config) -> Result<Self, RpcError> {
@@ -20,16 +107,32 @@ impl Sessions {
             reserved: Default::default(),
             answer_ready: None,
             retired_releases: Vec::new(),
+            accepted: Default::default(),
         })
     }
 
     pub(in crate::adapters::browser) async fn close(mut self) {
         for (_, page) in self.reserved.drain() { page.release().await; }
         let _ = self.wait_retired_releases(Instant::now()+CLEANUP_BUDGET).await;
-        if let Some((_, page)) = self.writer {
+        if let Some((_, page)) = self.writer.take() {
             page.release().await;
         }
-        for (_, page) in self.at_tools { page.release().await; }
+        for (_, page) in self.at_tools.drain() { page.release().await; }
+        self.close_anchor().await;
+    }
+
+    fn take_close_page(&mut self) -> Option<Page> {
+        if let Some(id) = self.reserved.keys().next().cloned() {
+            return self.reserved.remove(&id);
+        }
+        if let Some((_, page)) = self.writer.take() {
+            return Some(page);
+        }
+        let id = self.at_tools.keys().next()?.clone();
+        self.at_tools.remove(&id)
+    }
+
+    async fn close_anchor(mut self) {
         if matches!(&self.anchor, Page::ChatGpt(_)) && self.anchor.connection().reusable() { self.anchor.release().await; } else { self.anchor.close_created().await; }
     }
 
@@ -52,26 +155,36 @@ impl Sessions {
         }
     }
 
-    /// Only explicit shutdown may wait for an unfinished optional observation.
+    /// Explicit shutdown and transport cleanup may wait for an unfinished optional observation.
     /// A failed cleanup receipt keeps the Sessions record and its leases intact.
+    #[cfg(test)]
     pub(in crate::adapters::browser) async fn prepare_close(&mut self) -> Result<(), RpcError> {
+        self.prepare_close_until(Some(Instant::now() + CLEANUP_BUDGET)).await
+    }
+
+    async fn prepare_close_until(&mut self, deadline: Option<Instant>) -> Result<(), RpcError> {
         if let Some(hint) = &mut self.answer_ready
             && let Some(active) = &mut hint.active
         {
-            active.settle().await;
+            wait_close(deadline, active.settle()).await?;
             if active.receipt().is_none() {
                 return Err(RpcError::Unavailable);
             }
         }
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(RpcError::Unavailable);
+        }
         self.consume_hint(false).await;
-        self.wait_retired_releases(Instant::now()+CLEANUP_BUDGET).await
+        self.wait_retired_releases_until(deadline).await
     }
 
     pub(super) async fn wait_retired_releases(&mut self, deadline: Instant) -> Result<(), RpcError> {
+        self.wait_retired_releases_until(Some(deadline)).await
+    }
+
+    async fn wait_retired_releases_until(&mut self, deadline: Option<Instant>) -> Result<(), RpcError> {
         while let Some(task) = self.retired_releases.last_mut() {
-            if timeout_at(deadline, task).await.is_err() {
-                return Err(RpcError::Unavailable);
-            }
+            let _ = wait_close(deadline, task).await?;
             self.retired_releases.pop();
         }
         Ok(())

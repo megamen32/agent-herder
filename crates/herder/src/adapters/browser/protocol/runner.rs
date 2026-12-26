@@ -1,6 +1,6 @@
 //! Browser RPC runner: per-connection state and method dispatch.
 
-use super::super::{BrowserSubmitError, Config, Provider, RecoveryInput, sessions::{Sessions, tasks}};
+use super::super::{BrowserSubmitError, Config, Provider, RecoveryInput, sessions::{CloseProgress, Sessions, tasks}};
 use super::capabilities::*;
 use super::options::*;
 use super::*;
@@ -13,6 +13,7 @@ pub(super) struct Runner {
     pub(super) initialized: bool,
     pub(super) ready: bool,
     pub(super) sessions: Option<Sessions>,
+    pub(super) closing: CloseProgress,
 }
 
 /// Whether the runner holds one tab of its own for every call. ChatGPT's calls choose their tab themselves.
@@ -80,9 +81,7 @@ impl Runner {
             return Err(RpcError::Protocol);
         }
         if method == "shutdown" {
-            if let Some(sessions) = &mut self.sessions {
-                sessions.prepare_close().await?;
-            }
+            self.closing.shutdown(&mut self.sessions).await?;
             return Ok(Value::Null);
         }
         if !methods::available(config.provider, config.bezbrowser.is_some()).contains(&method) {
@@ -236,6 +235,9 @@ impl Runner {
                     return message_response(messages, include_observation);
                 }
                 let id = session_id(params)?;
+                if let Some(rows) = params.get("confirmMessageId").and_then(Value::as_str).and_then(|message| sessions.confirmed_row(config, id, message)) {
+                    return message_response(rows, include_observation);
+                }
                 let messages = match sessions.messages(config, id, size).await {
                     // The reads of a running turn are kept off its tab: a turn whose end was lost must not hide the chat.
                     Err(RpcError::Unavailable) if super::stuck_turn::over_after_look(config, params, sessions).await => {
@@ -300,6 +302,7 @@ impl Runner {
                     .await
                 {
                     Ok(native) => {
+                        sessions.keep_accepted(id, key, &native);
                         result["nativeInputMessageId"] = Value::String(native);
                         result["ok"] = Value::Bool(true);
                         result["admitted"] = Value::Bool(true);

@@ -257,7 +257,7 @@ async fn read_page(port: &Arc<dyn ApplicationPort>, identity: &ConnectionIdentit
     let budget = wall_deadline.map_or(READ_MS, |at| at.saturating_sub(unix_ms()).min(READ_MS));
     if budget == 0 { return Value::Null; }
     tokio::time::timeout(Duration::from_millis(budget), port.call(identity,
-        catalog::Request::Session(catalog::Session::Messages {session_ref:session.to_owned(), cursor:None})))
+        catalog::Request::Session(catalog::Session::Messages {session_ref:session.to_owned(), cursor:None, last: None })))
         .await.ok().flatten().filter(|result| result.is_error != Some(true))
         .and_then(|result| result.structured_content).unwrap_or(Value::Null)
 }

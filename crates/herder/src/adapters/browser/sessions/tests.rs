@@ -16,6 +16,7 @@ struct ActivityBrowser {
     next_tab: std::sync::atomic::AtomicU64,
     anchor_activity_error: bool,
     release_gate: Option<Arc<ReleaseGate>>,
+    observe_gate: Option<Arc<ReleaseGate>>,
 }
 
 fn hint_options(expression: &str, operation: &str) -> Value {
@@ -59,6 +60,7 @@ impl BrowserMcp for ActivityBrowser {
                     assert_eq!(args["browserId"], "fixture");
                     assert_eq!(args["tabId"], self.hint_tab);
                     assert_eq!(args["leaseId"], format!("lease-{}",self.hint_tab));
+                    if let Some(gate) = &self.observe_gate { gate.hold(); }
                     let options = hint_options(expression, "observe");
                     let events = if self.matched {
                         json!([{"seq":1,"script":"herder-chatgpt-answer-ready","name":"answer-ready",
@@ -137,7 +139,7 @@ async fn activity_fixture_with_parallel_calls(
         matched,
         parallel_calls,
         hint_tab:1, next_tab:std::sync::atomic::AtomicU64::new(1),
-        anchor_activity_error:false, release_gate:None,
+        anchor_activity_error:false, release_gate:None, observe_gate:None,
     });
     let config = activity_config(home.path(),browser.clone());
     let mut sessions = Sessions::open(&config).await.unwrap();
@@ -363,7 +365,7 @@ fn exact_browser_session_rows_declare_attachment_delivery_without_opening_a_page
         calls: Mutex::new(vec![]), activities: Mutex::new(Default::default()),
         available: false, matched: false, parallel_calls: false,
         hint_tab: 1, next_tab: std::sync::atomic::AtomicU64::new(1),
-        anchor_activity_error: false, release_gate: None,
+        anchor_activity_error: false, release_gate: None, observe_gate: None,
     });
     let config = activity_config(home.path(), browser.clone());
     let dot = format!("dot_{}_{}", "0".repeat(64), "a".repeat(32));

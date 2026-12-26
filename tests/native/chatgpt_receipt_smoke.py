@@ -45,7 +45,8 @@ def run(stack, bins, root):
     arrives_as_written(rpc, world, created)
     refuse_too_long(rpc, world, created)
     second = follow_up_drawn_otherwise(rpc, world, home, created)
-    return {"seconds": round(took, 1), "drawn_otherwise_seconds": second}
+    first = first_prompt_only_drawn(rpc, world, home)
+    return {"seconds": round(took, 1), "drawn_otherwise_seconds": second, "first_only_drawn_seconds": first}
 
 
 def arrives_as_written(rpc, world, created):
@@ -84,18 +85,46 @@ def follow_up_drawn_otherwise(rpc, world, home, created):
     return round(took, 1)
 
 
+def first_prompt_only_drawn(rpc, world, home):
+    """The first prompt of a new chat, while its long answer runs. Live 26.12 (pro100, chat 6b2ffeff): the page's query cache had
+    no conversation until the turn ended and the network script said nothing, but the tab stood in the new chat and drew the
+    prompt with its id. The create read `cache_miss` for 100 s, was "unknown", and the autopilot dropped a chat that worked."""
+    world.flag("drop-start")
+    world.flag("long-turn", "20")
+    started = time.monotonic()
+    created = mutate(rpc, "session_create", {"instance_ref": CHATGPT, "request_key": "receipt-drawn", "on_complete": "none", "prompt": "Прочитай <run id> и ответь: ГОТОВ"})
+    took = time.monotonic() - started
+    exact((created.get("prompt") or {}).get("outcome"), "confirmed", f"the drawn prompt is the receipt of the create: {created}")
+    exact(took < 15, True, f"the create is confirmed while the first turn runs ({took:.0f} s)")
+    diag = "\n".join(found.read_text() for found in home.rglob("native-diag.log"))
+    exact("receipt accepted from the only prompt the new chat draws" in diag, True, f"the receipt came from the page: {diag[-1500:]}")
+    done = lambda: len(world.rows("send")) == len([row for row in world.rows("event") if row["name"] == "done"])
+    wait_for(done, 40)
+    # The next prompt of the same chat, in the same conditions.
+    started = time.monotonic()
+    sent = mutate(rpc, "deliver_message", {"session_ref": created["create"]["session_ref"], "request_key": "receipt-drawn-next",
+                                           "message": "Прочитай <run id> ещё раз и ответь: ГОТОВ", "mode": "start"})
+    again = time.monotonic() - started
+    exact(sent.get("outcome"), "confirmed", f"the next prompt is confirmed: {sent}")
+    exact(again < 15, True, f"the next prompt is confirmed while its turn runs ({again:.0f} s)")
+    wait_for(done, 40)
+    for name in ("drop-start", "long-turn"):
+        world.flag(name, on=False)
+    return round(took, 1)
+
+
 def refuse_too_long(rpc, world, created):
     """A text longer than the browser takes is refused before any click, and the sender is told that reason and
     what to do: `browser_before_send` read as a passing trouble of the page, worth one more try with the same text."""
     fits = mutate(rpc, "deliver_message", {"session_ref": created["create"]["session_ref"], "request_key": "long",
                                            "message": "я" * 23_990 + " ГОТОВ", "mode": "start"})
     exact(fits.get("outcome"), "confirmed", f"a text of the longest length is sent: {fits}")
-    sent = len(world.rows("event"))
+    sent = len(world.rows("send"))
     answer, _ = owner_task(rpc, "deliver_message", {"session_ref": created["create"]["session_ref"], "request_key": "too-long",
                                                     "message": "я" * 24_001, "mode": "start"})
     refusal = answer["result"]["structuredContent"]
     exact([refusal.get(key) for key in ("reason", "field", "effect")], ["message_too_long", "message", "none"], f"the refusal names its reason: {refusal}")
-    exact(len(world.rows("event")), sent, "nothing was sent")
+    exact(len(world.rows("send")), sent, "nothing was sent")
 
 
 if __name__ == "__main__":

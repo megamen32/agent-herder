@@ -1,3 +1,4 @@
+mod accepted;
 mod archive;
 mod anchor; mod binding;
 mod first_send;
@@ -19,6 +20,7 @@ mod tab_regression;
 mod dot_tab_regression;
 mod activity;
 mod lifecycle;
+pub(super) use lifecycle::CloseProgress;
 mod messages;
 mod send;
 mod tool_pages;
@@ -229,6 +231,7 @@ pub(super) struct Sessions {
     foreign_copy: Option<super::drafts::foreign::ForeignDraft>, model: Option<String>,
     answer_ready: Option<AnswerReadyState>,
     retired_releases: Vec<tokio::task::JoinHandle<()>>,
+    accepted: accepted::Accepted,
 }
 fn retry_cleanup(attempt: usize, cleared: bool) -> bool {
     attempt == 0 && !cleared

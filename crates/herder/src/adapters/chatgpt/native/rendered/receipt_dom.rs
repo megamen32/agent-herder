@@ -42,6 +42,22 @@ pub(super) fn only_new(snapshot: &Value, route: &str, before: &[String]) -> Opti
     prompt["id"].as_str().filter(|id| native_id(id) && !before.iter().any(|old| old == id)).map(str::to_owned)
 }
 
+/// Pure: the chat a receipt read names as ours without its message: `(chat, is it new)`. A new chat counts only when the page
+/// script bound it to our click (the read's own `id`).
+fn place<'a>(read: Option<&'a Value>, route: Option<&'a str>) -> Option<(&'a str, bool)> {
+    route.map(|known| (known, false)).or_else(|| read?["id"].as_str().map(|new| (new, true)))
+}
+
+/// Pure: the id of the prompt that opened a new chat: the only one the tab draws there. The chat comes from our click, so
+/// the prompt is ours whatever the page made of its text (it draws code blocks with labels, and loses words like `<id>`).
+pub(super) fn opening(snapshot: &Value, route: &str) -> Option<String> {
+    if snapshot["href"] != format!("{ORIGIN}/c/{route}") {
+        return None;
+    }
+    let [prompt] = snapshot["prompts"].as_array()?.as_slice() else { return None };
+    prompt["id"].as_str().filter(|id| native_id(id)).map(str::to_owned)
+}
+
 /// The longest label of a button under a folded prompt ("Показать ещё", "Show more") that is not taken for text.
 const LABEL_CHARS: usize = 40;
 
@@ -59,11 +75,12 @@ fn shows(bubble: &str, text: &str) -> bool {
 pub(in crate::adapters::chatgpt) async fn upgrade(
     reader: &mut ChatGptReader, read: Option<Value>, route: Option<&str>, before: &[String], text: &str,
 ) -> Option<Value> {
-    // A first send has no chat id yet: nothing to look for (and nothing to say about it every few seconds).
-    let Some(route) = route else { return read };
     if read.as_ref().is_some_and(|value| !value["messageId"].is_null()) {
         return read;
     }
+    // Before the new chat of a first send has its address there is nothing to look for (and nothing to say every few seconds).
+    let Some((route, new)) = place(read.as_ref(), route).map(|(route, new)| (route.to_owned(), new)) else { return read };
+    let route = route.as_str();
     let request = json!({"scope": reader.account_scope, "gateDenied": true, "cachePolicy": super::super::super::passive::watchdog_cache_policy()});
     let expression = format!("/* herder.chatgpt.rendered */\n({NATIVE})({SNAPSHOT},{request})");
     let shown = async {
@@ -71,6 +88,11 @@ pub(in crate::adapters::chatgpt) async fn upgrade(
         validate(&result, &reader.account_scope).map_err(|_| "validate")?;
         let value = result.get_mut("value").map(Value::take).ok_or("no_value")?;
         let snapshot: Value = serde_json::from_str(value.as_str().ok_or("not_string")?).map_err(|_| "parse")?;
+        if new {
+            let id = opening(&snapshot, route).ok_or_else(|| unmatched(&snapshot, route, before, text))?;
+            crate::adapters::chatgpt::diag_emit("chatgpt receipt accepted from the only prompt the new chat draws");
+            return Ok(id);
+        }
         confirmed(&snapshot, route, before, text).or_else(|| {
             let id = only_new(&snapshot, route, before)?;
             crate::adapters::chatgpt::diag_emit("chatgpt receipt accepted from the only new prompt the tab draws: its text is not the text sent");
@@ -125,6 +147,37 @@ mod tests {
             ("длинный вопрос", false),
         ] {
             assert_eq!(shows(bubble, "длинный вопрос\nстрока"), expected, "{bubble}");
+        }
+    }
+
+    #[test]
+    fn table_the_chat_a_receipt_read_names() {
+        let read = json!({"id": "new", "messageId": null});
+        for (read, route, expected) in [
+            (Some(&read), Some("known"), Some(("known", false))),
+            (None, Some("known"), Some(("known", false))),
+            (Some(&read), None, Some(("new", true))),
+            (Some(&json!({"id": null, "messageId": null})), None, None),
+            (None, None, None),
+        ] {
+            assert_eq!(place(read, route), expected, "{read:?} {route:?}");
+        }
+    }
+
+    #[test]
+    fn table_the_only_prompt_of_a_new_chat_opened_it() {
+        // Live 26.12: the tab of chat 6b2ffeff drew this prompt for the whole first turn.
+        let id = "0e0ab135-9ca0-40c8-bd96-c20c0c68f0e0";
+        let here = format!("{ORIGIN}/c/{ROUTE}");
+        for (href, prompts, expected) in [
+            (here.as_str(), json!([{"id": id, "text": "drawn otherwise"}]), Some(id)),
+            (here.as_str(), json!([{"id": id, "text": null}]), Some(id)),
+            (here.as_str(), json!([]), None),
+            (here.as_str(), json!([{"id": id, "text": "a"}, {"id": "other", "text": "b"}]), None),
+            (here.as_str(), json!([{"id": "", "text": "a"}]), None),
+            ("https://chatgpt.com/", json!([{"id": id, "text": "a"}]), None),
+        ] {
+            assert_eq!(opening(&json!({"href": href, "prompts": prompts}), ROUTE).as_deref(), expected, "{href} {prompts}");
         }
     }
 

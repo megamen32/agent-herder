@@ -355,6 +355,7 @@ use super::*;
         let request = catalog::Request::Session(catalog::Session::Messages {
             session_ref: "https://agent.bezrabotnyi.com/#/session/opencode%3Anative-owned".into(),
             cursor: None,
+            last: None,
         });
         let result = payload(f.invoke(request, |method, params| {
             assert_eq!(method, "getSessionMessages");

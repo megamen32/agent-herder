@@ -119,6 +119,7 @@ impl WorkflowApplication {
                     catalog::Request::Session(catalog::Session::Messages {
                         session_ref: session_ref.to_owned(),
                         cursor: None,
+                        last: None,
                     }),
                 )
                 .await
