@@ -109,7 +109,6 @@
 - [ ] Stop должен различать «ход завершён» и «прерывание не отправлено» (`native_interrupt not_sent`) — оставшееся изменение протокола. Обработка ответа в workflow уже принимает `hold:active` + `not_attempted_no_known_handoff` и оставляет `required_or_reconcile` в `Cancelling`; это покрывают `cancellation_finishes_when_hold_preceded_every_handoff` и `cancellation_waits_when_active_turn_stop_is_unconfirmed`.
 - [ ] Гонка create (`recover_only`) против cancel: in-flight create после Missing; доставлять admission или Cancel детерминированно.
 - [ ] Незавершённый dispatch не должен переноситься на изменённый позиционный вызов.
-- [ ] Имя шага должно быть ОДНИМ закодированным сегментом ключа (та же кодировка в rerun-фильтре).
 - [ ] Явный rerun DeepSeek: новая генерация в именах сессий и delivery-ключах; уже принятые операции сохраняют старые ключи `{id}:{key}` и имя сессии без `g0`.
 - [ ] `resume_intent` очищать только при сохранении следующего снапшота, а не на Running; reopen возвращает acceptance ЭТОГО плана (`workflow_run_changed` — проигравшему).
 - [ ] Список артефактов запуска брать только из метаданных движка.
