@@ -11,7 +11,7 @@
 5. **Операционная приёмка и отложенные решения:** установленные проверки, quota/reset-провайдеры, миграция storage при подтверждённом триггере, архитектурные рефакторинги и будущие даты. Не считать fixture/merged PR доказательством живой приёмки.
 
 
-- [ ] Web UI on Rust herder-http (#761): these UI features answer "unavailable" because no Rust backend exists yet: minimax herder exec policy; permission mode change (the nonfunctional panel editor and POST have been retired; native adapter methods retained, read-only session state is count-only; one-shot replies have a scoped owner panel path only for declared `permissionReplyReadbackV1` and `permissionReplyDetailV1` adapters; the first answerable native-order request is shown with total pending count including native-only requests, never auto-answered or batched; other owners require the native window, no persistent grants or public raw-ID reply); codex→opencode conversion (the nonfunctional panel action and POST stub have been retired; the external converter and future scoped implementation remain separate); interactive visualization graph (selectable message/file/subagent graph with time playback); adapter events, enable/disable, project-launch, RAG reindex/clear. `discover_instance` attaches capabilities only on the AHAP OpenCode owner, so attach buttons stay hidden for other owners. Session target to another host is declared without probing the directory.
+- [ ] Web UI on Rust herder-http (#761): these UI features answer "unavailable" because no Rust backend exists yet: minimax herder exec policy; permission requests of owners without `permissionReplyReadbackV1` and `permissionReplyDetailV1` still need the native window; interactive visualization graph (selectable message/file/subagent graph with time playback); adapter events, enable/disable, project-launch, RAG reindex/clear. `discover_instance` attaches capabilities only on the AHAP OpenCode owner, so attach buttons stay hidden for other owners. Session target to another host is declared without probing the directory.
 
 - #761 attachment guard source/fixture: the composer needs the verified selected owner/host/session's explicit delivery capability, preserves unsupported attachment drafts/outbox entries and refuses before sending. The Rust message route now carries verified owner-bound uploads through the existing inline delivery contract (up to 16 files, 2 MiB total); unbound old uploads require reattachment. Synthetic acceptance is separate from live rollout.
 
@@ -64,7 +64,6 @@
 
 
 - [ ] Перенести AHAP-раннеры на Rust: припаркованные изменения TypeScript не проходят архитектурный запрет на новые и увеличенные файлы в `src/`; сохранить обработку событий и отсутствие повторов мутаций.
-- [ ] Перенести чтение реестра Notice Place v1 на Rust: листинг в `src/automation/v1-noticeplace-runtime.ts` увеличен (+16 строк, `f7b29c3d`) для постраничного чтения и не проходит архитектурный запрет на рост `.ts` в `src/`; сохранить отказ при неполном списке, единственную точную привязку сессии и только читающие вызовы.
 - [ ] Подключить quota/models caps к launcher при переносе TS launcher: передавать снимок capabilities из initialize адаптера; необъявленные возможности остаются выключенными.
 
 - [ ] **Установить семантический автопилот Codex после автопродолжателя и проверить его на рабочем сервере.**
@@ -103,7 +102,6 @@
 - [ ] Гонка create (`recover_only`) против cancel: in-flight create после Missing; доставлять admission или Cancel детерминированно.
 - [ ] Незавершённый dispatch не должен переноситься на изменённый позиционный вызов.
 - [ ] Явный rerun DeepSeek: новая генерация в именах сессий и delivery-ключах; уже принятые операции сохраняют старые ключи `{id}:{key}` и имя сессии без `g0`.
-- [ ] `resume_intent` очищать только при сохранении следующего снапшота, а не на Running; reopen возвращает acceptance ЭТОГО плана (`workflow_run_changed` — проигравшему).
 - [x] Тесты: `exported_cpu_budget_survives_prior_global_this_assignment` (limits после присваивания через `globalThis`) и `rerun_nonzero_frontier_invalidates_downstream_even_with_same_dependency_digest` (ненулевые `rev`/`issued_rev`, значение B и ключ C не меняются). Обе проверки отдельно прошли на `8c6d9f1` (1/1 каждая).
 - [ ] CI-флейки: recovery e2e «Codex did not reconcile the crash turn with the same owner».
 
@@ -119,7 +117,6 @@
 Сделано (PR #753–#828): create/привязка (текст, MAIN-событие), параллельные create без очереди, чтения несмонтированных чатов через читающую вкладку (одна на профиль, закрытие при простое), пауза профиля по 429 с коротким стартом от `Retry-After`, интервал 15 с между сетевыми чтениями, `turn` (running/ended) из потока страницы в статусе сторожа, диагностика `cooldown armed via=…`.
 
 - [x] Dots: Dot — сессия `dot_<prefix>_<id>` (страница `/dots/<prefix>~<id>`, prefix — UUID или 64 hex), в списке первой (`/backend-api/tbo`, раз в 10 мин на вкладку), чтение комнаты `messaging/rooms/<id>/messages` через гейт 429 (при кулдауне — строки открытой страницы), отправка в странице Dot с квитанцией по новой своей строке; фейковый Dot в CI (`tests/native/dots_smoke.py`). Тесты только на pro100 (комната одна на аккаунт).
-- [ ] Dots, остаток: вложения в Dot.
 - [ ] Check with a test at the spawn boundary which herder secrets (owner tokens, provider keys) a harness process started by the Rust owner inherits, and pass only an allowlist. The TypeScript rule for this (deny by default) was never wired to the Rust side and is gone.
 - [ ] Старые черновики со статусом unknown: привязка по тексту (#793/#794) покрывает новые; старые записи без текста остаются без привязки — закрыть вручную или добавить разовый reconcile.
 - [ ] Уникальные маркеры в промптах create (сейчас привязка по тексту первого сообщения; одинаковые тексты двух create различает только порядок событий).
@@ -222,7 +219,6 @@
 ### ZCode AHAP: методы, которых нет в Rust (удаление TS-адаптера, 23.12)
 TS-адаптер `ZcodeAdapter` и раннер `src/ahap-zcode-runner.ts` удалены. Раннер открывал через AHAP только `init`, `createSession`, `sendMessage`, `getSession`, `getSessionMessages`, `listSessions`, `getRawTranscript`, `listProjects`, `archiveSession`, `getQueuedContinuationState`, все `controlCapabilities=false`. Методы класса ниже никому не были доступны через AHAP и удалены вместе с классом. Расширять через протокол AHAP (правило владельца: каждый метод `HarnessAdapter` доступен через AHAP), а не возвращать класс.
 - [ ] Класс `ZcodeAdapter`, методы вне AHAP: `stopSession`, `detach`, `terminate`, `recover`, `forkSession`, `compactSession`, `changeModel`, `setSessionPinned`, `resumeSession`, `getParent`, `listChildren`, `findNamedSessions`, `getTranscript`, `getSessionMessagesPage`, `getFirstUserMessage`, `readModelCatalog`, `observeExistingRuntime`, `isReady`, `getSessionSnapshotReceipt`, `getActiveSessionSnapshotReceipt`, `getOfficialMeshAdmission`, `getCoordinationActiveTurnId`, `sendActiveMessage`, `getCoordinationMessageAdmission`, `getQueueProcessingState`, `resumeQueueProcessing`, `captureRetainedInput`, `canRetryRetainedInput`, `getRetainedInputAttempt`, `retryRetainedInput`, `checkpointOwnedRuntimeShutdown`, `workspaceCrashRecoveryAllowed`, `restoreParentRuntimeLoss`, `getWorkspaceCrashBoundary`, `getNativeHookTurn`, `registerNativeHookTurn`, `completeNativeHookTurn`.
-- [ ] `renameSession` есть в интерфейсе `HarnessAdapter` (`src/types/common.ts`), но в классе `ZcodeAdapter` не реализован. Для ZCode в AHAP его нет.
 - [ ] Rust уже отдаёт сверх TS: `cancelTurn`, `getMessageAdmission`, `listActiveSessions`, `getPermissionState`, `respondPermission`, `setPermissions`, `subscribeEvents`, `pollEvents`. Из перечня выше они не нужны.
 - [x] Паритет по объявленному TS-раннеру (`crates/herder/tests/zcode_ts_parity.rs`): режимы доставки `queue, sync, steer`, `quotaWait`, ответы `-32602` на неверную форму отправки и создания. Закрыто в #1000. `quotaWait` вживую не проверен.
 - [ ] `AHAP_ZCODE_TRANSPORT=custom-stdio` в Rust не портирован (`ahap_config.rs` отвергает); TS поддерживал его через `AHAP_ZCODE_SERVER_NODE/ENTRY`. Проверить, что прод на `official-server`.
