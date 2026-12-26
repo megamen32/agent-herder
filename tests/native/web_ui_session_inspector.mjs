@@ -202,14 +202,16 @@ try {
     let aEnabled=true;
     let held=new Promise(resolve=>{releaseScoped=resolve;});
     const targetKey=s=>harness+':'+s.id;
+    const policyPath=pathname=>/^\/api\/(autopilot|session-autostart)\/sessions\/[^/]+\/[^/]+$/.test(pathname);
+    const autopilotPath=pathname=>policyPath(pathname)&&pathname.startsWith('/api/autopilot/');
     await scopedPage.route('**/*',async route=>{
       const url=new URL(route.request().url()),method=route.request().method();
       if(url.origin!==origin)return route.abort();
       if(url.pathname==='/')return route.fulfill({contentType:'text/html',body:await fs.readFile(path.join(root,'index.html'))});
       if(url.pathname.startsWith('/assets/'))return route.fulfill({path:path.join(root,url.pathname)});
       const target=decodeURIComponent(url.pathname).includes(b.id)?b:a;
-      if(url.pathname.startsWith('/api/autopilot/sessions/')||url.pathname.startsWith('/api/session-autostart/sessions/')){
-        const autopilot=url.pathname.startsWith('/api/autopilot/sessions/');
+      if(policyPath(url.pathname)){
+        const autopilot=autopilotPath(url.pathname);
         const state={harness,sessionId:target.id,enabled:target===a&&autopilot?aEnabled:true,source:'session',cwd:target.cwd};
         if(method==='GET'){if(autopilot)reads.push(target.id);return route.fulfill({json:state});}
         writes.push({method,id:target.id,body:route.request().postDataJSON()});
@@ -235,7 +237,7 @@ try {
     const toggle=scopedPage.getByRole('switch',{name:'Автопилот для текущей сессии'});
     await toggle.waitFor();
     assert.equal(await toggle.getAttribute('aria-checked'),'true');
-    const first=scopedPage.waitForRequest(req=>req.method()==='PUT'&&new URL(req.url()).pathname.startsWith('/api/autopilot/sessions/'),{timeout:10000});
+    const first=scopedPage.waitForRequest(req=>req.method()==='PUT'&&autopilotPath(new URL(req.url()).pathname),{timeout:10000});
     await Promise.all([toggle.evaluate(button=>{button.click();button.click();}),first]);
     await scopedPage.waitForFunction(()=>document.querySelector('[aria-label="Автопилот для текущей сессии"]')?.disabled===true);
     await scopedPage.evaluate(hash=>{location.hash=hash;},'/session/'+encodeURIComponent(targetKey(b)));
@@ -259,7 +261,7 @@ try {
     // Reset the synthetic server only, then revisit A before its next write commits.
     aEnabled=true;held=new Promise(resolve=>{releaseScoped=resolve;});
     const select=async session=>{
-      const response=scopedPage.waitForResponse(res=>res.request().method()==='GET'&&new URL(res.url()).pathname.startsWith('/api/autopilot/sessions/')&&decodeURIComponent(res.url()).includes(session.id),{timeout:10000});
+      const response=scopedPage.waitForResponse(res=>res.request().method()==='GET'&&autopilotPath(new URL(res.url()).pathname)&&decodeURIComponent(res.url()).includes(session.id),{timeout:10000});
       await scopedPage.evaluate(hash=>{location.hash=hash;},'/session/'+encodeURIComponent(targetKey(session)));
       await response;
       await scopedPage.waitForFunction(({title,id})=>{const pane=document.querySelector('.chat-pane');return pane?.textContent?.includes(title)&&pane.dataset.detailsVerified==='true'&&pane.dataset.nativeSessionId===id;},{title:session.title,id:session.id});
@@ -270,7 +272,7 @@ try {
     };
     await select(a);
     assert.equal(await toggle.getAttribute('aria-checked'),'true');
-    const second=scopedPage.waitForRequest(req=>req.method()==='PUT'&&new URL(req.url()).pathname.startsWith('/api/autopilot/sessions/'),{timeout:10000});
+    const second=scopedPage.waitForRequest(req=>req.method()==='PUT'&&autopilotPath(new URL(req.url()).pathname),{timeout:10000});
     await Promise.all([toggle.click(),second]);
     await select(b);await select(a);
     assert.equal(await toggle.getAttribute('aria-checked'),'true','revisited A GET precedes original write commit');
