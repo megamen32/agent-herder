@@ -66,7 +66,13 @@ consumer. Он не читает/выдаёт/подменяет токены. �
 - Используются существующие STOP semantics и бюджет native owner. Нельзя
   объявить успешно доставленным textual ACK без native admission receipt.
 
-## Удалённый leaf
+## Исторический удалённый leaf (снят с исходной сборки)
+
+Standalone TypeScript leaf и singleton relay больше не собираются из текущего
+репозитория: их точки входа удалены. Для новых задач пользуйтесь
+зарегистрированным нативным владельцем через действующий маршрут BezHands;
+не восстанавливайте отдельный writer. Ниже — прежний контракт и ограничения,
+не инструкция по установке или подтверждение актуального runtime.
 
 `src/mesh/native-peer.ts` — stdio MCP leaf, управляемый существующим BezHands
 ShellMCP supervisor, без HTTP listener, watcher, нового Hub или private writer.
@@ -88,19 +94,6 @@ runtime; никогда не запускает, перемещает или у�
 `turn/steer(expectedTurnId)`. Idle/unknown ownership закрывается отказом.
 Настроенный путь без business proof не объявляется поддержанной capability.
 Подробности нативных сессий MiniMax Code — `docs/native-minimax-code-sessions.md`.
-
-Сборка **только leaf**, без старого `dist`:
-
-```sh
-NODE_OPTIONS=--max-old-space-size=768 node src/mesh/build-peer.mjs
-NODE_OPTIONS=--max-old-space-size=768 node src/mesh/build-peer.mjs .tmp/harness-mesh/singleton-peer.mjs singleton
-```
-
-Bundle и manifest содержат revision и SHA-256 своих source inputs. Регистрация
-child — через supported `mcp_manage upsert` на точном target host, затем
-`status → mcp_tools → mcp_call mesh_snapshot`. Публиковать только проверенный
-main candidate после owner integration. Existing singleton server-100
-подключает Root-owned `registerHarnessMeshTools(server,{adapters})`.
 
 Перед регистрацией проверить **точный executable** Node: на100 `/usr/bin/node`
 оказался12.22.9 и не разбирал bundle, рабочий `/usr/local/bin/node` —22.22.2;
