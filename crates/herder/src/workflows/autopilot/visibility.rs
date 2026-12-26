@@ -389,7 +389,7 @@ mod tests {
     }
 
     fn intent(effect: Effect, receipt: Option<&str>) -> Intent {
-        Intent { key: "key".into(), effect, receipt: receipt.map(str::to_owned), attempts: 0 }
+        Intent { key: "key".into(), effect, receipt: receipt.map(str::to_owned), attempts: 0, handed: None }
     }
 
     #[test]

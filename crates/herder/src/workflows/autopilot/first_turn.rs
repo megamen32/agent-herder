@@ -45,7 +45,7 @@ pub fn reported(record: &ChatRecord, page: &Value, status: &Value, callback: Opt
             thread: thread.to_owned(),
             text: text(&failure, start.task().as_deref().unwrap_or_default(), &record.chat),
         };
-        next.runtime.callbacks.push(Intent { key: run_key, effect, receipt: None, attempts: 0 });
+        next.runtime.callbacks.push(Intent { key: run_key, effect, receipt: None, attempts: 0, handed: None });
     }
     Some(next)
 }

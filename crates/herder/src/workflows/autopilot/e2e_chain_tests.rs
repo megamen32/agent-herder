@@ -110,7 +110,7 @@ impl World {
 }
 
 impl Edges for World {
-    async fn open(&self, _: &str, _: &str) -> Result<(), String> {
+    async fn open(&self, _: &str, _: &str, _: Option<&str>) -> Result<(), String> {
         unreachable!("no new chat in this test")
     }
 
@@ -123,12 +123,12 @@ impl Edges for World {
         Ok(())
     }
 
-    async fn deliver(&self, key: &str, text: &str) -> Result<Option<String>, String> {
+    async fn deliver(&self, key: &str, text: &str, _: Option<&str>) -> Result<Option<String>, String> {
         self.log.borrow_mut().push(format!("deliver:{key}:{text}"));
         Ok(Some(self.say(true, text)))
     }
 
-    async fn notify(&self, key: &str, text: &str) -> Result<Option<String>, String> {
+    async fn notify(&self, key: &str, text: &str, _: Option<&str>) -> Result<Option<String>, String> {
         self.log.borrow_mut().push(format!("notify:{key}:{text}"));
         Ok(Some(self.say(true, text)))
     }

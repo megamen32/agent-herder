@@ -154,8 +154,8 @@ pub async fn send(port: &dyn ApplicationPort, identity: &ConnectionIdentity, ses
 }
 
 impl SessionChat<'_> {
-    async fn send(&self, key: &str, text: &str) -> Result<Option<String>, String> {
-        send(self.port.as_ref(), &self.identity, &self.session_ref, key, text, None).await
+    async fn send(&self, key: &str, text: &str, model: Option<&str>) -> Result<Option<String>, String> {
+        send(self.port.as_ref(), &self.identity, &self.session_ref, key, text, model).await
     }
 }
 
@@ -164,12 +164,12 @@ impl Edges for SessionChat<'_> {
         production_ask::admit_ask(self.app, ask)
     }
 
-    async fn deliver(&self, key: &str, text: &str) -> Result<Option<String>, String> {
-        self.send(key, text).await
+    async fn deliver(&self, key: &str, text: &str, model: Option<&str>) -> Result<Option<String>, String> {
+        self.send(key, text, model).await
     }
 
-    async fn notify(&self, key: &str, text: &str) -> Result<Option<String>, String> {
-        self.send(key, text).await
+    async fn notify(&self, key: &str, text: &str, model: Option<&str>) -> Result<Option<String>, String> {
+        self.send(key, text, model).await
     }
 
     async fn callback(&self, key: &str, thread: &str, text: &str) -> Result<(), String> {
@@ -181,8 +181,8 @@ impl Edges for SessionChat<'_> {
     }
 
     /// A session keeps its tools from turn to turn, so the task starts anew in the same one.
-    async fn open(&self, key: &str, text: &str) -> Result<(), String> {
-        self.send(key, text).await.map(|_| ())
+    async fn open(&self, key: &str, text: &str, model: Option<&str>) -> Result<(), String> {
+        self.send(key, text, model).await.map(|_| ())
     }
 }
 

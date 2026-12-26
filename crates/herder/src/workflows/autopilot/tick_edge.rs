@@ -351,7 +351,6 @@ pub(super) async fn settle(
         port: session_tick::port_of(host),
         identity: host.identity.clone(),
         instance: bezbrowser::instance_name(&account.profile),
-        model: account.model.as_deref(),
         chat,
         workflow: chat_run::CHAT_RUN,
     };
@@ -379,7 +378,7 @@ pub(super) async fn settle(
         .map_err(|error| error.to_string())?;
     let candidate = account.chat_reservation(chat);
     let callback = account.callback.as_deref();
-    let settled = live_run::run_once_with(true, &edge, &production, &account.profile, chat, now_ms, true, account.mention.as_deref(), |record| {
+    let settled = live_run::run_once_with(true, &edge, &production, &account.profile, chat, now_ms, true, account.voice(), |record| {
         tick_loop::observe(record, reading, &candidate, &others, callback, runs, 0, entry.clone(), None, now_ms)
     })
     .await

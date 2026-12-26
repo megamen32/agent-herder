@@ -84,6 +84,7 @@ fn move_refused_callbacks(callbacks: &mut [Intent], not_sent: &[String]) -> bool
     for intent in callbacks.iter_mut().filter(|intent| not_sent.contains(&intent.key)) {
         let (key, refusals) = next_send_key(&intent.key);
         intent.key = key;
+        intent.handed = None;
         if refusals <= FREE_REFUSALS {
             intent.attempts = intent.attempts.saturating_sub(1);
         }
@@ -102,6 +103,7 @@ fn settle_deliveries(chat: &mut ChatRecord, confirmed: &Confirmed) -> bool {
             changed = true;
         } else if confirmed.not_sent.contains(&sent_as) {
             intent.attempts = intent.attempts.saturating_add(1);
+            intent.handed = None;
             changed = true;
         }
     }
@@ -142,15 +144,16 @@ mod tests {
             effect: Effect::StopRun { run_key: run_key.into(), reason: "done".into() },
             receipt: None,
             attempts: 0,
+            handed: None,
         }
     }
 
     fn correction(key: &str) -> Intent {
-        Intent { key: key.into(), effect: Effect::SendCorrection { text: "fix".into(), delivery_key: key.into() }, receipt: None, attempts: 0 }
+        Intent { key: key.into(), effect: Effect::SendCorrection { text: "fix".into(), delivery_key: key.into() }, receipt: None, attempts: 0, handed: None }
     }
 
     fn callback(key: &str) -> Intent {
-        Intent { key: key.into(), effect: Effect::CallbackFinish { run_key: "run-a".into(), thread: "t".into(), text: "end".into() }, receipt: None, attempts: 0 }
+        Intent { key: key.into(), effect: Effect::CallbackFinish { run_key: "run-a".into(), thread: "t".into(), text: "end".into() }, receipt: None, attempts: 0, handed: None }
     }
 
     fn chat(pending: Vec<Intent>, callbacks: Vec<Intent>, active: bool) -> ChatRecord {
@@ -185,7 +188,7 @@ mod tests {
 
     #[test]
     fn autopilot_effect_receipt_not_sent_moves_to_the_next_key() {
-        let steps = vec![Step::Deliver { key: "d".into(), text: "fix".into() }, Step::Notify { key: "n".into(), text: "pause".into() }];
+        let steps = vec![Step::Deliver { key: "d".into(), text: "fix".into(), model: None }, Step::Notify { key: "n".into(), text: "pause".into(), model: None }];
         let outcomes = vec![Err(format!("{NOT_SENT}busy")), Err("outcome unknown".to_owned())];
         let refused = confirmed(&steps, &outcomes);
         assert_eq!(refused, Confirmed { not_sent: vec!["d".into()], ..Confirmed::default() });
@@ -234,9 +237,9 @@ mod tests {
     #[test]
     fn autopilot_effect_receipt_confirmed_table() {
         let steps = vec![
-            Step::Deliver { key: "d".into(), text: "fix".into() },
-            Step::Deliver { key: "e".into(), text: "fix".into() },
-            Step::Notify { key: "n".into(), text: "pause".into() },
+            Step::Deliver { key: "d".into(), text: "fix".into(), model: None },
+            Step::Deliver { key: "e".into(), text: "fix".into(), model: None },
+            Step::Notify { key: "n".into(), text: "pause".into(), model: None },
             Step::Callback { key: "c".into(), thread: "t".into(), text: "end".into() },
             Step::Stop { run_key: "r".into(), reason: "done".into() },
             Step::Enqueue(Ask { key: "a".into(), session: "s".into(), role: Role::Leader, prompt: String::new() }),
@@ -293,8 +296,8 @@ mod tests {
         let steps = vec![
             Step::Stop { run_key: "r".into(), reason: "done".into() },
             Step::Callback { key: "c".into(), thread: "t".into(), text: "end".into() },
-            Step::Deliver { key: "d".into(), text: "fix".into() },
-            Step::Deliver { key: "e".into(), text: "fix".into() },
+            Step::Deliver { key: "d".into(), text: "fix".into(), model: None },
+            Step::Deliver { key: "e".into(), text: "fix".into(), model: None },
             Step::Wait { until_ms: 1 },
         ];
         let confirmed = confirm(&["r"], &["c"], &[("d", "m1")]);

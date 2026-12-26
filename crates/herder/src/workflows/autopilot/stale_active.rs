@@ -87,6 +87,7 @@ pub fn interrupted_callback(chat: &ChatRecord) -> Option<Intent> {
         },
         receipt: None,
         attempts: 0,
+        handed: None,
     })
 }
 
@@ -230,6 +231,7 @@ mod tests {
             },
             receipt: None,
             attempts: 0,
+            handed: None,
         }];
         let next = cleared(&record);
         assert!(next.active.is_none());
@@ -313,6 +315,7 @@ mod tests {
             },
             receipt: None,
             attempts: 0,
+            handed: None,
         };
         assert_eq!(interrupted_callback(&chat(Some(run(Some("thread-1"))), true)), Some(owed));
         assert_eq!(interrupted_callback(&chat(Some(run(None)), true)), None, "no thread, no callback");

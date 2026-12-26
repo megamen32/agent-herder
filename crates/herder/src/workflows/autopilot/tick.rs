@@ -61,6 +61,14 @@ pub struct Intent {
     /// Handouts of a callback so far (`live::plan_with`); a callback past the limit is dropped.
     #[serde(default)]
     pub attempts: u32,
+    /// How the message went out under its present key; None while nothing went out under it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handed: Option<Handed>,
+}
+/// What a repeat under the same key has to name again: the owner takes another model for another request.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Handed {
+    pub model: Option<String>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Effect {
@@ -158,6 +166,7 @@ pub fn tick(
             effect: effect.clone(),
             receipt: None,
             attempts: 0,
+            handed: None,
         };
         match effect {
             Effect::CallbackClaude { .. } | Effect::CallbackFinish { .. } | Effect::OpenChat { .. } => chat.runtime.callbacks.push(intent),
