@@ -56,7 +56,7 @@ async fn named_stop_reads_exact_host_and_rejects_unknown_or_foreign_context() {
         server:server.clone().into(),host:"a".into(),harness:"codex".into()};
     let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url=format!("http://{}/api/state-separation",listener.local_addr().unwrap());
-    let router=super::super::routes(temp.path().to_owned(),"a".into(),server.into()).layer(axum::Extension(panel));
+    let router=super::super::routes(temp.path().to_owned(),"a".into(),server.clone().into()).layer(axum::Extension(panel.clone()));
     let task=tokio::spawn(async move{axum::serve(listener,router).await.unwrap()});
     let client=reqwest::Client::builder().no_proxy().build().unwrap();
     for (suffix,expected,resolves,contexts) in [
@@ -82,6 +82,22 @@ async fn named_stop_reads_exact_host_and_rejects_unknown_or_foreign_context() {
         assert_eq!(fake.resolves.load(Ordering::SeqCst),resolves);
         assert_eq!(fake.contexts.load(Ordering::SeqCst),contexts);
         assert!(!body.to_string().contains("NEVER_EXPOSE"));
+    }
+    task.abort();
+    // The ordinary operator cabinet has no session guard of its own; a
+    // named read must not bypass the owner-cookie gate used by session pages.
+    let auth=Arc::new(crate::oauth::OAuthService::new(temp.path().join("oauth.json"),
+        "https://agent.example".into(),"https://agent.example/mcp".into()));
+    let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url=format!("http://{}/api/state-separation",listener.local_addr().unwrap());
+    let router=super::super::routes(temp.path().to_owned(),"a".into(),server.into())
+        .layer(axum::Extension(panel)).layer(axum::Extension(auth));
+    let task=tokio::spawn(async move{axum::serve(listener,router).await.unwrap()});
+    for suffix in ["","?hostId=a&harness=codex&sessionId=same"] {
+        let body:Value=client.get(format!("{url}{suffix}")).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        assert_eq!(body["dimensions"][0]["state"],"unknown","anonymous named read");
+        assert_eq!(fake.resolves.load(Ordering::SeqCst),9);
+        assert_eq!(fake.contexts.load(Ordering::SeqCst),5);
     }
     task.abort();
 }
