@@ -11,7 +11,8 @@
 //! The round also asks the site as little as it can. Callbacks of old chats never settle, and it opened about 50 of them 180
 //! times an hour; the site then answered the pages themselves with 429, and no chat of the account could be opened (live
 //! 25.12). So each read of the round doubles its gap for that chat (a turn is noticed at most as late as it has already
-//! lasted), after `ROUND_FREE` reads in an hour it gets one slot a minute, and a page that got 429 silences it.
+//! lasted), it gets one slot a minute, and a page that got 429 silences it. A minute is still too often for a busy account
+//! (live 26.12: 429 after about thirty pages in a row), so each 429 of the last hours doubles that gap too.
 use std::{collections::HashMap, future::Future, sync::{Mutex, OnceLock}};
 
 pub(super) const GLOBAL_GAP_MS: u64 = 15_000;
@@ -22,10 +23,11 @@ const MAX_DOUBLINGS: u32 = 3;
 
 /// The round's gap for one chat doubles with each of its reads in a row: a minute at first, four hours at most.
 const MAX_ROUND_DOUBLINGS: u32 = 8;
-/// Reads of the round in an hour that may follow each other as fast as any; the next ones come `ROUND_GAP_MS` apart.
-const ROUND_FREE: usize = 10;
+/// Reads of the round come this far apart, twice as far for each 429 of the last `SLOW_MS`, eight times at most. There is no
+/// quick start: after every restart it opened six to ten old chats at once, and the site answered with 429 (live 26.12).
 const ROUND_GAP_MS: u64 = 60_000;
-const HOUR_MS: u64 = 3_600_000;
+const MAX_SLOW_DOUBLINGS: usize = 3;
+const SLOW_MS: u64 = 6 * 3_600_000;
 /// How long the round is silent after a page got 429: ten minutes, twice as long each time in a row, 160 at most.
 const LIMITED_MS: u64 = 600_000;
 const MAX_LIMIT_DOUBLINGS: u32 = 4;
@@ -87,10 +89,11 @@ fn limited_ms(limits: u32) -> u64 {
     LIMITED_MS << limits.saturating_sub(1).min(MAX_LIMIT_DOUBLINGS)
 }
 
-/// Pure: how long the round waits for its own slot, given the times of its reads and the end of its silence.
-fn round_wait_ms(reads: &[u64], silent_until: Option<u64>, now: u64) -> u64 {
-    let recent = reads.iter().filter(|at| now.saturating_sub(**at) < HOUR_MS).count();
-    let slot = reads.last().filter(|_| recent >= ROUND_FREE).map_or(0, |at| (at + ROUND_GAP_MS).saturating_sub(now));
+/// Pure: how long the round waits for its own slot, given its last read, the times the site refused a page, and the end of
+/// its silence.
+fn round_wait_ms(last_read: Option<u64>, refused: &[u64], silent_until: Option<u64>, now: u64) -> u64 {
+    let recent = refused.iter().filter(|at| now.saturating_sub(**at) < SLOW_MS).count();
+    let slot = last_read.map_or(0, |at| (at + (ROUND_GAP_MS << recent.min(MAX_SLOW_DOUBLINGS))).saturating_sub(now));
     slot.max(silent_until.map_or(0, |until| until.saturating_sub(now)))
 }
 
@@ -108,11 +111,13 @@ struct Book {
     /// Who read last in each profile, and when each kind was last refused only for want of a slot.
     last: HashMap<String, Asker>,
     refused: HashMap<(String, Asker), u64>,
-    /// Reads of the round: how many of each chat in a row, and when they were in each profile (the last hour).
+    /// Reads of the round: how many of each chat in a row, and when the last one was in each profile.
     rounds: HashMap<String, u32>,
-    round_reads: HashMap<String, Vec<u64>>,
+    round_read: HashMap<String, u64>,
     /// The 429s of pages in a row in each profile, and until when the round is silent.
     limited: HashMap<String, (u32, u64)>,
+    /// When pages of each profile got 429 (the last `SLOW_MS`).
+    limits: HashMap<String, Vec<u64>>,
 }
 
 fn book_slot() -> &'static Mutex<Book> {
@@ -136,7 +141,7 @@ fn book_for(asker: Asker, profile: &str, chat: &str, now: u64) -> Result<(), u64
         last_asker: book.last.get(profile).copied(),
         other_refused: book.refused.get(&(profile.to_owned(), asker.other())).copied(),
         rounds: book.rounds.get(&chat).copied().unwrap_or(0),
-        round_wait: round_wait_ms(book.round_reads.get(profile).map_or(&[], Vec::as_slice), book.limited.get(profile).map(|(_, until)| *until), now),
+        round_wait: round_wait_ms(book.round_read.get(profile).copied(), book.limits.get(profile).map_or(&[], Vec::as_slice), book.limited.get(profile).map(|(_, until)| *until), now),
     };
     match admit(asker, &seen, now) {
         Admission::Read => book.record(asker, profile, chat, now),
@@ -201,9 +206,7 @@ impl Book {
         match asker {
             Asker::Background => {
                 *self.rounds.entry(chat.clone()).or_insert(0) += 1;
-                let reads = self.round_reads.entry(profile.to_owned()).or_default();
-                reads.retain(|at| now.saturating_sub(*at) < HOUR_MS);
-                reads.push(now);
+                self.round_read.insert(profile.to_owned(), now);
             }
             // Somebody wants this chat: it is alive, and the round follows it from the start again.
             Asker::Requested => { self.rounds.remove(&chat); }
@@ -233,6 +236,9 @@ pub(super) fn settle(profile: &str, chat: &str, ok: bool) {
 /// A page of `profile` got 429 at `now`: the round opens nothing for a while.
 fn limited(profile: &str, now: u64) -> u64 {
     let Ok(mut book) = book_slot().lock() else { return 0 };
+    let limits = book.limits.entry(profile.to_owned()).or_default();
+    limits.retain(|at| now.saturating_sub(*at) < SLOW_MS);
+    limits.push(now);
     let entry = book.limited.entry(profile.to_owned()).or_insert((0, 0));
     entry.0 += 1;
     let silent = limited_ms(entry.0);
@@ -304,6 +310,37 @@ mod tests {
         let hours: Vec<usize> = (0..8).map(|hour| opened(hour * 3_600, (hour + 1) * 3_600)).collect();
         assert!(hours[0] <= 75, "{hours:?}");
         assert!(hours[7] <= 25, "{hours:?}");
+    }
+
+    #[test]
+    fn table_the_round_keeps_its_distance_and_a_refused_page_doubles_it() {
+        let (hour, now) = (3_600_000, 100_000_000);
+        for (name, last_read, refused, silent_until, expected) in [
+            ("nothing read yet", None, vec![], None, 0),
+            ("a read just now", Some(now), vec![], None, 60_000),
+            ("a minute ago", Some(now - 60_000), vec![], None, 0),
+            ("one 429 an hour ago", Some(now), vec![now - hour], None, 120_000),
+            ("three", Some(now), vec![now - 2 * hour, now - hour, now - hour / 2], None, 480_000),
+            ("five", Some(now), vec![now - hour; 5], None, 480_000),
+            ("a 429 of last night", Some(now), vec![now - 7 * hour], None, 60_000),
+            ("still silent", Some(now), vec![now - 1_000], Some(now + 599_000), 599_000),
+        ] {
+            assert_eq!(round_wait_ms(last_read, &refused, silent_until, now), expected, "{name}");
+        }
+    }
+
+    /// Live 26.12.2026 08:37:30-08:39:05 MSK: the silence after a 429 had just ended, herder had been restarted at 08:26, and
+    /// six old chats were opened within 83 s. The site answered the seventh page with 429 again.
+    #[test]
+    fn after_a_restart_and_after_a_silence_the_round_opens_old_chats_one_by_one() {
+        let (p, start) = ("p-restart", 70_000_000);
+        let opened = |from: u64, to: u64| (from..to).step_by(5).flat_map(|second| (0..50).map(move |chat| (second, chat)))
+            .filter(|(second, chat)| book_for(Asker::Background, p, &format!("old-{chat}"), start + second * 1_000).is_ok()).count();
+        assert_eq!(opened(0, 90), 2, "after the restart");
+        limited(p, start + 90_000);
+        assert_eq!(opened(90, 690), 0, "silent");
+        assert_eq!(opened(690, 780), 1, "after the silence");
+        assert!(opened(780, 4_380) <= 30, "an hour after one 429");
     }
 
     #[test]
@@ -380,13 +417,17 @@ mod tests {
         let (p, start) = ("p-turns", 10_000_000);
         assert_eq!(book_for(Background, p, "b0", start), Ok(()));
         assert_eq!(book_for(Requested, p, "mine", start + 5_000), Err(10_000));
-        // The round asks first when the slot opens, for a chat that is due: it is held back once.
-        assert_eq!(book_for(Background, p, "b1", start + 15_000), Err(15_000));
+        // The round asks first when the slot opens: it keeps its own distance.
+        assert_eq!(book_for(Background, p, "b1", start + 15_000), Err(45_000));
         assert_eq!(book_for(Requested, p, "mine", start + 16_000), Ok(()));
-        // And the round is not starved by another request.
-        assert_eq!(book_for(Requested, p, "mine-2", start + 31_000), Err(14_000));
-        assert_eq!(book_for(Background, p, "b1", start + 31_500), Ok(()));
-        assert_eq!(book_for(Requested, p, "mine-2", start + 46_500), Ok(()));
+        // And the round is not starved by requests that take every slot: once it is due, the next slot is its own.
+        for (chat, at) in [("mine-2", 31_000), ("mine-3", 46_000), ("mine-4", 61_000)] {
+            assert_eq!(book_for(Requested, p, chat, start + at), Ok(()), "{chat}");
+        }
+        assert_eq!(book_for(Background, p, "b1", start + 62_000), Err(14_000));
+        assert_eq!(book_for(Requested, p, "mine-5", start + 76_000), Err(15_000));
+        assert_eq!(book_for(Background, p, "b1", start + 76_500), Ok(()));
+        assert_eq!(book_for(Requested, p, "mine-5", start + 91_500), Ok(()));
     }
 
     #[test]
