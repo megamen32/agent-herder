@@ -199,7 +199,7 @@ fn an_errored_row_ends_the_ask_before_the_later_good_answer() {
     };
     let observation = opencode_observation(Ok(page), Some("prompt"), None, false);
     assert!(observation.terminal_turn);
-    let error = observation.outcome.unwrap().unwrap_err();
+    let error = observation.outcome.unwrap_err();
     assert!(error.contains("503"), "{error}");
     assert!(!error.contains("PONG"), "{error}");
 }
