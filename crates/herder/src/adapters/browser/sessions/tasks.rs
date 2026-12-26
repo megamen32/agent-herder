@@ -60,6 +60,8 @@ type DisplayKey = (std::path::PathBuf, String, String, String, String, String);
 struct DisplayCache {
     observed: HashMap<DisplayKey, (u64, BrowserActivity)>,
     sending: HashMap<DisplayKey, usize>,
+    looking: HashMap<DisplayKey, u128>,
+    generation: u128,
 }
 static DISPLAY: std::sync::LazyLock<Mutex<DisplayCache>> = std::sync::LazyLock::new(Default::default);
 
@@ -68,28 +70,53 @@ fn display_key(config: &Config, dot: &str) -> DisplayKey {
         config.identity.browser_context_id.clone(), dot.to_owned())
 }
 
-fn observe_display(config: &Config, dot: &str, activity: BrowserActivity) {
-    let now = now_ms();
-    let key = display_key(config, dot);
-    let mut cache = DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
-    cache.observed.retain(|_, (at, _)| now.checked_sub(*at).is_some_and(|age| age < LOOK_AGAIN_MS));
-    cache.observed.remove(&key);
-    if activity == BrowserActivity::Unknown || cache.sending.contains_key(&key) { return; }
-    if cache.observed.len() >= 1024 && let Some(oldest) = cache.observed.iter().min_by_key(|(_, (at, _))| *at).map(|(key, _)| key.clone()) {
-        cache.observed.remove(&oldest);
+/// One authorized look owns a unique generation only while it is in flight.
+struct DisplayLook { key: DisplayKey, generation: u128 }
+impl DisplayLook {
+    fn begin(config: &Config, dot: &str) -> Self {
+        let key = display_key(config, dot);
+        let mut cache = DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
+        cache.observed.remove(&key);
+        cache.generation = cache.generation.checked_add(1).expect("display look generation exhausted");
+        let generation = cache.generation;
+        cache.looking.insert(key.clone(), generation);
+        Self { key, generation }
     }
-    cache.observed.insert(key, (now, activity));
+
+    fn finish(&self, activity: BrowserActivity) {
+        let now = now_ms();
+        let mut cache = DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.looking.get(&self.key) != Some(&self.generation) { return; }
+        cache.looking.remove(&self.key);
+        cache.observed.retain(|_, (at, _)| now.checked_sub(*at).is_some_and(|age| age < LOOK_AGAIN_MS));
+        if activity == BrowserActivity::Unknown || cache.sending.contains_key(&self.key) { return; }
+        if cache.observed.len() >= 1024 && let Some(oldest) = cache.observed.iter().min_by_key(|(_, (at, _))| *at).map(|(key, _)| key.clone()) {
+            cache.observed.remove(&oldest);
+        }
+        cache.observed.insert(self.key.clone(), (now, activity));
+    }
+}
+impl Drop for DisplayLook {
+    fn drop(&mut self) {
+        let mut cache = DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.looking.get(&self.key) == Some(&self.generation) {
+            cache.looking.remove(&self.key);
+        }
+    }
 }
 
 pub(super) fn decorate(config: &Config, dot: &str, row: &mut Value) {
     if config.provider != Provider::ChatGpt || !dots::is_session(dot) { return; }
     let key = display_key(config, dot);
     let cache = DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
-    let activity = cache.observed.get(&key).filter(|(at, _)| now_ms().checked_sub(*at).is_some_and(|age| age < LOOK_AGAIN_MS))
-        .filter(|_| !cache.sending.contains_key(&key)).map_or(BrowserActivity::Unknown, |(_, activity)| *activity);
-    row["meta"]["dotDisplayActivity"] = json!(match activity {
+    let observation = cache.observed.get(&key).filter(|(at, _)| now_ms().checked_sub(*at).is_some_and(|age| age < LOOK_AGAIN_MS))
+        .filter(|_| !cache.sending.contains_key(&key));
+    row["meta"]["dotDisplayActivity"] = json!(match observation.map_or(BrowserActivity::Unknown, |(_, activity)| *activity) {
         BrowserActivity::Busy => "running", BrowserActivity::Idle => "idle", BrowserActivity::Unknown => "unknown",
     });
+    if let Some((at, _)) = observation {
+        row["meta"]["dotDisplayObservedAtMs"] = json!(at);
+    }
 }
 
 /// Do not let a stale task list mark a room idle during or after a send.
@@ -102,6 +129,7 @@ impl Drop for DisplaySend {
             if *count == 0 { cache.sending.remove(&self.0); }
         }
         cache.observed.remove(&self.0);
+        cache.looking.remove(&self.0);
     }
 }
 pub(super) fn display_send(config: &Config, dot: &str) -> Option<DisplaySend> {
@@ -109,6 +137,7 @@ pub(super) fn display_send(config: &Config, dot: &str) -> Option<DisplaySend> {
     let key = display_key(config, dot);
     let mut cache = DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
     cache.observed.remove(&key);
+    cache.looking.remove(&key);
     *cache.sending.entry(key.clone()).or_default() += 1;
     Some(DisplaySend(key))
 }
@@ -130,8 +159,8 @@ pub(super) fn look_behind(config: &Config, chats: &Chats) {
     tokio::spawn(async move {
         for dot in dots {
             // A failed/interrupted look cannot leave a previous idle observation.
-            observe_display(&config, &dot, BrowserActivity::Unknown);
-            let found = look(&config, &dot).await;
+            let observation = DisplayLook::begin(&config, &dot);
+            let found = look(&config, &dot, &observation).await;
             crate::adapters::chatgpt::diag_emit(&format!("chatgpt dot tasks looked at: {}", found.map_or_else(|why| format!("no ({why})"), |count| count.to_string())));
             schedule(&dot, next_look(found, now_ms()));
         }
@@ -140,7 +169,7 @@ pub(super) fn look_behind(config: &Config, chats: &Chats) {
 
 const BUSY: &str = "tab_busy";
 
-async fn look(config: &Config, dot: &str) -> Result<usize, &'static str> {
+async fn look(config: &Config, dot: &str, observation: &DisplayLook) -> Result<usize, &'static str> {
     let answer = match completed::mounted_page(config, dot).await.map_err(|_| BUSY)? {
         Some(mut page) => {
             let answer = tasks_on(&mut page, dot).await;
@@ -154,7 +183,7 @@ async fn look(config: &Config, dot: &str) -> Result<usize, &'static str> {
     };
     match answer {
         Ok(answer) => {
-            observe_display(config, dot, dot_tasks::display_activity(&answer));
+            observation.finish(dot_tasks::display_activity(&answer));
             Ok(seen_chats::take_in_tasks(config, dot, &answer))
         },
         // Another read had the turn.
