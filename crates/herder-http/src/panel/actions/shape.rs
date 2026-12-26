@@ -195,24 +195,10 @@ pub(super) fn parse_respond(body: &Value) -> Result<Respond, String> {
         Some("deny") => "deny",
         _ => return Err("response must be allow or deny".to_owned()),
     };
-    if body["remember"].as_bool().unwrap_or(false) {
+    if body.get("remember").is_some_and(|v|v!=false) {
         return Err("remember is not supported for a native permission answer".to_owned());
     }
     Ok(Respond { host_id, decision })
-}
-
-/// The request key is derived from the request and decision, so a repeat of
-/// the same answer is deduplicated by the owner rather than applied twice.
-pub(super) fn respond_args(request_id: &str, decision: &str) -> Value {
-    json!({
-        "permission_ref": request_id,
-        "decision": decision,
-        "request_key": format!("permission:{request_id}:{decision}"),
-    })
-}
-
-pub(super) fn respond_answer(decision: &str) -> Value {
-    json!({"ok": true, "state": "accepted", "response": decision})
 }
 
 /// The answer for a write that failed. A request nothing handled, or a

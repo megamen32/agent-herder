@@ -45,8 +45,9 @@ pub(super) fn routes() -> Router<Panel> {
         )
         .route(
             "/api/sessions/{harness}/{id}/permissions/{request_id}",
-            post(permission_respond),
+            get(permission_actionability).post(permission_respond),
         )
+        .route("/api/sessions/{harness}/{id}/permissions-actionable", get(permission_discovery))
         .route("/api/sessions/label", get(label_get).post(label_set))
         .route(
             "/api/sessions/{harness}/{id}/message-queue/{input_id}",
@@ -176,20 +177,69 @@ async fn permissions_mode_set(
     Ok(shaped((StatusCode::SERVICE_UNAVAILABLE, mode_change_not_attempted())))
 }
 
+async fn permission_discovery(
+    State(panel): State<Panel>,
+    Path((harness,id)): Path<(String,String)>,
+    Query(query): Query<HostQuery>,
+) -> Result<Answer, Error> {
+    let host=required("hostId",query.host_id.as_deref()).map_err(|e|bad(&e))?;
+    permission_reply(panel,harness,id,String::new(),host,None,None).await
+}
+
+async fn permission_actionability(
+    State(panel): State<Panel>,
+    Path((harness,id,request_id)): Path<(String,String,String)>,
+    Query(query): Query<HostQuery>,
+) -> Result<Answer, Error> {
+    let host=required("hostId",query.host_id.as_deref()).map_err(|e|bad(&e))?;
+    permission_reply(panel,harness,id,request_id,host,None,None).await
+}
+
 async fn permission_respond(
     State(panel): State<Panel>,
-    Path((harness, id, request_id)): Path<(String, String, String)>,
+    Path((harness,id,request_id)): Path<(String,String,String)>,
     Json(body): Json<Value>,
 ) -> Result<Answer, Error> {
-    let respond = parse_respond(&body).map_err(|e| bad(&e))?;
-    let (panel, _target) = panel
-        .target(&harness, Some(&respond.host_id), &id)
-        .await?;
-    let args = respond_args(&request_id, respond.decision);
-    match panel.call("permission_respond", args).await {
-        Ok(_) => Ok(ok(respond_answer(respond.decision))),
-        Err(e) => Ok(failed(e)),
+    let respond=parse_respond(&body).map_err(|e|bad(&e))?;
+    let detail_hash=body["detailHash"].as_str().filter(|h|herder::application::scoped_stop::permission_reply::valid_detail_hash(h)).map(str::to_owned);
+    permission_reply(panel,harness,id,request_id,respond.host_id,Some(respond.decision.into()),detail_hash).await
+}
+
+async fn permission_reply(panel:Panel,harness:String,id:String,request_id:String,host:String,decision:Option<String>,detail_hash:Option<String>) -> Result<Answer,Error> {
+    let discovery=request_id.is_empty()&&decision.is_none();
+    if !discovery&&!herder::application::scoped_stop::permission_reply::valid_id(&request_id) { return Err(bad("invalid permission request id")); }
+    let (panel,mapping)=panel.target(&harness,Some(&host),&id).await?;
+    let target=json!({"hostId":host,"harness":harness,"sessionId":id});
+    let unknown=||json!({"target":target,"permissionId":request_id,"state":"unknown","ok":false});
+    let (Some(session_ref),Some(instance_ref))=(mapping["session_ref"].as_str(),mapping["owner"]["instance_ref"].as_str()) else{return Ok(ok(unknown()))};
+    let result=panel.server.now().panel_permission_reply(session_ref.into(),instance_ref.into(),host,harness,id,request_id.clone(),decision.clone(),detail_hash.clone()).await;
+    let value=result.filter(|r|r.is_error!=Some(true)).and_then(|r|r.structured_content).filter(|v|v["target"]==target && if discovery {
+        if v["state"]=="actionable" {
+            v["permissionId"].as_str().is_some_and(herder::application::scoped_stop::permission_reply::valid_id)
+        } else {v["permissionId"]==""}
+    } else {v["permissionId"]==request_id});
+    let Some(value)=value else{return Ok(ok(unknown()))};
+    let state=value["state"].as_str().unwrap_or("unknown");
+    let mut projected=json!({"target":target,"permissionId":value["permissionId"],"state":state,"ok":false});
+    match state {
+        "actionable" if decision.is_none() => {
+            use herder::adapters::ahap_contract::PermissionReplyDetail;
+            let Some(detail)=serde_json::from_value::<PermissionReplyDetail>(value["detail"].clone()).ok().filter(|d|d.valid()) else{return Ok(ok(unknown()))};
+            let Some(hash)=value["detailHash"].as_str().filter(|h|herder::application::scoped_stop::permission_reply::valid_detail_hash(h)) else{return Ok(ok(unknown()))};
+            projected["detail"]=json!(detail);projected["detailHash"]=json!(hash);
+        }
+        "detail_changed" | "request_gone" if decision.as_ref().is_some_and(|d|value["response"]==*d)
+            && detail_hash.as_ref().is_some_and(|h|value["detailHash"]==*h) => {
+            projected["response"]=value["response"].clone();
+            projected["detailHash"]=value["detailHash"].clone();
+            if state=="request_gone" {projected["ok"]=json!(true);}
+            else if value["nonRetryable"]==false {projected["nonRetryable"]=json!(false);}
+            else {return Ok(ok(unknown()));}
+        }
+        "unknown" | "not_attempted" | "stale" | "unsupported" | "unavailable" => {}
+        _=>return Ok(ok(unknown())),
     }
+    Ok(ok(projected))
 }
 
 async fn label_get(
