@@ -204,13 +204,24 @@ fn squash(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Pure: `said` is what the room shows of `sent`. The room draws a message as markdown, so its marks, list numbers and the
-/// address behind a named link are missing: every letter it shows stands in `sent` in the same order, and at least half are there.
-fn drawn_from(said: &str, sent: &str) -> bool {
-    let letters = |text: &str| text.chars().filter(|c| c.is_alphanumeric()).collect::<Vec<_>>();
-    let (said, sent) = (letters(said), letters(sent));
-    let mut rest = sent.iter();
-    !said.is_empty() && said.len() * 2 >= sent.len() && said.iter().all(|c| rest.any(|other| other == c))
+/// Pure: what is left to see of `text` once a room has drawn it as markdown: no marks, no list numbers, no language of a
+/// code block, no address behind a named link, no white space. Every word and every other sign stays.
+fn seen(text: &str) -> String {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with("```"))
+        .map(|line| match line.split_once(". ") {
+            Some((number, item)) if !number.is_empty() && number.chars().all(|c| c.is_ascii_digit()) => item,
+            _ => line,
+        })
+        .map(|line| {
+            let mut parts = line.split("](");
+            let first = parts.next().unwrap_or_default().to_owned();
+            parts.fold(first, |shown, part| shown + part.split_once(')').map_or(part, |(_, after)| after))
+        })
+        .flat_map(|line| line.chars().collect::<Vec<_>>())
+        .filter(|c| !c.is_whitespace() && !"*_`#>-+~|[]()\\•".contains(*c))
+        .collect()
 }
 
 /// The id of the message a send put into the room: the first own row of `rows` (`[{id, own, text}]`,
@@ -230,7 +241,7 @@ pub fn receipt(before: &Value, rows: &Value, text: &str) -> Option<String> {
         .collect();
     new.iter()
         .find(|(_, said)| squash(said) == wanted)
-        .or_else(|| new.iter().find(|(_, said)| drawn_from(said, text)))
+        .or_else(|| new.iter().find(|(_, said)| !seen(said).is_empty() && seen(said) == seen(text)))
         .map(|(id, _)| (*id).to_owned())
 }
 
@@ -430,11 +441,12 @@ mod tests {
             assert_eq!(receipt(&before, &rows, text).as_deref(), expected, "{before} {text}");
         }
         // The room draws markdown (live 26.12, pro100): the marks are not in the row; another message is still not ours.
-        let sent = "**PR 12** is `red`:\n1. see [the log](https://a.example/x)\n- fix *.rs";
-        let drawn = json!([{"id": "a", "own": true, "text": "PR 12 is green"}, {"id": "b", "own": true, "text": "PR 12 is red:\nsee the log\nfix *.rs"}]);
+        let sent = "**PR 12** is `red`, not `x != 1`:\n1. see [the log](https://a.example/x)\n- fix *.rs\n```sh\nls\n```";
+        let drawn = json!([{"id": "a", "own": true, "text": "PR 12 is red, `x = 1`: see the log fix *.rs ls"}, {"id": "b", "own": true, "text": "PR 12 is red, not x != 1:\nsee the log\nfix *.rs\nls"}]);
         assert_eq!(receipt(&json!([]), &drawn, sent).as_deref(), Some("b"));
         assert_eq!(receipt(&json!(["b"]), &drawn, sent), None);
-        assert_eq!(receipt(&json!([]), &json!([{"id": "c", "own": true, "text": "PR"}, {"id": "d", "own": true, "text": "👍"}]), sent), None);
+        assert_eq!(receipt(&json!([]), &json!([{"id": "c", "own": true, "text": "PR"}, {"id": "d", "own": true, "text": "**"}]), sent), None);
+        assert_eq!(receipt(&json!([]), &json!([{"id": "e", "own": true, "text": "do deploy"}]), "do not deploy"), None);
         // A row still under the page's client UUID is not the room's message yet.
         let pending = json!([{"id": "c00f2df6-5cf8-46ff-813b-81c88feb7d70", "own": true, "text": "x"}]);
         assert_eq!(receipt(&json!([]), &pending, "x"), None);
