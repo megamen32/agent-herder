@@ -87,6 +87,26 @@ test('early clearance, ambiguous delivery and mailbox failure never repeat the c
   }
 });
 
+test('busy reads are retried, no work starts on missing evidence, six follow-ups share the session', async () => {
+  const f=setup();
+  const call=globalThis.herder;
+  globalThis.herder=async ()=>{throw Error('busy')};
+  await main(); assert.equal(f.asks.length,0);
+  globalThis.herder=call;
+  for(let i=0;i<10;i++) await main();
+  assert.equal(f.asks.length,7);
+  assert.ok(f.asks.slice(1).every(a=>a.options.session==='session:deputy'));
+  f.time=reset; f.reading=null; await main();
+  assert.equal(f.deliveries.length,1);
+});
+
+test('a second reset can start once the first report has gone back', async () => {
+  const f=setup(); await main(); f.time=reset; await main();
+  f.reading={...limited,resets_at_ms:reset+3600000};
+  globalThis.ask=async (prompt,options)=>{f.asks.push({prompt,options});return 'next report'};
+  await main(); assert.equal(f.asks.length,2); assert.equal(f.rows.length,2);
+});
+
 test('a silent deputy is named after grace, late answers cannot reopen the return', async () => {
   const f=setup();
   let finish, started;
