@@ -1,5 +1,6 @@
 //! Modern owner-bound choice status. Never use legacy choice files as proof.
 use super::*;
+use crate::panel::session_stop_read::{resolved_binding, verified_held};
 
 const MESSAGE: &str = "Автопилот ждёт вашего выбора. Ответьте в этом чате, и он продолжит.";
 
@@ -44,19 +45,24 @@ pub(super) async fn get(
         return Err(bad("hostId, harness and session id are required"));
     }
     let (owner, mapping) = panel.target(&harness, Some(&query.host_id), &id).await?;
-    let session_ref = mapping["session_ref"]
-        .as_str()
-        .filter(|id| !id.is_empty())
+    let (session_ref, instance) = resolved_binding(&query.host_id, &harness, &id, &mapping)
         .ok_or_else(|| error(StatusCode::BAD_GATEWAY, "missing session binding"))?;
-    let instance = mapping["owner"]["instance_ref"]
-        .as_str()
-        .filter(|id| !id.is_empty())
-        .ok_or_else(|| error(StatusCode::BAD_GATEWAY, "missing instance binding"))?;
     let rows = owner
         .call("automation_list", json!({"session_ref": session_ref}))
         .await?;
+    // Phase::Choice can survive a HumanStop. Do not promise continuation
+    // without a fresh exact owner observation that the hold is clear.
+    let mut message = choice_message(&rows, session_ref);
+    if message.is_some() {
+        let context = owner
+            .call("session_context", json!({"session_ref": session_ref}))
+            .await?;
+        if verified_held(&query.host_id, &harness, &id, &mapping, &context) != Some(false) {
+            message = None;
+        }
+    }
     Ok(Json(
         json!({"target":{"hostId":query.host_id,"harness":harness,"sessionId":id,"instanceRef":instance},
-        "message":choice_message(&rows, session_ref)}),
+        "message":message}),
     ))
 }
