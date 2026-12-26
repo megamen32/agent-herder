@@ -1,4 +1,4 @@
-"""Shared recovery cases for disposable extension and bezbrowser browser fixtures."""
+"""ChatGPT recovery cases for the disposable bezbrowser browser fixture."""
 from contextlib import closing
 import json
 from pathlib import Path
@@ -25,7 +25,7 @@ def configure_bezbrowser(home, case, setup):
 
 def recovery_case(fixture, setup, seed, refs, tool, rpc, start, activation, scenario, record):
     from browser_adapter_smoke import check, exact, mcp_content
-    flags = setup.get("bezbrowser_flags")
+    flags = setup["bezbrowser_flags"]
     route, protected = setup["seedIds"]
     stop = tool("session_stop", session_ref=refs[1], request_key="fixture-explicit-stop")
     exact(stop["hold"], "active", "HumanStop before failure")
@@ -37,10 +37,7 @@ def recovery_case(fixture, setup, seed, refs, tool, rpc, start, activation, scen
     if scenario == "lost-receipt":
         fixture.call("withholdReceipt", {"enabled": True})
     if scenario == "lost-ack":
-        if flags:
-            (flags / "lose-click-ack").touch(mode=0o600)
-        else:
-            fixture.call("loseExtensionAck")
+        (flags / "lose-click-ack").touch(mode=0o600)
     if scenario == "stale":
         fixture.call("supersedeOnInput", {"id": route})
 
@@ -56,7 +53,7 @@ def recovery_case(fixture, setup, seed, refs, tool, rpc, start, activation, scen
             ).fetchall()
 
     expected = {"lost-receipt": "unknown", "lost-ack": "unknown", "stale": "rejected"}.get(scenario, "confirmed")
-    deadline = time.monotonic() + (220 if flags and scenario == "lost-receipt" else 70)
+    deadline = time.monotonic() + (220 if scenario == "lost-receipt" else 70)
     while time.monotonic() < deadline:
         observed = rows()
         if len(observed) == 1 and observed[0][1] == expected:
@@ -76,12 +73,11 @@ def recovery_case(fixture, setup, seed, refs, tool, rpc, start, activation, scen
         exact(snapshot["submitClicks"], 0, "newer input allowed a recovery click")
         record.update(failed_turn=failure, recovery_state=state, protected_sends=0)
         return
-    if flags:
-        # A click acknowledgement may be lost before the page's async POST finishes.
-        deadline = time.monotonic() + 10
-        while not snapshot["sends"] and time.monotonic() < deadline:
-            time.sleep(0.1)
-            snapshot = fixture.call("snapshot")
+    # A click acknowledgement may be lost before the page's async POST finishes.
+    deadline = time.monotonic() + 10
+    while not snapshot["sends"] and time.monotonic() < deadline:
+        time.sleep(0.1)
+        snapshot = fixture.call("snapshot")
     [sent] = snapshot["sends"]
     exact(sent["addressed"], route, "same provider chat")
     check(sent["rows"][0]["text"].startswith("Продолжай"), "unexpected recovery text")
@@ -93,7 +89,7 @@ def recovery_case(fixture, setup, seed, refs, tool, rpc, start, activation, scen
 
     active.close()
     restarted = start()
-    if scenario == "lost-ack" and flags:
+    if scenario == "lost-ack":
         check((flags / "lost-click-ack").is_file(), "the accepted click's acknowledgement was not lost")
         record["state_after_lost_ack"] = state
         # No extension-side storage: read the exact accepted native message, but do
@@ -104,22 +100,6 @@ def recovery_case(fixture, setup, seed, refs, tool, rpc, start, activation, scen
         exact([(row["role"], row["text"]) for row in matches], [("user", accepted["text"])],
               "exact native message after lost click acknowledgement and restart")
         record["observed_native_id_after_restart"] = accepted["id"]
-    elif scenario == "lost-ack":
-        record["state_after_lost_ack"] = state
-        deadline = time.monotonic() + 60
-        while time.monotonic() < deadline:
-            reconciled = rows()
-            if len(reconciled) == 1 and reconciled[0][1] == "confirmed":
-                break
-            time.sleep(0.2)
-        else:
-            raise AssertionError(f"lost extension ACK did not reconcile: {rows()}")
-        [row] = reconciled
-        exact((row[0], row[3]), (key, target), "same recovery attempt after reconnect")
-        native = json.loads(row[2])["native_id"]
-        exact(receipt_reference(native), ("message", sent["rows"][0]["id"]), "reconciled extension receipt")
-        state = "confirmed"
-        observed = reconciled
     # Prove one full recovery scan on the replacement owner.
     time.sleep(32)
     check(restarted.process.poll() is None, "owner exited after restart")

@@ -119,8 +119,8 @@ See [dev-release](dev-release.md) for the full rollout procedure.
 | Autopilot stopped | Inspect terminal turn evidence, HumanStop and pending requests. |
 | Callback missing | Read child terminal result, then inspect parent routing and durable delivery status. |
 
-For isolated extension recovery acceptance, use the documented
-`python3 tests/native/browser_adapter_smoke.py --bin-dir /path/to/bin --extension --recovery success`
+For isolated ChatGPT bezbrowser recovery acceptance, use the documented
+`python3 tests/native/browser_adapter_smoke.py --bin-dir /path/to/bin --bezbrowser --recovery success`
 stand. Also verify tab capacity, receipt reconciliation, stop behavior and
 parent delivery in an isolated profile before claiming live acceptance.
 Never use a production owner's personal chats as disposable fixtures.

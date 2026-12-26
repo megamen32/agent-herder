@@ -1,6 +1,6 @@
 import React from "react";
 import "./app-crash.css";
-import { relativeTimeRu } from "./session-list.js";
+import { relativeTimeRu, sessionKey as keyOf } from "./session-list.js";
 import { harnessLabel } from "./session-list-quick-filters.js";
 import { readPanelLayout, writePanelLayout } from "./ui-layout.js";
 import "./unfinished-work.css";
@@ -547,7 +547,24 @@ export function SharedTasks(): React.ReactElement {
  * reloads or session changes supersede it. An event during the read asks for one more read; a timer poll does not. */
 export class DetailsReadGate {
   private revision = 0;
-  private pending?: { key: string; revision: number; again: boolean };
+  private pending?: { key: string; revision: number; again: boolean; adoptPrefix?:(scope:string)=>void };
+  private knownScope = false;
+  private adoptedScope?: { key:string; selection:number };
+  adoptInitialScope(scope:string,key:string|undefined,selection:number,exactLocal:boolean):boolean {
+    const first=Boolean(scope)&&!this.knownScope;
+    this.knownScope ||= Boolean(scope);
+    if(!first||!key||!exactLocal)return false;
+    this.adoptedScope={key,selection};
+    if(this.pending?.key===key)this.pending.adoptPrefix?.(scope);
+    return true;
+  }
+  onInitialScope(revision:number,read:(scope:string)=>void):void {
+    if(this.pending?.revision===revision)this.pending.adoptPrefix=read;
+  }
+  consumeScopeAdoption(key:string|undefined,selection:number):boolean {
+    const adopted=this.adoptedScope;this.adoptedScope=undefined;
+    return Boolean(adopted&&adopted.key===key&&adopted.selection===selection);
+  }
   begin(key: string, explicit: boolean, poll = false): number | undefined {
     if (!explicit && this.pending?.key === key) { this.pending.again ||= !poll; return undefined; }
     const revision = ++this.revision;
@@ -562,12 +579,16 @@ export class DetailsReadGate {
     this.pending = undefined;
     return again;
   }
-  invalidate(): void { ++this.revision; this.pending = undefined; }
+  invalidate(): void { ++this.revision; this.pending = undefined; this.adoptedScope=undefined; }
 }
 
 
 export type SessionDetails = { session: HerderSession; attachmentDelivery?: unknown; lineage?: { kind?: string; parentId?: string; role?: string; task?: string }; children?: HerderSession[]; messages: SessionMessageView[]; history?: { source: string; complete: boolean } };
 
+/** The initial machine directory may adopt only a live exact local response, never an unknown or cached identity. */
+export function canAdoptLocalDetailScope(details:SessionDetails|null,key:string|undefined,hostId:string,priorHostId:string,pin:{key:string;hostId?:string}|undefined,trusted:boolean):boolean {
+  return Boolean(trusted&&key&&hostId&&(!priorHostId||priorHostId===hostId)&&details?.session&&!details.session.remote&&keyOf(details.session)===key&&details.session.hostId===hostId&&pin?.key===key&&pin.hostId===hostId);
+}
 export function sameLocalDetail(previous: SessionDetails | null | undefined, hostId: string | undefined, harness: string, id: string): previous is SessionDetails {
   return Boolean(hostId && previous?.session?.hostId === hostId && previous.session.harness === harness && previous.session.id === id && Array.isArray(previous.messages));
 }
@@ -585,6 +606,13 @@ export async function readCachedLocalDetails(cache: SessionViewCache, scope: str
   const row = await cache.get<SessionDetails>(scope, {hostId,harness,nativeSessionId:id});
   if (!row || !sameLocalDetail(row.value,hostId,harness,id)) return undefined;
   try { return {...row.value, messages: normalizeSessionMessages(row.value.messages)}; } catch { return undefined; }
+}
+
+/** Scope adoption restores only the previously verified local cached prefix; it does not write the pre-scope response. */
+export function readAdoptedLocalPrefix(cache:SessionViewCache,scope:string,latest:SessionDetails,isCurrent:()=>boolean,mergeVisible:(prefix:SessionDetails)=>void):void {
+  const {hostId,harness,id}=latest.session;
+  if(!hostId)return;
+  void readCachedLocalDetails(cache,scope,hostId,hostId,harness,id).then(prefix=>{if(prefix&&isCurrent())mergeVisible(prefix);});
 }
 
 /** The optional cache never delays the authoritative server read. */

@@ -26,16 +26,16 @@ description: Ремонт Rust-автовозобновления Agent Herder, 
    ```
 
    Первый запуск Codex покрывает same-route 429, второй — fallback и restart. `launch.py` создаёт loopback-only network namespace и отдельные bubblewrap sandbox для fake HTTP model и клиента. Сам OpenCode stand внутри клиентского sandbox создаёт project, профиль owner, HTTP fixture и записи сценариев. Не запускай stand напрямую, если нужна CI-эквивалентная изоляция. Оба пути сверяют native IDs/receipts и защищённые чаты. Fake provider не расходует внешнюю квоту.
-3. Для Herder extension используй существующий fixture с disposable Chrome:
+3. Для ChatGPT через bezbrowser используй существующий fixture с disposable Chrome:
 
    ```sh
-   python3 -uB tests/native/browser_adapter_smoke.py --bin-dir "$bin_dir" --extension \
+   python3 -uB tests/native/browser_adapter_smoke.py --bin-dir "$bin_dir" --bezbrowser \
      --harness chatgpt --surface mcp --content text --iterations 1 --output "$output_dir/delivery"
-   python3 -uB tests/native/browser_adapter_smoke.py --bin-dir "$bin_dir" --extension \
+   python3 -uB tests/native/browser_adapter_smoke.py --bin-dir "$bin_dir" --bezbrowser \
      --recovery success --output "$output_dir/recovery"
    ```
 
-   В CI сценарии `failed-retry`, `lost-receipt`, `lost-ack` и `stale` проверяют число отправок при повторном сбое, потере ответа и новом вводе. Сценарий `zai-refusal` передаёт неподтверждённую пару ID и ожидает ноль кликов. Обычную отправку оба сайта проходят через расширение в изолированном Chrome. Для рабочего профиля укажи отдельную квитанцию установленного процесса.
+   В CI сценарии `failed-retry`, `lost-receipt`, `lost-ack` и `stale` проверяют число отправок при повторном сбое, потере ответа и новом вводе. Сценарий `zai-refusal` передаёт неподтверждённую пару ID и ожидает ноль кликов. ChatGPT использует bezbrowser, Z.ai — расширение; оба стенда запускают изолированный Chrome. Для рабочего профиля укажи отдельную квитанцию установленного процесса.
 4. На выпуск возьми один проверенный SHA. Подготовленный план передай команде `herder-recovery-rollout --plan <plan>`. Убедись, что план выбирает центрального владельца и этот SHA, держит аренду и сохраняет прежний селектор для отката. При уже начатой операции работай с её квитанциями. При потерянном ACK сопоставь именно эту операцию с запущенным процессом. При отсутствии исторического доказательства назови недостающее поле и продолжи независимую часть работы.
 5. В отчёте укажи, где воспроизводится результат. Для выпуска нужны установленный SHA и чтение через штатного потребителя. Для боевого 429 дождись естественного события и сверь исходный ход, один новый ход, прежний чат и маршрут. Ручная отправка «Продолжай» меняет чат и лишает наблюдение доказательной силы.
 

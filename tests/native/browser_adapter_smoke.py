@@ -938,13 +938,13 @@ def main():
     elif args.recovery:
         if args.lost_receipt or args.harness == "zai" or args.surface == "ahap" or args.content == "attachments":
             parser.error("--recovery uses the ChatGPT owner MCP text surface")
+        if not args.bezbrowser or args.extension:
+            parser.error("ChatGPT recovery uses --bezbrowser only")
         args.harness, args.surface, args.content = "chatgpt", "mcp", "text"
     if args.extension and args.surface != "mcp" and args.recovery != "zai-refusal":
         parser.error("--extension uses the owner MCP surface")
     if args.bezbrowser and (args.extension or args.harness != "chatgpt" or args.surface != "mcp"):
         parser.error("--bezbrowser requires ChatGPT owner MCP without extension")
-    if args.recovery == "lost-ack" and not (args.extension or args.bezbrowser):
-        parser.error("--recovery lost-ack requires a browser bridge")
     names = ["herder-browser", "herder_native_stdio", "ahap-owner-bootstrap"]
     bins = {name: (args.bin_dir / name).resolve(strict=True) for name in names}
     output = args.output.resolve() if args.output else Path(tempfile.mkdtemp(prefix="herder-browser-evidence-"))

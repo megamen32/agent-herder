@@ -54,12 +54,12 @@ Set these fields in the protected provider owner profile's `owner.ahap_env`:
 | `AHAP_BROWSER_EXTENSION_LISTEN` | A separate loopback socket address for each provider |
 | `AHAP_BROWSER_EXTENSION_TOKEN_FILE` | Absolute path to a private 0600 file containing the same Base64URL token configured in the extension, 32–128 characters |
 
-To run the local extension recovery success smoke, supply the directory holding
+To run the local ChatGPT bezbrowser recovery success smoke, supply the directory holding
 the required binaries (`herder-browser`, `herder_native_stdio` and
 `ahap-owner-bootstrap`):
 
 ```sh
-python3 tests/native/browser_adapter_smoke.py --bin-dir /path/to/bin --extension --recovery success
+python3 tests/native/browser_adapter_smoke.py --bin-dir /path/to/bin --bezbrowser --recovery success
 ```
 
 This local setup and smoke do not establish production deployment or replace the

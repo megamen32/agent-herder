@@ -574,21 +574,6 @@ try {
         chatIds: [...chats.keys()], submitClicks: await page.evaluate(() => Number(localStorage.getItem("fixtureSubmitClicks"))),
         extensionCalls: worker ? await worker.evaluate(() => globalThis.fixtureCalls) : null,
         documents, unexpected, extension: useExtension, bezbrowser: useBezbrowser, superseded, pinnedRoute: new URL(page.url()).pathname }; break;
-      case "loseExtensionAck":
-        await worker.evaluate(() => {
-          const send = WebSocket.prototype.send;
-          WebSocket.prototype.send = function (data) {
-            const reply = JSON.parse(data);
-            if (reply?.ok && reply.result?.status === "sent" && reply.result?.messageId) {
-              WebSocket.prototype.send = send;
-              this.close();
-              return;
-            }
-            return send.call(this, data);
-          };
-        });
-        result = true;
-        break;
       case "switchAccount":
         account = accountName + "-other";
         if (useBezbrowser) for (const tab of context.pages()) await tab.evaluate(id=>document.documentElement.dataset.themeAccountId=id, account);
