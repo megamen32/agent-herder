@@ -2,7 +2,7 @@
 
 ## Что система делает сейчас
 
-В checkout есть собственное расширение Chrome и прямой WebSocket-канал до Rust. В изолированном CI этот транспорт используется для ChatGPT/Z.ai send и сценариев ChatGPT recovery; fake fixture также считает submit, user ID и readback. Это подтверждает кодовый extension path, но не установку или авторизацию в обычном профиле server100. [Сборка](../../integrations/chrome/agent-herder/build.mjs) · [Подключение](../../integrations/chrome/agent-herder/background.js) · [Rust listener](../../crates/herder/src/adapters/browser/extension.rs) · [Workflow](../../.github/workflows/fleet-session.yml)
+В checkout есть собственное расширение Chrome и прямой WebSocket-канал до Rust. В изолированном CI этот транспорт используется только для Z.ai; ChatGPT send и recovery проверяются на BezBrowser. Отдельный UserIO task-worker остаётся вне этого транспорта. Это не подтверждает установку или авторизацию в обычном профиле. [Сборка](../../integrations/chrome/agent-herder/build.mjs) · [Подключение](../../integrations/chrome/agent-herder/background.js) · [Rust listener](../../crates/herder/src/adapters/browser/extension.rs) · [Workflow](../../.github/workflows/fleet-session.yml)
 
 ## Проблема
 
@@ -10,7 +10,7 @@
 
 ## Идеальная система
 
-Расширение напрямую общается с BezHarness и выполняет команды сайта в авторизованном профиле Chrome. Установка видна в `chrome://extensions`. Текущий Rust listener принимает loopback WebSocket `/browser-extension`; удалённый WSS использует reverse proxy с сохранением upgrade и пути. bezbrowser — отдельная совместимая браузерная система, не транспорт этого Rust расширения. UserIO относится к профилям совместимости.
+Расширение Z.ai напрямую общается с BezHarness и выполняет команды сайта в авторизованном профиле Chrome. Установка видна в `chrome://extensions`. Текущий Rust listener принимает loopback WebSocket `/browser-extension`; удалённый WSS использует reverse proxy с сохранением upgrade и пути. BezBrowser — нативный транспорт ChatGPT, а не транспорт Z.ai-расширения. UserIO относится к профилям совместимости.
 
 ## Идеальный конечный результат
 
@@ -22,7 +22,7 @@
 
 ## Ресурсы
 
-Имеются профиль Chrome, site authorization, собственный extension, приватный token file, loopback listener и защищённая authority. Команды локальной сборки и поля описаны в [browser-chat-adapters](../browser-chat-adapters.md#local-extension-package-and-owner-profile).
+Имеются профиль Chrome, site authorization, собственный extension, приватный token file, loopback listener и защищённая authority. Команды локальной сборки и поля описаны в [browser-chat-adapters](../browser-chat-adapters.md#local-extension-package-and-owner-profile-zai-only).
 
 ## Спецификация
 
@@ -32,6 +32,6 @@
 
 ## План и приёмка
 
-1. Собрать версионированный каталог через [build.mjs](../../integrations/chrome/agent-herder/build.mjs). В обычном профиле Chrome на 100 открыть `chrome://extensions`, загрузить именно этот каталог и сверить имя и версию расширения. Настроить provider, endpoint и token для него по текущей [инструкции владельца](../browser-chat-adapters.md#local-extension-package-and-owner-profile). Использовать `AHAP_BROWSER_TRANSPORT=herder-extension`. Логин на другой машине не нужен, когда на 100 уже есть нужный авторизованный профиль. Одобрение CDP не входит в установку.
-2. Быстрая проверка первой отправки — [browser_adapter_smoke.py](../../tests/native/browser_adapter_smoke.py) с `--bin-dir <каталог> --extension --harness chatgpt --surface mcp --content text --iterations 1`. Для recovery использовать тот же fixture с `--bezbrowser --recovery success`, затем адресный negative case, соответствующий меняемому поведению.
+1. Собрать версионированный каталог через [build.mjs](../../integrations/chrome/agent-herder/build.mjs). В обычном профиле Chrome на 100 открыть `chrome://extensions`, загрузить именно этот каталог и сверить имя и версию расширения. Настроить provider, endpoint и token для него по текущей [инструкции владельца](../browser-chat-adapters.md#local-extension-package-and-owner-profile-zai-only). Использовать `AHAP_BROWSER_TRANSPORT=herder-extension` только для Z.ai; ChatGPT использует BezBrowser. Логин на другой машине не нужен, когда на 100 уже есть нужный авторизованный профиль. Одобрение CDP не входит в установку.
+2. Быстрая проверка первой отправки — [browser_adapter_smoke.py](../../tests/native/browser_adapter_smoke.py) с `--bin-dir <каталог> --extension --harness zai --surface mcp --content text --iterations 1`. Для recovery использовать тот же fixture с `--bezbrowser --recovery success`, затем адресный negative case, соответствующий меняемому поведению.
 3. Минимальная квитанция установки содержит версию пакета и owner, account scope, результат чтения точного чата и квитанцию одной отправки в выделенный тестовый чат. Проверить переподключение после рестарта, используя тот же профиль.

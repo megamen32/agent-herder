@@ -52,7 +52,7 @@ impl From<DeepSeekReadError> for RpcError {
 impl Page {
     pub(super) async fn anchor(config: &Config) -> Result<Self, RpcError> {
         match &config.extension {
-            Some(link) => Ok(Self::from_extension(
+            Some(link) => Ok(Self::from_connection(
                 config,
                 PageConnection::anchor(link.clone(), config.identity.clone()),
                 false,
@@ -63,11 +63,11 @@ impl Page {
         }
     }
 
-    pub(super) fn from_extension(config: &Config, transport: PageConnection, created: bool) -> Self {
+    pub(super) fn from_connection(config: &Config, transport: PageConnection, created: bool) -> Self {
         let scope = &config.scope;
         match config.provider {
             Provider::ChatGpt => {
-                Self::ChatGpt(ChatGptReader::from_extension(transport, scope, created))
+                Self::ChatGpt(ChatGptReader::from_connection(transport, scope, created))
             }
             Provider::DeepSeek => {
                 Self::DeepSeek(DeepSeekReader::from_connection(transport, scope, created))
@@ -100,7 +100,7 @@ impl Page {
             error
         })
         .map_err(|error| if matches!(error, crate::adapters::cdp::CdpError::InvalidIdentity) { super::cause::note("tab_identity_failed"); RpcError::Missing } else { super::cause::note("tab_claim_failed"); RpcError::Unavailable })?;
-        let created = connection.owns_target(); let mut page = Self::from_extension(config, connection, created);
+        let created = connection.owns_target(); let mut page = Self::from_connection(config, connection, created);
         if let Err(error) = page.verify_scope(config).await {
             if !created {
                 page.release().await;
@@ -120,7 +120,7 @@ impl Page {
         let connection = PageConnection::claim(link.clone(), config.identity.clone(), target)
             .await
             .map_err(|_| RpcError::Unavailable)?;
-        let mut page = Self::from_extension(config, connection, target.is_none());
+        let mut page = Self::from_connection(config, connection, target.is_none());
         if let Err(error) = page.verify_scope(config).await {
             page.close_created().await;
             return Err(error);
@@ -469,11 +469,11 @@ impl Page {
         text: &str,
         files: &[BrowserAttachment],
         recovery: Option<&RecoveryInput>,
-        input: &str,
+        _input: &str,
     ) -> Result<(String, String), BrowserSubmitError> {
         match self {
             Self::ChatGpt(page) => {
-                page.submit_guarded(remote, text, files, recovery, Some(input))
+                page.submit_guarded(remote, text, files, recovery)
                     .await
             }
             Self::DeepSeek(_) if !files.is_empty() || recovery.is_some() => {
@@ -489,7 +489,7 @@ impl Page {
         &mut self,
         text: &str,
         files: &[BrowserAttachment],
-        input: &str,
+        _input: &str,
         prior_home: Option<(Vec<String>, i64)>,
         arm_attempt: F,
     ) -> Result<(String, String), BrowserSubmitError>
@@ -504,7 +504,6 @@ impl Page {
                     text,
                     files,
                     None,
-                    Some(input),
                     prior_home,
                     Some(&mut arm_attempt),
                 )

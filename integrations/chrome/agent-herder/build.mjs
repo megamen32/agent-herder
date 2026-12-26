@@ -14,13 +14,8 @@ export function fillSelectors(script, rust) {
 export async function build(output) {
   const adapter = new URL("../../../crates/herder/src/adapters/", import.meta.url);
   const kit = new URL("../../../../browser-chat-kit/", import.meta.url);
-  const source = [
-    "chatgpt/account.js", "chatgpt/native.js", "chatgpt/read.js", "chatgpt/model-picker.js", "chatgpt/composer.js", "chatgpt/foreign-draft.js",
-    "chatgpt/cancel.js", "chatgpt/download.js", "zai/list.js", "zai/page.js", "zai/files.js", "zai/stop.js",
-  ];
-  const selectors = await readFile(new URL("chatgpt/dom_selectors.rs", adapter), "utf8");
-  const shared = (await Promise.all(source.map(name => readFile(new URL(name, adapter), "utf8"))))
-    .map(text => fillSelectors(text, selectors));
+  const source = ["zai/list.js", "zai/page.js", "zai/files.js", "zai/stop.js"];
+  const shared = await Promise.all(source.map(name => readFile(new URL(name, adapter), "utf8")));
   const dispatch = await readFile(new URL("site-dispatch.js", import.meta.url), "utf8");
   const files = ["manifest.json", "background.js", "connection.js", "options.html", "options.js", "task-worker.js", "task-worker-protocol.md"];
   await mkdir(output, { mode: 0o700 });
@@ -33,8 +28,7 @@ export async function build(output) {
   }
   // Chrome serializes the injected function alone. Keep the shared provider
   // functions inside it so it is self-contained in the page's main world.
-  const body = shared.map((text, index) => source[index] === "chatgpt/read.js"
-    ? `const readChatGpt = ${text.trim()};` : text.trim()).join("\n\n");
+  const body = shared.map(text => text.trim()).join("\n\n");
   await writeFile(join(output, "site.js"),
     `export async function executeSite(provider, op, encoded) {
   const params = JSON.parse(encoded);

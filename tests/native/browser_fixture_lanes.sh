@@ -15,7 +15,7 @@ smoke() { # <script> <receipt name> [args...]
 }
 
 lane_recovery() {
-  node --test crates/herder/src/adapters/chatgpt/native.test.mjs crates/herder/src/adapters/chatgpt/reload-guard.test.mjs
+  node --test crates/herder/src/adapters/chatgpt/native.test.mjs crates/herder/src/adapters/chatgpt/reload-guard.test.mjs "$native/extension_transport.test.mjs"
   smoke browser_adapter_smoke.py browser-delivery-zai --extension --harness zai --surface mcp --content text --iterations 1
   # Exercise exact attachments and scoped stop on the same bridge as production.
   smoke browser_adapter_smoke.py browser-stop-chatgpt --bezbrowser --harness chatgpt --surface mcp --content attachments --iterations 1

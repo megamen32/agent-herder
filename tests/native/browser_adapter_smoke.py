@@ -944,8 +944,8 @@ def main():
         if not args.bezbrowser or args.extension:
             parser.error("ChatGPT recovery uses --bezbrowser only")
         args.harness, args.surface, args.content = "chatgpt", "mcp", "text"
-    if args.extension and args.surface != "mcp" and args.recovery != "zai-refusal":
-        parser.error("--extension uses the owner MCP surface")
+    if args.extension and (args.harness != "zai" or (args.surface != "mcp" and args.recovery != "zai-refusal")):
+        parser.error("--extension is the Z.ai transport")
     if args.bezbrowser and (args.extension or args.harness != "chatgpt" or args.surface != "mcp"):
         parser.error("--bezbrowser requires ChatGPT owner MCP without extension")
     names = ["herder-browser", "herder_native_stdio", "ahap-owner-bootstrap"]

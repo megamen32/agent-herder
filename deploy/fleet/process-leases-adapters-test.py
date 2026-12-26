@@ -29,6 +29,7 @@ zcode_contracts = load("zcode_contracts", "process-leases-zcode-contracts.py")
 AdapterUpdateCliContract = zcode_contracts.AdapterUpdateCliContract
 fixtures = load("migration_fixtures", "process-leases-test.py")
 candidate = fixtures.candidate
+registration_contracts = load("registration_contracts", "process-leases-browser-registration-contracts.py")
 
 
 class MigrationFixture(unittest.TestCase):
@@ -592,7 +593,8 @@ class AdapterMigrationContracts(zcode_contracts.LegacyZcodeContract, MigrationFi
         self.assertEqual(later["adapters"], self.manifest["adapters"])
 
 
-class NativeProfileMigrationContracts(zcode_contracts.NativeRebindContract, MigrationFixture):
+class NativeProfileMigrationContracts(registration_contracts.BezbrowserRegistrationContract, zcode_contracts.NativeRebindContract, MigrationFixture):
+    registration_candidate = candidate
     zcode_candidate = candidate
     migration_key = "native_profile_migration"
 
@@ -778,7 +780,7 @@ class NativeProfileMigrationContracts(zcode_contracts.NativeRebindContract, Migr
         self.before_launcher = self.launcher.read_bytes()
         self.fresh_db_bytes = self.fresh_db.read_bytes()
 
-    def stage_browser_registration(self, *, cli=False):
+    def stage_browser_registration(self, *, cli=False, kind="zai", instance="zai-second"):
         self.registration_pin.write_bytes(candidate.encoded(self.binding))
         pin_sha256 = candidate.digest(self.registration_pin)
         if cli:
@@ -787,13 +789,13 @@ class NativeProfileMigrationContracts(zcode_contracts.NativeRebindContract, Migr
                 "--selector", str(self.selector), "--launcher", str(self.launcher),
                 "--output", str(self.registration_output),
                 "--expected-selector-sha256", self.install_args.expected_selector_sha256,
-                "--browser-binding", "zai", "zai-second", str(self.registration_pin), pin_sha256,
+                "--browser-binding", kind, instance, str(self.registration_pin), pin_sha256,
             ], capture_output=True, text=True, check=True)
             return json.loads(result.stdout)
         return candidate.stage_browser_registration(argparse.Namespace(
             selector=self.selector, launcher=self.launcher, output=self.registration_output,
             expected_selector_sha256=self.install_args.expected_selector_sha256,
-            browser_binding=("zai", "zai-second", str(self.registration_pin), pin_sha256)))
+            browser_binding=(kind, instance, str(self.registration_pin), pin_sha256)))
 
     def test_second_browser_registration_is_additive_and_guarded_rollback_restores_exact_baseline(self):
         self.browser_registration_fixture()
@@ -933,22 +935,23 @@ class NativeProfileMigrationContracts(zcode_contracts.NativeRebindContract, Migr
             self.stage_browser_registration()
         self.assert_unchanged()
 
-    def test_herder_extension_userio_and_explicit_direct_cdp_cutover(self):
-        for kind in ("chatgpt", "zai"):
-            self.pin(kind, ahap_env=self.herder_extension(self.env[kind][candidate.BROWSER_SCOPE]))
-        self.stage(["chatgpt", "zai"], self.pins)
+    def test_herder_extension_zai_only(self):
+        self.pin("chatgpt", ahap_env=self.herder_extension(self.env["chatgpt"][candidate.BROWSER_SCOPE]))
+        with self.assertRaisesRegex(ValueError, "retired ChatGPT extension"):
+            self.plan(["chatgpt"], {"chatgpt": self.pins["chatgpt"]})
+        self.pin("zai", ahap_env=self.herder_extension(self.env["zai"][candidate.BROWSER_SCOPE]))
+        self.stage(["zai"], {"zai": self.pins["zai"]})
         self.assertNotIn("private-token-sentinel", json.dumps(self.migration))
-        self.plan(["chatgpt", "zai"], self.pins)
-        for row in self.migration["profiles"]:
-            old = candidate.read_json(self.paths[row["kind"]])
-            new = candidate.read_json(row["payload"])
-            for field in ("database", "gate", "generation"):
-                self.assertEqual(new[field], old[field])
-            self.assertEqual(new["owner"].get("existing_sessions"), old["owner"].get("existing_sessions"))
-            self.assertEqual(new["owner"]["ahap_env"], self.herder_extension(self.env[row["kind"]][candidate.BROWSER_SCOPE]))
+        self.plan(["zai"], {"zai": self.pins["zai"]})
+        [row] = self.migration["profiles"]
+        old, new = candidate.read_json(self.paths["zai"]), candidate.read_json(row["payload"])
+        for field in ("database", "gate", "generation"):
+            self.assertEqual(new[field], old[field])
+        self.assertEqual(new["owner"].get("existing_sessions"), old["owner"].get("existing_sessions"))
+        self.assertEqual(new["owner"]["ahap_env"], self.herder_extension(self.env["zai"][candidate.BROWSER_SCOPE]))
 
     def test_herder_extension_invalid_bindings_fail_closed(self):
-        good = self.herder_extension(self.env["chatgpt"][candidate.BROWSER_SCOPE])
+        good = self.herder_extension(self.env["zai"][candidate.BROWSER_SCOPE])
         invalid = [{k: v for k, v in good.items() if k != key} for key in good]
         for key, value in (("AHAP_BROWSER_EXTENSION_LISTEN", "0.0.0.0:1234"),
                            ("AHAP_BROWSER_EXTENSION_LISTEN", "127.0.0.1:0"),
@@ -961,14 +964,14 @@ class NativeProfileMigrationContracts(zcode_contracts.NativeRebindContract, Migr
                            (candidate.BROWSER_SCOPE, "d" * 64)):
             invalid.append({**good, key: value})
         for env in invalid:
-            self.pin("chatgpt", ahap_env=env)
+            self.pin("zai", ahap_env=env)
             with self.assertRaises((ValueError, OSError)) as refused:
-                self.plan(["chatgpt"], self.pins)
+                self.plan(["zai"], {"zai": self.pins["zai"]})
             self.assertNotIn("private-sentinel", str(refused.exception))
         Path(good["AHAP_BROWSER_EXTENSION_TOKEN_FILE"]).chmod(0o644)
-        self.pin("chatgpt", ahap_env=good)
+        self.pin("zai", ahap_env=good)
         with self.assertRaises((ValueError, OSError)):
-            self.plan(["chatgpt"], self.pins)
+            self.plan(["zai"], {"zai": self.pins["zai"]})
 
     def test_herder_extension_native_direct_cdp_and_loopback_listeners(self):
         path = self.paths["zai"]
@@ -995,10 +998,6 @@ class NativeProfileMigrationContracts(zcode_contracts.NativeRebindContract, Migr
             self.pin("chatgpt", browser_recovery=invalid)
             with self.assertRaises(ValueError):
                 self.plan(["chatgpt"], {"chatgpt": self.pins["chatgpt"]})
-        self.pin("chatgpt", browser_recovery=recovery,
-                 ahap_env=self.herder_extension(self.env["chatgpt"][candidate.BROWSER_SCOPE]))
-        _, extension_rows = self.plan(["chatgpt"], {"chatgpt": self.pins["chatgpt"]})
-        self.assertEqual(json.loads(extension_rows[0][1])["owner"]["browser_recovery"], recovery)
         self.pin("chatgpt", browser_recovery=recovery)
         self.stage(["chatgpt"], {"chatgpt": self.pins["chatgpt"]})
         self.check()

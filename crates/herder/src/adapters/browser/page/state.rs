@@ -49,10 +49,6 @@ impl PageConnection {
         })
     }
 
-    pub(crate) fn is_extension(&self) -> bool {
-        matches!(self, Self::Extension { .. })
-    }
-
     pub(crate) fn is_bezbrowser(&self) -> bool {
         matches!(self, Self::Bezbrowser { .. })
     }

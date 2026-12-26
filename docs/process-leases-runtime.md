@@ -101,26 +101,24 @@ Lost-ACK readback preserves exact native identities across AHAP. For OpenCode, a
 
 ## Native browser profile migration
 
-The extension route uses Agent Herder's own Chrome extension in an existing
-signed-in Chrome profile. On server100, use its signed-in profile and connect
-over loopback when the Chrome profile can reach the Rust listener there.
-The extension reads and acts on the site and communicates directly with
-Agent Herder. Bezbrowser is a tool for development and debugging. Existing
-UserIO profiles retain their compatibility route. See the
-[extension contract and release gates](browser-chat-adapters.md#production-route-through-the-extension).
+The Z.ai route uses Agent Herder's own Chrome extension in the existing
+signed-in Chrome profile. ChatGPT uses
+the explicit protected BezBrowser configuration. Existing UserIO profiles
+retain their compatibility route. See the
+[browser contract and release gates](browser-chat-adapters.md#native-browser-routes).
 
 The migration must preserve the selected owner account scope,
 database, gate, generation, grants and existing recovery checks. The unified
 Rust `SessionRecovery` controls timing, HumanStop and pending requests, keeps
 the same chat and model, and permits no fallback without an explicit
-capability. The extension confirms the exact account, chat, failed turn and
+capability. The native page verifies the exact account, chat, failed turn and
 input; one request key and native receipt guard the continuation. After an
 unknown result, read back the same action and receipt without replay. CI must
-exercise fake 429 through our extension, including HumanStop, pending request,
+exercise fake 429 through the isolated BezBrowser fixture, including HumanStop, pending request,
 stale identity, lost acknowledgement and failed retry. Neither this contract
 nor the isolated fixtures below establish a deployed production route.
 
-For a reviewed extension binding, use the candidate builder with the node,
+For a reviewed native browser binding, use the candidate builder with the node,
 storage and state-root arguments from **Build and inspect**, explicitly
 selecting each provider. For example, for two selected UserIO profiles:
 
@@ -135,29 +133,28 @@ candidate, with a canonical absolute path, one link and mode 0600 or 0400.
 Supply its reviewed SHA-256 and keep the same bytes available during staged
 checking and guarded installation. Its `kind` and `profile_sha256` identify
 the exact selected provider and previous profile; `ahap_env` specifies the
-extension binding:
+provider-specific binding (ChatGPT example):
 
 ~~~json
 {
   "kind": "chatgpt",
   "profile_sha256": "<SHA-256 of the selected previous profile file>",
   "ahap_env": {
-    "AHAP_BROWSER_TRANSPORT": "herder-extension",
+    "AHAP_BROWSER_TRANSPORT": "bezbrowser",
     "AHAP_BROWSER_ACCOUNT_SCOPE": "<existing account scope>",
-    "AHAP_BROWSER_EXTENSION_LISTEN": "127.0.0.1:19001",
-    "AHAP_BROWSER_EXTENSION_TOKEN_FILE": "<absolute path to private token file>"
+    "AHAP_BEZBROWSER_CONFIG": "<absolute path to private BezBrowser config>"
   }
 }
 ~~~
 
-Use a separate listener and binding for each provider; keep the existing
+Use separate reviewed bindings for each provider (the extension listener is Z.ai only); keep the existing
 account scope and grants. The optional top-level `browser_recovery` carries a
 reviewed exact-session handoff: it requires an absolute autopilot state
 directory, a fresh activation path and the existing private HumanStop, human
 request, choice and unfinished-session hold files. Instance-wide or workspace
 handoffs and fallback routes are rejected. The builder checks the binding
 against the old profile and preserves the database, gate, generation and
-grants. See [local extension package and owner profile](browser-chat-adapters.md#local-extension-package-and-owner-profile)
+grants. See [Z.ai extension package and owner profile](browser-chat-adapters.md#local-extension-package-and-owner-profile-zai-only)
 for the build, token, listener, proxy and smoke-test details.
 
 On the stand, ChatGPT passed 429 recovery and lost-ACK recovery with one send

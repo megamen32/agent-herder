@@ -64,17 +64,16 @@ impl ChatGptReader {
         text: &str,
         attachments: &[BrowserAttachment],
         recovery: Option<&RecoveryInput>,
-        request_key: Option<&str>,
     ) -> Result<(String, String), BrowserSubmitError> {
         use {crate::adapters::browser::Refusal, BrowserSubmitError::Refused};
-        let mut sent = self.submit_guarded_with_attempt(conversation_id, text, attachments, recovery, request_key, None, None).await;
+        let mut sent = self.submit_guarded_with_attempt(conversation_id, text, attachments, recovery, None, None).await;
         let Some(id) = conversation_id else { return sent };
         let mut taken = None;
         if matches!(sent, Err(Refused(Refusal::Draft))) {
             match self.make_room(id, text).await {
                 Next::Send(draft) => {
                     taken = draft;
-                    sent = self.submit_guarded_with_attempt(conversation_id, text, attachments, recovery, request_key, None, None).await;
+                    sent = self.submit_guarded_with_attempt(conversation_id, text, attachments, recovery, None, None).await;
                 }
                 Next::Refuse(draft) => taken = draft,
             }

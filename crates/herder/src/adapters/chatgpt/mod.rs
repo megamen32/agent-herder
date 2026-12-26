@@ -56,7 +56,7 @@ pub struct ChatGptReader {
 }
 
 impl ChatGptReader {
-    pub(crate) fn from_extension(cdp: PageConnection, scope: &str, fresh_blank: bool) -> Self {
+    pub(crate) fn from_connection(cdp: PageConnection, scope: &str, fresh_blank: bool) -> Self {
         Self { cdp, account_scope: scope.to_owned(), fresh_blank, model: None }
     }
     pub(crate) fn resume_verified_blank(&mut self) {
@@ -923,7 +923,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let mut reader = ChatGptReader::from_extension(
+        let mut reader = ChatGptReader::from_connection(
             PageConnection::Direct(connection),
             &"a".repeat(64),
             true,

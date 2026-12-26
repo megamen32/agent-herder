@@ -879,7 +879,7 @@ def validate_herder_extension(env):
             raise ValueError()
     except ValueError:
         raise ValueError("Herder extension listener must use a loopback address and a fixed port") from None
-    extension_token(env["AHAP_BROWSER_EXTENSION_TOKEN_FILE"])
+    return extension_token(env["AHAP_BROWSER_EXTENSION_TOKEN_FILE"]), int(match[2])
 
 
 def extension_token(path):
@@ -1048,12 +1048,11 @@ def browser_registration_plan(base, selection, bundle, registration):
             or (binding["kind"], binding["node"], binding["instance"]) != (kind, node, instance)):
         raise ValueError("browser registration requires the exact kind, node and instance")
     env = binding["ahap_env"]
-    validate_herder_extension(env)
-    token_file = canonical(env["AHAP_BROWSER_EXTENSION_TOKEN_FILE"])
-    if token_file.is_relative_to(bundle):
-        raise ValueError("browser registration token must be independent of the candidate")
-    token = extension_token(token_file)
-    port = int(env["AHAP_BROWSER_EXTENSION_LISTEN"].rsplit(":", 1)[1])
+    spec = importlib.util.spec_from_file_location("browser_registration_proof", Path(__file__).with_name("process-leases-browser-registration.py"))
+    transport = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(transport)
+    transport_proof, token, port = transport.binding_proof(kind, env, bundle, validate_browser_transport=validate_browser_transport,
+        validate_herder_extension=validate_herder_extension, canonical=canonical, digest=digest)
     profile, authority = registration_authority(binding["authority_seed"], bundle)
     directory = Path(authority["directory"])
     if any(bundle.is_relative_to(Path(root)) for root in
@@ -1079,7 +1078,7 @@ def browser_registration_plan(base, selection, bundle, registration):
             same_provider |= owner.get("node") == node
             if any(old_env.get(key) == env[BROWSER_SCOPE] for key in (BROWSER_SCOPE, USERIO_SCOPE)):
                 raise ValueError("browser account scope is already selected for this provider")
-        if owner.get("node") == node and old_env.get("AHAP_BROWSER_TRANSPORT") == "herder-extension":
+        if token is not None and owner.get("node") == node and old_env.get("AHAP_BROWSER_TRANSPORT") == "herder-extension":
             if port == int(old_env["AHAP_BROWSER_EXTENSION_LISTEN"].rsplit(":", 1)[1]):
                 raise ValueError("browser extension listener port is already selected")
             if token == extension_token(old_env["AHAP_BROWSER_EXTENSION_TOKEN_FILE"]):
@@ -1093,8 +1092,7 @@ def browser_registration_plan(base, selection, bundle, registration):
     if len(payload) > 16384:
         raise ValueError("protected profile exceeds native limit")
     sha = hashlib.sha256(payload).hexdigest()
-    row = {"kind": kind, "instance": instance, "authority": authority,
-           "token_sha256": hashlib.sha256(token).hexdigest(),
+    row = {"kind": kind, "instance": instance, "authority": authority, **transport_proof,
            "path": str(directory / ("profile-browser-" + sha[:20] + ".json")),
            "sha256": sha, "payload_sha256": sha, "payload": str(bundle / "profile-payloads" / (sha + ".json"))}
     return snapshots, row, payload
@@ -1196,6 +1194,8 @@ def browser_profile_payload(raw, owner, core, binding, *, installed=False):
             new_env.pop("AHAP_BROWSER_PAGE_ID", None)  # The old runner's numeric display hint.
     else:
         raise ValueError("legacy browser transport requires a reviewed private browser binding")
+    if owner["kind"] == "chatgpt" and new_env.get("AHAP_BROWSER_TRANSPORT") == "herder-extension":
+        raise ValueError("retired ChatGPT extension transport; use bezbrowser")
     validate_browser_transport(new_env)
     scopes = [env[key] for key in (BROWSER_SCOPE, USERIO_SCOPE) if key in env]
     grants = owner.get("existing_sessions", [])

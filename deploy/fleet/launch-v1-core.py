@@ -185,6 +185,8 @@ def prepare(selector):
                     or adapter_env.get('AHAP_BROWSER_TRANSPORT') not in ('direct-cdp', 'herder-extension', 'bezbrowser')
                     or owner.get('ahap_base_url') is not None):
                 raise ValueError('native browser profile requires a supported browser transport')
+            if kind == 'chatgpt' and adapter_env['AHAP_BROWSER_TRANSPORT'] == 'herder-extension':
+                raise ValueError('retired ChatGPT extension transport; use bezbrowser')
         elif ahap_script is None:
             # Native OpenCode profiles select the endpoint directly. The Rust
             # owner composition validates the endpoint and owns the transport.
