@@ -43,16 +43,19 @@ impl BoundedNativeHandoff for NativeControl {
     ) -> Result<Admission, herder::domain::adapter::SubmitError> {
         // Scoped delivery invokes this synchronous handoff inside its snapshot runtime.
         // The gate has already checked the durable wait or canonical key binding.
-        if key.0.starts_with(WAIT_WAKE_PREFIX)
+        let automatic = key.0.starts_with(WAIT_WAKE_PREFIX)
             || (self.automation && key.0.starts_with(herder::domain::auto_continue::KEY))
-            || DeliveryKeyRegistry::applies(&key.0)
-        {
-            return thread_block_on(
-                self.control
-                    .submit_automatic_continuation(plan, message, key),
-            );
-        }
-        thread_block_on(self.control.submit(plan, message, key))
+            || DeliveryKeyRegistry::applies(&key.0);
+        thread_block_on(async {
+            herder::adapters::opencode::archive::restore_before_message(
+                self.control.connection(), &plan.target,
+            ).await;
+            if automatic {
+                self.control.submit_automatic_continuation(plan, message, key).await
+            } else {
+                self.control.submit(plan, message, key).await
+            }
+        })
     }
 }
 

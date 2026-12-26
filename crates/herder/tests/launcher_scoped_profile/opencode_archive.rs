@@ -8,6 +8,43 @@ use std::{
 
 const ENGINE: &str = "native-opencode";
 
+#[test]
+fn delivery_restores_only_archived_sessions_and_survives_a_failed_restore() {
+    for (archived, status) in [(true, 204), (false, 204), (true, 500)] {
+        let writes = Archives::default();
+        let seen = writes.clone();
+        let port = fake_opencode::start(move |request| {
+            match (request.method.as_str(), request.target.as_str()) {
+                ("GET", "/api/session/ses_Interrupted") if archived => {
+                    let mut session = fake_opencode::session(fake_opencode::SESSION);
+                    session["time"]["archived"] = json!(1020);
+                    Some((200, json!({"data":session})))
+                }
+                ("PATCH", _) => {
+                    archive(request, &seen);
+                    Some((status, Value::Null))
+                }
+                ("POST", "/api/session/ses_Interrupted/prompt") => {
+                    seen.lock().unwrap().push("prompt".into());
+                    Some((200, json!({"data":{"id":"msg_Followup",
+                        "sessionID":fake_opencode::SESSION,"delivery":"queue"}})))
+                }
+                _ => None,
+            }
+        });
+        let f = Fixture::new();
+        let (mut owner, session) = start_opencode_owner(&f, fake_opencode::SESSION, port);
+        let reply = call_opencode_fixture(&mut owner.0, "deliver_message", json!({
+            "session_ref":session,"request_key":"follow-up","mode":"queue","message":"continue"
+        }));
+        let mut expected = vec!["prompt"];
+        if archived {
+            expected.insert(0, r#"ses_Interrupted {"archived":false}"#);
+        }
+        assert_eq!(*writes.lock().unwrap(), expected, "{archived} {status} {reply}");
+    }
+}
+
 type Archives = Arc<Mutex<Vec<String>>>;
 
 /// OpenCode 2.6.7: 204 without a body, also when the session is in that state already.

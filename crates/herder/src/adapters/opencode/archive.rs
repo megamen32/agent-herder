@@ -4,6 +4,23 @@ use crate::domain::address::SessionAddress;
 use reqwest::Method;
 use serde_json::{Value, json};
 
+fn needs_restore(archived_at: Option<f64>) -> bool {
+    archived_at.is_some()
+}
+
+pub async fn restore_before_message(connection: &OpenCodeConnection, target: &SessionAddress) {
+    let reader = super::read::OpenCodeSessionReader::new(connection.clone());
+    match reader.get_session(target, "herder-before-message").await {
+        Ok(session) if needs_restore(session.time.archived) => {
+            if set_archived(connection, target, false).await.is_err() {
+                eprintln!("OpenCode session restore failed; delivering message anyway");
+            }
+        }
+        Ok(_) => {}
+        Err(_) => eprintln!("OpenCode archive state unavailable; delivering message anyway"),
+    }
+}
+
 /// Only a success reply confirms the change. OpenCode answers 204 also when the
 /// session is in the wanted state already.
 fn receipt(native_session_id: &str, success: bool) -> Result<Value, ()> {
@@ -34,6 +51,13 @@ pub async fn set_archived(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_archive_timestamp_requires_a_write() {
+        for (at, expected) in [(None, false), (Some(0.0), true), (Some(1020.0), true)] {
+            assert_eq!(needs_restore(at), expected);
+        }
+    }
 
     #[test]
     fn only_a_success_reply_confirms() {
