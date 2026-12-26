@@ -241,6 +241,8 @@ pub(super) struct ProjectIntegrationInventory {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[allow(dead_code)]
 pub(super) struct MailboxRead {
+    /// Preview unread important letters to this role without advancing the holder's cursor.
+    unread_role: Option<String>,
     /// Topic name, e.g. `k3s-100`.
     topic: String,
     /// Your own id. Marks what you read; without it the whole history is shown.

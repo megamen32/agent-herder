@@ -353,6 +353,7 @@ impl ApplicationPort for FakeReads {
             let now = unix_ms() as i64;
             let hour = 3_600_000;
             match request {
+                catalog::Request::Coordination { name: "mailbox_post", .. } => Some(CallToolResult::structured(json!({"seq":1}))),
                 catalog::Request::Sessions(catalog::Sessions::List { .. }) => {
                     let row = |session_ref: &str, title: &str| json!({"session_ref": session_ref, "title": title, "model": "m", "lastActivity": null});
                     Some(CallToolResult::structured(json!({

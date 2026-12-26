@@ -1,7 +1,6 @@
 //! Claude Web completion routing uses Claude Code 2.1.333 or newer with an
 //! isolated claude.ai CLI profile. Older builds without `--cloud` cannot send.
 mod busy_spawn;
-pub mod limit_handoff;
 use super::completion::{OutboxItem, ParentSink, ParentSinkError};
 use crate::{
     domain::address::SessionRef,
@@ -157,8 +156,6 @@ pub struct CloudCompletion {
     pub sender: DeliveryPeer,
     pub turn_id: String,
     pub name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub not_before_ms: Option<u64>,
 }
 pub fn owns_cloud_host(harness: &str, host: &str) -> bool {
     crate::adapters::ahap_dispatch::manifest::caps(harness).cloud_parent_host.as_deref() == Some(host)

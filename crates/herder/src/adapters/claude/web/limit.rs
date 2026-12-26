@@ -1,7 +1,7 @@
 use super::*;
 use crate::adapters::{claude::channels::address, limit_resets::claude_reset_ms};
 
-fn observation(page: &Value, now: i64) -> Value {
+pub(crate) fn observation(page: &Value, now: i64) -> Value {
     let event = page["data"].as_array().into_iter().flatten()
         .find(|e| e["payload"]["type"] == "rate_limit_event").unwrap_or(&Value::Null);
     let info = &event["payload"]["rate_limit_info"];

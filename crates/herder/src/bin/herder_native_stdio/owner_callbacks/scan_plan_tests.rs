@@ -10,7 +10,7 @@ fn peer(id:&str)->DeliveryPeer {
 fn row(id:&str,parent:&str,recorded:bool)->ObservedChild {
     let child=TrackedChild {
         reference:id.into(),target:peer(id),parent:peer(parent),
-        completion:Some(CloudCompletion{sender:peer(parent),turn_id:"turn".into(),name:None,not_before_ms:None}),
+        completion:Some(CloudCompletion{sender:peer(parent),turn_id:"turn".into(),name:None}),
     };
     ObservedChild{
         key:registration_key(std::path::Path::new("fixture"),"generation","owner",&child),

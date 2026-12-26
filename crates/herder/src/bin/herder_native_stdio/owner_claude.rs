@@ -57,25 +57,26 @@ impl CloudDelivery {
 }
 
 impl ApplicationPort for CloudDelivery {
-    fn call<'a>(&'a self, identity: &'a ConnectionIdentity, mut request: Request) -> ApplicationFuture<'a> {
-        Box::pin(async move {
-            if let Request::Deliver(Deliver::Session { session_ref, .. } | Deliver::Receipt { session_ref, .. }) =
-                &mut request
-            {
-                match self.target(identity, session_ref).await {
-                    Some(Ok(target)) => *session_ref = target,
-                    Some(Err(())) => {
-                        return Some(CallToolResult::structured_error(json!({
-                            "code":"channel_session_unknown","effect":"none",
-                            "message":"claude.ai did not say which session answers in this channel now. Nothing was sent; repeat the call."
-                        })));
-                    }
-                    None => {}
-                }
-            }
-            self.inner.call(identity, request).await
-        })
+    fn call<'a>(&'a self, identity: &'a ConnectionIdentity, request: Request) -> ApplicationFuture<'a> {
+        Box::pin(forward(self.inner.as_ref(), identity, request, async |reference: &str| self.target(identity, reference).await))
     }
+}
+
+async fn forward(
+    inner: &dyn ApplicationPort, identity: &ConnectionIdentity, mut request: Request,
+    resolve: impl AsyncFnOnce(&str) -> Option<Result<String, ()>>,
+) -> Option<CallToolResult> {
+    if let Request::Deliver(Deliver::Session { session_ref, .. } | Deliver::Receipt { session_ref, .. }) = &mut request {
+        match resolve(session_ref).await {
+            Some(Ok(target)) => *session_ref = target,
+            Some(Err(())) => return Some(CallToolResult::structured_error(json!({
+                "code":"channel_session_unknown","effect":"none",
+                "message":"claude.ai did not say which session answers in this channel now. Nothing was sent; repeat the call."
+            }))),
+            None => {}
+        }
+    }
+    inner.call(identity, request).await
 }
 
 pub(super) fn inventory(
@@ -128,6 +129,36 @@ pub(super) fn inventory(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn archived_session_is_replaced_on_the_next_channel_attempt() {
+        use herder::auth::identity::{PrincipalId, VerifiedPrincipal};
+        struct Sink;
+        impl ApplicationPort for Sink {
+            fn call<'a>(&'a self, _: &'a ConnectionIdentity, request: Request) -> ApplicationFuture<'a> {
+                Box::pin(async move {
+                    let Request::Deliver(Deliver::Session { session_ref, request_key, .. }) = request else { panic!() };
+                    assert_eq!(request_key, "same-key");
+                    Some(match session_ref.as_str() {
+                        "claude-web:session_01Archived" => CallToolResult::structured_error(json!({"code":"cloud_session_archived","effect":"none"})),
+                        "claude-web:session_01Current" => CallToolResult::structured(json!({"outcome":"delivered"})),
+                        _ => panic!("{session_ref}"),
+                    })
+                })
+            }
+        }
+        let identity = ConnectionIdentity::new(Caller::Principal(VerifiedPrincipal { id: PrincipalId("owner".into()) }), None);
+        for session in ["session_01Archived", "session_01Current"] {
+            let request = herder::mcp::catalog::dispatch("deliver_message", json!({"session_ref":"claude-web:chan_01Room",
+                "mode":"start","message":"report","request_key":"same-key"})).unwrap().request;
+            let reply = forward(&Sink, &identity, request, async |reference: &str| {
+                let row = json!({"meta":{"sessionId":session}});
+                Some(answering(cloud_channel(reference).unwrap(), &row).ok_or(()))
+            }).await.unwrap().structured_content.unwrap();
+            if session == "session_01Archived" { assert_eq!(reply["effect"], "none"); }
+            else { assert_eq!(reply["outcome"], "delivered"); }
+        }
+    }
 
     #[test]
     fn a_message_goes_to_the_session_that_answers_now() {

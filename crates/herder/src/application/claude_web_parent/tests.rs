@@ -155,7 +155,6 @@ fn enrolled_completion_reopens_from_disk_and_retries_the_same_callback() {
             native_session_id: "session_test".into(),
         },
         turn_id: "turn".into(),
-        not_before_ms: None,
         name: Some("hx_cb_test".into()),
     };
     registration.enroll(&mut writer, &child, "0").unwrap();
