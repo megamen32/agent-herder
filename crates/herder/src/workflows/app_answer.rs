@@ -1,5 +1,21 @@
 use super::*;
 
+fn empty_plain_answer(dispatch: &Value, text: &str) -> bool {
+    !dispatch["schema"].is_object() && text.trim().is_empty()
+}
+
+#[test]
+fn only_empty_plain_answers_fail_before_schema_validation() {
+    for (dispatch, text, expected) in [
+        (json!({}), "", true),
+        (json!({}), "  ", true),
+        (json!({}), "ok", false),
+        (json!({"schema": {}}), "", false),
+    ] {
+        assert_eq!(empty_plain_answer(&dispatch, text), expected);
+    }
+}
+
 impl WorkflowApplication {
     pub(super) async fn settle_agent_answer(
         &self,
@@ -14,6 +30,12 @@ impl WorkflowApplication {
         self.confirm_repair_worker(id, &call.key);
         if let Some(error) = wall_timeout(call, dispatch) {
             self.fail_ask_with_retry(id, source, journal, call, &error, true, Some(dispatch));
+            return;
+        }
+        if empty_plain_answer(dispatch, &completion.text) {
+            self.fail_ask_with_retry(
+                id, source, journal, call, "model answered with an empty text", true, Some(dispatch),
+            );
             return;
         }
         let value = match dispatch["schema"].as_object() {

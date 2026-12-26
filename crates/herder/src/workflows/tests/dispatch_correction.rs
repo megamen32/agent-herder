@@ -101,6 +101,57 @@ async fn dispatch_carries_default_and_step_effort_to_create_and_deliver() {
 }
 
 #[tokio::test]
+async fn empty_final_answer_needs_a_schema_to_get_a_correction() {
+    for structured in [true, false] {
+        let directory = tempfile::tempdir().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let child = Arc::new(RecordingChild(Arc::clone(&requests)));
+        let answers = Arc::new(Mutex::new(std::collections::VecDeque::from([
+            String::new(),
+            r#"{"ok":true}"#.to_owned(),
+        ])));
+        let application = Arc::new(
+            WorkflowApplication::open(&directory.path().join("owner.db"))
+                .unwrap()
+                .with_host(WorkflowHost {
+                    identity: principal(),
+                    create: child.clone(),
+                    create_resolver: None,
+                    deliver: child,
+                    mcp: RelayLink::off(RelayOffReason::NoPin),
+                    callback: None,
+                    reader: Arc::new(SequenceCompletion(answers)),
+                    instance_ref: "test-instance".into(),
+                    cwd: directory.path().to_string_lossy().into_owned(),
+                    reads: OnceLock::new(),
+                }),
+        );
+        let schema = if structured {
+            r#"schema: { type: "object", additionalProperties: false, required: ["ok"], properties: { ok: { type: "boolean" } } },"#
+        } else {
+            ""
+        };
+        let source = format!(r#"export default async function main() {{
+            return await ask("return json", {{ {schema} route: [{{ model: "gpt-6.1-terra", harness: "codex" }}] }});
+        }}"#);
+        let job = application.start_run("empty-answer".into(), source, Value::Null).unwrap();
+        let done = terminal_with_ticks(&application, &job.id).await;
+        let requests = requests.lock().unwrap();
+        if structured {
+            assert_eq!(done.state, JobState::Completed, "{done:?}");
+            assert_eq!(done.result, Some(json!({"ok": true})));
+            assert_eq!(requests.len(), 3);
+            assert_eq!(requests[1]["session_ref"], "recorded-session");
+            assert_eq!(requests[2]["session_ref"], requests[1]["session_ref"]);
+        } else {
+            assert_eq!(done.state, JobState::Failed, "{done:?}");
+            assert!(done.error.unwrap().contains("model answered with an empty text"));
+            assert_eq!(requests.len(), 2);
+        }
+    }
+}
+
+#[tokio::test]
 async fn schema_mismatch_after_two_corrections_falls_back_to_the_next_route() {
     let directory = tempfile::tempdir().unwrap();
     let deliveries = Arc::new(AtomicUsize::new(0));

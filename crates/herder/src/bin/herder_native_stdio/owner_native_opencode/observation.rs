@@ -57,7 +57,7 @@ pub(super) fn opencode_observation(
         Some(message) => Ok(take_unseen_completion(
             last_message_id,
             &message.id,
-            last_assistant.clone().filter(|text| !text.is_empty()),
+            last_assistant.clone(),
         )),
         None => Ok(None),
     };

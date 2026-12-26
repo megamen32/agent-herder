@@ -23,7 +23,7 @@ import { SessionMetadata, AppErrorBoundary, hasModelSource, detailsHostId, nextL
 import { ServiceTierControl, ServiceTierPanel, useServiceTierControl } from "./service-tier-control.js";
 import { AutopilotGoalPanel, UnfinishedGoalLink, parseComposerGoal, supportsComposerGoal, composerGoalDecision, prefillComposerGoal } from "./autopilot-goal-panel.js";
 import { NativePermissionStrip, decodeReadonlyPermissionMode, ReadonlyPermissionModeFacts } from "./native-permission.js";
-import { ComposerQueue, canEditQueuedEntry, continuationEntries, deliveryHost, draftKey, hostOutbox, UnaddressedQueue, useHostDraft, pinnedHost, attachmentControls, attachmentsBlocked, attachmentUnavailable, attachmentBudgetLabel, sameAttachmentOwner, uploadComposerAttachments, type AttachmentControls, type DetailPin } from "./composer-queue.js";
+import { ComposerQueue, canEditQueuedEntry, continuationEntries, deliveryHost, draftKey, hostOutbox, UnaddressedQueue, useHostDraft, pinnedHost, attachmentControls, attachmentsBlocked, attachmentUnavailable, attachmentBudgetLabel, sameAttachmentOwner, uploadComposerAttachments, photoReductionLabel, useAttachmentEpoch, type AttachmentControls, type DetailPin } from "./composer-queue.js";
 import {useHistoryUpdates,useHistoryScroll} from "./use-history-scroll.js";
 import { emptyInspectorText, pausesDetailPolling, sessionDetailsErrorText } from "./session-error-text.js";
 import { HarnessAutomationSettings, withAutopilotHarness } from "./harness-automation-settings.js";
@@ -872,7 +872,7 @@ function App() {
   const [composer, setComposer] = useHostDraft(activeKey, draftHost, "");
   const [goalCommandIssue, setGoalCommandIssue] = React.useState<string>();
 
-  const [composerImages, setComposerImages] = useHostDraft<UploadedImage[]>(activeKey, draftHost, []);
+  const [composerImages, setComposerImages] = useHostDraft<(UploadedImage & {reducedPhotoBytes?:number})[]>(activeKey, draftHost, []);
   const [queueEdit,setQueueEdit]=useHostDraft<{inputId:string;sessionKey:string;expectedText:string;draft:string;images:UploadedImage[];unknown?:boolean} | undefined>(activeKey, draftHost, undefined);
   const [queueEditError,setQueueEditError]=React.useState('');
   const [queueEditSaving,setQueueEditSaving]=React.useState(false);
@@ -1947,14 +1947,14 @@ function App() {
   const nativeCapabilities = harnessAdapters.find(adapter => adapter.id === activeSession?.harness)?.capabilities;
   const supportsSteer = activeSession?.harness === "codex" || nativeCapabilities?.steer === true;
   const attachmentTarget = {hostId:activeSession?.hostId,harness:activeSession?.harness,sessionId:activeSession?.id};
-  const attachmentControlRef = React.useRef<AttachmentControls>({imageInput:false,fileInput:false});
+  const attachmentControlRef = React.useRef<AttachmentControls>({imageInput:false,fileInput:false}), attachmentEpoch = useAttachmentEpoch(activeKey,draftHost);
   const {imageInput:supportsImages,fileInput:supportsFiles} = attachmentControlRef.current = attachmentControls(details?.attachmentDelivery, attachmentTarget, Boolean(!readOnlySession && details?.session && details.session.hostId === attachmentTarget.hostId && keyOf(details.session) === activeKey));
   const uploadImages = async (files: FileList | null, kind: "image" | "file" = "image") => {
     if (!files?.length || !activeKey || imageUploading || attachmentsBlocked(attachmentControlRef.current, attachmentTarget, [{kind}])) return;
-    const targetKey = activeKey, { harness, id } = splitKey(targetKey), selected = attachmentControlRef.current;
+    const targetKey = activeKey, { harness, id } = splitKey(targetKey), selected = attachmentControlRef.current, epoch = attachmentEpoch.current;
     setImageUploading(true); setImageError(undefined);
-    try { await uploadComposerAttachments(files, selected, composerImages, (file, dataBase64) => { if(!sameAttachmentOwner(selected,attachmentControlRef.current) || attachmentsBlocked(attachmentControlRef.current,attachmentTarget,[{kind}])) throw new Error(attachmentUnavailable); return api<UploadedImage>(kind === "image" ? "/api/session-images" : "/api/session-files", { method: "POST", body: JSON.stringify({ harness, sessionId: id, hostId:selected.target?.hostId, instanceRef:selected.instanceRef, sessionRef:selected.sessionRef, fileName: file.name, mimeType: file.type || "application/octet-stream", dataBase64 }) }); }, image => setComposerImages(current => current.some(item => item.id === image.id) ? current : [...current, image])); }
-    catch (error) { if (activeKeyRef.current === targetKey) setImageError((error as Error).message); }
+    try { await uploadComposerAttachments(files, selected, composerImages, (file, dataBase64) => { if(!sameAttachmentOwner(selected,attachmentControlRef.current) || attachmentsBlocked(attachmentControlRef.current,attachmentTarget,[{kind}])) throw new Error(attachmentUnavailable); return api<UploadedImage>(kind === "image" ? "/api/session-images" : "/api/session-files", { method: "POST", body: JSON.stringify({ harness, sessionId: id, hostId:selected.target?.hostId, instanceRef:selected.instanceRef, sessionRef:selected.sessionRef, fileName: file.name, mimeType: file.type || "application/octet-stream", dataBase64 }) }); }, (image, prepared) => setComposerImages(current => current.some(item => item.id === image.id) ? current : [...current, {...image,reducedPhotoBytes:prepared.reducedBytes}]), {kind,current:()=>attachmentEpoch.current===epoch?attachmentControlRef.current:undefined}); }
+    catch (error) { if (activeKeyRef.current === targetKey && attachmentEpoch.current === epoch) setImageError((error as Error).message); }
     finally { setImageUploading(false); if (imageInputRef.current) imageInputRef.current.value = ""; if (fileInputRef.current) fileInputRef.current.value = ""; }
   };
   // пока режим не выбран вручную — steer там, где харнесс его понимает (codex), иначе очередь
@@ -2504,7 +2504,7 @@ function App() {
           </div>}
         </> : <button type="button" className={`composer-plus ${showCreateSession ? "active" : ""}`} aria-label="Новая сессия" title="Новая сессия агента" onClick={() => { if (showCreateSession) setShowCreateSession(false); else void openCreateSession(); }}>+</button>}{activeKey && !readOnlySession && <button type="button" className="composer-delivery-mode" aria-label="Режим отправки" title={effectiveDeliveryMode === "queue" ? "Поставить сообщение в очередь после ответа" : "Передать в текущий ход агента"} aria-expanded={deliveryMenuOpen} onClick={() => setDeliveryMenuOpen(current => !current)}><span aria-hidden="true">{effectiveDeliveryMode === "queue" ? "↳" : "↪"}</span><span className="composer-delivery-mode-chevron" aria-hidden="true">▾</span></button>}</div>
         {deliveryMenuOpen && <div className="composer-delivery-menu" role="dialog" aria-label="Когда отправлять сообщение">{deliveryModeChoice}</div>}
-        {(composerImages.length > 0 || imageUploading || imageError) && <div className="composer-images">{composerImages.map(image => <div className="composer-image" key={image.id}>{image.kind === "file" ? <span className="composer-file-name">📎 {image.fileName}</span> : <img src={image.url} alt={image.fileName} />}<button type="button" disabled={Boolean(queueEdit)} aria-label={`Убрать ${image.fileName}`} onClick={() => setComposerImages(current => current.filter(item => item.id !== image.id))}>×</button></div>)}{imageUploading && <span>Загружаю файл…</span>}{imageError && <span role="alert">{imageError}</span>}</div>}
+        {(composerImages.length > 0 || imageUploading || imageError) && <div className="composer-images">{composerImages.map(image => <div className="composer-image" key={image.id}>{image.kind === "file" ? <span className="composer-file-name">📎 {image.fileName}</span> : <img src={image.url} alt={image.fileName} />}{image.reducedPhotoBytes && <small>{photoReductionLabel(image.reducedPhotoBytes)}</small>}<button type="button" disabled={Boolean(queueEdit)} aria-label={`Убрать ${image.fileName}`} onClick={() => setComposerImages(current => current.filter(item => item.id !== image.id))}>×</button></div>)}{imageUploading && <span>Загружаю файл…</span>}{imageError && <span role="alert">{imageError}</span>}</div>}
         {readOnlySession ? <div className="composer-readonly"><strong>{archivedSession ? "Архивная сессия" : "Только просмотр"}</strong><span>{archivedSession ? "Сохранённая история сессии доступна для просмотра." : "Эта сессия пока не поддерживает отправку сообщений."}</span></div> : <>
           <textarea ref={composerTextareaRef} value={composer} onChange={(event) => setComposer(event.target.value)} placeholder={isResumeMode ? "Продолжите работу…" : activeKey ? "Работайте с агентом" : "Сначала выберите сессию"} disabled={!activeKey || readOnlySession} onKeyDown={(event) => {
             if (event.nativeEvent.isComposing) return;
