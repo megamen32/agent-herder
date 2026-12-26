@@ -1,8 +1,7 @@
-//! `/api/session-autostart...` and `/api/session-autocompact`: the autostart
+//! `/api/session-autostart...`: the autostart
 //! settings the web UI reads on every page load. Settings persist in
 //! `session-autostart.json`, the file the Rust recovery reads. The rules are in
-//! `model`, the file edges in `store`, and auto-compact in `compact`.
-mod compact;
+//! `model`, the file edges in `store`.
 mod model;
 mod store;
 
@@ -28,10 +27,6 @@ pub(super) fn routes() -> Router<Panel> {
         .route(
             "/api/session-autostart/sessions/{harness}/{id}",
             get(session_get).put(session_put).delete(session_delete),
-        )
-        .route(
-            "/api/session-autocompact",
-            get(compact::get).put(compact::put),
         )
 }
 

@@ -41,6 +41,13 @@ const queueState=(patch:Partial<QueueProcessingState>={}):QueueProcessingState=>
 });
 
 describe("mobile chat and session controls", () => {
+  it("keeps recovery settings without mounting the retired Herder auto-compact panel", () => {
+    expect(main).toContain('Восстановление сессий');
+    expect(main).not.toContain('AutoCompactSettingsPanel');
+    expect(main).not.toContain('compact-tab');
+    expect(readFileSync(new URL("../crates/herder-http/src/panel/autostart.rs", import.meta.url), "utf8")).not.toContain('/api/session-autocompact');
+  });
+
   it("searches sessions across title, harness, cwd, and preview", () => {
     const session = { id: "abc", harness: "codex", title: "Deploy API", cwd: "/srv/notify", status: "idle", lastActivity: "", lastMessage: "restart worker" };
     expect(matchesSessionQuery(session, "deploy")).toBe(true);

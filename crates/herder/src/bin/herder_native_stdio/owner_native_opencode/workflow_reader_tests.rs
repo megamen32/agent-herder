@@ -2,6 +2,15 @@ use super::*;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ask_waits_for_opencode_background_result_without_sending_a_correction() {
+    check_opencode_reader(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ask_observes_an_empty_final_opencode_answer_once() {
+    check_opencode_reader(true).await;
+}
+
+async fn check_opencode_reader(empty: bool) {
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -40,6 +49,9 @@ async fn ask_waits_for_opencode_background_result_without_sending_a_correction()
                         rows.insert(0, json!({"id":"msg_result","type":"synthetic","text":"<background-result />","time":{"created":4}}));
                         rows.insert(0, answer("msg_final", 5, r#"{"ok":true}"#));
                     }
+                    if empty {
+                        rows[0]["content"] = json!([]);
+                    }
                     json!({"data":rows})
                 }
                 _ => { status = "404 Not Found"; json!({}) }
@@ -60,13 +72,23 @@ async fn ask_waits_for_opencode_background_result_without_sending_a_correction()
         stage.store(step, SeqCst);
         WorkflowCompletionReader::observe(&reader, "ses_fixture", Some("msg_user"), None)
     };
-    for step in [2, 3, 4] {
-        assert_eq!(observe(step).outcome.unwrap().unwrap().text, "Waiting");
-    }
     let pending = observe(0);
     assert!(!pending.terminal_turn, "a background job still owns the turn");
     assert!(pending.last_assistant.is_none() && pending.outcome.unwrap().is_none());
-    assert_eq!(observe(1).outcome.unwrap().unwrap().text, r#"{"ok":true}"#);
+    if empty {
+        let answer = observe(1).outcome.unwrap().unwrap();
+        assert_eq!(answer.message_id, "msg_final");
+        assert_eq!(answer.text, "");
+        let seen = WorkflowCompletionReader::observe(
+            &reader, "ses_fixture", Some("msg_user"), Some("msg_final"),
+        );
+        assert!(seen.outcome.unwrap().is_none());
+    } else {
+        for step in [2, 3, 4] {
+            assert_eq!(observe(step).outcome.unwrap().unwrap().text, "Waiting");
+        }
+        assert_eq!(observe(1).outcome.unwrap().unwrap().text, r#"{"ok":true}"#);
+    }
     assert_eq!(writes.load(SeqCst), 0);
     server.abort();
 }
