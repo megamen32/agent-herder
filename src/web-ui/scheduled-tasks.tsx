@@ -165,6 +165,11 @@ export function backgroundJobSummary(jobs: readonly Pick<HerderJob, "state">[]) 
   };
 }
 
+export function visibleCancelWarnings(jobs: readonly Pick<HerderJob, "id" | "state">[], warnings: ReadonlyMap<string, string>): string[] {
+  const terminal = new Set(jobs.filter(job => ["completed", "failed", "cancelled", "interrupted"].includes(job.state)).map(job => job.id));
+  return [...warnings].filter(([id]) => !terminal.has(id)).map(([, warning]) => warning);
+}
+
 type JobsApi = <T>(path: string, init?: RequestInit) => Promise<T>;
 
 /** The background operation list remains independent of the selected session and outbox receipts. */
@@ -212,12 +217,11 @@ export function useJobs(api: JobsApi) {
       await loadJobs();
     } finally { pendingCancels.current.delete(jobId); setCancellingJobIds(new Set(pendingCancels.current)); }
   };
-  const jobsError = [jobsReadError, ...cancelErrors.values()].filter(Boolean).join("; ") || undefined;
-  return {jobs, jobsLoading, jobsError, cancellingJobIds, loadJobs, cancelJob, activeJobsCount: backgroundJobSummary(jobs).active};
+  return {jobs, jobsLoading, jobsError: jobsReadError, cancelWarnings: visibleCancelWarnings(jobs, cancelErrors), cancellingJobIds, loadJobs, cancelJob, activeJobsCount: backgroundJobSummary(jobs).active};
 }
 
-export function JobsView({ jobs, loading, error, cancellingJobIds, onRefresh, onCancel }: {
-  jobs: HerderJob[]; loading: boolean; error?: string; cancellingJobIds: ReadonlySet<string>; onRefresh: () => void; onCancel: (jobId: string) => void;
+export function JobsView({ jobs, loading, error, cancelWarnings = [], cancellingJobIds, onRefresh, onCancel }: {
+  jobs: HerderJob[]; loading: boolean; error?: string; cancelWarnings?: readonly string[]; cancellingJobIds: ReadonlySet<string>; onRefresh: () => void; onCancel: (jobId: string) => void;
 }) {
   const {active, failed} = backgroundJobSummary(jobs);
   return <div className="jobs-scroll"><div className="jobs-page">
@@ -228,6 +232,7 @@ export function JobsView({ jobs, loading, error, cancellingJobIds, onRefresh, on
       <div className="jobs-summary"><span><b>{active}</b> активных</span><span><b>{jobs.length}</b> в истории</span>{failed > 0 && <span className="jobs-failed-count"><b>{failed}</b> с ошибками</span>}<button className="quiet-button" disabled={loading} onClick={onRefresh} aria-label="Обновить фоновые операции">{loading ? "Обновляю…" : "Обновить"}</button></div>
     </div>
     {error && <div className="statistics-warning">Не удалось обновить задачи: {error}</div>}
+    {cancelWarnings.map(warning => <div className="statistics-warning" key={warning}>{warning}</div>)}
     {loading && jobs.length === 0 && <div className="statistics-loading"><div className="session-loading-orbit"><span /><span /><span /></div><strong>Загружаю задачи…</strong></div>}
     {!loading && jobs.length === 0 && <div className="jobs-empty">Задач пока нет. Здесь появятся фоновые экспорты, конвертации, браузерная работа и сверка.</div>}
     <div className="jobs-list">{jobs.map((job) => {
