@@ -30,6 +30,7 @@ mod timeouts_failures;
 mod expired_ask_ends;
 mod native_exec_access;
 mod review_effect_barriers;
+mod stopped_runtime;
 use support::*;
 use support_fakes::*;
 
