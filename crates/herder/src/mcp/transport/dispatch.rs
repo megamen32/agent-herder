@@ -4,10 +4,10 @@ impl NativeServer {
     pub(super) async fn call_application_with_method(
         &self,
         application: &Arc<dyn ApplicationPort>,
-        mut request: catalog::Dispatched,
+        request: catalog::Dispatched,
         method: Option<&str>,
     ) -> Option<CallToolResult> {
-        let last = take_message_last(&mut request.request);
+        let last = message_last(&request.request);
         let coordination = match &request.request {
             catalog::Request::Coordination { name, .. } => Some(*name),
             _ => None,

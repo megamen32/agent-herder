@@ -1,8 +1,8 @@
 //! Optional output restriction after the existing authorized message read.
 use super::{catalog, CallToolResult, Value, json};
 
-pub(crate) fn take_message_last(request: &mut catalog::Request) -> Option<usize> {
-    match request { catalog::Request::Session(catalog::Session::Messages { last, .. }) => last.take(), _ => None }
+pub(crate) fn message_last(request: &catalog::Request) -> Option<usize> {
+    match request { catalog::Request::Session(catalog::Session::Messages { last, .. }) => *last, _ => None }
 }
 
 pub(crate) fn trim_message_result(mut result: CallToolResult, last: Option<usize>) -> CallToolResult {

@@ -43,6 +43,8 @@ pub struct AdapterProfile {
     pub enroll: bool,
     pub callback_inputs: bool,
     pub observe_messages: bool,
+    /// Native message limit counts the visible normalized tail, not raw rows.
+    pub native_message_tail: bool,
     pub cached_status: bool,
     pub rollout: bool,
     /// Global search covers the messages that herder has read from this harness.
@@ -141,6 +143,7 @@ pub fn profile(name: &str) -> AdapterProfile {
             enroll: name == ENROLL_OWNER,
             callback_inputs: name == ENROLL_OWNER,
             observe_messages: name == ENROLL_OWNER,
+            native_message_tail: name == ENROLL_OWNER,
             cached_status: name == ENROLL_OWNER,
             indexed_search: name == ENROLL_OWNER,
             self_registering: name == ENROLL_OWNER,
