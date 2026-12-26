@@ -5,6 +5,8 @@ import {AutopilotGoalPanel,UnfinishedGoalLink} from './autopilot-goal-panel.js';
 import {QuotaStopLine} from './quota-recovery-controls.js';
 import {integratorEventDisplay,readSessionQueueProcessing,submitSessionQueueProcessing,type TranscriptView} from './fleet/RemoteSessionView.js';
 import {ServiceTierControl,ServiceTierPanel,type ServiceTierControlState} from './service-tier-control.js';
+import {creationModels} from './creation-models.js';
+import {runAutomationWrite} from './harness-automation-settings.js';
 import {currentModelOption,shortModelLabel,modelOptionLabel,modelSourceLabel} from './model-chip.js';
 import {sessionKey as keyOf} from './session-list.js';
 import type {HerderSession} from './session-activity-panel.js';
@@ -355,13 +357,121 @@ function ActivityElapsed({ sinceMs, prefix = "Работает уже " }: { sin
 }
 
 
+type CreationApi = <T>(path: string, init?: RequestInit) => Promise<T>;
+type CreationDraft = {harness: string; cwd: string; model: string; serviceTier: "normal" | "fast"};
+const browserCreation = (harness: string) => harness === "chatgpt" || harness === "zai";
+
+export function creationPayload(draft: CreationDraft, nowIso: string, uuid: string) {
+  const {harness, cwd, model, serviceTier} = draft;
+  const browser = browserCreation(harness);
+  if (!browser && !cwd.trim()) return undefined;
+  return {
+    harness, name: `${harness.replace(/[^a-z0-9-]/gi, "-")}-${nowIso.replace(/[-:TZ.]/g, "").slice(0, 14)}-${uuid.slice(0, 8)}`,
+    cwd: browser ? "/" : cwd.trim(), model: browser ? undefined : (model.trim() || undefined),
+    ...(harness === "codex" ? {serviceTier} : {}),
+  };
+}
+
+/** Local new-session draft and request lifecycle; App still owns navigation and machine selection. */
+export function useCreateSession(api: CreationApi) {
+  const [showCreateSession, setShowCreateSession] = React.useState(false);
+  const [createHarness, setCreateHarness] = React.useState("fast-agent");
+  const [createServiceTier, setCreateServiceTier] = React.useState<"normal" | "fast">("normal");
+  const [createAdapters, setCreateAdapters] = React.useState<Array<{ id: string; name: string; active: boolean; ready: boolean; status: string }>>([]);
+  const [createCwd, setCreateCwd] = React.useState("/home/roomhacker");
+  const [cwdSuggestions, setCwdSuggestions] = React.useState<Array<{ name: string; path: string }>>([]);
+  const [cwdSuggestionsOpen, setCwdSuggestionsOpen] = React.useState(false);
+  const [createModel, setCreateModel] = React.useState("anthropic.MiniMax-M3.1-Flash");
+  const [createModels, setCreateModels] = React.useState<string[]>([]);
+  const [createModelsRefreshing, setCreateModelsRefreshing] = React.useState(false);
+  const createModelRequestRef = React.useRef(0);
+  const cwdRequestRef = React.useRef(0), createGate = React.useRef(false);
+  const [creatingSession, setCreatingSession] = React.useState(false);
+  const [createSessionError, setCreateSessionError] = React.useState<string>();
+  const loadCreateModels = async (harness: string, preferCurrent = false, pollAttempt = 0) => {
+    const requestId = ++createModelRequestRef.current;
+    try {
+      const result = await api<{ models?: string[]; refreshing?: boolean }>(`/api/models?harness=${encodeURIComponent(harness)}`);
+      if (requestId !== createModelRequestRef.current) return;
+      const models = creationModels(harness, Array.isArray(result.models) ? result.models : []);
+      setCreateModels(models);
+      setCreateModelsRefreshing(Boolean(result.refreshing));
+      const preferredModel = models[0] || "";
+      setCreateModel((current) => preferCurrent && current && models.includes(current) ? current : preferredModel);
+      if (result.refreshing && pollAttempt < 5) {
+        window.setTimeout(() => {
+          if (requestId === createModelRequestRef.current) void loadCreateModels(harness, true, pollAttempt + 1);
+        }, 700);
+      }
+    } catch {
+      if (requestId !== createModelRequestRef.current) return;
+      setCreateModels([]);
+      setCreateModelsRefreshing(false);
+      setCreateModel("");
+    }
+  };
+  const loadCreateAdapters = async () => {
+    try {
+      const result = await api<{ adapters?: Array<{ id: string; name: string; active: boolean; ready: boolean; status: string;
+        browserFeatures?: { chatCreation: boolean } }> }>("/api/adapters");
+      setCreateAdapters(Array.isArray(result.adapters)
+        ? result.adapters.filter(adapter => adapter.browserFeatures?.chatCreation !== false)
+        : []);
+    } catch {
+      setCreateAdapters([
+        { id: "opencode", name: "OpenCode", active: true, ready: true, status: "active" },
+        { id: "claude", name: "Claude", active: true, ready: true, status: "active" },
+        { id: "codex", name: "Codex", active: true, ready: true, status: "active" },
+        { id: "qoder", name: "Qoder", active: false, ready: false, status: "disabled" },
+        { id: "hermes", name: "Hermes", active: true, ready: true, status: "active" },
+        { id: "zcode", name: "ZCode", active: true, ready: true, status: "active" },
+        { id: "fast-agent", name: "Fast Agent", active: true, ready: true, status: "active" },
+      ]);
+    }
+  };
+  const loadCwdSuggestions = async (value: string) => {
+    const requestId = ++cwdRequestRef.current;
+    if (!value.trim().startsWith("/") && !value.trim().startsWith("~")) { setCwdSuggestions([]); return; }
+    try {
+      const result = await api<{ dirs?: Array<{ name: string; path: string }> }>(`/api/fs/dirs?path=${encodeURIComponent(value.trim())}`);
+      if (requestId !== cwdRequestRef.current) return;
+      setCwdSuggestions(Array.isArray(result.dirs) ? result.dirs : []);
+      setCwdSuggestionsOpen(true);
+    } catch {
+      if (requestId !== cwdRequestRef.current) return;
+      setCwdSuggestions([]);
+    }
+  };
+  const browserNewChat = browserCreation(createHarness);
+  const createNewSession = async (onCreated: (harness: string, id: string) => void) => {
+    if ((!browserNewChat && !createCwd.trim()) || creatingSession) return;
+    await runAutomationWrite(createGate, async () => {
+      setCreatingSession(true);
+      setCreateSessionError(undefined);
+      try {
+        const payload = creationPayload({harness: createHarness, cwd: createCwd, model: createModel, serviceTier: createServiceTier}, new Date().toISOString(), crypto.randomUUID());
+        if (!payload) return;
+        const created = await api<{ sessionId?: string }>("/api/sessions", {method: "POST", body: JSON.stringify(payload)});
+        if (!created.sessionId) throw new Error("Сервер не вернул созданную сессию");
+        setShowCreateSession(false);
+        onCreated(createHarness, created.sessionId);
+      } catch (error) { setCreateSessionError((error as Error).message); }
+      finally { setCreatingSession(false); }
+    });
+  };
+  return {showCreateSession, setShowCreateSession, createHarness, setCreateHarness, createServiceTier, setCreateServiceTier,
+    createAdapters, createCwd, setCreateCwd, cwdSuggestions, cwdSuggestionsOpen, setCwdSuggestionsOpen,
+    createModel, setCreateModel, createModels, setCreateModels, createModelsRefreshing, creatingSession,
+    createSessionError, setCreateSessionError, loadCreateModels, loadCreateAdapters, loadCwdSuggestions, browserNewChat, createNewSession};
+}
+
 /** App-owned composer render data: existing state, refs, and callbacks only. */
 type ComposerStackData = {
   goalAllowed: boolean; goalCommandUnavailable: boolean;
   outbox: OutboxEntry[]; dismissOutboxEntry: (inputId: string) => void; checkOutboxEntry: (entry: OutboxEntry) => Promise<void>;
   currentLocalTranscript?: TranscriptView; detailsVerified: boolean; cachedDetails: boolean;
   details: {session: HerderSession; messages: SessionMessageView[]} | null; activeKey?: string; activeSession?: HerderSession;
-  sending: boolean; activeOutbox: OutboxEntry[]; scopedOutbox: OutboxEntry[]; showCreateSession: boolean;
+  sending: boolean; activeOutbox: OutboxEntry[]; scopedOutbox: OutboxEntry[]; creation: ReturnType<typeof useCreateSession>;
   sessionActivity?: {kind: string; label: string}; runningSince?: number; cancellingOutbox: ReadonlySet<string>;
   messageDispatcherRef: React.RefObject<MessageAdmissionDispatcher>;
   harnessAdapters: {id: string; capabilities?: Partial<HarnessCapabilities> | null}[];
@@ -370,17 +480,8 @@ type ComposerStackData = {
   queueEdit?: {inputId: string; sessionKey: string; draft: string; images: UploadedImage[]}; cancelQueueEdit: () => void; queueEditError: string;
   createNewSession: () => Promise<void>; submitComposerGoal: (mode?: DeliveryMode) => boolean; isResumeMode: boolean;
   runAction: (action: "resume" | "stop" | "recover") => Promise<void>; sendMessage: (mode?: DeliveryMode) => Promise<void>;
-  setShowCreateSession: React.Dispatch<React.SetStateAction<boolean>>;
   directory: {hosts: readonly {hostId: string; label: string}[]; localHostId: string};
   setFleetCreationMode: React.Dispatch<React.SetStateAction<boolean>>; setShowFleet: React.Dispatch<React.SetStateAction<boolean>>;
-  createHarness: string; setCreateHarness: React.Dispatch<React.SetStateAction<string>>;
-  setCreateModel: React.Dispatch<React.SetStateAction<string>>; setCreateModels: React.Dispatch<React.SetStateAction<string[]>>;
-  loadCreateModels: (harness: string, preferCurrent?: boolean, pollAttempt?: number) => Promise<void>;
-  createAdapters: {id: string; name: string; active: boolean; ready: boolean; status: string}[]; browserNewChat: boolean;
-  createCwd: string; setCreateCwd: React.Dispatch<React.SetStateAction<string>>; loadCwdSuggestions: (value: string) => Promise<void>;
-  setCwdSuggestionsOpen: React.Dispatch<React.SetStateAction<boolean>>; cwdSuggestionsOpen: boolean; cwdSuggestions: {name: string; path: string}[];
-  createModels: string[]; createModel: string; createModelsRefreshing: boolean; createServiceTier: "normal" | "fast";
-  setCreateServiceTier: React.Dispatch<React.SetStateAction<"normal" | "fast">>; creatingSession: boolean; createSessionError?: string;
   supportsImages: boolean; readOnlySession: boolean; imageInputRef: React.RefObject<HTMLInputElement | null>;
   setAttachmentMenuOpen: React.Dispatch<React.SetStateAction<boolean>>; uploadImages: (files: FileList | null, kind?: "image" | "file") => Promise<void>;
   supportsFiles: boolean; fileInputRef: React.RefObject<HTMLInputElement | null>; attachmentMenuOpen: boolean; imageUploading: boolean;
@@ -400,12 +501,9 @@ export function ComposerStack({data}: {data: ComposerStackData}) {
   const {
     goalAllowed, goalCommandUnavailable, outbox, dismissOutboxEntry, checkOutboxEntry, currentLocalTranscript, detailsVerified,
     cachedDetails, details, activeKey, activeSession, sending, activeOutbox, scopedOutbox,
-    showCreateSession, sessionActivity, runningSince, cancellingOutbox, messageDispatcherRef, harnessAdapters, steerOutboxEntry,
+    creation, sessionActivity, runningSince, cancellingOutbox, messageDispatcherRef, harnessAdapters, steerOutboxEntry,
     deleteOutboxEntry, editOutboxEntry, retryOutboxEntry, queueEdit, cancelQueueEdit, queueEditError, createNewSession,
-    submitComposerGoal, isResumeMode, runAction, sendMessage, setShowCreateSession, directory, setFleetCreationMode,
-    setShowFleet, createHarness, setCreateHarness, setCreateModel, setCreateModels, loadCreateModels, createAdapters,
-    browserNewChat, createCwd, setCreateCwd, loadCwdSuggestions, setCwdSuggestionsOpen, cwdSuggestionsOpen, cwdSuggestions,
-    createModels, createModel, createModelsRefreshing, createServiceTier, setCreateServiceTier, creatingSession, createSessionError,
+    submitComposerGoal, isResumeMode, runAction, sendMessage, directory, setFleetCreationMode, setShowFleet,
     supportsImages, readOnlySession, imageInputRef, setAttachmentMenuOpen, uploadImages, supportsFiles, fileInputRef,
     attachmentMenuOpen, imageUploading, nativeGoalAllowed, openNativeGoal, attachmentControlRef, openCreateSession, effectiveDeliveryMode,
     deliveryMenuOpen, setDeliveryMenuOpen, deliveryModeChoice, composerImages, imageError, setComposerImages, archivedSession,
@@ -413,6 +511,9 @@ export function ComposerStack({data}: {data: ComposerStackData}) {
     modelSwitching, toggleModelMenu, composerModelPending, modelSwitchError, modelOptionsLoading, modelOptionsHarness, modelOptions,
     changeSessionModel, appendVoiceTranscript, stopError, stopSending, supportsSteer, canOfferSendMode, clickSendButton
   } = data;
+  const {showCreateSession, setShowCreateSession, createHarness, setCreateHarness, setCreateModel, setCreateModels, loadCreateModels, createAdapters,
+    browserNewChat, createCwd, setCreateCwd, loadCwdSuggestions, setCwdSuggestionsOpen, cwdSuggestionsOpen, cwdSuggestions,
+    createModels, createModel, createModelsRefreshing, createServiceTier, setCreateServiceTier, creatingSession, createSessionError} = creation;
   return <div className="composer-stack">
       {(goalAllowed || goalCommandUnavailable) && <AutopilotGoalPanel commandUnavailable={goalCommandUnavailable} />}
 
