@@ -14,6 +14,7 @@ use std::sync::{
 #[derive(Default)]
 struct ChoiceOwner {
     reads: AtomicUsize,
+    contexts: AtomicUsize,
     variant: AtomicUsize,
 }
 impl ApplicationPort for ChoiceOwner {
@@ -38,7 +39,7 @@ impl ApplicationPort for ChoiceOwner {
                             json!({"code":"native_session_not_registered","effect":"none"}),
                         ));
                     }
-                    json!({"session_ref":"session:fixture","owner":{"instance_ref":"fixture-instance","node_ref":"fixture-host","harness":"codex","native_session_id":"fixture-session"}})
+                    json!({"complete":self.variant.load(Ordering::SeqCst)!=13,"session_ref":"session:fixture","owner":{"instance_ref":"fixture-instance","node_ref":"fixture-host","harness":"codex","native_session_id":"fixture-session"}})
                 }
                 catalog::Request::Automation(catalog::Automation::List {
                     session_ref,
@@ -76,8 +77,28 @@ impl ApplicationPort for ChoiceOwner {
                         }
                         7 => json!({"complete":false,"rules":[rule]}),
                         8 => json!({"rules":[rule]}),
+                        9..=14 => json!({"complete":true,"rules":[rule]}),
                         _ => panic!("unexpected variant"),
                     }
+                }
+                catalog::Request::Session(catalog::Session::Context { session_ref }) => {
+                    assert_eq!(session_ref.as_deref(), Some("session:fixture"));
+                    self.contexts.fetch_add(1, Ordering::SeqCst);
+                    let mut context = json!({"session_ref":"session:fixture","node_ref":"fixture-host","instance_ref":"fixture-instance","address":{"native_session_id":"fixture-session","instance":{"node":"fixture-host","instance_id":"fixture-instance"}},"human_stop":{"held":false}});
+                    match self.variant.load(Ordering::SeqCst) {
+                        0 => (),
+                        9 => context["human_stop"]["held"] = json!(true),
+                        10 => context["human_stop"]["held"] = Value::Null,
+                        11 => context["instance_ref"] = json!("foreign"),
+                        12 => {
+                            return Some(CallToolResult::structured_error(
+                                json!({"code":"session_grant_required","effect":"none"}),
+                            ));
+                        }
+                        14 => context["human_stop"]["held"] = json!("false"),
+                        v => panic!("unexpected context read for {v}"),
+                    }
+                    context
                 }
                 _ => panic!("unexpected operation {request:?}"),
             };
@@ -146,12 +167,17 @@ async fn selected_modern_choice_status_is_exact_and_read_only() {
         json!({"target":{"hostId":"fixture-host","harness":"codex","sessionId":"fixture-session","instanceRef":"fixture-instance"},
         "message":"Автопилот ждёт вашего выбора. Ответьте в этом чате, и он продолжит."})
     );
-    for variant in 1..=8 {
+    for variant in 1..=14 {
         fixture.variant.store(variant, Ordering::SeqCst);
         let reply = client.get(&url).send().await.unwrap();
         let body = reply.json::<Value>().await.unwrap();
         assert!(body["message"].is_null(), "{variant}: {body}");
     }
+    assert_eq!(
+        fixture.contexts.load(Ordering::SeqCst),
+        6,
+        "only exact verified choices require the fresh stop read"
+    );
     let reads = fixture.reads.load(Ordering::SeqCst);
     for suffix in ["?hostId=wrong-host", ""] {
         let response = client
