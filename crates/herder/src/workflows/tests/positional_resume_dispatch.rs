@@ -62,6 +62,15 @@ async fn latest_changed_positional_ask_does_not_inherit_unfinished_dispatch() {
 
 #[tokio::test]
 async fn latest_unchanged_positional_ask_preserves_unfinished_dispatch() {
+    assert_unchanged_positional_ask(false).await;
+}
+
+#[tokio::test]
+async fn recorded_failure_preserves_unchanged_positional_ask_identity() {
+    assert_unchanged_positional_ask(true).await;
+}
+
+async fn assert_unchanged_positional_ask(record_failure: bool) {
     const OLD: &str = "async function main() { await ask('count apples'); return 7; }";
     const LATEST: &str = "async function main() { await ask('count apples'); return 8; }";
     let journal = Journal::new();
@@ -90,8 +99,8 @@ async fn latest_unchanged_positional_ask_preserves_unfinished_dispatch() {
     // of a new send. A later source line changed after the identical call.
     let dispatch = json!({(key.clone()):{"stage":"awaiting","session_ref":"synthetic-unfinished"}});
     let job = application.jobs.start("workflow", "positional-resume-same-fixture", None).unwrap();
-    application.jobs.update(&job.id, |job| {
-        job.state = JobState::Failed;
+    let saved = application.jobs.update(&job.id, |job| {
+        job.state = if record_failure { JobState::Running } else { JobState::Failed };
         job.metadata = Some(json!({
             "workflow_name": "positional-resume", "source": compiled,
             "stable_ask_keys": true, "encoded_step_names": true,
@@ -100,7 +109,16 @@ async fn latest_unchanged_positional_ask_preserves_unfinished_dispatch() {
         job.result = Some(json!({
             "source": compiled, "journal": journal, "dispatch": dispatch, "pending": old,
         }));
-    }).unwrap();
+    }).unwrap().unwrap();
+    if record_failure {
+        assert!(application.record(
+            &job.id, JobState::Failed, Some("synthetic_failed".into()),
+            None, saved.metadata.unwrap(),
+        ));
+        let failed = application.jobs.get(&job.id).unwrap().unwrap();
+        assert_eq!(failed.state, JobState::Failed);
+        assert_eq!(failed.result.as_ref().unwrap()["pending"], json!([]));
+    }
 
     // The current-thread fixture does not poll the newly scheduled task, and
     // no actual host is configured. This checks only admission.
