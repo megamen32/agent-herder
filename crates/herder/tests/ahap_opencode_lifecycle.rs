@@ -41,6 +41,8 @@ fn native_lifecycle_checks_lineage_and_never_replays_unknown() {
                 ["GET", "/openapi.json"] => {
                     json!({"openapi":"3.1.0","paths":{"/api/session":{"get":{},"post":{}},"/api/event":{"get":{}}}})
                 }
+                ["GET", "/api/experimental/job"] => json!({"data":[{"sessionID":"ses_child","status":"running","time":{"started":chrono::Utc::now().timestamp_millis()}}]}),
+                ["GET", "/api/experimental/job?sessionID=ses_root"] => json!({"data":[]}),
                 ["GET", "/api/session/ses_root"] => json!({"data":row}),
                 ["GET", "/api/session/ses_permission_missing"] | ["GET", "/api/session/ses_permission_empty"] => {
                     let mut view = row.clone();
@@ -145,7 +147,9 @@ fn native_lifecycle_checks_lineage_and_never_replays_unknown() {
     assert_eq!(empty["target"]["sessionId"], "ses_permission_empty");
     assert_eq!(empty["pendingRequests"], json!([]), "200 empty collection is known zero");
     // The synthetic server permits no POST for either read-only fixture.
-    assert_eq!(call("listChildren", root.clone())[0]["id"], "ses_child");
+    let children = call("listChildren", root.clone());
+    assert_eq!(children[0]["id"], "ses_child");
+    assert_eq!(children[0]["status"], "running");
     assert_eq!(call("getParent", json!({"id":"ses_child"}))["id"], "ses_root");
     assert_eq!(call("forkSession", root)["sessionId"], "ses_child");
     let prompt = json!({"id":"ses_root","message":"continue"});

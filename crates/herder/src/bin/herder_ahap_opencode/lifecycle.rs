@@ -52,7 +52,7 @@ fn children<'a>(root: &Value, raw: &'a Value) -> Result<Vec<&'a str>, Fault> {
         .collect()
 }
 
-async fn relative(peer: &OpenCodeConnection, base: &Value, id: &str, parent: bool) -> Reply {
+async fn relative(peer: &OpenCodeConnection, base: &Value, id: &str, parent: bool, has_job: bool) -> Reply {
     let addr = SessionAddress {
         instance: peer.instance().clone(),
         native_session_id: id.into(),
@@ -67,7 +67,7 @@ async fn relative(peer: &OpenCodeConnection, base: &Value, id: &str, parent: boo
     if !related(root, child) {
         return Err(FAILED);
     }
-    session(s)
+    session(s, has_job)
 }
 
 fn permission_supported(status: u16) -> Result<bool, Fault> {
@@ -280,13 +280,18 @@ pub(super) async fn run(peer: &OpenCodeConnection, c: &Call, id: &str) -> Reply 
     match method {
         "getParent" => match &row["parentID"] {
             Value::Null => Ok(Value::Null),
-            v => relative(peer, &row, sid(v)?, true).await,
+            v => {
+                let parent = sid(v)?;
+                let busy = OpenCodeSessionReader::new(peer.clone()).has_job(parent).await;
+                relative(peer, &row, parent, true, busy).await
+            }
         },
         "listChildren" => {
             let raw = get(peer, &format!("/api/session?parentID={id}&order=asc")).await?;
             let mut rows = vec![];
+            let jobs = OpenCodeSessionReader::new(peer.clone()).job_sessions(None).await;
             for child in children(&row, &raw)? {
-                rows.push(relative(peer, &row, child, false).await?);
+                rows.push(relative(peer, &row, child, false, jobs.contains(child)).await?);
             }
             Ok(Value::Array(rows))
         }
@@ -336,7 +341,7 @@ pub(super) async fn run(peer: &OpenCodeConnection, c: &Call, id: &str) -> Reply 
                     return Ok(outcome(id, false));
                 }
                 let child_id = sid(&child["id"])?;
-                if relative(peer, &row, child_id, false).await.is_err() {
+                if relative(peer, &row, child_id, false, false).await.is_err() {
                     return Ok(outcome(id, false));
                 }
                 child_id.to_owned()
