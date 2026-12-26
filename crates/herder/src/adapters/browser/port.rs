@@ -484,6 +484,10 @@ impl Page {
         }
     }
 
+    pub(super) fn take_dot_warning(&mut self) -> Option<Value> {
+        match self { Self::ChatGpt(page) => page.dot_warning.take(), _ => None }
+    }
+
     pub(super) async fn submit_first<F>(
         &mut self,
         text: &str,

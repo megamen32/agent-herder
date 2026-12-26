@@ -382,7 +382,8 @@ fn exact_browser_session_rows_declare_attachment_delivery_without_opening_a_page
     };
     let caps = |allowed| json!({"imageInput":allowed,"fileInput":allowed,"maxFiles":16,"maxTotalBytes":2*1024*1024});
     assert_eq!(declaration(TEST_REMOTE), caps(true));
-    assert_eq!(declaration(&dot), caps(false));
+    assert_eq!(declaration(&dot), caps(true));
+    assert_eq!(attachment_delivery(Provider::ChatGpt,&config.provider.public_route(&dot),None,false),Some(caps(false)));
     assert_eq!(declaration(&task), caps(false));
     // A placed topic is not a normal native route. Its row uses the exact registered task id.
     assert_eq!(session(&config, &config.provider.public_route(&task), "fixture", BrowserActivity::Unknown, Some(&placed))["meta"]["attachmentDelivery"], caps(false));
@@ -395,7 +396,7 @@ fn attachment_declaration_accepts_only_an_admitted_draft_bound_to_an_ordinary_ro
     let mut draft = Draft { id:"draft:fixture".into(), title:"fixture".into(), state:DraftState::Admitted,
         remote_id:Some(TEST_REMOTE.into()), target_id:None, first_message:None, zai_attempt:None, chatgpt_attempt:None };
     let id = "chatgpt::draft%3Afixture";
-    let enabled = |draft: &Draft| attachment_delivery(Provider::ChatGpt, id, Some(draft)).unwrap()["imageInput"].as_bool().unwrap();
+    let enabled = |draft: &Draft| attachment_delivery(Provider::ChatGpt, id, Some(draft), true).unwrap()["imageInput"].as_bool().unwrap();
     assert!(enabled(&draft));
     for state in [DraftState::Pending, DraftState::Sending, DraftState::Uncertain] {
         draft.state = state;
@@ -406,7 +407,7 @@ fn attachment_declaration_accepts_only_an_admitted_draft_bound_to_an_ordinary_ro
         draft.remote_id = remote.map(str::to_owned);
         assert!(!enabled(&draft));
     }
-    assert_eq!(attachment_delivery(Provider::ChatGpt, id, None).unwrap()["imageInput"], false);
+    assert_eq!(attachment_delivery(Provider::ChatGpt, id, None, true).unwrap()["imageInput"], false);
     draft.remote_id = Some(TEST_REMOTE.into());
-    assert_eq!(attachment_delivery(Provider::ChatGpt, "chatgpt::draft%3Aother", Some(&draft)).unwrap()["imageInput"], false);
+    assert_eq!(attachment_delivery(Provider::ChatGpt, "chatgpt::draft%3Aother", Some(&draft), true).unwrap()["imageInput"], false);
 }

@@ -137,3 +137,27 @@ test("missing document id permits exactly the requested first room page, not an 
   assert.equal(calls.filter(path=>path.includes("/messages")).length,1);
   await assert.rejects(operation({...opts,scope:"explicit-null"}, {...context,get:async()=>({...doc,id:null})}),/identity|invalid/);
 });
+
+test("a mixed Dot upload waits for the image progressbar and accepts the image alt", async () => {
+  const rust = await readFile(new URL("../../crates/herder/src/adapters/chatgpt/native/dots_page.rs", import.meta.url), "utf8");
+  const operation = new Function("return " + rust.slice(rust.indexOf('r#"') + 3, rust.lastIndexOf('"#')))();
+  let chips = [], progress = true, changed, observe;
+  const text = {querySelector: selector => selector === "span.truncate" ? {textContent:"file.txt"} : null};
+  const image = {querySelector: selector => selector === "img[alt]" ? {alt:"file.png",getAttribute:()=>"file.png"} : null};
+  const slot = {get children(){return chips},querySelectorAll:()=>chips,querySelector:selector=>progress && selector.includes("progressbar") ? {} : null};
+  const input = {multiple:true,disabled:false,files:[],setAttribute(){},removeAttribute(){},addEventListener:(_,f)=>{changed=f},removeEventListener(){}};
+  const old = {document:globalThis.document, location:globalThis.location, MutationObserver:globalThis.MutationObserver};
+  try {
+    globalThis.location = {pathname:"/dots/"+DOT_TBO,search:"",hash:""};
+    globalThis.document = {querySelectorAll:selector=>selector==='input[type="file"]'?[input]:selector==='[data-composer-attachments]'?[slot]:[]};
+    globalThis.MutationObserver = class {constructor(f){observe=f} observe(){} disconnect(){}};
+    const args = {scope:"mixed-upload-fixture",tbo:DOT_TBO,ticket:"test",names:["file.txt","file.png"]};
+    const run = op=>operation({...args,op},{fail:reason=>{throw Error(reason)},visible:()=>true});
+    assert.ok(await run("dotPicker"));
+    input.files = [{name:"file.txt"},{name:"file.png"}]; changed(); input.files=[];
+    chips=[text,image]; observe();
+    assert.equal(await run("dotUploadReady"),false,"enabled Send is not proof while image upload is active");
+    progress=false; observe();
+    assert.equal(await run("dotUploadReady"),true,"image alt identifies the completed chip");
+  } finally { Object.assign(globalThis,old); }
+});

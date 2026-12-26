@@ -10,8 +10,10 @@ use super::{NATIVE, ORIGIN, native_id, rendered};
 use super::super::dots::history::Remembered;
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
-use crate::adapters::browser::{BrowserActivity, BrowserSubmitError, Refusal};
+use crate::adapters::browser::{BrowserActivity, BrowserAttachment, BrowserSubmitError, Refusal};
 
+#[path = "dot_receipt.rs"]
+mod dot_receipt;
 const DOTS: &str = super::dots_page::PAGE;
 /// How long a clicked message may take to show up in the room before the send is unknown.
 const RECEIPT_WINDOW: Duration = Duration::from_secs(20);
@@ -222,7 +224,7 @@ impl ChatGptReader {
     /// Type `text` into the Dot page open in this tab (into its room, or into the task `remote` places), press Send, and wait
     /// for the page to show it. Before the click every failure is `BeforeSend`/`Refused`; after it, only a receipt proves the
     /// send and its absence is `Unknown` (never retried here).
-    pub(in crate::adapters::chatgpt) async fn submit_dot(&mut self, remote: &str, text: &str) -> Result<(String, String), BrowserSubmitError> {
+    pub(in crate::adapters::chatgpt) async fn submit_dot(&mut self, remote: &str, text: &str, files: &[BrowserAttachment]) -> Result<(String, String), BrowserSubmitError> {
         use BrowserSubmitError::BeforeSend;
         let (dot, topic) = dot_tasks::placed(remote).map_or((remote, None), |(dot, topic)| (dot, Some(topic)));
         let tbo = dots::tbo_id(dot).ok_or(BeforeSend)?;
@@ -241,7 +243,7 @@ impl ChatGptReader {
             return Err(BeforeSend);
         }
         ends.push(("task", started.elapsed().as_millis()));
-        let outcome = self.submit_opened_dot(&Room { tbo: tbo.clone(), task: topic.is_some() }, text, started, &mut ends).await;
+        let outcome = self.submit_opened_dot(&Room { tbo: tbo.clone(), task: topic.is_some() }, text, files, started, &mut ends).await;
         ends.push(("end", started.elapsed().as_millis()));
         super::diag::emit(&super::diag::dot_steps(&ends, &outcome));
         if topic.is_some() && !self.close_dot_task(&tbo).await {
@@ -254,10 +256,11 @@ impl ChatGptReader {
         self.dots_op("dotTaskClose", json!({"tbo": tbo}), None).await.is_ok_and(|answer| answer["closed"] == true)
     }
 
-    async fn submit_opened_dot(&mut self, room: &Room, text: &str, started: Instant, ends: &mut Vec<(&'static str, u128)>) -> Result<String, BrowserSubmitError> {
+    async fn submit_opened_dot(&mut self, room: &Room, text: &str, files: &[BrowserAttachment], started: Instant, ends: &mut Vec<(&'static str, u128)>) -> Result<String, BrowserSubmitError> {
         use BrowserSubmitError::{BeforeSend, Refused};
         let before = self.mounted_composer(room).await.map_err(|_| BeforeSend)?;
         ends.push(("composer", started.elapsed().as_millis()));
+        if before["foreignAttachments"] == true { return Err(Refused(Refusal::ForeignDraftAttachments)); }
         let draft = match dots::composer_plan(&before) {
             dots::ComposerPlan::Ready => None,
             dots::ComposerPlan::Unavailable => return Err(Refused(Refusal::Editor)),
@@ -271,7 +274,7 @@ impl ChatGptReader {
                 Some(draft)
             }
         };
-        let outcome = self.type_and_send_dot(room, text, &before["rows"], started, ends).await;
+        let outcome = self.type_and_send_dot(room, text, files, &before["rows"], started, ends).await;
         if let Some(draft) = draft
             && !self.restore_dot_draft(room, &draft).await
         {
@@ -302,31 +305,79 @@ impl ChatGptReader {
         self.cdp.site("fill", args, || fill).await.map(|_| ()).map_err(ChatGptReadError::Cdp)
     }
 
-    async fn type_and_send_dot(&mut self, room: &Room, text: &str, before: &Value, started: Instant, ends: &mut Vec<(&'static str, u128)>) -> Result<String, BrowserSubmitError> {
+    async fn type_and_send_dot(&mut self, room: &Room, text: &str, files: &[BrowserAttachment], before: &Value, started: Instant, ends: &mut Vec<(&'static str, u128)>) -> Result<String, BrowserSubmitError> {
         use BrowserSubmitError::{BeforeSend, Refused, Unknown};
-        let ticket = format!("dot-{}", before.as_array().map_or(0, Vec::len));
-        self.type_dot(room, text, &ticket).await.map_err(|_| BeforeSend)?;
+        use std::hash::{BuildHasher, RandomState};
+        let ticket = format!("dot-{}", RandomState::new().hash_one(()));
+        let upload = (!files.is_empty()).then_some(ticket.as_str());
+        if let Some(ticket) = upload { self.prepare_dot_upload(room, ticket, files).await?; }
+        if self.type_dot(room, text, &ticket).await.is_err() {
+            if let Some(ticket) = upload { self.release_dot_upload(room, ticket, true).await; }
+            return Err(BeforeSend);
+        }
         ends.push(("typed", started.elapsed().as_millis()));
-        let click = self.dots_op("dotClick", room.args(json!({"text": text})), None).await.map_err(|error| match error {
+        let click = self.dots_op("dotClick", room.args(json!({"text": text,"ticket":upload})), None).await.map_err(|error| match error {
             ChatGptReadError::ComposerPreflight(reason) => Refused(reason),
             _ => Unknown,
-        })?;
+        });
+        if let Some(ticket) = upload { self.release_dot_upload(room, ticket, click.as_ref().is_ok_and(|v| v["clicked"] != true)).await; }
+        let click = click?;
         if click["clicked"] != true {
+            if upload.is_some() { let _ = self.dots_op("dotClear", room.args(json!({"text":text})), None).await; }
             crate::qlog!("warning: chatgpt Dot send not clicked: {}", click["reason"]);
             return Err(BeforeSend);
         }
         ends.push(("clicked", started.elapsed().as_millis()));
         let deadline = Instant::now() + RECEIPT_WINDOW;
+        let mut next_read = Instant::now();
         while Instant::now() < deadline {
             sleep(RECEIPT_POLL).await;
             if let Ok(rows) = self.dots_op("dotRows", room.args(json!({})), None).await
                 && let Some(id) = dots::receipt(before, &rows["rows"], text)
             {
+                if upload.is_some() {
+                    if rows["attachmentSlotEmpty"] != true || Instant::now() < next_read { continue; }
+                    let count = tokio::time::timeout_at(deadline, async {
+                        let file = gate(self).await.ok()?;
+                        let persisted = self.dots_op("dotRead", room.args(json!({"history":true,"limit":20,"receiptRead":true})), file).await.ok()?;
+                        dots::persisted_attachment_count(&persisted, &room.tbo, &id)
+                    }).await.ok().flatten();
+                    next_read = Instant::now() + Duration::from_secs(2);
+                    match dot_receipt::step(count, Instant::now() < deadline) {
+                        dot_receipt::Step::Known(count) => self.dot_warning = dots::attachment_warning(files.len(), count),
+                        dot_receipt::Step::Retry => continue,
+                        dot_receipt::Step::Unknown => return Err(Unknown),
+                    }
+                }
                 ends.push(("receipt", started.elapsed().as_millis()));
                 return Ok(id);
             }
         }
         Err(Unknown)
+    }
+
+    async fn prepare_dot_upload(&mut self, room: &Room, ticket: &str, files: &[BrowserAttachment]) -> Result<(), BrowserSubmitError> {
+        let refused = BrowserSubmitError::Refused(Refusal::Attachments);
+        let names: Vec<_> = files.iter().map(|file| &file.name).collect();
+        let args = || room.args(json!({"ticket":ticket,"names":names}));
+        let picker = self.dots_op("dotPicker", args(), None).await;
+        let Some(selector) = picker.as_ref().ok().and_then(Value::as_str) else {
+            self.release_dot_upload(room, ticket, true).await;
+            return Err(refused);
+        };
+        if self.cdp.upload_files(selector, files).await.is_ok() {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                if self.dots_op("dotUploadReady", args(), None).await.is_ok_and(|v| v == true) { return Ok(()); }
+                sleep(COMPOSER_POLL).await;
+            }
+        }
+        self.release_dot_upload(room, ticket, true).await;
+        Err(refused)
+    }
+
+    async fn release_dot_upload(&mut self, room: &Room, ticket: &str, cleanup: bool) {
+        let _ = self.dots_op("dotUploadRelease", room.args(json!({"ticket":ticket,"cleanup":cleanup})), None).await;
     }
 
     /// Put a saved draft back into the Dot composer, only while it is empty (best effort).

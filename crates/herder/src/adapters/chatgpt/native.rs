@@ -325,8 +325,12 @@ impl ChatGptReader {
             return Err(BeforeSend);
         }
         validate_attachments(attachments).map_err(|_| BeforeSend)?;
+        self.dot_warning = None;
         if let Some(remote) = conversation_id.filter(|id| super::dots::is_session(id) || super::dot_tasks::placed(id).is_some()) {
-            return if attachments.is_empty() && recovery.is_none() { self.submit_dot(remote, text).await } else { Err(BeforeSend) };
+            if recovery.is_some() { return Err(BeforeSend); }
+            if !attachments.is_empty() && (!super::dots::is_session(remote) || !self.cdp.is_bezbrowser()) { return Err(Refused(Refusal::DotTaskAttachments)); }
+            if !attachments.is_empty() && text.trim().is_empty() { return Err(Refused(Refusal::DotAttachmentCaption)); }
+            return self.submit_dot(remote, text, attachments).await;
         }
         self.verify_chat_mode().await.map_err(|_| BeforeSend)?;
         // Independent readers can share a Chrome target. Bind all stages to
