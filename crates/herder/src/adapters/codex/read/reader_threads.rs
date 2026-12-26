@@ -189,11 +189,6 @@ impl CodexReader {
             data,
             next_cursor: optional_cursor(&result, "nextCursor")?,
             backwards_cursor: optional_cursor(&result, "backwardsCursor")?,
-            complete_ascending_tail_turn: if cursor.is_none() && matches!(direction, ItemSortDirection::Asc)
-                && result.get("nextCursor") == Some(&Value::Null)
-                && result.get("backwardsCursor").is_none_or(Value::is_null) {
-                rows.last().and_then(|row| row["turnId"].as_str()).map(str::to_owned)
-            } else { None },
         })
     }
 }

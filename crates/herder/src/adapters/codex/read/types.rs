@@ -83,10 +83,6 @@ pub struct NativeMessagePage {
     pub data: Vec<NativeMessage>,
     pub next_cursor: Option<String>,
     pub backwards_cursor: Option<String>,
-    /// Last raw turn in one complete ascending native item page, before
-    /// filtering out non-message items. Internal display evidence only.
-    #[serde(skip)]
-    pub(crate) complete_ascending_tail_turn: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, serde::Deserialize, Serialize)]

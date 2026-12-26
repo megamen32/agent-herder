@@ -35,9 +35,6 @@ pub fn final_message_ids(rows: &[ObservedMessage]) -> Vec<String> {
 
 /// Internal adapter evidence is consumed before presenting the unchanged legacy page.
 pub fn public_page(mut page: Value) -> Value {
-    if let Some(fields) = page.as_object_mut() {
-        fields.remove("_herder_quota_complete_ascending");
-    }
     if let Some(rows) = page["messages"].as_array_mut() {
         for row in rows {
             if let Some(row) = row.as_object_mut() {

@@ -382,7 +382,7 @@ impl<R: ScopedMessageReader + 'static> ApplicationPort for ScopedReadApplication
                     if data.get("page").is_some() {
                         if normal_page
                             && let Some(wait) = super::super::session_recovery::observed_quota::project(
-                                &self.authority, identity, &self.grants, &session, &address, &scope, &data["page"])
+                                &self.authority, identity, &self.grants, &session, &address, &scope)
                         {
                             data["quota_stop"] = wait;
                         }
