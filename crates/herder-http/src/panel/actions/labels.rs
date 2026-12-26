@@ -101,7 +101,7 @@ pub(super) async fn handle(panel:&Panel,dir:Option<PathBuf>,id:Option<&str>,harn
     let (_,target)=panel.target(&harness,Some(&host),&id).await?;
     let k=key(&host,&harness,&id,&target).ok_or_else(||error(StatusCode::CONFLICT,"unverified session"))?;
     let unavailable=||error(StatusCode::SERVICE_UNAVAILABLE,"session_labels_unavailable");
-    let dir=dir.or_else(||super::super::attachments::store::directory()?.parent().map(|p|p.join("session-labels"))).ok_or_else(unavailable)?;
+    let dir=dir.or_else(||super::super::attachments::directory().0?.parent().map(|p|p.join("session-labels"))).ok_or_else(unavailable)?;
     let writing=change.is_some();
     let label=tokio::task::spawn_blocking(move||match change{Some(p)=>save(&dir,&k,p),None=>read(&dir,&k)}).await.map_err(|_|unavailable())?.map_err(|_|unavailable())?;
     Ok(ok(if writing{json!({"ok":true,"renamed":false,"label":label,"renameError":"Нативное переименование не выполнялось."})}else{json!({"label":label})}))
