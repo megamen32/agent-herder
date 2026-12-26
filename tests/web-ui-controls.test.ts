@@ -17,6 +17,7 @@ import {
 import { readSessionQueueProcessing, submitSessionQueueProcessing } from "../src/web-ui/fleet/RemoteSessionView.js";
 
 const main = readFileSync(new URL("../src/web-ui/main.tsx", import.meta.url), "utf8");
+const inspectorSource = readFileSync(new URL("../src/web-ui/session-work-target.tsx", import.meta.url), "utf8");
 const sidebar = readFileSync(new URL("../src/web-ui/session-sidebar.tsx", import.meta.url), "utf8");
 const codexNavigation = readFileSync(new URL("../src/web-ui/codex-navigation.tsx", import.meta.url), "utf8");
 const composerControls = readFileSync(new URL("../src/web-ui/composer-controls.tsx", import.meta.url), "utf8");
@@ -88,10 +89,10 @@ describe("mobile chat and session controls", () => {
     expect(main).toContain('AutopilotChoiceStatus');
     expect(main).toContain('role="switch"');
     expect(main).toContain('/api/autopilot/sessions/');
-    expect(main).toContain('aria-label="Автопилот для текущей сессии"');
+    expect(inspectorSource).toContain('aria-label="Автопилот для текущей сессии"');
     expect(main).toContain('/api/session-autostart/sessions/');
     expect(main).toContain('loadAutocontinueHarnesses(api)');
-    expect(main).toContain('aria-label="Автопродолжение для текущей сессии"');
+    expect(inspectorSource).toContain('aria-label="Автопродолжение для текущей сессии"');
     expect(main).toContain('Где разрешено восстановление');
     expect(main).toContain('Если автопилот выключен, восстановление после сбоя всё равно работает');
     expect(main).toContain('aria-label="Общее автопродолжение"');
@@ -101,7 +102,7 @@ describe("mobile chat and session controls", () => {
     expect(main).toContain('recoverOnFailure');
     expect(main).toContain('recoverOnDisconnect');
     expect(main).toContain('явно остановленные человеком');
-    expect(main).toContain('className="autopilot-control session-autostart-control"');
+    expect(inspectorSource).toContain('className="autopilot-control session-autostart-control"');
     expect(main).toContain('Восстанавливать зависшую работу по таймауту');
     expect(main).toContain('только после заданного времени без прогресса');
     expect(main).toContain('Модель автопилота');
@@ -216,16 +217,16 @@ describe("mobile chat and session controls", () => {
     expect(activityStart).toBeLessThan(composerStart);
     expect(main.slice(activityStart, composerStart)).toContain('role="status"');
     expect(main.slice(activityStart, composerStart)).toContain('aria-live="polite"');
-    const inspectorStart = main.indexOf('<aside className="inspector-pane"');
+    const inspectorStart = main.indexOf('<SessionInspector data=');
     expect(inspectorStart).toBeGreaterThan(composerStart);
-    expect(main.slice(inspectorStart)).toContain('className="autopilot-control session-autostart-control"');
+    expect(inspectorSource.slice(inspectorSource.indexOf('<aside className="inspector-pane"'))).toContain('className="autopilot-control session-autostart-control"');
     expect(main.slice(main.indexOf('if (section === "autocontinue")'), main.indexOf("if (!draft)"))).not.toContain("session-autostart-control");
     expect(styles).toContain('.composer-stack { position: relative; width: min(860px, calc(100% - 40px)); margin: 0 auto 22px;');
   });
 
   it("keeps per-session switches available for every supported capability", () => {
-    const inspectorStart = main.indexOf('<aside className="inspector-pane"');
-    const inspector = main.slice(inspectorStart);
+    const inspectorStart = inspectorSource.indexOf('<aside className="inspector-pane"');
+    const inspector = inspectorSource.slice(inspectorStart);
 
     expect(inspector).toContain("autopilotSession && <div");
     expect(inspector).toContain('aria-label="Автопилот для текущей сессии"');
@@ -262,14 +263,14 @@ describe("mobile chat and session controls", () => {
   it("addresses focus-group ambiguity around scope, saving, and the active timeout", () => {
     expect(main).toContain("Настроить текущую сессию");
     expect(main).toContain("переопределяет общую только для этой сессии");
-    expect(main).toContain("Нажатие создаст исключение только для этой сессии и применится сразу");
+    expect(inspectorSource).toContain("Нажатие создаст исключение только для этой сессии и применится сразу");
     expect(main).toContain("Модель сохранится общей кнопкой");
     expect(main).toContain("Сохранить настройки автопилота");
     expect(main).toContain("Текущие настройки загружены");
     expect(main).toContain("Сначала действует настройка конкретной сессии");
     expect(main).toContain("Если автопилот выключен, восстановление после сбоя всё равно работает");
     expect(main).toContain("Карточка заранее покажет варианты и рекомендацию");
-    expect(main).toContain("выключен в общих настройках сред");
+    expect(inspectorSource).toContain("выключен в общих настройках сред");
     expect(main).toContain("Закрытие оставит их в форме до сохранения или перезагрузки страницы");
     expect(main).not.toContain("Доступно моделей:");
     expect(main).not.toContain("Сохранить модель");
