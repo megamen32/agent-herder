@@ -523,6 +523,24 @@ mod tests {
     }
 
     #[test]
+    fn saved_room_attachments_project_only_readable_file_metadata() {
+        let mut named = item("m1", "person", "caption");
+        named["content"]["attachments"] = json!([
+            {"file":{"name":"fixture.txt","mime_type":"text/plain","download_url":"private-url","permission_set":{"secret":"private"}}},
+            {"file":{"name":"fixture.png","mime_type":"image/png"}},
+            {"file":{"name":"unknown.bin"}},
+            {"file":{"name":7,"mime_type":"text/plain"}}, {}, null,
+        ]);
+        let page = json!({"items":[named,item("m2","dot","plain")]});
+        let rows = messages(&page,"person");
+        let files:Vec<_> = rows[0].attachments.iter().map(|f|(f.name.as_str(),f.mime_type.as_str())).collect();
+        assert_eq!(files,[("fixture.txt","text/plain"),("fixture.png","image/png"),("unknown.bin","application/octet-stream")]);
+        assert!(rows[1].attachments.is_empty());
+        assert!(!serde_json::to_string(&rows).unwrap().contains("private"));
+        assert_eq!(rows[0].attachments.iter().map(|f|&f.id).collect::<std::collections::HashSet<_>>().len(),3);
+    }
+
+    #[test]
     fn table_room_messages_become_a_transcript_by_author() {
         let page = json!({"items": [
             item("m1", "person", "hello"),
