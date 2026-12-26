@@ -18,6 +18,7 @@ import { readSessionQueueProcessing, submitSessionQueueProcessing } from "../src
 
 const main = readFileSync(new URL("../src/web-ui/main.tsx", import.meta.url), "utf8");
 const inspectorSource = readFileSync(new URL("../src/web-ui/session-work-target.tsx", import.meta.url), "utf8");
+const automationSettings = readFileSync(new URL("../src/web-ui/harness-automation-settings.tsx", import.meta.url), "utf8");
 const sidebar = readFileSync(new URL("../src/web-ui/session-sidebar.tsx", import.meta.url), "utf8");
 const codexNavigation = readFileSync(new URL("../src/web-ui/codex-navigation.tsx", import.meta.url), "utf8");
 const composerControls = readFileSync(new URL("../src/web-ui/composer-controls.tsx", import.meta.url), "utf8");
@@ -116,7 +117,7 @@ describe("mobile chat and session controls", () => {
     expect(main).toContain('Последний запрос пользователя');
     expect(main).toContain('Последний ответ агента');
     expect(main).toContain('Почему нужен выбор');
-    for (const harness of ["Codex", "Claude Code", "OpenCode", "Hermes"]) expect(main).toContain(harness);
+    for (const harness of ["Codex", "Claude Code", "OpenCode", "Hermes"]) expect(automationSettings.slice(automationSettings.indexOf("export const AUTOPILOT_HARNESS_LABELS"))).toContain(harness);
   });
 
   for (const invalidation of ["session switch", "view unmount"]) {
@@ -185,9 +186,9 @@ describe("mobile chat and session controls", () => {
   });
 
   it("shows every automation control supported by the active harness", () => {
-    const headerStart = main.indexOf('<div className="header-actions">');
-    const headerEnd = main.indexOf("</header>", headerStart);
-    const header = main.slice(headerStart, headerEnd);
+    const headerStart = sidebar.indexOf('<div className="header-actions">');
+    const headerEnd = sidebar.indexOf("</header>", headerStart);
+    const header = sidebar.slice(headerStart, headerEnd);
     // Один список настроек на весь экран: и меню чата, и шестерёнка в шапке.
     const menuStart = main.indexOf('const chatMenuContent = (');
     const menuEnd = main.indexOf("Квота</a>", menuStart);
@@ -195,7 +196,7 @@ describe("mobile chat and session controls", () => {
 
     expect(headerStart).toBeGreaterThan(-1);
     expect(menuStart).toBeGreaterThan(-1);
-    expect(main).toContain('const AUTOCONTINUE_HARNESSES = new Set<string>(AUTOCONTINUE_HARNESS_IDS)');
+    expect(automationSettings).toContain('const AUTOCONTINUE_HARNESSES = new Set<string>(AUTOCONTINUE_HARNESS_IDS)');
     expect(header).toContain('aria-label="Панель сессии"');
     expect(main).toContain('className="chat-menu nav-flyout"');
     for (const label of ['>Машины<', '>Задачи<', '>Статистика<', '>Автопилот<', '>Автопродолжение<']) expect(header).not.toContain(label);
@@ -206,7 +207,7 @@ describe("mobile chat and session controls", () => {
     expect(menu).toContain('Автопилот · общие настройки (в этом чате ${activeAutopilotEnabled ? "включён" : "выключен"})');
     expect(main).toContain('<div className="chat-menu nav-flyout" aria-label="Меню разделов"><button type="button" className="chat-menu-close"');
     expect(main).toContain('{chatMenuContent}</div>}');
-    expect(main).toContain('settingsMenu={chatMenuContent}');
+    expect(sidebar).toContain('settingsMenu={chatMenuContent}');
   });
 
   it("puts live agent activity immediately above the composer and session automation in the inspector", () => {
