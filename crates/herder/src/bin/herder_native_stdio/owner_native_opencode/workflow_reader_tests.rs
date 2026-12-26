@@ -5,7 +5,7 @@ async fn ask_waits_for_opencode_background_result_without_sending_a_correction()
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = crate::test_ports::loopback_listener_async();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let stage = Arc::new(AtomicUsize::new(0));
     let state = stage.clone();
@@ -106,7 +106,7 @@ fn observes_only_the_finished_assistant_message_of_the_requested_turn() {
         ],
     };
     let observe =
-        |page: &OpenCodeSessionMessages| opencode_observation(Ok(page.clone()), Some("user"), None);
+        |page: &OpenCodeSessionMessages| opencode_observation(Ok(page.clone()), Some("user"), None, false);
     let intermediate = observe(&page);
     assert!(!intermediate.terminal_turn);
     assert!(intermediate.last_assistant.is_none());
@@ -125,7 +125,7 @@ fn observes_only_the_finished_assistant_message_of_the_requested_turn() {
     assert!(running.outcome.unwrap().is_none());
     assert_eq!(running.activity.as_deref(), Some("4"));
 
-    assert!(!opencode_observation(Ok(page.clone()), Some("another_turn"), None).terminal_turn);
+    assert!(!opencode_observation(Ok(page.clone()), Some("another_turn"), None, false).terminal_turn);
 
     page.messages[2].running_tool = false;
     let failed_message = &mut page.messages[0];
@@ -176,7 +176,7 @@ fn maps_read_failures_to_workflow_observations() {
         ),
         ("transport timed out", WorkflowReadError::Timeout),
     ] {
-        let observation = opencode_observation(Err(ReadError(error.into())), None, None);
+        let observation = opencode_observation(Err(ReadError(error.into())), None, None, false);
         assert_eq!(observation.read_error, Some(expected));
         assert!(!observation.terminal_turn);
     }
@@ -196,6 +196,7 @@ fn workflow_error_keeps_http_status_for_retry_classification() {
         }),
         Some("user"),
         None,
+        false,
     );
 
     assert!(observation.outcome.unwrap_err().contains("503"));

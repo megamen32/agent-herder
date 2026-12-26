@@ -188,7 +188,7 @@ fn project(method: &str, rows: &[Value], limit: usize) -> Reply {
     Ok(Value::Array(views))
 }
 
-fn session(s: OpenCodeSession) -> Reply {
+fn session(s: OpenCodeSession, has_job: bool) -> Reply {
     let updated = chrono::DateTime::from_timestamp_millis(s.time.updated as i64).ok_or(FAILED)?;
     let mut meta = json!({});
     if let Some(p) = s.parent_session_id {
@@ -199,7 +199,7 @@ fn session(s: OpenCodeSession) -> Reply {
     }
     let status = if s.needs_permission == Some(true) {
         "needs_input"
-    } else if s.time.is_busy() == Some(true) {
+    } else if has_job || s.time.is_busy() == Some(true) {
         "running"
     } else {
         "idle"
@@ -283,6 +283,7 @@ fn valid(id: &str) -> bool {
 
 #[derive(Default)]
 struct Listing {
+    jobs: std::collections::BTreeSet<String>,
     seen: std::collections::HashSet<String>,
     rows: Vec<Value>,
 }
@@ -295,7 +296,8 @@ impl Listing {
     ) -> Result<Option<String>, Fault> {
         for s in page.sessions {
             if cwd.is_none_or(|dir| dir == s.directory) {
-                self.rows.push(session(s)?)
+                let has_job = self.jobs.contains(&s.address.native_session_id);
+                self.rows.push(session(s, has_job)?)
             }
             if self.rows.len() == limit {
                 return Ok(None);
@@ -333,7 +335,7 @@ async fn invoke(peer: &OpenCodeConnection, c: &Call) -> Reply {
             let o: wire::ListSessionsOptions = serde_json::from_value(opts).map_err(|_| BAD)?;
             let limit = o.limit.map_or(50, |n| n.get() as usize);
             let mut cursor = None;
-            let mut listing = Listing::default();
+            let mut listing = Listing { jobs: reader.job_sessions(None).await, ..Default::default() };
             loop {
                 let page = reader
                     .list_recent_sessions(method, cursor.as_deref(), limit.min(100) as u32)
@@ -383,7 +385,7 @@ async fn invoke(peer: &OpenCodeConnection, c: &Call) -> Reply {
             return created
                 .ok()
                 .filter(|s| s.directory == o.cwd)
-                .and_then(|s| session(s).ok())
+                .and_then(|s| session(s, false).ok())
                 .ok_or(Fault { data: Some(json!({"sessionId":native_session_id})), ..unknown });
         }
         _ => (),
@@ -406,7 +408,7 @@ async fn invoke(peer: &OpenCodeConnection, c: &Call) -> Reply {
             Ok(control::lookup(id, c.params.input_id.as_deref().ok_or(BAD)?, raw["data"].as_array().ok_or(FAILED)?))
         }
         "getSession" => match reader.get_session(&addr, method).await {
-            Ok(s) => session(s),
+            Ok(s) => session(s, reader.has_job(id).await),
             Err(_) if reader.confirms_missing_session(id).await => Ok(Value::Null),
             Err(_) => Err(FAILED),
         },

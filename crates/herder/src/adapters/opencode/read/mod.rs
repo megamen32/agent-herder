@@ -13,6 +13,7 @@ use crate::{
 
 use super::connection::{OpenCodeConnection, OpenCodeConnectionError};
 mod active;
+mod jobs;
 mod message_serialize;
 
 mod project;
