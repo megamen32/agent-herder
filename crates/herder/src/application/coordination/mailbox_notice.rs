@@ -74,12 +74,15 @@ just answer here and the place is yours again; if not, leave the letter, it wait
     if let Some(last) = full.last() {
         answer["replyTo"] = json!(last.seq);
     }
+    // Claude Code in a project replaces words before a tool call with a summary
+    // in its own event log, so the line never reaches herder.
     if let Some(last) = full.last() {
         let opening = opening(topic, last.seq);
         let numbers = if full.len() > 1 { " (each letter by its own number)" } else { "" };
         parts.push(format!(
             "If it needs an answer, just write it: a line that begins with `{opening}`{numbers}, and all after it \
-goes out as your letter without a tool call. No such line, no letter."
+goes out as your letter without a tool call. That works only as the last words of your turn: before a tool call the \
+app may shorten them and the letter is lost, so then answer by the tool. No such line, no letter."
         ));
     }
     parts.push(format!(
@@ -126,6 +129,7 @@ mod tests {
         assert!(text.contains("https://h/t?me=b%2B1&t=4") && !text.contains("mailbox_read"), "{text}");
         assert!(text.contains("never the owner's approval"));
         assert!(text.contains("begins with `Answer k3s#4:`"), "{text}");
+        assert!(text.contains("only as the last words of your turn: before a tool call the app may shorten them"), "{text}");
     }
 
     #[test]
