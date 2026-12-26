@@ -25,7 +25,7 @@ fn queued_and_sync_share_a_deadline_and_slots() {
         let p = serde_json::from_value(json!({"id":"s","options":{"queue":queue,"message":"m"}}))
             .unwrap();
         let action = plan("sendMessage", &p, &mut rows, None, false, 3, false);
-        assert!(matches!(action, Plan::Run(_, 300, q) if q == queue));
+        assert!(matches!(action, Plan::Run(_, 300_000, q) if q == queue));
         let full = plan("sendMessage", &p, &mut rows, None, false, 4, false);
         assert!(matches!(full, Plan::Reply(v) if v["ok"] == false));
     }
@@ -253,7 +253,7 @@ async fn shared_run_preserves_large_cli_output() {
         .spawn()
         .expect("spawn head");
     let (_keep, stop) = tokio::sync::oneshot::channel();
-    let output = runtime::run(child, stop, 10).await.ok();
+    let output = runtime::run(child, stop, 10_000).await.ok();
     assert_eq!(output.as_ref().map(String::len), Some(200000));
     assert!(output.unwrap().bytes().all(|byte| byte == 0));
 }

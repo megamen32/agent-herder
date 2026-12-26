@@ -309,7 +309,7 @@ impl Edge {
         };
         let job = tokio::spawn(async move {
             let (_keep, stop) = oneshot::channel();
-            crate::adapters::qoder_port::runtime::run(child, stop, 300)
+            crate::adapters::qoder_port::runtime::run(child, stop, 300_000)
                 .await
                 .is_ok()
         });
