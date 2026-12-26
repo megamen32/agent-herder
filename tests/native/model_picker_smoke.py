@@ -2,10 +2,10 @@
 """Smoke herder's ChatGPT model selection against the fake ChatGPT picker.
 
 The fixture page renders the picker that model-picker.js reads (fixture_model_picker.mjs,
-enabled by --model-picker). Over the AHAP browser surface, one draft gets two sends:
+enabled by --model-picker). Over the AHAP browser surface, one draft gets three sends:
 an unlisted model that herder must not find (fail open: the send goes on with the
 page's current choice), then a send with no model, where herder selects its default
-"6.2 Sol Instant". The fixture must record each submitted model, and herder must read
+"6.2 Sol Instant", then one that names a level above it. The fixture must record each submitted model, and herder must read
 the model back on the assistant message. Usage mirrors browser_adapter_smoke.py;
 --output must not exist.
 """
@@ -27,6 +27,8 @@ from browser_adapter_smoke import INSTANCE, NODE, JsonLines, exact, private_env
 WANTED = "6.2 Sol Instant"  # DEFAULT_MODEL in crates/herder/src/adapters/chatgpt/native/model.rs
 WANTED_SLUG = "gpt-6-2-sol-instant"
 UNLISTED = "9.9 Nova"
+RAISED = "6.2 Sol Thinking"
+RAISED_SLUG = "gpt-6-2-sol-thinking"
 PAGE_DEFAULT_SLUG = "gpt-6-3-astra-thinking"  # initialPickerState() in fixture_model_picker.mjs
 PROMPT = "Model picker acceptance, identical input"
 
@@ -71,11 +73,13 @@ def run(bins, output):
             send(rpc, session, "picker-unlisted", PROMPT, UNLISTED)
             record["phase"] = "ahap send with the default model"
             send(rpc, session, "picker-default", PROMPT + " again")
+            record["phase"] = "ahap send with a level above the default"
+            send(rpc, session, "picker-raised", PROMPT + " once more", RAISED)
             snapshot = fixture.call("snapshot")
-            exact([s.get("model") for s in snapshot["sends"]], [PAGE_DEFAULT_SLUG, WANTED_SLUG],
+            exact([s.get("model") for s in snapshot["sends"]], [PAGE_DEFAULT_SLUG, WANTED_SLUG, RAISED_SLUG],
                   "model recorded by the fixture for each submit")
             record["phase"] = "herder reads the assistant model back"
-            exact(assistant_models(rpc, session), [PAGE_DEFAULT_SLUG, WANTED_SLUG],
+            exact(assistant_models(rpc, session), [PAGE_DEFAULT_SLUG, WANTED_SLUG, RAISED_SLUG],
                   "herder message model per assistant reply")
             exact(snapshot["unexpected"], [], "unexpected browser requests")
             record.update(status="PASS", phase="complete", sends=[s.get("model") for s in snapshot["sends"]])

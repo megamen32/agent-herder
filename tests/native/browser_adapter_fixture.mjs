@@ -22,6 +22,7 @@ for (let i = 0; i < options.length; i++) {
 }
 const origin = { chatgpt: "https://chatgpt.com", zai: "https://chat.z.ai" }[harness];
 assert.ok(origin && /^[1-9]\d*$/.test(originPort));
+assert.ok(!useExtension || harness === "zai", "Herder extension transport is Z.ai only");
 const { hostname } = new URL(origin);
 const fixtures = new URL("../../acceptance/native/", import.meta.url);
 const seeds = JSON.parse(await readFile(new URL("z-ai/recent-two-chats.json", fixtures)));

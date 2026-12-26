@@ -108,6 +108,17 @@ class MigrationLauncherContracts(unittest.TestCase):
         self.assertEqual(json.loads(env["AGENT_HERDER_MIGRATION_NEW_AUTHORITIES"]), [["local", "new", "fresh"]])
         self.assertEqual(env["AGENT_HERDER_MIGRATION_EPOCH"], "reviewed-epoch")
 
+    def test_launcher_refuses_retired_chatgpt_extension_but_keeps_zai(self):
+        for kind, transport, allowed in (("chatgpt", "herder-extension", False), ("zai", "herder-extension", True), ("chatgpt", "bezbrowser", True)):
+            with self.subTest(kind=kind, transport=transport):
+                self.save(self.profile, {"owner": {"kind": kind, "node": "local", "instance": "one",
+                    "executable": self.manifest["core"], "ahap_env": {"AHAP_BROWSER_TRANSPORT": transport}}})
+                if allowed:
+                    launcher.prepare(self.selector)
+                else:
+                    with self.assertRaisesRegex(ValueError, "retired ChatGPT extension"):
+                        launcher.prepare(self.selector)
+
     def test_only_fresh_pinned_remote_codex_gets_a_new_authority_scope(self):
         script = self.root / "remote-runner.js"
         companion = Path(str(script) + ".json")

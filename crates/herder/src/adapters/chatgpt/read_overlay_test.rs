@@ -58,7 +58,7 @@ async fn the_sweep_loads_a_page_whose_data_lack_the_turn_it_draws_unless_somebod
         let page = Arc::new(OldCopy { scope: "a".repeat(64), calm, loads: Mutex::new(0) });
         let identity = CdpTargetIdentity { node_id: "n".into(), instance_id: "i".into(), browser_context_id: String::new(), target_id: String::new() };
         let connection = PageConnection::claim_bezbrowser(page.clone(), "browser".into(), identity, Some("bezbrowser-tab-6"), "https://chatgpt.com", None, None).await.unwrap();
-        let mut reader = ChatGptReader::from_extension(connection, &page.scope, false);
+        let mut reader = ChatGptReader::from_connection(connection, &page.scope, false);
         let read = reader.current_snapshot(CHAT).await.unwrap();
         assert_eq!(read.messages.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(), expected, "calm={calm}");
         assert_eq!(*page.loads.lock().unwrap(), loads, "calm={calm}");
@@ -113,7 +113,7 @@ async fn the_sweep_names_a_turn_without_a_final_answer_that_the_page_does_not_wo
         let page = Arc::new(Unfinished { scope: "b".repeat(64), calm, last });
         let identity = CdpTargetIdentity { node_id: "n".into(), instance_id: "i".into(), browser_context_id: String::new(), target_id: String::new() };
         let connection = PageConnection::claim_bezbrowser(page.clone(), "browser".into(), identity, Some("bezbrowser-tab-6"), "https://chatgpt.com", None, None).await.unwrap();
-        let mut reader = ChatGptReader::from_extension(connection, &page.scope, false);
+        let mut reader = ChatGptReader::from_connection(connection, &page.scope, false);
         let read = reader.current_snapshot(CHAT).await.unwrap();
         assert_eq!(read.messages.last().unwrap().completion_status.as_deref() == Some(super::BROKE_OFF), broke_off, "{name}");
     }
@@ -150,7 +150,7 @@ impl BrowserMcp for Page {
 async fn reader(page: Arc<Page>) -> ChatGptReader {
     let identity = CdpTargetIdentity { node_id: "n".into(), instance_id: "i".into(), browser_context_id: String::new(), target_id: String::new() };
     let connection = PageConnection::claim_bezbrowser(page.clone(), "browser".into(), identity, Some("bezbrowser-tab-5"), "https://chatgpt.com", None, None).await.unwrap();
-    ChatGptReader::from_extension(connection, &page.scope, false)
+    ChatGptReader::from_connection(connection, &page.scope, false)
 }
 
 fn event(name: &str, ts: u64, data: Value) -> Value {

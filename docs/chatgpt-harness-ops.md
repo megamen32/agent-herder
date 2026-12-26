@@ -11,14 +11,12 @@ owner routes requests and maintains session identity and delivery receipts;
 page-side JavaScript operates the composer and reads conversation state.
 A browser account is not interchangeable with another account.
 
-The intended extension route uses the signed-in Chrome profile and
-`AHAP_BROWSER_TRANSPORT=herder-extension`. Configure the extension WebSocket
-listener, account scope and token file using the protected owner profile.
-UserIO is the compatibility route: when transport is omitted, a complete
-UserIO descriptor is required. Direct CDP is an explicit isolated test or
-legacy route, not an automatic fallback. See
-[browser adapters](browser-chat-adapters.md) and
-[runtime settings](browser-runtime-settings.md) for the exact fields.
+The native ChatGPT route uses `AHAP_BROWSER_TRANSPORT=bezbrowser`, with an
+explicit protected account scope and `AHAP_BEZBROWSER_CONFIG` binding. The
+old Herder extension transport is retired for ChatGPT; Z.ai still uses it.
+Existing UserIO compatibility profiles and isolated direct-CDP tests are
+separate paths, not automatic fallback. See [browser adapters](browser-chat-adapters.md)
+and [runtime settings](browser-runtime-settings.md).
 
 Keep the profile directory at 0700 and the file at 0600. Never publish tokens,
 browser IDs, private endpoints or account scopes. Verify the intended owner

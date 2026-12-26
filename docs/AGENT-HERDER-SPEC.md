@@ -202,11 +202,11 @@ Durable message хранит message_ref, sender, recipient, project/session ide
 
 ## Browser and external adapter boundaries
 
-Маршрут ChatGPT и Z.ai через расширение использует уже авторизованный профиль Chrome. На server100 используется профиль сервера, а при доступном loopback расширение подключается к Rust по локальному WebSocket. Расширение Agent Herder само читает сайт и выполняет действия на нём. Bezbrowser используется при разработке и отладке. UserIO сохранён как совместимый маршрут для существующих профилей.
+ChatGPT использует защищённую привязку BezBrowser, Z.ai — существующий транспорт расширения Agent Herder. UserIO сохранён как отдельный совместимый маршрут для существующих профилей.
 
-Единый Rust `SessionRecovery` решает, когда восстанавливать сессию, учитывает HumanStop и ожидающий запрос человека, сохраняет тот же чат и модель и не допускает fallback без явной capability. Расширение перед действием сверяет точный account, chat, failed turn и input. Любая техническая ошибка, включая unknown и потерянное подтверждение, передаётся в обычный контур доставки harness. Herder не вводит отдельный блокирующий gate для дублей.
+Единый Rust `SessionRecovery` решает, когда восстанавливать сессию, учитывает HumanStop и ожидающий запрос человека, сохраняет тот же чат и модель и не допускает fallback без явной capability. Нативный адаптер перед действием сверяет точный account, chat, failed turn и input. Любая техническая ошибка, включая unknown и потерянное подтверждение, передаётся в обычный контур доставки harness. Herder не вводит отдельный блокирующий gate для дублей.
 
-CI для fake 429 должен проходить через собственное расширение и проверять HumanStop, pending request, устаревшую привязку, потерянное подтверждение и неудачный retry. Прямой CDP остаётся изолированным fixture. Это целевой контракт, а не подтверждение публикации; критерии выпуска описаны в [Browser chat adapters](browser-chat-adapters.md#production-route-through-the-extension).
+CI для fake 429 должен проходить через изолированный BezBrowser и проверять HumanStop, pending request, устаревшую привязку, потерянное подтверждение и неудачный retry. Прямой CDP остаётся изолированным fixture. Это целевой контракт, а не подтверждение публикации; критерии выпуска описаны в [Browser chat adapters](browser-chat-adapters.md#native-browser-routes).
 
 Go adapters, незавершённые provider lanes и browser profiles без доказанного owner scope не входят в active registry. Capability без native evidence остаётся unsupported или unknown; имя harness само по себе capability не создаёт.
 

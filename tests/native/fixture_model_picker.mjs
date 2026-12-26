@@ -2,8 +2,9 @@
 // crates/herder/src/adapters/chatgpt/model-picker.js reads: a visible
 // button[data-selected-reasoning-effort], a [role="menu"] holding
 // [data-model-picker-view] and [data-reasoning-slider], [role="menuitemradio"]
-// radios with aria-checked, and a [role="slider"] whose aria-describedby names
-// an element such as "Instant, 1 из 3.".
+// radios with aria-checked, and a [role="slider"]. Since 26.12.2026 the site keeps
+// aria-describedby on the [data-reasoning-slider] around that knob, not on the knob
+// itself; it names two elements, such as "Instant, 1 из 3." and the key hint.
 // Pure functions decide (reducePickerState, pickerView); modelPickerHtml is the
 // markup plus the script that applies them in the page. The page script receives
 // the pure functions as arguments, so the same code runs in node and in Chrome.
@@ -68,9 +69,10 @@ export function pickerView(state) {
   const radios = state.models.map((m, i) =>
     `<div role="menuitemradio" tabindex="0" aria-checked="${i === state.model}" data-action="radio" data-index="${i}">${m.label}</div>`).join("");
   const menu = `<div role="menu"><div data-model-picker-view><div>${model.label}</div><div>${level}</div></div>${radios}`
-    + `<div data-reasoning-slider><div role="slider" tabindex="0" aria-valuemin="0" aria-valuemax="${count - 1}" `
-    + `aria-valuenow="${state.level}" aria-describedby="model-picker-level"></div></div>`
-    + `<div id="model-picker-level">${level}, ${state.level + 1} из ${count}.</div></div>`;
+    + `<div role="menuitem" tabindex="0" data-reasoning-slider="true" aria-describedby="model-picker-level model-picker-hint">`
+    + `<div role="slider" tabindex="-1" aria-hidden="true" aria-valuemin="0" aria-valuemax="${count - 1}" aria-valuenow="${state.level}"></div></div>`
+    + `<div id="model-picker-level">${level}, ${state.level + 1} из ${count}.</div>`
+    + `<div id="model-picker-hint">Use Left and Right arrow keys to adjust power</div></div>`;
   return {text: `${model.label} ${level}`, slug: `${model.slug}-${level.toLowerCase()}`, open: state.open, menu: state.open ? menu : ""};
 }
 

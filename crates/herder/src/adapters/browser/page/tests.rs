@@ -456,7 +456,7 @@ async fn direct_and_extension_sites_never_issue_bezbrowser_cdp_commands() {
     let extension_address = crate::test_ports::loopback_listener_async()
         .local_addr()
         .unwrap();
-    let link = ExtensionLink::bind(extension_address, &token_path, "chatgpt")
+    let link = ExtensionLink::bind(extension_address, &token_path, "zai")
         .await
         .unwrap();
     let mut request = format!("ws://{extension_address}/browser-extension")
@@ -471,7 +471,7 @@ async fn direct_and_extension_sites_never_issue_bezbrowser_cdp_commands() {
     let (mut socket, _) = connect_async(request).await.unwrap();
     socket
         .send(Message::Text(
-            json!({"type":"hello","version":1,"provider":"chatgpt","token":token})
+            json!({"type":"hello","version":1,"provider":"zai","token":token})
                 .to_string()
                 .into(),
         ))
