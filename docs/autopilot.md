@@ -93,7 +93,7 @@ The goal is kept: its run begins with the first answer in that session. A turn a
 - The executor's words about the owner are not the owner. The leader can end the run as stopped by the owner only with the id of a
   message a person wrote in the session; otherwise it is asked once more, and then the thread that gave the task is.
 - After 5 returned "done" or "blocked" claims the run pauses and asks that thread.
-- The run pauses and asks the thread that gave the task after 20 corrections in a row, or after 3 results in a row that
+- The run pauses and asks the thread that gave the task after 60 corrections in a row, or after 3 results in a row that
   change nothing. Any message in the session resumes it and starts both counts again; without one it ends in 24 hours.
 
 ## Explicit stops in Codex and ZCode

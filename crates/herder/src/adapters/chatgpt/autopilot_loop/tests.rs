@@ -146,6 +146,20 @@ fn the_correction_limit_pauses_and_an_answer_resets_it() {
     assert!(matches!(result(s, "more", "more", 1_003).1, Action::RequestReview { .. }));
 }
 
+/// Live 26.12.2026: a run whose every turn changed something had spent 17 of 20 corrections before the fix of its task began
+/// (a red CI run alone took five turns). A run that does nothing ends by the leader's `new_chat` or by `MAX_SAME_RESULTS`.
+#[test]
+fn a_run_that_makes_progress_goes_on_after_twenty_corrections() {
+    let mut s = state();
+    for i in 0..40_u64 {
+        let id = i.to_string();
+        (s, _) = result(s, &id, &format!("step {i} done"), i * 3 + 1);
+        let (next, a) = verdict(s, &id, Verdict::Continue(format!("step {}", i + 1)), i * 3 + 2);
+        assert!(matches!(a, Action::SendCorrection { .. }), "correction {i}: {a:?}");
+        s = confirm(next, &id, i * 3 + 3);
+    }
+}
+
 #[test]
 fn confirmation_during_pause_does_not_double_count_pause_time() {
     let (s, _) = result(state(), "1", "first", 1);
