@@ -561,3 +561,59 @@ mod create_queue;
 
 #[path = "ahap/tests/create_recovery_budget.rs"]
 mod create_recovery_budget;
+
+#[test]
+fn slow_native_list_releases_checkout_without_restarting_or_resending() {
+    let script = r##"#!/usr/bin/python3
+import json,os,sys
+trace=os.environ['TRACE']
+def record(s):
+ with open(trace,'a') as f: f.write(s+'\n')
+def reply(i,v): print(json.dumps({'jsonrpc':'2.0','id':i,'result':v}),flush=True)
+pending=None
+count=0
+for line in sys.stdin:
+ r=json.loads(line); m=r['method']; i=r['id']
+ if m=='initialize':
+  record('start '+str(os.getpid()))
+  reply(i,{'harness':'opencode','name':'fixture','capabilities':{'concurrentReads':True,'methods':['init','listSessions','getSessionMessages']}})
+ elif m=='init': reply(i,None)
+ elif m=='listSessions':
+  count+=1; record('list')
+  if count==1: pending=i
+  elif pending is None: reply(i,{'count':count,'pid':os.getpid()})
+ elif m=='getSessionMessages':
+  if pending is not None: reply(pending,{'late':True}); pending=None
+  reply(i,{'count':count,'pid':os.getpid()})
+"##;
+    let (fixture, client) = fixture(script, Duration::from_millis(500));
+    let trace = fixture.0.join("trace");
+    let started = fs::read_to_string(&trace).unwrap();
+    let pid: u64 = started.lines().next().unwrap().strip_prefix("start ").unwrap().parse().unwrap();
+    let client = std::sync::Arc::new(client);
+    let first = {
+        let client = client.clone();
+        thread::spawn(move || client.call("listSessions", json!({})))
+    };
+    let marker_deadline = Instant::now() + Duration::from_secs(3);
+    while !fs::read_to_string(&trace).unwrap().lines().any(|line| line == "list") {
+        assert!(Instant::now() < marker_deadline, "native list never reached the fixture");
+        thread::sleep(Duration::from_millis(2));
+    }
+    // The first observation is still unanswered. Neither a concurrent caller
+    // nor one arriving after the deadline may submit another native inventory.
+    let concurrent = client.call("listSessions", json!({}));
+    let initial = first.join().unwrap();
+    assert!(matches!(&initial, Err(AhapError::Read(ReadFailure::RpcTimeout))), "{initial:?}");
+    assert!(matches!(&concurrent, Err(AhapError::Read(ReadFailure::QueueTimeout))), "{concurrent:?}");
+    let after_timeout = client.call("listSessions", json!({}));
+    assert!(matches!(&after_timeout, Err(AhapError::Read(ReadFailure::QueueTimeout))), "{after_timeout:?}");
+    assert_eq!(fs::read_to_string(&trace).unwrap().lines().filter(|line| *line == "list").count(), 1);
+    // This read releases the fixture's late list response first, then replies
+    // under its own ID. No restart and no blocking checkout may have survived the deadline.
+    let next = client.call("getSessionMessages", json!({"id":"fixture"})).unwrap();
+    assert_eq!(next, json!({"count":1,"pid":pid}));
+    let fresh = client.call("listSessions", json!({})).unwrap();
+    assert_eq!(fresh, json!({"count":2,"pid":pid}));
+    assert_eq!(fs::read_to_string(&trace).unwrap().lines().filter(|line| line.starts_with("start ")).count(), 1);
+}
