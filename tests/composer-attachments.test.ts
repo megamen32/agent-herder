@@ -1,5 +1,5 @@
 import {describe,it,expect,vi} from 'vitest';
-import {attachmentControls,attachmentsBlocked,attachmentBudgetError,sameAttachmentOwner,planComposerAttachments,photoDimensions,uploadComposerAttachments,shrinkComposerPhoto,photoHeader,photoDecodeDimensions} from '../src/web-ui/composer-queue.js';
+import {canEditQueuedEntry,attachmentControls,attachmentsBlocked,attachmentBudgetError,sameAttachmentOwner,planComposerAttachments,photoDimensions,uploadComposerAttachments,shrinkComposerPhoto,photoHeader,photoDecodeDimensions} from '../src/web-ui/composer-queue.js';
 const target={hostId:'h',harness:'same-harness',sessionId:'s'};
 const declared={target,instanceRef:'i',sessionRef:'r',maxBytes:2*1024*1024,maxFiles:16,available:true,imageInput:true,fileInput:false};
 describe('composer attachment delivery is selected-owner evidence',()=>{
@@ -104,5 +104,19 @@ describe('photo resizing respects the existing owner budget',()=>{
     let stale=false;
     await expect(uploadComposerAttachments(photos,controls,[],send,saved,{kind:'image',current:()=>stale?undefined:controls,resize:async file=>{stale=true;return good(file)}})).rejects.toThrow();
     expect(send).not.toHaveBeenCalled();expect(saved).not.toHaveBeenCalled();
+  });
+});
+
+
+describe("only local unsent queue text is editable",()=>{
+  const ready={inputId:"fixture",sessionKey:"codex:s",hostId:"h",text:"local",mode:"queue" as const,createdAt:1,status:"ready" as const};
+  it("keeps local unsent editing and refuses all server/native states",()=>{
+    expect(canEditQueuedEntry(ready)).toBe(true);
+    for(const status of ["deferred","pending","accepted","sending","unknown","delivered","failed"] as const){
+      expect(canEditQueuedEntry({...ready,status,jobId:"server-job"})).toBe(false);
+      expect(canEditQueuedEntry({...ready,status})).toBe(false);
+    }
+    expect(canEditQueuedEntry({...ready,jobId:"server-job"})).toBe(false);
+    expect(canEditQueuedEntry({...ready,mode:"steer"})).toBe(false);
   });
 });

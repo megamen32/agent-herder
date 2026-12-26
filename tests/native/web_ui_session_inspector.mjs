@@ -8,6 +8,53 @@ const origin = 'https://bezharness-inspector-fixture.test';
 const key = 'chatgpt:chatgpt::11111111-2222-4333-8444-555555555555';
 const browser = await chromium.launch({executablePath:process.env.HERDER_FIXTURE_CHROMIUM});
 try {
+  // Exact synthetic local and server-backed queue rows. Only the never-sent local row is editable.
+  const queuePage=await browser.newPage({viewport:{width:1363,height:820}});
+  try {
+    const hostId='queue-fixture',id='chatgpt::11111111-2222-4333-8444-555555555555',harness='chatgpt';
+    const session={id,harness,hostId,title:'Queue fixture',cwd:'/fixture',status:'idle',messageCount:0,meta:{}};
+    const writes=[],edits=[];
+    await queuePage.addInitScript(({hostId,sessionKey})=>localStorage.setItem('agent-herder.outbox',JSON.stringify([
+      {inputId:'waiting-input',sessionKey,hostId,text:'Server waiting text',mode:'queue',createdAt:Date.now(),status:'deferred',jobId:'fixture-job'},
+      {inputId:'local-input',sessionKey,hostId,text:'Local unsent text',mode:'queue',createdAt:Date.now(),status:'ready'}
+    ])),{hostId,sessionKey:key});
+    await queuePage.route('**/*',async route=>{
+      const url=new URL(route.request().url()),method=route.request().method();
+      if(url.origin!==origin)return route.abort();
+      if(url.pathname==='/')return route.fulfill({contentType:'text/html',body:await fs.readFile(path.join(root,'index.html'))});
+      if(url.pathname.startsWith('/assets/'))return route.fulfill({path:path.join(root,url.pathname)});
+      if(url.pathname.includes('/message-queue/')){edits.push(method);return route.fulfill({status:503,json:{ok:false}});}
+      if(url.pathname.endsWith('/message-status'))return route.fulfill({json:{inputId:url.searchParams.get('inputId'),delivery:'deferred',job:{id:'fixture-job'}}});
+      if(url.pathname.endsWith('/message')&&method==='POST'){const body=route.request().postDataJSON();writes.push(body);return route.fulfill({json:{ok:true,admitted:true,inputId:body.inputId,receipt:{outcome:'confirmed'}}});}
+      if(method!=='GET')return route.abort();
+      if(url.pathname==='/api/fleet/hosts')return route.fulfill({json:{hosts:[],complete:true,defaultHostId:hostId,scopeKey:'fixture'}});
+      if(url.pathname==='/api/fleet/inventory')return route.fulfill({json:{hosts:[],pages:[],scopeKey:'fixture'}});
+      if(url.pathname.endsWith('/details'))return route.fulfill({json:{session,messages:[],history:{complete:true}}});
+      if(url.pathname==='/api/adapters')return route.fulfill({json:{adapters:[{id:harness,active:true,capabilities:{}}]}});
+      return route.fulfill({json:{sessions:[session],total:1,applied:{},hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
+    });
+    await queuePage.goto(origin+'/#/session/'+encodeURIComponent(key));
+    const row=queuePage.locator('.composer-queue-item').filter({hasText:'Server waiting text'});
+    const local=queuePage.locator('.composer-queue-item').filter({hasText:'Local unsent text'});
+    await row.waitFor();await local.waitFor();
+    const edit='Редактировать сообщение очереди';
+    assert.equal(await row.getByRole('button',{name:edit}).count(),0,'server waiting item is not editable');
+    await row.getByRole('button',{name:'Подробнее о сообщении очереди'}).click();
+    assert.ok((await row.innerText()).includes('Server waiting text'));
+    assert.equal(await row.getByRole('button',{name:'Отменить сообщение очереди'}).count(),1,'existing cancellation is preserved');
+    const composer=queuePage.locator('form.composer textarea').first();
+    await composer.fill('Unrelated draft');
+    await local.getByRole('button',{name:edit}).click();
+    assert.equal(await composer.inputValue(),'Local unsent text');
+    await composer.fill('Edited local text');
+    await queuePage.getByRole('button',{name:'Сохранить сообщение очереди'}).click();
+    await queuePage.waitForFunction(()=>document.querySelector('form.composer textarea')?.value==='Unrelated draft');
+    await queuePage.waitForFunction(()=>[...document.querySelectorAll('.composer-queue-item')].some(e=>e.textContent.includes('Edited local text')));
+    assert.equal(writes.length,1,'local unsent edit sends once through existing message API');
+    assert.equal(writes[0].inputId,'local-input');assert.equal(writes[0].message,'Edited local text');
+    assert.deepEqual(edits,[],'no server queue edit or read request');
+    console.log('queue edit fixture: waiting text preserved; local unsent edit sends edited text once');
+  } catch(error){console.error((await queuePage.locator('body').innerText()).slice(-1800));throw error;} finally {await queuePage.close();}
   const settingsPage=await browser.newPage({viewport:{width:1363,height:820}});
   settingsPage.on("pageerror", error=>console.error(error.message));
   try {
