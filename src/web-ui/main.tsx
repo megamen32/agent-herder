@@ -34,7 +34,7 @@ import {useFleetDirectory} from './fleet/use-directory.js';
 import {isFleetSessionLink,localSessionReadKey} from './session-list.js';
 import {mergeActiveActivity} from './active-activity.js';
 import {useActiveActivity} from './use-active-activity.js';
-import {SessionInspector, statusLabel, statusClass, formatLoadTiming, type HerderSession, type WebAutopilotSession, type WebSessionAutostart} from './session-activity-panel.js';
+import {SessionInspector, statusLabel, statusClass, formatLoadTiming, useSessionAutomation, type HerderSession} from './session-activity-panel.js';
 import {type SessionStatusFilter} from './session-list-quick-filters.js';
 import {useSessionFacts} from './use-session-facts.js';
 import {initialPanelLayout, isEmbeddedLhc, writePanelLayout, type PanelLayout} from './ui-layout.js';
@@ -438,12 +438,6 @@ function App() {
   const [showSessionSearch, setShowSessionSearch] = React.useState(false);
   const [sessionSearch, setSessionSearch] = React.useState(() => readSessionSearchPreferences(window.localStorage).query);
   React.useEffect(() => { writeSessionSearchPreferences(window.localStorage, { query: sessionSearch }); }, [sessionSearch]);
-  const [autopilotSession, setAutopilotSession] = React.useState<WebAutopilotSession>();
-  const [autopilotSessionSaving, setAutopilotSessionSaving] = React.useState(false);
-  const [autopilotSessionError, setAutopilotSessionError] = React.useState<string>();
-  const [sessionAutostart, setSessionAutostart] = React.useState<WebSessionAutostart>();
-  const [sessionAutostartSaving, setSessionAutostartSaving] = React.useState(false);
-  const [sessionAutostartError, setSessionAutostartError] = React.useState<string>();
   const [permissionModeRead, setPermissionModeRead] = React.useState<PermissionModeRead>();
   const [permissionModeLoading, setPermissionModeLoading] = React.useState(false);
   const permissionModeReadOwner = React.useRef<string | undefined>(undefined);
@@ -938,45 +932,8 @@ function App() {
       void readLocalTranscript(currentLocalTranscript.nextCursor);
     }
   },[turnFocusKey,currentLocalTranscript,linkedTurnId,localTranscriptLoading,readLocalTranscript]);
-  React.useEffect(() => {
-    if (!activeSession || !(activeSession.harness in AUTOPILOT_HARNESS_LABELS)) {
-      setAutopilotSession(undefined);
-      return;
-    }
-    let cancelled = false;
-    setAutopilotSession(undefined);
-    const path = `/api/autopilot/sessions/${encodeURIComponent(activeSession.harness)}/${encodeURIComponent(activeSession.id)}?cwd=${encodeURIComponent(activeSession.cwd)}`;
-    void api<WebAutopilotSession>(path).then((state) => {
-      if (cancelled) return;
-      setAutopilotSession(state);
-      setAutopilotSessionError(undefined);
-    }).catch((error) => {
-      if (cancelled) return;
-      setAutopilotSession(undefined);
-      setAutopilotSessionError((error as Error).message);
-    });
-    return () => { cancelled = true; };
-  }, [activeSession?.harness, activeSession?.id]);
-  React.useEffect(() => {
-    if (!activeSession || !AUTOCONTINUE_HARNESSES.has(activeSession.harness)) {
-      setSessionAutostart(undefined);
-      setSessionAutostartError(undefined);
-      return;
-    }
-    let cancelled = false;
-    setSessionAutostart(undefined);
-    const path = `/api/session-autostart/sessions/${encodeURIComponent(activeSession.harness)}/${encodeURIComponent(activeSession.id)}?cwd=${encodeURIComponent(activeSession.cwd)}`;
-    void api<WebSessionAutostart>(path).then((state) => {
-      if (cancelled) return;
-      setSessionAutostart(state);
-      setSessionAutostartError(undefined);
-    }).catch((error) => {
-      if (cancelled) return;
-      setSessionAutostart(undefined);
-      setSessionAutostartError((error as Error).message);
-    });
-    return () => { cancelled = true; };
-  }, [activeSession?.harness, activeSession?.id]);
+  const {autopilotSession, autopilotSessionSaving, autopilotSessionError, toggleAutopilotSession, inheritAutopilotSession, refreshAutopilotSession,
+    sessionAutostart, sessionAutostartSaving, sessionAutostartError, toggleSessionAutostart, inheritSessionAutostart, refreshSessionAutostart} = useSessionAutomation(api, activeSession);
   const currentPage=chatPageRef.current?.key===query?chatPage:undefined;
   const listOptions=chatPage?.options??{hosts:[],cwds:[],projects:[],harnesses:[]};
   const effectiveListSettings=currentPage?.applied??chatFilters(params,listOptions);
@@ -999,75 +956,10 @@ function App() {
     if (!currentPage || activeKey && (activeKey === deepLinkKey || visibleSessionEntries.some(({ session }) => keyOf(session) === activeKey))) return;
     const first=visibleSessionEntries.find(e=>!e.session.remote);selectSession(first ? keyOf(first.session) : undefined, first?.session.hostId);
   }, [activeKey, visibleSessionEntries, deepLinkKey, selectSession]);
-  const toggleAutopilotSession = async () => {
-    if (!activeSession || !autopilotSession || autopilotSessionSaving) return;
-    setAutopilotSessionSaving(true);
-    setAutopilotSessionError(undefined);
-    try {
-      const state = await api<WebAutopilotSession>(`/api/autopilot/sessions/${encodeURIComponent(activeSession.harness)}/${encodeURIComponent(activeSession.id)}`, {
-        method: "PUT",
-        body: JSON.stringify({ enabled: !autopilotSession.enabled, cwd: activeSession.cwd }),
-      });
-      setAutopilotSession(state);
-    } catch (error) {
-      setAutopilotSessionError((error as Error).message);
-    } finally {
-      setAutopilotSessionSaving(false);
-    }
-  };
-  const inheritAutopilotSession = async () => {
-    if (!activeSession || autopilotSessionSaving) return;
-    setAutopilotSessionSaving(true);
-    setAutopilotSessionError(undefined);
-    try {
-      const state = await api<WebAutopilotSession>(`/api/autopilot/sessions/${encodeURIComponent(activeSession.harness)}/${encodeURIComponent(activeSession.id)}?cwd=${encodeURIComponent(activeSession.cwd)}`, { method: "DELETE" });
-      setAutopilotSession(state);
-    } catch (error) {
-      setAutopilotSessionError((error as Error).message);
-    } finally {
-      setAutopilotSessionSaving(false);
-    }
-  };
-  const toggleSessionAutostart = async () => {
-    if (!activeSession || !sessionAutostart || sessionAutostartSaving) return;
-    setSessionAutostartSaving(true);
-    setSessionAutostartError(undefined);
-    try {
-      const state = await api<WebSessionAutostart>(`/api/session-autostart/sessions/${encodeURIComponent(activeSession.harness)}/${encodeURIComponent(activeSession.id)}`, {
-        method: "PUT",
-        body: JSON.stringify({ enabled: !sessionAutostart.enabled, cwd: activeSession.cwd }),
-      });
-      setSessionAutostart(state);
-    } catch (error) {
-      setSessionAutostartError((error as Error).message);
-    } finally {
-      setSessionAutostartSaving(false);
-    }
-  };
-  const inheritSessionAutostart = async () => {
-    if (!activeSession || sessionAutostartSaving) return;
-    setSessionAutostartSaving(true);
-    setSessionAutostartError(undefined);
-    try {
-      const state = await api<WebSessionAutostart>(`/api/session-autostart/sessions/${encodeURIComponent(activeSession.harness)}/${encodeURIComponent(activeSession.id)}?cwd=${encodeURIComponent(activeSession.cwd)}`, { method: "DELETE" });
-      setSessionAutostart(state);
-    } catch (error) {
-      setSessionAutostartError((error as Error).message);
-    } finally {
-      setSessionAutostartSaving(false);
-    }
-  };
-  const saveAutopilotPolicy = () => automation.saveAutopilotPolicy(activeSession ? async () => {
-    const state = await api<WebAutopilotSession>(`/api/autopilot/sessions/${encodeURIComponent(activeSession.harness)}/${encodeURIComponent(activeSession.id)}?cwd=${encodeURIComponent(activeSession.cwd)}`);
-    setAutopilotSession(state);
-  } : undefined);
-  const toggleContinuationHarness = (harness: AutocontinueHarness) => automation.toggleContinuationHarness(harness, activeSession?.harness === harness ? async () => {
-    setSessionAutostart(await api<WebSessionAutostart>(`/api/session-autostart/sessions/${encodeURIComponent(activeSession.harness)}/${encodeURIComponent(activeSession.id)}?cwd=${encodeURIComponent(activeSession.cwd)}`));
-  } : undefined);
+  const saveAutopilotPolicy = () => automation.saveAutopilotPolicy(activeSession ? refreshAutopilotSession : undefined);
+  const toggleContinuationHarness = (harness: AutocontinueHarness) => automation.toggleContinuationHarness(harness, activeSession?.harness === harness ? refreshSessionAutostart : undefined);
   React.useEffect(() => { if (automationSettings) void loadRuntimeModels(); }, [automationSettings, loadRuntimeModels]);
-  const toggleGlobalContinuation = () => automation.toggleGlobalContinuation(activeSession && AUTOCONTINUE_HARNESSES.has(activeSession.harness) ? async () => {
-    setSessionAutostart(await api<WebSessionAutostart>(`/api/session-autostart/sessions/${encodeURIComponent(activeSession.harness)}/${encodeURIComponent(activeSession.id)}?cwd=${encodeURIComponent(activeSession.cwd)}`));
-  } : undefined);
+  const toggleGlobalContinuation = () => automation.toggleGlobalContinuation(activeSession && AUTOCONTINUE_HARNESSES.has(activeSession.harness) ? refreshSessionAutostart : undefined);
   const loadCreateModels = async (harness: string, preferCurrent = false, pollAttempt = 0) => {
     const requestId = ++createModelRequestRef.current;
     try {

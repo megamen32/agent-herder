@@ -98,3 +98,35 @@ describe("automation settings hook ownership", () => {
     expect(writes).toBe(2);
   });
 });
+
+describe("session automation selection isolation", () => {
+  const first = {harness:"chatgpt", id:"a", hostId:"fixture", cwd:"/a"};
+  const second = {...first, id:"b", cwd:"/b"};
+  const a = {harness:"chatgpt", sessionId:"a", enabled:false, source:"session"} as const;
+  const b = {...a, sessionId:"b", enabled:true};
+  it("shows only the current exact selection and rejects a delayed prior write or refresh", async () => {
+    const scoped = await import("../src/web-ui/session-activity-panel.js");
+    const current = {scope:second, value:b};
+    expect(scoped.sessionAutomationView(first,current).value).toBeUndefined();
+    expect(scoped.sessionAutomationTransition(current,first,{value:a,error:"old failure"})).toEqual(current);
+    expect(scoped.sessionAutomationView(second,current).value).toEqual(b);
+  });
+  it("refreshes only a revisited logical policy target after an earlier write settles", async () => {
+    const {revisitNeedsAutomationRead} = await import("../src/web-ui/session-activity-panel.js");
+    expect(revisitNeedsAutomationRead(first, first)).toBe(false);
+    expect(revisitNeedsAutomationRead(first, second)).toBe(false);
+    expect(revisitNeedsAutomationRead(first, undefined)).toBe(false);
+    expect(revisitNeedsAutomationRead(first, {...first})).toBe(true);
+    // Existing server policy keys are harness/id; cwd and host are not new grants.
+    const laterVisit = {...first, hostId:"different", cwd:"/other"};
+    expect(revisitNeedsAutomationRead(first, laterVisit)).toBe(true);
+    expect(revisitNeedsAutomationRead(first, {...first, harness:"codex"})).toBe(false);
+  });
+  it("does not reuse an earlier visit or a foreign reply", async () => {
+    const scoped = await import("../src/web-ui/session-activity-panel.js");
+    const current = {scope:first, value:a};
+    expect(scoped.sessionAutomationView({...first},current).value).toBeUndefined();
+    expect(scoped.sessionAutomationView(first,{scope:first,value:b}).value).toBeUndefined();
+    expect(typeof scoped.useSessionAutomation).toBe("function");
+  });
+});
