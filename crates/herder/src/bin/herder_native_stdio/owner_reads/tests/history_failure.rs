@@ -4,13 +4,13 @@ use super::*;
 fn mcp_limit_read_uses_the_authorized_native_session() {
     let mut f = Fixture::new();
     f.policy.harness = "claude".into();
-    f.own();
-    let call = catalog::dispatch("session_status", json!({"session_ref":"owned","include_limit":true})).unwrap();
+    f.create("alice", "owned", &f.policy.instance, "chan_01Room");
+    let call = catalog::dispatch("session_status", json!({"session_ref":"claude-web:chan_01Room","include_limit":true})).unwrap();
     assert_eq!(call.access, catalog::Access::Read);
     let data = payload(f.invoke(call.request.into_owner_read(), |method, params| {
         assert_eq!(method, "getSession");
-        assert_eq!(params, json!({"id":"native-owned","options":{"includeLimit":true}}));
-        Ok(json!({"id":"native-owned","meta":{"limit":{"status":"limited"}}}))
+        assert_eq!(params, json!({"id":"chan_01Room","options":{"includeLimit":true}}));
+        Ok(json!({"id":"chan_01Room","meta":{"limit":{"status":"limited"}}}))
     }));
     assert_eq!(data["limit"]["status"], "limited");
 }
