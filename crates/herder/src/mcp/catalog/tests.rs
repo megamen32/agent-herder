@@ -131,3 +131,15 @@ fn panel_permission_reply_is_not_a_public_tool_or_serializable_action() {
     assert!(!discovery().iter().any(|tool|tool.name.contains("permission_reply_for_panel")
         ||tool.input_schema.to_string().contains("permission_reply_for_panel")));
 }
+
+
+#[test]
+fn panel_rename_is_not_public_or_serializable() {
+    let value=json!({"action":"rename_for_panel","session_ref":"s","instance_ref":"i","host_id":"h","harness":"opencode","native_session_id":"native","title":"new"});
+    assert!(serde_json::from_value::<Session>(value.clone()).is_err());
+    assert!(serde_json::to_value(Session::RenameForPanel{session_ref:"s".into(),instance_ref:"i".into(),host_id:"h".into(),harness:"opencode".into(),native_session_id:"native".into(),operation_id:None,expected_prior_title:None,title:None,prior_unknown_acknowledged:false}).is_err());
+    assert!(dispatch("session",value.clone()).is_err());
+    assert!(dispatch("session_rename_for_panel",value).is_err());
+    assert!(action_access("session","rename_for_panel").is_none());
+    assert!(!legacy_schema("session").unwrap().to_string().contains("rename_for_panel"));
+}

@@ -278,6 +278,7 @@ fn execute(mut e: Edge<'_>, host: &str, call: &Call, now: &str) -> Reply {
     let ok = json!({"ok":true,"sessionId":id});
     match method {
         "renameSession" => {
+            if o.get("expectedPriorTitle").is_some() { return Err(REFUSED); }
             let title = o["title"].as_str().ok_or(REFUSED)?.trim();
             e.name(id, title).map_err(|_| unknown(id))?;
             Ok(json!({"ok":true,"sessionId":id,"title":title,"previousTitle":t["name"]}))

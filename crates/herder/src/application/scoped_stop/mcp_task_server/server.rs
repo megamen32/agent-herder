@@ -300,6 +300,15 @@ impl ScopedTaskServer {
         }).await
     }
 
+    /// Internal exact owner-bound rename, not a discoverable MCP tool.
+    pub async fn panel_rename(&self, session_ref:String, instance_ref:String, host_id:String, harness:String, native_session_id:String,
+        operation_id:Option<String>, expected_prior_title:Option<String>, title:Option<String>, prior_unknown_acknowledged:bool) -> Option<CallToolResult> {
+        let access=if operation_id.is_some(){catalog::Access::Mutate}else{catalog::Access::Read};
+        self.inner.call_application_entry(catalog::Dispatched{request:catalog::Request::Session(catalog::Session::RenameForPanel{
+            session_ref,instance_ref,host_id,harness,native_session_id,operation_id,expected_prior_title,title,prior_unknown_acknowledged
+        }),access}).await
+    }
+
     /// Deliver a verified webhook event through the same owner application
     /// used by the native MCP path.
     pub async fn workflow_trigger(&self, event: Value) -> Option<CallToolResult> {

@@ -83,7 +83,7 @@ pub(super) fn params(method: &str, mut v: Value, browser: bool) -> Result<Params
         "createSession" | "createSessionWithOptions" => {
             exact(&o["name"]) && o["cwd"].as_str().is_some_and(|s| s.starts_with('/'))
         }
-        "renameSession" => exact(&o["title"]),
+        "renameSession" => exact(&o["title"]) && o.get("expectedPriorTitle").is_none_or(exact),
         "compactSession" => exact(&o["inputId"]),
         "sendMessage" | "sendActiveMessage" => {
             o["message"]

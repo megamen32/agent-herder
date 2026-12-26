@@ -321,10 +321,28 @@ pub(super) async fn run(peer: &OpenCodeConnection, c: &Call, id: &str) -> Reply 
             Ok(result)
         }
         "renameSession" | "setPermissions" => {
-            let body = patch(method, p.options.clone().ok_or(BAD)?)?;
+            let options = p.options.clone().ok_or(BAD)?;
+            let body = patch(method, options.clone())?;
+            let expected = if method == "renameSession" {
+                let o: wire::RenameOptions = serde_json::from_value(options).map_err(|_| BAD)?;
+                o.expected_prior_title
+            } else { None };
+            if let Some(prior) = expected.as_deref() {
+                if row["title"].as_str() != Some(prior) {
+                    return Ok(json!({"ok":false,"sessionId":id,"renameReceiptType":"rename-expected-title-v1",
+                        "state":"not_attempted","expectedPriorTitle":prior,"title":body["title"],"nonRetryable":false}));
+                }
+            }
             // Even a lost PATCH response can be reconciled by exact readback.
             let _ = write(peer, Method::PATCH, &path, Some(&body)).await;
-            Ok(confirmed(&row, &body, read(peer, id).await.ok().as_ref()))
+            let mut result=confirmed(&row, &body, read(peer, id).await.ok().as_ref());
+            if let Some(prior)=expected {
+                result["renameReceiptType"]=json!("rename-expected-title-v1");
+                result["state"]=json!(if result["ok"]==true {"confirmed"} else {"unknown"});
+                result["expectedPriorTitle"]=json!(prior);
+                result["title"]=body["title"].clone();
+            }
+            Ok(result)
         }
         "recover" | "forkSession" => {
             let prompt = p

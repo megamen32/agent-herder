@@ -108,7 +108,7 @@ jobs:
           echo "PLAYWRIGHT_BROWSERS_PATH=$RUNNER_TEMP/herder-playwright-browsers" >> "$GITHUB_ENV"
           PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/herder-playwright-browsers" \
             node "$RUNNER_TEMP/herder-recovery-cli/node_modules/playwright-core/cli.js" install chromium --no-shell
-      - name: Verify informed ordered permission panel using the pinned Chromium
+      - name: Verify informed permission and session inspector panels using pinned Chromium
         if: steps.needed.outputs.permission_ui == 'true'
         shell: bash
         run: |
@@ -120,6 +120,7 @@ jobs:
           export HERDER_FIXTURE_CHROMIUM="$(node --input-type=module -e 'const {chromium}=await import(process.env.PLAYWRIGHT_MODULE); console.log(chromium.executablePath())')"
           mkdir -p "$RUNNER_TEMP/browser-fixture"
           node tests/native/web_ui_permission_reply.mjs | tee "$RUNNER_TEMP/browser-fixture/permission-panel.log"
+          node tests/native/web_ui_session_inspector.mjs | tee "$RUNNER_TEMP/browser-fixture/session-inspector.log"
       - name: Deliveries, recovery, sends and pages at once
         if: steps.needed.outputs.run == 'true'
         shell: bash

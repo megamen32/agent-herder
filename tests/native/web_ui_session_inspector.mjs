@@ -62,7 +62,8 @@ try {
     let releaseRead, seenRead;
     const delayed=new Promise(resolve=>{releaseRead=resolve});
     const readStarted=new Promise(resolve=>{seenRead=resolve});
-    const writes=[], stopReads=[], unexpected=[];
+    const writes=[], stopReads=[], unexpected=[], renames=[];
+    let renameMode="confirmed", nativeTitle="Label fixture", priorUnknown=false;
     let stopState='active', delayStop=false, releaseStop, seenStop, releaseHostB, seenHostB, settledStop;
     const heldStop=new Promise(resolve=>{releaseStop=resolve});
     const stopStarted=new Promise(resolve=>{seenStop=resolve});
@@ -75,6 +76,18 @@ try {
       if(url.origin!==origin)return route.abort();
       if(url.pathname==='/')return route.fulfill({contentType:'text/html',body:await fs.readFile(path.join(root,'index.html'))});
       if(url.pathname.startsWith('/assets/'))return route.fulfill({path:path.join(root,url.pathname)});
+      if(url.pathname.endsWith('/rename')){
+        assert.equal(url.pathname,'/api/sessions/chatgpt/'+encodeURIComponent(id)+'/rename');
+        const target={hostId,harness:'chatgpt',sessionId:id};
+        if(method==='GET'){
+          assert.equal(url.searchParams.get('hostId'),hostId);
+          return route.fulfill({json:renameMode==='unsupported'?{target,state:'unsupported'}:{target,state:'available',title:nativeTitle,...(priorUnknown?{priorUnknown:true}:{})}});
+        }
+        const body=route.request().postDataJSON();renames.push(body);
+        if(renameMode==='confirmed')nativeTitle=body.title;
+        if(renameMode==='unknown')priorUnknown=true;
+        return route.fulfill({json:{target,state:renameMode,operationId:body.operationId,previousTitle:body.expectedPriorTitle,title:body.title}});
+      }
       if(url.pathname==='/api/state-separation'){
         assert.equal(method,'GET');
         const host=url.searchParams.get('hostId');assert.ok([hostId,hostB].includes(host));
@@ -118,6 +131,50 @@ try {
     await labels.getByRole('button',{name:'Сохранить',exact:true}).click();
     await labels.getByText(/Метка сохранена/).waitFor();
     assert.deepEqual(writes,[{sessionId:id,harness:'chatgpt',hostId,project:'typed draft'}]);
+    assert.equal(renames.length,0,'ordinary label Save must never rename');
+    const rename=page.getByRole('region',{name:'Нативное имя сессии'});
+    await rename.waitFor({timeout:3000});
+    await rename.getByRole('button',{name:'Подготовить переименование'}).click();
+    await rename.getByText('Label fixture',{exact:true}).waitFor();
+    const proposed=rename.getByLabel('Новое нативное имя',{exact:true});
+    assert.match(await proposed.inputValue(),/typed draft/);
+    await proposed.fill('Explicit new title');
+    assert.equal(renames.length,0);
+    await rename.getByRole('button',{name:'Переименовать сессию',exact:true}).click();
+    await rename.getByText('Нативное имя подтверждено: «Explicit new title»').waitFor();
+    assert.equal(renames.length,1);
+    assert.equal(renames[0].hostId,hostId);
+    assert.equal(renames[0].expectedPriorTitle,'Label fixture');
+    assert.equal(renames[0].title,'Explicit new title');
+    assert.match(renames[0].operationId,/^[a-f0-9-]{36}$/);
+    assert.equal(renames[0].priorUnknownAcknowledged,false);
+    renameMode='unsupported';
+    await rename.getByRole('button',{name:'Подготовить переименование'}).click();
+    await rename.getByText(/Нативное переименование недоступно/).waitFor();
+    assert.equal(await rename.getByRole('button',{name:'Переименовать сессию',exact:true}).count(),0);
+    renameMode='unknown';
+    await rename.getByRole('button',{name:'Подготовить переименование'}).click();
+    await rename.getByText('Explicit new title',{exact:true}).waitFor();
+    await rename.getByLabel('Новое нативное имя',{exact:true}).fill('Second explicit title');
+    await rename.getByRole('button',{name:'Переименовать сессию',exact:true}).click();
+    await rename.getByText(/Исход переименования неизвестен/).waitFor();
+    assert.equal(renames.length,2);
+    assert.equal(await rename.getByRole('button',{name:'Переименовать сессию',exact:true}).count(),0);
+    await rename.getByRole('button',{name:'Подготовить переименование'}).waitFor();
+    renameMode='confirmed';nativeTitle='Current native title';
+    await rename.getByRole('button',{name:'Подготовить переименование'}).click();
+    await rename.getByText('Current native title',{exact:true}).waitFor();
+    await rename.getByText(/Предыдущий исход неизвестен.*поздн/).waitFor();
+    assert.equal(renames.length,2,'preview does not retry or automatically rename');
+    await rename.getByLabel('Новое нативное имя',{exact:true}).fill('Third explicit title');
+    await rename.getByRole('button',{name:'Переименовать сессию',exact:true}).click();
+    await rename.getByText('Нативное имя подтверждено: «Third explicit title»').waitFor();
+    assert.equal(renames.length,3);
+    assert.equal(renames[2].expectedPriorTitle,'Current native title');
+    assert.notEqual(renames[2].operationId,renames[1].operationId);
+    assert.equal(renames[1].priorUnknownAcknowledged,false);
+    assert.equal(renames[2].priorUnknownAcknowledged,true,'explicit warned action acknowledges delayed previous risk');
+    console.log('native rename fixture: saved-label-only proposal, one explicit confirmed write, unsupported and uncertain fences');
     const stop=page.getByRole('region',{name:'Явная остановка сессии'});
     await stop.waitFor({timeout:3000});
     assert.equal(stopReads.length,0,'opening inspector never automatically probes the global diagnostic');
