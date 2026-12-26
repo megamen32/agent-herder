@@ -1,5 +1,10 @@
 use super::*;
 
+pub(super) fn delivery_key(owner: &str, instance: &str, workflow: &str, key: &str) -> String {
+    let scope = json!([owner, instance, workflow, key]);
+    format!("workflow-key:{}", digest(scope.to_string().as_bytes()))
+}
+
 impl WorkflowApplication {
     pub(super) async fn execute_immediate(&self, run_id: &str, call: &PendingCall) -> Result<Value, String> {
         #[cfg(test)]
@@ -39,7 +44,15 @@ impl WorkflowApplication {
                 let message = call.args["message"]
                     .as_str()
                     .ok_or_else(|| "deliver message is required".to_owned())?;
-                self.deliver_value(host, session_ref, message, &call.key)
+                let key = match call.args.get("request_key") {
+                    None => format!("workflow:{}", call.key),
+                    Some(value) => {
+                        let key = value.as_str().filter(|k| !k.trim().is_empty()).ok_or("empty delivery key")?;
+                        let (workflow, _) = self.workflow_identity_for_run(run_id)?;
+                        delivery_key(self.owner_principal().ok_or("missing workflow owner")?, &host.instance_ref, &workflow, key)
+                    }
+                };
+                self.deliver_value(host, session_ref, message, &key)
                     .await
             }
             "callback" => {
@@ -132,11 +145,11 @@ impl WorkflowApplication {
                     }
                     Err(_) => return Err(format!("herder {tool} is not a known read")),
                 };
-                // The shared list is the one thing a workflow changes here: it needs no
-                // session and no model, and a relay to ourselves only adds a queue.
-                if dispatched.access != catalog::Access::Read && tool != "goal_set" {
+                let letter = tool == "mailbox_post" && arguments.get("nonce")
+                    .and_then(Value::as_str).is_some_and(|nonce| !nonce.trim().is_empty() && nonce.len() <= 128);
+                if dispatched.access != catalog::Access::Read && tool != "goal_set" && !letter {
                     return Err(format!(
-                        "herder() only reads: {tool} is not a read operation or goal_set"
+                        "herder() only reads except goal_set and mailbox_post with a nonce: refused {tool}"
                     ));
                 }
                 let fleet_limit = matches!(&dispatched.request, catalog::Request::Session(
@@ -361,15 +374,17 @@ impl WorkflowApplication {
             message: message.to_owned(),
             attachments: None,
             mode: catalog::DeliveryMode::Start,
-            request_key: format!("workflow:{key}"),
+            request_key: key.to_owned(),
             sender: None,
             expected_turn: None,
         });
-        let result = host
-            .deliver
+        let channel = crate::application::claude_web_parent::cloud_channel(session_ref).is_some();
+        let port = FLEET.get().filter(|_| channel).unwrap_or(&host.deliver);
+        let result = port
             .call(&host.identity, request)
             .await
-            .ok_or_else(|| "workflow delivery is unavailable".to_owned())?;
+            .ok_or_else(|| if channel { json!({"effect":"none","code":"channel_owner_unavailable"}).to_string() }
+                else { "workflow delivery is unavailable".to_owned() })?;
         if result.is_error == Some(true) {
             return Err(result
                 .structured_content

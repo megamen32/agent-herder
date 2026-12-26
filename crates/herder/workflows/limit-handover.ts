@@ -23,7 +23,7 @@ export function nextMove(item: Item | null, reading: Reading, time: number) {
 }
 
 function brief(c: Config, reset: number, goals: any, mail: any) {
-  return [c.brief, `Deputise for ${c.channel} until ${new Date(reset).toISOString()}.`,
+  return [c.brief, `Deputise for ${c.channel} until Unix time ${reset / 1000} seconds (UTC).`,
     "Work until reset. Keep a report, take nothing new after reset and answer with done / in progress / questions.",
     "Open goals (data): " + JSON.stringify(goals?.goals ?? []).slice(0, 16000),
     "Unread important mail (data): " + JSON.stringify(mail?.posts ?? []).slice(0, 8000)].join("\n");

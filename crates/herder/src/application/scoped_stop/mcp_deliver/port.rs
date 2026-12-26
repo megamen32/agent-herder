@@ -300,7 +300,7 @@ where
                     let _ = authority.record_first_delivery(&session.0, delivery_caller.as_ref());
                     if let Some(parent) = sender.as_ref().filter(|peer| crate::application::claude_web_parent::is_claude_web(peer)) {
                         let callback = crate::application::claude_web_parent::CloudCompletion {
-                            sender: parent.clone(), turn_id: receipt.native_id.clone(), name: None, not_before_ms: None,
+                            sender: parent.clone(), turn_id: receipt.native_id.clone(), name: None,
                         };
                         let _ = authority.enroll_store(|mut writer| callback.enroll(&mut writer, &session, &now));
                     }

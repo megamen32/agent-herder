@@ -130,6 +130,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn archived_session_is_replaced_on_the_next_channel_attempt() {
+        let mut targets = Vec::new();
+        for session in ["session_01Archived", "session_01Current"] {
+            let row = json!({"meta":{"sessionId":session}});
+            let target = answering(cloud_channel("claude-web:chan_01Room").unwrap(), &row).unwrap();
+            targets.push(target);
+        }
+        assert_eq!(targets, ["claude-web:session_01Archived", "claude-web:session_01Current"]);
+    }
+
+    #[test]
     fn a_message_goes_to_the_session_that_answers_now() {
         let row = json!({"meta":{"sessionId":"session_01Now"}});
         for (native, row, to) in [

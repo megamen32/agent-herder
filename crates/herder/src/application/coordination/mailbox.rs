@@ -155,6 +155,7 @@ fn post_json(post: &Post) -> Value {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ReadArgs {
+    unread_role: Option<String>,
     topic: String,
     me: Option<String>,
     cursor: Option<u64>,
@@ -403,6 +404,11 @@ fn dispatch(store: &ChannelStore, name: &str, mut args: Value, ctx: &Context) ->
             let me = args.me.as_deref().map(validate_member).transpose()?;
             let path = topic_path(store, &args.topic)?;
             let limit = args.limit.unwrap_or(50).clamp(1, MAX_READ);
+            if let Some(role) = args.unread_role {
+                return store.transact(&path, |channel| Outcome {
+                    line: None, result: super::mailbox_view::role_preview(channel, &role, limit, ctx.now_ms),
+                }).map_err(io);
+            }
             let names = args.tags.unwrap_or_default();
             let tags: Vec<Tag> = names.iter().filter_map(|name| Tag::parse(name)).collect();
             let ask = Ask {

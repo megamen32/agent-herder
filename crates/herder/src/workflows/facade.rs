@@ -49,8 +49,8 @@ interface ExecResult {
 /** Configuration/spawn errors reject with code; nonzero exit codes resolve normally. */
 interface ExecError extends Error { code: string; executionId?: string; }
 declare function exec(options: ExecOptions): Promise<ExecResult>;
-/** Send `message` to an existing session. The delivery key follows from the call position, so a replay reuses it. */
-declare function deliver(value: { session_ref: string; message: string } | { sessionRef: string; message: string }): Promise<null>;
+/** A supplied key is stable across runs of this owner's workflow. Otherwise the call position determines it. */
+declare function deliver(value: ({ session_ref: string } | { sessionRef: string }) & { message: string; request_key?: string }): Promise<null>;
 /** Send `text` to a Claude cloud session. */
 declare function callback(sessionId: string, text: string): Promise<null>;
 /** Current time in milliseconds since the Unix epoch; journaled, so a replay sees the same value. */
@@ -134,7 +134,7 @@ interface GitBranch {
   /** Directory of the worktree holding the local branch, when there is one. */
   worktree_path: string | null;
 }
-/** Read herder's own data in the host process under the caller's rights. `tool` is a flat herder tool name and `args` its arguments, for example "session_list" with {}. Only operations that read are accepted; anything that changes state is refused. Resolves to the structured result; a refused or failed read rejects with the reason. One call is limited to 20 s. */
+/** Local reads under the caller's rights, plus goal_set and mailbox_post with a nonce. One call is limited to 20 s. */
 declare function herder(tool: string, args: { [key: string]: unknown }): Promise<any>;
 type WorkflowSecretValue = string | { secretRef: string };
 interface WorkflowHttpRequest {

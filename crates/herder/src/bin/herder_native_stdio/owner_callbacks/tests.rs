@@ -243,7 +243,7 @@ fn registration_keys_distinguish_same_child_parent_and_completion() {
     row.completion = Some(CloudCompletion {
         sender: parent,
         turn_id: "turn".into(),
-        name: None, not_before_ms: None,
+        name: None,
     });
     let explicit = key(&row);
     let seen = HashMap::from([(base.clone(), CallbackStamp::settled(7))]);

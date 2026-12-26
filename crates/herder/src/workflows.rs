@@ -112,5 +112,3 @@ mod app_ask_fail;
 
 #[cfg(test)]
 mod tests;
-mod native_decision;
-pub use native_decision::native_decision;
