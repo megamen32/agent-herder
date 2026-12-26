@@ -10,6 +10,9 @@ import {SESSION_LIST_SHOW_COMPLETED_ARIA, SESSION_LIST_SHOW_COMPLETED_HINT, SESS
 import {RescanButton} from './rescan-button.js';
 import type {ViewCacheSettings} from './fleet/view-cache.js';
 import {dotDisplayActivity, dotDisplayLabel} from './fleet/RemoteSessionView.js';
+import {SessionWorkTarget, cleanSessionTitle, statusLabel, statusClass, formatLoadTiming, type WorkTargetHost} from './session-work-target.js';
+import type {PanelLayout} from './ui-layout.js';
+import type {MeshAddress} from '../mesh/protocol.js';
 import './session-sidebar.css';
 
 /** Display-only override for an already-listed terminal row with fresh, exact activity proof. */
@@ -159,65 +162,6 @@ export function SessionSidebarRow({session, title, selected, pinned, canPin, can
   </div>;
 }
 
-export const statusLabel = (status: string) => {
-  switch (status) {
-    case "running": return "Работает";
-    case "needs_input": return "Ждёт ответа";
-    case "waiting": return "Ожидает выбора";
-    case "error": return "Ошибка";
-    case "idle": return "Ожидает ввода";
-    case "stopped":
-    case "completed": return "Остановлена";
-    case "archived": return "В архиве";
-    default: return status;
-  }
-};
-export const statusClass = (status: string) => {
-  switch (status) {
-    case "running": return "running";
-    case "waiting":
-    case "needs_input": return "waiting";
-    case "error": return "error";
-    case "idle": return "idle";
-    default: return "stopped";
-  }
-};
-const stripServiceMarkers = (raw: string): { text: string; attachments: number } => {
-  let text = raw;
-  let attachments = 0;
-  const requestMatch = text.match(/##\s*My\s+request:\s*/i);
-  if (requestMatch && requestMatch.index !== undefined) text = text.slice(requestMatch.index + requestMatch[0].length);
-  const filesMatch = text.match(/#\s*Files\s+(?:mentioned|pasted)\s+by\s+the\s+user[^\n]*\n?/i);
-  if (filesMatch && filesMatch.index !== undefined) {
-    const after = text.slice(filesMatch.index + filesMatch[0].length);
-    const listBlock = after.match(/^[ \t]*[-*][ \t]+[^\n]*\n?/m);
-    if (listBlock) {
-      const listEnd = after.indexOf(listBlock[0]) + (after.slice(after.indexOf(listBlock[0])).match(/^(?:[ \t]*[-*][ \t]+[^\n]*\n?)+/)?.[0].length ?? listBlock[0].length);
-      attachments = (after.slice(after.indexOf(listBlock[0]), listEnd).match(/[-*]/g) || []).length;
-      text = text.slice(0, filesMatch.index) + after.slice(listEnd);
-    } else text = text.slice(0, filesMatch.index) + after;
-  }
-  text = text
-    .replace(/##\s*codex-clipboard-\S*/gi, "")
-    .replace(/Image\s+attachment:\s*(?:true|false)/gi, "")
-    .replace(/Distinguish\s+instructions\s+in\s+attached\s+documents[^\n]*/gi, "");
-  text = text.replace(/^#{1,6}[ \t]*/gm, "").replace(/<agent-herder-[^>]*>/g, " ");
-  return { text, attachments };
-};
-export const cleanSessionTitle = (raw?: string): string => {
-  if (!raw) return "";
-  const { text, attachments } = stripServiceMarkers(raw);
-  const lines = text.split("\n").map((line) => line.trim()).filter(Boolean);
-  const chosen = lines.find((line) => !/^[-*+]\s/.test(line) && !/^</.test(line)) || lines[0] || "";
-  const clean = chosen.replace(/^[-*+]\s*/, "").trim();
-  return `${attachments > 0 ? `📎 ${attachments} ф. ` : ""}${clean}`.trim();
-};
-const cleanPreview = (raw?: string): string => {
-  if (!raw) return "";
-  const { text } = stripServiceMarkers(raw);
-  const flat = text.replace(/\s+/g, " ").trim();
-  return flat.length > 120 ? `${flat.slice(0, 120)}…` : flat;
-};
 export function EmptyChatActions({ onCreate, onShowAll, filtered }: { onCreate: () => void; onShowAll: () => void; filtered: boolean }) {
   return <div className="empty-chat-actions"><button type="button" className="quiet-button" onClick={onCreate}>Новый чат</button>{filtered && <button type="button" className="quiet-button" onClick={onShowAll}>Показать все чаты</button>}</div>;
 }
@@ -305,4 +249,39 @@ export function SessionList({ scope,onScope,onClearFilters,onCreate,error,pendin
     </div>
     {!pending && !loading && !error && !entries.length && <div className="empty-chat-mobile-actions"><EmptyChatActions filtered={Boolean(period || labels.length)} onCreate={onCreate} onShowAll={clear}/></div>}
   </nav>;
+}
+
+/** App-owned chat header state and callbacks, no additional state or effects. */
+type ChatHeaderData = {
+  showCreateSession: boolean; showWorkflows: boolean; showJobs: boolean; showStatistics: boolean; showQuota: boolean;
+  activeSession?: SessionListSession; showSessionList: (toggle?: boolean) => void;
+  loading: boolean; detailsLoading: boolean; detailsHydrating: boolean;
+  setListSettings: React.Dispatch<React.SetStateAction<SessionListSettings>>;
+  setMobileView: React.Dispatch<React.SetStateAction<"sessions" | "chat">>;
+  setLayoutField: <K extends keyof PanelLayout>(key: K, value: PanelLayout[K]) => void;
+  SHOW_DEBUG_TIMINGS: boolean; sessionsTimingMs?: number; activeKey?: string; latestTimingMs?: number; hydrateTimingMs?: number;
+  remoteSelection?: MeshAddress; workTargetHosts: WorkTargetHost[]; directory: {localHostId: string}; layout: PanelLayout;
+  chatMenuContent: React.ReactNode; loadSessions: () => Promise<unknown>; loadDetails: (key: string) => Promise<unknown>;
+  dedicatedSection: boolean; showInspector: boolean;
+  setSessionSettingsReturn: React.Dispatch<React.SetStateAction<"autocontinue" | "autopilot" | undefined>>;
+  setShowInspector: React.Dispatch<React.SetStateAction<boolean>>;
+};
+
+export function ChatHeader({data}: {data: ChatHeaderData}) {
+  const {showCreateSession, showWorkflows, showJobs, showStatistics, showQuota, activeSession, showSessionList, loading, detailsLoading, detailsHydrating, setListSettings, setMobileView, setLayoutField, SHOW_DEBUG_TIMINGS, sessionsTimingMs, activeKey, latestTimingMs, hydrateTimingMs, remoteSelection, workTargetHosts, directory, layout, chatMenuContent, loadSessions, loadDetails, dedicatedSection, showInspector, setSessionSettingsReturn, setShowInspector} = data;
+  return <header className={`chat-header ${(showCreateSession || showWorkflows || showJobs || showStatistics || showQuota) ? "chat-header-page" : "chat-header-chat"} ${activeSession ? "" : "chat-header-noactive"}`}>
+        <button className="mobile-back" onClick={() => showSessionList()} aria-label="К списку сессий">← <span>Сессии</span></button>
+        <div className="chat-heading">{showCreateSession ? <><h2>Новый чат</h2><small>Выберите среду, модель и каталог проекта.</small></> : showWorkflows ? <><h2>Рабочие процессы</h2><small>Сценарии на TypeScript, триггеры и запуски.</small></> : showJobs ? <><h2>Задачи</h2><small>Действия по расписанию и фоновые операции.</small></> : showStatistics ? <><span className="eyebrow">AGENT HERDER</span><h2>Статистика</h2><small>Реальные паттерны активности недавних сессий</small></> : showQuota ? <><span className="eyebrow">AGENT HERDER</span><h2>Квота</h2><small>Окна Codex, расход моделей, потребители</small></> : <><span className="eyebrow">{activeSession?.harness || "HERDER"}</span><h2 title={activeSession ? `${activeSession.title || activeSession.id}\n${activeSession.cwd || ""}` : undefined}>{activeSession ? (cleanSessionTitle(activeSession.title) || activeSession.id) : loading ? "Загрузка сессий…" : "Выберите сессию"}{(detailsLoading || detailsHydrating) && <span className="inline-loading-dot chat-loading-dot" role="status" aria-label="Загрузка сессии" />}</h2><small className="chat-session-state">{activeSession?.harness ? <button type="button" className="chat-harness-link" title={`Показать только сессии среды ${activeSession.harness}`} onClick={() => { setListSettings((current) => ({ ...current, harness: activeSession.harness })); setMobileView("sessions"); setLayoutField("chatListOpen", true); }}>{activeSession.harness}</button> : <span />}{activeSession && <><span aria-hidden="true"> · </span><span className={`status-label status-${statusClass(dotDisplayActivity(activeSession) ?? activeSession.status)}`}>{(dotDisplayLabel(activeSession) ?? statusLabel(activeSession.status))}</span></>}</small>{SHOW_DEBUG_TIMINGS && <div className="load-timings" role="status" aria-label="Тайминги загрузки в браузере"><span title="Страница → список сессий готов">sessions <b>{formatLoadTiming(sessionsTimingMs)}</b></span>{activeKey && <><span title="Запрос свежих ходов">latest <b>{detailsLoading ? "…" : formatLoadTiming(latestTimingMs)}</b></span><span title="Фоновая история и метрики">hydrate <b>{detailsHydrating ? "…" : formatLoadTiming(hydrateTimingMs)}</b></span></>}</div>}</>}</div>
+        {activeSession && !remoteSelection && !showCreateSession && !showWorkflows && !showJobs && !showStatistics && !showQuota && <SessionWorkTarget
+          session={{ id: activeSession.id, harness: activeSession.harness, cwd: activeSession.cwd, hostId: activeSession.hostId }}
+          hosts={workTargetHosts}
+          localHostId={directory.localHostId}
+          expanded={layout.headerOpen}
+          onExpandedChange={(value) => setLayoutField("headerOpen", value)}
+          settingsMenu={chatMenuContent}
+          onApplied={() => { void loadSessions(); if (activeKey) void loadDetails(activeKey); }} />}
+        <div className="header-actions">
+          {activeKey && !dedicatedSection && <button className={`icon-button session-inspector-button ${showInspector ? "selected-icon" : ""}`} aria-label="Панель сессии" aria-controls={showInspector ? "session-inspector" : undefined} title="Сводка, файлы и настройки сессии" aria-pressed={showInspector} onClick={() => { setSessionSettingsReturn(undefined); setShowInspector((value) => !value); }}><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.6"><path d="M4 6h16M4 12h16M4 18h16"/><circle cx="9" cy="6" r="2"/><circle cx="15" cy="12" r="2"/><circle cx="9" cy="18" r="2"/></svg></button>}
+        </div>
+      </header>;
 }

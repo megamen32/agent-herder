@@ -2,7 +2,7 @@ import {chatFilters} from "../chat-filters.js";
 import type {ChatPage} from "../web/chat-query.js";
 import { latestHistoryHarnesses, shouldLoadOlder } from "../core/history/older-history.js";
 import { detailQuery, resolveDetailHost, verifiedDetailAttributes } from './session-detail-identity.js';
-import {AUTOCONTINUE_HARNESS_IDS,loadAutocontinueHarnesses,saveAutocontinueHarness,type AutocontinueHarness,type WebSessionAutostartHarness} from "./autocontinue-harnesses.js";
+import {loadAutocontinueHarnesses,saveAutocontinueHarness,type AutocontinueHarness,type WebSessionAutostartHarness} from "./autocontinue-harnesses.js";
 import * as React from "react";
 import { requestBrowserStop } from "./browser-stop.js";
 import type { AgentActivityStatistics } from "./quota-panel.js";
@@ -25,7 +25,7 @@ import { NativePermissionStrip, decodeReadonlyPermissionMode } from "./native-pe
 import { ComposerQueue, canEditQueuedEntry, continuationEntries, deliveryHost, draftKey, hostOutbox, UnaddressedQueue, useHostDraft, pinnedHost, attachmentControls, attachmentsBlocked, attachmentUnavailable, attachmentBudgetLabel, sameAttachmentOwner, uploadComposerAttachments, photoReductionLabel, useAttachmentEpoch, type AttachmentControls, type DetailPin } from "./composer-queue.js";
 import {useHistoryUpdates,useHistoryScroll} from "./use-history-scroll.js";
 import { pausesDetailPolling, sessionDetailsErrorText } from "./session-error-text.js";
-import { HarnessAutomationSettings, withAutopilotHarness, type AutopilotHarness } from "./harness-automation-settings.js";
+import { HarnessAutomationSettings, withAutopilotHarness, AUTOPILOT_HARNESS_LABELS, AUTOCONTINUE_HARNESSES, type AutopilotHarness } from "./harness-automation-settings.js";
 import "./styles.css";
 import "./codex-theme.css";
 import "./interface-polish.css";
@@ -38,11 +38,11 @@ import {useFleetDirectory} from './fleet/use-directory.js';
 import {isFleetSessionLink,localSessionReadKey} from './session-list.js';
 import {mergeActiveActivity} from './active-activity.js';
 import {useActiveActivity} from './use-active-activity.js';
-import {SessionWorkTarget, SessionInspector, type HerderSession, type WebAutopilotSession, type WebSessionAutostart} from './session-work-target.js';
+import {SessionInspector, statusLabel, statusClass, formatLoadTiming, type HerderSession, type WebAutopilotSession, type WebSessionAutostart} from './session-work-target.js';
 import {type SessionStatusFilter} from './session-list-quick-filters.js';
 import {useSessionFacts} from './use-session-facts.js';
 import {initialPanelLayout, isEmbeddedLhc, writePanelLayout, type PanelLayout} from './ui-layout.js';
-import {HistoryRoleWarning,RemoteSessionView,dotDisplayActivity,dotDisplayLabel,TranscriptRequestOwner,fetchIntegratorTranscriptPage,firstEventIndexForTurn,integratorEventDisplay,localTranscriptAddressFor,mergeTranscriptPageIfCurrent,readSessionQueueProcessing,submitSessionQueueProcessing,transcriptForAddress,transcriptValueIfCurrent,type TranscriptUpdate,type TranscriptView} from './fleet/RemoteSessionView.js';
+import {HistoryRoleWarning,RemoteSessionView,TranscriptRequestOwner,fetchIntegratorTranscriptPage,firstEventIndexForTurn,integratorEventDisplay,localTranscriptAddressFor,mergeTranscriptPageIfCurrent,readSessionQueueProcessing,submitSessionQueueProcessing,transcriptForAddress,transcriptValueIfCurrent,type TranscriptUpdate,type TranscriptView} from './fleet/RemoteSessionView.js';
 import {SessionViewCache,indexedViewCacheStore,readViewCacheSettings,writeViewCacheSettings,type ViewCacheSettings} from './fleet/view-cache.js';
 import type {MeshAddress} from '../mesh/protocol.js';
 import { FleetCabinet } from "./fleet/FleetCabinet.js";
@@ -56,7 +56,7 @@ import { groupSessionMessages, joinAssistantTurnMessages } from "./message-group
 import { normalizeSessionMessages } from "./session-message-normalize.js";
 import { projectDeliveredChat, resolveDeliveredImages } from "./delivered-chat.js";
 import { sessionPinKey} from './session-pins.js';
-import {SessionList, EmptyChatActions, cleanSessionTitle, statusLabel, statusClass, useSessionPins, sessionAddress, restoreAddress, resolveAddressLink, selectedTurn} from './session-sidebar.js';
+import {SessionList, EmptyChatActions, ChatHeader, useSessionPins, sessionAddress, restoreAddress, resolveAddressLink, selectedTurn} from './session-sidebar.js';
 import { DetailsReadGate } from "./details-read-gate.js";
 import { MessageAdmissionDispatcher, appendOutboxEntry, beginOutboxAttempt, canDeleteOutboxEntry, canSteerOutboxEntry, cancelOutcomeOfJob, classifyMessageDelivery, deliveryConnectionFailure, deliveryModeLabel, isOutboxUnfinished, isTerminalJobState, newInputId, outboxStatusLabel, planContinuation, readDefaultDeliveryMode, readDeliveryModePinned, readOutboxJobId, readStoredOutbox, reconcileMessageStatus, removeOutboxEntry, updateOutboxEntry, withOutboxJobId, writeDefaultDeliveryMode, writeDeliveryModePinned, writeStoredOutbox, type CancelOutcome, type DeliveryMode, type OutboxEntry } from "./composer-delivery.js";
 import { formatJsonPayload, readJsonRenderingOptOut, splitSystemBlocks, writeJsonRenderingOptOut } from "./json-rendering.js";
@@ -77,54 +77,6 @@ type CabinetAdapter = { id: string; active?: boolean; capabilities?: Partial<Har
 type SessionDetails = { session: HerderSession; attachmentDelivery?: unknown; lineage?: { kind?: string; parentId?: string; role?: string; task?: string }; children?: HerderSession[]; messages: SessionMessage[]; history?: { source: string; complete: boolean } };
 type PermissionModeRead = ReturnType<typeof decodeReadonlyPermissionMode>;
 type PermissionModeAttempt = { inputId: string; expectedCurrentMode: string; mode: string; status: "unknown" | "accepted"; at: string };
-type MinimaxExecPolicyMode = "unset" | "smart" | "full" | "off";
-type MinimaxExecPolicy = { target: { hostId: string; harness: "minimax-code"; sessionId: string }; scope: "next_herder_cli_exec"; mode: MinimaxExecPolicyMode; revision: number; updatedAt: string };
-type MinimaxExecPolicyRead = { available: boolean; policy?: MinimaxExecPolicy; nativeMode?: { state: "unknown"; reason: string }; error?: string };
-function MinimaxExecPolicyPanel({ session }: { session: { hostId?: string; harness: string; id: string } }) {
-  const [read, setRead] = React.useState<MinimaxExecPolicyRead>();
-  const [choice, setChoice] = React.useState<MinimaxExecPolicyMode>("unset");
-  const [loading, setLoading] = React.useState(true);
-  const [saving, setSaving] = React.useState(false);
-  const [error, setError] = React.useState("");
-  const refresh = React.useCallback(async () => {
-    setLoading(true);
-    try {
-      const response = await fetch(`/api/sessions/minimax-code/${encodeURIComponent(session.id)}/herder-exec-policy`, { cache: "no-store", signal: AbortSignal.timeout(10_000) });
-      const next = await response.json().catch(() => undefined) as MinimaxExecPolicyRead | undefined;
-      if (!response.ok || !next?.available || !next.policy) throw new Error(next?.error || "Настройка политики недоступна.");
-      setRead(next);
-      setChoice(next.policy.mode);
-      setError("");
-    } catch (cause) { setRead(undefined); setError(cause instanceof Error ? cause.message : "Настройка политики недоступна."); }
-    finally { setLoading(false); }
-  }, [session.id]);
-  React.useEffect(() => { void refresh(); }, [refresh, session.hostId]);
-  const save = React.useCallback(async () => {
-    if (!session.hostId || !read?.policy || saving) return;
-    setSaving(true); setError("");
-    try {
-      const response = await fetch(`/api/sessions/minimax-code/${encodeURIComponent(session.id)}/herder-exec-policy`, {
-        method: "PUT", headers: { "content-type": "application/json" }, signal: AbortSignal.timeout(10_000),
-        body: JSON.stringify({ hostId: session.hostId, expectedRevision: read.policy.revision, mode: choice }),
-      });
-      const receipt = await response.json().catch(() => undefined) as { state?: string; policy?: MinimaxExecPolicy; error?: string } | undefined;
-      if (!response.ok || receipt?.state !== "configured" || !receipt.policy) throw new Error(receipt?.error || "Настройка не сохранена.");
-      setRead((current) => current ? { ...current, policy: receipt.policy } : current);
-      setChoice(receipt.policy.mode);
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Настройка не сохранена.");
-      await refresh();
-    } finally { setSaving(false); }
-  }, [session.hostId, session.id, read?.policy, choice, saving, refresh]);
-  const label = (mode: MinimaxExecPolicyMode) => mode === "unset" ? "Как сейчас (без override)" : mode === "full" ? "Полный доступ" : mode === "off" ? "Без инструментов" : "Smart";
-  return <section className="permission-mode-control" aria-label="Политика запусков MiniMax через BezHarness">
-    <div className="permission-mode-heading"><span className="eyebrow">ЗАПУСКИ ЧЕРЕЗ HERDER</span><button className="quiet-button" disabled={loading || saving} onClick={() => void refresh()}>{loading ? "Читаю…" : "Обновить"}</button></div>
-    <div className="permission-mode-facts"><span>Текущий native режим</span><strong>неизвестен</strong><span>Для новых запусков через BezHarness</span><strong>{read?.policy ? label(read.policy.mode) : "не загружено"}</strong></div>
-    <small>Политика применяется только к точному MiniMax CLI fallback. Если доступен Desktop путь, отправка с ненулевой политикой будет остановлена; BezHarness не переключает транспорт молча. Native режим сессии это не меняет.</small>
-    {read?.policy && <div className="permission-mode-editor"><label>Политика следующих запусков<select aria-label="Политика запусков MiniMax через BezHarness" value={choice} onChange={(event) => setChoice(event.target.value as MinimaxExecPolicyMode)} disabled={saving || loading}><option value="unset">{label("unset")}</option><option value="smart">{label("smart")}</option><option value="full">{label("full")}</option><option value="off">{label("off")}</option></select></label><button className="quiet-button" disabled={saving || loading || choice === read.policy.mode} onClick={() => void save()}>{saving ? "Сохраняю…" : "Сохранить для BezHarness"}</button><small>Версия настройки: {read.policy.revision}. Изменение блокируется, пока отправка в эту сессию уже принята.</small></div>}
-    {error && <small className="permission-mode-error">{error}</small>}
-  </section>;
-}
 type WebAutopilotPolicy = {
   schemaVersion: 1;
   enabled: boolean;
@@ -139,17 +91,6 @@ type WebSessionRuntimeSettings = { version: number; enabled: boolean; pinActiveS
 type WebModelOption = { model: string; harness: string };
 type HerderJobState = "queued" | "running" | "waiting" | "cancelling" | "completed" | "failed" | "cancelled" | "interrupted";
 type HerderJob = { id: string; kind: string; state: HerderJobState; createdAt: string; updatedAt: string; ownerSessionId?: string; progress?: number; statusMessage?: string; result?: unknown; error?: string; resultRef: string };
-
-const AUTOPILOT_HARNESS_LABELS: Record<AutopilotHarness, string> = {
-  codex: "Codex",
-  claude: "Claude Code",
-  opencode: "OpenCode",
-  hermes: "Hermes",
-  zcode: "ZCode",
-  chatgpt: "ChatGPT",
-  zai: "Z.ai",
-};
-const AUTOCONTINUE_HARNESSES = new Set<string>(AUTOCONTINUE_HARNESS_IDS);
 
 const api = async <T,>(path: string, init?: RequestInit): Promise<T> => {
   const response = await fetch(path, { ...init, headers: { "content-type": "application/json", ...(init?.headers || {}) } });
@@ -200,12 +141,6 @@ const formatTime = (value: string) => {
   const timestamp = Date.parse(value);
   return Number.isFinite(timestamp) ? new Intl.DateTimeFormat(undefined, { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }).format(timestamp) : "";
 };
-const formatLoadTiming = (value?: number) => {
-  if (value === undefined || !Number.isFinite(value)) return "—";
-  if (value < 1000) return `${Math.round(value)}ms`;
-  return `${(value / 1000).toFixed(value < 10_000 ? 1 : 0)}s`;
-};
-
 const formatSessionAge = (value: string, now = Date.now()) => {
   const timestamp = Date.parse(value);
   if (!Number.isFinite(timestamp)) return "";
@@ -2195,21 +2130,7 @@ function App() {
       {!detailsLoading && !cachedDetails && ["chatgpt", "zai"].includes(activeSession?.harness || "")
         && details?.history?.source === "unavailable"
         && <p className="cached-view-notice" role="status">История этого чата ещё не сохранена или сайт недоступен. <button type="button" onClick={()=>activeKey&&void loadDetails(activeKey)}>Обновить</button></p>}
-      <header className={`chat-header ${(showCreateSession || showWorkflows || showJobs || showStatistics || showQuota) ? "chat-header-page" : "chat-header-chat"} ${activeSession ? "" : "chat-header-noactive"}`}>
-        <button className="mobile-back" onClick={() => showSessionList()} aria-label="К списку сессий">← <span>Сессии</span></button>
-        <div className="chat-heading">{showCreateSession ? <><h2>Новый чат</h2><small>Выберите среду, модель и каталог проекта.</small></> : showWorkflows ? <><h2>Рабочие процессы</h2><small>Сценарии на TypeScript, триггеры и запуски.</small></> : showJobs ? <><h2>Задачи</h2><small>Действия по расписанию и фоновые операции.</small></> : showStatistics ? <><span className="eyebrow">AGENT HERDER</span><h2>Статистика</h2><small>Реальные паттерны активности недавних сессий</small></> : showQuota ? <><span className="eyebrow">AGENT HERDER</span><h2>Квота</h2><small>Окна Codex, расход моделей, потребители</small></> : <><span className="eyebrow">{activeSession?.harness || "HERDER"}</span><h2 title={activeSession ? `${activeSession.title || activeSession.id}\n${activeSession.cwd || ""}` : undefined}>{activeSession ? (cleanSessionTitle(activeSession.title) || activeSession.id) : loading ? "Загрузка сессий…" : "Выберите сессию"}{(detailsLoading || detailsHydrating) && <span className="inline-loading-dot chat-loading-dot" role="status" aria-label="Загрузка сессии" />}</h2><small className="chat-session-state">{activeSession?.harness ? <button type="button" className="chat-harness-link" title={`Показать только сессии среды ${activeSession.harness}`} onClick={() => { setListSettings((current) => ({ ...current, harness: activeSession.harness })); setMobileView("sessions"); setLayoutField("chatListOpen", true); }}>{activeSession.harness}</button> : <span />}{activeSession && <><span aria-hidden="true"> · </span><span className={`status-label status-${statusClass(dotDisplayActivity(activeSession) ?? activeSession.status)}`}>{(dotDisplayLabel(activeSession) ?? statusLabel(activeSession.status))}</span></>}</small>{SHOW_DEBUG_TIMINGS && <div className="load-timings" role="status" aria-label="Тайминги загрузки в браузере"><span title="Страница → список сессий готов">sessions <b>{formatLoadTiming(sessionsTimingMs)}</b></span>{activeKey && <><span title="Запрос свежих ходов">latest <b>{detailsLoading ? "…" : formatLoadTiming(latestTimingMs)}</b></span><span title="Фоновая история и метрики">hydrate <b>{detailsHydrating ? "…" : formatLoadTiming(hydrateTimingMs)}</b></span></>}</div>}</>}</div>
-        {activeSession && !remoteSelection && !showCreateSession && !showWorkflows && !showJobs && !showStatistics && !showQuota && <SessionWorkTarget
-          session={{ id: activeSession.id, harness: activeSession.harness, cwd: activeSession.cwd, hostId: activeSession.hostId }}
-          hosts={workTargetHosts}
-          localHostId={directory.localHostId}
-          expanded={layout.headerOpen}
-          onExpandedChange={(value) => setLayoutField("headerOpen", value)}
-          settingsMenu={chatMenuContent}
-          onApplied={() => { void loadSessions(); if (activeKey) void loadDetails(activeKey); }} />}
-        <div className="header-actions">
-          {activeKey && !dedicatedSection && <button className={`icon-button session-inspector-button ${showInspector ? "selected-icon" : ""}`} aria-label="Панель сессии" aria-controls={showInspector ? "session-inspector" : undefined} title="Сводка, файлы и настройки сессии" aria-pressed={showInspector} onClick={() => { setSessionSettingsReturn(undefined); setShowInspector((value) => !value); }}><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.6"><path d="M4 6h16M4 12h16M4 18h16"/><circle cx="9" cy="6" r="2"/><circle cx="15" cy="12" r="2"/><circle cx="9" cy="18" r="2"/></svg></button>}
-        </div>
-      </header>
+      <ChatHeader data={{showCreateSession, showWorkflows, showJobs, showStatistics, showQuota, activeSession, showSessionList, loading, detailsLoading, detailsHydrating, setListSettings, setMobileView, setLayoutField, SHOW_DEBUG_TIMINGS, sessionsTimingMs, activeKey, latestTimingMs, hydrateTimingMs, remoteSelection, workTargetHosts, directory, layout, chatMenuContent, loadSessions, loadDetails, dedicatedSection, showInspector, setSessionSettingsReturn, setShowInspector}} />
       {activeSession?.needsPermission && !remoteSelection && !showCreateSession && !showWorkflows && !showJobs && !showStatistics && !showQuota && <NativePermissionStrip key={JSON.stringify([activeSession.hostId,activeSession.harness,activeSession.id,activeSession.permissionDetails?.id])} session={activeSession} onRefresh={()=>{void loadSessions();if(activeKey)void loadDetails(activeKey,false);}}/>}
 
       {showWorkflows && <WorkflowScreen />}
@@ -2317,7 +2238,7 @@ function App() {
         </>}
       </form>}</div>}
     </section>}
-    {!dedicatedSection && activeKey && showInspector && !showCreateSession && !showWorkflows && !showStatistics && !showJobs && <SessionInspector data={{activeKey, activeSession, sessionSettingsReturn, closeSessionInspector, cleanSessionTitle, statusLabel, statusClass, sessionAutostart, sessionAutostartSaving, sessionAutostartError, inheritSessionAutostart, toggleSessionAutostart, autopilotSession, autopilotSessionSaving, autopilotSessionError, autopilotPolicyDraft, AUTOPILOT_HARNESS_LABELS, inheritAutopilotSession, toggleAutopilotSession, AUTOCONTINUE_HARNESSES, permissionModeLoading, permissionModeSaving, permissionModeRead, permissionModeChoice, permissionModeError, permissionModeAttempts, refreshPermissionModeState, setPermissionModeChoice, applyPermissionMode, MinimaxExecPolicyPanel, sessionFacts, selectedModel, details, remoteSelection, detailAttributes, detailsVerified, cachedDetails, visualizationUrl, sending, runAction, detailsError}} />}
+    {!dedicatedSection && activeKey && showInspector && !showCreateSession && !showWorkflows && !showStatistics && !showJobs && <SessionInspector data={{activeKey, activeSession, sessionSettingsReturn, closeSessionInspector, sessionAutostart, sessionAutostartSaving, sessionAutostartError, inheritSessionAutostart, toggleSessionAutostart, autopilotSession, autopilotSessionSaving, autopilotSessionError, autopilotPolicyDraft, inheritAutopilotSession, toggleAutopilotSession, permissionModeLoading, permissionModeSaving, permissionModeRead, permissionModeChoice, permissionModeError, permissionModeAttempts, refreshPermissionModeState, setPermissionModeChoice, applyPermissionMode, sessionFacts, selectedModel, details, remoteSelection, detailAttributes, detailsVerified, cachedDetails, visualizationUrl, sending, runAction, detailsError}} />}
   </main>;
 }
 

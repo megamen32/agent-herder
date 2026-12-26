@@ -1,4 +1,5 @@
 import * as React from "react";
+import {AUTOCONTINUE_HARNESS_IDS} from "./autocontinue-harnesses.js";
 export type AutopilotHarness = "codex" | "opencode" | "claude" | "hermes" | "zcode" | "chatgpt" | "zai";
 
 const HARNESSES = [
@@ -40,3 +41,14 @@ export function HarnessAutomationSettings({ mode, available, enabled, loaded, fa
     {!!unavailable.length && <details className="settings-advanced"><summary>Пока недоступные агенты ({unavailable.length})</summary>{unavailable.map(renderRow)}</details>}
   </div>;
 }
+
+export const AUTOPILOT_HARNESS_LABELS: Record<AutopilotHarness, string> = {
+  codex: "Codex",
+  claude: "Claude Code",
+  opencode: "OpenCode",
+  hermes: "Hermes",
+  zcode: "ZCode",
+  chatgpt: "ChatGPT",
+  zai: "Z.ai",
+};
+export const AUTOCONTINUE_HARNESSES = new Set<string>(AUTOCONTINUE_HARNESS_IDS);

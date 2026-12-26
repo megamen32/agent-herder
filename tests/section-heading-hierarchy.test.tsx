@@ -7,7 +7,7 @@ import { SettingsScreen } from "../src/web-ui/settings/settings-screen.js";
 
 const noOp = () => {};
 const source = (file: string) => readFileSync(new URL("../src/web-ui/" + file, import.meta.url), "utf8");
-const chatHeading = () => source("main.tsx").split('<div className="chat-heading">')[1].split('</h2>').slice(0, 4).join('</h2>');
+const chatHeading = () => source("session-sidebar.tsx").split('<div className="chat-heading">')[1].split('</h2>').slice(0, 4).join('</h2>');
 
 describe("heading hierarchy for BezHarness admin sections", () => {
   it("uses Projects once and gives the launch routes their own subheading", () => {
