@@ -6,6 +6,7 @@ use super::quota_guard;
 use axum::{
     Extension, Json,
     extract::{Query, State},
+    http::HeaderMap,
 };
 use serde_json::{Value, json};
 use std::{collections::HashMap, path::PathBuf};
@@ -242,11 +243,12 @@ fn probe_unit() -> Option<(Option<i32>, String)> {
 pub(super) async fn read(
     State(home): State<PathBuf>,
     Query(query): Query<HashMap<String, String>>,
-    panel: Option<Extension<crate::panel::Panel>>,
+    headers: HeaderMap,
+    reader: Option<Extension<crate::panel::SessionStopRead>>,
 ) -> Json<Value> {
     let target = named_target(&query);
-    let held = match (target, panel) {
-        (Some((host,harness,id)), Some(Extension(panel))) => panel.session_stop_held(host,harness,id).await,
+    let held = match (target, reader) {
+        (Some((host,harness,id)), Some(Extension(reader))) => reader.held(&headers,host,harness,id).await,
         _ => None,
     };
     let dir = quota_guard::policy_dir(&home);

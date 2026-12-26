@@ -12,6 +12,7 @@ mod chats;
 mod listing;
 mod session_filter;
 mod session_stop_read;
+pub(crate) use session_stop_read::SessionStopRead;
 mod neighbour_rows;
 #[cfg(test)]
 mod listing_integration;
