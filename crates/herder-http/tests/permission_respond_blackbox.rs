@@ -586,12 +586,16 @@ async fn rename_case(scenario:&str) {
     let profile=root.path().join("owner.json");
     fs::write(&profile,json!({"database":root.path().join("state.db"),"gate":root.path().join("gate"),"generation":"generation","owner":{"kind":"chatgpt","principal":"owner","node":"fixture-host","instance":"fixture-instance","code_home":root.path(),"cwd":root.path(),"executable":executable,"ahap_script":root.path().join("adapter.py"),"ahap_env":{"AHAP_BROWSER_PAGE_ID":"fixture"}}}).to_string()).unwrap();
     fs::set_permissions(&profile,fs::Permissions::from_mode(0o600)).unwrap();
-    let (_server,addr)=launch(root.path(),&profile);
+    let (server,addr)=launch(root.path(),&profile);
     let client=reqwest::Client::builder().no_proxy().timeout(std::time::Duration::from_secs(10)).build().unwrap();
     let endpoint=format!("http://{addr}/api/sessions/chatgpt/http-session/rename");
+    let foreign=client.get(format!("{endpoint}?hostId=foreign")).send().await.unwrap();
+    assert!(!foreign.status().is_success());
     let read=client.get(format!("{endpoint}?hostId=fixture-host")).send().await.unwrap().json::<Value>().await.unwrap();
     if scenario=="unsupported" {
       assert_eq!(read["state"],"unsupported");assert!(read.get("title").is_none());
+      let refused=client.post(&endpoint).json(&json!({"hostId":"fixture-host","title":"Explicit title","expectedPriorTitle":"Fixture current","operationId":"11111111-2222-4333-8444-555555555555"})).send().await.unwrap().json::<Value>().await.unwrap();
+      assert_eq!(refused["state"],"unsupported");
       assert!(!root.path().join("rename_marker").exists());return;
     }
     let target=json!({"hostId":"fixture-host","harness":"chatgpt","sessionId":"http-session"});
@@ -609,6 +613,11 @@ async fn rename_case(scenario:&str) {
     assert_eq!(send("Fixture current",first_id).await,first);
     assert_eq!(send("Changed prior",first_id).await["state"],"not_attempted");
     if scenario!="gone"{assert_eq!(send("Fixture current","aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee").await["state"],"unknown");}
+    drop(server);
+    let (_restarted,addr)=launch(root.path(),&profile);
+    let endpoint=format!("http://{addr}/api/sessions/chatgpt/http-session/rename");
+    let replay=client.post(&endpoint).json(&json!({"hostId":"fixture-host","title":"Explicit title","expectedPriorTitle":"Fixture current","operationId":first_id})).send().await.unwrap().json::<Value>().await.unwrap();
+    assert_eq!(replay,first);
     assert_eq!(fs::read_to_string(root.path().join("rename_marker")).unwrap().lines().count(),1);
 }
 #[tokio::test]

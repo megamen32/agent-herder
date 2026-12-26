@@ -4,6 +4,7 @@
 //! shape the answer; the decisions live in `shape`.
 mod shape;
 mod labels;
+mod session_rename;
 #[cfg(test)]
 mod queue_resume_http_tests;
 #[cfg(test)]
@@ -48,6 +49,7 @@ pub(super) fn routes() -> Router<Panel> {
             get(permission_actionability).post(permission_respond),
         )
         .route("/api/sessions/{harness}/{id}/permissions-actionable", get(permission_discovery))
+        .route("/api/sessions/{harness}/{id}/rename", get(session_rename::get).post(session_rename::post))
         .route("/api/sessions/label", get(label_get).post(label_set))
         .route(
             "/api/sessions/{harness}/{id}/message-queue/{input_id}",

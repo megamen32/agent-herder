@@ -64,6 +64,7 @@ interface SessionMetadataProps {
   harness: string;
   hostId: string;
   verified: boolean;
+  renameVerified?: boolean;
 }
 
 type LabelField = keyof SessionMetadataLabel;
@@ -71,7 +72,7 @@ type LabelDraft = Required<SessionMetadataLabel>;
 const LABEL_FIELDS = ["project", "goal", "stage"] as const;
 const EMPTY_LABEL: LabelDraft = {project:"",goal:"",stage:""};
 
-export function sessionLabelPath(target: Omit<SessionMetadataProps,"verified">): string {
+export function sessionLabelPath(target: Omit<SessionMetadataProps,"verified"|"renameVerified">): string {
   return "/api/sessions/label?" + new URLSearchParams({sessionId:target.sessionId,harness:target.harness,hostId:target.hostId});
 }
 export function mergeLoadedLabel(draft:LabelDraft, label:SessionMetadataLabel, edited:ReadonlySet<LabelField>):LabelDraft {
@@ -87,8 +88,9 @@ function parseLabel(body:unknown):SessionMetadataLabel {
 export function SessionMetadata(target:SessionMetadataProps):React.ReactElement {
   return <SessionMetadataEditor key={JSON.stringify([target.hostId,target.harness,target.sessionId])} {...target}/>;
 }
-function SessionMetadataEditor({sessionId,harness,hostId,verified}:SessionMetadataProps):React.ReactElement {
+function SessionMetadataEditor({sessionId,harness,hostId,verified,renameVerified}:SessionMetadataProps):React.ReactElement {
   const [draft,setDraft]=React.useState<LabelDraft>(EMPTY_LABEL);
+  const [saved,setSaved]=React.useState<SessionMetadataLabel|null>(null);
   const [saving,setSaving]=React.useState(false);
   const [message,setMessage]=React.useState<string|null>(null);
   const [failed,setFailed]=React.useState(false);
@@ -97,6 +99,7 @@ function SessionMetadataEditor({sessionId,harness,hostId,verified}:SessionMetada
   const load=React.useRef<AbortController|null>(null);
   const pending=React.useRef<AbortController|null>(null);
   React.useEffect(()=>{
+    setSaved(null);
     if(!verified){setSaving(false);setFailed(true);setMessage("Владелец сессии не подтверждён. Сохранённый черновик не проверен.");return;}
     const controller=new AbortController();load.current=controller;
     (async()=>{
@@ -105,7 +108,7 @@ function SessionMetadataEditor({sessionId,harness,hostId,verified}:SessionMetada
         if(!response.ok)throw Error("label unavailable");
         const label=parseLabel(await response.json());
         if(controller.signal.aborted)return;
-        setDraft(current=>mergeLoadedLabel(current,label,new Set(dirty.current.keys())));
+        setSaved(label);setDraft(current=>mergeLoadedLabel(current,label,new Set(dirty.current.keys())));
         setFailed(false);setMessage(null);
       }catch{
         if(!controller.signal.aborted){setFailed(true);setMessage("Метаданные сессии недоступны.")}
@@ -131,7 +134,7 @@ function SessionMetadataEditor({sessionId,harness,hostId,verified}:SessionMetada
       const outcome=sessionLabelSaveOutcome(data,response.status);
       setFailed(outcome.failed);setMessage(outcome.message);
       if(!outcome.failed){
-        const label=parseLabel(data);
+        const label=parseLabel(data);setSaved(label);
         for(const [field,revision] of versions)if(dirty.current.get(field)===revision)dirty.current.delete(field);
         setDraft(current=>mergeLoadedLabel(current,label,new Set(dirty.current.keys())));
       }
@@ -150,7 +153,73 @@ function SessionMetadataEditor({sessionId,harness,hostId,verified}:SessionMetada
     </label>)}
     <div className="inspector-actions"><button type="button" className="quiet-button" disabled={saving||!verified||!hostId||!dirty.current.size} onClick={()=>void save()}>{saving?"Сохраняю…":"Сохранить"}</button></div>
     {message && <SessionLabelNotice message={message} failed={failed}/>}
+    <NativeLabelRename key={JSON.stringify([hostId,harness,sessionId,renameVerified])} target={{hostId,harness,sessionId}} verified={renameVerified===true} label={saved}/>
   </div>;
+}
+
+type RenameTarget=Omit<SessionMetadataProps,"verified"|"renameVerified">;
+export function nativeLabelTitle(label:SessionMetadataLabel):string{
+  return LABEL_FIELDS.map(field=>label[field]?.trim()).filter(Boolean).join(" · ");
+}
+function validNativeTitle(title:unknown):title is string{
+  return typeof title==="string"&&Boolean(title)&&title.trim()===title&&new TextEncoder().encode(title).length<=512&&!/[\x00-\x1f\x7f-\x9f]/u.test(title);
+}
+function nativeRenamePath(target:RenameTarget):string{
+  return `/api/sessions/${encodeURIComponent(target.harness)}/${encodeURIComponent(target.sessionId)}/rename`;
+}
+function matchingRenameTarget(raw:unknown,target:RenameTarget):boolean{
+  if(!raw||typeof raw!=="object"||Array.isArray(raw))return false;
+  const t=(raw as {target?:RenameTarget}).target;
+  return t?.hostId===target.hostId&&t?.harness===target.harness&&t?.sessionId===target.sessionId;
+}
+function NativeLabelRename({target,verified,label}:{target:RenameTarget;verified:boolean;label:SessionMetadataLabel|null}){
+  const [state,setState]=React.useState<"idle"|"loading"|"ready"|"sending"|"confirmed"|"not_attempted"|"unknown"|"unsupported">("idle");
+  const [current,setCurrent]=React.useState("");
+  const [proposed,setProposed]=React.useState("");
+  const [message,setMessage]=React.useState("");
+  const pending=React.useRef<AbortController|null>(null);
+  React.useEffect(()=>()=>pending.current?.abort(),[]);
+  const prepare=async()=>{
+    if(!verified||!label||!nativeLabelTitle(label)||pending.current||state==="unknown")return;
+    const c=new AbortController();pending.current=c;setState("loading");setMessage("");
+    try{
+      const response=await fetch(nativeRenamePath(target)+"?"+new URLSearchParams({hostId:target.hostId}),{cache:"no-store",signal:c.signal});
+      const value=await response.json();
+      if(c.signal.aborted)return;
+      if(response.ok&&matchingRenameTarget(value,target)&&value.state==="available"&&validNativeTitle(value.title)){
+        setCurrent(value.title);setProposed(nativeLabelTitle(label));setState("ready");
+      }else if(response.ok&&matchingRenameTarget(value,target)&&value.state==="unknown"){
+        setState("unknown");setMessage("Исход предыдущего переименования неизвестен. Повтор не выполняется; проверьте нативное окно.");
+      }else{setState("unsupported");setMessage("Нативное переименование недоступно или текущий заголовок не подтверждён.");}
+    }catch{if(!c.signal.aborted){setState("unsupported");setMessage("Нативное имя не прочитано.");}}
+    finally{if(pending.current===c)pending.current=null;}
+  };
+  const rename=async()=>{
+    if(!verified||pending.current||state!=="ready"||!validNativeTitle(proposed)||proposed===current)return;
+    const operationId=crypto.randomUUID(),title=proposed,expectedPriorTitle=current;
+    const c=new AbortController();pending.current=c;setState("sending");setMessage("");
+    try{
+      const response=await fetch(nativeRenamePath(target),{method:"POST",headers:{"Content-Type":"application/json"},signal:c.signal,body:JSON.stringify({hostId:target.hostId,operationId,title,expectedPriorTitle})});
+      const value=await response.json();
+      if(c.signal.aborted)return;
+      if(response.ok&&matchingRenameTarget(value,target)&&value.operationId===operationId&&value.state==="confirmed"&&value.title===title&&value.previousTitle===expectedPriorTitle){
+        setState("confirmed");setCurrent(title);setMessage(`Нативное имя подтверждено: «${title}»`);
+      }else if(response.ok&&matchingRenameTarget(value,target)&&value.operationId===operationId&&value.state==="not_attempted"){
+        setState("not_attempted");setMessage("Переименование не выполнялось. Получите текущее имя перед новой попыткой.");
+      }else{setState("unknown");setMessage("Исход переименования неизвестен. Повтор не выполняется; проверьте нативное окно.");}
+    }catch{if(!c.signal.aborted){setState("unknown");setMessage("Исход переименования неизвестен. Повтор не выполняется; проверьте нативное окно.");}}
+    finally{if(pending.current===c)pending.current=null;}
+  };
+  return <section aria-label="Нативное имя сессии" className="settings-block">
+    <small className="settings-hint">Отдельное явное переименование из сохранённых меток; обычное сохранение метки имя не меняет.</small>
+    {state!=="ready"&&state!=="sending"&&state!=="unknown"&&<button type="button" className="quiet-button" disabled={!verified||!label||!nativeLabelTitle(label)||state==="loading"} onClick={()=>void prepare()}>Подготовить переименование</button>}
+    {(state==="ready"||state==="sending")&&<>
+      <p>Текущее нативное имя: <strong>{current}</strong></p>
+      <label className="herder-settings-field">Новое нативное имя<input className="herder-settings-input" value={proposed} disabled={state==="sending"} onChange={e=>setProposed(e.target.value)}/></label>
+      <button type="button" className="quiet-button" disabled={state!=="ready"||!validNativeTitle(proposed)||proposed===current} onClick={()=>void rename()}>Переименовать сессию</button>
+    </>}
+    {message&&<small role="status">{message}</small>}
+  </section>;
 }
 
 // --- Защита страницы сессии от сбоев отрисовки -------------------------------

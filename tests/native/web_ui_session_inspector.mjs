@@ -63,6 +63,7 @@ try {
     const delayed=new Promise(resolve=>{releaseRead=resolve});
     const readStarted=new Promise(resolve=>{seenRead=resolve});
     const writes=[], renames=[];
+    let renameMode="confirmed", nativeTitle="Label fixture";
     await page.route('**/*',async route=>{
       const url=new URL(route.request().url()),method=route.request().method();
       if(url.origin!==origin)return route.abort();
@@ -73,10 +74,11 @@ try {
         const target={hostId,harness:'chatgpt',sessionId:id};
         if(method==='GET'){
           assert.equal(url.searchParams.get('hostId'),hostId);
-          return route.fulfill({json:{target,state:'available',title:'Label fixture'}});
+          return route.fulfill({json:renameMode==='unsupported'?{target,state:'unsupported'}:{target,state:'available',title:nativeTitle}});
         }
         const body=route.request().postDataJSON();renames.push(body);
-        return route.fulfill({json:{target,state:'confirmed',operationId:body.operationId,previousTitle:body.expectedPriorTitle,title:body.title}});
+        if(renameMode==='confirmed')nativeTitle=body.title;
+        return route.fulfill({json:{target,state:renameMode,operationId:body.operationId,previousTitle:body.expectedPriorTitle,title:body.title}});
       }
       if(url.pathname==='/api/sessions/label'){
         if(method==='GET'){
@@ -121,6 +123,19 @@ try {
     assert.equal(renames[0].expectedPriorTitle,'Label fixture');
     assert.equal(renames[0].title,'Explicit new title');
     assert.match(renames[0].operationId,/^[a-f0-9-]{36}$/);
+    renameMode='unsupported';
+    await rename.getByRole('button',{name:'Подготовить переименование'}).click();
+    await rename.getByText(/Нативное переименование недоступно/).waitFor();
+    assert.equal(await rename.getByRole('button',{name:'Переименовать сессию',exact:true}).count(),0);
+    renameMode='unknown';
+    await rename.getByRole('button',{name:'Подготовить переименование'}).click();
+    await rename.getByText('Explicit new title',{exact:true}).waitFor();
+    await rename.getByLabel('Новое нативное имя',{exact:true}).fill('Second explicit title');
+    await rename.getByRole('button',{name:'Переименовать сессию',exact:true}).click();
+    await rename.getByText(/Исход переименования неизвестен/).waitFor();
+    assert.equal(renames.length,2);
+    assert.equal(await rename.getByRole('button',{name:'Подготовить переименование'}).count(),0);
+    assert.equal(await rename.getByRole('button',{name:'Переименовать сессию',exact:true}).count(),0);
     console.log('label fixture: verified host, deferred read retained typed project, one partial mock save');
   } catch(error){console.error((await page.locator("body").innerText()).slice(-1500));throw error;} finally {await page.close();}
 } finally { await browser.close(); }

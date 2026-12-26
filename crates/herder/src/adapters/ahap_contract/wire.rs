@@ -97,7 +97,7 @@ dto!(SetTier {id:String,tier:ServiceTier;});
 dto!(ChangeModel {id:String,model:String;});
 dto!(Pin {id:String,pinned:bool;});
 dto!(Rename {id:String,options:RenameOptions;});
-dto!(RenameOptions {title:String;});
+dto!(RenameOptions {title:String;expected_prior_title:String});
 dto!(Compact {id:String,options:CompactSessionOptions;});
 dto!(CompactSessionOptions {input_id:String;expected_user_message_id:String});
 dto!(SetPermissions {id:String,options:SetPermissionsOptions;});

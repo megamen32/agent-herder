@@ -88,3 +88,10 @@ it("requires an explicit verified host and prevents an old read from replacing t
   receive({project:"old server value",goal:"stored"});
   expect(await loaded).toEqual({project:"typed draft",goal:"stored",stage:""});
 });
+
+it("proposes native title only from the saved label's nonempty fields", async()=>{
+  const {nativeLabelTitle}=await import("../src/web-ui/session-metadata.js");
+  expect(nativeLabelTitle({project:" Project ",goal:" Goal ",stage:" Stage "})).toBe("Project · Goal · Stage");
+  expect(nativeLabelTitle({project:"",stage:"next"})).toBe("next");
+  expect(nativeLabelTitle({})).toBe("");
+});
