@@ -56,6 +56,8 @@ async fn rename_case(scenario:&str) {
       let endpoint=endpoint.clone();let client=client.clone();let payload=json!({"hostId":"fixture-host","title":"Explicit title","expectedPriorTitle":expected,"operationId":id});
       async move {client.post(endpoint).json(&payload).send().await.unwrap().json::<Value>().await.unwrap()}
     };
+    let other_tab=client.get(format!("{endpoint}?hostId=fixture-host")).send().await.unwrap().json::<Value>().await.unwrap();
+    assert_eq!(other_tab,read,"two previews see the same title before any uncertain write");
     let first_id="11111111-2222-4333-8444-555555555555";
     assert_eq!(send("Stale prior",first_id).await["state"],"not_attempted");
     assert!(!root.path().join("rename_marker").exists());
@@ -64,6 +66,13 @@ async fn rename_case(scenario:&str) {
     assert_eq!(first["state"],expected);
     assert_eq!(send("Fixture current",first_id).await,first);
     assert_eq!(send("Changed prior",first_id).await["state"],"not_attempted");
+    if scenario=="unknown" {
+        // A preview made before the uncertain effect cannot acknowledge it.
+        // The native title remains unchanged, so prior-title equality alone is insufficient.
+        let stale_tab=json!({"hostId":"fixture-host","title":"Later explicit title","expectedPriorTitle":"Fixture current","operationId":"bbbbbbbb-bbbb-4ccc-8ddd-eeeeeeeeeeee","priorUnknownAcknowledged":false});
+        assert_eq!(client.post(&endpoint).json(&stale_tab).send().await.unwrap().json::<Value>().await.unwrap()["state"],"not_attempted");
+        assert_eq!(fs::read_to_string(root.path().join("rename_marker")).unwrap().lines().count(),1);
+    }
     drop(server);
     let (_restarted,addr)=launch(root.path(),&profile);
     let endpoint=format!("http://{addr}/api/sessions/chatgpt/http-session/rename");
@@ -76,7 +85,7 @@ async fn rename_case(scenario:&str) {
         assert_eq!(preview,json!({"target":target,"state":"available","title":"Current native title","priorUnknown":true}));
         assert_eq!(fs::read_to_string(root.path().join("rename_marker")).unwrap().lines().count(),1,"preview never dispatches");
         let second_id="aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
-        let second=json!({"hostId":"fixture-host","title":"Later explicit title","expectedPriorTitle":"Current native title","operationId":second_id});
+        let second=json!({"hostId":"fixture-host","title":"Later explicit title","expectedPriorTitle":"Current native title","operationId":second_id,"priorUnknownAcknowledged":true});
         fs::write(root.path().join("live_title"),"Changed after preview").unwrap();
         let stale=client.post(&endpoint).json(&second).send().await.unwrap().json::<Value>().await.unwrap();
         assert_eq!(stale["state"],"not_attempted");

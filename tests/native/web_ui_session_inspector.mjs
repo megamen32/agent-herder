@@ -147,6 +147,7 @@ try {
     assert.equal(renames[0].expectedPriorTitle,'Label fixture');
     assert.equal(renames[0].title,'Explicit new title');
     assert.match(renames[0].operationId,/^[a-f0-9-]{36}$/);
+    assert.equal(renames[0].priorUnknownAcknowledged,false);
     renameMode='unsupported';
     await rename.getByRole('button',{name:'Подготовить переименование'}).click();
     await rename.getByText(/Нативное переименование недоступно/).waitFor();
@@ -171,6 +172,8 @@ try {
     assert.equal(renames.length,3);
     assert.equal(renames[2].expectedPriorTitle,'Current native title');
     assert.notEqual(renames[2].operationId,renames[1].operationId);
+    assert.equal(renames[1].priorUnknownAcknowledged,false);
+    assert.equal(renames[2].priorUnknownAcknowledged,true,'explicit warned action acknowledges delayed previous risk');
     console.log('native rename fixture: saved-label-only proposal, one explicit confirmed write, unsupported and uncertain fences');
     const stop=page.getByRole('region',{name:'Явная остановка сессии'});
     await stop.waitFor({timeout:3000});
