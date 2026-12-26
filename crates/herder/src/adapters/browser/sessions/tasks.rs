@@ -216,19 +216,30 @@ mod tests {
             assert_eq!(row["status"],"idle");
             row["meta"]["dotDisplayActivity"].clone()
         };
-        observe_display(&config,&dot,BrowserActivity::Busy);
+        let observe_now = |activity| DisplayLook::begin(&config,&dot).finish(activity);
+        observe_now(BrowserActivity::Busy);
         assert_eq!(displayed(&config),"running");
         let mut other=config.clone();other.scope="foreign".into();
         assert_eq!(displayed(&other),"unknown");
-        observe_display(&config,&dot,BrowserActivity::Idle);
+        observe_now(BrowserActivity::Idle);
         assert_eq!(displayed(&config),"idle");
         let send=display_send(&config,&dot).unwrap();
-        observe_display(&config,&dot,BrowserActivity::Idle);
+        observe_now(BrowserActivity::Idle);
         assert_eq!(displayed(&config),"unknown");
         drop(send);
         assert_eq!(displayed(&config),"unknown");
-        observe_display(&config,&dot,BrowserActivity::Busy);
-        observe_display(&config,&dot,BrowserActivity::Unknown);
+        let before_send=DisplayLook::begin(&config,&dot);
+        drop(display_send(&config,&dot).unwrap());
+        before_send.finish(BrowserActivity::Idle);
+        assert_eq!(displayed(&config),"unknown");
+        let during_send=display_send(&config,&dot).unwrap();
+        let while_pending=DisplayLook::begin(&config,&dot);
+        drop(during_send);
+        observe_now(BrowserActivity::Busy);
+        while_pending.finish(BrowserActivity::Idle);
+        assert_eq!(displayed(&config),"running");
+        observe_now(BrowserActivity::Busy);
+        observe_now(BrowserActivity::Unknown);
         assert_eq!(displayed(&config),"unknown");
     }
 

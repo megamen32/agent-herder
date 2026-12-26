@@ -1,7 +1,7 @@
 import {describe,it,expect,vi} from 'vitest';
 import {createElement} from 'react';
 import {renderToStaticMarkup} from 'react-dom/server';
-import {fleetSessionStatus,dotDisplayActivity} from '../src/web-ui/fleet/session-labels.js';
+import {fleetSessionStatus,dotDisplayActivity,dotDisplayLabel} from '../src/web-ui/fleet/session-labels.js';
 import {FleetCabinet} from '../src/web-ui/fleet/FleetCabinet.js';
 
 describe('Fleet cabinet navigation (fast unit; expected 1s/max 10s; no native sessions)',()=>{
@@ -26,13 +26,19 @@ describe('Fleet cabinet navigation (fast unit; expected 1s/max 10s; no native se
   for(const unknown of ['private_diagnostic_payload','__proto__',''])expect(fleetSessionStatus(unknown)).toBe('Статус не подтверждён');
  });
  it('uses only explicit Dot display metadata without changing native activity',()=>{
-  const native={harness:'chatgpt',status:'idle',meta:{dotDisplayActivity:'running'}};
-  expect(dotDisplayActivity(native)).toBe('running');
+  const now=1_800_000_000_000, at=now-60_000;
+  const native={harness:'chatgpt',status:'idle',meta:{dotDisplayActivity:'running',dotDisplayObservedAtMs:at}};
+  expect(dotDisplayActivity(native,now)).toBe('running');
+  expect(dotDisplayLabel(native,now)).toMatch(/^При последней проверке в [0-9:]+: занят$/);
   expect(native.status).toBe('idle');
-  expect(dotDisplayActivity({...native,meta:{dotDisplayActivity:'unknown'}})).toBe('unknown');
-  expect(dotDisplayActivity({...native,meta:{dotDisplayActivity:'idle'}})).toBe('idle');
-  expect(dotDisplayActivity({...native,meta:{dotDisplayActivity:'private'}})).toBeUndefined();
-  expect(dotDisplayActivity({...native,harness:'codex'})).toBeUndefined();
+  expect(dotDisplayActivity({...native,meta:{dotDisplayActivity:'unknown'}},now)).toBe('unknown');
+  expect(dotDisplayActivity({...native,meta:{dotDisplayActivity:'idle',dotDisplayObservedAtMs:at}},now)).toBe('idle');
+  expect(dotDisplayActivity({...native,meta:{dotDisplayActivity:'idle'}},now)).toBe('unknown');
+  expect(dotDisplayActivity(native,at+30*60_000)).toBe('unknown');
+  expect(dotDisplayActivity(native,at-1)).toBe('unknown');
+  expect(dotDisplayLabel(native,at+30*60_000)).toBe('Статус не подтверждён');
+  expect(dotDisplayActivity({...native,meta:{dotDisplayActivity:'private'}},now)).toBeUndefined();
+  expect(dotDisplayActivity({...native,harness:'codex'},now)).toBeUndefined();
  });
  it('keeps direct creation focused on connection until capabilities are confirmed',()=>{
   const html=renderToStaticMarkup(createElement(FleetCabinet,{creationMode:true,defaultHostId:'roomhacker-server-100'}));
