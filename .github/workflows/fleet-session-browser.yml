@@ -125,6 +125,7 @@ jobs:
           node tests/native/web_ui_rag_search.mjs | tee "$RUNNER_TEMP/browser-fixture/rag-search.log"
           node tests/native/web_ui_jobs_statistics.mjs | tee "$RUNNER_TEMP/browser-fixture/jobs-statistics.log"
           node tests/native/web_ui_quota_wait.mjs | tee "$RUNNER_TEMP/browser-fixture/quota-wait.log"
+          node tests/native/web_ui_unfinished_empty.mjs | tee "$RUNNER_TEMP/browser-fixture/unfinished-empty.log"
       - name: Deliveries, recovery, sends and pages at once
         if: steps.needed.outputs.run == 'true'
         shell: bash
