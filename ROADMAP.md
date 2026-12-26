@@ -120,6 +120,7 @@
 
 - [x] Dots: Dot — сессия `dot_<prefix>_<id>` (страница `/dots/<prefix>~<id>`, prefix — UUID или 64 hex), в списке первой (`/backend-api/tbo`, раз в 10 мин на вкладку), чтение комнаты `messaging/rooms/<id>/messages` через гейт 429 (при кулдауне — строки открытой страницы), отправка в странице Dot с квитанцией по новой своей строке; фейковый Dot в CI (`tests/native/dots_smoke.py`). Тесты только на pro100 (комната одна на аккаунт).
 - [ ] Dots, остаток: вложения в Dot.
+- [ ] Check with a test at the spawn boundary which herder secrets (owner tokens, provider keys) a harness process started by the Rust owner inherits, and pass only an allowlist. The TypeScript rule for this (deny by default) was never wired to the Rust side and is gone.
 - [ ] Старые черновики со статусом unknown: привязка по тексту (#793/#794) покрывает новые; старые записи без текста остаются без привязки — закрыть вручную или добавить разовый reconcile.
 - [ ] Уникальные маркеры в промптах create (сейчас привязка по тексту первого сообщения; одинаковые тексты двух create различает только порядок событий).
 - [ ] Автопилот (herder-http, passive read): читать холодные чаты по одному и не чаще, чем раз в 15 с на профиль (межпроцессный интервал уже есть); использовать `turn` вместо угадывания по DOM.
