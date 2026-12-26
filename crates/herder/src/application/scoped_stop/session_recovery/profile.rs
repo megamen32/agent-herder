@@ -202,6 +202,20 @@ pub(super) fn select_route(
     native: &dyn RecoveryControl,
     stage: RecoveryStage,
 ) -> Option<RecoveryRoute> {
+    select_route_observed(profile, settings, quota_policy, target, boundary, native, stage).0
+}
+
+/// Return the existing route decision and whether the scanner explicitly
+/// remains waiting on a confirmed exhausted saved route.
+pub(super) fn select_route_observed(
+    profile: &RecoveryProfile,
+    settings: &Autostart,
+    quota_policy: &QuotaPolicy,
+    target: &SessionAddress,
+    boundary: &RecoveryBoundary,
+    native: &dyn RecoveryControl,
+    stage: RecoveryStage,
+) -> (Option<RecoveryRoute>, bool) {
     let (wait, _) = settings.quota_options(native.harness(), &target.native_session_id);
     let reserve = 0; // Only exhaustion affects admission.
     let saved = RecoveryRoute {
@@ -209,8 +223,8 @@ pub(super) fn select_route(
         model: boundary.model.clone(),
     };
     if boundary.failure == RecoveryFailure::Overloaded {
-        return (native.same_route_retry(target, boundary) == SameRouteRetry::Ready)
-            .then_some(saved);
+        return ((native.same_route_retry(target, boundary) == SameRouteRetry::Ready)
+            .then_some(saved), false);
     }
     let find_alternate = || {
         profile.fallback_routes.iter().find_map(|route| {
@@ -252,23 +266,24 @@ pub(super) fn select_route(
     // observation cannot establish that the exhausted route has reset.
     // A different authorized route still fails open on missing telemetry.
     if from_quota_failure && primary != Some(true) {
-        return alternate;
+        let waiting = wait && primary == Some(false) && alternate.is_none();
+        return (alternate, waiting);
     }
     if stage == RecoveryStage::Fallback {
         if alternate.is_none() && native.same_route_retry(target, boundary) == SameRouteRetry::Hold
         {
             // Browser adapters expose no provider-switch capability and hold
             // their own retry policy. Do not synthesize a fallback delivery.
-            return None;
+            return (None, false);
         }
-        return Some(alternate.unwrap_or(saved));
+        return (Some(alternate.unwrap_or(saved)), false);
     }
 
     if primary == Some(false) {
         // A known exhausted primary route skips an unusable same-route probe
         // and uses a permitted alternate immediately. If none exists, the
         // caller keeps the boundary pending until a later quota check passes.
-        return alternate;
+        return (alternate, false);
     }
     let allowed = if from_quota_failure {
         wait && primary == Some(true)
@@ -286,7 +301,7 @@ pub(super) fn select_route(
         // A typed capacity response means the saved model is unavailable even
         // when its account still has quota; use a permitted, non-exhausted
         // route before retrying the same model.
-        return alternate.or_else(|| allowed.then_some(saved));
+        return (alternate.or_else(|| allowed.then_some(saved)), false);
     }
-    allowed.then_some(saved)
+    (allowed.then_some(saved), false)
 }

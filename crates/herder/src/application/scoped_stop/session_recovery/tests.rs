@@ -415,3 +415,39 @@ fn recovery_handoff_rereads_owner_disarm_in_native_permit() {
         Err(SubmitError::DefinitelyNotSent { reason }) if reason == "Owner automation disarm holds native recovery")
     );
 }
+
+#[test]
+fn only_confirmed_exhaustion_with_explicit_wait_and_no_alternate_is_waiting() {
+    let mut control = RouteControl {
+        target: SessionAddress {
+            instance: InstanceRef { node: NodeRef("local".into()), instance_id: "owner".into() },
+            native_session_id: "thread".into(),
+        }, quota: Some(false), alternate: false, capacity: false,
+    };
+    let mut boundary = RecoveryBoundary {
+        turn_id: "failed-turn".into(), input_item_id: "user-input".into(),
+        cwd: "/project".into(), provider: "saved".into(), model: Some("saved-model".into()),
+        started_at_ms: 1000, last_work_at_ms: Some(1000), failure: RecoveryFailure::Quota,
+        ancestors: vec![],
+    };
+    let profile = serde_json::from_value(json!({"autopilot_state_dir":"/state",
+        "fallback_routes":[{"workspace":"/project","provider":"alternate","model":"replacement"}]})).unwrap();
+    for (quota, wait, alternate, failure, expected) in [
+        (Some(false), true, false, RecoveryFailure::Quota, true),
+        (None, true, false, RecoveryFailure::Quota, false),
+        (Some(false), false, false, RecoveryFailure::Quota, false),
+        (Some(false), true, true, RecoveryFailure::Quota, false),
+        (Some(false), true, false, RecoveryFailure::Throttled, false),
+        (Some(true), true, false, RecoveryFailure::Quota, false),
+    ] {
+        control.quota = quota;
+        control.alternate = alternate;
+        boundary.failure = failure;
+        let settings = serde_json::from_value(json!({"version":8,"enabled":true,"waitForQuota":wait,"sessions":[]})).unwrap();
+        let (route, waiting) = super::profile::select_route_observed(
+            &profile, &settings, &QuotaPolicy::default(), &control.target, &boundary, &control, RecoveryStage::Primary);
+        assert_eq!(waiting, expected);
+        if waiting { assert!(route.is_none()); }
+        assert_eq!(route, select_route(&profile, &settings, &QuotaPolicy::default(), &control.target, &boundary, &control, RecoveryStage::Primary));
+    }
+}
