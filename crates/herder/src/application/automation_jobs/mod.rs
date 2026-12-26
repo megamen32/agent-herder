@@ -18,6 +18,8 @@ mod slow_disk_tests;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use archive::Newest;
+pub(crate) use mcp::listed;
 pub use registry::JobRegistry;
 pub use types::{JobRecord, JobState};
 pub(crate) use types::publication_unconfirmed;

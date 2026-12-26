@@ -219,7 +219,7 @@ async fn list(State(registry): State<Registry>, Query(params): Query<Params>) ->
         .filter(|n| n.is_finite())
         .unwrap_or(100.)
         .clamp(1., 500.) as usize;
-    let mut jobs = match owner(&registry, "job_list", json!({})).await? {
+    let mut jobs = match owner(&registry, "job_list", json!({"limit":limit})).await? {
         Some(mut response) => {
             let rows = response["jobs"]
                 .as_array_mut()

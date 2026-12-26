@@ -116,18 +116,9 @@ impl ApplicationPort for OwnerApp {
                     catalog::Request::JobList(input) => Some(input.limit),
                     _ => None,
                 };
-                let read_request = match &request {
-                    catalog::Request::JobList(input) => {
-                        catalog::Request::JobList(catalog::JobList {
-                            instance_ref: input.instance_ref.clone(),
-                            limit: None,
-                        })
-                    }
-                    _ => request.clone(),
-                };
                 let workflow_response = self
                     .workflows
-                    .call_jobs(identity, read_request.clone())
+                    .call_jobs(identity, request.clone())
                     .await?;
                 let workflow_value = workflow_response.structured_content.as_ref();
                 if !matches!(&request, catalog::Request::JobList(_)) {
@@ -141,7 +132,7 @@ impl ApplicationPort for OwnerApp {
                 }
                 return match JobRegistry::open(path) {
                     Ok(jobs) => {
-                        let response = jobs.call(identity, read_request).await?;
+                        let response = jobs.call(identity, request).await?;
                         if let Some(limit) = list_limit
                             && response.is_error != Some(true)
                             && let (Some(owner), Some(workflows)) =

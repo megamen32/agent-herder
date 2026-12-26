@@ -103,7 +103,12 @@ impl WorkflowApplication {
         let source = compile_workflow(&compose_source(&blocks, &source))
             .map_err(|_| "workflow_compile_failed")?;
         if cron.is_none() && manual_key.is_none() {
-            let jobs = self.jobs.list().map_err(|_| "workflow_store_unavailable")?;
+            let legacy_raw_key = format!("{name}:{args_key}");
+            let normalized_key = default_key(&normalized_digest);
+            let legacy_normalized_key = format!("{name}:{normalized_digest}");
+            let known = [&request_key, &legacy_raw_key, &normalized_key, &legacy_normalized_key];
+            let jobs = self.jobs.list_keyed(|key| known.iter().any(|known| *known == key))
+                .map_err(|_| "workflow_store_unavailable")?;
             let current_lifetime = |job: &&JobRecord| lifetime.is_none_or(|deleted| {
                 job.metadata.as_ref().is_some_and(|metadata| {
                     metadata["definition_lifetime"].as_u64() == Some(deleted)
@@ -116,7 +121,6 @@ impl WorkflowApplication {
             {
                 return Ok(job.clone());
             }
-            let legacy_raw_key = format!("{name}:{args_key}");
             let legacy_manual = current_jobs.clone().filter(|job| {
                 job.kind == "workflow" && !job.metadata.as_ref().is_some_and(|metadata| {
                     metadata["cron_automation_revision"].is_u64()
@@ -126,8 +130,6 @@ impl WorkflowApplication {
                 return Ok(job.clone());
             }
             if cpu_limit.is_none() && leader.is_none() {
-                let normalized_key = default_key(&normalized_digest);
-                let legacy_normalized_key = format!("{name}:{normalized_digest}");
                 if let Some(job) = current_jobs.clone().find(|job| job.kind == "workflow" && job.request_key == normalized_key)
                     .or_else(|| legacy_manual.clone().find(|job| job.request_key == legacy_normalized_key))
                 {
@@ -217,7 +219,7 @@ impl WorkflowApplication {
         // if the separately pinned head or policy has since changed.
         if let Some(job) = self
             .jobs
-            .list()
+            .list_keyed(|key| key == request_key)
             .map_err(|_| "workflow_store_unavailable")?
             .into_iter()
             .find(|job| job.kind == "workflow" && job.request_key == request_key)

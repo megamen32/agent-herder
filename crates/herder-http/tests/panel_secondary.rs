@@ -230,6 +230,52 @@ async fn mail_finds_the_caller(url: &str, posts: &mut tokio::sync::mpsc::Unbound
     assert_eq!(sent["wake"]["on"], false, "{sent}");
 }
 
+const FINISHED_RUNS: u64 = 400;
+
+/// Finished workflow runs as a busy month leaves them: one long line each, 20 MB together.
+fn seed_run_history(root: &Path) {
+    let journal = "x".repeat(50_000);
+    let lines: String = (0..FINISHED_RUNS)
+        .map(|n| {
+            json!({"id":format!("job-{n}"),"kind":"workflow","request_key":format!("nightly:{n}"),"state":"completed",
+                "created_at_ms":n + 1,"updated_at_ms":n + 1,"owner_session_id":null,"progress":100,"status_message":null,
+                "result":{"journal":journal},"metadata":{"workflow":"nightly"},"error":null})
+            .to_string()
+                + "\n"
+        })
+        .collect();
+    fs::write(root.join("state.workflow-jobs.history.jsonl"), lines).unwrap();
+}
+
+/// Bytes the server has read so far, page cache included.
+#[cfg(target_os = "linux")]
+fn bytes_read(pid: u32) -> u64 {
+    let io = fs::read_to_string(format!("/proc/{pid}/io")).unwrap();
+    io.lines().find_map(|line| line.strip_prefix("rchar: ")).unwrap().parse().unwrap()
+}
+
+/// server-100, 26.12: the page asked for 100 jobs, herder read all 14 000 finished runs
+/// (126 MB) for it and grew from 1.3 to 5 GiB.
+#[cfg(target_os = "linux")]
+async fn the_job_list_costs_what_it_shows(client: &reqwest::Client, origin: &str, pid: u32) {
+    for path in ["/api/jobs?limit=2", "/api/workflow-runs?limit=2"] {
+        let ask = || async {
+            let answer = client.get(format!("{origin}{path}")).send().await.unwrap();
+            assert_eq!(answer.status(), 200, "{path}");
+            answer.json::<Value>().await.unwrap()
+        };
+        // The first answer may learn where each finished run is.
+        ask().await;
+        let before = bytes_read(pid);
+        let answer = ask().await;
+        let read = bytes_read(pid) - before;
+        assert!(read < 5_000_000, "{path} read {read} bytes for two rows");
+        let rows = answer["jobs"].as_array().or(answer["runs"].as_array()).unwrap();
+        let ids: Vec<_> = rows.iter().map(|row| row["id"].as_str().or(row["run_id"].as_str()).unwrap()).collect();
+        assert_eq!(ids, ["job-399", "job-398"], "{path}: the newest ones");
+    }
+}
+
 async fn api(
     State(mode): State<Arc<AtomicU8>>,
     uri: axum::http::Uri,
@@ -278,6 +324,7 @@ async fn secondary_and_transport() {
     let root = dir.path();
     seed(root, "opencode");
     seed_letter(root, "ses_Page50");
+    seed_run_history(root);
     let mode = Arc::new(AtomicU8::new(0));
     let (posted, mut posts) = tokio::sync::mpsc::unbounded_channel();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -387,6 +434,8 @@ async fn secondary_and_transport() {
             .await
             .unwrap()
     };
+    #[cfg(target_os = "linux")]
+    the_job_list_costs_what_it_shows(&client, base.trim_end_matches("/api/sessions"), server.0.id()).await;
     let warm = list().await;
     assert_eq!(client.get(&events).send().await.unwrap().status(), 200);
     assert_eq!(warm["sessions"][0]["hostId"], "secondary", "{warm}");

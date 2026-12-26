@@ -1,4 +1,4 @@
-use super::{archive, registry::{JobRegistry, job_id}, types::{JobRecord, JobState}, helpers::{lock_error, must_reach_disk, now_ms}};
+use super::{archive::{self, Newest}, registry::{JobRegistry, job_id}, types::{JobRecord, JobState}, helpers::{lock_error, must_reach_disk, now_ms}};
 use std::{fs::TryLockError, io};
 
 impl JobRegistry {
@@ -62,19 +62,36 @@ impl JobRegistry {
         self.get(&job_id(kind, request_key)?)
     }
 
-    /// All jobs ever admitted. This reads the whole history: periodic work uses `live`.
-    pub fn list(&self) -> io::Result<Vec<JobRecord>> {
+    /// All jobs ever admitted, the whole history at once: the measure for the
+    /// bounded reads below, and only for tests.
+    #[cfg(test)]
+    pub(crate) fn list(&self) -> io::Result<Vec<JobRecord>> {
         let live = self.live()?;
         Ok(archive::merge(archive::read_all(&self.path)?, live))
     }
 
-    /// Jobs whose request key starts with `prefix`, finished ones included, as
-    /// `list` orders them. Reads only their records, so a tick may ask for it.
-    pub(crate) fn list_with_prefix(&self, prefix: &str) -> io::Result<Vec<JobRecord>> {
+    /// Jobs whose request key is `wanted`, finished ones included, as `list`
+    /// orders them. Reads only their records, so a tick may ask for it.
+    pub(crate) fn list_keyed(&self, wanted: impl Fn(&str) -> bool) -> io::Result<Vec<JobRecord>> {
         let mut live = self.live()?;
-        live.retain(|job| job.request_key.starts_with(prefix));
-        let archived = self.archived.lock().map_err(lock_error)?.with_prefix(&self.path, prefix)?;
+        live.retain(|job| wanted(&job.request_key));
+        let archived = self.archived.lock().map_err(lock_error)?.keyed(&self.path, wanted)?;
         Ok(archive::merge(archived, live))
+    }
+
+    /// The newest `limit` jobs that `keep` accepts, finished ones included,
+    /// newest first. Holds no other record of the history in memory.
+    pub(crate) fn newest(&self, by: Newest, limit: usize, keep: impl Fn(&JobRecord) -> bool) -> io::Result<Vec<JobRecord>> {
+        let mut jobs = self.live()?;
+        let live = jobs.iter().map(|job| job.id.as_str()).collect();
+        let places = self.archived.lock().map_err(lock_error)?.newest(&self.path, by, &live)?;
+        jobs.retain(&keep);
+        if let Some(places) = places {
+            jobs.extend(places.read(limit, keep)?);
+        }
+        jobs.sort_by_key(|job| std::cmp::Reverse(by.of(job.created_at_ms, job.updated_at_ms)));
+        jobs.truncate(limit);
+        Ok(jobs)
     }
 
     /// Claim a journaled workflow continuation before starting any guest code.
