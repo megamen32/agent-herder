@@ -19,6 +19,8 @@ struct NoTab {
     limited: std::sync::atomic::AtomicBool,
     /// The page says "We couldn't open this chat" and has no editor until its button is pressed.
     not_opened: std::sync::atomic::AtomicBool,
+    /// The site refuses the chat to the page that was loaded again: from then on it is `not_opened`.
+    reload_fails: std::sync::atomic::AtomicBool,
     keep_broken: std::sync::atomic::AtomicBool,
     /// The tab that shows the chat cannot tell its activity (the page is not readable).
     unreadable: std::sync::atomic::AtomicBool,
@@ -62,6 +64,7 @@ impl BrowserMcp for NoTab {
                 }
                 if expr.contains("location.reload") {
                     self.reloads.fetch_add(1, Ordering::SeqCst);
+                    self.not_opened.fetch_or(self.reload_fails.load(Ordering::SeqCst), Ordering::SeqCst);
                     self.needs_reload.store(self.keep_broken.load(Ordering::SeqCst), Ordering::SeqCst);
                     return Ok(json!({"result":{"value":true}}));
                 }
@@ -117,7 +120,7 @@ fn no_tab_config(home: &std::path::Path, name: &str) -> (Config, Arc<NoTab>) {
     let mut config = config(home, Arc::new(Browser::default()));
     config.browser_id = Some(name.into());
     let route = DraftStore::target_binding("chatgpt", &config.scope, "fixture", "node", "instance", "anchor");
-    let browser = Arc::new(NoTab { created: AtomicUsize::new(0), navigated: Default::default(), clicks: AtomicUsize::new(0), anchor_key: format!("chatgpt:{route}"), loading_probes: AtomicUsize::new(0), probes: AtomicUsize::new(0), chat_tab_says: Default::default(), needs_reload: Default::default(), limited: Default::default(), not_opened: Default::default(), keep_broken: Default::default(), unreadable: Default::default(), reloads: AtomicUsize::new(0), anchor_closed: AtomicUsize::new(0) });
+    let browser = Arc::new(NoTab { created: AtomicUsize::new(0), navigated: Default::default(), clicks: AtomicUsize::new(0), anchor_key: format!("chatgpt:{route}"), loading_probes: AtomicUsize::new(0), probes: AtomicUsize::new(0), chat_tab_says: Default::default(), needs_reload: Default::default(), limited: Default::default(), not_opened: Default::default(), reload_fails: Default::default(), keep_broken: Default::default(), unreadable: Default::default(), reloads: AtomicUsize::new(0), anchor_closed: AtomicUsize::new(0) });
     config.bezbrowser = Some(browser.clone());
     (config, browser)
 }
@@ -354,6 +357,24 @@ async fn a_send_into_a_tab_whose_page_has_no_data_reloads_the_page_once_and_goes
     sessions.drafts.begin(&draft.id).unwrap();
     sessions.drafts.bind(&draft.id, REMOTE, "input", "bezbrowser-tab-777").unwrap();
     let id = config.provider.public_draft(&draft);
+    let receipt = sessions.send(&config, &id, "followup", "hello again", &[], None, None).await;
+    assert_eq!(receipt.unwrap(), "receipt");
+    assert_eq!(browser.reloads.load(Ordering::SeqCst), 1, "reloaded once");
+    assert_eq!(browser.clicks.load(Ordering::SeqCst), 1);
+    sessions.close().await;
+}
+
+/// Live pro100, 26.12: the page herder loaded again said "We couldn't open this chat"; the send waited 20 s for an editor
+/// and was refused, and only the next send pressed the page's "Try again".
+#[tokio::test]
+async fn a_page_that_cannot_open_its_chat_after_our_reload_is_asked_to_try_again_in_the_same_send() {
+    let home = tempfile::tempdir().unwrap();
+    let (config, browser) = no_tab_config(home.path(), "no-tab-reload-unopened");
+    *browser.chat_tab_says.lock().unwrap() = Some("hello".into());
+    browser.needs_reload.store(true, Ordering::SeqCst);
+    browser.reload_fails.store(true, Ordering::SeqCst);
+    let id = bound_draft(&config);
+    let mut sessions = Sessions::for_request(&config, &id, true).await.unwrap();
     let receipt = sessions.send(&config, &id, "followup", "hello again", &[], None, None).await;
     assert_eq!(receipt.unwrap(), "receipt");
     assert_eq!(browser.reloads.load(Ordering::SeqCst), 1, "reloaded once");

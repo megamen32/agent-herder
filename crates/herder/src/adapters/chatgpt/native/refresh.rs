@@ -103,11 +103,19 @@ impl ChatGptReader {
         if !self.reload_page("baseline after a page without data").await {
             return Err(first);
         }
+        // The site may refuse the chat to the page it loads again ("We couldn't open this chat"): such a page is asked
+        // once to try again, before the look that would wait 20 s for its editor, or after it when it said so later.
+        let chat = args["id"].as_str().unwrap_or_default().to_owned();
+        let mut asked = false;
         for pause in AFTER_RELOAD_MS {
             tokio::time::sleep(Duration::from_millis(pause)).await;
+            asked = asked || self.press_open_again(&chat, "after a reload").await;
             match self.native("baseline", args.clone()).await {
                 Ok(value) => return Ok(value),
                 Err(error) if should_reload(Some("chat"), &error) => continue,
+                Err(error) if !asked && super::super::open_again::may_be_unopened(&error) && self.press_open_again(&chat, "after a reload").await => {
+                    return self.baseline_after_press(&args).await.ok_or(error);
+                }
                 Err(error) => return Err(error),
             }
         }
