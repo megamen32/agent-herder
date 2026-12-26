@@ -960,7 +960,7 @@ async function stopFixture(t) {
       '<article data-chatgpt-search-message-ids=\'["old-user"]\'><div data-user-message-bubble>prompt</div></article>');
     document.querySelector('form').insertAdjacentHTML('beforeend', '<button type="button" id="stop" aria-label="Stop">Stop</button>');
     const stop = document.querySelector('#stop');
-    chats.old.is_generating = true; chats.old.messages.push({id: 'a1', author: {role: 'assistant'}, status: 'in_progress', end_turn: false});
+    chats.other = {conversation_id: 'other', messages: chats.old.messages.slice()}; chats.old.is_generating = true; chats.old.messages.push({id: 'a1', author: {role: 'assistant'}, status: 'in_progress', end_turn: false});
     window.stops = 0;
     stop.onclick = () => {
       stops++;
@@ -975,7 +975,7 @@ async function stopFixture(t) {
 
 test('Stop confirms the selected native input, returns false for an idle or unrelated turn', async t => {
   const {page, call, cancel} = await stopFixture(t); // a bare label and no test id, as the site draws it since 26.12
-  assert.deepEqual([(await call('activity')).value.activity, (await call('read')).value.page_busy], ['busy', true]);
+  assert.deepEqual([(await call('activity')).value.activity, (await call('read')).value.page_busy, (await call('read', {id: 'other'})).value.page_busy], ['busy', true, false]);
   assert.equal((await cancel('another-input')).value.stopped, false);
   assert.equal((await cancel('old-user', {id: 'another-chat'})).value.stopped, false);
   await page.locator('[data-user-message-bubble]').evaluate(el => { el.dataset.messageId = 'conflicting-input'; });

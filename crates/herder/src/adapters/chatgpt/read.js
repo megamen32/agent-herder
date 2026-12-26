@@ -25,7 +25,7 @@ function drawnText(node) {
   return labels.reverse().reduce((text, label) => text.endsWith(label) ? text.slice(0, -label.length).trim() : text, (node.innerText ?? '').trim());
 }
 async function readChatGpt(request, {list, activity, conversation, newestFirst, messageText, validId, publicMessage, readFailedBoundary, filesOf, sameAccount, fail, exact, surface}) {
-  const pageBusy = () => { try { return surface().busy; } catch { return false; } }; // An aid: no word of it, no change.
+  const pageBusy = () => { try { return exact(request.id) && surface().busy; } catch { return false; } }; // An aid: no word of it, no change.
   if (request.op === 'list') {
     const ids = new Set();
     const size = Math.min(100, request.limit);
