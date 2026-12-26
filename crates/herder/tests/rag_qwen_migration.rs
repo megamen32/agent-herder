@@ -343,6 +343,14 @@ fn respond(stream: &mut TcpStream, status: &str, body: Value) {
     let body = body.to_string();
     write!(stream,"HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n{body}",body.len()).unwrap();
 }
+fn filter_keys(body: &Value) -> Vec<&str> {
+    body["filter"]["must"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|condition| condition["key"].as_str().unwrap())
+        .collect()
+}
 #[derive(Clone, Copy)]
 enum ReplyCase {
     Completed,
@@ -439,37 +447,31 @@ fn run(harness: &str, case: ReplyCase) {
                 | ReplyCase::MissingCountStatus
                 | ReplyCase::PartialCount
         ) {
-            let rounds = if !matches!(case, ReplyCase::Completed) {
-                1
-            } else {
-                2
-            };
-            for round in 0..rounds {
-                let mut stream = qdrant.accept().unwrap().0;
-                let (line, body) = request(&mut stream);
-                assert_eq!(
-                    line,
-                    format!("POST /collections/{COLLECTION}/points/count HTTP/1.1")
-                );
-                assert_eq!(body["exact"], true);
-                assert_eq!(
-                    body["filter"]["must"].as_array().unwrap().len(),
-                    if round == 0 { 2 } else { 4 }
-                );
-                respond(
-                    &mut stream,
-                    if matches!(case, ReplyCase::PartialCount) {
-                        "206 Partial Content"
-                    } else {
-                        "200 OK"
-                    },
-                    if matches!(case, ReplyCase::MissingCountStatus) {
-                        json!({"result":{"count":1}})
-                    } else {
-                        json!({"status":"ok","result":{"count":if matches!(case,ReplyCase::WrongCount){0}else{1}}})
-                    },
-                );
-            }
+            // One count after the write, by the owning source and its fingerprint.
+            let mut stream = qdrant.accept().unwrap().0;
+            let (line, body) = request(&mut stream);
+            assert_eq!(
+                line,
+                format!("POST /collections/{COLLECTION}/points/count HTTP/1.1")
+            );
+            assert_eq!(body["exact"], true);
+            assert_eq!(
+                filter_keys(&body),
+                ["harness", "session_id", "source_scope", "source_fingerprint"]
+            );
+            respond(
+                &mut stream,
+                if matches!(case, ReplyCase::PartialCount) {
+                    "206 Partial Content"
+                } else {
+                    "200 OK"
+                },
+                if matches!(case, ReplyCase::MissingCountStatus) {
+                    json!({"result":{"count":1}})
+                } else {
+                    json!({"status":"ok","result":{"count":if matches!(case,ReplyCase::WrongCount){0}else{1}}})
+                },
+            );
         }
         qdrant
     });
