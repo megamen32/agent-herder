@@ -15,7 +15,7 @@ test.each([
   [[bad, good], "green"],
   [[good, { ...good, name: "lint", conclusion: "neutral" }, { ...good, name: "docs", conclusion: "skipped" }], "green"],
   [[bad, { ...good, name: "lint" }], failure],
-] as [typeof bad[], string][]) ("decide checks %#", (runs, expected) => {
+] as [typeof bad[], string][])("decide checks %#", (runs, expected) => {
   expect(decideChecks(runs)).toBe(expected);
 });
 
