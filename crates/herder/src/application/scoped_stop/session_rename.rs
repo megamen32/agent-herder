@@ -307,6 +307,35 @@ impl ScopedAuthority {
 mod tests {
     use super::*;
     #[test]
+    fn retained_rename_decision_is_pure_and_conflict_precedes_replay() {
+        use super::Retained::*;
+        let cases=[
+            (None,"hash",Fresh),
+            (Some(("hash",None)),"hash",Replay("unknown")),
+            (Some(("hash",Some("not-json"))),"hash",Replay("unknown")),
+            (Some(("hash",Some(r#"{"state":"unknown"}"#))),"hash",Replay("unknown")),
+            (Some(("hash",Some(r#"{"state":"confirmed"}"#))),"hash",Replay("confirmed")),
+            (Some(("hash",Some(r#"{"state":"not_attempted"}"#))),"hash",Replay("not_attempted")),
+            (Some(("hash",Some(r#"{"state":"other"}"#))),"hash",Replay("unknown")),
+            (Some(("other",Some(r#"{"state":"confirmed"}"#))),"hash",Conflict),
+            (Some(("other",None)),"hash",Conflict),
+        ];
+        for (previous,payload,want) in cases{assert_eq!(decide_retained(previous,payload),want)}
+    }
+    #[test]
+    fn before_title_and_prior_title_admission_are_pure() {
+        use super::BeforeTitle::*;
+        for (held,observed,ack,want) in [
+            (true,None,false,Refuse), (true,Some(false),true,Refuse),
+            (false,None,false,CheckWarning), (false,None,true,ReadTitle),
+            (false,Some(true),false,Refuse), (false,Some(true),true,ReadTitle),
+            (false,Some(false),false,ReadTitle), (false,Some(false),true,ReadTitle)
+        ]{assert_eq!(decide_before_title(held,observed,ack),want)}
+        for (observed,want) in [(None,false),(Some("different"),false),(Some(" prior "),false),(Some("prior"),true)] {
+            assert_eq!(prior_title_matches(observed,"prior"),want)
+        }
+    }
+    #[test]
     fn typed_prior_and_title_and_exact_receipt() {
         let target = Target {
             host_id: "h".into(),
