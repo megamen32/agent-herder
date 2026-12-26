@@ -4,6 +4,10 @@ import { relativeTimeRu } from "./session-list.js";
 import { harnessLabel } from "./session-list-quick-filters.js";
 import { readPanelLayout, writePanelLayout } from "./ui-layout.js";
 import "./unfinished-work.css";
+import type { HerderSession } from "./session-activity-panel.js";
+import type { SessionMessageView } from "../types/index.js";
+import type { SessionViewCache } from "./fleet/view-cache.js";
+import { normalizeSessionMessages } from "./session-message-normalize.js";
 
 /**
  * The metadata of one session: the project, the goal and the stage.
@@ -559,4 +563,37 @@ export class DetailsReadGate {
     return again;
   }
   invalidate(): void { ++this.revision; this.pending = undefined; }
+}
+
+
+export type SessionDetails = { session: HerderSession; attachmentDelivery?: unknown; lineage?: { kind?: string; parentId?: string; role?: string; task?: string }; children?: HerderSession[]; messages: SessionMessageView[]; history?: { source: string; complete: boolean } };
+
+export function sameLocalDetail(previous: SessionDetails | null | undefined, hostId: string | undefined, harness: string, id: string): previous is SessionDetails {
+  return Boolean(hostId && previous?.session?.hostId === hostId && previous.session.harness === harness && previous.session.id === id && Array.isArray(previous.messages));
+}
+
+/** A quick tail updates existing ids and appends new ids without discarding the hydrated prefix. */
+export function mergeLocalDetailTail(previous: SessionDetails | null | undefined, latest: SessionDetails): SessionDetails {
+  if (!sameLocalDetail(previous, latest.session.hostId, latest.session.harness, latest.session.id)) return latest;
+  const messages = new Map(previous.messages.map(message => [message.id, message]));
+  for (const message of latest.messages) messages.set(message.id, message);
+  return {...previous, ...latest, children: latest.children ?? previous.children, messages: [...messages.values()].slice(-50)};
+}
+
+export async function readCachedLocalDetails(cache: SessionViewCache, scope: string, localHostId: string, hostId: string | undefined, harness: string, id: string): Promise<SessionDetails | undefined> {
+  if (!scope || !hostId || hostId !== localHostId) return undefined;
+  const row = await cache.get<SessionDetails>(scope, {hostId,harness,nativeSessionId:id});
+  if (!row || !sameLocalDetail(row.value,hostId,harness,id)) return undefined;
+  try { return {...row.value, messages: normalizeSessionMessages(row.value.messages)}; } catch { return undefined; }
+}
+
+/** The optional cache never delays the authoritative server read. */
+export function retainLocalDetailTail(cache: SessionViewCache, scope: string, localHostId: string, latest: SessionDetails, previous: Promise<SessionDetails | undefined>, isCurrent: () => boolean, mergeVisible: (prefix: SessionDetails) => void): void {
+  const {hostId,harness,id:nativeSessionId}=latest.session;
+  if (!scope || !hostId || hostId!==localHostId) return;
+  void previous.then(prefix=>{
+    if (!isCurrent()) return;
+    if (prefix) mergeVisible(prefix);
+    void cache.put(scope,{hostId,harness,nativeSessionId},mergeLocalDetailTail(prefix,latest));
+  });
 }
