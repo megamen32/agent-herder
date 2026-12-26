@@ -118,6 +118,10 @@ async fn assert_unchanged_positional_ask(record_failure: bool) {
         let failed = application.jobs.get(&job.id).unwrap().unwrap();
         assert_eq!(failed.state, JobState::Failed);
         assert_eq!(failed.result.as_ref().unwrap()["pending"], json!([]));
+        let slot = &failed.result.as_ref().unwrap()["dispatch"][&key];
+        assert!(slot["failed_call_hash"].is_string());
+        assert_eq!(slot, &failed.metadata.as_ref().unwrap()["dispatch"][&key]);
+        assert!(slot.get("resume_call_hash").is_none());
     }
 
     // The current-thread fixture does not poll the newly scheduled task, and
