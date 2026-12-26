@@ -1,6 +1,6 @@
 //! Write and state endpoints behind the chat view's buttons: stop, model,
-//! Codex service tier, native permission answers, queue controls, labels and
-//! the MiniMax execution policy. Handlers only read, call a herder tool, and
+//! Codex service tier, native permission answers, queue controls and labels.
+//! Handlers only read, call a herder tool, and
 //! shape the answer; the decisions live in `shape`.
 mod shape;
 mod labels;
@@ -55,10 +55,6 @@ pub(super) fn routes() -> Router<Panel> {
             "/api/sessions/zcode/{id}/queue-processing",
             get(queue_get).post(queue_resume),
         )
-        .route(
-            "/api/sessions/minimax-code/{id}/herder-exec-policy",
-            get(exec_policy_get).put(exec_policy_set),
-        )
 }
 
 fn bad(message: &str) -> Error {
@@ -67,10 +63,6 @@ fn bad(message: &str) -> Error {
 
 fn ok(body: Value) -> Answer {
     (StatusCode::OK, Json(body))
-}
-
-fn shaped((status, body): (StatusCode, Value)) -> Answer {
-    (status, Json(body))
 }
 
 /// A failed write from the herder tool, shaped for the UI's receipt readers.
@@ -284,16 +276,4 @@ async fn queue_resume(
         }
         Err(e) => Ok(failed(e)),
     }
-}
-
-async fn exec_policy_get(Path(_id): Path<String>) -> Answer {
-    shaped(exec_policy_unavailable())
-}
-
-async fn exec_policy_set(
-    Path(_id): Path<String>,
-    Json(body): Json<Value>,
-) -> Result<Answer, Error> {
-    parse_exec_put(&body).map_err(|e| bad(&e))?;
-    Ok(shaped(exec_policy_unavailable()))
 }

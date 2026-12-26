@@ -86,6 +86,54 @@ try {
       console.log('RAG fixture: '+(enabled?'enabled search and both result lanes retained, no manual index actions':'disabled state and existing settings control retained, no dead delete action'));
     } catch(error){console.error((await ragPage.locator('body').innerText()).slice(-2300));throw error;} finally {await ragPage.close();}
   }
+  // MiniMax inspector: native permission facts and diagnostics remain, dead policy refresh is retired.
+  const miniPage=await browser.newPage({viewport:{width:1363,height:820}});
+  miniPage.setDefaultTimeout(8000);
+  try {
+    const hostId='minimax-fixture',harness='minimax-code',id='fixture-session';
+    const target={hostId,harness,sessionId:id};
+    const session={id,harness,hostId,title:'MiniMax fixture',cwd:'/fixture',status:'idle',messageCount:0,meta:{}};
+    const policyRequests=[],permissionReads=[],writes=[];
+    await miniPage.route('**/*',async route=>{
+      const url=new URL(route.request().url()),method=route.request().method();
+      if(url.origin!==origin)return route.abort();
+      if(url.pathname==='/')return route.fulfill({contentType:'text/html',body:await fs.readFile(path.join(root,'index.html'))});
+      if(url.pathname.startsWith('/assets/'))return route.fulfill({path:path.join(root,url.pathname)});
+      if(url.pathname.endsWith('/herder-exec-policy')){policyRequests.push(method);return route.fulfill({status:503,json:{available:false,state:'not_attempted',error:'fixture unavailable policy'}});}
+      if(method!=='GET'){writes.push([method,url.pathname]);return route.abort();}
+      if(url.pathname==='/api/fleet/hosts')return route.fulfill({json:{hosts:[],complete:true,defaultHostId:hostId,scopeKey:'fixture'}});
+      if(url.pathname==='/api/fleet/inventory')return route.fulfill({json:{hosts:[],pages:[],scopeKey:'fixture'}});
+      if(url.pathname.endsWith('/details'))return route.fulfill({json:{session,messages:[],history:{complete:true}}});
+      if(url.pathname.endsWith('/permissions')){
+        permissionReads.push(url.searchParams.get('hostId'));
+        return route.fulfill({json:{available:true,hostId,permissionState:{target,scope:'session',currentMode:'fixture-mode',canSetMode:false,pendingCount:2,observedAt:'2026-12-25T00:00:00Z'}}});
+      }
+      if(url.pathname.endsWith('/inspect'))return route.fulfill({json:{model:{native:'fixture-model'},lastAction:{label:'Synthetic diagnostic'},files:[],worktreeFiles:[],subagents:{count:0,items:[]},history:{source:'fixture',complete:true}}});
+      if(url.pathname==='/api/session-target')return route.fulfill({json:{sessionId:id,harness,hostId,cwd:session.cwd,previous:{hostId,cwd:session.cwd},state:'unchanged'}});
+      return route.fulfill({json:{sessions:[session],total:1,applied:{},hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
+    });
+    await miniPage.goto(origin+'/#/session/'+encodeURIComponent(harness+':'+id));
+    const header=miniPage.locator('.chat-header');
+    await header.getByRole('heading',{name:'MiniMax fixture'}).waitFor();
+    await header.getByRole('region',{name:'Рабочая машина'}).getByRole('button',{name:'Развернуть рабочую машину',exact:true}).click();
+    await header.getByRole('textbox',{name:'Рабочий каталог',exact:true}).waitFor();
+    await miniPage.getByRole('button',{name:'Панель сессии',exact:true}).click();
+    const inspector=miniPage.getByRole('complementary',{name:'Сводка сессии'});
+    await inspector.waitFor();
+    await inspector.getByText('Разрешения и диагностика',{exact:true}).click();
+    const permissions=inspector.getByRole('region',{name:'Режим разрешений сессии',exact:true});
+    await permissions.getByText('fixture-mode',{exact:true}).waitFor();
+    await permissions.getByText('2',{exact:true}).waitFor();
+    await inspector.getByText('Synthetic diagnostic',{exact:true}).waitFor();
+    await permissions.getByRole('button',{name:'Обновить',exact:true}).click();
+    await permissions.getByText('fixture-mode',{exact:true}).waitFor();
+    assert.deepEqual(permissionReads,[hostId,hostId]);
+    const obsolete=inspector.getByRole('region',{name:'Политика запусков MiniMax через BezHarness'});
+    assert.equal(await obsolete.getByRole('button',{name:'Обновить',exact:true}).count(),0,'unported launch-policy refresh must not be an action');
+    assert.deepEqual(policyRequests,[],'unavailable launch-policy GET must not be attempted');
+    assert.deepEqual(writes,[]);
+    console.log('MiniMax fixture: actual native read-only facts/refresh and diagnostics/work target retained, no dead launch-policy action or request');
+  } catch(error){console.error((await miniPage.locator('body').innerText()).slice(-2200));throw error;} finally {await miniPage.close();}
   // Exact synthetic local and server-backed queue rows. Only the never-sent local row is editable.
   const queuePage=await browser.newPage({viewport:{width:1363,height:820}});
   try {

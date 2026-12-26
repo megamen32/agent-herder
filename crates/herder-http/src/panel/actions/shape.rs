@@ -6,7 +6,6 @@ use serde_json::{Value, json};
 pub(super) const MAX_KEY: usize = 512;
 pub(super) const MAX_HOST: usize = 255;
 const MAX_SAFE: u64 = (1 << 53) - 1;
-const PERMISSION_MODES_EXEC: [&str; 4] = ["unset", "smart", "full", "off"];
 
 /// A text field the server keeps as a host or a request key: non-empty, at
 /// most `max` bytes, no control characters.
@@ -306,31 +305,6 @@ pub(super) fn queue_resume_answer(core: &Value, request: &QueueResume, session_i
         "not-submitted" => answer("not_attempted", Some(outcome), readback, "Native-команда не была отправлена."),
         _ => unknown(),
     }
-}
-
-pub(super) fn parse_exec_put(body: &Value) -> Result<(), String> {
-    bounded("hostId", &body["hostId"], MAX_HOST)?;
-    body["expectedRevision"]
-        .as_u64()
-        .filter(|n| *n <= MAX_SAFE)
-        .ok_or_else(|| "expectedRevision must be a safe non-negative integer".to_owned())?;
-    match body["mode"].as_str() {
-        Some(mode) if PERMISSION_MODES_EXEC.contains(&mode) => Ok(()),
-        _ => Err("mode must be unset, smart, full or off".to_owned()),
-    }
-}
-
-/// The MiniMax execution policy is not ported. Both the read and the write
-/// say so; a write is never reported as configured.
-pub(super) fn exec_policy_unavailable() -> (StatusCode, Value) {
-    (
-        StatusCode::SERVICE_UNAVAILABLE,
-        json!({
-            "available": false,
-            "state": "not_attempted",
-            "error": "Политика запусков MiniMax ещё не перенесена на Rust-сервер; ничего не сохранено.",
-        }),
-    )
 }
 
 #[cfg(test)]
