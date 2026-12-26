@@ -114,7 +114,11 @@ impl Change<'_> {
         v
     }
 }
-fn unresolved(c: &rusqlite::Connection, principal: &str, session: &str) -> Result<bool, GateError> {
+fn prior_unknown(
+    c: &rusqlite::Connection,
+    principal: &str,
+    session: &str,
+) -> Result<bool, GateError> {
     c.query_row("SELECT EXISTS(SELECT 1 FROM intents WHERE principal=?1 AND target=?2 AND request_key LIKE 'panel-rename-v1:%' AND state IN ('prepared','dispatching','unknown','admitted'))",
         params![principal,session],|row|row.get(0)).map_err(|_|GateError::Store)
 }
@@ -180,9 +184,6 @@ impl ScopedAuthority {
                 if scope_held(writer.connection(), &binding)? {
                     return Ok(answer("unsupported"));
                 }
-                if unresolved(writer.connection(), &principal.id.0, &session.0)? {
-                    return Ok(answer("unknown"));
-                }
             }
             let observed = read().ok();
             let (_gate, writer) = self.lock_wait()?;
@@ -190,13 +191,16 @@ impl ScopedAuthority {
             if scope_held(writer.connection(), &binding)? {
                 return Ok(answer("unsupported"));
             }
-            if unresolved(writer.connection(), &principal.id.0, &session.0)? {
-                return Ok(answer("unknown"));
-            }
             let Some(title) = observed.as_ref().and_then(|v| observed_title(v, target)) else {
                 return Ok(answer("unavailable"));
             };
-            return Ok(json!({"target":target,"state":"available","title":title}));
+            // Observation does not reconcile an earlier uncertain effect. It
+            // only enables a fresh explicit action with a current prior title.
+            let mut preview = json!({"target":target,"state":"available","title":title});
+            if prior_unknown(writer.connection(), &principal.id.0, &session.0)? {
+                preview["priorUnknown"] = json!(true);
+            }
+            return Ok(preview);
         }
         let change = change.expect("mutation");
         let payload = format!(
@@ -232,9 +236,6 @@ impl ScopedAuthority {
         }
         if scope_held(writer.connection(), &binding)? {
             return Ok(answer("not_attempted"));
-        }
-        if unresolved(writer.connection(), &principal.id.0, &session.0)? {
-            return Ok(answer("unknown"));
         }
         let observed = read().ok();
         if observed.as_ref().and_then(|v| observed_title(v, target)) != Some(change.previous) {

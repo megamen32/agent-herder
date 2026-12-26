@@ -91,7 +91,15 @@ async fn run(
             let Some(title) = value["title"].as_str().filter(|s| valid_title(s)) else {
                 return Ok(ok(unknown()));
             };
-            projected["title"] = json!(title)
+            projected["title"] = json!(title);
+            if let Some(prior) = value.get("priorUnknown") {
+                let Some(known) = prior.as_bool() else {
+                    return Ok(ok(unknown()));
+                };
+                if known {
+                    projected["priorUnknown"] = json!(true);
+                }
+            }
         }
         (None, "unsupported" | "unavailable" | "unknown") => {}
         (Some(c), "confirmed")

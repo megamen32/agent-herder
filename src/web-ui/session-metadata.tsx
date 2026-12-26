@@ -176,20 +176,22 @@ function NativeLabelRename({target,verified,label}:{target:RenameTarget;verified
   const [state,setState]=React.useState<"idle"|"loading"|"ready"|"sending"|"confirmed"|"not_attempted"|"unknown"|"unsupported">("idle");
   const [current,setCurrent]=React.useState("");
   const [proposed,setProposed]=React.useState("");
+  const [priorUnknown,setPriorUnknown]=React.useState(false);
   const [message,setMessage]=React.useState("");
   const pending=React.useRef<AbortController|null>(null);
   React.useEffect(()=>()=>pending.current?.abort(),[]);
   const prepare=async()=>{
-    if(!verified||!label||!nativeLabelTitle(label)||pending.current||state==="unknown")return;
+    if(!verified||!label||!nativeLabelTitle(label)||pending.current)return;
     const c=new AbortController();pending.current=c;setState("loading");setMessage("");
     try{
       const response=await fetch(nativeRenamePath(target)+"?"+new URLSearchParams({hostId:target.hostId}),{cache:"no-store",signal:c.signal});
       const value=await response.json();
       if(c.signal.aborted)return;
-      if(response.ok&&matchingRenameTarget(value,target)&&value.state==="available"&&validNativeTitle(value.title)){
+      if(response.ok&&matchingRenameTarget(value,target)&&value.state==="available"&&validNativeTitle(value.title)&&(value.priorUnknown===undefined||typeof value.priorUnknown==="boolean")){
+        if(value.priorUnknown===true)setPriorUnknown(true);
         setCurrent(value.title);setProposed(nativeLabelTitle(label));setState("ready");
       }else if(response.ok&&matchingRenameTarget(value,target)&&value.state==="unknown"){
-        setState("unknown");setMessage("Исход предыдущего переименования неизвестен. Повтор не выполняется; проверьте нативное окно.");
+        setPriorUnknown(true);setState("unknown");setMessage("Исход предыдущего переименования неизвестен. Автоматического повтора не будет.");
       }else{setState("unsupported");setMessage("Нативное переименование недоступно или текущий заголовок не подтверждён.");}
     }catch{if(!c.signal.aborted){setState("unsupported");setMessage("Нативное имя не прочитано.");}}
     finally{if(pending.current===c)pending.current=null;}
@@ -206,18 +208,19 @@ function NativeLabelRename({target,verified,label}:{target:RenameTarget;verified
         setState("confirmed");setCurrent(title);setMessage(`Нативное имя подтверждено: «${title}»`);
       }else if(response.ok&&matchingRenameTarget(value,target)&&value.operationId===operationId&&value.state==="not_attempted"){
         setState("not_attempted");setMessage("Переименование не выполнялось. Получите текущее имя перед новой попыткой.");
-      }else{setState("unknown");setMessage("Исход переименования неизвестен. Повтор не выполняется; проверьте нативное окно.");}
-    }catch{if(!c.signal.aborted){setState("unknown");setMessage("Исход переименования неизвестен. Повтор не выполняется; проверьте нативное окно.");}}
+      }else{setPriorUnknown(true);setState("unknown");setMessage("Исход переименования неизвестен. Автоматического повтора не будет.");}
+    }catch{if(!c.signal.aborted){setPriorUnknown(true);setState("unknown");setMessage("Исход переименования неизвестен. Автоматического повтора не будет.");}}
     finally{if(pending.current===c)pending.current=null;}
   };
   return <section aria-label="Нативное имя сессии" className="settings-block">
     <small className="settings-hint">Отдельное явное переименование из сохранённых меток; обычное сохранение метки имя не меняет.</small>
-    {state!=="ready"&&state!=="sending"&&state!=="unknown"&&<button type="button" className="quiet-button" disabled={!verified||!label||!nativeLabelTitle(label)||state==="loading"} onClick={()=>void prepare()}>Подготовить переименование</button>}
+    {state!=="ready"&&state!=="sending"&&<button type="button" className="quiet-button" disabled={!verified||!label||!nativeLabelTitle(label)||state==="loading"} onClick={()=>void prepare()}>Подготовить переименование</button>}
     {(state==="ready"||state==="sending")&&<>
       <p>Текущее нативное имя: <strong>{current}</strong></p>
       <label className="herder-settings-field">Новое нативное имя<input className="herder-settings-input" value={proposed} disabled={state==="sending"} onChange={e=>setProposed(e.target.value)}/></label>
       <button type="button" className="quiet-button" disabled={state!=="ready"||!validNativeTitle(proposed)||proposed===current} onClick={()=>void rename()}>Переименовать сессию</button>
     </>}
+    {priorUnknown&&<p role="status">Предыдущий исход неизвестен: поздний результат старой операции может пересечься с новым переименованием. Можно проверить и изменить имя в нативном окне. Новая операция — только после чтения текущего имени и отдельного подтверждения.</p>}
     {message&&<small role="status">{message}</small>}
   </section>;
 }
