@@ -147,18 +147,15 @@ impl ApplicationPort for DeclaredOwner {
     }
 }
 
-#[tokio::test]
-async fn exact_declared_owner_details_advertise_the_inline_delivery_budget() {
-    let dir = tempfile::tempdir().unwrap();
+fn two_host_panel<P: ApplicationPort + 'static>(dir: &std::path::Path, fixture: Arc<P>) -> Panel {
     let authority = Arc::new(
         ScopedAuthority::new(
-            dir.path().join("db"),
-            dir.path().join("gate"),
+            dir.join("db"),
+            dir.join("gate"),
             "fixture".into(),
         )
         .unwrap(),
     );
-    let fixture = Arc::new(DeclaredOwner::default());
     let owner = Arc::new(ScopedTaskServer::new(
         ConnectionIdentity::new(
             Caller::Principal(VerifiedPrincipal {
@@ -168,9 +165,9 @@ async fn exact_declared_owner_details_advertise_the_inline_delivery_budget() {
         ),
         vec![],
         authority,
-        fixture.clone(),
+        fixture,
     ));
-    let panel = Panel {
+    Panel {
         sources: fixed_sources(vec![
             Source::new("instance-a", "host-a", "fixture", owner.clone()),
             Source::new("instance-b", "host-b", "fixture", owner.clone()),
@@ -178,7 +175,58 @@ async fn exact_declared_owner_details_advertise_the_inline_delivery_budget() {
         server: owner.into(),
         harness: "fixture".into(),
         host: "host-a".into(),
-    };
+    }
+}
+
+/// Owner whose capability lookup never answers; everything else works.
+struct SilentDiscovery(DeclaredOwner);
+impl ApplicationPort for SilentDiscovery {
+    fn call<'a>(
+        &'a self,
+        identity: &'a ConnectionIdentity,
+        request: catalog::Request,
+    ) -> ApplicationFuture<'a> {
+        if matches!(request, catalog::Request::Discover(_)) {
+            return Box::pin(std::future::pending());
+        }
+        self.0.call(identity, request)
+    }
+}
+
+#[tokio::test]
+async fn an_unanswered_capability_lookup_does_not_hold_the_opened_chat() {
+    let dir = tempfile::tempdir().unwrap();
+    let panel = two_host_panel(dir.path(), Arc::new(SilentDiscovery(DeclaredOwner::default())));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "http://{}/api/sessions/fixture/same-id/details?hostId=host-a",
+        listener.local_addr().unwrap()
+    );
+    let route = routes(panel, None, false, false);
+    let server = tokio::spawn(async move { axum::serve(listener, route).await.unwrap() });
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let page = client
+        .get(url)
+        .timeout(std::time::Duration::from_secs(6))
+        .send()
+        .await
+        .expect("the chat opens without the capability answer")
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(page["messages"], json!([]));
+    assert_eq!(page["attachmentDelivery"]["available"], false);
+    assert_eq!(page["attachmentDelivery"]["reason"], "attachment_capabilities_unknown");
+    server.abort();
+}
+
+#[tokio::test]
+async fn exact_declared_owner_details_advertise_the_inline_delivery_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = Arc::new(DeclaredOwner::default());
+    let panel = two_host_panel(dir.path(), fixture.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let store = dir.path().join("attachments");

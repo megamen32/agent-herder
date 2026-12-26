@@ -310,12 +310,11 @@ async fn details(
         })
         .ok_or_else(|| error(StatusCode::CONFLICT, "unverified session"))?;
     let session = panel.row(row)?;
-    let result = panel
-        .call(
-            "session_messages",
-            json!({"session_ref":context["session_ref"]}),
-        )
-        .await?;
+    let (result, attachment_delivery) = tokio::join!(
+        panel.call("session_messages", json!({"session_ref":context["session_ref"]})),
+        attachments::detail_view(&panel, &harness, &id, &context),
+    );
+    let result = result?;
     let messages = result
         .pointer("/page/messages")
         .or_else(|| result.get("messages"))
@@ -323,7 +322,6 @@ async fn details(
         .ok_or_else(|| error(StatusCode::BAD_GATEWAY, "invalid messages"))?;
     let start = messages.len().saturating_sub(query.limit.unwrap_or(200));
     let messages: Vec<_> = messages[start..].iter().map(herder_http::history::displayed).collect();
-    let attachment_delivery = attachments::detail_view(&panel, &harness, &id, &context).await;
     Ok(Json(
         json!({"session":session,"messages":messages,"attachmentDelivery":attachment_delivery,"history":{"source":"native","complete":start==0 && result.pointer("/page/complete")==Some(&Value::Bool(true))}}),
     ))
