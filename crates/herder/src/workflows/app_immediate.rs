@@ -28,10 +28,7 @@ impl WorkflowApplication {
                     .as_str()
                     .ok_or_else(|| "mcp tool is required".to_owned())?;
                 let args = call.args.get("args").cloned().unwrap_or(Value::Null);
-                let relay = host
-                    .mcp
-                    .as_ref()
-                    .ok_or_else(|| "gptadmin relay is unavailable".to_owned())?;
+                let relay = host.mcp.relay()?;
                 relay.call(target, tool, args).await.map_err(str::to_owned)
             }
             "deliver" => {
@@ -208,10 +205,7 @@ impl WorkflowApplication {
                 if !args.is_object() {
                     return Err("browser args must be an object".into());
                 }
-                let relay = host
-                    .mcp
-                    .as_ref()
-                    .ok_or_else(|| "gptadmin relay is unavailable".to_owned())?;
+                let relay = host.mcp.relay()?;
                 let (relay_tool, relay_args) = browser_mcp_request(tool, args);
                 browser_relay_outcome(relay.call_with_admission(target, relay_tool, relay_args).await)
             }

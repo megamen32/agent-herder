@@ -241,9 +241,7 @@ impl WorkflowApplication {
                             already_confirmed = true;
                             return;
                         }
-                        // A repeated stop keeps the last answer until a new one
-                        // arrives: the record already proves that it was sent.
-                        if event["outcome"].is_null() { event["outcome"] = json!("started"); }
+                        event["outcome"] = outcome_before_answer(&event["outcome"]);
                     } else {
                         events.push(json!({"kind":"cancel", "key":key, "session_ref":session, "outcome":"started"}));
                     }
@@ -444,5 +442,20 @@ impl WorkflowApplication {
         {
             flag.store(true, Ordering::Relaxed);
         }
+    }
+}
+
+/// What a stop records before its child answers. A repeated stop keeps the last
+/// answer: it already proves that the stop was sent, and writing "started" over
+/// it would save the whole job file twice on every tick.
+fn outcome_before_answer(last: &Value) -> Value {
+    if last.is_null() { json!("started") } else { last.clone() }
+}
+
+#[test]
+fn a_repeated_stop_keeps_the_last_answer() {
+    assert_eq!(outcome_before_answer(&Value::Null), "started");
+    for last in ["started", "accepted", "failed"] {
+        assert_eq!(outcome_before_answer(&json!(last)), last);
     }
 }

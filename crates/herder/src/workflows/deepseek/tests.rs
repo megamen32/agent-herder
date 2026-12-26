@@ -198,7 +198,7 @@
                         create: Arc::clone(&browser),
                         create_resolver: None,
                         deliver: Arc::clone(&browser),
-                        mcp: None,
+                        mcp: RelayLink::off(RelayOffReason::NoPin),
                         callback: Some(Arc::new(FakeCallback(Arc::clone(&callbacks)))),
                         reader: Arc::new(FakeAnswers {
                             sends: Arc::clone(&sends),

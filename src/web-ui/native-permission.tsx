@@ -54,20 +54,33 @@ function previewTruncated(detail:PermissionDetail):boolean{
 }
 
 
+export function nativePermissionProgress(state:unknown,target:ReadonlyPermissionTarget):{pendingCount:number;position?:number}|undefined{
+  if(!state||typeof state!=='object'||Array.isArray(state)||!target.hostId)return undefined;
+  const value=state as {target?:ReadonlyPermissionTarget;state?:unknown;permissionId?:unknown;pendingCount?:unknown;position?:unknown};
+  if(value.target?.hostId!==target.hostId||value.target?.harness!==target.harness||value.target?.sessionId!==target.sessionId)return undefined;
+  if(typeof value.pendingCount!=='number'||!Number.isSafeInteger(value.pendingCount)||value.pendingCount<0||value.pendingCount>0xffffffff)return undefined;
+  if(value.state==='actionable'){
+    if(typeof value.position!=='number'||!Number.isSafeInteger(value.position)||value.position<1||value.position>value.pendingCount||typeof value.permissionId!=='string'||!value.permissionId)return undefined;
+    return {pendingCount:value.pendingCount,position:value.position};
+  }
+  if(!['stale','unknown','unsupported','unavailable','not_attempted'].includes(String(value.state))||value.position!==undefined)return undefined;
+  return {pendingCount:value.pendingCount};
+}
 export function nativePermissionActionability(state:unknown,target:NativePermissionActionTarget):NativePermissionActionability{
   if(!target.hostId||!state||typeof state!=='object'||Array.isArray(state))return 'unavailable';
-  const snapshot=state as {target?:ReadonlyPermissionTarget;permissionId?:unknown;state?:unknown;canSetMode?:unknown;pendingCount?:unknown;pendingRequests?:unknown};
+  const snapshot=state as {target?:ReadonlyPermissionTarget;permissionId?:unknown;state?:unknown;canSetMode?:unknown;pendingCount?:unknown;position?:unknown;pendingRequests?:unknown};
   if(snapshot.target?.hostId!==target.hostId||snapshot.target?.harness!==target.harness||snapshot.target?.sessionId!==target.sessionId)return 'stale';
-  if(snapshot.pendingCount!==undefined)return snapshot.canSetMode===false&&snapshot.pendingRequests===undefined&&typeof snapshot.pendingCount==='number'&&Number.isSafeInteger(snapshot.pendingCount)&&snapshot.pendingCount>=0?'unsupported':'unavailable';
+  if(snapshot.pendingCount!==undefined&&snapshot.state===undefined)return snapshot.canSetMode===false&&snapshot.pendingRequests===undefined&&typeof snapshot.pendingCount==='number'&&Number.isSafeInteger(snapshot.pendingCount)&&snapshot.pendingCount>=0?'unsupported':'unavailable';
   if(snapshot.permissionId!==target.requestId)return 'stale';
+  if(snapshot.state==='actionable'&&(snapshot.pendingCount!==undefined||snapshot.position!==undefined)&&!nativePermissionProgress(state,{hostId:target.hostId,harness:target.harness,sessionId:target.sessionId}))return 'unavailable';
   return snapshot.state==='actionable'?(displayedDetail(state)?'actionable':'unavailable'):snapshot.state==='unsupported'?'unsupported':snapshot.state==='stale'||snapshot.state==='request_gone'?'stale':'unavailable';
 }
 
 /** The special selected-session read never chooses among multiple requests. */
 export function nativePermissionRequestId(state:unknown,target:ReadonlyPermissionTarget):string|undefined{
   if(!state||typeof state!=='object'||Array.isArray(state)||!target.hostId)return undefined;
-  const value=state as {target?:ReadonlyPermissionTarget;permissionId?:unknown;state?:unknown};
-  if(value.target?.hostId!==target.hostId||value.target?.harness!==target.harness||value.target?.sessionId!==target.sessionId||value.state!=='actionable'||!displayedDetail(state))return undefined;
+  const value=state as {target?:ReadonlyPermissionTarget;permissionId?:unknown;state?:unknown;pendingCount?:unknown;position?:unknown};
+  if(value.target?.hostId!==target.hostId||value.target?.harness!==target.harness||value.target?.sessionId!==target.sessionId||value.state!=='actionable'||!displayedDetail(state)||((value.pendingCount!==undefined||value.position!==undefined)&&!nativePermissionProgress(state,target)))return undefined;
   return typeof value.permissionId==='string'&&/^[A-Za-z0-9_-]{1,512}$/.test(value.permissionId)?value.permissionId:undefined;
 }
 
@@ -161,6 +174,8 @@ export function NativePermissionStrip({session,onRefresh}:{session:{id:string;ha
   const attempt=selectedTarget&&retained?.result?.state==='not_attempted'&&retained.detailHash!==selectedTarget.detailHash?undefined:retained;
   const result=attempt?.result;
   const sending=Boolean(attempt&&!result);
+  const progress=session.hostId?nativePermissionProgress(permissionState,{hostId:session.hostId,harness:session.harness,sessionId:session.id}):undefined;
+  const position=progress?.position!==undefined&&requestId===evidence?.permissionId?progress.position:undefined;
   const actionability=requestId?nativePermissionActionability(permissionState,{harness:session.harness,sessionId:session.id,requestId,hostId:session.hostId}):exactTarget&&evidence?.state==='unsupported'?'unsupported':'unavailable';
   const actionabilityText=checking?'Проверяю точный запрос…':actionability==='unsupported'
     ?'Ответьте в нативном окне: эта среда не подтверждает возможность однократного ответа.'
@@ -179,6 +194,7 @@ export function NativePermissionStrip({session,onRefresh}:{session:{id:string;ha
   return <div className="native-permission-strip" role="region" aria-label="Запрос разрешения">
     <div className="native-permission-row">
       <button type="button" className="native-permission-toggle" aria-expanded={expanded} onClick={toggleDetails}><span aria-hidden="true">{expanded?'▾':'▸'}</span> Нужно разрешение</button>
+      {progress&&<span title="Порядок среды; всего ожидают, включая запросы только в нативном окне">{position!==undefined?`Запрос ${position} из ${progress.pendingCount}`:`Всего ожидают: ${progress.pendingCount}`}</span>}
       {detail&&<span className="native-permission-tool">
         {detail.detail.toolName&&<span>{shortText(detail.detail.toolName)}</span>}
         {detail.detail.command&&<code style={{whiteSpace:'pre-wrap'}}>{shortText(detail.detail.command)}</code>}
@@ -189,7 +205,7 @@ export function NativePermissionStrip({session,onRefresh}:{session:{id:string;ha
       {canAllow?<button type="button" className="native-permission-allow" disabled={sending} onClick={()=>void respond('allow')}>{sending?'Отправляю…':'Разрешить'}</button>
         :<button type="button" className="native-permission-refresh" disabled={sending} onClick={openDetails}>Показать полное описание перед разрешением</button>}
       <button type="button" className="native-permission-deny" disabled={sending} onClick={()=>void respond('deny')}>{sending?'Отправляю…':'Запретить'}</button></>}
-      {!checking&&!result&&actionability!=='actionable'&&<span role="status">{actionability==='stale'?'Проверьте нативный запрос':'Ответьте в нативном окне'}</span>}
+      {!checking&&actionability!=='actionable'&&(!result||(actionability==='unsupported'&&Boolean(progress?.pendingCount)))&&<span role="status">{actionability==='stale'?'Проверьте нативный запрос':'Ответьте в нативном окне'}</span>}
       {result&&<span role="status">{!requestId&&attempt?.requestId?`Запрос ${attempt.requestId}: `:''}{result.state==='sent'?'Ответ принят; запрос больше не ожидает ответа':result.state==='not_attempted'?'Описание изменилось; ответ не отправлен':'Исход не подтверждён; повтор не выполняется'}</span>}
       {((result?.state==='unknown'||result?.state==='not_attempted')||actionability!=='actionable')&&<button type="button" className="native-permission-refresh" disabled={checking} onClick={()=>{void refreshPermissionState();onRefresh();}}>{checking?'Читаю…':'Обновить'}</button>}
     </div>

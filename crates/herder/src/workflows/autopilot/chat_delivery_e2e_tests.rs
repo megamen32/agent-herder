@@ -10,7 +10,7 @@ use crate::adapters::chatgpt::autopilot_loop::Phase;
 use crate::adapters::chatgpt::passive::{ConversationSnapshot, PassiveError};
 use crate::auth::identity::{Caller, ConnectionIdentity, PrincipalId, VerifiedPrincipal};
 use crate::mcp::{catalog, transport::{ApplicationFuture, ApplicationPort}};
-use crate::workflows::{WorkflowApplication, WorkflowHost, callbacks::{WorkflowCallback, WorkflowCompletionReader}};
+use crate::workflows::{RelayLink, RelayOffReason, WorkflowApplication, WorkflowHost, callbacks::{WorkflowCallback, WorkflowCompletionReader}};
 use rmcp::model::CallToolResult;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -156,7 +156,7 @@ fn application_with(directory: &std::path::Path, owner: &Arc<Owner>, mut record:
         create: owner.clone(),
         create_resolver: None,
         deliver: owner.clone(),
-        mcp: None,
+        mcp: RelayLink::off(RelayOffReason::NoPin),
         callback: Some(claude.clone()),
         reader: Arc::new(NoCompletion),
         instance_ref: "codex-local".into(),
