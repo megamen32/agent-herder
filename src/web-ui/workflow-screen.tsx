@@ -207,7 +207,7 @@ function ExecutionRow({ execution, selected, onSelect, cancelFact, onCancel }: {
     <span className={`workflow-run-dot workflow-run-dot-${execution.status}`} aria-hidden="true" />
     <span><strong>{execution.workflowName}</strong><small>{execution.trigger} · {formatDate(execution.startedAt)}</small></span>
     <span><b>{statusLabel[execution.status]}</b><small>{duration(execution)}</small></span>
-  </button>{onCancel && cancellableWorkflowRun(execution) && <button type="button" className="danger-button" aria-label={`Остановить запуск ${execution.workflowName} (${execution.id})`} disabled={cancelFact?.kind==="pending"||cancelFact?.kind==="unknown"||cancelFact?.kind==="accepted"} onClick={onCancel}>Остановить</button>}
+  </button>{onCancel && cancellableWorkflowRun(execution) && <button type="button" className="danger-button" aria-label={`Остановить запуск ${execution.workflowName} (${execution.id})`} disabled={cancelFact?.kind==="pending"||cancelFact?.kind==="accepted"} onClick={onCancel}>Остановить</button>}
     {cancelFact?.message && <p role="alert">{cancelFact.message}</p>}</div>;
 }
 
@@ -572,7 +572,7 @@ export function WorkflowScreen({ client = defaultClient }: { client?: WorkflowCl
   };
   const cancelExecution = async (execution:WorkflowExecution)=>{
     const prior=cancelRef.current.get(execution.id);
-    if(!cancellableWorkflowRun(execution) || prior && prior.kind!=="refused" || !window.confirm(`Отменить запуск сценария «${execution.workflowName}»?`)) return;
+    if(!cancellableWorkflowRun(execution) || prior && prior.kind!=="refused" && prior.kind!=="unknown" || !window.confirm(`Отменить запуск сценария «${execution.workflowName}»?`)) return;
     recordCancel(execution.id,{kind:"pending",original:execution});
     let receipt:WorkflowExecution;
     try { receipt=await client.cancel(execution); }
