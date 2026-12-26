@@ -562,9 +562,7 @@ mod create_queue;
 #[path = "ahap/tests/create_recovery_budget.rs"]
 mod create_recovery_budget;
 
-#[test]
-fn slow_native_list_releases_checkout_without_restarting_or_resending() {
-    let script = r##"#!/usr/bin/python3
+const SLOW_NATIVE_LIST: &str = r##"#!/usr/bin/python3
 import json,os,sys
 trace=os.environ['TRACE']
 def record(s):
@@ -586,7 +584,10 @@ for line in sys.stdin:
   if pending is not None: reply(pending,{'late':True}); pending=None
   reply(i,{'count':count,'pid':os.getpid()})
 "##;
-    let (fixture, client) = fixture(script, Duration::from_millis(500));
+
+#[test]
+fn slow_native_list_releases_checkout_without_restarting_or_resending() {
+    let (fixture, client) = fixture(SLOW_NATIVE_LIST, Duration::from_millis(500));
     let trace = fixture.0.join("trace");
     let started = fs::read_to_string(&trace).unwrap();
     let pid: u64 = started.lines().next().unwrap().strip_prefix("start ").unwrap().parse().unwrap();
@@ -616,4 +617,16 @@ for line in sys.stdin:
     let fresh = client.call("listSessions", json!({})).unwrap();
     assert_eq!(fresh, json!({"count":2,"pid":pid}));
     assert_eq!(fs::read_to_string(&trace).unwrap().lines().filter(|line| line.starts_with("start ")).count(), 1);
+}
+
+#[test]
+fn public_native_list_wait_is_capped_below_the_configured_runner_timeout() {
+    let (fixture, client) = fixture(SLOW_NATIVE_LIST, Duration::from_secs(12));
+    let trace = fixture.0.join("trace");
+    let started = Instant::now();
+    let failure = client.call_bounded_listing(json!({}));
+    assert!(matches!(&failure, Err(AhapError::Read(ReadFailure::RpcTimeout))), "{failure:?}");
+    assert!(started.elapsed() < Duration::from_secs(8), "bounded list exceeded its three-second policy");
+    assert_eq!(fs::read_to_string(&trace).unwrap().lines().filter(|line| *line == "list").count(), 1);
+    assert!(client.call("getSessionMessages", json!({"id":"fixture"})).is_ok());
 }

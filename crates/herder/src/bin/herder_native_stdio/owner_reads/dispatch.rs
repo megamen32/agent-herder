@@ -32,7 +32,11 @@ pub async fn call(
             if adapter.instance() != instance {
                 return Err(ReadFailure::Identity);
             }
-            let mut raw = adapter.owner_read(method, params.clone())?;
+            let mut raw = if method == "listSessions" && matches!(request, catalog::Request::Sessions(catalog::Sessions::List { .. })) {
+                adapter.owner_bounded_listing(params.clone())?
+            } else {
+                adapter.owner_read(method, params.clone())?
+            };
             if method == "getRawTranscript"
                 && matches!(request, catalog::Request::Export(_))
                 && raw.is_object()

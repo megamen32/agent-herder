@@ -25,13 +25,16 @@ pub(super) fn overtakes(method: &str) -> bool {
     matches!(method, "listSessions" | "getSession" | "getSessionMessages" | "watchdogObserve")
 }
 
-use super::writer::{Order, Writer};
+use super::writer::{Failure, Order, Writer};
 
 pub(super) struct Side {
     // Cleared by `close`: the runner then sees EOF once the connection's own writer is gone too.
     writer: Mutex<Option<Writer>>,
     waiters: Mutex<HashMap<u64, mpsc::SyncSender<Value>>>,
     next: AtomicU64,
+    // A timed-out native inventory may still answer. Keep its exact ID until
+    // that response arrives or this runner is replaced; never queue another.
+    list_pending: AtomicU64,
     instance: String,
     // Set once herder has ended the runner itself.
     ended: AtomicBool,
@@ -54,6 +57,7 @@ impl Side {
             writer: Mutex::new(Some(writer)),
             waiters: Mutex::new(HashMap::new()),
             next: AtomicU64::new(BASE),
+            list_pending: AtomicU64::new(0),
             instance: instance.to_owned(),
             ended: AtomicBool::new(false),
             active: AtomicUsize::new(0),
@@ -111,13 +115,19 @@ impl Side {
     /// connection's own to see). A late answer to a read that gave up is dropped here.
     pub(super) fn routes(&self, frame: &Value) -> bool {
         let Some(id) = frame.get("id").and_then(Value::as_u64).filter(|id| *id >= BASE) else { return false };
+        self.release_list(id);
         if let Some(waiter) = self.waiters.lock().ok().and_then(|mut waiters| waiters.remove(&id)) {
             let _ = waiter.try_send(frame.clone());
         }
         true
     }
 
+    fn release_list(&self, id: u64) {
+        let _ = self.list_pending.compare_exchange(id, 0, Ordering::SeqCst, Ordering::SeqCst);
+    }
+
     pub(super) fn read(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, AhapError> {
+        if timeout.is_zero() { return Err(AhapError::Read(ReadFailure::QueueTimeout)); }
         let deadline = Instant::now() + timeout;
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let mut data = serde_json::to_vec(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
@@ -126,22 +136,34 @@ impl Side {
         if data.len() as u64 > MAX_FRAME {
             return Err(AhapError::Read(ReadFailure::Unavailable));
         }
+        if method == "listSessions" && self.list_pending.compare_exchange(0, id, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+            return Err(AhapError::Read(ReadFailure::QueueTimeout));
+        }
         let (answer, answered) = mpsc::sync_channel(1);
-        self.waiters.lock().map_err(|_| AhapError::Read(ReadFailure::Unavailable))?.insert(id, answer);
+        let Ok(mut waiters) = self.waiters.lock() else {
+            self.release_list(id);
+            return Err(AhapError::Read(ReadFailure::Unavailable));
+        };
+        waiters.insert(id, answer);
+        drop(waiters);
         let who = super::read_failure::subject(&self.instance, &params);
-        let result = self.exchange(data, &answered, deadline, method, &who);
+        let mut enqueued = false;
+        let result = self.exchange(data, &answered, deadline, method, &who, &mut enqueued);
+        if !enqueued { self.release_list(id); }
         if let Ok(mut waiters) = self.waiters.lock() {
             waiters.remove(&id);
         }
         result
     }
 
-    fn exchange(&self, data: Vec<u8>, answered: &mpsc::Receiver<Value>, deadline: Instant, method: &str, who: &str) -> Result<Value, AhapError> {
+    fn exchange(&self, data: Vec<u8>, answered: &mpsc::Receiver<Value>, deadline: Instant, method: &str, who: &str, enqueued: &mut bool) -> Result<Value, AhapError> {
         let unavailable = || AhapError::Read(ReadFailure::Unavailable);
         let (ack, acked) = mpsc::sync_channel(1);
         self.writer()?.send(Order::Write(data, ack)).map_err(|_| unavailable())?;
+        *enqueued = true;
         match acked.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(Ok(())) => (),
+            Ok(Err(Failure::NotWritten)) => { *enqueued = false; return Err(unavailable()); },
             Err(mpsc::RecvTimeoutError::Timeout) => return Err(AhapError::Read(ReadFailure::RpcTimeout)),
             _ => return Err(unavailable()),
         }
