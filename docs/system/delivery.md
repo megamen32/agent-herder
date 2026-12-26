@@ -2,7 +2,7 @@
 
 ## Что система делает сейчас
 
-Rust принимает `deliver.session`, `deliver.reply_to` и межхостовый конверт. Нода-владелец разрешает точный адрес, сохраняет intent и Task, затем передаёт ввод нативному адаптеру. Запись различает `prepared`, `dispatching`, `admitted`, `confirmed`, `rejected` и `unknown`. Идентификатор отправителя сохраняется в связанной квитанции. В TypeScript есть очередь отложенных сообщений и HTTP/MCP gateway очереди; отдельные харнессы также имеют собственную нативную очередь. [Обработчик Rust](../../crates/herder/src/application/scoped_stop/mcp_deliver.rs) · [Gateway очереди](../../src/session-queue-control-gateway.ts) · [Отложенные сообщения](../../src/deferred-messages.ts)
+Rust принимает `deliver.session`, `deliver.reply_to` и межхостовый конверт. Нода-владелец разрешает точный адрес, сохраняет intent и Task, затем передаёт ввод нативному адаптеру. Запись различает `prepared`, `dispatching`, `admitted`, `confirmed`, `rejected` и `unknown`. Идентификатор отправителя сохраняется в связанной квитанции. В TypeScript есть очередь отложенных сообщений и HTTP/MCP gateway очереди; отдельные харнессы также имеют собственную нативную очередь. [Обработчик Rust](../../crates/herder/src/application/scoped_stop/mcp_deliver.rs) · [Gateway очереди](../../src/session-queue-control-gateway.ts)
 
 ## Проблема
 

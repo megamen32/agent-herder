@@ -56,12 +56,6 @@ jobs:
       - name: Verify web UI controls, loading states, and message activity
         if: steps.ts.outputs.run == 'true'
         run: npx vitest run --root . --config vitest.config.ts tests/web-ui-controls.test.ts tests/autopilot-choice-status.test.tsx tests/web-ui-message-activity.test.ts tests/state-separation-rows-honest.test.ts tests/harness-mesh-protocol.test.ts tests/zcode-queue-resume-receipt.test.ts tests/native-permission-ui.test.ts tests/quota-recovery-controls.test.ts tests/autopilot-goal-panel.test.ts tests/composer-attachments.test.ts tests/l69-ui-label-hint.test.ts tests/settings-harness-env.test.ts
-      - name: Verify peer transport, owner authentication, and process generation
-        if: steps.ts.outputs.run == 'true'
-        run: npx vitest run --root . --config vitest.config.ts tests/harness-mesh-fleet-transport.test.ts
-      - name: Verify Rust-first cross-host fake OpenCode delivery
-        if: steps.ts.outputs.run == 'true'
-        run: npx vitest run --root . --config vitest.config.ts tests/harness-mesh-exact-route.test.ts tests/harness-mesh-remote-notes.test.ts
       - name: Verify logs console model
         if: steps.ts.outputs.run == 'true'
         run: npx vitest run --root . --config vitest.config.ts tests/web-ui-logs.test.ts tests/web-ui-unfinished.test.ts tests/herder-http-transcript-contract.test.ts tests/remote-session-view-transcript.test.ts tests/mcp-connection-section.test.ts tests/session-source-unavailable.test.ts

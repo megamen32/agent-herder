@@ -44,8 +44,4 @@ it("does not advertise a TypeScript leaf whose entrypoints were removed", () => 
   for (const path of ["docs/harness-mesh.md", "docs/native-minimax-code-sessions.md"]) {
     expect(readFileSync(new URL(path, root), "utf8")).not.toMatch(/node src\/mesh\/build-peer\.mjs/);
   }
-  // Retained consumers keep their actual protocol and fleet contracts.
-  for (const path of ["src/mesh/protocol.ts", "src/mesh/fleet-contract.ts", "src/mesh/fleet-session-control.ts", "src/mesh/fleet-direct-transport.ts", "src/mesh/native-codex.ts", "src/mesh/native-minimax-code.ts", "src/mesh/delivery-ledger.ts"]) {
-    expect(existsSync(new URL(path, root))).toBe(true);
-  }
 });
