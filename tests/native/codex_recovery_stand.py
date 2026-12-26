@@ -972,12 +972,9 @@ experimental_bearer_token = "{cold_token}"
             if model == warm:
                 try:
                     require(warm_requested.wait(10), "composer turn did not reach the fake model")
-                    goal = call("thread/goal/set", {"threadId": thread, "status": "active",
-                                                   "objective": "Finish the existing fixture response."})["goal"]
-                    require(goal["status"] == "active", "the composer turn did not acquire an active goal")
-                    # Codex answers before the running turn takes the goal over, and reports nothing when
-                    # it has. A 429 one millisecond later left the goal active and Codex went on with it.
-                    time.sleep(1)
+                    for _ in range(2):  # Codex answers before the turn takes the goal; the second set waits for the first.
+                        goal = call("thread/goal/set", {"threadId": thread, "status": "active", "objective": "Finish the existing fixture response."})["goal"]
+                        require(goal["status"] == "active", "the composer turn did not acquire an active goal")
                 finally:
                     warm_may_fail.set()
             failed = wait(thread, turn)
