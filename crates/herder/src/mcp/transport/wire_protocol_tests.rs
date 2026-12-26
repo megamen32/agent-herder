@@ -418,11 +418,12 @@ async fn coordination_write_receipts_are_short_at_the_wire_boundary() {
     let mut lines = BufReader::new(read).lines();
     let meta = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"fixture","version":"1"}});
     let long = "x".repeat(4096);
+    let todo = "y".repeat(1024); // The real store bounds each todo at 2 KiB.
     let calls = [
         ("goal_set", json!({"topic":"fixture","me":"author","id":"free-item","state":"open","text":long,"check":"synthetic check"})),
         ("mailbox_post", json!({"topic":"fixture","me":"alice","text":long,"nonce":"same","tag":"report"})),
         ("mailbox_post", json!({"topic":"fixture","me":"alice","text":long,"nonce":"same","tag":"report"})),
-        ("goal_set", json!({"topic":"fixture","me":"alice","text":long,"check":long,"todos":[{"text":long,"state":"pending"}]})),
+        ("goal_set", json!({"topic":"fixture","me":"alice","text":long,"check":long,"todos":[{"text":todo,"state":"pending"}]})),
         ("goal_list", json!({"topic":"fixture"})),
     ];
     let mut first = None;
@@ -433,13 +434,14 @@ async fn coordination_write_receipts_are_short_at_the_wire_boundary() {
         assert_ne!(result["isError"], true, "{reply}");
         let receipt = &result["structuredContent"];
         if i == 4 {
-            assert!(receipt["goals"].as_array().unwrap().iter().any(|goal| goal["text"] == long && goal["check"] == long && goal["todos"][0]["text"] == long), "read keeps the full saved goal");
+            assert!(receipt["goals"].as_array().unwrap().iter().any(|goal| goal["text"] == long && goal["check"] == long && goal["todos"][0]["text"] == todo), "read keeps the full saved goal");
             continue;
         }
         let text_mirror: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(&text_mirror, receipt);
-        let bytes = serde_json::to_vec(receipt).unwrap().len();
-        receipts.push((name, bytes, serde_json::to_string(receipt).unwrap().contains(&long)));
+        let bytes = serde_json::to_vec(result).unwrap().len();
+        let returned = serde_json::to_string(receipt).unwrap();
+        receipts.push((name, bytes, returned.contains(&long) || returned.contains(&todo)));
         if i == 0 { assert_eq!(receipt["task"]["id"], "free-item"); }
         if i == 1 {
             assert!(receipt["post"]["seq"].is_u64() && receipt["post"]["id"].is_string());
