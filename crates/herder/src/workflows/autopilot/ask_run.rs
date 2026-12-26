@@ -12,6 +12,7 @@ use super::{
 use crate::application::automation_jobs::JobState;
 use crate::mcp::catalog::DeliveryMode;
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 
 /// Label of the admitted run; its request key is `{ASK_WORKFLOW}:manual:{digest(ask key)}`.
 pub const ASK_WORKFLOW: &str = "autopilot-ask";
@@ -75,6 +76,11 @@ pub fn send_mode(autopilot: bool, continuing: bool) -> DeliveryMode {
 /// before attempts existed keep their identity.
 pub fn run_key(ask_key: &str, attempt: u32) -> String {
     if attempt <= 1 { ask_key.to_owned() } else { format!("{ask_key}:attempt:{attempt}") }
+}
+
+/// Pure: how the request key of every ask run begins.
+pub fn request_prefix() -> String {
+    format!("{ASK_WORKFLOW}:manual:")
 }
 
 /// Pure: the attempt a run was admitted as; a run without the field is attempt 1.
@@ -144,6 +150,15 @@ fn asking_run(ask_key: &str) -> Option<&str> {
     let mut parts = ask_key.rsplitn(3, ':');
     let numbered = |part: Option<&str>| part.is_some_and(|part| part.parse::<u64>().is_ok());
     (numbered(parts.next()) && numbered(parts.next())).then(|| parts.next()).flatten()
+}
+
+/// Pure: the request keys of the chat runs with an open question, each once.
+pub fn asking_runs(runs: &[RunView]) -> BTreeSet<String> {
+    runs.iter()
+        .filter(|run| run.phase == Phase::Open)
+        .filter_map(ask_of_run)
+        .filter_map(|ask| asking_run(&ask.key).map(chat_run::request_key))
+        .collect()
 }
 
 /// Pure: whether the chat run that asked is over, so nobody waits for the answer. A run without a job is not
@@ -310,6 +325,19 @@ mod tests {
         assert_eq!(ask_queue::next(&queue, "shared"), Some(&b));
         assert_eq!(ask_queue::next(&queue, "other"), Some(&c));
         assert_eq!(queue.entries.len(), 2);
+    }
+
+    #[test]
+    fn autopilot_ask_run_names_each_chat_run_with_an_open_question_once() {
+        let asked = |key: &str, phase| run_of(&Ask { key: key.into(), session: "s".into(), role: Role::Leader, prompt: "p".into() }, phase, Value::Null);
+        let runs = [
+            asked("autopilot:a:1:0", Phase::Open),
+            asked("autopilot:a:2:0", Phase::Open),
+            asked("autopilot:b:1:0", Phase::Completed),
+            asked("no-run", Phase::Open),
+        ];
+        assert_eq!(asking_runs(&runs), BTreeSet::from([chat_run::request_key("autopilot:a")]));
+        assert!(runs.iter().all(|run| run.request_key.starts_with(&request_prefix())));
     }
 
     #[test]

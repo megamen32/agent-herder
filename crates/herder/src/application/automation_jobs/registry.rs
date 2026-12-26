@@ -5,7 +5,7 @@ pub struct JobRegistry {
     pub(super) path: PathBuf,
     pub(super) owned: Mutex<HashMap<String, File>>,
     archivable: Archivable,
-    archived: Mutex<archive::Index>,
+    pub(super) archived: Mutex<archive::Index>,
     #[cfg(test)]
     pub(super) fail_next_directory_sync: std::sync::atomic::AtomicBool,
     /// Runs where this registry waits for the disk.
