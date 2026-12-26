@@ -250,7 +250,7 @@ pub(super) const FLAT_ROWS_B: &[Flat] = &[
         name: "job_list",
         tool: "job_list",
         action: None,
-        description: "List durable workflow jobs for an owner instance.",
+        description: "List durable workflow jobs for an owner instance, newest first: limit of them, 100 if not given, at most 500.",
         read_only: true,
     },
     Flat {

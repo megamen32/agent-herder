@@ -25,7 +25,8 @@ fn view_of(job: &JobRecord) -> RunView {
 /// Effect: the runs the pure decisions of an ask look at: every attempt of every ask, and the chat
 /// runs whose question is still open. Not the whole history: this runs with every tick.
 pub fn run_views(app: &WorkflowApplication) -> Result<Vec<RunView>, String> {
-    let asks = app.jobs.list_with_prefix(&ask_run::request_prefix()).map_err(|error| error.to_string())?;
+    let prefix = ask_run::request_prefix();
+    let asks = app.jobs.list_keyed(|key| key.starts_with(&prefix)).map_err(|error| error.to_string())?;
     let mut views: Vec<RunView> = asks.iter().filter(|job| job.kind == "workflow").map(view_of).collect();
     for key in ask_run::asking_runs(&views) {
         views.extend(app.jobs.find("workflow", &key).map_err(|error| error.to_string())?.as_ref().map(view_of));

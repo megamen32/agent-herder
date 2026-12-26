@@ -152,9 +152,30 @@ fn a_selection_of_the_history_is_the_same_part_of_the_list() {
     std::io::Write::write_all(&mut fs::OpenOptions::new().append(true).open(&history).unwrap(), foreign).unwrap();
     let expected: Vec<_> = registry.list().unwrap().into_iter().filter(|job| job.request_key.starts_with("cron:")).collect();
     assert_eq!(expected.len(), FINISHED + 1);
-    assert_eq!(registry.list_with_prefix("cron:").unwrap(), expected);
+    assert_eq!(registry.list_keyed(|key| key.starts_with("cron:")).unwrap(), expected);
     // A history that cannot be read is an error, not a shorter answer.
     fs::remove_file(&history).unwrap();
     fs::create_dir(&history).unwrap();
-    assert!(registry.list_with_prefix("cron:").is_err());
+    assert!(registry.list_keyed(|key| key.starts_with("cron:")).is_err());
+}
+
+#[test]
+fn the_newest_jobs_are_the_head_of_the_sorted_list() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("jobs.json");
+    yesterday(&path, FINISHED);
+    let registry = open(&path);
+    registry.start("workflow", "live", None).unwrap();
+    // A reopened run is in both files: the live record counts, once.
+    let again = registry.find("workflow", "cron:299").unwrap().unwrap().id;
+    registry.reopen(&again, |job| job.state = JobState::Waiting).unwrap();
+    let odd = |job: &JobRecord| !job.request_key.ends_with('8');
+    for by in [Newest::Created, Newest::Updated] {
+        let mut expected: Vec<_> = registry.list().unwrap().into_iter().filter(odd).collect();
+        expected.sort_by_key(|job| std::cmp::Reverse(by.of(job.created_at_ms, job.updated_at_ms)));
+        for limit in [0, 1, 5, FINISHED * 2] {
+            let head: Vec<_> = expected.iter().take(limit).cloned().collect();
+            assert_eq!(registry.newest(by, limit, odd).unwrap(), head, "{by:?} {limit}");
+        }
+    }
 }

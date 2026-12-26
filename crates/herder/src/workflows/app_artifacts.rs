@@ -145,16 +145,10 @@ impl WorkflowApplication {
             return Some(Self::error("unauthorized"));
         }
         if let catalog::Request::JobList(input) = &request {
-            return Some(match self.jobs.list() {
-                Ok(mut jobs) => {
-                    jobs.retain(|job| {
-                        self.caller_owns_job(identity, job) && self.authorize_exec_job(job).is_ok()
-                    });
-                    if let Some(limit) = input.limit {
-                        jobs.truncate(limit as usize);
-                    }
-                    CallToolResult::structured(json!({"jobs":jobs}))
-                }
+            return Some(match self.jobs.newest(Newest::Created, listed(input.limit), |job| {
+                self.caller_owns_job(identity, job) && self.authorize_exec_job(job).is_ok()
+            }) {
+                Ok(jobs) => CallToolResult::structured(json!({"jobs":jobs})),
                 Err(_) => Self::error("job_store_unavailable"),
             });
         }
