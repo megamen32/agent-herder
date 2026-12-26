@@ -34,3 +34,30 @@ describe('sidebar row (focused renderer; expected2s/max20s)', () => {
   expect(render('ses_native')).not.toContain('data-host-id');
  });
 });
+
+describe('sidebar activity evidence (synthetic renderer)', () => {
+ const now=Date.parse('2026-01-01T12:00:00Z');
+ const original={id:'fixture-session',hostId:'fixture-host',harness:'opencode',title:'Fixture',cwd:'/fixture',status:'stopped',lastActivity:'2026-01-01T11:59:59Z'};
+ const active={id:'fixture-session',runtimeHostId:'fixture-host',harness:'opencode',status:'running',activity:{state:'active',observedAt:'2026-01-01T11:59:59Z',expiresAt:'2026-01-01T12:00:10Z'}};
+ const render=(activityRows: typeof active[]) => {
+  // Structural extra props keep the existing renderer callable before it
+  // learns to consume authoritative activity. No App mount or transport.
+  const evidence={activityRows,activityNowMs:now};
+  return renderToStaticMarkup(<SessionSidebarRow {...evidence} session={original} title="Fixture" selected={false} pinned={false} canPin={false} statusClass="idle" onSelect={()=>{}} onPin={()=>{}}/>);
+ };
+ it('renders fresh exact activity instead of the obsolete stopped status', () => {
+  const html=render([active]);
+  expect(html).toContain('data-status="running"');
+  expect(html).toContain('status-dot status-running');
+  expect(html).toContain('Выполняет задачу');
+  expect(original.status).toBe('stopped');
+ });
+ it('keeps the old display when activity is absent or not exact and fresh', () => {
+  for(const rows of [[],[{...active,runtimeHostId:'other-host'}],[{...active,activity:{...active.activity,expiresAt:'2026-01-01T12:00:00Z'}}]]) {
+   const html=render(rows);
+   expect(html).toContain('data-status="stopped"');
+   expect(html).toContain('Остановлена');
+   expect(html).not.toContain('status-dot status-running');
+  }
+ });
+});
