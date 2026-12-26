@@ -20,22 +20,14 @@ impl WorkflowApplication {
             .and_then(|job| job.result)
             .and_then(|result| result.get("dispatch").cloned())
             .unwrap_or_else(|| json!({}));
+        // Artifact descriptors are engine metadata, never ordinary workflow output.
         let artifacts = self
             .jobs
             .get(id)
             .ok()
             .flatten()
-            .and_then(|job| {
-                job.result
-                    .as_ref()
-                    .and_then(|result| result.get("artifacts"))
-                    .or_else(|| {
-                        job.metadata
-                            .as_ref()
-                            .and_then(|metadata| metadata.get("artifacts"))
-                    })
-                    .cloned()
-            })
+            .and_then(|job| job.metadata)
+            .and_then(|metadata| metadata.get("artifacts").cloned())
             .unwrap_or_else(|| json!({}));
         if let Some((call_key, message_id)) = completion_cursor {
             dispatch[call_key]["last_message_id"] = json!(message_id);
