@@ -39,33 +39,67 @@ fn native_state(raw: Value, target: &Target) -> Option<HarnessPermissionState> {
     Some(state)
 }
 
-/// One exact answerable row and the meaningful, bounded, full native details.
-fn actionability(
-    raw: Value,
-    target: &Target,
-    id: &str,
-) -> Result<PermissionReplyDetail, &'static str> {
-    let state = native_state(raw, target).ok_or("unavailable")?;
-    match state.pending_requests.iter().find(|r| r.id == id) {
-        Some(r) if r.can_respond == Some(true) => {
-            PermissionReplyDetail::from_pending(r).ok_or("unsupported")
-        }
-        Some(_) => Err("unsupported"),
-        None => Err("stale"),
-    }
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Selection {
+    id: String,
+    detail: PermissionReplyDetail,
+    position: u32,
+    pending_count: u32,
 }
 
-/// Select only one replyable row, never choose among several requests.
-fn discover(raw: Value, target: &Target) -> Result<(String, PermissionReplyDetail), &'static str> {
-    let state = native_state(raw, target).ok_or("unavailable")?;
-    match state.pending_requests.as_slice() {
-        [r] if r.can_respond == Some(true) => Ok((
-            r.id.clone(),
-            PermissionReplyDetail::from_pending(r).ok_or("unsupported")?,
-        )),
-        [] => Err("stale"),
-        _ => Err("unsupported"),
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NoSelection {
+    state: &'static str,
+    pending_count: Option<u32>,
+}
+
+// Preserve the complete native order and count, but disclose only one
+// answerable request. A caller-supplied ID is exact, never a fallback search.
+fn select(raw: Value, target: &Target, exact: Option<&str>) -> Result<Selection, NoSelection> {
+    let unavailable = || NoSelection {
+        state: "unavailable",
+        pending_count: None,
+    };
+    let state = native_state(raw, target).ok_or_else(unavailable)?;
+    let pending_count = u32::try_from(state.pending_requests.len()).map_err(|_| unavailable())?;
+    let miss = |state| NoSelection {
+        state,
+        pending_count: Some(pending_count),
+    };
+    let replyable = |index: usize, row: &crate::adapters::ahap_contract::PendingRequest| {
+        if row.can_respond != Some(true) {
+            return None;
+        }
+        let detail = PermissionReplyDetail::from_pending(row)?;
+        Some(Selection {
+            id: row.id.clone(),
+            detail,
+            position: u32::try_from(index + 1).ok()?,
+            pending_count,
+        })
+    };
+    let first = state
+        .pending_requests
+        .iter()
+        .enumerate()
+        .find_map(|(i, row)| replyable(i, row));
+    if let Some(id) = exact {
+        // A stale explicit target cannot skip earlier replyable work, and
+        // never silently retargets to the first row.
+        if !state.pending_requests.iter().any(|row| row.id == id) {
+            return Err(miss("stale"));
+        }
+        return first
+            .filter(|selection| selection.id == id)
+            .ok_or_else(|| miss("unsupported"));
     }
+    first.ok_or_else(|| {
+        miss(if pending_count == 0 {
+            "stale"
+        } else {
+            "unsupported"
+        })
+    })
 }
 
 pub fn valid_detail_hash(value: &str) -> bool {
@@ -182,24 +216,45 @@ impl ScopedAuthority {
         };
         let (_gate, mut writer) = self.lock_wait()?;
         verify(&writer)?;
-        let discovered;
-        let mut projected = None;
-        let permission_id = if discovery {
+        let read_selection = if decision.is_none() {
             if scope_held(writer.connection(), &scope_binding)? {
                 return Ok(original_answer("unsupported"));
             }
-            let (id, detail) = match snapshot.clone().map(|v| discover(v, target)) {
-                Some(Ok(pair)) => pair,
-                Some(Err(state)) => return Ok(original_answer(state)),
+            match snapshot.map(|raw| {
+                select(
+                    raw,
+                    target,
+                    if discovery { None } else { Some(permission_id) },
+                )
+            }) {
+                Some(Ok(selection)) => Some(selection),
+                Some(Err(miss)) => {
+                    let mut answer = original_answer(miss.state);
+                    if let Some(count) = miss.pending_count {
+                        answer["pendingCount"] = json!(count);
+                    }
+                    return Ok(answer);
+                }
                 None => return Ok(original_answer("unavailable")),
-            };
-            discovered = id;
-            projected = Some(detail);
-            discovered.as_str()
+            }
+        } else {
+            None
+        };
+        let permission_id = if discovery {
+            read_selection.as_ref().expect("read discovery").id.as_str()
         } else {
             permission_id
         };
-        let answer = |state: &str| json!({"target":target,"permissionId":if discovery&&state!="actionable" {""} else {permission_id},"state":state});
+        let answer = |state: &str| {
+            let mut value = json!({"target":target,"permissionId":if discovery&&state!="actionable"{""}else{permission_id},"state":state});
+            if let Some(selection) = &read_selection {
+                value["pendingCount"] = json!(selection.pending_count);
+                if state == "actionable" {
+                    value["position"] = json!(selection.position);
+                }
+            }
+            value
+        };
         let request_key = format!("panel-permission-v1:{}", digest(json!([permission_id])));
         let intent = format!(
             "permission:{}",
@@ -246,25 +301,17 @@ impl ScopedAuthority {
         if scope_held(writer.connection(), &binding)? {
             return Ok(answer("unsupported"));
         }
-        let detail = if let Some(detail) = projected {
-            Ok(detail)
+        let detail = if let Some(selection) = &read_selection {
+            selection.detail.clone()
         } else {
-            let raw = if decision.is_none() {
-                snapshot
-            } else {
-                read.take().and_then(|r| r().ok())
+            // The displayed ID remains the only possible mutation target,
+            // even if the native queue has gained, lost or reordered rows.
+            let Some(raw) = read.take().and_then(|r| r().ok()) else {
+                return Ok(answer("not_attempted"));
             };
-            raw.ok_or("unavailable")
-                .and_then(|v| actionability(v, target, permission_id))
-        };
-        let detail = match detail {
-            Ok(detail) => detail,
-            Err(state) => {
-                return Ok(answer(if decision.is_some() {
-                    "not_attempted"
-                } else {
-                    state
-                }));
+            match select(raw, target, Some(permission_id)) {
+                Ok(selection) => selection.detail,
+                Err(_) => return Ok(answer("not_attempted")),
             }
         };
         let displayed_hash = digest(json!([
@@ -345,17 +392,86 @@ mod tests {
             session_id: "s".into(),
         };
         let raw = json!({"target":target,"scope":"session","canSetMode":true,"observedAt":"2026-12-25T00:00:00Z","pendingRequests":[{"id":"p","canRespond":true,"toolName":"Fixture tool","command":"printf fixture"}]});
-        assert!(actionability(raw.clone(), &target, "p").is_ok());
-        assert_eq!(actionability(raw.clone(), &target, "q"), Err("stale"));
+        assert!(select(raw.clone(), &target, Some("p")).is_ok());
+        assert_eq!(
+            select(raw.clone(), &target, Some("q")).unwrap_err(),
+            NoSelection {
+                state: "stale",
+                pending_count: Some(1)
+            }
+        );
         let mut bad = raw.clone();
         bad["target"]["hostId"] = json!("other");
-        assert_eq!(actionability(bad, &target, "p"), Err("unavailable"));
-        assert_eq!(discover(raw.clone(), &target).unwrap().0, "p");
+        assert_eq!(
+            select(bad, &target, Some("p")).unwrap_err().state,
+            "unavailable"
+        );
+        assert_eq!(select(raw.clone(), &target, None).unwrap().id, "p");
         let mut bad = raw;
         bad["pendingRequests"] = json!([{"id":"p","canRespond":true},{"id":"p","canRespond":true}]);
-        assert_eq!(actionability(bad.clone(), &target, "p"), Err("unavailable"));
-        assert_eq!(discover(bad, &target), Err("unavailable"));
+        assert_eq!(
+            select(bad.clone(), &target, Some("p")).unwrap_err().state,
+            "unavailable"
+        );
+        assert_eq!(
+            select(bad, &target, None).unwrap_err(),
+            NoSelection {
+                state: "unavailable",
+                pending_count: None
+            }
+        );
         assert!(!valid_id("../x"));
+    }
+    #[test]
+    fn first_replyable_preserves_source_order_and_all_pending_count() {
+        let target = Target {
+            host_id: "h".into(),
+            harness: "opencode".into(),
+            session_id: "s".into(),
+        };
+        let raw = json!({"target":target,"scope":"session","canSetMode":false,"observedAt":"2026-12-25T00:00:00Z","pendingRequests":[
+            {"id":"native","canRespond":false,"command":"native"},
+            {"id":"b","canRespond":true,"command":"second"},
+            {"id":"a","canRespond":true,"command":"third"}]});
+        let first = select(raw.clone(), &target, None).unwrap();
+        assert_eq!(
+            (first.id.as_str(), first.position, first.pending_count),
+            ("b", 2, 3)
+        );
+        assert_eq!(
+            select(raw.clone(), &target, Some("a")).unwrap_err(),
+            NoSelection {
+                state: "unsupported",
+                pending_count: Some(3)
+            }
+        );
+        let mut after = raw.clone();
+        after["pendingRequests"].as_array_mut().unwrap().remove(1);
+        let exact = select(after, &target, Some("a")).unwrap();
+        assert_eq!(
+            (exact.id.as_str(), exact.position, exact.pending_count),
+            ("a", 2, 2)
+        );
+        let missing = select(raw.clone(), &target, Some("missing")).unwrap_err();
+        assert_eq!(
+            missing,
+            NoSelection {
+                state: "stale",
+                pending_count: Some(3)
+            }
+        );
+        let mut missing_detail = raw.clone();
+        missing_detail["pendingRequests"][1]["command"] = json!(" ");
+        assert_eq!(select(missing_detail, &target, None).unwrap().id, "a");
+        let mut unavailable = raw;
+        unavailable["pendingRequests"] = json!([{"id":"native","canRespond":false}]);
+        assert_eq!(
+            select(unavailable, &target, None).unwrap_err(),
+            NoSelection {
+                state: "unsupported",
+                pending_count: Some(1)
+            }
+        );
     }
     #[test]
     fn meaningful_plain_text_is_bounded_without_truncating_the_binding() {

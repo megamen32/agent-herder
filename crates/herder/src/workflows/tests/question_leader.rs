@@ -87,7 +87,7 @@ async fn structured_ask_corrects_in_the_same_child_session() {
                 create: Arc::new(RecordingChild(Arc::clone(&requests))),
                 create_resolver: None,
                 deliver: Arc::new(RecordingChild(Arc::clone(&requests))),
-                mcp: None,
+                mcp: RelayLink::off(RelayOffReason::NoPin),
                 callback: None,
                 reader: Arc::new(SequenceCompletion(answers)),
                 instance_ref: "test-instance".into(),

@@ -10,7 +10,7 @@ use crate::adapters::chatgpt::autopilot_review::EXECUTOR_NOTE;
 use crate::application::{automation_jobs::JobState, coordination::channel_store::ChannelStore};
 use crate::auth::identity::{Caller, ConnectionIdentity, PrincipalId, VerifiedPrincipal};
 use crate::mcp::{catalog, transport::{ApplicationFuture, ApplicationPort}};
-use crate::workflows::{WorkflowApplication, WorkflowHost, callbacks::{WorkflowCallback, WorkflowCompletionReader}};
+use crate::workflows::{RelayLink, RelayOffReason, WorkflowApplication, WorkflowHost, callbacks::{WorkflowCallback, WorkflowCompletionReader}};
 use rmcp::model::CallToolResult;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
@@ -253,7 +253,7 @@ fn application(directory: &std::path::Path, herder: &Arc<Herder>, callbacks: &Ar
         create: herder.clone(),
         create_resolver: None,
         deliver: herder.clone(),
-        mcp: None,
+        mcp: RelayLink::off(RelayOffReason::NoPin),
         callback: Some(callbacks.clone()),
         reader: Arc::new(NoCompletion),
         instance_ref: INSTANCE.into(),
