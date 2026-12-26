@@ -59,7 +59,7 @@ pub fn parse_max(raw: Option<&str>) -> u32 {
         .unwrap_or(DEFAULT_MAX_CONTINUES)
 }
 
-/// `notify_parent` is whether the session was created with `on_complete=notify_parent`.
+/// `notify_parent` describes a usable callback. All continues independently of enrollment.
 pub fn enabled(mode: Mode, notify_parent: Option<bool>) -> bool {
     match mode {
         Mode::Off => false,
