@@ -1,3 +1,4 @@
+mod accepted;
 mod archive;
 mod anchor; mod binding;
 mod first_send;
@@ -229,6 +230,7 @@ pub(super) struct Sessions {
     foreign_copy: Option<super::drafts::foreign::ForeignDraft>, model: Option<String>,
     answer_ready: Option<AnswerReadyState>,
     retired_releases: Vec<tokio::task::JoinHandle<()>>,
+    accepted: accepted::Accepted,
 }
 fn retry_cleanup(attempt: usize, cleared: bool) -> bool {
     attempt == 0 && !cleared

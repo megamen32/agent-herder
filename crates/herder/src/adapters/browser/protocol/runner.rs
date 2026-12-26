@@ -235,6 +235,9 @@ impl Runner {
                     return message_response(messages, include_observation);
                 }
                 let id = session_id(params)?;
+                if let Some(rows) = params.get("confirmMessageId").and_then(Value::as_str).and_then(|message| sessions.confirmed_row(config, id, message)) {
+                    return message_response(rows, include_observation);
+                }
                 let messages = match sessions.messages(config, id, size).await {
                     // The reads of a running turn are kept off its tab: a turn whose end was lost must not hide the chat.
                     Err(RpcError::Unavailable) if super::stuck_turn::over_after_look(config, params, sessions).await => {
@@ -299,6 +302,7 @@ impl Runner {
                     .await
                 {
                     Ok(native) => {
+                        sessions.keep_accepted(id, key, &native);
                         result["nativeInputMessageId"] = Value::String(native);
                         result["ok"] = Value::Bool(true);
                         result["admitted"] = Value::Bool(true);

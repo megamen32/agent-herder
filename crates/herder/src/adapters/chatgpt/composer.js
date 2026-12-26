@@ -577,7 +577,8 @@ return Object.assign(async function useChatGptComposer(request, {list, firstInve
     let users;
     try { users = await userTail(target, witness.expected, request.offline === true); }
     catch (error) {
-      if (id !== null || error.status !== 404 || !bound()) throw error;
+      // The new chat is known from our click; its messages are not there yet (a long first turn fills the page's data only at its end).
+      if (id !== null || (error.status !== 404 && !(request.offline === true && error.message === 'cache_miss')) || !bound()) throw error;
       return {id: target, messageId: null};
     }
     if (!bound()) fail('preflight');
