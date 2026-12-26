@@ -22,11 +22,11 @@ export const DOT_MOUNT_MS = 2500;
 export const DOT_ACK_MS = 1500;
 
 /** The room after the person said `text`: their message and the Dot's reply (pure). */
-export function said(messages, text, now) {
+export function said(messages, text, now, attachments = []) {
   const at = new Date(now).toISOString();
   const next = n => DOT_ROOM + "~m" + String(messages.length + n).padStart(4, "0");
   return [...messages,
-    { id: next(1), role: "user", account_user_id: DOT_OWNER, content: { text, attachments: [] }, created_at: at, deleted_at: null },
+    { id: next(1), role: "user", account_user_id: DOT_OWNER, content: { text, attachments }, created_at: at, deleted_at: null },
     { id: next(2), role: "user", account_user_id: DOT_SELF, content: { text: dotReply(text), attachments: [] }, created_at: at, deleted_at: null }];
 }
 
@@ -37,8 +37,33 @@ function installDot(initial, draft, mountMs, ackMs, tbo, room, twin) {
   editor.setAttribute("aria-label", "Message");
   Object.assign(send, { type: "button", textContent: "Send" });
   send.setAttribute("aria-label", "Send");
+  send.setAttribute("data-composer-primary-action", "");
+  const input = document.createElement("input"), slot = document.createElement("div");
+  input.type = "file";
+  input.multiple = true;
+  slot.setAttribute("data-composer-attachments", "");
+  let pending = [];
+  const uploads = document.createElement("div"), scroll = document.createElement("div"), row = document.createElement("div");
+  uploads.className = "composer-uploads";
+  scroll.setAttribute("data-composer-attachments-scroll-container", "");
+  row.setAttribute("data-composer-attachments-row", "");
+  uploads.append(scroll); scroll.append(row);
+  input.onchange = async () => {
+    const files = [...input.files]; input.value = "";
+    for (const file of files) {
+      const chip = document.createElement("span"), name = document.createElement("span"), loading = document.createElement("span"), remove = document.createElement("button");
+      chip.className = "group/composer-attachment"; name.className = "truncate"; name.textContent = file.name;
+      loading.setAttribute("data-loading-indicator", ""); loading.textContent = "Uploading";
+      remove.setAttribute("aria-label", "Remove " + file.name);
+      const entry = {file, chip, ready: false, text: null};
+      remove.onclick = () => { pending = pending.filter(item => item !== entry); chip.remove(); if (!pending.length) uploads.remove(); };
+      pending.push(entry); chip.append(name, loading, remove); row.append(chip); slot.append(uploads);
+      entry.text = await file.text();
+      setTimeout(() => { entry.ready = true; loading.remove(); }, 750);
+    }
+  };
   // Like the live page, the composer mounts a while after the URL is already the Dot's.
-  setTimeout(() => document.body.append(editor, send), mountMs);
+  setTimeout(() => document.body.append(editor, slot, input, send), mountMs);
   // Somebody's unsent draft, and every change of the composer reported to the fixture.
   editor.textContent = draft;
   // One after another: two reports on the way at once could arrive in the wrong order.
@@ -69,12 +94,14 @@ function installDot(initial, draft, mountMs, ackMs, tbo, room, twin) {
   let shown = initial;
   send.onclick = async () => {
     const text = editor.innerText.trim();
-    if (!text) return;
+    if (!text && !pending.length) return;
+    const files = pending.map(({file, ready, text}) => ({name: file.name, ready, text}));
+    if (!files.some(file => file.name === "retained.txt")) { pending = []; row.replaceChildren(); uploads.remove(); }
     editor.replaceChildren();
     // Like the live page: the own row shows at once under a client UUID, and only takes the room's
     // message id when the server has stored it.
     render(shown = [...shown, { id: crypto.randomUUID(), own: true, text }]);
-    const response = await fetch("/__fixture/dots/send", { method: "POST", body: JSON.stringify({ text }) });
+    const response = await fetch("/__fixture/dots/send", { method: "POST", body: JSON.stringify({ text, files }) });
     const rows = await response.json();
     setTimeout(() => render(shown = rows), ackMs);
   };
@@ -88,7 +115,7 @@ function installDot(initial, draft, mountMs, ackMs, tbo, room, twin) {
   document.body.append(summary, panel);
   const openTask = async task => {
     if (document.querySelector('[role="dialog"]')) return;
-    editor.remove(); send.remove(); // the page has one composer: the opened task takes it over
+    editor.remove(); send.remove(); slot.remove(); input.remove(); // the page has one composer: the opened task takes it over
     const dialog = document.createElement("div"), close = document.createElement("button"), log = document.createElement("div");
     const words = document.createElement("div"), post = document.createElement("button");
     dialog.setAttribute("role", "dialog");
@@ -103,7 +130,7 @@ function installDot(initial, draft, mountMs, ackMs, tbo, room, twin) {
     dialog.append(log, words, post);
     document.body.append(close, dialog);
     close.textContent = "x";
-    close.onclick = () => { close.remove(); dialog.remove(); document.body.append(editor, send); };
+    close.onclick = () => { close.remove(); dialog.remove(); document.body.append(editor, slot, input, send); };
     const load = async () => {
       const answer = await (await fetch("/backend-api/messaging/rooms/" + room + "/activity/topics/" + task.id + "/messages")).json();
       log.replaceChildren(...drawn(answer.messages.toReversed().map(m => ({ id: m.id, own: m.speaker === "owner", text: m.text }))));
@@ -146,7 +173,7 @@ export function createDots(enabled, getAccount) {
   let messages = [];
   for (let n = 1; n <= 19; n++) messages = said(messages, "Fixture history " + n, Date.UTC(2026, 11, 20, 9, n));
   messages = said(messages, "Fixture Dot, are you there?", Date.UTC(2026, 11, 20, 10));
-  const sends = [], taskSends = [], historyReads = [];
+  const sends = [], taskSends = [], historyReads = [], sentFiles = [];
   const message = (n, speaker, text) => ({ id: DOT_ROOM + "~t" + String(n).padStart(4, "0"), at: Date.UTC(2026, 11, 24, 10, n) / 1000, speaker, text });
   let task = [message(1, "owner", "Please fix it"), message(2, "dot", "On it")];
   let draft = "", editor = null;
@@ -192,13 +219,15 @@ export function createDots(enabled, getAccount) {
       return json({}), true;
     }
     if (method === "POST" && path === "/__fixture/dots/send") {
-      const { text } = await body();
-      sends.push(text);
-      messages = said(messages, text, Date.now());
+      const { text, files } = await body();
+      sends.push(text); sentFiles.push(files);
+      // The synthetic provider can store only the caption despite an apparently ready upload.
+      const saved = files.filter(file => file.ready && file.name !== "dropped.txt" && file.name !== "retained.txt").map(file => ({name: file.name}));
+      messages = said(messages, text, Date.now(), saved);
       return json(rows()), true;
     }
     return false;
   }
   // `draft`: what the composer holds when the Dot page next loads.
-  return { route, draft: text => (draft = text, true), snapshot: () => ({ sends: [...sends], taskSends: [...taskSends], messages: messages.length, historyReads: [...historyReads], editor }) };
+  return { route, draft: text => (draft = text, true), snapshot: () => ({ sends: [...sends], sentFiles: [...sentFiles], savedAttachmentCounts: messages.filter(m => m.account_user_id === DOT_OWNER).map(m => m.content.attachments.length), taskSends: [...taskSends], messages: messages.length, historyReads: [...historyReads], editor }) };
 }

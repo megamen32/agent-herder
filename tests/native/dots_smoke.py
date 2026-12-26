@@ -149,6 +149,34 @@ def run(bins, output):
             snapshot = fixture.call("snapshot")
             exact(snapshot["dots"]["taskSends"], [TASK_TEXT], "messages the task received")
             exact(snapshot["dots"]["sends"], [TEXT, TEXT + " 2"], "messages the room received")
+            record["phase"] = "send a synthetic file into the Dot room"
+            def attachment_send(name, caption, key):
+                attachment = {"name": name, "mime_type": "text/plain", "data_base64": "aGVsbG8="}
+                return rpc.call("sendMessage", {"id": session, "options": {"queue": True, "activeTurnOnly": False,
+                    "message": caption, "inputId": key, "attachments": [attachment]}})
+            delivered = attachment_send("fixture.txt", "Dot fixture attachment", "dot-smoke-file")
+            check(delivered.get("ok") is True and delivered.get("nativeInputMessageId"), f"the Dot attachment was not confirmed: {delivered}")
+            snapshot = fixture.call("snapshot")
+            exact(snapshot["dots"]["sends"], [TEXT, TEXT + " 2", "Dot fixture attachment"], "one additional message")
+            exact(snapshot["dots"]["sentFiles"][-1], [{"name": "fixture.txt", "ready": True, "text": "hello"}],
+                  "the file arrived once, after its upload completed")
+            exact(snapshot["dots"]["savedAttachmentCounts"][-1], 1, "one persisted attachment")
+            record["phase"] = "caption persisted but server did not retain file"
+            partial = attachment_send("dropped.txt", "Dot fixture partial", "dot-smoke-partial")
+            check(partial.get("ok") is True and partial.get("nativeInputMessageId") and partial.get("warning"),
+                  f"must confirm the text while warning of lost attachment: {partial}")
+            snapshot = fixture.call("snapshot")
+            exact(snapshot["dots"]["savedAttachmentCounts"][-1], 0, "caption only persisted")
+            exact(snapshot["dots"]["sends"].count("Dot fixture partial"), 1, "never send the caption twice")
+            record["phase"] = "file without caption refuses before click"
+            refused = attachment_send("fixture.txt", "", "dot-smoke-empty-caption")
+            check(refused.get("notSubmitted") is True, f"file without text must be refused: {refused}")
+            exact(fixture.call("snapshot")["dots"]["sends"], snapshot["dots"]["sends"], "no click for blank caption")
+            record["phase"] = "caption appeared but own chip remained"
+            unknown = attachment_send("retained.txt", "Dot fixture unknown", "dot-smoke-retained")
+            check(unknown.get("admissionUnknown") is True, f"uncleared chip means unknown, not confirmed: {unknown}")
+            snapshot = fixture.call("snapshot")
+            exact(snapshot["dots"]["sends"].count("Dot fixture unknown"), 1, "no retry after unclear click")
             exact(snapshot["unexpected"], [], "unexpected browser requests")
             record.update(status="PASS", phase="complete")
         except Exception as error:
