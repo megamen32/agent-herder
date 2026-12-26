@@ -37,6 +37,26 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn mail_during_ask_keeps_the_json_answer() {
+        let status = json!({"status":"idle","complete":true,"finishedAt":"1798255877420"});
+        let mut rows: Vec<Value> = serde_json::from_str(include_str!(
+            "../../tests/fixtures/opencode-runner/mail_during_ask.json"
+        )).unwrap();
+        let prompt = "msg_2b04b76ff001aukYKCLvsUAXLs";
+        let receipt = format!(r#"ahap-receipt:v1:{{"kind":"message","native_id":"{prompt}"}}"#);
+        for turn in [prompt, receipt.as_str()] {
+            for _ in 0..2 {
+                rows.reverse();
+                let page = json!({"page":{"messages":rows}});
+                let answer = super::super::remote_answer(&status, &page, None, Some(turn))
+                    .unwrap().unwrap();
+                assert_eq!(answer.message_id, "msg_2b0671d21001Lzh7eh5ucEoqAu");
+                assert_eq!(answer.text, r#"{"outcome":"done"}"#);
+            }
+        }
+    }
+
+    #[test]
     fn descending_page_only_normalizes_the_latest_turn() {
         let mut status = json!({"status":"idle"});
         let mut messages = json!({"page":{"messages":[

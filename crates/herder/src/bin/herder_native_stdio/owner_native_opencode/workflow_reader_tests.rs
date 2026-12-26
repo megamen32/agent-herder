@@ -117,6 +117,28 @@ fn message(
 }
 
 #[test]
+fn mail_during_ask_keeps_the_json_answer() {
+    let rows: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+        "../../../../tests/fixtures/opencode-runner/mail_during_ask.json"
+    )).unwrap();
+    let page = OpenCodeSessionMessages {
+        session_id: "ses_fixture".into(), previous: None, next: None,
+        messages: rows.iter().rev().map(|row| {
+            let mut item = message(row["id"].as_str().unwrap(), row["role"].as_str().unwrap(),
+                row["text"].as_str().unwrap(), row["created"].as_f64().unwrap(),
+                (row["phase"] == "stop").then_some("stop"));
+            item.completed = row["completed"].as_f64();
+            item.partial = row["partial"].as_bool();
+            item
+        }).collect(),
+    };
+    let result = opencode_observation(Ok(page), Some("msg_2b04b76ff001aukYKCLvsUAXLs"), None, false);
+    let answer = result.outcome.unwrap().unwrap();
+    assert_eq!(answer.message_id, "msg_2b0671d21001Lzh7eh5ucEoqAu");
+    assert_eq!(answer.text, r#"{"outcome":"done"}"#);
+}
+
+#[test]
 fn observes_only_the_finished_assistant_message_of_the_requested_turn() {
     let mut page = OpenCodeSessionMessages {
         session_id: "ses_fixture".into(),
