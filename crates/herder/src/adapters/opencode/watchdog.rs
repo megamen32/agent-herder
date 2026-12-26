@@ -228,7 +228,7 @@ impl BrowserInputInterrupt for OpenCodeSessionControl {
                         continue;
                     }
                     let status = live_status(
-                        session.time.is_busy()?,
+                        session.time.is_busy()? || reader.has_job(id).await,
                         session.needs_permission == Some(true),
                         session.time.archived.is_some(),
                         session.outcome.as_deref(),

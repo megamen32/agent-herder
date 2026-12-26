@@ -4,6 +4,7 @@ pub(super) fn opencode_observation(
     messages: Result<OpenCodeSessionMessages, ReadError>,
     turn_id: Option<&str>,
     last_message_id: Option<&str>,
+    has_job: bool,
 ) -> AskObservation {
     let messages = match messages {
         Ok(page) => page.messages,
@@ -41,7 +42,7 @@ pub(super) fn opencode_observation(
         .map(|message| message.activity)
         .max_by(f64::total_cmp)
         .map(|time| time.to_string());
-    let terminal_turn = final_message.is_some_and(|message| {
+    let terminal_turn = !has_job && final_message.is_some_and(|message| {
         message.phase == Some("stop") || (message.completed.is_some() && message.error.is_some())
     }) && !turn.clone().any(|message| message.running_tool);
     let last_assistant = final_message

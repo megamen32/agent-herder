@@ -56,7 +56,8 @@ impl OwnerApp {
                 );
             }
         };
-        let running = session.time.is_busy() == Some(true);
+        let running = session.time.is_busy() == Some(true)
+            || self.reader.reader.has_job(&address.native_session_id).await;
         let status = bounded_status(
             session.needs_permission == Some(true),
             session.time.archived.is_some(),
@@ -125,7 +126,7 @@ impl OwnerApp {
             "failure": if status == "failed" { session.outcome.clone() } else { None },
             "model": session.model,
             "interfaceQuota": interface_quota,
-            "complete": true,
+            "complete": !running,
             "source": {"kind":"native-session-resource","bounded":true,"messageReads":if running {0}else{2}}
         }))
     }
