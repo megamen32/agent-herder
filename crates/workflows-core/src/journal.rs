@@ -66,6 +66,13 @@ pub enum JournalValue {
         #[serde(default)]
         issued_rev: u64,
     },
+    Undefined {
+        undefined: bool,
+        #[serde(default)]
+        rev: u64,
+        #[serde(default)]
+        issued_rev: u64,
+    },
     Err {
         ok: bool,
         error: String,
@@ -79,14 +86,14 @@ pub enum JournalValue {
 impl JournalValue {
     pub fn revision(&self) -> u64 {
         match self {
-            Self::Ok { rev, .. } | Self::Err { rev, .. } | Self::Exec { rev, .. } => *rev,
+            Self::Ok { rev, .. } | Self::Undefined { rev, .. } | Self::Err { rev, .. } | Self::Exec { rev, .. } => *rev,
             Self::Sequenced { settlement } => settlement.result.revision(),
         }
     }
 
     pub fn issued_revision(&self) -> u64 {
         match self {
-            Self::Ok { issued_rev, .. } | Self::Err { issued_rev, .. } | Self::Exec { issued_rev, .. } => *issued_rev,
+            Self::Ok { issued_rev, .. } | Self::Undefined { issued_rev, .. } | Self::Err { issued_rev, .. } | Self::Exec { issued_rev, .. } => *issued_rev,
             Self::Sequenced { settlement } => settlement.result.issued_revision(),
         }
     }
@@ -95,7 +102,7 @@ impl JournalValue {
         match self {
             Self::Sequenced { settlement } => settlement.result.is_ok(),
             Self::Exec { native_exec, .. } => native_exec.error.is_none(),
-            Self::Ok { .. } => true,
+            Self::Ok { .. } | Self::Undefined { .. } => true,
             Self::Err { .. } => false,
         }
     }
@@ -151,6 +158,15 @@ pub fn receipt_to_read<'a>(answer: &'a JournalValue, args: &Value) -> Option<&'a
 }
 
 /// Builds the guest response. `loaded` is what the host observed for `receipt_to_read`, if anything.
+pub fn step_journal_value(args: &Value) -> JournalValue {
+    if args["undefined"] == true {
+        JournalValue::Undefined { undefined: true, rev: 0, issued_rev: 0 }
+    } else {
+        JournalValue::Ok { ok: true, value: args.get("value").cloned().unwrap_or(Value::Null), rev: 0, issued_rev: 0 }
+    }
+}
+
+/// Builds the guest response from a saved journal entry.
 pub fn journal_response(answer: &JournalValue, args: &Value, loaded: Option<&LoadedReceipt>) -> Value {
     match answer {
         JournalValue::Sequenced { settlement } => {
@@ -164,6 +180,7 @@ pub fn journal_response(answer: &JournalValue, args: &Value, loaded: Option<&Loa
             apply_loaded_receipt(saved, loaded.cloned()).guest_response(args)
         }
         JournalValue::Ok { value, .. } => json!({"done": true, "ok": true, "value": value}),
+        JournalValue::Undefined { .. } => json!({"done": true, "ok": true, "undefined": true}),
         JournalValue::Err { error, .. } => json!({"done": true, "ok": false, "error": error}),
     }
 }
@@ -197,6 +214,11 @@ pub fn stamp_journal(journal: &mut Journal, call: &PendingCall, value: JournalVa
             rev,
             issued_rev: call.issued_rev,
         },
+        JournalValue::Undefined { undefined, .. } => JournalValue::Undefined {
+            undefined,
+            rev,
+            issued_rev: call.issued_rev,
+        },
         JournalValue::Err { ok, error, .. } => JournalValue::Err {
             ok,
             error,
@@ -218,6 +240,21 @@ pub fn stamp_journal(journal: &mut Journal, call: &PendingCall, value: JournalVa
 mod tests {
     use super::*;
     use crate::exec_receipt::PreparedExec;
+
+    #[test]
+    fn undefined_step_journal_entries_round_trip_as_success() {
+        let saved = step_journal_value(&json!({"undefined": true}));
+        let persisted = serde_json::to_value(&saved).unwrap();
+        let loaded: JournalValue = serde_json::from_value(persisted).unwrap();
+        assert!(loaded.is_ok());
+        assert_eq!(journal_response(&loaded, &Value::Null, None), json!({"done": true, "ok": true, "undefined": true}));
+    }
+
+    #[test]
+    fn legacy_null_journal_entries_keep_their_existing_replay_value() {
+        let legacy: JournalValue = serde_json::from_value(json!({"ok": true, "value": null})).unwrap();
+        assert_eq!(journal_response(&legacy, &Value::Null, None), json!({"done": true, "ok": true, "value": null}));
+    }
 
     #[test]
     fn claim_rejects_unreadable_saved_journal_instead_of_replacing_it() {

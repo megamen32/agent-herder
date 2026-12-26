@@ -170,10 +170,10 @@ const __step = async (parentCall, name, options, fn) => {
   const replay = JSON.parse(__lookup(stepKey));
   if (replay.done) {
     if (replay.ordered) return parentCall("step", {}, stepKey);
-    return replay.ok === false ? Promise.reject(replay.error) : replay.value;
+    return replay.ok === false ? Promise.reject(replay.error) : replay.undefined === true ? undefined : replay.value;
   }
   const value = await fn(makeFacade(scopedCall));
-  return scopedCall("step", { value }, stepKey).then(() => value);
+  return scopedCall("step", { value, undefined: value === undefined }, stepKey).then(() => value);
 };
 const __global = makeFacade(__c);
 const { agent, sleep, wait, mcp, exec, git, herder, http, browser, state, deliver, callback, now, log, report, phase, artifact, ask, autopilot, autopilotRun } = __global;

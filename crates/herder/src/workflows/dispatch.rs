@@ -1,5 +1,6 @@
 use super::dispatch_decide::{self, Dispatch};
 use super::*;
+use workflows_core::journal::step_journal_value;
 
 impl WorkflowApplication {
     pub(super) async fn advance_with_cursor(
@@ -218,20 +219,7 @@ impl WorkflowApplication {
                                 changed = true;
                             }
                             Dispatch::Step => {
-                                stamp_journal(
-                                    &mut journal,
-                                    call,
-                                    JournalValue::Ok {
-                                        ok: true,
-                                        value: call
-                                            .args
-                                            .get("value")
-                                            .cloned()
-                                            .unwrap_or(Value::Null),
-                                        rev: 0,
-                                        issued_rev: 0,
-                                    },
-                                );
+                                stamp_journal(&mut journal, call, step_journal_value(&call.args));
                                 changed = true;
                             }
                             Dispatch::Artifact => {
