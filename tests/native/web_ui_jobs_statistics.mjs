@@ -158,4 +158,133 @@ try {
     },'terminal exact A hides only its warning; active B remains separate from actual read failure');
     console.log('jobs terminal fixture: A terminal warning hidden, active B remains, read error labelled separately and no extra POST');
   } catch(error){console.error((await jobsPage.locator('body').innerText()).slice(-2000));throw error;} finally {releaseOldJobs?.();releaseCancels?.();releaseParallelFailures?.();await jobsPage.close();}
+  // The reachable scheduled-task panel is read-only except for exact cancellation.
+  const scheduled=[];
+  for(const mode of ['receipt-read-failed','healthy','refused']){
+    const page=await browser.newPage({viewport:{width:1363,height:820}});
+    const task={id:'wait-rule:fixture',kind:'resume-after',state:'scheduled',harness:'codex',sessionId:'fixture-session',sessionTitle:null,project:null,requestId:null,message:'Synthetic schedule',createdAt:'2026-01-01T00:00:00Z',dueAt:'2026-01-02T00:00:00Z',lastWakeAt:null,sequence:null,reason:null,overdue:false,actions:['cancel']};
+    const cancelled={...task,state:'cancelled',actions:[]};let admitted=false,reads=0;const posts=[],otherWrites=[];
+    try {
+      await page.route('**/*',async route=>{
+        const u=new URL(route.request().url()),method=route.request().method(),p=u.pathname;
+        if(u.origin!==origin)return route.abort();
+        if(p==='/')return route.fulfill({contentType:'text/html',body:await fs.readFile(path.join(root,'index.html'))});
+        if(p.startsWith('/assets/'))return route.fulfill({path:path.join(root,p)});
+        if(method==='POST'&&decodeURIComponent(p)==='/api/scheduled-tasks/resume-after/'+task.id){posts.push(route.request().postDataJSON());if(mode==='refused')return route.fulfill({status:409,json:{error:'schedule_changed'}});admitted=true;return route.fulfill({json:{task:cancelled}});}
+        if(method!=='GET'){otherWrites.push([method,p]);return route.abort();}
+        if(p==='/api/scheduled-tasks'){reads++;if(admitted&&mode==='receipt-read-failed')return route.fulfill({status:503,json:{error:'Synthetic schedule list unavailable'}});return route.fulfill({json:{tasks:[admitted?cancelled:task],errors:[]}});}
+        if(p==='/api/jobs')return route.fulfill({json:{jobs:[]}});
+        return route.fulfill({json:{sessions:[],total:0,applied:{},hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
+      });
+      await page.goto(origin+'/?page=jobs');const card=page.locator('.scheduled-task-card').filter({hasText:task.id});
+      await card.getByText('запланировано',{exact:true}).waitFor();await card.getByRole('button',{name:'Отменить',exact:true}).click();
+      if(mode==='healthy')await card.getByText('отменено',{exact:true}).waitFor();else await page.locator('.scheduled-tasks-error,.scheduled-tasks-warning').first().waitFor();
+      await page.waitForFunction(()=>![...document.querySelectorAll('.scheduled-task-card button')].some(button=>button.textContent==='Сохраняю…'));
+      scheduled.push({mode,state:await card.locator('.job-state').textContent(),cancel:await card.getByRole('button',{name:'Отменить',exact:true}).count(),receiptError:(await page.locator('.scheduled-tasks-error').allTextContents()).join(''),unknown:(await page.locator('.scheduled-tasks-warning').allTextContents()).join(' ').includes('Исход неизвестен'),refused:(await page.locator('.scheduled-tasks-warning').allTextContents()).join(' ').includes('schedule_changed'),reads,posts,otherWrites});
+    }finally{await page.close();}
+  }
+  console.log('scheduled cancellation receipt fixture',JSON.stringify(scheduled));
+  const expectedScheduled=[
+    {mode:'receipt-read-failed',state:'отменено',cancel:0,receiptError:'Synthetic schedule list unavailable',unknown:false,refused:false,reads:2,posts:[{action:'cancel'}],otherWrites:[]},
+    {mode:'healthy',state:'отменено',cancel:0,receiptError:'',unknown:false,refused:false,reads:2,posts:[{action:'cancel'}],otherWrites:[]},
+    {mode:'refused',state:'запланировано',cancel:1,receiptError:'',unknown:false,refused:true,reads:1,posts:[{action:'cancel'}],otherWrites:[]},
+  ];
+  const more=[];
+  for(const mode of ['poll-failure','malformed','foreign','stale-read','same-tick']){
+    const page=await browser.newPage({viewport:{width:1363,height:820}});
+    const row=(suffix)=>({id:'wait-rule:'+suffix,kind:'resume-after',state:'scheduled',harness:'codex',sessionId:'fixture-session-'+suffix,sessionTitle:null,project:null,requestId:null,message:'Synthetic '+suffix,createdAt:'2026-01-01T00:00:00Z',dueAt:'2026-01-02T00:00:00Z',lastWakeAt:null,sequence:null,reason:null,overdue:false,actions:['cancel']});
+    const a=row('a'),b=row('b'),terminal=t=>({...t,state:'cancelled',actions:[]});
+    let reads=0,ended=false,releaseOld,oldStarted,releaseA,releaseB;const posts=[];
+    const heldRead=new Promise(resolve=>releaseOld=resolve),started=new Promise(resolve=>oldStarted=resolve),heldA=new Promise(resolve=>releaseA=resolve),heldB=new Promise(resolve=>releaseB=resolve);
+    try {
+      if(mode==='poll-failure')await page.clock.install();
+      await page.route('**/*',async route=>{
+        const u=new URL(route.request().url()),method=route.request().method(),p=decodeURIComponent(u.pathname);
+        if(u.origin!==origin)return route.abort();
+        if(p==='/')return route.fulfill({contentType:'text/html',body:await fs.readFile(path.join(root,'index.html'))});
+        if(p.startsWith('/assets/'))return route.fulfill({path:path.join(root,p)});
+        if(method==='POST'&&p.startsWith('/api/scheduled-tasks/resume-after/')){
+          const id=p.split('/').at(-1);posts.push(id);
+          if(mode==='poll-failure')return route.fulfill({status:503,json:{error:'Synthetic cancellation unknown'}});
+          if(mode==='malformed')return route.fulfill({json:{}});
+          if(mode==='foreign')return route.fulfill({json:{task:terminal(b)}});
+          if(mode==='same-tick'){await(id===a.id?heldA:heldB);if(id===a.id)ended=true;return route.fulfill({json:{task:terminal(id===a.id?a:b)}});}
+          ended=true;return route.fulfill({json:{task:terminal(a)}});
+        }
+        if(method!=='GET')return route.abort();
+        if(p==='/api/scheduled-tasks'){
+          reads++;if(mode==='stale-read'&&reads===2){oldStarted();await heldRead;return route.fulfill({json:{tasks:[a],errors:[]}});}
+          return route.fulfill({json:{tasks:mode==='same-tick'?[ended?terminal(a):a,b]:[ended?terminal(a):a],errors:[]}});
+        }
+        if(p==='/api/jobs')return route.fulfill({json:{jobs:[]}});
+        return route.fulfill({json:{sessions:[],total:0,applied:{},hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
+      });
+      await page.goto(origin+'/?page=jobs');const card=page.locator('.scheduled-task-card').filter({hasText:a.id}),button=card.getByRole('button',{name:'Отменить',exact:true});await button.waitFor();
+      const warning=()=>page.locator('.scheduled-tasks-warning').allTextContents().then(rows=>rows.join(' '));
+      const settle=()=>page.waitForFunction(()=>![...document.querySelectorAll('.scheduled-task-card button')].some(button=>button.textContent==='Сохраняю…'));
+      if(mode==='stale-read'){
+        await page.getByRole('button',{name:'Обновить расписание'}).click();await started;await button.click();await card.getByText('отменено',{exact:true}).waitFor();
+        const late=page.waitForResponse(res=>new URL(res.url()).pathname==='/api/scheduled-tasks');releaseOld();await late;await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+        more.push({mode,state:await card.locator('.job-state').textContent(),cancel:await button.count(),posts,reads});
+      }else if(mode==='same-tick'){
+        await page.locator('.scheduled-tasks-list').evaluate(list=>{const buttons=list.querySelectorAll('button.danger-button');buttons[0].click();buttons[0].click();buttons[1].click();});
+        await page.waitForTimeout(100);const admitted=posts.slice();releaseB();await page.waitForTimeout(150);
+        more.push({mode,admitted,aEnabled:await card.locator('.scheduled-task-actions button').isEnabled().catch(()=>false),posts:posts.slice()});releaseA();await settle();
+      }else{
+        await button.click();await settle();
+        if(mode==='poll-failure'){
+          const polled=page.waitForResponse(res=>new URL(res.url()).pathname==='/api/scheduled-tasks');await page.clock.fastForward(15000);await polled;await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+          const afterPoll=(await warning()).includes(a.id)&&(await warning()).includes('Исход неизвестен');ended=true;await page.getByRole('button',{name:'Обновить расписание'}).click();await card.getByText('отменено',{exact:true}).waitFor();
+          more.push({mode,afterPoll,terminalWarning:(await warning()).includes(a.id),posts,reads});
+        }else more.push({mode,state:await card.locator('.job-state').textContent(),unknown:(await warning()).includes(a.id)&&(await warning()).includes('Исход неизвестен'),posts,reads});
+      }
+    }finally{releaseOld();releaseA();releaseB();await page.close();}
+  }
+  console.log('scheduled cancellation race/unknown fixtures',JSON.stringify(more));
+  assert.deepEqual(scheduled,expectedScheduled);
+  assert.deepEqual(more,[
+    {mode:'poll-failure',afterPoll:true,terminalWarning:false,posts:['wait-rule:a'],reads:3},
+    {mode:'malformed',state:'запланировано',unknown:true,posts:['wait-rule:a'],reads:2},
+    {mode:'foreign',state:'запланировано',unknown:true,posts:['wait-rule:a'],reads:2},
+    {mode:'stale-read',state:'отменено',cancel:0,posts:['wait-rule:a'],reads:3},
+    {mode:'same-tick',admitted:['wait-rule:a'],aEnabled:false,posts:['wait-rule:a']},
+  ]);
+  // Read coverage must not turn an unavailable or malformed schedule snapshot into a verified empty list.
+  const coverage=[];
+  for(const mode of ['initial-failed','healthy-empty','partial-empty','malformed-after-row']){
+    const page=await browser.newPage({viewport:{width:1363,height:820}});
+    const task={id:'wait-rule:retained',kind:'resume-after',state:'scheduled',harness:'codex',sessionId:'fixture-session',sessionTitle:null,project:null,requestId:null,message:'Retained schedule',createdAt:'2026-01-01T00:00:00Z',dueAt:'2026-01-02T00:00:00Z',lastWakeAt:null,sequence:null,reason:null,overdue:false,actions:['cancel']};
+    let reads=0;const writes=[];
+    try {
+      await page.route('**/*',async route=>{
+        const u=new URL(route.request().url()),m=route.request().method(),p=u.pathname;
+        if(u.origin!==origin)return route.abort();
+        if(p==='/')return route.fulfill({contentType:'text/html',body:await fs.readFile(path.join(root,'index.html'))});
+        if(p.startsWith('/assets/'))return route.fulfill({path:path.join(root,p)});
+        if(m!=='GET'){writes.push([m,p]);return route.abort();}
+        if(p==='/api/scheduled-tasks'){
+          reads++;
+          if(mode==='initial-failed')return route.fulfill({status:503,json:{error:'Synthetic schedule unavailable'}});
+          if(mode==='partial-empty')return route.fulfill({json:{tasks:[],errors:[{source:'fixture',error:'Unread source'}]}});
+          if(mode==='malformed-after-row')return route.fulfill({json:reads===1?{tasks:[task],errors:[]}:reads===2?{errors:[]}:{tasks:'invalid',errors:[]}});
+          return route.fulfill({json:{tasks:[],errors:[]}});
+        }
+        if(p==='/api/jobs')return route.fulfill({json:{jobs:[]}});
+        return route.fulfill({json:{sessions:[],total:0,applied:{},hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
+      });
+      await page.goto(origin+'/?page=jobs');const refresh=page.getByRole('button',{name:'Обновить расписание'});await refresh.waitFor();
+      const settled=()=>page.waitForFunction(()=>{const button=document.querySelector('button[aria-label="Обновить расписание"]');return button&&!button.disabled;});
+      const snapshot=async()=>({empty:await page.getByText('Запланированных задач нет.',{exact:true}).count(),row:await page.locator('.scheduled-task-card').filter({hasText:task.id}).count(),error:(await page.locator('.scheduled-tasks-error').allTextContents()).join(''),partial:await page.getByText(/Источник fixture недоступен/).count()});
+      await settled();const snapshots=[await snapshot()];
+      if(mode==='malformed-after-row')for(let n=0;n<2;n++){const response=page.waitForResponse(res=>new URL(res.url()).pathname==='/api/scheduled-tasks');await refresh.click();await response;await settled();snapshots.push(await snapshot());}
+      coverage.push({mode,snapshots,reads,writes});
+    }finally{await page.close();}
+  }
+  console.log('scheduled list coverage fixture',JSON.stringify(coverage));
+  assert.deepEqual(coverage,[
+    {mode:'initial-failed',snapshots:[{empty:0,row:0,error:'Synthetic schedule unavailable',partial:0}],reads:1,writes:[]},
+    {mode:'healthy-empty',snapshots:[{empty:1,row:0,error:'',partial:0}],reads:1,writes:[]},
+    {mode:'partial-empty',snapshots:[{empty:0,row:0,error:'',partial:1}],reads:1,writes:[]},
+    {mode:'malformed-after-row',snapshots:[{empty:0,row:1,error:'',partial:0},...Array(2).fill({empty:0,row:1,error:'Не удалось прочитать расписания: некорректный ответ.',partial:0})],reads:3,writes:[]},
+  ]);
 } finally { await browser.close(); }

@@ -81,3 +81,28 @@ it("projects cancellation warnings only away from exact terminal jobs", async ()
   expect(visibleCancelWarnings([],warnings)).toEqual(["warning a","warning b","warning missing"]);
   expect(warnings.size).toBe(3);
 });
+
+
+it("accepts only the exact cancelled schedule receipt and preserves independent unknown warnings", async () => {
+  const {scheduleKey, isScheduledCancelReceipt, visibleScheduledCancelWarnings, scheduledCancellationMessage}=await import("../src/web-ui/scheduled-tasks.js");
+  const a={kind:"resume-after",id:"wait-rule:a"}, b={kind:"resume-after",id:"wait-rule:b"}, foreign={kind:"another-kind",id:a.id};
+  const cancelled={...a,state:"cancelled",actions:[]};
+  expect(isScheduledCancelReceipt(a,{task:cancelled})).toBe(true);
+  for(const body of [{},{task:{...cancelled,id:b.id}},{task:{...cancelled,kind:foreign.kind}},{task:{...cancelled,state:"scheduled"}},{task:{...cancelled,actions:["cancel"]}},{task:{...a,state:"cancelled"}}])expect(isScheduledCancelReceipt(a,body)).toBe(false);
+  const warnings=new Map([[scheduleKey(a),"A"],[scheduleKey(b),"B"]]);
+  for(const state of ["scheduled","armed","paused","blocked","delivery_unknown","unknown"])expect(visibleScheduledCancelWarnings([{...a,state}],warnings)).toEqual(["A","B"]);
+  expect(visibleScheduledCancelWarnings([],warnings)).toEqual(["A","B"]);
+  expect(visibleScheduledCancelWarnings([{...foreign,state:"cancelled"}],warnings)).toEqual(["A","B"]);
+  for(const state of ["cancelled","confirmed","rejected","failed"])expect(visibleScheduledCancelWarnings([{...a,state}],warnings)).toEqual(["B"]);
+  expect(scheduledCancellationMessage(a,409,"schedule_changed")).not.toContain("Исход неизвестен");
+  expect(scheduledCancellationMessage(a,409,"schedule_not_cancellable")).not.toContain("Исход неизвестен");
+  expect(scheduledCancellationMessage(a,409,"fixture unknown")).toContain("Исход неизвестен");
+  expect(scheduledCancellationMessage(a,503,"fixture unavailable")).toContain(a.id);
+});
+
+it("requires explicit scheduled task and source-error arrays before replacing the last list", async () => {
+  const {isScheduledTasksResponse}=await import("../src/web-ui/scheduled-tasks.js");
+  expect(isScheduledTasksResponse({tasks:[],errors:[]})).toBe(true);
+  expect(isScheduledTasksResponse({tasks:[],errors:[{source:"fixture",error:"unread"}]})).toBe(true);
+  for(const value of [undefined,null,{}, {errors:[]},{tasks:[]},{tasks:"malformed",errors:[]},{tasks:[],errors:null}])expect(isScheduledTasksResponse(value)).toBe(false);
+});
