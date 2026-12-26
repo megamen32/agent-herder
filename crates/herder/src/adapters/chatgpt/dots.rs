@@ -579,6 +579,7 @@ mod tests {
         assert_eq!(rows[0].attachments[0].name,"only.txt");
         let tbo=format!("{HEX64}~{TAIL}");
         let doc=json!({"id":tbo,"messaging_room_id":TAIL,"owner_account_user_id":"person"});
+        named["id"]=json!(format!("{TAIL}~file-only"));
         let strict=json!({"items":[named],"prev_cursor":null,"next_cursor":null});
         let FirstHistory::Page(history)=first_history(&tbo,&doc,&strict,20).unwrap() else {panic!("strict history must remain strict")};
         let visible=history.finish().unwrap().messages;
