@@ -248,6 +248,9 @@ fn mark_read(app: &WorkflowApplication, definition: &WorkflowDefinition, profile
     let edge = WorkflowEdge { application: app, selected: definition.clone(), profile, chat };
     let (record, token) = edge.load(profile, chat).map_err(|error| error.to_string())?;
     let next = session_source::with_read_activity(&record, activity_ms);
+    if !live_run::changed(&record, &next) {
+        return Ok(());
+    }
     edge.compare_and_set(&next, token).map(|_| ()).map_err(|error| error.to_string())
 }
 
