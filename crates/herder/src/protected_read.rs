@@ -1,7 +1,9 @@
 //! Protected local files: the rules that a trusted launch profile and the owner list file both
 //! follow. A same-UID file with no group or other bits, one link, no symlink, and parents that
 //! another UID cannot replace.
-use super::trust::invalid;
+fn invalid() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::PermissionDenied, "invalid or untrusted scoped launch profile")
+}
 use std::{
     fs::OpenOptions,
     io::{self, Read},
@@ -17,7 +19,7 @@ fn effective_uid() -> u32 {
 }
 
 /// Checks the directory that holds `path` and returns it canonical.
-pub(super) fn protected_parent(path: &Path) -> io::Result<PathBuf> {
+pub fn protected_parent(path: &Path) -> io::Result<PathBuf> {
     let uid = effective_uid();
     let parent = path.parent().ok_or_else(invalid)?;
     let canonical_parent = parent.canonicalize()?;
@@ -37,7 +39,7 @@ pub(super) fn protected_parent(path: &Path) -> io::Result<PathBuf> {
 }
 
 /// Reads a protected file of at most `max` bytes. Symlinks and special files are not followed.
-pub(super) fn read_protected(path: &Path, max: usize) -> io::Result<String> {
+pub fn read_protected(path: &Path, max: usize) -> io::Result<String> {
     let uid = effective_uid();
     let mut file = OpenOptions::new()
         .read(true)
