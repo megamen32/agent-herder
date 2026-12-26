@@ -31,7 +31,8 @@ const origin = 'http://bezharness-fixture.test';
     if(p==='/api/fleet/chats'||p==='/api/sessions'){
      const cursor=u.searchParams.get('cursor'),limit=Number(u.searchParams.get('limit')),search=u.searchParams.get('search');reads.push({cursor,limit,phase,search});
      if(failRefresh&&cursor)return r.fulfill({status:503,json:{error:'synthetic refresh failed'}});
-     const ordered=search==='Filtered'? [{...rows[0],title:'Filtered new query'}] : (phase>=2?rows.slice(1):rows).map((row,i)=>phase&&i===0?{...row,title:phase===1?'Updated first row':'Live changed first row'}:row);
+     const ordered=search==='Filtered'? [{...rows[0],title:'Filtered new query'}] : (phase>=2?rows.slice(firstSize===100?2:1):rows).map((row,i)=>phase&&i===0?{...row,title:phase===1?'Updated first row':'Live changed first row',status:phase>=2?'running':row.status}:row);
+     if(firstSize===100&&phase>=2&&!search)ordered.splice(1,0,{...rows[0],id:'chatgpt::created',title:'New live fixture chat'});
      const offset=Number(cursor||0),count=Math.min(limit,cursor?5:firstSize),page=ordered.slice(offset,offset+count),next=offset+page.length;
      if(phase===4&&cursor&&!search){holdPage?.();await new Promise(resolve=>releasePage=resolve);}
      return r.fulfill({json:{sessions:page,total:ordered.length,nextCursor:next<ordered.length?String(next):null,options:{hosts:[],cwds:[],projects:[],harnesses:[]},applied:{},warming:false}});
@@ -51,7 +52,8 @@ const origin = 'http://bezharness-fixture.test';
    const before=await pagination.locator('.session-row').count(),beforeReads=reads.length;phase=2;
    await pagination.evaluate(()=>window.emitPaginationEvent());
    await pagination.getByText('Selected detail event handled',{exact:true}).waitFor();
-   await pagination.locator('.session-row').filter({hasText:'Live changed first row'}).waitFor({timeout:2500});
+   const live=pagination.locator('.session-row').filter({hasText:'Live changed first row'});await live.waitFor({timeout:2500});assert.equal(await live.getAttribute('data-status'),'running');
+   if(firstSize===100)await pagination.locator('.session-row').filter({hasText:'New live fixture chat'}).waitFor();
    const after={count:await pagination.locator('.session-row').count(),older:await older.count(),selected:await older.evaluateAll(nodes=>nodes.some(node=>node.classList.contains('selected'))),writes};
    const refreshReads=reads.slice(beforeReads);
    console.log('live pagination event fixture',JSON.stringify({before,after,refreshReads}));
@@ -67,7 +69,7 @@ const origin = 'http://bezharness-fixture.test';
    const beforeFailure=await pagination.locator('.session-row').count();
    const failedFallback=pagination.waitForResponse(res=>new URL(res.url()).pathname==='/api/sessions'&&res.status()===503);
    await pagination.evaluate(()=>window.emitPaginationEvent());await failedFallback;
-   await pagination.waitForTimeout(100);
+   await pagination.getByRole('alert').filter({hasText:'Не удалось обновить список чатов.'}).waitFor();
    assert.equal(await pagination.locator('.session-row').count(),beforeFailure,'failed follow-up page cannot replace prior window');
    assert.ok(await older.count());failRefresh=false;
    if(firstSize===100){

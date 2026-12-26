@@ -176,6 +176,7 @@ it("refreshes a loaded window on fresh bounded numeric cursor pages", async()=>{
  calls.length=0;
  const large=await readSessionListWindow(520,async(limit,cursor)=>{calls.push([limit,cursor]);return cursor?page(500,20,null):page(0,500,"500");},()=>true);
  expect(calls).toEqual([[500,undefined],[20,"500"]]);expect(large?.sessions.length).toBe(520);
+ const legacy=await readSessionListWindow(0,async()=>({...page(0,1,null),nextCursor:undefined} as unknown as import("../src/web/chat-query.js").ChatPage),()=>true);expect(legacy?.sessions.length).toBe(1);expect(legacy?.nextCursor).toBeNull();
  for(const bad of ["", "0", "bad", "1"]){
   let n=0;await expect(readSessionListWindow(105,async()=>++n===1?page(0,1,"1"):page(1,1,bad),()=>true)).rejects.toThrow();expect(n).toBe(2);
  }
