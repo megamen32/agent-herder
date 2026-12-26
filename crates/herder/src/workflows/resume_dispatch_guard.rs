@@ -41,6 +41,26 @@ fn settled_accepted(
     })
 }
 
+/// A changed source invalidates positional call identity. A dispatch with no
+/// dropped journal entry would survive the reopen's dispatch retain, so it
+/// cannot be attached to a call at the same position in the edited source.
+pub(super) fn changed_source_requires_positional_reconciliation(
+    source_changed: bool,
+    snapshot: &Value,
+    dropped: &[String],
+) -> bool {
+    source_changed
+        && snapshot["dispatch"].as_object().is_some_and(|dispatch| {
+            dispatch.iter().any(|(key, slot)| {
+                slot.is_object()
+                    && key.split_once(':').is_some_and(|(position, _)| {
+                        position.parse::<u64>().is_ok()
+                    })
+                    && !dropped.iter().any(|removed| removed == key)
+            })
+        })
+}
+
 pub(super) fn dispatch_requires_reconciliation(
     snapshot: &Value,
     live_result: Option<&Value>,
@@ -86,6 +106,19 @@ pub(super) fn dispatch_requires_reconciliation(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn changed_source_only_fences_positional_dispatch_that_would_be_retained() {
+        let positional = json!({"dispatch":{"0:agent.ask":{"stage":"awaiting"}}});
+        let named = json!({"dispatch":{"step:a#0/0:agent.ask":{"stage":"awaiting"}}});
+        assert!(changed_source_requires_positional_reconciliation(true, &positional, &[]));
+        assert!(!changed_source_requires_positional_reconciliation(false, &positional, &[]));
+        assert!(!changed_source_requires_positional_reconciliation(
+            true, &positional, &["0:agent.ask".into()],
+        ));
+        assert!(!changed_source_requires_positional_reconciliation(true, &named, &[]));
+        assert!(!changed_source_requires_positional_reconciliation(true, &json!({}), &[]));
+    }
 
     #[test]
     fn orphan_reconcile_without_journal_entry_is_not_reopened() {
