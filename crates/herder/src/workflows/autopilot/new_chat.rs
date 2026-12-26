@@ -75,14 +75,14 @@ pub fn report(intent: &Intent) -> Option<Intent> {
 }
 
 /// Pure: the create request of the new chat. The key makes a repeated request the same creation.
-fn request(instance: &str, key: &str, text: &str) -> catalog::Request {
+fn request(instance: &str, key: &str, text: &str, model: Option<&str>) -> catalog::Request {
     catalog::Request::Create(catalog::Create::Create {
         on_complete: Some(catalog::OnComplete::None),
         sender: None,
         settings: None,
         instance_ref: instance.to_owned(),
         project_ref: None,
-        model: None,
+        model: model.map(str::to_owned),
         reasoning_effort: None,
         service_tier: None,
         prompt: text.to_owned(),
@@ -126,12 +126,12 @@ fn first_message_error(error: &str) -> String {
 }
 
 /// Effect: one create call on the account's instance, and the first message when the chat came up without it.
-pub async fn create(port: &dyn ApplicationPort, identity: &ConnectionIdentity, instance: &str, key: &str, text: &str) -> Result<(), String> {
-    let received = port.call(identity, request(instance, key, text)).await;
+pub async fn create(port: &dyn ApplicationPort, identity: &ConnectionIdentity, instance: &str, key: &str, text: &str, model: Option<&str>) -> Result<(), String> {
+    let received = port.call(identity, request(instance, key, text, model)).await;
     match outcome(received.as_ref().and_then(|result| result.structured_content.as_ref()))? {
         Opened::Started => Ok(()),
         Opened::Empty(session) => {
-            let sent = session_edge::send(port, identity, &session, &format!("{key}:first"), text).await;
+            let sent = session_edge::send(port, identity, &session, &format!("{key}:first"), text, model).await;
             sent.map(|_| ()).map_err(|error| first_message_error(&error))
         }
     }

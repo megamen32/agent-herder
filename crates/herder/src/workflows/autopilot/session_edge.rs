@@ -3,6 +3,7 @@
 //! decisions are in `session_source`; the chat's `Edges` (`SessionChat`) performs the steps.
 use super::{ask_queue::Ask, ask_run, chat_route::{self, Lookup}, effect_receipt::NOT_SENT, live::Edges, production_ask, production_callback, production_edges, session_pages, session_source};
 use crate::auth::identity::ConnectionIdentity;
+use crate::domain::turn_settings::TurnSettings;
 use crate::mcp::{catalog, transport::ApplicationPort};
 use crate::workflows::WorkflowApplication;
 use rmcp::model::CallToolResult;
@@ -47,9 +48,9 @@ pub fn messages_request(session_ref: &str, cursor: Option<&str>) -> catalog::Req
 }
 
 /// Pure: the deliver request of one message. The key makes a repeated send the same delivery.
-pub fn deliver_request(session_ref: &str, key: &str, text: &str, mode: catalog::DeliveryMode) -> catalog::Request {
+pub fn deliver_request(session_ref: &str, key: &str, text: &str, mode: catalog::DeliveryMode, model: Option<&str>) -> catalog::Request {
     catalog::Request::Deliver(catalog::Deliver::Session {
-        settings: None,
+        settings: model.map(|model| TurnSettings { model: Some(model.to_owned()), ..TurnSettings::default() }),
         session_ref: session_ref.to_owned(),
         message: text.to_owned(),
         attachments: None,
@@ -147,14 +148,14 @@ pub async fn read_session(
 }
 
 /// Effect: one delivery into a session, in the mode of an autopilot send.
-pub async fn send(port: &dyn ApplicationPort, identity: &ConnectionIdentity, session_ref: &str, key: &str, text: &str) -> Result<Option<String>, String> {
+pub async fn send(port: &dyn ApplicationPort, identity: &ConnectionIdentity, session_ref: &str, key: &str, text: &str, model: Option<&str>) -> Result<Option<String>, String> {
     let mode = ask_run::send_mode(true, false);
-    deliver_outcome(port.call(identity, deliver_request(session_ref, key, text, mode)).await.as_ref())
+    deliver_outcome(port.call(identity, deliver_request(session_ref, key, text, mode, model)).await.as_ref())
 }
 
 impl SessionChat<'_> {
     async fn send(&self, key: &str, text: &str) -> Result<Option<String>, String> {
-        send(self.port.as_ref(), &self.identity, &self.session_ref, key, text).await
+        send(self.port.as_ref(), &self.identity, &self.session_ref, key, text, None).await
     }
 }
 
@@ -199,7 +200,7 @@ mod tests {
         assert!(matches!(status_request("session:a"), catalog::Request::Session(catalog::Session::Status { ref session_ref, .. }) if session_ref == "session:a"));
         assert!(matches!(messages_request("session:a", None), catalog::Request::Session(catalog::Session::Messages { cursor: None, .. })));
         assert!(matches!(messages_request("session:a", Some("page:3")), catalog::Request::Session(catalog::Session::Messages { cursor: Some(ref cursor), .. }) if cursor == "page:3"));
-        match deliver_request("session:a", "key-1", "продолжай", catalog::DeliveryMode::Queue) {
+        match deliver_request("session:a", "key-1", "продолжай", catalog::DeliveryMode::Queue, None) {
             catalog::Request::Deliver(catalog::Deliver::Session { session_ref, message, request_key, mode, expected_turn, .. }) => {
                 assert_eq!((session_ref.as_str(), message.as_str(), request_key.as_str()), ("session:a", "продолжай", "key-1"));
                 assert!(matches!(mode, catalog::DeliveryMode::Queue));

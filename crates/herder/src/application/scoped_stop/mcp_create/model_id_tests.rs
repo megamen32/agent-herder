@@ -1,4 +1,4 @@
-    use super::{first_message_settings, valid_owner_model};
+    use super::{first_message_settings, model_accepted, valid_owner_model};
     use crate::domain::turn_settings::TurnSettings;
     #[test]
     fn provider_qualified_model_ids_are_valid() {
@@ -23,4 +23,21 @@
             first_message_settings(Some(settings.clone()), false),
             Some(settings)
         );
+    }
+    #[test]
+    fn a_picker_label_is_accepted_only_where_a_send_selects_the_model() {
+        let long = "x".repeat(201);
+        for (owner, per_send, model, expected) in [
+            (true, false, "opencodex/gpt-5.6-sol", true),
+            (true, false, "6.2 Sol Medium", false),
+            (false, true, "6.2 Sol Medium", true),
+            (false, true, "6.2 Sol Средний", true),
+            (false, true, " ", false),
+            (false, true, "a\nb", false),
+            (false, true, long.as_str(), false),
+            (false, false, "6.2 Sol Medium", false),
+            (false, false, "opencodex/gpt-5.6-sol", false),
+        ] {
+            assert_eq!(model_accepted(owner, per_send, model), expected, "{owner} {per_send} {model}");
+        }
     }

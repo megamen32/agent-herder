@@ -5,13 +5,15 @@ use super::{
     ChatRecord, DiscoveryEdge,
     chat_delivery_e2e_tests::{CHAT, Answer, Claude, Owner, T0, account, application_owing, record},
     edge, new_chat,
-    tick::{Effect, Intent}, tick_edge,
+    tick::{Effect, Intent}, tick_edge, tick_loop::Account,
 };
 use crate::adapters::chatgpt::{autopilot_loop::Phase, passive::ConversationSnapshot};
 use crate::workflows::WorkflowApplication;
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 
+/// The model of the account in these runs.
+const MODEL: &str = "6.2 Sol Medium";
 /// The leader's answer of 02:57:19, as recorded.
 const RECORDED_BLOCKED: &str = r#"<escape>{"verdict":"blocked","next_prompt":null,"reason":"GPT Admin отсутствует среди доступных инструментов исполнителя два хода подряд. Обязательный доступ к server-100 невозможен, а альтернативный способ выполнения не предусмотрен целью. Владельцу или администратору необходимо восстановить доступность GPT Admin в сессии исполнителя и возобновить задачу. Последний результат: 333 теста прошли, 46 упали, TEST_EXIT=101. Шаги 2–9 не завершены."}</escape>"#;
 const DONE_SO_FAR: &str = "Сделано: тесты прогнаны, 46 красных. Дальше: исправь cron_tests.rs.";
@@ -48,10 +50,11 @@ pub(super) fn reviewed(directory: &std::path::Path, owner: &Arc<Owner>, claude: 
 pub(super) fn minutes(app: &WorkflowApplication, page: &ConversationSnapshot, count: u64) -> Vec<String> {
     let definition = tick_edge::selected(&app.workflows).unwrap();
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let account = Account { model: Some(MODEL.into()), ..account() };
     (1..=count)
         .flat_map(|minute| {
             let reading = Ok(Some(page.clone()));
-            runtime.block_on(tick_edge::settle(app, &definition, &account(), CHAT, &reading, &[], T0 + minute * 60_000, None)).unwrap().1
+            runtime.block_on(tick_edge::settle(app, &definition, &account, CHAT, &reading, &[], T0 + minute * 60_000, None)).unwrap().1
         })
         .collect()
 }
@@ -127,6 +130,7 @@ fn a_new_chat_without_its_first_message_gets_it() {
     assert!(created.len() == 2 && created[0].1 == created[1].1, "the same creation is read again: {warnings:?}");
     assert_eq!(calls.len(), 2, "{calls:?}");
     assert!(calls.iter().all(|call| call.0 == "session:new" && call.1 == calls[0].1 && call.2 == created[0].2), "{calls:?}");
+    assert_eq!(*owner.models.lock().unwrap(), vec![Some(MODEL.to_owned()); 4], "the task keeps the model of its account");
     assert!(record(&app).runtime.callbacks.is_empty());
 }
 

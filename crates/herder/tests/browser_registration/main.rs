@@ -20,6 +20,7 @@ mod attachments;
 mod create_deadline;
 mod envelopes;
 mod fixture;
+mod model_create;
 mod registration;
 mod registration_failure;
 mod repeat;

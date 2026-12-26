@@ -47,6 +47,8 @@ pub(super) struct Owner {
     pub(super) creates: Mutex<VecDeque<Answer>>,
     /// (instance, request key, prompt) of every create call.
     pub(super) created: Mutex<Vec<(String, String, String)>>,
+    /// The model named by every deliver and create call.
+    pub(super) models: Mutex<Vec<Option<String>>>,
 }
 
 fn recorded_refusal() -> Value {
@@ -78,7 +80,8 @@ impl ApplicationPort for Owner {
                         Some(_) => json!({"sessions": [row(SESSION, CHAT)], "next_cursor": null}),
                     }))
                 }
-                catalog::Request::Deliver(catalog::Deliver::Session { session_ref, message, request_key, .. }) => {
+                catalog::Request::Deliver(catalog::Deliver::Session { session_ref, message, request_key, settings, .. }) => {
+                    self.models.lock().unwrap().push(settings.and_then(|settings| settings.model));
                     self.calls.lock().unwrap().push((session_ref, request_key, message));
                     match self.answers.lock().unwrap().pop_front().expect("a scripted answer for every deliver") {
                         Answer::Refused => Some(CallToolResult::structured_error(recorded_refusal())),
@@ -89,7 +92,8 @@ impl ApplicationPort for Owner {
                             "native_receipt_id": format!("ahap-receipt:v1:{}", json!({"kind": "message", "native_id": SENT_ID}))}))),
                     }
                 }
-                catalog::Request::Create(catalog::Create::Create { instance_ref, prompt, request_key, .. }) => {
+                catalog::Request::Create(catalog::Create::Create { instance_ref, prompt, request_key, model, .. }) => {
+                    self.models.lock().unwrap().push(model);
                     self.created.lock().unwrap().push((instance_ref, request_key, prompt));
                     match self.creates.lock().unwrap().pop_front().expect("a scripted answer for every create") {
                         // The live answer of 25.12 02:13: the runner was restarted under the queued create.
@@ -376,12 +380,14 @@ async fn a_question_that_waits_for_the_role_chat_is_named_by_the_sweep() {
 
 /// Owner 24.12: «продолжай» goes out through the app of the account («продолжай через @gptadmin»). Its name is a
 /// runtime setting, since every user names the app their own way. Without the setting nothing is added.
+/// Live 26.12: a task begun above Instant was to go on at Instant, since a correction named no model. The account's
+/// `model` goes with every correction, a repeated one too.
 #[test]
-fn a_correction_names_the_app_of_the_account_settings() {
-    for (mention, start) in [
-        (json!("gptadmin"), "Продолжай через @gptadmin.\n\n"),
-        (json!("@GPTAdmin"), "Продолжай через @GPTAdmin.\n\n"),
-        (Value::Null, ""),
+fn a_correction_names_the_app_and_the_model_of_the_account_settings() {
+    for (mention, model, start) in [
+        (json!("gptadmin"), Some("6.2 Sol Medium"), "Продолжай через @gptadmin.\n\n"),
+        (json!("@GPTAdmin"), None, "Продолжай через @GPTAdmin.\n\n"),
+        (Value::Null, None, ""),
     ] {
         let directory = tempfile::tempdir().unwrap();
         let owner = Arc::new(Owner { answers: Mutex::new([Answer::Refused, Answer::Sent].into()), ..Owner::default() });
@@ -404,7 +410,7 @@ fn a_correction_names_the_app_of_the_account_settings() {
         }];
         assert!(store.compare_and_set(&asked, token).unwrap());
 
-        let section = json!({"enabled": true, "accounts": [{"profile": "maha", "account": "acct", "worker": "w", "mention": mention,
+        let section = json!({"enabled": true, "accounts": [{"profile": "maha", "account": "acct", "worker": "w", "mention": mention, "model": model,
             "summarizer": "session:658205bab6d4f8df9448eb1a0a302521", "leader": "session:3ad8faa4d779dcaaec0f19e9c892814d"}]});
         let parsed = settings::parse(&section);
         assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
@@ -420,6 +426,7 @@ fn a_correction_names_the_app_of_the_account_settings() {
         let sent: Vec<String> = owner.calls.lock().unwrap().iter().map(|(_, _, text)| text.clone()).collect();
         let expected = format!("{start}{}", prompts::correction_text(true, "Выполни шаг 2"));
         assert_eq!(sent, vec![expected.clone(), expected], "{mention}");
+        assert_eq!(*owner.models.lock().unwrap(), vec![model.map(str::to_owned); 2], "{mention}");
         // The leader's list of sent corrections keeps its own words.
         assert_eq!(record(&app).runtime.run.unwrap().state.corrections[0].text, "Выполни шаг 2");
     }

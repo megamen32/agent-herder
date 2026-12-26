@@ -351,6 +351,7 @@ pub(super) async fn settle(
         port: session_tick::port_of(host),
         identity: host.identity.clone(),
         instance: bezbrowser::instance_name(&account.profile),
+        model: account.model.as_deref(),
         chat,
         workflow: chat_run::CHAT_RUN,
     };
@@ -432,7 +433,7 @@ mod tests {
             summarizer: "session:sum".into(),
             leader: "session:lead".into(),
             callback: None,
-            instance: None, mention: None,
+            instance: None, mention: None, model: None,
         };
         let resolver = role_chats::FixedRoles(vec![
             ("session:sum", "summarizer-chat"),

@@ -1,4 +1,4 @@
-use super::{ScopedCreateApplication, helpers::{first_message_settings, input_error, valid_owner_model}, model_fallback::with_warnings};
+use super::{ScopedCreateApplication, helpers::{first_message_settings, input_error, model_accepted}, model_fallback::with_warnings};
 use crate::{
     application::{
         scoped_stop::{
@@ -277,7 +277,8 @@ where
                 output_schema: None,
             };
             let settings = settings.unwrap_or_default().overlay(&flat);
-            let supported = owner.is_some() && settings.model.as_deref().is_none_or(valid_owner_model);
+            let per_send = self.delivery.model_switch();
+            let supported = settings.model.as_deref().is_none_or(|model| model_accepted(owner.is_some(), per_send, model));
             let (effective_model, model_warnings) = Self::settle_model(self.creator.as_ref(), supported, settings.model.as_deref());
             let settings = crate::domain::turn_settings::TurnSettings { model: effective_model, ..settings };
             let crate::domain::turn_settings::TurnSettings {
@@ -322,7 +323,8 @@ where
             let options = super::super::CodexCreateOptions {
                 name: None,
                 cwd: project_ref,
-                model,
+                // Without an owner the model belongs to the first message, not to the empty session.
+                model: model.filter(|_| owner.is_some()),
                 reasoning_effort,
                 service_tier,
             };
