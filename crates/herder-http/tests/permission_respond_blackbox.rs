@@ -1,0 +1,169 @@
+//! Actual Rust HTTP launcher and declared synthetic AHAP owner, no real permission effects.
+#![cfg(unix)]
+use serde_json::{Value,json};
+use std::{fs,io::{BufRead,BufReader},os::unix::fs::PermissionsExt,path::Path,process::{Child,Command,Stdio}};
+struct Server(Child);
+impl Drop for Server{fn drop(&mut self){let _=self.0.kill();let _=self.0.wait();}}
+fn seed(root: &Path, harness: &'static str) {
+    use herder::{
+        application::{
+            scoped_stop::{
+                ScopedAuthority,
+                registration::{BoundedSessionProbe, RegistrationRequest},
+            },
+            target_gate::acquire_pinned,
+        },
+        auth::identity::*,
+        domain::{
+            adapter::{SessionActivity, SessionSnapshot},
+            address::*,
+        },
+        store::Writer,
+    };
+    struct Probe(InstanceRef, &'static str);
+    impl BoundedSessionProbe for Probe {
+        fn instance(&self) -> &InstanceRef {
+            &self.0
+        }
+        fn harness(&self) -> &str {
+            self.1
+        }
+        fn probe_session(&self, id: &str) -> Result<SessionSnapshot, ()> {
+            Ok(SessionSnapshot {
+                address: SessionAddress {
+                    instance: self.0.clone(),
+                    native_session_id: id.into(),
+                },
+                human_stop: false,
+                activity: SessionActivity::Idle,
+                capabilities: vec![],
+            })
+        }
+    }
+    let db = root.join("state.db");
+    let gate = root.join("gate");
+    drop(Writer::create_file(&db).unwrap());
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    for (v, sql) in [
+        (
+            1,
+            include_str!("../../herder/src/store/migration_v1_v2.sql"),
+        ),
+        (
+            2,
+            include_str!("../../herder/src/store/migration_v2_v3.sql"),
+        ),
+    ] {
+        conn.create_scalar_function(
+            "herder_writer_version",
+            0,
+            rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+            move |_| Ok(v),
+        )
+        .unwrap();
+        conn.execute_batch(sql).unwrap();
+    }
+    drop(conn);
+    fs::write(&gate, []).unwrap();
+    fs::set_permissions(&gate, fs::Permissions::from_mode(0o600)).unwrap();
+    let m = gate.metadata().unwrap();
+    let pin = acquire_pinned(&gate, m.dev(), m.ino()).unwrap();
+    let mut writer = Writer::open_file(&db).unwrap();
+    writer
+        .initialize_fresh_stop_authority(&pin, "generation", "fixture")
+        .unwrap();
+    writer.migrate_search_v4(&pin).unwrap();
+    drop(pin);
+    let probe = Probe(InstanceRef {
+        node: NodeRef("fixture-host".into()),
+        instance_id: "fixture-instance".into(),
+    }, harness);
+    let principal = PrincipalId("owner".into());
+    let who = ConnectionIdentity::new(
+        Caller::Principal(VerifiedPrincipal {
+            id: principal.clone(),
+        }),
+        None,
+    );
+    let authority = ScopedAuthority::new(db, gate, "generation".into()).unwrap();
+    for i in 0..1 {
+        let native = "http-session".to_owned();
+        authority
+            .register_existing(
+                &who,
+                &[Grant {
+                    principal: principal.clone(),
+                    action: Action::Write,
+                    resource: PrivateResource::Resource(format!(
+                        "instance:{}",
+                        serde_json::to_string(&probe.0).unwrap()
+                    )),
+                }],
+                &probe,
+                RegistrationRequest {
+                    native_session_id: &native,
+                    workspace: None,
+                    request_key: &format!("register-fixture-{i}"),
+                    now: "now",
+                },
+            )
+            .unwrap();
+    }
+}
+
+
+const ADAPTER:&str=r#"import json,os,sys
+from pathlib import Path
+home=Path(os.environ['HOME'])
+session={'id':'http-session','harness':'chatgpt','title':'Synthetic permission fixture','status':'idle','meta':{'nativeStateObserved':True},'cwd':os.getcwd(),'lastActivity':'2026-12-25T00:00:00Z'}
+for line in sys.stdin:
+ r=json.loads(line); m=r['method']; params=r.get('params',{})
+ if m=='initialize': v={'harness':'chatgpt','capabilities':{'methods':['init','listSessions','getSession','getSessionMessages','getPermissionState','respondPermission','sendMessage'],'deliveryModes':['queue'],'controlCapabilities':{'permissionReply':True}}}
+ elif m=='init':v=None
+ elif m=='listSessions':v=[session]
+ elif m=='getSession':v=session
+ elif m=='getSessionMessages':v=[]
+ elif m=='getPermissionState':
+  assert params.get('id')=='http-session',params
+  (home/'permission_read_marker').write_text('read')
+  v={'target':{'hostId':'fixture-host','harness':'chatgpt','sessionId':'http-session'},'scope':'session','canSetMode':False,'pendingRequests':[{'id':'synthetic-pending','canRespond':True}],'observedAt':'2026-12-25T00:00:00Z'}
+ elif m=='respondPermission':
+  (home/'synthetic_respond_marker').write_text(json.dumps(params))
+  v={'ok':True} # deliberately no actual permission system or tool execution
+ else:raise Exception(m)
+ print(json.dumps({'jsonrpc':'2.0','id':r['id'],'result':v}),flush=True)
+"#;
+
+#[tokio::test]
+async fn explicit_permission_button_reaches_registered_declared_ahap_owner() {
+    let root=tempfile::Builder::new().prefix("herder-permission-red-")
+        .tempdir_in(std::env::var_os("HOME").unwrap()).unwrap();
+    seed(root.path(),"chatgpt");
+    fs::write(root.path().join("adapter.py"),ADAPTER).unwrap();
+    let profile=root.path().join("owner.json");
+    let cfg=json!({"database":root.path().join("state.db"),"gate":root.path().join("gate"),"generation":"generation","owner":{
+        "kind":"chatgpt","principal":"owner","node":"fixture-host","instance":"fixture-instance","code_home":root.path(),"cwd":root.path(),
+        "executable":fs::canonicalize("/usr/bin/python3").unwrap(),"ahap_script":root.path().join("adapter.py"),"ahap_env":{"AHAP_BROWSER_PAGE_ID":"fixture"}}});
+    fs::write(&profile,cfg.to_string()).unwrap();
+    fs::set_permissions(&profile,fs::Permissions::from_mode(0o600)).unwrap();
+    let mut child=Command::new(env!("CARGO_BIN_EXE_herder-http"));
+    child.env_clear().env("PATH","/usr/bin:/bin").env("HOME",root.path())
+        .args(["--listen","127.0.0.1:0","--trusted-owner-profile"]).arg(profile).stderr(Stdio::piped());
+    let mut server=Server(child.spawn().unwrap());
+    let mut logs=BufReader::new(server.0.stderr.take().unwrap()).lines().map(Result::unwrap);
+    let addr=logs.by_ref().inspect(|l|eprintln!("{l}")).find_map(|l|Some(l.strip_prefix("herder-http: listening on ")?.trim().to_owned())).expect("fixture failed to start");
+    std::thread::spawn(move||for line in logs{eprintln!("{line}")});
+    let client=reqwest::Client::builder().no_proxy().timeout(std::time::Duration::from_secs(10)).build().unwrap();
+    let endpoint=format!("http://{addr}/api/sessions/chatgpt/http-session/permissions");
+    let read=client.get(format!("{endpoint}?hostId=fixture-host")).send().await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap();
+    eprintln!("exact declared fake owner permission state: {read}");
+    assert_eq!(read["available"],true);
+    assert_eq!(read["permissionState"]["pendingCount"],1);
+    assert!(read["permissionState"].get("pendingRequests").is_none());
+    assert!(root.path().join("permission_read_marker").exists());
+    let response=client.post(format!("{endpoint}/synthetic-pending")).json(&json!({"hostId":"fixture-host","response":"allow","remember":false})).send().await.unwrap();
+    let code=response.status();let body=response.json::<Value>().await.unwrap();
+    let reached=root.path().join("synthetic_respond_marker").exists();
+    eprintln!("actual owner POST status={code} body={body} synthetic_adapter_respond_reached={reached}");
+    assert!(code.is_success()&&body["ok"]==true&&reached,"declared synthetic pending request did not reach actual owner: {body}, reached={reached}");
+}
