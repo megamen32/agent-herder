@@ -65,10 +65,9 @@ describe("mobile chat and session controls", () => {
     expect(main).toContain("details?.children?.length");
     expect(main).toContain("SESSION_LIST_SHOW_COMPLETED_ARIA");
     expect(main).toContain("SESSION_LIST_SHOW_COMPLETED_LABEL");
-    expect(main).toContain('aria-label={`Выбрать: ${choice.label}`}');
-    expect(main).toContain('/api/autopilot/choices?status=pending');
-    expect(main).toContain('/api/autopilot/choices/select');
-    // decisionOnly удалён из UI и API: выбор автопилота теперь обычный GET /api/autopilot/choices?status=pending.
+    expect(main).not.toContain('/api/autopilot/choices?status=pending');
+    expect(main).not.toContain('/api/autopilot/choices/select');
+    expect(main).toContain('AutopilotChoiceStatus');
     expect(main).toContain('role="switch"');
     expect(main).toContain('/api/autopilot/sessions/');
     expect(main).toContain('aria-label="Автопилот для текущей сессии"');

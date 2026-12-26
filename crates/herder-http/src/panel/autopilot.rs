@@ -4,6 +4,8 @@
 //! in the pure sibling modules; these handlers read, decide, write and respond.
 //! Goal control and choice resume have no Rust backend yet and answer as unavailable.
 mod choices;
+#[cfg(test)]
+mod choice_status_http_tests;
 mod policy;
 mod sessions;
 mod store;
