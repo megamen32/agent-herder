@@ -41,6 +41,15 @@ test("a list the site refused the page is a refusal, not an empty list", async (
     await assert.rejects(page(refusal(status)), error => error.message === "provider" && error.status === status && error.retryAfter === "7");
   }
   assert.deepEqual((await page(Response.json({ data: [DOT_TASK] }))).tasks.map(task => task.id), [DOT_TOPIC]);
+  for (const [body, expected] of [
+    [{data:[DOT_TASK],next_cursor:null},true],
+    [{data:[],next_cursor:null},true],
+    [{data:[DOT_TASK],next_cursor:"more"},false],
+    [{data:[DOT_TASK]},false],
+    [{data:[DOT_TASK,{}],next_cursor:null},false],
+    [{data:null,next_cursor:null},false],
+  ]) assert.equal((await page(Response.json(body))).tasksComplete,expected);
+
   assert.equal(open, false, "the panel is closed again");
 });
 

@@ -5,7 +5,9 @@ impl Sessions {
         match config.provider.parse_id(id)? {
             SessionId::Remote(remote) => {
                 let activity = self.activity(config, remote, None).await?;
-                Ok(session(config, id, remote, activity, Some(remote)))
+                let mut row = session(config, id, remote, activity, Some(remote));
+                super::tasks::decorate(config, remote, &mut row);
+                Ok(row)
             }
             SessionId::Draft(key) => {
                 self.anchor.verify_scope(config).await?;

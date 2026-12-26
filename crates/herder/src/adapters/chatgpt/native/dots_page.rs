@@ -121,10 +121,13 @@ async function chatGptDots(request, {get, fail, sameAccount, visible}) {
       return panel ? found() : null;
     };
     const list = '/backend-api/tbo/' + request.tbo + '/activity/topics', tasks = new Map(), transcripts = new Map();
-    let pending = 0, listed = false, watching = true, refused = null;
-    const take = (path, body) => {
+    let pending = 0, listed = false, listReads = 0, tasksComplete = false, watching = true, refused = null;
+    const take = (path, body, unfiltered) => {
       if (path === list) {
         listed = true;
+        tasksComplete = listReads === 1 && unfiltered && body?.next_cursor === null
+          && Array.isArray(body.data) && body.data.every(row => typeof row?.id === 'string')
+          && new Set(body.data.map(row => row.id)).size === body.data.length;
         for (const row of Array.isArray(body?.data) ? body.data : []) if (typeof row?.id === 'string') tasks.set(row.id, {
           id: row.id, title: row.title, description: typeof row.description === 'string' ? row.description.slice(0, 2000) : null,
           status: row.status, last_activity_at: row.last_activity_at,
@@ -137,11 +140,12 @@ async function chatGptDots(request, {get, fail, sameAccount, visible}) {
     const observed = function fetch(input) {
       const answer = native.apply(this, arguments);
       try {
-        const {pathname} = new URL(typeof input === 'string' ? input : input?.url ?? String(input), location.href);
+        const url = new URL(typeof input === 'string' ? input : input?.url ?? String(input), location.href), {pathname} = url;
         if (watching && (pathname === list || /^\/backend-api\/messaging\/rooms\/[^/]+\/activity\/topics\/[^/]+\/messages$/.test(pathname))) {
           pending++;
+          if (pathname === list) listReads++;
           answer.then(async response => {
-            if (response.ok) return take(pathname, await response.clone().json());
+            if (response.ok) return take(pathname, await response.clone().json(), Array.from(url.searchParams.keys()).every(key => key === 'limit' || key === 'include_attachments'));
             if (refused?.status !== 429) refused = {status: response.status, retryAfter: response.headers.get('Retry-After')?.slice(0, 128)};
           }).catch(() => {}).finally(() => pending--);
         }
@@ -190,7 +194,7 @@ async function chatGptDots(request, {get, fail, sameAccount, visible}) {
     if (refused && !task && (request.topic || !listed || refused.status === 429)) {
       try { fail('provider'); } catch (error) { throw Object.assign(error, refused); }
     }
-    return {tasks: listed ? Array.from(tasks.values()) : null, task};
+    return {tasks: listed ? Array.from(tasks.values()) : null, tasksComplete: tasksComplete && listReads === 1 && !pending && !refused, task};
   }
   if (request.op === 'dotRows') return {rows: rows()};
   if (request.op === 'dotComposer') {

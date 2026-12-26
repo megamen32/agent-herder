@@ -53,6 +53,42 @@ fn now_ms() -> u64 {
     chrono::Utc::now().timestamp_millis().max(0) as u64
 }
 
+// The existing task look supplies display evidence independently of native
+// activity, which is still used for send/stop/recovery decisions.
+type DisplayKey = (std::path::PathBuf, String, String, String, String, String);
+static DISPLAY: std::sync::LazyLock<Mutex<HashMap<DisplayKey, (u64, BrowserActivity)>>> = std::sync::LazyLock::new(Default::default);
+
+fn display_key(config: &Config, dot: &str) -> DisplayKey {
+    (config.home.clone(), config.scope.clone(), config.identity.node_id.clone(), config.identity.instance_id.clone(),
+        config.identity.browser_context_id.clone(), dot.to_owned())
+}
+
+fn observe_display(config: &Config, dot: &str, at: u64, activity: BrowserActivity) {
+    let now = now_ms();
+    let mut cache = DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
+    cache.retain(|_, (at, _)| now.checked_sub(*at).is_some_and(|age| age < LOOK_AGAIN_MS));
+    let key = display_key(config, dot);
+    if activity == BrowserActivity::Unknown {
+        cache.remove(&key);
+    } else if now.checked_sub(at).is_some_and(|age| age < LOOK_AGAIN_MS)
+        && cache.get(&key).is_none_or(|(old, _)| *old <= at) {
+        cache.insert(key, (at, activity));
+    }
+}
+
+pub(super) fn decorate(config: &Config, dot: &str, row: &mut Value) {
+    if config.provider != Provider::ChatGpt || !dots::is_session(dot) { return; }
+    let key = display_key(config, dot);
+    let cache = DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
+    let observation = cache.get(&key).filter(|(at, _)| now_ms().checked_sub(*at).is_some_and(|age| age < LOOK_AGAIN_MS));
+    row["meta"]["dotDisplayActivity"] = json!(match observation.map_or(BrowserActivity::Unknown, |(_, activity)| *activity) {
+        BrowserActivity::Busy => "running", BrowserActivity::Idle => "idle", BrowserActivity::Unknown => "unknown",
+    });
+    if let Some((at, _)) = observation {
+        row["meta"]["dotDisplayObservedAtMs"] = json!(at);
+    }
+}
+
 /// Look at the tasks of the Dots that are due, behind the answer of a listing: in the tab that shows the Dot, or in the one
 /// tab that reads use. One look per account in `LOOK_AGAIN_MS`, however many tasks there are.
 pub(super) fn look_behind(config: &Config, chats: &Chats) {
@@ -70,6 +106,7 @@ pub(super) fn look_behind(config: &Config, chats: &Chats) {
     tokio::spawn(async move {
         for dot in dots {
             let found = look(&config, &dot).await;
+            if found.is_err() { observe_display(&config, &dot, now_ms(), BrowserActivity::Unknown); }
             crate::adapters::chatgpt::diag_emit(&format!("chatgpt dot tasks looked at: {}", found.map_or_else(|why| format!("no ({why})"), |count| count.to_string())));
             schedule(&dot, next_look(found, now_ms()));
         }
@@ -91,16 +128,22 @@ async fn look(config: &Config, dot: &str) -> Result<usize, &'static str> {
         }
     };
     match answer {
-        Ok(answer) => Ok(seen_chats::take_in_tasks(config, dot, &answer)),
+        Ok((answer, at)) => {
+            observe_display(config, dot, at, dot_tasks::display_activity(&answer));
+            Ok(seen_chats::take_in_tasks(config, dot, &answer))
+        },
         // Another read had the turn.
         Err(RpcError::Paused(..)) => Err(BUSY),
         Err(_) => Err("page_failed"),
     }
 }
 
-async fn tasks_on(page: &mut Page, dot: &str) -> Result<Value, RpcError> {
+async fn tasks_on(page: &mut Page, dot: &str) -> Result<(Value, u64), RpcError> {
     match page {
-        Page::ChatGpt(reader) => reader.dot_task_list(dot).await?.ok_or(RpcError::Unavailable),
+        Page::ChatGpt(reader) => {
+            let answer = reader.dot_task_list(dot).await?.ok_or(RpcError::Unavailable)?;
+            Ok((answer, now_ms()))
+        },
         _ => Err(RpcError::Unsupported),
     }
 }
@@ -133,6 +176,42 @@ impl Sessions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_observation_is_scoped_timestamped_and_failed_look_clears_it() {
+        let config = Config {
+            provider: Provider::ChatGpt,
+            identity: crate::adapters::cdp::CdpTargetIdentity {node_id:"n".into(),instance_id:"i".into(),
+                browser_context_id:"c".into(),target_id:"t".into()},
+            endpoint:String::new(),scope:"dot-display-fixture".into(),origin_port:None,extension:None,
+            browser_id:None,bezbrowser_namespace:None,bezbrowser_legacy_namespace:None,bezbrowser:None,
+            home:"/dot-display-fixture".into(),cwd:"/dot-display-fixture".into(),
+        };
+        let dot=format!("dot_{}_{}", "a".repeat(64), "b".repeat(32));
+        let displayed=|config:&Config| {
+            let mut row=json!({"status":"idle","meta":{}});
+            decorate(config,&dot,&mut row);
+            assert_eq!(row["status"],"idle");
+            row["meta"]["dotDisplayActivity"].clone()
+        };
+        let at=now_ms().saturating_sub(1_000);
+        observe_display(&config,&dot,at,BrowserActivity::Busy);
+        assert_eq!(displayed(&config),"running");
+        let mut row=json!({"status":"idle","meta":{}});
+        decorate(&config,&dot,&mut row);
+        assert_eq!(row["meta"]["dotDisplayObservedAtMs"],at);
+        let mut other=config.clone();other.scope="foreign".into();
+        assert_eq!(displayed(&other),"unknown");
+        observe_display(&config,&dot,now_ms(),BrowserActivity::Idle);
+        assert_eq!(displayed(&config),"idle");
+        // A delayed historical observation cannot displace a more recent one.
+        observe_display(&config,&dot,at,BrowserActivity::Busy);
+        assert_eq!(displayed(&config),"idle");
+        observe_display(&config,&dot,now_ms(),BrowserActivity::Unknown);
+        assert_eq!(displayed(&config),"unknown");
+        observe_display(&config,&dot,now_ms().saturating_sub(LOOK_AGAIN_MS),BrowserActivity::Busy);
+        assert_eq!(displayed(&config),"unknown");
+    }
 
     #[test]
     fn table_which_dots_are_looked_at() {

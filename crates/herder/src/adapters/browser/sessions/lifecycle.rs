@@ -177,6 +177,7 @@ impl Sessions {
         if row["status"] == "unknown" && config.bezbrowser.is_some() {
             row["meta"]["noOpenTab"] = json!(true);
         }
+        super::tasks::decorate(config, id, &mut row);
         super::super::seen_chats::describe(config, row, seen)
     }
 
