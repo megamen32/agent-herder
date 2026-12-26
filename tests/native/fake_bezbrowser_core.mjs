@@ -136,6 +136,27 @@ export function toolError(code, message = code) {
   };
 }
 
+/** The real bridge returns full script metadata for get, but no code for list.
+ * Array-valued MCP structured content is wrapped under value. No real account data. */
+export function savedScriptRead(rows, name, args) {
+  if (name === "browser_script_get") {
+    const row = rows.find(script => script.name === args.name);
+    return row ? toolResult(row) : toolError("SCRIPT_NOT_FOUND", `No saved page script named ${args.name}.`);
+  }
+  const value = [...rows].sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0)
+    .map(({ code, ...row }) => ({ ...row, bytes: Buffer.byteLength(code), deliveredTo: [] }));
+  return { ...toolResult(value), structuredContent: { value } };
+}
+
+export function savedScript(args, browserId, { id, revision, now }) {
+  const requested = args.scope;
+  const scope = { browserId, tabId: requested.tabId, ...(requested.tabId === undefined ? { leaseId: requested.leaseId } : {}) };
+  return { id, name: args.name, code: args.code, matches: args.matches,
+    excludeMatches: args.excludeMatches ?? [], runAt: args.runAt ?? "document_idle", allFrames: args.allFrames ?? false,
+    profiles: args.profiles ?? ["*"], enabled: args.enabled ?? true, world: args.world ?? "USER_SCRIPT",
+    ...(args.webhook ? { webhook: args.webhook } : {}), scope, revision, updatedAt: now };
+}
+
 /** The tool name and argument object of a `tools/call` request. */
 export function parseCall(params) {
   const args = params?.arguments ?? {};
@@ -158,6 +179,8 @@ export function classifyTool(name) {
     browser_key: "key",
     browser_files_upload: "upload",
     browser_script_save: "script",
+    browser_script_get: "script",
+    browser_script_list: "script",
     browser_script_events: "script",
   };
   return kinds[name] ?? null;

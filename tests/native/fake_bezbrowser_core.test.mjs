@@ -5,7 +5,7 @@ import {
   admitCreate, auditRecord, claimTab, clearScript, commandGate, focusScript, initialState,
   keyEventParams, liveLease, openTabCount, parseCall, releaseTab, syncTargets, tabIdFor,
   tabListing, targetIdFor, toolError, toolResult, classifyTool, TAB_LIMIT, themeScript,
-  conversationIdFromUrl, historyRefetchScript, parseHoldTabs, busyRefusal,
+  conversationIdFromUrl, historyRefetchScript, parseHoldTabs, busyRefusal, savedScriptRead, savedScript,
 } from "./fake_bezbrowser_core.mjs";
 
 const TTL = 1000;
@@ -183,6 +183,7 @@ describe("tool envelopes and call parsing", () => {
     ["browser_tabs", "tabs"], ["browser_tab_claim", "claim"], ["browser_tab_release", "release"],
     ["browser_cdp", "cdp"], ["browser_evaluate", "evaluate"], ["browser_type", "type"],
     ["browser_key", "key"], ["browser_files_upload", "upload"], ["browser_script_save", "script"],
+    ["browser_script_get", "script"], ["browser_script_list", "script"],
     ["browser_tab_label_set", null], ["browser_unknown", null],
   ];
   for (const [name, kind] of kinds) {
@@ -366,5 +367,27 @@ describe("recovery observation audit", () => {
     assert.deepEqual(recoveryObservation(args("recovery"),wrap({value:null})),{op:"recovery",status:"none"});
     assert.deepEqual(recoveryObservation(args("activity"),wrap({error:"cache_miss",text:"not logged"})),{op:"activity",error:"cache_miss"});
     assert.equal(recoveryObservation(args("read"),wrap({value:{text:"not logged"}})),undefined);
+  });
+});
+
+// page-scripts.mjs PageScriptStore.get/list and mcp-wire.mjs toolResult (bezbrowser).
+describe("saved script read projection", () => {
+  const a = { id: "id-a", name: "a", code: "é", matches: ["https://example.test/*"], excludeMatches: [], runAt: "document_start", allFrames: false, profiles: ["*"], enabled: true, world: "MAIN", scope: { browserId: "fixture", tabId: 3 }, revision: 2, updatedAt: 5 };
+  const z = { ...a, id: "id-z", name: "z", code: "x", revision: 1 };
+  const rows = [z, a];
+  const read = (name, args) => savedScriptRead(rows, name, args);
+  it("returns an exact saved script including code and scope", () => {
+    assert.deepEqual(read("browser_script_get", { name: "a" }), toolResult(a));
+  });
+  it("returns sorted metadata, UTF-8 bytes and no code, with the real structured envelope", () => {
+    const expected = [a, z].map(({ code, ...row }) => ({ ...row, bytes: Buffer.byteLength(code), deliveredTo: [] }));
+    assert.deepEqual(read("browser_script_list", {}), { ...toolResult(expected), structuredContent: { value: expected } });
+  });
+  it("stores tab scope even when the save carries a lease to authorize it", () => {
+    const args = { ...a, scope: { tabId: 3, leaseId: "fixture-lease" } };
+    assert.deepEqual(savedScript(args, "fixture", { id: a.id, revision: 2, now: 5 }), a);
+  });
+  it("refuses an unknown script with the real error code", () => {
+    assert.equal(read("browser_script_get", { name: "missing" }).structuredContent.error.code, "SCRIPT_NOT_FOUND");
   });
 });
