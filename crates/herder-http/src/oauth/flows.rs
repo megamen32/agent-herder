@@ -140,38 +140,24 @@ impl OAuthService {
         }
     }
     pub(crate) async fn check_owner(&self, headers: &HeaderMap) -> Result<(), Denied> {
-        let owner = headers
-            .get(header::COOKIE)
-            .and_then(|v| v.to_str().ok())
-            .filter(|v| !v.is_empty())
-            .ok_or(Denied::from("owner_sso_required"))?;
-        let endpoint =
-            std::env::var("AGENT_HERDER_SSO_CHECK_URL").unwrap_or_else(|_| OWNER_SSO_CHECK.into());
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(std::time::Duration::from_secs(3))
-            .build()
-            .map_err(|_| "owner_sso_unavailable")?;
-        let response = client
-            .get(endpoint)
-            .header(header::COOKIE, owner)
-            .send()
-            .await
-            .map_err(|_| "owner_sso_unavailable")?;
-        let identity = response
-            .headers()
-            .get("X-GPTAdmin-User")
-            .and_then(|v| v.to_str().ok());
-        if response.status() != StatusCode::NO_CONTENT {
-            return Err(Denied::new("owner_sso_required", "owner_sso_rejected"));
-        }
-        if identity != Some(self.owner_subject().await.as_str()) {
-            return Err(Denied::new(
+        self.check_panel(headers, None).await
+    }
+    /// `reader` is the sign-in that may look at the panel; the caller passes it only for a read.
+    pub(crate) async fn check_panel(
+        &self,
+        headers: &HeaderMap,
+        reader: Option<&str>,
+    ) -> Result<(), Denied> {
+        let identity = sso_identity(headers).await?;
+        let owner = self.owner_subject().await;
+        if identity.is_some_and(|name| name == owner || reader == Some(name.as_str())) {
+            Ok(())
+        } else {
+            Err(Denied::new(
                 "owner_sso_required",
                 "owner_sso_identity_mismatch",
-            ));
+            ))
         }
-        Ok(())
     }
     pub(super) async fn approve(
         &self,
@@ -405,4 +391,34 @@ impl OAuthService {
         self.save(lock, state).await?;
         Ok(access)
     }
+}
+
+/// Who the browser cookie belongs to, as the SSO tells it.
+async fn sso_identity(headers: &HeaderMap) -> Result<Option<String>, Denied> {
+    let cookie = headers
+        .get(header::COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| !v.is_empty())
+        .ok_or(Denied::from("owner_sso_required"))?;
+    let endpoint =
+        std::env::var("AGENT_HERDER_SSO_CHECK_URL").unwrap_or_else(|_| OWNER_SSO_CHECK.into());
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(3))
+        .build()
+        .map_err(|_| "owner_sso_unavailable")?;
+    let response = client
+        .get(endpoint)
+        .header(header::COOKIE, cookie)
+        .send()
+        .await
+        .map_err(|_| "owner_sso_unavailable")?;
+    if response.status() != StatusCode::NO_CONTENT {
+        return Err(Denied::new("owner_sso_required", "owner_sso_rejected"));
+    }
+    Ok(response
+        .headers()
+        .get("X-GPTAdmin-User")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned))
 }

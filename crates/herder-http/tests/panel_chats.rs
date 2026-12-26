@@ -117,13 +117,16 @@ async fn panel(production: bool) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let app=Router::new().route("/openapi.json",get(||async{Json(json!({"openapi":"3.1.0","paths":{"/api/session":{"get":{},"post":{}},"/api/event":{"get":{}}}}))}))
-            .route("/check",get(||async{(axum::http::StatusCode::NO_CONTENT,[("X-GPTAdmin-User","test-owner")])}))
+            .route("/check",get(|headers:axum::http::HeaderMap|async move{
+                let who=if headers["cookie"]=="reader=test" {"test-reader"} else if headers["cookie"]=="other=test" {"test-other"} else {"test-owner"};
+                (axum::http::StatusCode::NO_CONTENT,[("X-GPTAdmin-User",who)])}))
             .route("/api/event",get(||async{axum::response::Sse::new(futures_util::stream::pending::<Result<axum::response::sse::Event,std::convert::Infallible>>())}))
             .route("/api/session",get(||async{Json(json!([]))}))
             .route("/api/session/active",get(||async{Json(json!({}))}));
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let second = root.path().join("native.json");
-        cmd.env("AGENT_HERDER_SSO_CHECK_URL", format!("{url}/check"));
+        cmd.env("AGENT_HERDER_SSO_CHECK_URL", format!("{url}/check"))
+            .env("AGENT_HERDER_SSO_READER", "test-reader");
         let mut other = cfg.clone();
         // The script would exit immediately. Only the native route can answer discovery.
         other["owner"] = json!({"kind":"opencode","principal":"test-owner","node":"http-node","instance":"native","code_home":root.path(),"cwd":root.path(),"executable":fs::canonicalize("/usr/bin/true").unwrap(),"ahap_script":root.path().join("adapter.py"),"ahap_base_url":url});
@@ -184,6 +187,22 @@ async fn panel(production: bool) {
     assert_eq!(page["applied"]["search"], "target");
     assert_eq!(page["counts"]["total"], 0);
     if let Some((task, _)) = native {
+        // The sign-in for checking the page may look, and may not act.
+        let ask = |method: reqwest::Method, path: &str, cookie: &str| {
+            reqwest::Client::new()
+                .request(method, format!("http://{addr}{path}"))
+                .header("Cookie", cookie)
+                .send()
+        };
+        use reqwest::Method;
+        for (method, path, cookie, code) in [
+            (Method::GET, "/api/fleet/chats?limit=1", "reader=test", 200),
+            (Method::POST, "/api/sessions/rescan", "reader=test", 401),
+            (Method::GET, "/api/fleet/chats?limit=1", "other=test", 401),
+        ] {
+            let answer = ask(method, path, cookie).await.unwrap();
+            assert_eq!(answer.status(), code, "{path} {cookie}");
+        }
         let report: Value = reqwest::get(format!("http://{addr}/api/preflight"))
             .await
             .unwrap()
