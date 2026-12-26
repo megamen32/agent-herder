@@ -25,7 +25,7 @@ pub(super) fn overtakes(method: &str) -> bool {
     matches!(method, "listSessions" | "getSession" | "getSessionMessages" | "watchdogObserve")
 }
 
-use super::writer::Writer;
+use super::writer::{Order, Writer};
 
 pub(super) struct Side {
     // Cleared by `close`: the runner then sees EOF once the connection's own writer is gone too.
@@ -79,6 +79,15 @@ impl Side {
         }
     }
 
+    /// Closes the runner's stdin after what was already queued, whoever else still holds a writer: also while a call is in
+    /// flight, which the runner finishes first.
+    pub(super) fn hang_up(&self) {
+        if let Ok(writer) = self.writer() {
+            let _ = writer.send(Order::HangUp);
+        }
+        self.close();
+    }
+
     fn writer(&self) -> Result<Writer, AhapError> {
         self.writer
             .lock()
@@ -119,7 +128,7 @@ impl Side {
     fn exchange(&self, data: Vec<u8>, answered: &mpsc::Receiver<Value>, deadline: Instant, method: &str, who: &str) -> Result<Value, AhapError> {
         let unavailable = || AhapError::Read(ReadFailure::Unavailable);
         let (ack, acked) = mpsc::sync_channel(1);
-        self.writer()?.send((data, ack)).map_err(|_| unavailable())?;
+        self.writer()?.send(Order::Write(data, ack)).map_err(|_| unavailable())?;
         match acked.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(Ok(())) => (),
             Err(mpsc::RecvTimeoutError::Timeout) => return Err(AhapError::Read(ReadFailure::RpcTimeout)),

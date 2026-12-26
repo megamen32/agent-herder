@@ -427,3 +427,39 @@ async fn the_only_adapter_comes_up_later_and_serves_every_route() {
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
 }
+
+/// Live 26.12.2026: at every restart of herder all runners were killed two seconds after the stop began, because herder
+/// left without a word to them. A runner is told that its input has ended, finishes the send in hand and cleans up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_runners_finish_their_work_before_herder_leaves() {
+    let dir = tempfile::Builder::new().prefix("farewell-").tempdir_in(std::env::var_os("HOME").unwrap()).unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let (db, gate) = seed(&root);
+    let cleaning = format!(
+        "{}\ntime.sleep(1)\n(home / f\"cleaned-{{instance}}\").write_text(\"yes\")\n",
+        include_str!("fixtures/refresh_adapter.py")
+    );
+    let runner = runner(&root, "v1", Some(&cleaning));
+    let a = profile(&root, &db, &gate, "a", "a", "node-a", &runner);
+    let b = profile(&root, &db, &gate, "b", "b", "node-b", &runner);
+    let list = write_list(&root, &[&a, &b]);
+    let sso_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sso = format!("http://{}/check", sso_listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let check = || async { (StatusCode::NO_CONTENT, [("X-GPTAdmin-User", "owner")]) };
+        axum::serve(sso_listener, Router::new().fallback(check)).await.unwrap();
+    });
+    let mut herder = spawn(&root, &[&a, &b], &list, &sso);
+    for instance in ["a", "b"] {
+        wait_for(&root, "the runner", || pid_of(&root, instance));
+    }
+    // The signal of the live unit (KillSignal=SIGINT, only to herder itself).
+    assert!(Command::new("kill").args(["-INT", &herder.child.id().to_string()]).status().unwrap().success());
+    let started = Instant::now();
+    wait_for(&root, "herder's exit", || herder.child.try_wait().unwrap());
+    let log = fs::read_to_string(root.join("herder.log")).unwrap();
+    for instance in ["a", "b"] {
+        assert!(root.join(format!("cleaned-{instance}")).exists(), "{instance} was cut off:\n{log}");
+    }
+    assert!(started.elapsed() < Duration::from_secs(20), "the stop stays within the unit's limit");
+}

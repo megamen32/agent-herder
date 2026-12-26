@@ -4,6 +4,7 @@
 mod call;
 mod call_budget;
 mod env;
+mod farewell;
 mod live;
 mod read_failure;
 mod replace;
@@ -15,6 +16,7 @@ mod recovery;
 mod shutdown;
 mod side;
 mod writer;
+pub use farewell::{dismiss_all, patience};
 pub use read_failure::ReadFailure;
 pub use replace::{ReplaceError, RunnerLaunch};
 use live::Live;
@@ -135,6 +137,10 @@ impl State {
     /// UNKNOWN even after the runner exits.
     fn poison(&mut self) {
         self.usable = false;
+        // A runner that was sent away is finishing its work; what is left of it ends with the unit.
+        if farewell::leaving() {
+            return;
+        }
         #[cfg(unix)]
         {
             if let Some(group) = self.process_group.take() {
@@ -213,7 +219,7 @@ fn rpc(
         return Err(AhapError::BeforeSend);
     }
     let deadline = Instant::now() + timeout;
-    if !s.usable {
+    if !s.usable || farewell::leaving() {
         return Err(AhapError::Unavailable);
     }
     // Pipe acknowledgement/EOF detects an exited runner. Do not reap it before
@@ -231,7 +237,7 @@ fn rpc(
         return Err(AhapError::BeforeSend);
     }
     let (ack, ack_rx) = mpsc::sync_channel(1);
-    if s.writer.send((data, ack)).is_err() {
+    if s.writer.send(writer::Order::Write(data, ack)).is_err() {
         s.close_before_send();
         return Err(AhapError::BeforeSend);
     }
@@ -367,6 +373,9 @@ impl AhapClient {
         {
             return Err(AhapError::InvalidConfig);
         }
+        if farewell::leaving() {
+            return Err(AhapError::Unavailable);
+        }
         let deadline = Instant::now()
             + startup_timeout
                 .unwrap_or(config.timeout)
@@ -406,6 +415,7 @@ impl AhapClient {
         let pump_side = side.clone();
         let eof = Arc::new(AtomicBool::new(false));
         let pump_eof = eof.clone();
+        farewell::remember(&config.instance_id, &side, &eof);
         thread::spawn(move || frames(out, tx, pump_side, pump_eof));
         thread::spawn(move || writer::writes(input, write_rx));
         let mut state = State {

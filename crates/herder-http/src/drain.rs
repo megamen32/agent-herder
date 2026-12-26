@@ -21,6 +21,11 @@ use std::{
 };
 use tokio::{net::TcpListener, runtime::Handle, sync::oneshot};
 
+/// What is left for the runners when HTTP is done: they are gone two seconds before the hard limit.
+fn for_runners(elapsed: Duration) -> Duration {
+    Duration::from_secs(23).saturating_sub(elapsed)
+}
+
 fn remaining(elapsed: Duration) -> (Duration, Duration) {
     // Keep five seconds for runtime teardown, then five more before systemd's SIGKILL.
     (
@@ -125,6 +130,7 @@ impl Drain {
         listener: TcpListener,
         app: Router,
         signal: impl Future<Output = ()>,
+        dismiss: impl FnOnce(Duration) + Send + 'static,
     ) -> io::Result<()> {
         let counts = Arc::new(Counts::default());
         let requests = counts.clone();
@@ -193,7 +199,7 @@ impl Drain {
                 }
             })?;
         counts.report("draining", Handle::current().metrics().num_alive_tasks());
-        match tokio::time::timeout(remaining(started.elapsed()).0, server).await {
+        let served = match tokio::time::timeout(remaining(started.elapsed()).0, &mut server).await {
             Ok(result) => result,
             Err(_) => {
                 counts.report(
@@ -202,7 +208,12 @@ impl Drain {
                 );
                 Ok(())
             }
-        }
+        };
+        // While `server` still holds the owners: dropping an owner kills its runner.
+        self.phase("runners");
+        let left = for_runners(started.elapsed());
+        let _ = tokio::task::spawn_blocking(move || dismiss(left)).await;
+        served
     }
 }
 
@@ -238,6 +249,13 @@ mod tests {
                 watch(Duration::from_secs(elapsed), "http", warned, event),
                 expected
             );
+        }
+    }
+
+    #[test]
+    fn the_runners_get_what_http_left_before_the_hard_limit() {
+        for (elapsed, left) in [(0, 23), (2, 21), (20, 3), (23, 0), (30, 0)] {
+            assert_eq!(for_runners(Duration::from_secs(elapsed)), Duration::from_secs(left));
         }
     }
 

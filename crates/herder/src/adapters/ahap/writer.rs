@@ -11,8 +11,12 @@ pub(super) enum Failure {
     NotWritten,
     MaybeWritten,
 }
-pub(super) type PendingWrite = (Vec<u8>, mpsc::SyncSender<Result<(), Failure>>);
-pub(super) type Writer = mpsc::Sender<PendingWrite>;
+pub(super) enum Order {
+    Write(Vec<u8>, mpsc::SyncSender<Result<(), Failure>>),
+    /// Close the pipe: the runner sees the end of its input.
+    HangUp,
+}
+pub(super) type Writer = mpsc::Sender<Order>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FirstDecision {
@@ -57,8 +61,8 @@ fn write_frame(out: &mut impl Write, data: &[u8]) -> Result<(), Failure> {
     classify_after_progress(observed)
 }
 
-pub(super) fn writes(mut input: ChildStdin, rx: mpsc::Receiver<PendingWrite>) {
-    while let Ok((data, result)) = rx.recv() {
+pub(super) fn writes(mut input: ChildStdin, rx: mpsc::Receiver<Order>) {
+    while let Ok(Order::Write(data, result)) = rx.recv() {
         let written = write_frame(&mut input, &data);
         let failed = written.is_err();
         let _ = result.send(written);
