@@ -103,12 +103,10 @@ impl WorkflowApplication {
                 )
             })
             .await;
-            let (step, elapsed) = match joined {
-                Ok(done) => done,
-                // Only the stop of the runtime cancels a step. The run stays `running` in the
-                // store, and the next start of herder continues it from its saved journal.
-                Err(error) if error.is_cancelled() => return,
-                Err(error) => (StepResult::Failed(format!("workflow step failed: {error}")), 0),
+            let Some((step, elapsed)) =
+                dispatch_decide::ended_step(joined.map_err(|error| (error.is_cancelled(), error.to_string())))
+            else {
+                return;
             };
             let _ = self.jobs.update(&id, |job| {
                 let metadata = job.metadata.get_or_insert_with(|| json!({}));
