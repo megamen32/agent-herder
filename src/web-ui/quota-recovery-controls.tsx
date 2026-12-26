@@ -398,15 +398,15 @@ export function QuotaRecoveryControls({ session }: { session?: QuotaRecoverySess
 
 // This line represents the scanner's current wait policy, not a guaranteed
 // future run or an account reset estimate. Never infer it from HTTP 429.
-export function quotaStopText(value: unknown, latestMessageId: string | undefined, now: number, pending: boolean): string | undefined {
-  if (pending || !latestMessageId || !record(value) || value.state !== "waiting_for_quota"
+export function quotaStopText(value: unknown, latestMessageId: string | undefined, now: number, pending: boolean, held: unknown): string | undefined {
+  if (held !== false || pending || !latestMessageId || !record(value) || value.state !== "waiting_for_quota"
     || value.messageId !== latestMessageId || typeof value.observedAtMs !== "number"
     || !Number.isSafeInteger(value.observedAtMs) || value.observedAtMs <= 0
     || now < value.observedAtMs || now - value.observedAtMs >= 120_000) return undefined;
   return "Лимит исчерпан. Автопродолжение ждёт обновления лимита.";
 }
 
-export function QuotaStopLine({proof, latestMessageId, pending}: {proof: unknown; latestMessageId?: string; pending: boolean}) {
+export function QuotaStopLine({proof, latestMessageId, pending, held}: {proof: unknown; latestMessageId?: string; pending: boolean; held: unknown}) {
   const [, refresh] = React.useState(0);
   React.useEffect(() => {
     if (!record(proof) || typeof proof.observedAtMs !== "number" || !Number.isSafeInteger(proof.observedAtMs)) return;
@@ -415,6 +415,6 @@ export function QuotaStopLine({proof, latestMessageId, pending}: {proof: unknown
     const timer = setTimeout(() => refresh(n => n + 1), delay);
     return () => clearTimeout(timer);
   }, [proof]);
-  const text = quotaStopText(proof, latestMessageId, Date.now(), pending);
+  const text = quotaStopText(proof, latestMessageId, Date.now(), pending, held);
   return text ? <p className="settings-help" role="status">{text}</p> : null;
 }

@@ -2470,8 +2470,8 @@ function App() {
       {(goalAllowed || goalCommandUnavailable) && <AutopilotGoalPanel commandUnavailable={goalCommandUnavailable} />}
 
       <UnaddressedQueue entries={outbox} onReviewed={dismissOutboxEntry} onCheck={checkOutboxEntry}/>
-      {currentLocalTranscript && detailsVerified && !cachedDetails && activeSession?.status === "idle" && <QuotaStopLine
-        proof={currentLocalTranscript.quotaStop}
+      {currentLocalTranscript && detailsVerified && !cachedDetails && details?.session && keyOf(details.session) === activeKey && details.session.hostId === currentLocalTranscript.scope.hostId && activeSession?.status === "idle" && <QuotaStopLine
+        proof={currentLocalTranscript.quotaStop} held={details.session.meta?.humanStopHeld}
         latestMessageId={currentLocalTranscript.events.at(-1)?.eventId === details?.messages.at(-1)?.id ? currentLocalTranscript.events.at(-1)?.eventId : undefined}
         pending={sending || activeOutbox.length > 0 || scopedOutbox.some(entry => entry.sessionKey === activeKey && entry.createdAt >= (currentLocalTranscript.quotaStop?.observedAtMs ?? 0))}/>}
       <div className="activity-slot">{!showCreateSession && sessionActivity && <div className={`activity-line activity-${sessionActivity.kind}`} role="status" aria-live="polite"><span className="pulse-dot" aria-hidden="true" />{activeSession?.status === "running" && !sending ? <span><ActivityElapsed sinceMs={runningSince} />{sessionActivity.label ? <em className="activity-detail"> · {sessionActivity.label}</em> : null}</span> : <span>{sessionActivity.label}</span>}</div>}</div>
