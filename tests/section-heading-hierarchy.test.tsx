@@ -29,3 +29,23 @@ describe("heading hierarchy for BezHarness admin sections", () => {
     expect(source("workflow-screen.tsx")).not.toContain("<h2>Workflows</h2>");
   });
 });
+
+describe("background jobs and statistics hook decisions", () => {
+  it("counts active and failed background operations exactly as the existing view", async () => {
+    const {backgroundJobSummary}=await import("../src/web-ui/scheduled-tasks.js");
+    const states=["queued","running","waiting","cancelling","completed","failed","cancelled","interrupted"] as const;
+    expect(backgroundJobSummary(states.map(state=>({state})))).toEqual({active:4,failed:2});
+    expect(backgroundJobSummary([])).toEqual({active:0,failed:0});
+  });
+  it("keeps the existing bounded retry policy for a non-forced statistics read", async () => {
+    const {statisticsRetryDelay}=await import("../src/web-ui/quota-panel.js");
+    for(const error of [new TypeError("fixture network"),new DOMException("fixture timeout","TimeoutError"),new DOMException("fixture network","NetworkError")]){
+      expect(statisticsRetryDelay(error,false,false,0)).toBe(1000);
+      expect(statisticsRetryDelay(error,false,false,1)).toBe(2000);
+      expect(statisticsRetryDelay(error,false,false,2)).toBeUndefined();
+      expect(statisticsRetryDelay(error,true,false,0)).toBeUndefined();
+      expect(statisticsRetryDelay(error,false,true,0)).toBeUndefined();
+    }
+    expect(statisticsRetryDelay(new Error("503 fixture"),false,false,0)).toBeUndefined();
+  });
+});
