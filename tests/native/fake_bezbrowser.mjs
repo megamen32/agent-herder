@@ -16,7 +16,7 @@ import {
   conversationIdFromUrl, historyRefetchScript,
   admitCreate, auditRecord, busyRefusal, claimTab, classifyTool, clearScript, commandGate, focusScript,
   initialState, keyEventParams, openTabCount, parseCall, parseHoldTabs, releaseTab, syncTargets,
-  tabIdFor, tabListing, targetIdFor, themeScript, toolError, toolResult, uploadScript, loseClickAck,
+  tabIdFor, tabListing, targetIdFor, themeScript, toolError, toolResult, uploadScript, loseClickAck, recoveryObservation,
 } from "./fake_bezbrowser_core.mjs";
 
 const DEFAULT_TTL_MS = 5 * 60 * 1000;
@@ -311,7 +311,7 @@ async function main() {
         ok: !result.isError, code: result.isError ? result.structuredContent.error.code : null,
         value: JSON.stringify(result.structuredContent?.result?.value ?? result.structuredContent?.error ?? null).slice(0, 120),
       });
-      appendFileSync(options.audit, JSON.stringify({ ...record, open: openTabCount(state) }) + "\n", { mode: 0o600 });
+      appendFileSync(options.audit, JSON.stringify({ ...record, observation: recoveryObservation(parsed.args,result), open: openTabCount(state) }) + "\n", { mode: 0o600 });
       return reply({ jsonrpc: "2.0", id: message.id, result });
     }
     if (message.method === "ping") return reply({ jsonrpc: "2.0", id: message.id, result: {} });

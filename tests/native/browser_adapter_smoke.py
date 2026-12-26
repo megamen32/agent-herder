@@ -898,6 +898,9 @@ def run_case(args, bins, harness, surface, content, case):
             record.update(status="PASS", phase="complete", fixture=snapshot)
         except Exception as error:
             record.update(status="FAIL", error=str(error))
+            # Only this disposable owner's logs; never inspect another profile.
+            record["native_diag"] = [line for found in home.rglob("native-diag.log")
+                                     for line in found.read_text(errors="replace").splitlines()[-80:]][-80:]
             if fixture.process.poll() is None:
                 try:
                     record["fixture"] = fixture.call("snapshot")

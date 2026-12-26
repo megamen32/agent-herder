@@ -353,3 +353,16 @@ describe("one lost click acknowledgement", () => {
     ]) assert.equal(loseClickAck(armed,args,result),want);
   });
 });
+
+describe("recovery observation audit", () => {
+  it("records only the typed activity or failure, without native message text", async () => {
+    const { recoveryObservation }=await import("./fake_bezbrowser_core.mjs");
+    const args=op=>({method:"Runtime.evaluate",params:{expression:`/* herder.chatgpt.${op} */\nfixture`}});
+    const wrap=value=>({structuredContent:{result:{value}}});
+    assert.deepEqual(recoveryObservation(args("activity"),wrap({value:{id:"fixture-a",activity:"unknown",text:"not logged"}})),{op:"activity",activity:"unknown"});
+    assert.deepEqual(recoveryObservation(args("recovery"),wrap({value:{status:"failed",turnId:"t",inputItemId:"u",text:"not logged"}})),{op:"recovery",status:"failed"});
+    assert.deepEqual(recoveryObservation(args("recovery"),wrap({value:null})),{op:"recovery",status:"none"});
+    assert.deepEqual(recoveryObservation(args("activity"),wrap({error:"cache_miss",text:"not logged"})),{op:"activity",error:"cache_miss"});
+    assert.equal(recoveryObservation(args("read"),wrap({value:{text:"not logged"}})),undefined);
+  });
+});

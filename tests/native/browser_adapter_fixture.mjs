@@ -131,7 +131,14 @@ function zaiMessages(id, rows) {
 
 // Runs in Chrome. Only actual File objects from the picker's change event
 // reach the upload endpoint, and only form submission links them to a message.
-function installPage(harness, initialRows, activeInput, supersede) {
+function installPage(harness, initialRows, activeInput, supersede, pageData) {
+  if (pageData) {
+    window.__reactRouterDataRouter={state:{loaderData:{root:{sidebarHistory:pageData.sidebar}}}};
+    if (pageData.conversation) {
+      const data=pageData.conversation, at=Date.now();
+      document.querySelector("main")["__reactFiber$fixture"]={return:null,memoizedProps:{client:{getQueryCache:()=>({getAll:()=>[{queryKey:["chatgpt-conversation",data.conversation_id],isActive:()=>true,state:{status:"success",isInvalidated:false,fetchStatus:"idle",data,dataUpdatedAt:at}}]})}}};
+    }
+  }
   const form = document.querySelector("form");
   const composer = form.querySelector("[contenteditable],textarea");
   const picker = document.querySelector("input[type=file]");
@@ -261,7 +268,9 @@ function renderPage(id) {
   const stop = harness === "chatgpt"
     ? '<button type="button" data-testid="stop-button" aria-label="Stop generating" hidden>Stop</button>'
     : '<button type="button" hidden><span class="block size-3 rounded-xs bg-text-inverted">■</span></button>';
-  const state = JSON.stringify([harness, chats.get(id) ?? [], active.get(id) ?? null, supersedeOnInput === id])
+  const pageData=useBezbrowser?{sidebar:{accountId:account,chats:{offset:0,total:chats.size,items:inventory()}},
+    conversation:chats.has(id)?chatgptConversation(id,chats.get(id)):null}:null;
+  const state = JSON.stringify([harness, chats.get(id) ?? [], active.get(id) ?? null, supersedeOnInput === id, pageData])
     .replaceAll("<", "\\u003c");
   const picker = harness === "chatgpt" ? '<input id="upload-files" type="file" multiple hidden>'
     : '<input type="file" multiple hidden>';

@@ -277,3 +277,16 @@ export function loseClickAck(armed, args, result) {
     args.params?.expression?.startsWith("/* herder.chatgpt.click */") === true &&
     result.result?.value?.origin === "https://chatgpt.com" && result.result.value.value === true;
 }
+
+// Fixture-only proof of what the adapter saw before a recovery admission.
+export function recoveryObservation(args, result) {
+  if (args.method !== "Runtime.evaluate") return;
+  const op = /^\/\* herder\.chatgpt\.(activity|recovery) \*\//.exec(args.params?.expression ?? "")?.[1];
+  if (!op) return;
+  const answer=result.structuredContent?.result?.value;
+  if (typeof answer?.error === "string") return {op,error:answer.error.slice(0,60)};
+  if (op==="activity" && ["idle","busy","unknown"].includes(answer?.value?.activity))
+    return {op,activity:answer.value.activity};
+  if (op==="recovery") return {op,status:answer?.value===null?"none":answer?.value?.status==="failed"?"failed":"unknown"};
+  return {op,status:"unknown"};
+}
