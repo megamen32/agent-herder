@@ -15,7 +15,7 @@ use axum::{
     response::IntoResponse,
 };
 use herder::domain::attachment::InlineAttachment;
-use owner::{Capabilities, DeliveryLimits, Scope};
+use owner::{DeliveryLimits, Instance, Scope};
 use std::path::PathBuf;
 use store::SaveError;
 use upload::Kind;
@@ -29,47 +29,27 @@ pub(super) fn directory() -> Directory {
 const LOOKUP: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// `None` = the owner has not answered in time.
-async fn capabilities(panel: &Panel, scope: &Scope) -> Option<(Capabilities, bool)> {
+async fn instance(panel: &Panel, scope: &Scope) -> Option<Instance> {
     let answer = panel.call("discover_instances", json!({"node_ref":scope.host}));
     let answer = tokio::time::timeout(LOOKUP, answer).await.ok()?;
-    Some(answer.map_or_else(|_| (Capabilities::default(), false), |v| {
-        (Capabilities::declared(scope, &v), owner::session_declaration_supported(scope, &v))
-    }))
+    Some(answer.map_or_else(|_| Instance::default(), |v| Instance::declared(scope, &v)))
 }
 pub(super) async fn detail_view(panel: &Panel, harness: &str, id: &str, mapping: &Value, session: &Value) -> Value {
-    let Some(scope) = Scope::verified(&panel.host, harness, id, mapping) else {
+    let scope = Scope::verified(&panel.host, harness, id, mapping).filter(|scope| session["id"] == scope.session);
+    let Some(scope) = scope else {
         return json!({"available":false,"reason":"unverified_owner"});
     };
-    if session["id"] != scope.session {
-        return json!({"available":false,"reason":"unverified_owner"});
-    }
-    let known = capabilities(panel, &scope).await;
-    if let Some(declaration) = session.pointer("/meta/attachmentDelivery") {
-        // Only an answer can disprove the chat's own declaration, a slow machine cannot.
-        if known.is_none_or(|(_, supported)| supported) {
-            return DeliveryLimits::merge(Capabilities::default(), Some(declaration)).view(&scope);
-        }
-        return Capabilities::default().view(&scope);
-    }
-    if known.is_some_and(|(_, supported)| supported) { return Capabilities::default().view(&scope); }
-    owner::detail(&scope, known.map(|(caps, _)| caps))
+    owner::detail(&scope, instance(panel, &scope).await, session.pointer("/meta/attachmentDelivery"))
 }
 /// Explicit attachments only: recheck the exact current owner's read-only declaration.
-/// A known legacy instance needs no extra context read. An unanswered discovery
-/// cannot identify the declared protocol, so verify the context before using legacy fallback.
 async fn action_limits(panel: &Panel, scope: &Scope) -> DeliveryLimits {
-    let known = capabilities(panel, scope).await;
-    let legacy = owner::assumed(known.map(|(caps, _)| caps));
-    if known.is_some_and(|(_, supported)| !supported) {
-        return legacy.into();
+    let known = instance(panel, scope).await;
+    if let Some(limits) = owner::limits_without_context(known) {
+        return limits;
     }
-    let answer = tokio::time::timeout(LOOKUP, panel.call("session_context", json!({"session_ref":scope.session_ref}))).await;
-    let Ok(Ok(context)) = answer else { return Capabilities::default().into(); };
-    if !scope.matches_context(&context) { return Capabilities::default().into(); }
-    if let Some(declaration) = context.get("attachment_delivery") {
-        return DeliveryLimits::merge(legacy, Some(declaration));
-    }
-    if known.is_none() { legacy.into() } else { Capabilities::default().into() }
+    let request = panel.call("session_context", json!({"session_ref":scope.session_ref}));
+    let context = tokio::time::timeout(LOOKUP, request).await.ok().and_then(Result::ok);
+    owner::limits_from_context(scope, known, context.as_ref())
 }
 fn refused(code: &str, message: &str) -> Error {
     (
