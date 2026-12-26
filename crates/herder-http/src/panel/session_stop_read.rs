@@ -1,7 +1,7 @@
 //! Read-only human-stop evidence from the exact resolved owner.
 use super::*;
 
-fn resolved_binding<'a>(
+pub(super) fn resolved_binding<'a>(
     host: &str,
     harness: &str,
     id: &str,
@@ -22,7 +22,7 @@ fn resolved_binding<'a>(
 }
 
 /// The returned bool proves only the human-stop hold, not any other session state.
-fn verified_held(
+pub(super) fn verified_held(
     host: &str,
     harness: &str,
     id: &str,
