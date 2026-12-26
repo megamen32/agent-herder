@@ -21,6 +21,10 @@ mod version_tests {
     }
 }
 
+pub mod owner_profile_list;
+pub mod owner_profile_merge;
+#[cfg(unix)]
+pub mod protected_read;
 pub mod pr_patch;
 #[cfg(test)]
 pub(crate) mod test_ports;

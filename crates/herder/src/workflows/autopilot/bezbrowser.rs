@@ -99,7 +99,30 @@ pub fn instance_source(document: &str) -> Option<InstanceSource> {
 /// Edge: the owner profiles this process was started with, read from its own argv.
 pub fn sources_from_process() -> Vec<InstanceSource> {
     let args: Vec<String> = std::env::args().collect();
-    read_instance_sources(&owner_profile_paths(&args))
+    sources_from_args(&args)
+}
+
+/// Pure: the optional list path in the process arguments.
+fn owner_list_path(args: &[String]) -> Option<PathBuf> {
+    args.windows(2).find(|pair| pair[0] == "--owner-profile-list")
+        .map(|pair| PathBuf::from(&pair[1]))
+}
+
+/// Edge: reread the list and its profiles on each tick, keeping launch sources on failure.
+fn sources_from_args(args: &[String]) -> Vec<InstanceSource> {
+    let base = read_instance_sources(&owner_profile_paths(args));
+    #[cfg(unix)]
+    let listed = owner_list_path(args)
+        .and_then(|path| crate::protected_read::read_trusted_text(&path, crate::owner_profile_list::MAX_LIST_BYTES).ok())
+        .and_then(|text| crate::owner_profile_list::parse(&text).ok())
+        .map(|paths| read_instance_sources(&paths))
+        .unwrap_or_default();
+    #[cfg(not(unix))]
+    let listed = Vec::new();
+    let keyed = |sources: Vec<InstanceSource>| sources.into_iter()
+        .map(|source| (source.instance.clone(), source)).collect();
+    crate::owner_profile_merge::effective(keyed(base), keyed(listed))
+        .into_iter().map(|(_, source)| source).collect()
 }
 
 /// Edge: instance sources of the given owner profile files. A file that is missing, not a
@@ -265,11 +288,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn owner_list_path_table() {
+        for (args, expected) in [(vec![], None), (vec!["--owner-profile-list"], None),
+            (vec!["--trusted-owner-profile", "/a", "--owner-profile-list", "/list"], Some("/list"))] {
+            let args = args.into_iter().map(str::to_owned).collect::<Vec<_>>();
+            assert_eq!(owner_list_path(&args), expected.map(PathBuf::from));
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn owner_list_is_reread_with_launch_fallback_and_list_precedence() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in(std::env::var_os("HOME").unwrap()).unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let write_private = |path: &Path, text: &str| {
             std::fs::write(path, text).unwrap();
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -288,7 +321,7 @@ mod tests {
         let args = vec!["herder-http".into(), PROFILE_FLAG.into(),
             launch.to_str().unwrap().into(), "--owner-profile-list".into(),
             list.to_str().unwrap().into()];
-        let read = || read_instance_sources(&owner_profile_paths(&args));
+        let read = || sources_from_args(&args);
         let write_list = |paths: &[&Path]| {
             write_private(&list, &serde_json::json!({"version": 1, "profiles": paths}).to_string());
         };

@@ -3,10 +3,8 @@
 //! and the per-instance tasks at the edge are in run.rs.
 #[path = "owner_refresh/backoff.rs"]
 pub mod backoff;
-#[path = "owner_refresh/list.rs"]
-pub mod list;
-#[path = "owner_refresh/merge.rs"]
-pub mod merge;
+pub use herder::owner_profile_list as list;
+pub use herder::owner_profile_merge as merge;
 #[path = "owner_refresh/plan.rs"]
 pub mod plan;
 #[path = "owner_refresh/reload.rs"]

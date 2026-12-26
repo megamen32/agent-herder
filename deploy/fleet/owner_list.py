@@ -1,6 +1,6 @@
 """The owner-profile list (`--owner-profile-list`): pure rules, then the thin file edges.
 
-The merge mirrors crates/herder/src/bin/herder_native_stdio/owner_refresh/merge.rs: a listed profile
+The merge mirrors crates/herder/src/owner_profile_merge.rs: a listed profile
 replaces the argument profile of the same instance in place, the first listed entry of an instance
 wins, and the other listed profiles follow in list order. Rollouts and the adapter tool share it.
 """
