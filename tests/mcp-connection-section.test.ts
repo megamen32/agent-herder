@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { probeRevokedLaunch as readSavedConnection, revokeEffectText } from "../src/web-ui/settings/connections-section.js";
 import { connectionRead } from "../src/web-ui/settings/mcp-connection-section.js";
 
 // edge.json is what herder-http answers on /api/mcp-connection (pinned by the Rust
@@ -17,5 +18,43 @@ describe("the MCP connection section", () => {
     expect(connectionRead(true, connection)).toEqual({ kind: "connection", connection });
     expect(connectionRead(false, { error: "token_not_found" })).toEqual({ kind: "error", message: "Токен не найден. Обновите список." });
     expect(connectionRead(false, {})).toEqual({ kind: "error", message: "Не удалось выполнить запрос к BezHarness. Повторите чтение позже." });
+  });
+});
+
+
+describe("Notice Place saved revocation is not launch authority", () => {
+  const saved = { centerUrl: "https://fixture.test", purpose: "noticeplace.health-analysis", permissions: [], state: "revoked", connectedAt: "2026-12-01T00:00:00Z", revokedAt: "2026-12-02T00:00:00Z" };
+  const envelope = { ok: true, connection: saved };
+  it.each([401, 403, 404, 503, 302])("does not claim launch authorization on saved-record HTTP %i", async (status) => {
+    const fetcher = vi.fn(async () => new Response(JSON.stringify({ code: "connection_revoked", ...envelope }), { status }));
+    const result = await readSavedConnection(fetcher as typeof fetch);
+    expect(revokeEffectText(result)).toContain("Разрешение ключа для запуска не проверено");
+    expect(revokeEffectText(result)).not.toContain("Отзыв действует");
+    expect(revokeEffectText(result)).not.toContain("центр ещё получает разрешение");
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(fetcher).toHaveBeenCalledWith("/api/settings/connections", { method: "GET", cache: "no-store", redirect: "manual" });
+  });
+  it.each([{}, {ok:true}, {ok:true,connection:{state:"revoked"}}, {ok:false,connection:saved}])("keeps malformed saved-record 200 unknown: %j", async body => {
+    const result=await readSavedConnection(async()=>new Response(JSON.stringify(body),{status:200}));
+    expect(revokeEffectText(result)).toContain("Не удалось подтвердить сохранённую запись");
+    expect(revokeEffectText(result)).toContain("Разрешение ключа для запуска не проверено");
+  });
+  it("distinguishes a confirmed local record from an authorization receipt", async () => {
+    const result=await readSavedConnection(async()=>new Response(JSON.stringify(envelope),{status:200}));
+    expect(revokeEffectText(result)).toContain("В herder сохранена запись об отзыве");
+    expect(revokeEffectText(result)).toContain("Разрешение ключа для запуска не проверено");
+    const connected=await readSavedConnection(async()=>new Response(JSON.stringify({ok:true,connection:{...saved,state:"connected",revokedAt:null}}),{status:200}));
+    expect(revokeEffectText(connected)).toContain("В herder подключение записано как действующее");
+    expect(revokeEffectText(connected)).toContain("Разрешение ключа для запуска не проверено");
+  });
+  it("does not accept network, non-JSON or redirected HTTP success as authority", async()=>{
+    const network=await readSavedConnection(async()=>{throw Error("offline");});
+    const badJson=await readSavedConnection(async()=>new Response("<html />",{status:200}));
+    const redirect=new Response(JSON.stringify(envelope),{status:200});
+    Object.defineProperty(redirect,"redirected",{value:true});
+    for(const result of [network,badJson,await readSavedConnection(async()=>redirect)]) {
+      expect(revokeEffectText(result)).toContain("Не удалось подтвердить сохранённую запись");
+      expect(revokeEffectText(result)).toContain("Разрешение ключа для запуска не проверено");
+    }
   });
 });
