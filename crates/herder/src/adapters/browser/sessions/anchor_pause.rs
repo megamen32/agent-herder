@@ -15,7 +15,7 @@ pub(super) fn pause_ms(failures: u32) -> u64 {
 /// Pure: how long is left of the pause that began at `at` after `failures` failures.
 pub(super) fn left_at(failures: u32, at: u64, now: u64) -> Option<u64> {
     let until = at.saturating_add(pause_ms(failures));
-    (failures > 0 && now < until).then_some(until - now)
+    (failures > 0 && now < until).then(|| until - now)
 }
 
 pub(super) fn left(now: u64) -> Option<u64> {
@@ -41,5 +41,7 @@ mod tests {
         assert_eq!(left_at(1, 1_000, 31_000), None);
         assert_eq!(left_at(2, 1_000, 30_000), Some(31_000));
         assert_eq!(left_at(0, 1_000, 1_000), None);
+        assert_eq!(left_at(0, 0, 1), None);
+        assert_eq!(left_at(1, 1_000, 31_001), None);
     }
 }

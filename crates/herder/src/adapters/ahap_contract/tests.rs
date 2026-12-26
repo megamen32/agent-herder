@@ -135,3 +135,24 @@ fn params_and_results_roundtrip() {
     let result: ControlResult = serde_json::from_value(wire.clone()).unwrap();
     assert_eq!(serde_json::to_value(result).unwrap(), wire);
 }
+
+
+#[test]
+fn attachment_metadata_opt_in_is_typed_and_preserves_the_normal_session_contract() {
+    let spec = by_name("getSession").unwrap();
+    let params = json!({"id":"chatgpt::fixture","options":{"attachmentDeliveryOnly":true}});
+    assert_eq!(serde_json::to_value(serde_json::from_value::<GetSession>(params.clone()).unwrap()).unwrap(), params);
+    assert!(jsonschema::is_valid(&spec.params_schema(), &params));
+    assert!(!jsonschema::is_valid(&spec.params_schema(), &json!({"id":"fixture","options":{"attachmentDeliveryOnly":"true"}})));
+    let result = spec.result_schema();
+    let ordinary = json!({"id":"fixture","harness":"chatgpt","status":"idle","title":"fixture","cwd":"/fixture","hostId":"fixture-host","lastActivity":"2026-01-01T00:00:00Z","needsPermission":false});
+    assert!(jsonschema::is_valid(&result, &ordinary));
+    let metadata = json!({"id":"fixture","meta":{"attachmentDelivery":{"imageInput":true,"fileInput":true,"maxFiles":16,"maxTotalBytes":2097152}}});
+    assert!(jsonschema::is_valid(&result, &metadata));
+    for bad in [json!({"id":"fixture"}),json!({"id":"fixture","meta":{"attachmentDelivery":{}}}),
+        json!({"id":"fixture","meta":{"attachmentDelivery":{"imageInput":"true","fileInput":true,"maxFiles":16,"maxTotalBytes":2097152}}}),
+        json!({"id":"fixture","meta":{"attachmentDelivery":{"imageInput":true,"fileInput":true,"maxFiles":0,"maxTotalBytes":2097152}}})] {
+        assert!(!jsonschema::is_valid(&result, &bad));
+    }
+    assert!(jsonschema::is_valid(&result, &Value::Null));
+}

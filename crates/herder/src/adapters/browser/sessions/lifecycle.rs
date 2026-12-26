@@ -143,6 +143,7 @@ impl Sessions {
         let draft = Self::store(config).get(&key).map_err(stored_error)?;
         let activity = local_activity(&draft);
         let mut row = observed::session(config, id, &draft.title, activity, draft.remote_id.as_deref());
+        declare_draft_attachment(config, id, &draft, &mut row);
         super::messages::mark_openable(config, &draft, activity, &mut row);
         Ok(row)
     }
@@ -155,13 +156,10 @@ impl Sessions {
             chats.entry(id).or_default();
         }
         let local = drafts.iter().map(|d| {
-            observed::session(
-                config,
-                &config.provider.public_draft(d),
-                &d.title,
-                local_activity(d),
-                d.remote_id.as_deref(),
-            )
+            let id = config.provider.public_draft(d);
+            let mut row = observed::session(config, &id, &d.title, local_activity(d), d.remote_id.as_deref());
+            declare_draft_attachment(config, &id, d, &mut row);
+            row
         });
         let remote = chats
             .iter()

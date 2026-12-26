@@ -70,6 +70,8 @@ def run(bins, output):
             # herder's home tab comes with its first draft (reads and listings only use an open one).
             rpc.call("createSession", {"options": {"name": "Dot smoke home", "cwd": str(home)}})
             session = "chatgpt::" + DOT_SESSION
+            # Before the Dot page opens: the draft shows with the page, and the send later uses that same page.
+            fixture.call("dotDraft", {"text": DRAFT})
             rpc.call("listSessions", {"options": {"limit": 20}})  # names the Dot
             record["phase"] = "list the Dot's task while no tab shows the Dot"
             row = None
@@ -102,7 +104,6 @@ def run(bins, output):
             check(session in ids, f"the Dot is not listed: {ids}")
             exact(next(row["title"] for row in listed if row["id"] == session), "Dot", "listed room title")
             record["phase"] = "send into the Dot page past somebody's draft"
-            fixture.call("dotDraft", {"text": DRAFT})
             sent = rpc.call("sendMessage", {"id": session, "options": {"queue": True, "activeTurnOnly": False,
                                                                        "message": TEXT, "inputId": "dot-smoke-1"}})
             record["sent"] = sent

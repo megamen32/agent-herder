@@ -98,6 +98,38 @@ impl Provider {
     }
 }
 
+/// A declaration for an exact registered route, not a statement about the whole browser.
+fn attachment_delivery(provider: Provider, id: &str, draft: Option<&Draft>) -> Option<Value> {
+    if provider != Provider::ChatGpt { return None; }
+    use crate::adapters::chatgpt::{dot_tasks, dots};
+    let ordinary = |remote: &str| valid_route(remote)
+        && !dots::is_session(remote) && !dot_tasks::is_session(remote) && dot_tasks::placed(remote).is_none();
+    let allowed = match provider.parse_id(id) {
+        Ok(SessionId::Remote(remote)) => ordinary(remote),
+        Ok(SessionId::Draft(key)) => draft.is_some_and(|row| row.id == key && row.state == DraftState::Admitted
+            && row.remote_id.as_deref().is_some_and(ordinary)),
+        Err(_) => false,
+    };
+    Some(json!({"imageInput":allowed,"fileInput":allowed,
+        "maxFiles":crate::domain::attachment::MAX_ATTACHMENTS,"maxTotalBytes":super::MAX_ATTACHMENT_BYTES}))
+}
+
+fn declare_draft_attachment(config: &Config, id: &str, draft: &Draft, row: &mut Value) {
+    if let Some(caps) = attachment_delivery(config.provider, id, Some(draft)) { row["meta"]["attachmentDelivery"] = caps; }
+}
+
+/// Only the existing account-scoped draft record may establish an admitted draft binding.
+/// No page is opened, navigated or read to answer this capability request.
+pub(in crate::adapters::browser) fn attachment_metadata(config: &Config, id: &str) -> Result<Value, RpcError> {
+    if config.provider != Provider::ChatGpt { return Err(RpcError::Unsupported); }
+    let draft = match config.provider.parse_id(id) {
+        Ok(SessionId::Draft(key)) => Sessions::store(config).get(&key).ok(),
+        _ => None,
+    };
+    let caps = attachment_delivery(config.provider, id, draft.as_ref()).ok_or(RpcError::Unsupported)?;
+    Ok(json!({"id":id,"meta":{"attachmentDelivery":caps}}))
+}
+
 fn writer_owns_route(writer_route: Option<&str>, remote: &str) -> bool {
     writer_route == Some(remote)
 }
@@ -119,6 +151,7 @@ fn session(
     if let Some(route) = remote {
         meta["sourceRoute"] = json!(format!("{}{}", config.provider.origin(), config.provider.route_path(route)));
     }
+    if let Some(caps) = attachment_delivery(config.provider, id, None) { meta["attachmentDelivery"] = caps; }
     let title = if config.provider == Provider::ChatGpt && remote.is_some_and(crate::adapters::chatgpt::dots::is_session) { "Dot" } else { title };
     json!({"id":id,"harness":config.provider.name(),"title":title,"cwd":config.cwd,
         "hostId":config.identity.node_id,"status":status,"needsPermission":false,

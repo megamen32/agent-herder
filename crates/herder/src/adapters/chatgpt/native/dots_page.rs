@@ -225,6 +225,8 @@ async function chatGptDots(request, {get, fail, sameAccount, visible}) {
     if (squash(editor[0].innerText || '') !== squash(request.text)) return {clicked: false, reason: 'text'};
     if (send[0].disabled || send[0].getAttribute('aria-disabled') === 'true') return {clicked: false, reason: 'disabled'};
     send[0].click();
+    // The pages of the room read before this send do not hold it: the next read asks again.
+    window[Symbol.for('agent-herder.chatgpt.read-cache')]?.entries.clear();
     return {clicked: true};
   }
   fail('invalid');

@@ -14,10 +14,10 @@ import { build as buildExtension } from "../../integrations/chrome/agent-herder/
 
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright-core");
 const [harness, originPort, evidenceDir, ...options] = process.argv.slice(2);
-let useExtension = false, modelPicker = false, dotsOn = false, replyMode;
+let useExtension = false, useBezbrowser = false, modelPicker = false, dotsOn = false, replyMode;
 for (let i = 0; i < options.length; i++) {
   if (["--echo", "--repeat"].includes(options[i])) replyMode = options[i];
-  else if (options[i] === "--extension") useExtension = true; else if (options[i] === "--model-picker") modelPicker = true; else if (options[i] === "--dots") dotsOn = true;
+  else if (options[i] === "--extension") useExtension = true; else if (options[i] === "--bezbrowser") useBezbrowser = true; else if (options[i] === "--model-picker") modelPicker = true; else if (options[i] === "--dots") dotsOn = true;
   else throw Error("unknown fixture option: " + options[i]);
 }
 const origin = { chatgpt: "https://chatgpt.com", zai: "https://chat.z.ai" }[harness];
@@ -131,7 +131,14 @@ function zaiMessages(id, rows) {
 
 // Runs in Chrome. Only actual File objects from the picker's change event
 // reach the upload endpoint, and only form submission links them to a message.
-function installPage(harness, initialRows, activeInput, supersede) {
+function installPage(harness, initialRows, activeInput, supersede, pageData) {
+  if (pageData) {
+    window.__reactRouterDataRouter={state:{loaderData:{root:{sidebarHistory:pageData.sidebar}}}};
+    if (pageData.conversation) {
+      const data=pageData.conversation, at=Date.now();
+      document.querySelector("main")["__reactFiber$fixture"]={return:null,memoizedProps:{client:{getQueryCache:()=>({getAll:()=>[{queryKey:["chatgpt-conversation",data.conversation_id],isActive:()=>true,state:{status:"success",isInvalidated:false,fetchStatus:"idle",data,dataUpdatedAt:at}}]})}}};
+    }
+  }
   const form = document.querySelector("form");
   const composer = form.querySelector("[contenteditable],textarea");
   const picker = document.querySelector("input[type=file]");
@@ -232,7 +239,7 @@ function installPage(harness, initialRows, activeInput, supersede) {
     if ("value" in composer) composer.value = ""; else composer.textContent = "";
     uploaded.length = 0;
     chips.replaceChildren();
-    result.rows.forEach(append);
+    if (!result.withholdVisibleReceipt) result.rows.forEach(append);
     activeInput = result.activeInput;
     controls();
   };
@@ -261,11 +268,13 @@ function renderPage(id) {
   const stop = harness === "chatgpt"
     ? '<button type="button" data-testid="stop-button" aria-label="Stop generating" hidden>Stop</button>'
     : '<button type="button" hidden><span class="block size-3 rounded-xs bg-text-inverted">■</span></button>';
-  const state = JSON.stringify([harness, chats.get(id) ?? [], active.get(id) ?? null, supersedeOnInput === id])
+  const pageData=useBezbrowser?{sidebar:{accountId:account,chats:{offset:0,total:chats.size,items:inventory()}},
+    conversation:chats.has(id)?chatgptConversation(id,chats.get(id)):null}:null;
+  const state = JSON.stringify([harness, chats.get(id) ?? [], active.get(id) ?? null, supersedeOnInput === id, pageData])
     .replaceAll("<", "\\u003c");
   const picker = harness === "chatgpt" ? '<input id="upload-files" type="file" multiple hidden>'
     : '<input type="file" multiple hidden>';
-  return `<!doctype html>${harness === "chatgpt" && modelPicker ? `<html data-theme-account-id="${account}" data-theme-user-id="fixture-user">` : ""}<meta charset="utf-8"><title>Local browser fixture</title>
+  return `<!doctype html>${harness === "chatgpt" && (modelPicker || useBezbrowser) ? `<html data-theme-account-id="${account}" data-theme-user-id="fixture-user">` : ""}<meta charset="utf-8"><title>Local browser fixture</title>
     <nav id="chat-group-tab-zai-web"></nav><main></main>${harness === "chatgpt" && modelPicker ? modelPickerHtml(initialPickerState()) : ""}
     ${harness === "zai" ? picker : ""}<form>${composer}${harness === "chatgpt" ? picker : ""}
     <div class="attachments${harness === "zai" ? " _upload-files-scope" : ""}"></div>
@@ -346,7 +355,7 @@ async function serve(request, response) {
       chats.get(id).push(...rows);
       if (holdNext) active.set(id, rows[0].id);
       holdNext = false;
-      return json({ id, rows, activeInput: active.get(id) ?? null });
+      return json({ id, rows, activeInput: active.get(id) ?? null, withholdVisibleReceipt: useBezbrowser && receiptUnavailable(id) });
     }
     // Both download services identify the original by file ID alone. The
     // adapter must prove chat/message membership before contacting one.
@@ -509,7 +518,7 @@ try {
       AHAP_BROWSER_ACCOUNT_SCOPE: scope,
     };
   } else {
-    browser = await chromium.launch({ channel: "chrome", headless: true, args: launchArgs });
+    browser = await chromium.launch({ channel: "chrome", headless: true, args: launchArgs, executablePath: process.env.HERDER_FIXTURE_CHROMIUM || undefined });
     context = await browser.newContext({ serviceWorkers: "block" });
   }
   context.on("request", request => {
@@ -573,23 +582,11 @@ try {
       case "snapshot": result = { dots: dots.snapshot(), sends, requests, uploads, downloads, stops, active: Object.fromEntries(active),
         chatIds: [...chats.keys()], submitClicks: await page.evaluate(() => Number(localStorage.getItem("fixtureSubmitClicks"))),
         extensionCalls: worker ? await worker.evaluate(() => globalThis.fixtureCalls) : null,
-        documents, unexpected, extension: useExtension, superseded, pinnedRoute: new URL(page.url()).pathname }; break;
-      case "loseExtensionAck":
-        await worker.evaluate(() => {
-          const send = WebSocket.prototype.send;
-          WebSocket.prototype.send = function (data) {
-            const reply = JSON.parse(data);
-            if (reply?.ok && reply.result?.status === "sent" && reply.result?.messageId) {
-              WebSocket.prototype.send = send;
-              this.close();
-              return;
-            }
-            return send.call(this, data);
-          };
-        });
-        result = true;
-        break;
-      case "switchAccount": account = accountName + "-other"; result = true; break;
+        documents, unexpected, extension: useExtension, bezbrowser: useBezbrowser, superseded, pinnedRoute: new URL(page.url()).pathname }; break;
+      case "switchAccount":
+        account = accountName + "-other";
+        if (useBezbrowser) for (const tab of context.pages()) await tab.evaluate(id=>document.documentElement.dataset.themeAccountId=id, account);
+        result = true; break;
       case "holdNext": holdNext = true; result = true; break; case "dotDraft": result = dots.draft(params.text); break;
       case "failNext": failNext = true; result = true; break;
       case "supersedeOnInput": supersedeOnInput = params.id; result = true; break;
@@ -601,6 +598,18 @@ try {
           httpStatus: 429, time: Date.now() / 1000};
         rows.push(input, failed);
         result = {inputId: input.id, turnId: failed.id, httpStatus: failed.httpStatus};
+        break;
+      }
+      case "mountChat": {
+        assert.ok(useBezbrowser && chats.has(params.id), "mount only an exact synthetic ChatGPT chat");
+        const url=origin+"/c/"+params.id, tabs=context.pages().filter(tab=>tab.url()===url);
+        assert.ok(tabs.length<=1, "ambiguous synthetic chat tab");
+        const mounted=tabs[0]??await context.newPage();
+        await mounted.goto(url);
+        result=await mounted.evaluate(()=>{
+          const data=document.querySelector("main")?.["__reactFiber$fixture"]?.memoizedProps?.client?.getQueryCache().getAll()[0]?.state?.data;
+          return {id:data?.conversation_id,head:data?.current_node};
+        });
         break;
       }
       case "withholdReceipt":

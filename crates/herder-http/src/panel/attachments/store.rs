@@ -2,7 +2,7 @@
 //! TypeScript store used (`<id>.json` metadata, `<id>.<ext>` blob). Decisions
 //! live in `upload`; this file only moves bytes.
 use super::{
-    owner::{self, Capabilities, DeliveryError, Scope},
+    owner::{self, Capabilities, DeliveryError, DeliveryLimits, Scope},
     upload::{self, Kind, Upload},
 };
 use herder::domain::attachment::{InlineAttachment, MAX_ATTACHMENT_BYTES, validate_attachments};
@@ -144,12 +144,14 @@ pub(super) fn delivery(
     dir: &Path,
     ids: &[String],
     scope: &Scope,
-    caps: Capabilities,
+    caps: impl Into<DeliveryLimits>,
 ) -> Result<Vec<InlineAttachment>, DeliveryError> {
-    let mut remaining = MAX_ATTACHMENT_BYTES;
+    let limits = caps.into();
+    if ids.len() > limits.max_files { return Err(DeliveryError::TooLarge); }
+    let mut remaining = limits.max_bytes;
     let mut files = Vec::with_capacity(ids.len());
     for id in ids {
-        let (_, file, size) = load_bound(dir, id, scope, remaining, caps)?;
+        let (_, file, size) = load_bound(dir, id, scope, remaining, limits.kinds)?;
         remaining -= size;
         files.push(file);
     }

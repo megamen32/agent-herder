@@ -154,7 +154,9 @@ def check_sends(fixture, receipt_ids, seed_ids, media=False, followup_text=PROMP
     snapshot = fixture.call("snapshot")
     pinned = "/c/" + seed_ids[1]
     exact(snapshot["pinnedRoute"], pinned, "pinned tab route")
-    if receipt_ids:
+    if snapshot.get("bezbrowser"):
+        exact(snapshot["documents"][0], pinned, "initial pinned document")
+    elif receipt_ids:
         exact(snapshot["documents"][:2], [pinned, "/"], "pinned and fresh provider documents")
     else:
         expected_documents = [pinned, "/"] if snapshot["extension"] else [pinned]
@@ -611,90 +613,6 @@ def zai_recovery_refusal(binary, home, fixture, setup, record, stack):
     record.update(failed_turn=failure, recovery_boundary=None, admission=result["admission"])
 
 
-def recovery_case(fixture, setup, seed, refs, tool, rpc, start, activation, scenario, record):
-    route, protected = setup["seedIds"]
-    stop = tool("session_stop", session_ref=refs[1], request_key="fixture-explicit-stop")
-    exact(stop["hold"], "active", "HumanStop before failure")
-    failure = fixture.call("failedTurn", {"id": route})
-    fixture.call("failedTurn", {"id": protected})
-    exact(failure["httpStatus"], 429, "fake provider terminal status")
-    if scenario == "failed-retry":
-        fixture.call("failNext")
-    if scenario == "lost-receipt":
-        fixture.call("withholdReceipt", {"enabled": True})
-    if scenario == "lost-ack":
-        fixture.call("loseExtensionAck")
-    if scenario == "stale":
-        fixture.call("supersedeOnInput", {"id": route})
-
-    rpc.close()
-    persist_evidence(activation, True)
-    active = start()
-
-    def rows():
-        with closing(sqlite3.connect(Path(seed["database"]).as_uri() + "?mode=ro", uri=True)) as db:
-            return db.execute(
-                """SELECT i.request_key, i.state, i.native_receipt, i.target
-                   FROM intents i WHERE request_key GLOB 'chatgpt-recovery:*'"""
-            ).fetchall()
-
-    expected = {"lost-receipt": "unknown", "lost-ack": "unknown", "stale": "rejected"}.get(scenario, "confirmed")
-    deadline = time.monotonic() + 70
-    while time.monotonic() < deadline:
-        observed = rows()
-        if len(observed) == 1 and observed[0][1] == expected:
-            break
-        time.sleep(0.2)
-    else:
-        active.close()
-        record["owner_stderr"] = active.process.stderr.read(4096)
-        raise RuntimeError(f"browser recovery did not reach {expected}: {rows()}")
-    key, state, receipt, target = observed[0]
-    exact(target, refs[0], "recovery addressed the exact Rust session")
-    check(key.endswith(":primary"), "browser recovery staged more than one attempt")
-    snapshot = fixture.call("snapshot")
-    if scenario == "stale":
-        check(snapshot["superseded"], "the fixture did not add a newer input during recovery")
-        exact(snapshot["sends"], [], "newer input allowed a recovery submit")
-        exact(snapshot["submitClicks"], 0, "newer input allowed a recovery click")
-        record.update(failed_turn=failure, recovery_state=state, protected_sends=0)
-        return
-    [sent] = snapshot["sends"]
-    exact(sent["addressed"], route, "same provider chat")
-    check(sent["rows"][0]["text"].startswith("Продолжай"), "unexpected recovery text")
-    if expected == "confirmed":
-        native = json.loads(receipt)["native_id"]
-        exact(receipt_reference(native), ("message", sent["rows"][0]["id"]), "native input receipt")
-    if scenario == "failed-retry":
-        exact(sent["rows"][1]["httpStatus"], 429, "same-route retry also failed")
-
-    active.close()
-    restarted = start()
-    if scenario == "lost-ack":
-        record["state_after_lost_ack"] = state
-        deadline = time.monotonic() + 60
-        while time.monotonic() < deadline:
-            reconciled = rows()
-            if len(reconciled) == 1 and reconciled[0][1] == "confirmed":
-                break
-            time.sleep(0.2)
-        else:
-            raise AssertionError(f"lost extension ACK did not reconcile: {rows()}")
-        [row] = reconciled
-        exact((row[0], row[3]), (key, target), "same recovery attempt after reconnect")
-        native = json.loads(row[2])["native_id"]
-        exact(receipt_reference(native), ("message", sent["rows"][0]["id"]), "reconciled extension receipt")
-        state = "confirmed"
-        observed = reconciled
-    # Prove one full recovery scan on the replacement owner.
-    time.sleep(32)
-    check(restarted.process.poll() is None, "owner exited after restart")
-    exact(rows(), observed, "restart changed the attempt ledger")
-    exact(fixture.call("snapshot")["sends"], [sent], "restart or HumanStop produced another send")
-    record.update(failed_turn=failure, recovery_state=state,
-                  native_receipt_id=sent["rows"][0]["id"], protected_sends=0)
-
-
 def mcp_case(bins, home, fixture, setup, harness, n, record, stack, lost_receipt, media, recovery=None):
     protected = home / "herder-owner-home"
     protected.mkdir(mode=0o700)
@@ -748,7 +666,13 @@ def mcp_case(bins, home, fixture, setup, harness, n, record, stack, lost_receipt
         return rpc
 
     def tool(name, **args):
-        return mcp_content(rpc_tool(rpc, name, args, tasks=False))
+        try:
+            return mcp_content(rpc_tool(rpc, name, args, tasks=False))
+        except Exception:
+            record["failed_owner_tool"] = name
+            rpc.close()
+            record["owner_stderr"] = rpc.process.stderr.read(4096)
+            raise
 
     def read(key):
         return tool("session_messages", session_ref=key)["page"]["messages"]
@@ -799,6 +723,7 @@ def mcp_case(bins, home, fixture, setup, harness, n, record, stack, lost_receipt
     exact_seeds(read, seeds)
     check_sends(fixture, [], setup["seedIds"])
     if recovery:
+        from browser_recovery_cases import recovery_case
         return recovery_case(fixture, setup, seed, seeds, tool, rpc, start,
                              Path(handoff["activation_file"]), recovery, record)
     create_args = {"instance_ref": INSTANCE,
@@ -939,6 +864,8 @@ def run_case(args, bins, harness, surface, content, case):
                         os.environ.get("FIXTURE_ORIGIN_PORT", "9222"), case]
         if args.extension:
             fixture_argv.append("--extension")
+        if args.bezbrowser:
+            fixture_argv.append("--bezbrowser")
         fixture = JsonLines(fixture_argv, env, home)
         stack.callback(fixture.close)
         try:
@@ -947,6 +874,9 @@ def run_case(args, bins, harness, surface, content, case):
                 exact(setup["env"]["AHAP_BROWSER_TRANSPORT"], "herder-extension", "browser transport")
                 check(setup["extension"], "extension manifest not loaded")
                 record["extension_version"] = setup["extension"]
+            if args.bezbrowser:
+                from browser_recovery_cases import configure_bezbrowser
+                configure_bezbrowser(home, case, setup)
             record.update(chrome=setup["version"], phase="seed inventory and exact reads")
             if args.recovery == "zai-refusal":
                 zai_recovery_refusal(bins["herder-browser"], home, fixture, setup, record, stack)
@@ -968,6 +898,9 @@ def run_case(args, bins, harness, surface, content, case):
             record.update(status="PASS", phase="complete", fixture=snapshot)
         except Exception as error:
             record.update(status="FAIL", error=str(error))
+            # Only this disposable owner's logs; never inspect another profile.
+            record["native_diag"] = [line for found in home.rglob("native-diag.log")
+                                     for line in found.read_text(errors="replace").splitlines()[-80:]][-80:]
             if fixture.process.poll() is None:
                 try:
                     record["fixture"] = fixture.call("snapshot")
@@ -984,6 +917,7 @@ def main():
     parser.add_argument("--bin-dir", type=Path, required=True)
     parser.add_argument("--extension", action="store_true",
                         help="load Agent Herder's own Chrome extension and connect to Rust")
+    parser.add_argument("--bezbrowser", action="store_true", help="use the disposable fake bezbrowser bridge")
     parser.add_argument("--harness", choices=["chatgpt", "zai"])
     parser.add_argument("--surface", choices=["ahap", "mcp"])
     parser.add_argument("--content", choices=["text", "attachments"], help="default: run both in separate fixtures")
@@ -1007,11 +941,13 @@ def main():
     elif args.recovery:
         if args.lost_receipt or args.harness == "zai" or args.surface == "ahap" or args.content == "attachments":
             parser.error("--recovery uses the ChatGPT owner MCP text surface")
+        if not args.bezbrowser or args.extension:
+            parser.error("ChatGPT recovery uses --bezbrowser only")
         args.harness, args.surface, args.content = "chatgpt", "mcp", "text"
     if args.extension and args.surface != "mcp" and args.recovery != "zai-refusal":
         parser.error("--extension uses the owner MCP surface")
-    if args.recovery == "lost-ack" and not args.extension:
-        parser.error("--recovery lost-ack requires the Herder extension")
+    if args.bezbrowser and (args.extension or args.harness != "chatgpt" or args.surface != "mcp"):
+        parser.error("--bezbrowser requires ChatGPT owner MCP without extension")
     names = ["herder-browser", "herder_native_stdio", "ahap-owner-bootstrap"]
     bins = {name: (args.bin_dir / name).resolve(strict=True) for name in names}
     output = args.output.resolve() if args.output else Path(tempfile.mkdtemp(prefix="herder-browser-evidence-"))

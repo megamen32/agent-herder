@@ -41,7 +41,9 @@ function installDot(initial, draft, mountMs, ackMs, tbo, room, twin) {
   setTimeout(() => document.body.append(editor, send), mountMs);
   // Somebody's unsent draft, and every change of the composer reported to the fixture.
   editor.textContent = draft;
-  const report = () => fetch("/__fixture/dots/editor", { method: "POST", body: JSON.stringify({ text: editor.innerText }) });
+  // One after another: two reports on the way at once could arrive in the wrong order.
+  let reported = Promise.resolve();
+  const report = () => { reported = reported.then(() => fetch("/__fixture/dots/editor", { method: "POST", body: JSON.stringify({ text: editor.innerText }) })); };
   new MutationObserver(report).observe(editor, { childList: true, characterData: true, subtree: true });
   const drawn = rows => rows.map(row => {
     const article = document.createElement("article");

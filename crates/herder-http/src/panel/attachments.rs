@@ -15,7 +15,7 @@ use axum::{
     response::IntoResponse,
 };
 use herder::domain::attachment::InlineAttachment;
-use owner::{Capabilities, Scope};
+use owner::{DeliveryLimits, Instance, Scope};
 use std::path::PathBuf;
 use store::SaveError;
 use upload::Kind;
@@ -29,16 +29,27 @@ pub(super) fn directory() -> Directory {
 const LOOKUP: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// `None` = the owner has not answered in time.
-async fn capabilities(panel: &Panel, scope: &Scope) -> Option<Capabilities> {
+async fn instance(panel: &Panel, scope: &Scope) -> Option<Instance> {
     let answer = panel.call("discover_instances", json!({"node_ref":scope.host}));
     let answer = tokio::time::timeout(LOOKUP, answer).await.ok()?;
-    Some(answer.map_or_else(|_| Capabilities::default(), |v| Capabilities::declared(scope, &v)))
+    Some(answer.map_or_else(|_| Instance::default(), |v| Instance::declared(scope, &v)))
 }
-pub(super) async fn detail_view(panel: &Panel, harness: &str, id: &str, mapping: &Value) -> Value {
-    let Some(scope) = Scope::verified(&panel.host, harness, id, mapping) else {
+pub(super) async fn detail_view(panel: &Panel, harness: &str, id: &str, mapping: &Value, session: &Value) -> Value {
+    let scope = Scope::verified(&panel.host, harness, id, mapping).filter(|scope| session["id"] == scope.session);
+    let Some(scope) = scope else {
         return json!({"available":false,"reason":"unverified_owner"});
     };
-    owner::detail(&scope, capabilities(panel, &scope).await)
+    owner::detail(&scope, instance(panel, &scope).await, session.pointer("/meta/attachmentDelivery"))
+}
+/// Explicit attachments only: recheck the exact current owner's read-only declaration.
+async fn action_limits(panel: &Panel, scope: &Scope) -> DeliveryLimits {
+    let known = instance(panel, scope).await;
+    if let Some(limits) = owner::limits_without_context(known) {
+        return limits;
+    }
+    let request = panel.call("session_context", json!({"session_ref":scope.session_ref}));
+    let context = tokio::time::timeout(LOOKUP, request).await.ok().and_then(Result::ok);
+    owner::limits_from_context(scope, known, context.as_ref())
 }
 fn refused(code: &str, message: &str) -> Error {
     (
@@ -66,8 +77,8 @@ pub(super) async fn resolve_files(
 ) -> Result<Vec<InlineAttachment>, Error> {
     let scope = Scope::verified(&panel.host, harness, id, mapping)
         .ok_or_else(|| refused("attachment_reattach", "Прикрепите файл заново."))?;
-    let caps = owner::assumed(capabilities(panel, &scope).await);
-    if !(caps.file || caps.image) {
+    let caps = action_limits(panel, &scope).await;
+    if !(caps.kinds.file || caps.kinds.image) {
         return Err(refused(
             "attachment_unavailable",
             "Передача вложений недоступна для выбранной сессии.",
@@ -152,7 +163,8 @@ async fn upload(
     let scope = Scope::verified(&panel.host, &request.harness, &request.session_id, &mapping)
         .filter(|scope| scope.matches_upload(&body))
         .ok_or_else(|| refused("attachment_reattach", "Прикрепите файл заново."))?;
-    if !owner::assumed(capabilities(&panel, &scope).await).accepts(kind) {
+    let caps = action_limits(&panel, &scope).await;
+    if !caps.kinds.accepts(kind) {
         return Err(refused(
             "attachment_unavailable",
             "Передача вложений недоступна для выбранной сессии.",
@@ -160,6 +172,9 @@ async fn upload(
     }
     let upload = upload::prepare_bound(kind, request, scope)
         .map_err(|message| error(StatusCode::BAD_REQUEST, message))?;
+    if upload.bytes.len() > caps.max_bytes {
+        return Err(refused("attachment_too_large", "Вложение превышает лимит выбранной сессии."));
+    }
     let dir = dir
         .0
         .ok_or(error(StatusCode::INTERNAL_SERVER_ERROR, STORE_UNAVAILABLE))?;

@@ -52,7 +52,9 @@ The herder keys on the mapped error code and on `TAB_NOT_FOUND` or
 `ROUTE_MISMATCH` in the message (`browser/refusal.rs`). It treats every other
 tool error as a generic `browser_chat_tool_error`. The codes this fake emits
 (`TAB_LIMIT`, `TAB_LEASED`, `LEASE_INVALID`, `NO_SUCH_TAB`) are fake-only, chosen
-for readable failures. The real bezbrowser codes are not in this repository.
+for readable failures (the real bezbrowser says `LEASE_REQUIRED` for a void lease). A claim by the same owner
+without its lease id takes the tab back under a new lease, as the real one does: that is how a restarted herder
+reaches the tabs it held.
 `PROFILE_IN_USE` does not appear anywhere in the code.
 
 ## Local and CI prerequisites found while running

@@ -124,7 +124,7 @@ methods![
         "ahap_get_session",
         Required,
         Read,
-        GetSession, Option<AgentSession>
+        GetSession, Option<GetSessionResult>
     ),
     (
         "getNativeWorkspaceDirectory",

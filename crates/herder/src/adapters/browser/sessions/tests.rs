@@ -355,3 +355,56 @@ impl ReleaseGate {
     }
 }
 
+
+#[test]
+fn exact_browser_session_rows_declare_attachment_delivery_without_opening_a_page() {
+    let home = tempfile::tempdir().unwrap();
+    let browser = Arc::new(ActivityBrowser {
+        calls: Mutex::new(vec![]), activities: Mutex::new(Default::default()),
+        available: false, matched: false, parallel_calls: false,
+        hint_tab: 1, next_tab: std::sync::atomic::AtomicU64::new(1),
+        anchor_activity_error: false, release_gate: None,
+    });
+    let config = activity_config(home.path(), browser.clone());
+    let dot = format!("dot_{}_{}", "0".repeat(64), "a".repeat(32));
+    let task = format!("dottask_{}", "b".repeat(32));
+    let placed = format!("{dot}#{}~TaskTopic_{}", "c".repeat(32), "b".repeat(32));
+    assert!(crate::adapters::chatgpt::dots::is_session(&dot));
+    assert!(crate::adapters::chatgpt::dot_tasks::is_session(&task));
+    assert!(crate::adapters::chatgpt::dot_tasks::placed(&placed).is_some());
+    let declaration = |remote: &str| {
+        let id = config.provider.public_route(remote);
+        // Exercise the actual native route classifier, not a harness-global capability.
+        let SessionId::Remote(parsed) = config.provider.parse_id(&id).unwrap() else { panic!("expected existing remote") };
+        session(&config, &id, "fixture", BrowserActivity::Unknown, Some(parsed))["meta"]["attachmentDelivery"].clone()
+    };
+    let caps = |allowed| json!({"imageInput":allowed,"fileInput":allowed,"maxFiles":16,"maxTotalBytes":2*1024*1024});
+    assert_eq!(declaration(TEST_REMOTE), caps(true));
+    assert_eq!(declaration(&dot), caps(false));
+    assert_eq!(declaration(&task), caps(false));
+    // A placed topic is not a normal native route. Its row uses the exact registered task id.
+    assert_eq!(session(&config, &config.provider.public_route(&task), "fixture", BrowserActivity::Unknown, Some(&placed))["meta"]["attachmentDelivery"], caps(false));
+    assert!(browser.calls.lock().unwrap().is_empty(), "metadata must not open a page");
+}
+
+
+#[test]
+fn attachment_declaration_accepts_only_an_admitted_draft_bound_to_an_ordinary_route() {
+    let mut draft = Draft { id:"draft:fixture".into(), title:"fixture".into(), state:DraftState::Admitted,
+        remote_id:Some(TEST_REMOTE.into()), target_id:None, first_message:None, zai_attempt:None, chatgpt_attempt:None };
+    let id = "chatgpt::draft%3Afixture";
+    let enabled = |draft: &Draft| attachment_delivery(Provider::ChatGpt, id, Some(draft)).unwrap()["imageInput"].as_bool().unwrap();
+    assert!(enabled(&draft));
+    for state in [DraftState::Pending, DraftState::Sending, DraftState::Uncertain] {
+        draft.state = state;
+        assert!(!enabled(&draft));
+    }
+    draft.state = DraftState::Admitted;
+    for remote in [None, Some("dot_0000000000000000000000000000000000000000000000000000000000000000_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), Some("dottask_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"), Some("dot_0000000000000000000000000000000000000000000000000000000000000000_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#cccccccccccccccccccccccccccccccc~TaskTopic_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")] {
+        draft.remote_id = remote.map(str::to_owned);
+        assert!(!enabled(&draft));
+    }
+    assert_eq!(attachment_delivery(Provider::ChatGpt, id, None).unwrap()["imageInput"], false);
+    draft.remote_id = Some(TEST_REMOTE.into());
+    assert_eq!(attachment_delivery(Provider::ChatGpt, "chatgpt::draft%3Aother", Some(&draft)).unwrap()["imageInput"], false);
+}

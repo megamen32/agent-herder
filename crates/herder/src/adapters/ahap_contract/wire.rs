@@ -56,7 +56,7 @@ dto!(Capabilities { #[serde(deserialize_with="method_names")]
     quota_continuation_prefix:String });
 dto!(StopHook { ingress_id:String; });
 dto!(ControlCapabilities { #[serde(flatten)] extra:Object; stable_input_id_required:bool,
-    image_input:bool,file_input:bool,steer:bool,cancel_turn:bool,detach:bool,resume:bool,
+    image_input:bool,file_input:bool,session_attachment_delivery_v1:bool,steer:bool,cancel_turn:bool,detach:bool,resume:bool,
     terminate:bool,recover:bool,fork:bool,model_switch:bool,subagents:bool,events:bool,projects:bool });
 dto!(BrowserFeatures { #[serde(flatten)] extra:Object; native_conversation_ids:bool,
     queue_after_generation:bool,chat_creation:bool,account_archive_via_cdp:bool,projects:bool });
@@ -78,7 +78,7 @@ dto!(FindNamed {name:String,cwd:String;});
 dto!(ListSessions {;options:ListSessionsOptions});
 dto!(ListSessionsOptions {;limit:NonZeroU32,cwd:String});
 dto!(GetSession {id:String;options:GetSessionOptions});
-dto!(GetSessionOptions {;include_metrics:bool,include_limit:bool});
+dto!(GetSessionOptions {;include_metrics:bool,include_limit:bool,attachment_delivery_only:bool});
 dto!(CoordinationAdmission {id:String,input_id:String;});
 dto!(Admission {id:String,input_id:String;cwd:String});
 dto!(History {id:String,limit:NonZeroU32;cursor:String});
@@ -236,6 +236,16 @@ dto!(PermissionRequest {id:String,#[serde(rename="type")] kind:String,descriptio
 dto!(AgentSession {id:String,harness:String,status:AgentStatus,title:String,cwd:String,host_id:String,
     last_activity:String,needs_permission:bool;launch_cwd:String,model:String,permission_details:PermissionRequest,
     message_count:u64,cost_usd:f64,duration_sec:f64,last_message:String,short_id:String,meta:Object});
+// The second result is only valid for the explicit attachmentDeliveryOnly option.
+dto!(AttachmentDelivery {image_input:bool,file_input:bool,max_files:NonZeroU32,max_total_bytes:NonZeroU32;});
+dto!(SessionAttachmentMeta {attachment_delivery:AttachmentDelivery;});
+dto!(SessionAttachmentMetadata {id:String,meta:SessionAttachmentMeta;});
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum GetSessionResult {
+    Full(AgentSession),
+    AttachmentMetadata(SessionAttachmentMetadata),
+}
 dto!(SessionSnapshotReceipt {exhaustive:bool,observed_at:String,source:String;reason:String});
 dto!(NativeWorkspaceDirectory {host_id:String,harness:String,session_id:String,cwd:String;});
 dto!(Target {host_id:String,harness:String,session_id:String;});
