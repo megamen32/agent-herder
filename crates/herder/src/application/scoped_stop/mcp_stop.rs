@@ -142,6 +142,17 @@ impl<C: BoundedNativeInterrupt + Send + Sync + 'static> ApplicationPort
                     ));
                 }
             };
+            if let Some(expected) = expected_delivery_key.as_deref() {
+                match self.authority.delivery_superseded(identity, &session, expected) {
+                    Ok(false) => (),
+                    Ok(true) => return Some(CallToolResult::structured(
+                        json!({"session_ref":session.0,"hold":"unchanged","native_interrupt":"required_or_reconcile"}),
+                    )),
+                    Err(_) => return Some(CallToolResult::structured_error(
+                        json!({"code":"scope_unavailable","effect":"none"}),
+                    )),
+                }
+            }
             let stop_exact = |browser: Option<&dyn BrowserInputInterrupt>| {
                 self.authority.stop_exact_session(
                     identity,
@@ -229,7 +240,36 @@ impl<C: BoundedNativeInterrupt + Send + Sync + 'static> ApplicationPort
     }
 }
 
+/// An automatic stop came too late: its delivery was sent, and the session has
+/// taken another one since. A delivery not sent yet is no such case, its stop
+/// must still hold the session.
+fn superseded(latest: Option<&str>, expected: &str, expected_sent: bool) -> bool {
+    expected_sent && latest.is_some_and(|latest| latest != expected)
+}
+
 impl ScopedAuthority {
+    /// Whether a newer delivery replaced the one this stop is for. Such a stop
+    /// writes nothing: a hold would take the newer work's waits away.
+    fn delivery_superseded(
+        &self,
+        identity: &ConnectionIdentity,
+        session: &SessionRef,
+        expected: &str,
+    ) -> Result<bool, GateError> {
+        let Caller::Principal(principal) = identity.caller() else {
+            return Err(GateError::Invalid);
+        };
+        let (_gate, writer) = self.lock_wait()?;
+        let latest = browser_input::latest_input(writer.connection(), &session.0)?;
+        let sent = writer.connection().query_row(
+            "SELECT EXISTS(SELECT 1 FROM intents i JOIN humanstop_dispatches d ON d.intent_id=i.intent_id
+             WHERE i.principal=?1 AND i.target=?2 AND i.request_key=?3 AND d.phase IN ('handing_off','finished'))",
+            params![principal.id.0, session.0, expected],
+            |row| row.get(0),
+        ).map_err(|_| GateError::Store)?;
+        Ok(superseded(latest.as_ref().map(|(_, key, _, _)| key.as_str()), expected, sent))
+    }
+
     /// Interrupt an exact automated delivery without creating or releasing a human hold.
     pub(super) fn watchdog_interrupt_browser(
         &self,
@@ -429,5 +469,18 @@ impl ScopedAuthority {
         } else {
             InterruptDisposition::HeldBeforeHandoff
         })
+    }
+}
+
+#[test]
+fn only_a_sent_delivery_with_a_newer_one_after_it_is_superseded() {
+    for (latest, sent, expected) in [
+        (Some("new"), true, true),
+        (Some("old"), true, false),
+        (Some("new"), false, false),
+        (None, true, false),
+        (None, false, false),
+    ] {
+        assert_eq!(superseded(latest, "old", sent), expected, "{latest:?} {sent}");
     }
 }
