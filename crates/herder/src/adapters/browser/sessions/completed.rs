@@ -76,7 +76,7 @@ impl Sessions {
     async fn drop_closed_writer(&mut self, remote: &str) {
         if let Some((route, page)) = self.writer.as_mut()
             && route == remote
-            && matches!(page.connection().location().await, Err(crate::adapters::cdp::CdpError::TabNotFound))
+            && policy::tab_closed(&page.connection().location().await)
         {
             self.release_writer().await;
         }
@@ -398,7 +398,7 @@ pub(super) async fn with_opened_tab<T: Send + 'static>(
         async {
             let mut kept = config.browser_id.as_deref().and_then(read_tab::take);
             // The tab kept from the last read may be gone (a closed window): it is let go, and the read opens its own.
-            if let Some(page) = kept.as_mut() && matches!(page.connection().location().await, Err(crate::adapters::cdp::CdpError::TabNotFound)) {
+            if let Some(page) = kept.as_mut() && policy::tab_closed(&page.connection().location().await) {
                 if let Some(page) = kept.take() { page.close_created().await; }
             }
             reused_flag.store(kept.is_some(), Ordering::SeqCst);
