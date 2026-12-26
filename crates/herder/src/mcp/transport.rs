@@ -29,6 +29,8 @@ use rmcp::{
     service::{RequestContext, SubscriptionContext},
 };
 use serde_json::{Value, json};
+mod coordination_receipt;
+pub(crate) use coordination_receipt::compact_coordination_receipt;
 mod message_tail;
 pub(crate) use message_tail::{take_message_last, trim_message_result};
 

@@ -8,7 +8,14 @@ impl NativeServer {
         method: Option<&str>,
     ) -> Option<CallToolResult> {
         let last = take_message_last(&mut request.request);
-        self.call_application_inner(application, request, method).await.map(|result| trim_message_result(result, last))
+        let coordination = match &request.request {
+            catalog::Request::Coordination { name, .. } => Some(*name),
+            _ => None,
+        };
+        self.call_application_inner(application, request, method).await.map(|result| {
+            let result = trim_message_result(result, last);
+            match coordination { Some(tool) => compact_coordination_receipt(result, tool), None => result }
+        })
     }
 
     async fn call_application_inner(
