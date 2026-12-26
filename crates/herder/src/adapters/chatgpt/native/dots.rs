@@ -227,8 +227,7 @@ impl ChatGptReader {
         ends.push(("task", started.elapsed().as_millis()));
         let outcome = self.submit_opened_dot(&Room { tbo: tbo.clone(), task: topic.is_some() }, text, started, &mut ends).await;
         ends.push(("end", started.elapsed().as_millis()));
-        let word = match &outcome { Ok(_) => "confirmed", Err(BrowserSubmitError::Unknown) => "unknown", Err(_) => "not_sent" };
-        super::diag::emit(&super::diag::dot_steps(&ends, word));
+        super::diag::emit(&super::diag::dot_steps(&ends, &outcome));
         if topic.is_some() && !self.close_dot_task(&tbo).await {
             crate::qlog!("warning: chatgpt Dot task was left open after a send");
         }
