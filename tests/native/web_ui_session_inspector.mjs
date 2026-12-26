@@ -17,6 +17,7 @@ try {
       if(url.origin!==origin)return route.abort();
       if(url.pathname==='/')return route.fulfill({contentType:'text/html',body:await fs.readFile(path.join(root,'index.html'))});
       if(url.pathname.startsWith('/assets/'))return route.fulfill({path:path.join(root,url.pathname)});
+      if(url.pathname==='/api/settings')return route.fulfill({json:{ok:true,etag:'fixture',records:[],profiles:[],projects:[],secrets:[],environment:{present:false,values:{}},fleetNode:{hostId:'fixture',managedKeys:[],config:null},launchPolicy:{state:'missing'},audit:[]}});
       if(url.pathname==='/api/settings/connections'){
         calls.push([method,url.pathname]);
         return route.fulfill({json:{ok:true,connection:record}});
