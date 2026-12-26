@@ -1,5 +1,5 @@
 use super::native::{message, transcript};
-mod limit;
+pub(super) mod limit;
 use super::times::{said_at, time_coverage, timed};
 use crate::{
     adapters::ahap_dispatch::{Call, Fault},

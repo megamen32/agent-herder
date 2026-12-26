@@ -40,6 +40,12 @@ fn recorded_refusal_starts_one_deputy_then_returns_one_report_after_restart() {
     let source = compile_workflow(include_str!("../../../workflows/limit-handover.ts")).unwrap();
     let channel = "claude-web:chan_01Room";
     let reset = 1798260000000_u64;
+    let events = json!({"data":[
+        {"payload":{"type":"result","api_error":"usage_limit_reached","api_error_status":429}},
+        {"created_at":"2026-12-26T03:25:30Z","payload":{"type":"rate_limit_event","rate_limit_info":{
+            "status":"rejected","rateLimitType":"five_hour","resetsAt":1798260000,
+            "unifiedWindows":{"five_hour":{"status":"rejected","utilization":1,"resetsAt":1798260000}}}}}
+    ]});
     let mut rows = json!([]);
     let mut sends = vec![];
     let mut letters = vec![];
@@ -73,7 +79,7 @@ fn recorded_refusal_starts_one_deputy_then_returns_one_report_after_restart() {
                         json!("done: repaired")
                     }
                     "herder" => match args["tool"].as_str().unwrap() {
-                        "session_status" => json!({"limit":{"status":"limited","window":"five_hour","resets_at_ms":reset}}),
+                        "session_status" => json!({"limit":crate::adapters::claude::limit_observation(&events, time as i64)}),
                         "workflow_status" => json!({"run":{"child_session_ref":"session:worker"}}),
                         "mailbox_post" => { letters.push(args["args"].clone()); json!({"seq":1}) },
                         "goal_list" | "mailbox_read" => json!({}),
