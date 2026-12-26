@@ -32,7 +32,7 @@ async fn latest_changed_positional_ask_does_not_inherit_unfinished_dispatch() {
     // A persisted legacy slot is unfinished: no matching completed receipt.
     // These are synthetic data only, no host is configured and neither
     // fixture can create or contact a real agent.
-    let dispatch = json!({(key):{"stage":"awaiting","session_ref":"synthetic-unfinished"}});
+    let dispatch = json!({(key.clone()):{"stage":"awaiting","session_ref":"synthetic-unfinished"}});
     let job = application.jobs.start("workflow", "positional-resume-fixture", None).unwrap();
     let before = application.jobs.update(&job.id, |job| {
         job.state = JobState::Failed;
@@ -88,7 +88,7 @@ async fn latest_unchanged_positional_ask_preserves_unfinished_dispatch() {
 
     // Inert legacy observation for the same unfinished call, not authorization
     // of a new send. A later source line changed after the identical call.
-    let dispatch = json!({(key):{"stage":"awaiting","session_ref":"synthetic-unfinished"}});
+    let dispatch = json!({(key.clone()):{"stage":"awaiting","session_ref":"synthetic-unfinished"}});
     let job = application.jobs.start("workflow", "positional-resume-same-fixture", None).unwrap();
     application.jobs.update(&job.id, |job| {
         job.state = JobState::Failed;
