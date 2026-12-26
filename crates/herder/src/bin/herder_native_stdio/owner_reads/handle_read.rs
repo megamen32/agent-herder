@@ -127,6 +127,7 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
             Session::Messages {
                 session_ref,
                 cursor,
+                ..
             }
             | Session::Recent {
                 session_ref,

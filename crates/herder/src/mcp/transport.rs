@@ -29,6 +29,8 @@ use rmcp::{
     service::{RequestContext, SubscriptionContext},
 };
 use serde_json::{Value, json};
+mod message_tail;
+pub(crate) use message_tail::{take_message_last, trim_message_result};
 
 /// The application must authorize each operation and its exact resources using
 /// the trusted caller; a verified principal alone is not a grant.
@@ -76,7 +78,7 @@ impl OAuthRequestGate {
         }
     }
 
-    pub async fn call(&self, bearer: &str, request: catalog::Request) -> CallToolResult {
+    pub async fn call(&self, bearer: &str, mut request: catalog::Request) -> CallToolResult {
         let identity = match authenticate_oauth_request(
             self.authority.as_ref(),
             bearer,
@@ -99,7 +101,9 @@ impl OAuthRequestGate {
                 json!({"code":"self_binding_required", "effect":"none", "message":"verified self-session binding required"}),
             );
         }
-        self.application.call(&identity, request).await.unwrap_or_else(|| CallToolResult::structured_error(json!({"code":"unsupported", "effect":"none", "message":"operation is not connected"})))
+        let last = take_message_last(&mut request);
+        let result = self.application.call(&identity, request).await.unwrap_or_else(|| CallToolResult::structured_error(json!({"code":"unsupported", "effect":"none", "message":"operation is not connected"})));
+        trim_message_result(result, last)
     }
 }
 

@@ -17,6 +17,7 @@ where
         catalog::Request::Session(catalog::Session::Messages {
             session_ref: session_ref.to_owned(),
             cursor,
+            last: None,
         })
     };
     let messages = read(request(Some(cursor))).await;

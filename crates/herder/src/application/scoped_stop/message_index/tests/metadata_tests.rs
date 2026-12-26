@@ -40,6 +40,7 @@ use super::*;
             catalog::Request::Session(catalog::Session::Messages {
                 session_ref: fixture.session.0.clone(),
                 cursor: None,
+                last: None,
             })
         };
         let first = payload(app.call(&fixture.identity, read()).await.unwrap());
@@ -126,6 +127,7 @@ use super::*;
                 catalog::Request::Session(catalog::Session::Messages {
                     session_ref: fixture.session.0.clone(),
                     cursor: None,
+                    last: None,
                 }),
             )
             .await
@@ -153,6 +155,7 @@ use super::*;
                     catalog::Request::Session(catalog::Session::Messages {
                         session_ref: fixture.session.0.clone(),
                         cursor: None,
+                        last: None,
                     }),
                 )
                 .await

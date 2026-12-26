@@ -51,6 +51,7 @@ use super::*;
         let request = catalog::Request::Session(catalog::Session::Messages {
             session_ref: "ses_e24e15569ffeFe7Jwln5mtFqu3".into(),
             cursor: None,
+            last: None,
         });
         let result = payload(f.invoke(request, |method, params| {
             assert_eq!(method, "getSessionMessages");

@@ -55,6 +55,7 @@ impl<R: ScopedMessageReader + 'static> ApplicationPort for ScopedReadApplication
                 catalog::Request::Session(catalog::Session::Messages {
                     session_ref,
                     cursor,
+                    ..
                 }) => (session_ref, cursor, None),
                 catalog::Request::Session(catalog::Session::Attachment {
                     session_ref,

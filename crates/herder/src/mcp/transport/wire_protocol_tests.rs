@@ -340,7 +340,7 @@ async fn session_messages_last_keeps_only_the_newest_rows_at_the_wire_boundary()
     impl ApplicationPort for HistoryPage {
         fn call<'a>(&'a self, _: &'a ConnectionIdentity, request: catalog::Request) -> ApplicationFuture<'a> {
             Box::pin(async move {
-                assert!(matches!(request, catalog::Request::Session(catalog::Session::Messages { .. })));
+                assert!(matches!(request, catalog::Request::Session(catalog::Session::Messages { last: None, .. })));
                 self.calls.fetch_add(1, Ordering::SeqCst);
                 Some(CallToolResult::structured(self.page.clone()))
             })

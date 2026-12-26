@@ -41,6 +41,12 @@ pub(super) fn bounded_search_around<'de, D: serde::Deserializer<'de>>(
     }
 }
 
+fn bounded_last<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<usize>, D::Error> {
+    let value = Option::<usize>::deserialize(deserializer)?;
+    if value.is_none_or(|n| (1..=200).contains(&n)) { Ok(value) }
+    else { Err(serde::de::Error::custom("last must be between 1 and 200")) }
+}
+
 actions!(Session {
     Status {session_ref:String, #[serde(default, skip_serializing_if = "Option::is_none")] include_limit:Option<bool>},
     WatchSnapshot {session_ref:String},
@@ -49,7 +55,10 @@ actions!(Session {
     Unarchive { session_ref: String, request_key: String },
     Recent { session_ref: String, cursor: Option<String> },
     Context { session_ref: Option<String> },
-    Messages { session_ref: String, cursor: Option<String> },
+    Messages { session_ref: String, cursor: Option<String>,
+        #[serde(default, deserialize_with = "bounded_last", skip_serializing_if = "Option::is_none")]
+        #[schemars(range(min = 1, max = 200))] last: Option<usize>,
+    },
     Search {
         session_ref: String,
         query: String,

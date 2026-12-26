@@ -103,7 +103,7 @@ pub(super) const FLAT_ROWS_A: &[Flat] = &[
         name: "session_messages",
         tool: "session",
         action: Some("messages"),
-        description: "Read paginated messages for a session; for OpenCode use cursor last_assistant for its latest assistant reply.",
+        description: "Read paginated messages for a session; optional last (1–200) returns only the newest rows of the current page. For OpenCode use cursor last_assistant for its latest assistant reply.",
         read_only: true,
     },
     Flat {
