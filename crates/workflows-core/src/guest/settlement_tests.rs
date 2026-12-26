@@ -164,12 +164,11 @@ fn assert_step_replay_value(returned: &str, expected: &str, args: Value) {
     assert_eq!(first.len(), 1);
     assert_eq!(first[0].kind, "step");
     assert_eq!(first[0].args, args);
-    // The host settles step results as JSON. An absent value (undefined)
-    // becomes null, and a fresh guest sees that same value on continuation.
+    // Use the same settlement as the host, including the explicit undefined marker.
     for ordered in [false, true] {
         let mut journal = Journal::new();
-        let value = first[0].args.get("value").cloned().unwrap_or(Value::Null);
-        stamp_journal(&mut journal, &first[0], ok(value));
+        let entry = crate::journal::step_journal_value(&first[0].args);
+        stamp_journal(&mut journal, &first[0], entry);
         if ordered { sequence_journal(&mut journal); }
         assert_eq!(replay(&source, &journal), StepResult::Completed(json!(expected)));
         let persisted = serde_json::to_string(&journal).unwrap();
@@ -179,8 +178,8 @@ fn assert_step_replay_value(returned: &str, expected: &str, args: Value) {
 }
 
 #[test]
-fn step_undefined_normalizes_to_json_null_live_and_restored() {
-    assert_step_replay_value("undefined", "null", json!({}));
+fn step_undefined_stays_undefined_live_and_restored() {
+    assert_step_replay_value("undefined", "undefined", json!({"undefined": true}));
 }
 
 #[test]
