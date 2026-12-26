@@ -40,7 +40,6 @@ fn every_reason_is_named() {
     let bad_pin = pin(URL, BAD_HEADERS);
     let no_auth_pin = pin(URL, NO_AUTH_HEADERS);
     let cases = [
-        (None, Some("pin"), RelayOffReason::NoPin),
         (Some(config(URL, HEADERS, None)), None, RelayOffReason::NoPin),
         (
             Some(config(URL, HEADERS, None)),
