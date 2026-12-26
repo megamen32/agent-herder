@@ -110,21 +110,36 @@ pub(super) fn read_all(store: &Path) -> io::Result<Vec<JobRecord>> {
 }
 
 /// Where each archived job is. The file only grows, so a refresh reads the new
-/// lines, and a lookup reads one.
+/// lines, and a lookup reads the lines it returns.
 #[derive(Default)]
 pub(super) struct Index {
     end: u64,
-    at: HashMap<String, (u64, usize)>,
+    at: HashMap<String, Place>,
+}
+
+struct Place {
+    offset: u64,
+    length: usize,
+    request_key: String,
 }
 
 #[derive(serde::Deserialize)]
 struct Identity {
     id: String,
+    request_key: String,
+}
+
+fn read_line(file: &mut File, place: &Place) -> io::Result<JobRecord> {
+    let mut line = vec![0; place.length];
+    file.seek(SeekFrom::Start(place.offset))?;
+    file.read_exact(&mut line)?;
+    serde_json::from_slice(&line).map_err(super::helpers::invalid_store)
 }
 
 impl Index {
-    pub(super) fn find(&mut self, store: &Path, id: &str) -> io::Result<Option<JobRecord>> {
-        let Some(mut file) = open(store)? else { return Ok(None) };
+    /// The history file with every complete line of it known, if there is one.
+    fn refresh(&mut self, store: &Path) -> io::Result<Option<File>> {
+        let Some(file) = open(store)? else { return Ok(None) };
         let length = file.metadata()?.len();
         if length < self.end {
             *self = Self::default();
@@ -132,16 +147,26 @@ impl Index {
         if length > self.end {
             let at = &mut self.at;
             self.end = lines(file.try_clone()?, self.end, |offset, line| {
-                if let Ok(job) = serde_json::from_slice::<Identity>(line) {
-                    at.insert(job.id, (offset, line.len()));
+                if let Ok(Identity { id, request_key }) = serde_json::from_slice(line) {
+                    at.insert(id, Place { offset, length: line.len(), request_key });
                 }
             })?;
         }
-        let Some(&(offset, length)) = self.at.get(id) else { return Ok(None) };
-        let mut line = vec![0; length];
-        file.seek(SeekFrom::Start(offset))?;
-        file.read_exact(&mut line)?;
-        serde_json::from_slice(&line).map(Some).map_err(super::helpers::invalid_store)
+        Ok(Some(file))
+    }
+
+    pub(super) fn find(&mut self, store: &Path, id: &str) -> io::Result<Option<JobRecord>> {
+        let Some(mut file) = self.refresh(store)? else { return Ok(None) };
+        self.at.get(id).map(|place| read_line(&mut file, place)).transpose()
+    }
+
+    /// The archived jobs whose request key starts with `prefix`, in the order of the file.
+    pub(super) fn with_prefix(&mut self, store: &Path, prefix: &str) -> io::Result<Vec<JobRecord>> {
+        let Some(mut file) = self.refresh(store)? else { return Ok(Vec::new()) };
+        let mut places: Vec<_> = self.at.values().filter(|place| place.request_key.starts_with(prefix)).collect();
+        places.sort_by_key(|place| place.offset);
+        // As in `read_all`, one unreadable record does not hide the others.
+        Ok(places.into_iter().filter_map(|place| read_line(&mut file, place).ok()).collect())
     }
 }
 
