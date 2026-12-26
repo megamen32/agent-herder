@@ -212,6 +212,9 @@ pub(super) async fn run(case: Case) {
     tick().tick(&identity()).await;
     *page.status.lock().unwrap() = "idle";
     due();
+    if case == Case::Old {
+        o.store.change("UPDATE intents SET updated_at='2026-12-01T00:00:00Z'");
+    }
     if case == Case::Starved {
         // One watchdog, three checks while another holder keeps the gate for 900 ms: the
         // waits (150, 300, 600 ms) add up to more than the hold only when they grow.
@@ -266,6 +269,8 @@ pub(super) async fn run(case: Case) {
         assert_eq!(rows[0].1, "ask");
     }
     match case {
+        // Nothing is sent into it; its parent hears the answer it ended with.
+        Case::Old => assert_eq!(readiness().iter().map(|row| row.1.as_str()).collect::<Vec<_>>(), ["stop"]),
         // The next turn runs, then finishes with a completion report.
         Case::Continue => {
             assert_eq!(o.native.submits.load(Ordering::SeqCst), 2);
