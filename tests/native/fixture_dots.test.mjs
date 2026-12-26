@@ -168,6 +168,8 @@ test("refused Dot upload removes only a uniquely identified own chip in any loca
   for (const [labels,expected] of [
     [["file.txt","Remove file.txt"],1],
     [["file.txt","Удалить file.txt"],1],
+    [["file.txt","Удалить «file.txt»"],1],
+    [["file.txt","Удалить file.txt из сообщения"],1],
     [["file.txt","Удалить file.txt","Скачать file.txt"],0],
     [["file.txt","Удалить other.txt"],0],
   ]) {

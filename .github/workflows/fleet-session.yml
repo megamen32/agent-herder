@@ -235,7 +235,7 @@ jobs:
           cargo test --locked --manifest-path crates/herder/Cargo.toml --target-dir target-rust-core \
             --test workflow_native_mcp native_mcp_bash_defaults_to_service_user_without_exec_configuration
           cargo test --locked --manifest-path crates/herder/Cargo.toml --target-dir target-rust-core \
-            --test launcher_scoped_profile owner_exec_cwd
+            --test launcher_scoped_profile -- owner_exec_cwd trusted_owner_other_ahap_types
 
   rust-fast:
     # Fast tier for PRs: debug check + unit tests only for crates the diff touches
@@ -299,7 +299,7 @@ jobs:
               # Calls between machines over a real pair of sockets.
               cargo test --locked --manifest-path "$m" --test meshd_fleet
               # Runs unprivileged (GitHub runner user): root skips default native exec.
-              cargo test --locked --manifest-path "$m" --test launcher_scoped_profile owner_exec_cwd
+              cargo test --locked --manifest-path "$m" --test launcher_scoped_profile -- owner_exec_cwd trusted_owner_other_ahap_types
               # Parity with the removed TS ZCode runner (zcode_ts_parity).
               cargo test --locked --manifest-path "$m" --test zcode_ts_parity
               cargo test --locked --manifest-path "$m" --test zcode_create_stdio

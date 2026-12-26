@@ -31,8 +31,6 @@ lane_sends() {
   smoke model_picker_smoke.py browser-model-picker
   smoke dots_smoke.py browser-dots
   smoke dots_smoke.py browser-dots-ru --locale ru
-  cargo test --locked --manifest-path crates/herder/Cargo.toml --test launcher_scoped_profile \
-    ahap_public::trusted_owner_other_ahap_types_use_same_public_create_read_and_restart -- --exact
   smoke bezbrowser_smoke.py browser-recovery-bezbrowser
   cargo test --locked --manifest-path crates/herder/Cargo.toml --test browser_registration \
     auto_continue_repeat_notifies_parent_after_exactly_one_prompt -- --ignored

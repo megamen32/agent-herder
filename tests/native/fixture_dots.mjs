@@ -57,7 +57,7 @@ function installDot(initial, draft, mountMs, ackMs, tbo, room, twin, locale) {
       chip.className = "group/composer-attachment";
       if (image) { name.alt = file.name; loading.setAttribute("role", "progressbar"); loading.setAttribute("aria-label", (ru ? "Загрузка " : "Uploading ") + file.name); }
       else { name.className = "truncate"; name.textContent = file.name; loading.setAttribute("data-loading-indicator", ""); loading.textContent = ru ? "Загрузка" : "Uploading"; }
-      remove.setAttribute("aria-label", (ru ? "Удалить " : "Remove ") + file.name);
+      remove.setAttribute("aria-label", ru ? `Удалить «${file.name}»` : "Remove " + file.name);
       const entry = {file, chip, ready: false, text: null};
       remove.onclick = () => { pending = pending.filter(item => item !== entry); chip.remove(); if (!pending.length) uploads.remove(); };
       pending.push(entry); chip.append(name, loading, remove); row.append(chip); slot.append(uploads);

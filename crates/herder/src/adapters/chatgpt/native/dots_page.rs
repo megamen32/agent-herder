@@ -235,7 +235,7 @@ async function chatGptDots(request, {get, fail, sameAccount, visible}) {
         const name = chipName(chip);
         const buttons = Array.from(chip.querySelectorAll('button')).filter(button => {
           const label = button.getAttribute('aria-label');
-          return !!name && !!label && label !== name && label.endsWith(name);
+          return !!name && !!label && label !== name && label.includes(name);
         });
         if (buttons.length === 1) buttons[0].click();
       }
