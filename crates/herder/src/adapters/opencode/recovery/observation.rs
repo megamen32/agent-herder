@@ -6,12 +6,16 @@ pub(super) fn derive_observation(
     switched_from: Option<&ModelRef>,
 ) -> Option<Observation> {
     let busy = session.time.busy?;
+    let running = session.time.idle.is_none_or(|idle| idle < busy);
     let model = session.model?;
     if session.project_id.is_empty()
         || session.parent_id.is_some()
         || session.fork.is_some()
         || session.revert.is_some()
-        || session.time.archived.is_some()
+        || crate::adapters::opencode::watchdog::archive_blocks_live_status(
+            running,
+            session.time.archived.is_some(),
+        )
         || !Path::new(&session.location.directory).is_absolute()
         || busy == 0
         || session.time.created > busy
@@ -40,7 +44,7 @@ pub(super) fn derive_observation(
     } else {
         recent
     };
-    let (input, turn_id, failure) = if session.time.idle.is_none_or(|idle| idle < busy) {
+    let (input, turn_id, failure) = if running {
         if session.time.idle.is_none() && session.outcome.is_some()
             || session.outcome.as_deref() == Some("interrupted")
         {

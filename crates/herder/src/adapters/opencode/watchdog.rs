@@ -129,13 +129,18 @@ fn watchdog_live_status_blocks_permission_archive_and_failed_turns() {
     }
 }
 
+// Archiving hides idle sessions; it does not finish an active native turn.
+pub(super) fn archive_blocks_live_status(busy: bool, archived: bool) -> bool {
+    archived && !busy
+}
+
 fn live_status(
     busy: bool,
     permission: bool,
     archived: bool,
     outcome: Option<&str>,
 ) -> Option<&'static str> {
-    match (busy, permission || archived, outcome) {
+    match (busy, permission || archive_blocks_live_status(busy, archived), outcome) {
         (_, true, _) => None,
         (true, _, _) => Some("running"),
         (false, _, None | Some("succeeded")) => Some("idle"),
