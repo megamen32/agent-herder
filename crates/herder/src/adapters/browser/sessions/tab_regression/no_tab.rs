@@ -476,10 +476,10 @@ async fn a_429_of_the_page_itself_silences_the_round_over_old_chats() {
         sessions.drafts.bind(&draft.id, REMOTE, "input", "bezbrowser-tab-404").unwrap();
         let id = config.provider.public_draft(&draft);
         assert!(asked_by(Asker::Background, sessions.messages(&config, &id, 10)).await.is_err(), "{name}: the page shows no chat");
-        let in_two_minutes = chrono::Utc::now().timestamp_millis() as u64 + 120_000;
-        let next = asked_by(Asker::Background, async { book(name, "another-old-chat", in_two_minutes) }).await;
+        let in_five_minutes = chrono::Utc::now().timestamp_millis() as u64 + 300_000;
+        let next = asked_by(Asker::Background, async { book(name, "another-old-chat", in_five_minutes) }).await;
         assert_eq!(next.is_err(), limited, "{name}: {next:?}");
-        assert_eq!(book(name, "asked-for", in_two_minutes + 61_000), Ok(()), "{name}: somebody who asked is not held back");
+        assert_eq!(book(name, "asked-for", in_five_minutes + 61_000), Ok(()), "{name}: somebody who asked is not held back");
         sessions.close().await;
     }
 }
