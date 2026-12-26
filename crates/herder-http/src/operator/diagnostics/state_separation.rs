@@ -352,3 +352,6 @@ mod tests {
         assert_eq!(view["unknown"], json!(["session_stop", "quota_policy"]));
     }
 }
+
+#[cfg(test)]
+mod http_tests;
