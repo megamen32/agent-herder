@@ -448,7 +448,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok()
         .map(|p| OpenCodeAuth::new(env::var("OPENCODE_SERVER_USERNAME").unwrap_or_else(|_| "opencode".into()), p));
     let peer = OpenCodeConnection::open(instance, &config, auth).await?;
-    let profile = Profile::new("opencode", METHODS).map_err(|e| e.message)?.with_local_manifest().with_launcher_caps(&["liveEmptyValid", "liveEmptyComplete", "coldErrorRecovery", "stopFence", "operatorQuestion", "suppressNonpersonalNotice", "quotaFallback", "inventory", "nativeInventory"]);
+    let profile = Profile::new("opencode", METHODS).map_err(|e| e.message)?.with_local_manifest().with_launcher_caps(&["liveEmptyValid", "liveEmptyComplete", "coldErrorRecovery", "stopFence", "operatorQuestion", "suppressNonpersonalNotice", "quotaFallback", "inventory", "nativeInventory", "permissionReplyReadbackV1"]);
     events::serve(profile.with_synthetic_queue(peer.api().has_synthetic_queue), peer).await?;
     Ok(())
 }

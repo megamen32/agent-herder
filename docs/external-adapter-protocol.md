@@ -274,6 +274,8 @@ reread target state. A JSON-RPC ID is not a deduplication key.
 | `forkSession` | id, message? | ControlResult | O | once |
 | `resumeSession` | id | {ok:boolean,error?,notSubmitted?:boolean,nonRetryable?:boolean,admitted?:boolean,quotaBlock?} | O | once |
 | `respondPermission` | id, permissionId, response:allow/deny, remember?:boolean | {ok:boolean,error?} | R | once |
+
+For a declared `permissionReplyReadbackV1:true` capability, a non-remembered response additionally returns `permissionReplyReceipt` with `receiptType:permission-reply-readback-v1`, exact `sessionId`, `permissionId`, attempted `response`, literal `acknowledged` and `state:request_gone|unknown`. `request_gone` requires a successful addressed reply and a complete exact session post-read that no longer includes the ID; it does **not** prove which decision was applied. Unverifiable results stay unknown and non-retryable. The legacy `ok` remains the transport acknowledgement, not this evidence; no automatic or opposite retry is authorized by either.
 | `setPermissions` | id, options:SetPermissionsOptions | {ok:boolean,error?} | R | once |
 | `setServiceTier` | id, tier:normal/fast | SessionServiceTierResult | O | once |
 | `changeModel` | id, model | ControlResult | O | once |
