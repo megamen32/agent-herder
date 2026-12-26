@@ -16,14 +16,14 @@ import {
   conversationIdFromUrl, historyRefetchScript,
   admitCreate, auditRecord, busyRefusal, claimTab, classifyTool, clearScript, commandGate, focusScript,
   initialState, keyEventParams, openTabCount, parseCall, parseHoldTabs, releaseTab, syncTargets,
-  tabIdFor, tabListing, targetIdFor, themeScript, toolError, toolResult, uploadScript, loseClickAck, recoveryObservation,
+  tabIdFor, tabListing, targetIdFor, themeScript, toolError, toolResult, uploadScript, loseClickAck, recoveryObservation, savedScriptRead, savedScript,
 } from "./fake_bezbrowser_core.mjs";
 
 const DEFAULT_TTL_MS = 5 * 60 * 1000;
 const TOOLS = [
   "browser_status", "browser_tabs", "browser_tab_claim", "browser_tab_release", "browser_cdp",
   "browser_evaluate", "browser_type", "browser_key", "browser_files_upload", "browser_script_save",
-  "browser_script_events",
+  "browser_script_events", "browser_script_get", "browser_script_list",
 ].map(name => ({ name, description: "fake bezbrowser", inputSchema: { type: "object" } }));
 
 function parseArgv(argv) {
@@ -89,6 +89,7 @@ async function main() {
   const events = [];
   let seq = 0;
   const scripts = new Map();
+  let scriptRevision = 0;
   const cdp = connect(options.cdpUrl, message => {
     if (message.method !== "Runtime.bindingCalled" || message.params?.name !== "__bzEmit") return;
     const targetId = [...sessions].find(([, sessionId]) => sessionId === message.sessionId)?.[0];
@@ -220,6 +221,7 @@ async function main() {
   };
 
   const script = async (name, args) => {
+    if (name === "browser_script_get" || name === "browser_script_list") return savedScriptRead([...scripts.values()], name, args);
     if (name === "browser_script_events") {
       const hit = events.filter(e => e.seq > (args.since ?? 0) && (!args.script || e.script === args.script)
         && (args.tabId === undefined || e.tabId === args.tabId)).slice(0, args.limit ?? 100);
@@ -232,8 +234,8 @@ async function main() {
       `if(location.origin!=="https://chatgpt.com")return;${args.code}\n})()`;
     await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source }, sessionId);
     await cdp.send("Runtime.evaluate", { expression: source, returnByValue: true }, sessionId).catch(() => {});
-    scripts.set(args.name, { tabId: args.scope.tabId });
-    return toolResult({ revision: scripts.size, armed: args.scope.leaseId !== undefined });
+    scripts.set(args.name, savedScript(args, options.browserId, { id: scripts.get(args.name)?.id ?? randomUUID(), revision: ++scriptRevision, now: Date.now() }));
+    return toolResult({ revision: scriptRevision, armed: args.scope.leaseId !== undefined });
   };
 
   const callTool = async (name, args) => {
