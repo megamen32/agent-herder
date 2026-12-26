@@ -78,3 +78,34 @@ async fn two_tabs_on_the_dot_are_read_from_the_newest_instead_of_refused() {
     let claims = mcp.0.lock().unwrap();
     assert_eq!(claims.first().map(|c| c["tabId"].clone()), Some(json!(935)), "{claims:?}");
 }
+
+/// Live pro100, 26.12.2026: a blank tab turned into the Dot's page, herder no longer knew it as its own, and 13 such copies
+/// kept the profile full. The room lives on the server and another tab shows it: a quiet copy goes, the last one stays.
+#[tokio::test]
+async fn a_full_profile_closes_a_quiet_copy_of_a_dot_another_tab_shows() {
+    struct Copies(Arc<Browser>, std::sync::Mutex<Vec<u64>>);
+    impl BrowserMcp for Copies {
+        fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
+            let mut closed = self.1.lock().unwrap();
+            if tool == "browser_tabs" && args["action"] == "list" {
+                let tabs: Vec<_> = (1..=super::super::tab_open::HARD_CEILING as u64).filter(|id| !closed.contains(id))
+                    .map(|id| json!({"tabId": id, "windowId": 1, "active": id == 1, "url": DOT_URL})).collect();
+                return Ok(json!({"tabs": tabs, "leases": []}));
+            }
+            if tool == "browser_tabs" && args["action"] == "close" { closed.push(args["tabId"].as_u64().unwrap()); }
+            drop(closed);
+            if args["params"]["expression"].as_str().is_some_and(|expr| expr.contains("data-chatgpt-selection-message-id")) {
+                return Ok(json!({"result": {"value": {"marker": null, "href": DOT_URL, "editors": [0], "files": 0, "stop": [false], "user": false}}}));
+            }
+            self.0.call(tool, args)
+        }
+    }
+    let home = tempfile::tempdir().unwrap();
+    let browser = Arc::new(Browser::default());
+    let copies = Arc::new(Copies(browser.clone(), Default::default()));
+    let mut config = config(home.path(), browser);
+    config.bezbrowser = Some(copies.clone());
+    assert!(super::super::tab_open::open_now(&config, super::super::tab_choice::Intent::Fresh, &[]).await.is_ok());
+    let closed = copies.1.lock().unwrap().clone();
+    assert!(!closed.is_empty() && !closed.contains(&1) && !closed.contains(&(super::super::tab_open::HARD_CEILING as u64)), "{closed:?}");
+}

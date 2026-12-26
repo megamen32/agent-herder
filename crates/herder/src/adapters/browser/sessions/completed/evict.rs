@@ -49,10 +49,10 @@ fn read_page(v: &Value) -> bool {
 }
 
 /// A Dot page herder opened: the room lives on the server, so a quiet page with an empty composer
-/// loses nothing when closed. It never carries a draft marker; the owner's own Dot tab (not
-/// `herder`'s) is never one.
-fn dot_page(v: &Value, remote: &str, herder: bool) -> bool {
-    herder
+/// loses nothing when closed. It never carries a draft marker. `may_go`: herder's own tab or a spare copy;
+/// the owner's only Dot tab is never one.
+fn dot_page(v: &Value, remote: &str, may_go: bool) -> bool {
+    may_go
         && crate::adapters::chatgpt::dots::is_session(remote)
         && settled(v)
         && empty_composer(v)
@@ -124,7 +124,7 @@ pub(in crate::adapters::browser) async fn one(
             return Ok((home(&v), v));
         };
         if crate::adapters::chatgpt::dots::is_session(remote) {
-            return Ok((dot_page(&v, remote, slot.herder), v));
+            return Ok((dot_page(&v, remote, slot.herder || slot.used == Use::Spare), v));
         }
         if memory.remembered_tab(&format!("readtab:{}", slot.id)).ok().flatten().is_some() {
             return Ok((read_page(&v), v));

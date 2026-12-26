@@ -409,6 +409,7 @@ return Object.assign(async function useChatGptComposer(request, {list, firstInve
     }, options);
     return `[data-herder-upload="${request.ticket}"]`;
   }
+  // A refusal names the step (never page text): it goes to native-diag.log.
   if (request.op === 'fill') {
     const {editor, form} = controls(id);
     const uploaded = witness?.uploadedInput;
@@ -417,7 +418,7 @@ return Object.assign(async function useChatGptComposer(request, {list, firstInve
       contextValid: Boolean(prepared(editor) && !witness.started && (cdpInserted || empty(editor)) &&
         (uploaded ? remoteBatch?.captured && remoteBatch.form === form && !remoteBatch.changed : clean(form))),
       ready: true, expired: false});
-    if (initial !== 'ready') return initial === 'unknown' ? 'unknown' : false;
+    if (initial !== 'ready') return initial === 'unknown' ? 'unknown' : 'refused:before';
     const attachments = request.attachments ?? [];
     witness.started = true; witness.typed = text;
     const listeners = watchSend(form);
@@ -436,16 +437,16 @@ return Object.assign(async function useChatGptComposer(request, {list, firstInve
     // through the same decision, with outside Send taking precedence.
     for (let i = 0; attachments.length && i < 100 && !batch; ++i) {
       const decision = preflight(false);
-      if (decision !== 'wait') return decision === 'unknown' ? 'unknown' : false;
+      if (decision !== 'wait') return decision === 'unknown' ? 'unknown' : 'refused:picker';
       batch = prepareFiles(form, attachments);
       if (!batch) await pause(100);
     }
     const hydrated = preflight(!attachments.length || Boolean(batch), true);
-    if (hydrated !== 'ready') return hydrated === 'unknown' ? 'unknown' : false;
+    if (hydrated !== 'ready') return hydrated === 'unknown' ? 'unknown' : 'refused:hydrated';
     editor.focus();
     const focused = preflight(true);
-    if (focused !== 'ready') return focused === 'unknown' ? 'unknown' : false;
-    if (document.activeElement !== editor) return false;
+    if (focused !== 'ready') return focused === 'unknown' ? 'unknown' : 'refused:focus';
+    if (document.activeElement !== editor) return 'refused:not_active';
     // Chromium's command fires the input event in this task; a still-hydrating editor ignores it, so retry while empty.
     if (text && !cdpInserted) {
       let accepted = false;
@@ -454,21 +455,21 @@ return Object.assign(async function useChatGptComposer(request, {list, firstInve
       try { for (let i = 0; i < 10 && !accepted && (!i || (!witness.outsideSend && empty(editor))); ++i) { if (i) await pause(100); const {command, value} = insertCommand(text); document.execCommand(command, false, value); } }
       finally { editor.removeEventListener('input', input); }
       if (witness.outsideSend) return 'unknown';
-      if (!accepted) return false;
+      if (!accepted) return 'refused:input_ignored';
     }
-    if (text && draft(editor) !== text) return false;
+    if (text && draft(editor) !== text) return `refused:text_differs_${draft(editor)?.length ?? 'none'}_of_${text.length}`;
     delete globalThis.__herderCdpInsertTextTicket;
     if (recovery) editor.addEventListener('input', () => { witness.draftChanged = true; }, options);
     uploaded?.removeAttribute('data-herder-upload');
     if (batch && !uploaded) {
-      if (controls(id).form !== form || !clean(form) || draft(editor) !== text) return false;
+      if (controls(id).form !== form || !clean(form) || draft(editor) !== text) return 'refused:before_files';
       witness.batch = batch;
       stageFiles(form, batch, listeners);
     }
     for (let i = 0; i < (batch ? 100 : 20); ++i) {
       const ready = controls(id);
       if (witness.outsideSend) return 'unknown';
-      if (ready.editor !== editor || !prepared(editor) || draft(editor) !== text || batch?.changed) return false;
+      if (ready.editor !== editor || !prepared(editor) || draft(editor) !== text || batch?.changed) return 'refused:changed';
       const expected = staged(form, batch);
       if (ready.button && expected) {
         witness.expected = expected;
@@ -476,7 +477,7 @@ return Object.assign(async function useChatGptComposer(request, {list, firstInve
       }
       await pause(batch ? 100 : 50);
     }
-    return false;
+    return 'refused:no_send_button';
   }
   // When a blank target gains a native route, it must be the site's own
   // transition in this document. A link, Back, redirect to a second chat
