@@ -150,7 +150,7 @@ impl OAuthService {
     ) -> Result<(), Denied> {
         let identity = sso_identity(headers).await?;
         let owner = self.owner_subject().await;
-        if identity.is_some_and(|name| name == owner || reader == Some(name.as_str())) {
+        if admits(identity.as_deref(), &owner, reader) {
             Ok(())
         } else {
             Err(Denied::new(
@@ -421,4 +421,29 @@ async fn sso_identity(headers: &HeaderMap) -> Result<Option<String>, Denied> {
         .get("X-GPTAdmin-User")
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned))
+}
+
+/// Who passes: the owner, or the one named reader. Nobody without an identity.
+fn admits(identity: Option<&str>, owner: &str, reader: Option<&str>) -> bool {
+    identity.is_some_and(|name| name == owner || reader == Some(name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::admits;
+
+    #[test]
+    fn only_the_owner_and_the_named_reader_are_admitted() {
+        for (identity, reader, expected) in [
+            (Some("owner"), None, true),
+            (Some("owner"), Some("agent-qa"), true),
+            (Some("agent-qa"), Some("agent-qa"), true),
+            (Some("agent-qa"), None, false),
+            (Some("other"), Some("agent-qa"), false),
+            (None, Some("agent-qa"), false),
+            (None, None, false),
+        ] {
+            assert_eq!(admits(identity, "owner", reader), expected, "{identity:?} {reader:?}");
+        }
+    }
 }
