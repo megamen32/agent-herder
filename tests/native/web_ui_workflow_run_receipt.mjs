@@ -116,10 +116,10 @@ try {
 
  // Workflow cancellation uses the existing exact-run receipt. All writes here are synthetic intercepted requests.
  const cancellations=[];
- for(const mode of ['accepted-list-fail','accepted-stale-read','accepted-terminal','refused','unknown','foreign','decline','parallel']){
+ for(const mode of ['accepted-list-fail','accepted-stale-read','accepted-terminal','refused','unknown','foreign','decline','parallel','settled-same-ms','unknown-settled','unknown-older','refused-settled']){
   const page=await browser.newPage({viewport:{width:1363,height:820}});
   const runs=[{...run,id:'cancel-a',state:'queued',metadata:{workflow:'cancel-A'}},{...run,id:'cancel-b',state:'waiting',metadata:{workflow:'cancel-B'}},{...run,id:'cancel-c',state:'running',metadata:{workflow:'cancel-C'}},{...run,id:'cancel-d',state:'completed',metadata:{workflow:'cancel-D'}},{...run,id:'cancel-e',state:'cancelling',metadata:{workflow:'cancel-E'}}];
-  let writes=[],dialogs=[],readCount=0,holdRead=false,releaseRead,oldReadStarted=false,releaseWrites=[];
+  let writes=[],dialogs=[],readCount=0,holdRead=false,releaseRead,oldReadStarted=false,releaseWrites=[],settledRead=false;
   page.on('dialog',async dialog=>{dialogs.push(dialog.message());if(mode==='decline')await dialog.dismiss();else await dialog.accept();});
   try{
    await page.route('**/*',async route=>{
@@ -129,8 +129,8 @@ try {
     if(m==='POST'&&/^\/api\/workflow-runs\/cancel-[ab]\/cancel$/.test(p)){
      const id=p.split('/')[3];writes.push(id);
      if(mode==='parallel')await new Promise(resolve=>releaseWrites.push(resolve));
-     if(mode==='refused')return route.fulfill({status:409,json:{error:'Synthetic cancel refused',admissionUnknown:false}});
-     if(mode==='unknown')return route.fulfill({status:409,json:{error:'Synthetic unknown',admissionUnknown:true}});
+     if(['refused','refused-settled'].includes(mode))return route.fulfill({status:409,json:{error:'Synthetic cancel refused',admissionUnknown:false}});
+     if(['unknown','unknown-settled','unknown-older'].includes(mode))return route.fulfill({status:409,json:{error:'Synthetic unknown',admissionUnknown:true}});
      const row=runs.find(x=>x.id===id);return route.fulfill({json:{run:{...row,id:mode==='foreign'?'foreign-id':id,state:mode==='accepted-terminal'?'cancelled':'cancelling',updated_at_ms:2000}}});
     }
     if(m!=='GET'){writes.push(m+':'+p);return route.abort();}
@@ -138,7 +138,7 @@ try {
     if(p===`/api/workflows/${name}`)return route.fulfill({json:{workflow:definition}});
     if(p===`/api/workflows/${name}/graph`)return route.fulfill({json:{graph:{revision:1,nodes:[]}}});
     if(p==='/api/workflow-automations')return route.fulfill({json:{automations:[]}});
-    if(p==='/api/workflow-runs'){readCount++;if(holdRead){holdRead=false;oldReadStarted=true;await new Promise(resolve=>releaseRead=resolve);}if(writes.length&&['accepted-list-fail','accepted-terminal'].includes(mode))return route.fulfill({status:503,json:{error:'Synthetic cancel list unavailable'}});return route.fulfill({json:{runs}});}
+    if(p==='/api/workflow-runs'){readCount++;if(holdRead){holdRead=false;oldReadStarted=true;await new Promise(resolve=>releaseRead=resolve);}if(writes.length&&!settledRead&&['accepted-list-fail','accepted-terminal','settled-same-ms'].includes(mode))return route.fulfill({status:503,json:{error:'Synthetic cancel list unavailable'}});return route.fulfill({json:{runs:settledRead?runs.map(row=>row.id==='cancel-a'?{...row,state:'cancelled',updated_at_ms:mode==='unknown-older'?500:2000}:row):runs}});}
     if(p.endsWith('/graph'))return route.fulfill({json:{graph:{nodes:[]}}});
     if(p.endsWith('/state'))return route.fulfill({json:{state:[]}});
     return route.fulfill({json:{sessions:[],total:0,applied:{},hosts:[],machines:[],jobs:[],items:[],choices:[],requests:[],projects:[],overview:[],adapters:[]}});
@@ -155,12 +155,18 @@ try {
    }else await cancel('cancel-A').click();
    if(mode!=='decline'){await page.waitForFunction(()=>(!document.querySelector('button[aria-label="Отменить запуск cancel-A"]')||!document.querySelector('button[aria-label="Отменить запуск cancel-A"]').disabled||document.body.textContent.includes('Исход отмены неизвестен')));await page.waitForTimeout(100);}
    if(releaseRead){releaseRead();await page.waitForTimeout(100);}
+   if(['settled-same-ms','unknown-settled','unknown-older','refused-settled'].includes(mode)){
+    settledRead=true;const before=readCount;await active.locator('.workflow-run-row').filter({hasText:'cancel-A'}).click();
+    for(let i=0;i<50&&readCount===before;i++)await new Promise(r=>setTimeout(r,20));assert.ok(readCount>before);
+    await page.waitForFunction(()=>!document.body.textContent.includes('Загружаю инспекцию…'));await page.waitForTimeout(50);
+   }
+
    let all=await page.locator('.workflow-page').innerText();const row=active.locator('.workflow-run-row').filter({hasText:'cancel-A'}),otherEnabled=mode==='parallel'?await cancel('cancel-B').count()===0:await cancel('cancel-B').isEnabled();
-   let terminalConfirmed=false;if(mode==='accepted-terminal'){await page.getByRole('button',{name:/История запусков/}).click();const terminalRow=page.getByRole('region',{name:'История запусков',exact:true}).locator('.workflow-run-row').filter({hasText:'cancel-A'});terminalConfirmed=await terminalRow.count()===1&&(await terminalRow.innerText()).includes('Отменён');all+=' '+await page.locator('.workflow-page').innerText();await page.getByRole('button',{name:/Активные запуски/}).click();}
+   let terminalConfirmed=false;if(['accepted-terminal','settled-same-ms','unknown-settled','unknown-older','refused-settled'].includes(mode)){await page.getByRole('button',{name:/История запусков/}).click();const terminalRow=page.getByRole('region',{name:'История запусков',exact:true}).locator('.workflow-run-row').filter({hasText:'cancel-A'});terminalConfirmed=await terminalRow.count()===1&&(await terminalRow.innerText()).includes('Отменён');all+=' '+await page.locator('.workflow-page').innerText();await page.getByRole('button',{name:/Активные запуски/}).click();}
    cancellations.push({mode,buttons,terminal,writes,confirmed:await row.count()===1&&(await row.innerText()).includes('Отменяется')&&await cancel('cancel-A').count()===0,terminalConfirmed,unknown:all.includes('Исход отмены неизвестен'),refusal:all.includes('Synthetic cancel refused'),refreshFailed:all.includes('Synthetic cancel list unavailable'),dialog:dialogs.every(text=>text.includes('cancel-A')||text.includes('cancel-B'))&&dialogs.length>0,otherEnabled,inspectionLoading:await page.getByText('Загружаю инспекцию…',{exact:true}).count(),aEnabled:await cancel('cancel-A').count()===1&&await cancel('cancel-A').isEnabled()});
   }finally{if(releaseRead)releaseRead();releaseWrites.forEach(fn=>fn());await page.close();}
  }
  console.log('workflow cancel receipts',JSON.stringify(cancellations));
- for(const item of cancellations){assert.deepEqual(item.buttons,[1,1,1,0],item.mode);assert.equal(item.terminal,0);assert.equal(item.dialog,true);assert.equal(item.otherEnabled,true);assert.deepEqual(item.writes,item.mode==='decline'?[]:item.mode==='parallel'?['cancel-a','cancel-b']:['cancel-a']);const confirmed=['accepted-list-fail','accepted-stale-read','parallel'].includes(item.mode);assert.equal(item.confirmed,confirmed,item.mode);assert.equal(item.unknown,['unknown','foreign'].includes(item.mode),item.mode);assert.equal(item.refusal,item.mode==='refused',item.mode);assert.equal(item.refreshFailed,['accepted-list-fail','accepted-terminal'].includes(item.mode),item.mode);assert.equal(item.terminalConfirmed,item.mode==='accepted-terminal',item.mode);assert.equal(item.inspectionLoading,0,item.mode);assert.equal(item.aEnabled,['refused','decline'].includes(item.mode),item.mode);}
+ for(const item of cancellations){assert.deepEqual(item.buttons,[1,1,1,0],item.mode);assert.equal(item.terminal,0);assert.equal(item.dialog,true);assert.equal(item.otherEnabled,true);assert.deepEqual(item.writes,item.mode==='decline'?[]:item.mode==='parallel'?['cancel-a','cancel-b']:['cancel-a']);const confirmed=['accepted-list-fail','accepted-stale-read','parallel'].includes(item.mode);assert.equal(item.confirmed,confirmed,item.mode);assert.equal(item.unknown,['unknown','foreign','unknown-older'].includes(item.mode),item.mode);assert.equal(item.refusal,item.mode==='refused',item.mode);assert.equal(item.refreshFailed,['accepted-list-fail','accepted-terminal'].includes(item.mode),item.mode);assert.equal(item.terminalConfirmed,['accepted-terminal','settled-same-ms','unknown-settled','unknown-older','refused-settled'].includes(item.mode),item.mode);assert.equal(item.inspectionLoading,0,item.mode);assert.equal(item.aEnabled,['refused','decline'].includes(item.mode),item.mode);}
 
 }finally{await browser.close();}
