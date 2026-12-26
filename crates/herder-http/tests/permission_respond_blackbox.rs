@@ -791,3 +791,6 @@ async fn several_pending_requests_are_answered_in_native_order_one_at_a_time() {
 async fn unknown_first_request_does_not_advance_to_next_or_replay() {
     run_case("multi_unknown").await;
 }
+
+#[path = "fixtures/session_rename_cases.rs"]
+mod session_rename_cases;

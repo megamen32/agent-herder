@@ -18,18 +18,18 @@ pub(super) fn cutoff(now_secs: u64) -> Option<String> {
 }
 
 /// Settles the unknown intents of one session that are old enough, except those whose key starts
-/// with `keep_prefix` (a create's first send is reconciled by its own task), and the
+/// with `keep_prefix` (a create's first send is reconciled by its own task) or a verified rename, and the
 /// dispatch phases that keep them in flight. They end as `rejected`, the state a send takes
 /// when no receipt will ever confirm it. Returns how many were settled.
 pub(super) fn stale_unknown(c: &Connection, principal: &str, session: &str, keep_prefix: &str, now_secs: u64) -> rusqlite::Result<usize> {
     let Some(before) = cutoff(now_secs) else { return Ok(0) };
     let like = format!("{keep_prefix}%");
-    let stale = "principal=?1 AND target=?2 AND request_key NOT LIKE ?3 AND state='unknown' AND native_receipt IS NULL AND updated_at<?4";
+    let stale = "i.principal=?1 AND i.target=?2 AND i.request_key NOT LIKE ?3 AND i.state='unknown' AND i.native_receipt IS NULL AND i.updated_at<?4 AND NOT ({RENAME_METADATA})".replace("{RENAME_METADATA}",crate::application::scoped_stop::session_rename::RENAME_METADATA);
     c.execute(
-        &format!("UPDATE humanstop_dispatches SET phase='finished', updated_at=?5 WHERE phase IN ('claimed','handing_off') AND intent_id IN (SELECT intent_id FROM intents WHERE {stale})"),
+        &format!("UPDATE humanstop_dispatches SET phase='finished', updated_at=?5 WHERE phase IN ('claimed','handing_off') AND intent_id IN (SELECT i.intent_id FROM intents i WHERE {stale})"),
         params![principal, session, like, before, before],
     )?;
-    c.execute(&format!("UPDATE intents SET state='rejected', updated_at=?5 WHERE {stale}"), params![principal, session, like, before, before])
+    c.execute(&format!("UPDATE intents AS i SET state='rejected', updated_at=?5 WHERE {stale}"), params![principal, session, like, before, before])
 }
 
 #[test]
@@ -43,14 +43,14 @@ fn an_intent_counts_as_old_after_the_settling_window() {
 fn only_old_unknown_continuations_of_the_session_are_settled() {
     let c = Connection::open_in_memory().unwrap();
     c.execute_batch(
-        "CREATE TABLE intents(intent_id, principal, target, request_key, state, native_receipt, updated_at);
+        "CREATE TABLE intents(intent_id, principal, target, request_key, state, native_receipt, updated_at, task_id, payload_hash);
          CREATE TABLE humanstop_dispatches(intent_id, phase, updated_at);
-         INSERT INTO intents VALUES ('old','p','s','auto-continue:a','unknown',NULL,'2026-12-18T05:40:00Z');
-         INSERT INTO intents VALUES ('fresh','p','s','auto-continue:b','unknown',NULL,'2026-12-18T05:49:40Z');
-         INSERT INTO intents VALUES ('receipt','p','s','auto-continue:c','unknown','r','2026-12-18T05:40:00Z');
-         INSERT INTO intents VALUES ('other','p','t','auto-continue:d','unknown',NULL,'2026-12-18T05:40:00Z');
-         INSERT INTO intents VALUES ('manual','p','s','e2e-manual:f','unknown',NULL,'2026-12-18T05:40:00Z');
-         INSERT INTO intents VALUES ('plain','p','s','create-prompt:e','unknown',NULL,'2026-12-18T05:40:00Z');
+         INSERT INTO intents(intent_id,principal,target,request_key,state,native_receipt,updated_at) VALUES ('old','p','s','auto-continue:a','unknown',NULL,'2026-12-18T05:40:00Z');
+         INSERT INTO intents(intent_id,principal,target,request_key,state,native_receipt,updated_at) VALUES ('fresh','p','s','auto-continue:b','unknown',NULL,'2026-12-18T05:49:40Z');
+         INSERT INTO intents(intent_id,principal,target,request_key,state,native_receipt,updated_at) VALUES ('receipt','p','s','auto-continue:c','unknown','r','2026-12-18T05:40:00Z');
+         INSERT INTO intents(intent_id,principal,target,request_key,state,native_receipt,updated_at) VALUES ('other','p','t','auto-continue:d','unknown',NULL,'2026-12-18T05:40:00Z');
+         INSERT INTO intents(intent_id,principal,target,request_key,state,native_receipt,updated_at) VALUES ('manual','p','s','e2e-manual:f','unknown',NULL,'2026-12-18T05:40:00Z');
+         INSERT INTO intents(intent_id,principal,target,request_key,state,native_receipt,updated_at) VALUES ('plain','p','s','create-prompt:e','unknown',NULL,'2026-12-18T05:40:00Z');
          INSERT INTO humanstop_dispatches VALUES ('old','handing_off','2026-12-18T05:40:00Z');
          INSERT INTO humanstop_dispatches VALUES ('fresh','handing_off','2026-12-18T05:49:40Z');",
     )
@@ -69,4 +69,23 @@ fn only_old_unknown_continuations_of_the_session_are_settled() {
     assert_eq!(phase, "finished");
     let phase: String = c.query_row("SELECT phase FROM humanstop_dispatches WHERE intent_id='fresh'", [], |r| r.get(0)).unwrap();
     assert_eq!(phase, "handing_off");
+}
+
+
+#[test]
+fn old_rename_is_not_settled_as_a_send_but_spoofed_key_is() {
+    let c=crate::store::unfenced_schema();
+    let id=format!("rename:{}","a".repeat(64));
+    let task=format!("task:{id}");
+    let key="panel-rename-v1:11111111-2222-4333-8444-555555555555";
+    let payload=format!("rename-v1:{}","b".repeat(64));
+    let at="2026-12-18T05:40:00Z";
+    c.execute("INSERT INTO intents VALUES(?1,?2,'p','s',?3,?4,'unknown',NULL,?5,?5,'')",
+        params![id,task,key,payload,at]).unwrap();
+    c.execute("INSERT INTO intents VALUES('mcp-delivery-intent:spoof','spoof','p','s','panel-rename-v1:aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee','sha256-dispatch-v1:spoof','unknown',NULL,?1,?1,'')",[at]).unwrap();
+    assert_eq!(stale_unknown(&c,"p","s","create-prompt:",1_797_573_000).unwrap(),1);
+    let state:String=c.query_row("SELECT state FROM intents WHERE intent_id=?1",[&id],|r|r.get(0)).unwrap();
+    assert_eq!(state,"unknown");
+    let delivery:String=c.query_row("SELECT state FROM intents WHERE intent_id='mcp-delivery-intent:spoof'",[],|r|r.get(0)).unwrap();
+    assert_eq!(delivery,"rejected");
 }
