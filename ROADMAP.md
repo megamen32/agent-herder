@@ -13,7 +13,6 @@
 
 - [ ] Web UI on Rust herder-http (#761): these UI features answer "unavailable" because no Rust backend exists yet: minimax herder exec policy; permission mode change (read-only session state is count-only; one-shot replies have a scoped owner panel path only for declared `permissionReplyReadbackV1` and `permissionReplyDetailV1` adapters; the first answerable native-order request is shown with total pending count including native-only requests, never auto-answered or batched; other owners require the native window, no persistent grants or public raw-ID reply); codex→opencode conversion; interactive visualization graph (selectable message/file/subagent graph with time playback); adapter events, enable/disable, project-launch, RAG reindex/clear. `discover_instance` attaches capabilities only on the AHAP OpenCode owner, so attach buttons stay hidden for other owners. Session target to another host is declared without probing the directory.
 
-- [ ] #761 quota wait: the chat shows one line from the recovery scanner (#1304). The older read endpoint `operator/diagnostics/quota_recovery.rs` still answers `not_ported`; remove it with the panel that reads it (`QuotaRecoveryControls`).
 - #761 attachment guard source/fixture: the composer needs the verified selected owner/host/session's explicit delivery capability, preserves unsupported attachment drafts/outbox entries and refuses before sending. The Rust message route now carries verified owner-bound uploads through the existing inline delivery contract (up to 16 files, 2 MiB total); unbound old uploads require reattachment. Synthetic acceptance is separate from live rollout.
 
 
@@ -102,7 +101,6 @@
 
 # Workflow step/resume/leader follow-ups (PRs #273, #274; 2026-12-11)
 
-- [ ] Stop должен различать «ход завершён» и «прерывание не отправлено» (`native_interrupt not_sent`) — оставшееся изменение протокола. Обработка ответа в workflow уже принимает `hold:active` + `not_attempted_no_known_handoff` и оставляет `required_or_reconcile` в `Cancelling`; это покрывают `cancellation_finishes_when_hold_preceded_every_handoff` и `cancellation_waits_when_active_turn_stop_is_unconfirmed`.
 - [ ] Гонка create (`recover_only`) против cancel: in-flight create после Missing; доставлять admission или Cancel детерминированно.
 - [ ] Незавершённый dispatch не должен переноситься на изменённый позиционный вызов.
 - [ ] Явный rerun DeepSeek: новая генерация в именах сессий и delivery-ключах; уже принятые операции сохраняют старые ключи `{id}:{key}` и имя сессии без `g0`.
@@ -122,7 +120,7 @@
 Сделано (PR #753–#828): create/привязка (текст, MAIN-событие), параллельные create без очереди, чтения несмонтированных чатов через читающую вкладку (одна на профиль, закрытие при простое), пауза профиля по 429 с коротким стартом от `Retry-After`, интервал 15 с между сетевыми чтениями, `turn` (running/ended) из потока страницы в статусе сторожа, диагностика `cooldown armed via=…`.
 
 - [x] Dots: Dot — сессия `dot_<prefix>_<id>` (страница `/dots/<prefix>~<id>`, prefix — UUID или 64 hex), в списке первой (`/backend-api/tbo`, раз в 10 мин на вкладку), чтение комнаты `messaging/rooms/<id>/messages` через гейт 429 (при кулдауне — строки открытой страницы), отправка в странице Dot с квитанцией по новой своей строке; фейковый Dot в CI (`tests/native/dots_smoke.py`). Тесты только на pro100 (комната одна на аккаунт).
-- [ ] Dots, остаток: вложения в Dot; занятость Dot (сейчас всегда idle); комната отдаёт только последние 10 сообщений — догружать по `prev_cursor`; заголовок сессии «Dot» вместо id.
+- [ ] Dots, остаток: вложения в Dot.
 - [ ] Старые черновики со статусом unknown: привязка по тексту (#793/#794) покрывает новые; старые записи без текста остаются без привязки — закрыть вручную или добавить разовый reconcile.
 - [ ] Уникальные маркеры в промптах create (сейчас привязка по тексту первого сообщения; одинаковые тексты двух create различает только порядок событий).
 - [ ] Автопилот (herder-http, passive read): читать холодные чаты по одному и не чаще, чем раз в 15 с на профиль (межпроцессный интервал уже есть); использовать `turn` вместо угадывания по DOM.
