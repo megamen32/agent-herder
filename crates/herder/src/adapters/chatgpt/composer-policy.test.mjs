@@ -33,6 +33,20 @@ test('fresh baseline uses only prior evidence, even when the new prompt matches'
     assert.equal(editor.value, allowed ? '' : value);
   }
 });
+test('a leftover of a refused fill is taken out of the chat it was typed into, and of no other', async () => {
+  for (const [id, shown, expected] of [['chat', 'chat', true], ['chat', 'other', false], [null, 'chat', false]]) {
+    const form = {querySelector: () => null};
+    const editor = {value: 'ours', closest: () => form, getAttribute: () => null, focus() {},
+      select() { this.selectionStart = 0; this.selectionEnd = this.value.length; }};
+    const document = {activeElement: editor, querySelector: () => null, querySelectorAll: () => [],
+      execCommand() { editor.value = ''; }};
+    const run = runInNewContext(source + '\nuseChatGptComposer', {document, setTimeout: f => f()});
+    const result = await run({op: 'clearDraft', scope: 'one', id, text: 'ours'}, {exact: target => target === shown,
+      surface: () => ({editor, buttons: []}), sameAccount: async () => assert.fail('native already authenticated explicit cleanup')});
+    assert.equal(result, expected, `${id} on ${shown}`);
+    assert.equal(editor.value, expected ? '' : 'ours');
+  }
+});
 test('home cleanup rechecks the selected editor immediately before delete', async () => {
   for (const change of ['foreign', 'attachment', 'route', 'selection', 'retyped', 'none']) {
     let route = true, attached = false, deletes = 0;
