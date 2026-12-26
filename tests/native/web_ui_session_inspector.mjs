@@ -70,6 +70,11 @@ try {
       await view.getByText(/Векторная модель fixture-model/).waitFor();
       if(enabled){
         await view.getByText('Индекс готов · фрагментов: 5.',{exact:true}).waitFor();
+        const filters=view.getByRole('group',{name:'Среды',exact:true});
+        assert.equal(await filters.getByRole('checkbox').count(),3,'enabled search retains all source filters');
+        assert.equal(await filters.getByRole('checkbox',{name:'Codex',exact:true}).isChecked(),true);
+        assert.equal(await filters.getByRole('checkbox',{name:'ZCode',exact:true}).isChecked(),false);
+        assert.equal(await filters.getByRole('checkbox',{name:'OpenCode',exact:true}).isChecked(),false);
         await view.getByRole('textbox',{name:'Что ищем?'}).fill('fixture');
         await view.getByRole('button',{name:'Найти',exact:true}).click();
         await view.getByText('Exact synthetic result',{exact:true}).waitFor();
@@ -82,6 +87,8 @@ try {
         await view.getByRole('heading',{name:'Семантический поиск выключен',exact:true}).waitFor();
         retiredRagSettingsActions.push(await view.getByRole('button',{name:'Включить и проиндексировать',exact:true}).count());
         assert.equal(await view.getByRole('button',{name:'Найти',exact:true}).count(),0,'disabled search stays disabled');
+        assert.equal(await view.getByRole('checkbox').count(),0,'disabled RAG must not show source checkboxes without an activation action');
+        assert.equal(await view.getByRole('group',{name:'Источники',exact:true}).count(),0);
         assert.deepEqual(searches,[]);
         assert.equal(await view.getByRole('button',{name:'Удалить сохранённый индекс',exact:true}).count(),0,'paused index must not offer unavailable delete');
       }
