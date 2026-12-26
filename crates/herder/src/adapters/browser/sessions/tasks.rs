@@ -229,7 +229,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn display_observation_is_scoped_and_send_invalidates_only_display() {
+    fn display_observation_is_scoped_timestamped_and_failed_look_clears_it() {
         let config = Config {
             provider: Provider::ChatGpt,
             identity: crate::adapters::cdp::CdpTargetIdentity {node_id:"n".into(),instance_id:"i".into(),
@@ -245,30 +245,22 @@ mod tests {
             assert_eq!(row["status"],"idle");
             row["meta"]["dotDisplayActivity"].clone()
         };
-        let observe_now = |activity| DisplayLook::begin(&config,&dot).finish(activity);
-        observe_now(BrowserActivity::Busy);
+        let at=now_ms().saturating_sub(1_000);
+        observe_display(&config,&dot,at,BrowserActivity::Busy);
         assert_eq!(displayed(&config),"running");
+        let mut row=json!({"status":"idle","meta":{}});
+        decorate(&config,&dot,&mut row);
+        assert_eq!(row["meta"]["dotDisplayObservedAtMs"],at);
         let mut other=config.clone();other.scope="foreign".into();
         assert_eq!(displayed(&other),"unknown");
-        observe_now(BrowserActivity::Idle);
+        observe_display(&config,&dot,now_ms(),BrowserActivity::Idle);
         assert_eq!(displayed(&config),"idle");
-        let send=display_send(&config,&dot).unwrap();
-        observe_now(BrowserActivity::Idle);
+        // A delayed historical observation cannot displace a more recent one.
+        observe_display(&config,&dot,at,BrowserActivity::Busy);
+        assert_eq!(displayed(&config),"idle");
+        observe_display(&config,&dot,now_ms(),BrowserActivity::Unknown);
         assert_eq!(displayed(&config),"unknown");
-        drop(send);
-        assert_eq!(displayed(&config),"unknown");
-        let before_send=DisplayLook::begin(&config,&dot);
-        drop(display_send(&config,&dot).unwrap());
-        before_send.finish(BrowserActivity::Idle);
-        assert_eq!(displayed(&config),"unknown");
-        let during_send=display_send(&config,&dot).unwrap();
-        let while_pending=DisplayLook::begin(&config,&dot);
-        drop(during_send);
-        observe_now(BrowserActivity::Busy);
-        while_pending.finish(BrowserActivity::Idle);
-        assert_eq!(displayed(&config),"running");
-        observe_now(BrowserActivity::Busy);
-        observe_now(BrowserActivity::Unknown);
+        observe_display(&config,&dot,now_ms().saturating_sub(LOOK_AGAIN_MS),BrowserActivity::Busy);
         assert_eq!(displayed(&config),"unknown");
     }
 
