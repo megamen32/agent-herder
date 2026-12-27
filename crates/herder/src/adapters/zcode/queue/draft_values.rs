@@ -42,4 +42,3 @@ pub(super) fn cancellable(first: &Value, last: &Value, q: &Snapshot, target: Opt
     let turn = &last["runtime"]["activeTurnId"];
     target.is_none() && id(turn).is_some() && first["runtime"]["activeTurnId"] == *turn && q.control.extra["canStop"] == true
 }
-
