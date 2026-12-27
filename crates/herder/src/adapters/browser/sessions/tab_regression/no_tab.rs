@@ -568,19 +568,21 @@ async fn recovery_reads_failed_boundary_and_exact_parent_only_in_the_mounted_cha
 /// The saved same-chat tab never draws an editor, but a second tab already shows the chat.
 #[tokio::test(start_paused = true)]
 async fn definite_editor_refusal_uses_another_tab_before_any_input() {
-    let home = tempfile::tempdir().unwrap();
-    let (config, browser) = no_tab_config(home.path(), "other-tab-pre-input");
-    browser.broken_tab.store(888, Ordering::SeqCst);
-    *browser.chat_tab_says.lock().unwrap() = Some("fixture first".into());
-    let mut sessions = Sessions::open(&config).await.unwrap();
-    let draft = sessions.drafts.create("fixture").unwrap();
-    sessions.drafts.begin(&draft.id).unwrap();
-    sessions.drafts.bind(&draft.id, REMOTE, "input", "bezbrowser-tab-888").unwrap();
-    let id = config.provider.public_draft(&draft);
-    let result = sessions.send(&config, &id, "followup", "synthetic message", &[], None, None).await;
-    assert_eq!(result, Ok("receipt".into()), "healthy same-chat tab should take the only send");
-    assert_eq!(browser.clicks.load(Ordering::SeqCst), 1);
-    assert_eq!(browser.last_click.load(Ordering::SeqCst), 777);
-    assert_eq!(browser.created.load(Ordering::SeqCst), 0);
-    sessions.close().await;
+    for (name, mounted, clicked, created) in [("other-tab-pre-input", true, 777, 0), ("new-tab-pre-input", false, 100, 1)] {
+        let home = tempfile::tempdir().unwrap();
+        let (config, browser) = no_tab_config(home.path(), name);
+        browser.broken_tab.store(888, Ordering::SeqCst);
+        if mounted { *browser.chat_tab_says.lock().unwrap() = Some("fixture first".into()); }
+        let mut sessions = Sessions::open(&config).await.unwrap();
+        let draft = sessions.drafts.create("fixture").unwrap();
+        sessions.drafts.begin(&draft.id).unwrap();
+        sessions.drafts.bind(&draft.id, REMOTE, "input", "bezbrowser-tab-888").unwrap();
+        let id = config.provider.public_draft(&draft);
+        let result = sessions.send(&config, &id, "followup", "synthetic message", &[], None, None).await;
+        assert_eq!(result, Ok("receipt".into()), "{name}: healthy alternative should take the only send");
+        assert_eq!(browser.clicks.load(Ordering::SeqCst), 1);
+        assert_eq!(browser.last_click.load(Ordering::SeqCst), clicked);
+        assert_eq!(browser.created.load(Ordering::SeqCst), created);
+        sessions.close().await;
+    }
 }
