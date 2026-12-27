@@ -46,6 +46,22 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  qoder-red:
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target-rust-core
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            crates/herder -> ../../target-rust-core
+          save-if: false
+      - run: cargo test --locked --manifest-path crates/herder/Cargo.toml --test qoder_ahap configured_qoder_prefix
   routing:
     uses: ./.github/workflows/routing.yml
     with:
@@ -293,7 +309,7 @@ jobs:
           for c in ${{ steps.affected.outputs.crates }}; do
             m="crates/$c/Cargo.toml"
             if [ "$c" = herder ] && [ "${{ matrix.part }}" = herder ]; then
-              cargo test --locked --manifest-path "$m" --lib --bins --test ahap_opencode_lifecycle --no-fail-fast
+              cargo test --locked --manifest-path "$m" --lib --bins --test ahap_opencode_lifecycle --test qoder_ahap --no-fail-fast
               # The watchdog and auto-continue scenarios live in an integration target that no other job runs.
               cargo test --locked --manifest-path "$m" --test canonical_waits
               cargo test --locked --manifest-path "$m" --test process_diagnostics --test workflow_native_exec --test project_release_bridge
