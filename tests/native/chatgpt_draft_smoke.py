@@ -41,6 +41,17 @@ DEAF = f"""(() => {{ const send = document.querySelector("[data-testid=send-butt
   const watch = new MutationObserver(off); watch.observe(send, {{attributes: true}}); off();
   {BOX}.addEventListener("paste", () => {{ setTimeout(() => {{ delete {BOX}.__herderReadyMark; watch.disconnect(); }}, 500); }}, {{once: true}}); }})()"""
 
+# A definite refusal on the same editor: the page never enables its send button.
+NO_SEND = """(() => { const send = document.querySelector("[data-testid=send-button]");
+  const off = () => { if (!send.disabled) send.disabled = true; };
+  const watch = new MutationObserver(off); watch.observe(send, {attributes: true}); off(); })()"""
+
+# A person edits the box while the refusal is still being observed.
+CHANGED = "fixture words from a person"
+CHANGE_AFTER_INPUT = f"""(() => {{ const editor = {BOX}; editor.addEventListener("input", () => setTimeout(() => {{
+  editor.textContent = {json.dumps(CHANGED)}; editor.dispatchEvent(new Event("input", {{bubbles:true}}));
+}}, 100), {{once:true}}); }})()"""
+
 
 def typed(text):
     """Types `text` into the box the way a person does: line by line, through the browser."""
@@ -94,7 +105,22 @@ def run(stack, bins, root):
                                                   "request_key": "blink"})
     exact(wait_for(lambda: world.page(tab, READ) == DRAFT, 15), True, "the draft is back after an unconfirmed clear")
     exact(len(world.rows("send")), before, f"nothing was sent: {task['status']}")
-    return {"cases": [name for name, *_ in CASES] + ["page that takes no text at first", "unconfirmed clear"]}
+    world.page(tab, f'{BOX}.innerHTML = "<p><br></p>"')
+    world.page(tab, NO_SEND)
+    before = len(world.rows("send"))
+    failed = []
+    for key, text, after in [("final-refusal", "Only our refused follow-up", ""),
+                             ("edited-refusal", "Different refused follow-up", CHANGED)]:
+        if after:
+            world.page(tab, CHANGE_AFTER_INPUT)
+        task, _ = owner_task(rpc, "deliver_message", {"session_ref": session, "mode": "start",
+                                                    "message": text, "request_key": key})
+        response = task["result"]
+        exact("chatgpt_fill_refused" in json.dumps(response, ensure_ascii=False), True, f"{key}: same definite fill refusal")
+        exact(len(world.rows("send")), before, f"{key}: no message sent")
+        exact(world.page(tab, READ), after, f"{key}: only the exact refused text may disappear")
+        failed.append(key)
+    return {"cases": [name for name, *_ in CASES] + ["page that takes no text at first", "unconfirmed clear"] + failed}
 
 
 def main(run=run, about=__doc__):
