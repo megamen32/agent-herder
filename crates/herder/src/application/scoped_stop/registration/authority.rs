@@ -1,5 +1,7 @@
 use super::*;
 
+const REGISTRATION_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 impl ScopedAuthority {
     /// Observe once through the configured adapter, then atomically retain one
     /// distinct registration proof with immutable route and sealed stop scopes.
@@ -49,7 +51,7 @@ impl ScopedAuthority {
             instance: instance.clone(),
             native_session_id: request.native_session_id.into(),
         };
-        let (_gate, mut writer) = self.lock_inner(false, RegistrationError::from)?;
+        let (_gate, mut writer) = self.lock_bounded(REGISTRATION_WAIT).map_err(RegistrationError::from)?;
         if let Some((payload, raw)) = previous_result(
             writer.connection(),
             &principal.id.0,
@@ -237,7 +239,7 @@ impl ScopedAuthority {
         let Caller::Principal(principal) = identity.caller() else {
             return Err(RegistrationError::Unauthorized);
         };
-        let (_gate, mut writer) = self.lock()?;
+        let (_gate, mut writer) = self.lock_bounded(REGISTRATION_WAIT).map_err(RegistrationError::from)?;
         let tx = writer
             .connection_mut()
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
