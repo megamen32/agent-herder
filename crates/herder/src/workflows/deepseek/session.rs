@@ -29,7 +29,7 @@ impl WorkflowApplication {
     /// the historical names: its chat may exist already.
     fn named_generation(&self, id: &str, key: &str) -> Result<u64, String> {
         let job = self.jobs.get(id).map_err(|error| error.to_string())?;
-        Ok(job.and_then(|job| job.result).and_then(|result| result["named_generations"][key].as_u64()).unwrap_or(0))
+        Ok(job.and_then(|job| job.metadata).and_then(|metadata| metadata["named_generations"][key].as_u64()).unwrap_or(0))
     }
 
     pub(super) async fn create_deepseek_session(

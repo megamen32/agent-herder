@@ -189,7 +189,8 @@ impl WorkflowApplication {
                     if snapshot["dispatch"][key].is_object() {
                         let generation = next["generations"][key].as_u64().unwrap_or(0) + 1;
                         next["generations"][key] = json!(generation);
-                        next["named_generations"][key] = json!(generation);
+                        let named = next["named_generations"][key].as_u64().unwrap_or(0) + 1;
+                        next["named_generations"][key] = json!(generation.max(named));
                     }
                 }
                 if let Some(dispatch) = next["dispatch"].as_object_mut() {
@@ -198,6 +199,10 @@ impl WorkflowApplication {
                 resume_dispatch_guard::apply_positional_resume_marks(&mut next, &positional_marks);
                 let metadata = job.metadata.get_or_insert_with(|| json!({}));
                 resume_dispatch_guard::apply_positional_resume_marks(metadata, &positional_marks);
+                // Kept in the metadata alone: every snapshot of the run writes its result anew.
+                if let Some(named) = next.as_object_mut().and_then(|next| next.remove("named_generations")) {
+                    metadata["named_generations"] = named;
+                }
                 if let Some(resolution) = resolution {
                     metadata["journal"] = json!(kept);
                     metadata["external_reconciled"] = json!(true);

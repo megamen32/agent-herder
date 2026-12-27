@@ -77,8 +77,12 @@ async fn deepseek_explicit_generation_changes_only_new_identity() {
     assert_eq!(std::mem::take(&mut *recorder.0.lock().unwrap()), legacy);
 
     application.jobs.update(&job.id, |job| {
-        job.result = Some(json!({"generations":{"0:agent.ask":2},"named_generations":{"0:agent.ask":2},"dispatch":{}}));
+        job.metadata = Some(json!({"named_generations":{"0:agent.ask":2}}));
     }).unwrap();
+    // The run goes on: a suspended step writes its result and metadata anew before the new chat is made.
+    let (result, metadata) = application.snapshot(
+        &job.id, "fixture", &Journal::default(), &[], &Value::Null, Some((std::slice::from_ref(&call), None)), None);
+    assert!(application.record(&job.id, JobState::Waiting, None, Some(result), metadata));
     record_identity(&application, &job.id, &call).await;
     let next = std::mem::take(&mut *recorder.0.lock().unwrap());
     assert_eq!(next, [format!("{}_g2", legacy[0]), format!("{}:g2", legacy[1]), format!("{}:g2", legacy[2])]);

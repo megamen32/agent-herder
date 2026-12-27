@@ -465,7 +465,7 @@ async fn a_rerun_of_a_failed_answer_records_the_generation_its_chat_is_named_aft
     let resumed = application.resume_run(&job.id, catalog::WorkflowResumeSource::Same, &[]).await.unwrap();
     let result = resumed.result.as_ref().unwrap();
     assert_eq!(result["generations"][key], 4);
-    assert_eq!(result["named_generations"][key], 4);
+    assert_eq!(resumed.metadata.as_ref().unwrap()["named_generations"][key], 4);
 }
 
 #[tokio::test]
