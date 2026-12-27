@@ -1,6 +1,12 @@
 use super::*;
 
 impl Sessions {
+    pub(in crate::adapters::browser) fn unknown_local_history(config: &Config, id: &str) -> bool {
+        config.provider == Provider::ChatGpt
+            && matches!(config.provider.parse_id(id), Ok(SessionId::Draft(key))
+                if Self::store(config).unknown_history(&key).unwrap_or(false))
+    }
+
     pub(in crate::adapters::browser) async fn get(&mut self, config: &Config, id: &str) -> Result<Value, RpcError> {
         match config.provider.parse_id(id)? {
             SessionId::Remote(remote) => {

@@ -329,3 +329,23 @@ use super::*;
         ).unwrap();
         assert_eq!(retained,200,"a partial native tail cannot delete the older indexed rows");
     }
+
+    #[test]
+    fn unconfirmed_draft_history_is_not_an_error_or_a_complete_empty_history() {
+        let mut f = Fixture::new();
+        f.policy.harness = "chatgpt".into();
+        f.create("alice", "draft-owned", &f.policy.instance, "chatgpt::draft%3A00000000-0000-4000-8000-000000000001");
+        f.index_v5();
+        let request = catalog::Request::Session(catalog::Session::Messages {
+            session_ref: "draft-owned".into(), cursor: None, last: None,
+        });
+        let result = payload(f.invoke(request, |method, params| {
+            assert_eq!(method, "getSessionMessages");
+            assert_eq!(params["includeIndexObservation"], true);
+            Ok(json!({"messages":[],"index_observations":[],"draft_history_unknown":true}))
+        }));
+        assert_eq!(result["page"]["messages"], json!([]));
+        assert_eq!(result["page"]["complete"], false);
+        assert_eq!(result["page"]["draft_history_unknown"], true);
+        assert_eq!(result["page"]["limitations"], json!(["No messages are known for this chat. It is not known whether the first message was sent."]));
+    }

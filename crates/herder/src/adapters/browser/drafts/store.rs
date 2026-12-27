@@ -135,6 +135,21 @@ impl DraftStore {
         fs::metadata(dir.join(format!("{id}.json"))).ok()?.modified().ok()?.elapsed().ok()
     }
 
+    /// Read only the local record, under its shared lock. Missing is unknown, not a send refusal.
+    pub(in super::super) fn unknown_history(&self, id: &str) -> io::Result<bool> {
+        let read: io::Result<bool> = (|| {
+            let (provider, dir, guard) = self.directory(false)?;
+            guard.lock_shared()?;
+            let record = read_record(&dir, provider, id)?;
+            let age = fs::metadata(dir.join(filename(id)?))?.modified()?.elapsed().ok();
+            Ok(old_empty_pending(&record, age))
+        })();
+        match read {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(true),
+            other => other,
+        }
+    }
+
     /// Every record, the newest first. No window: recovery and the search by chat id read this list too, and a record
     /// outside a window would look like no record. A caller that shows the list cuts it itself.
     pub(in super::super) fn list(&self) -> io::Result<Vec<Draft>> {
@@ -411,5 +426,37 @@ impl DraftStore {
             },
         )?;
         save(&dir, &guard, &updated)
+    }
+}
+
+
+// Pure: do not infer an empty record from an attempt filtered by a different binding.
+fn old_empty_pending(record: &Record, age: Option<std::time::Duration>) -> bool {
+    record.state == DraftState::Pending && record.remote_id.is_none()
+        && record.chatgpt_attempt.is_none() && record.zai_attempt.is_none()
+        && record.native_input_message_id.is_none() && record.native_message_id.is_none()
+        && record.native_reservation.is_none() && record.target_id.is_none()
+        && record.target_binding.is_none() && record.extra.is_empty()
+        && age.is_some_and(|age| age.as_secs() > 24 * 3600)
+}
+
+
+#[test]
+fn old_empty_pending_table_preserves_every_piece_of_send_evidence() {
+    let age = std::time::Duration::from_secs(24 * 3600 + 1);
+    let pending = || Record::pending(Provider::ChatGpt, "fixture",
+        "00000000-0000-4000-8000-000000000001".into(), SystemTime::UNIX_EPOCH);
+    assert!(old_empty_pending(&pending(), Some(age)));
+    assert!(!old_empty_pending(&pending(), Some(age - std::time::Duration::from_secs(1))));
+    assert!(!old_empty_pending(&pending(), None));
+    let mut remote = pending(); remote.remote_id = Some("remote".into());
+    let mut receipt = pending(); receipt.native_input_message_id = Some("input".into());
+    let mut active = pending(); active.native_reservation = Some("in-flight".into());
+    let mut legacy_text = pending(); legacy_text.extra.insert("text".into(), serde_json::json!("synthetic"));
+    let mut uncertain = pending(); uncertain.state = DraftState::Uncertain;
+    let mut target = pending(); target.target_id = Some("fixture-tab".into());
+    let mut attempt = pending(); attempt.chatgpt_attempt = Some(ChatGptAttempt {input:"input".into(),text:"fixture".into(),ticket:None,remote:None,target:"tab".into(),boundary:vec![],binding:"old".into()});
+    for record in [remote, receipt, active, legacy_text, uncertain, target, attempt] {
+        assert!(!old_empty_pending(&record, Some(age)));
     }
 }

@@ -59,8 +59,20 @@ fn cold_miss_preserves_not_submitted_evidence() {
     assert_eq!(result["inputId"], "once");
 }
 
-/// Legacy AHAP callers receive the same message array. The owner explicitly
-/// opts into a separate evidence envelope used only for indexing.
+/// The local uncertainty receipt uses the already opted-in observation envelope.
+pub(super) fn local_draft_history(config: &super::Config, method: &str, params: &super::Value) -> Option<super::Value> {
+    if method != "getSessionMessages" || params.get("recoverInputId").is_some() || params.get("confirmMessageId").is_some() {
+        return None;
+    }
+    limit(params.get("limit"), 100, 200).ok()?;
+    let observation = params.get("includeIndexObservation").map_or(Some(false), super::Value::as_bool)?;
+    let id = super::session_id(params).ok()?;
+    super::Sessions::unknown_local_history(config, id).then(||
+        if observation { super::json!({"messages":[],"index_observations":[],"draft_history_unknown":true}) }
+        else { super::json!([]) })
+}
+
+/// Legacy callers receive a message array; the owner opts into indexing evidence.
 pub(super) fn message_response(mut messages: super::Value, include_observation: bool) -> Result<super::Value, super::RpcError> {
     use super::{Value, RpcError, json};
     let rows = messages.as_array_mut().ok_or(RpcError::Unavailable)?;
