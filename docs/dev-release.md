@@ -190,11 +190,9 @@ node/store/authority/administrators/remote settings. Откат восстана
 checkout, это символическая ссылка на `current` (herder-http по-прежнему стартует с
 `--web-root .../dist/web-static`), отдельной копии статики больше нет.
 
-После успешного `promote` `rollout-rust-http.py --ui-dist <каталог>` через `ui_publish` ставит готовый UI из CI
-(артефакт `web-static`) как релиз `/var/www/agent-herder-ui/<sha>` (`sudo install`, root:root 0755/0644),
-переключает `current` (`--expect` прежний sha) и сверяет: страница, которую реально отдаёт `current/index.html`,
-обязана ссылаться на поставленные `assets/index-*.js`/`css`. При несовпадении указатель возвращается на прежний
-sha, а в stderr и в поле `ui` результата выводится громкое предупреждение. Любая ошибка этого шага только
-предупреждает: сам релиз не падает. На сервере UI не собирается; без `--ui-dist` он остаётся прежним, с
-предупреждением. Откат возвращает и UI, если его релиз ещё лежит на диске. Вручную:
-`sudo bezharness-dev-ui-switch --sha <прежний> --expect <текущий>`.
+UI ставит команда [`herder-rollout`](rollout.md) после рестарта (`crates/herder-rollout/src/ui.rs`): готовые файлы из CI
+(артефакт `web-static`) ложатся релизом `/var/www/agent-herder-ui/<sha>` (`sudo install`, root:root 0755/0644), `current`
+переключается (`--expect` прежний sha), и страница, которую реально отдаёт `current/index.html`, сверяется с поставленной.
+При несовпадении указатель возвращается на прежний sha. Ошибка этого шага видна строкой `attention:`, но выкат не
+отменяет. На сервере UI не собирается. `herder-rollout back` возвращает и UI. Сам `rollout-rust-http.py` UI не трогает.
+Вручную: `sudo bezharness-dev-ui-switch --sha <прежний> --expect <текущий>`.

@@ -14,6 +14,12 @@ pub(super) fn of(method: &str, result: &Result<Value, RpcError>) -> Option<Strin
     }
 }
 
+/// Pure: the line around a call that writes into a chat. A rollout reads it so as not to stop herder between the two
+/// (`herder-rollout`, `plan::sending`): a cut write ends as unknown.
+pub(super) fn write_step(method: &str, step: &str) -> Option<String> {
+    matches!(method, "sendMessage" | "createSession").then(|| format!("chatgpt write {step} method={method}"))
+}
+
 /// Pure: the line with the first eight characters of the chat it concerns (the caller's `sessionId`/`id`), when it names one;
 /// enough to tell which chat a flood of refusals is about, never the chat itself.
 pub(super) fn tagged(line: String, params: &Value) -> String {
@@ -60,6 +66,13 @@ mod tests {
         assert_eq!(tagged(line(), &json!({"id": "6b26ccc5-cc68"})), format!("{} chat=6b26ccc5", line()));
         assert_eq!(tagged(line(), &json!({})), line());
         assert_eq!(tagged(line(), &json!({"sessionId": ""})), line());
+    }
+
+    #[test]
+    fn only_a_write_is_marked_at_both_ends() {
+        assert_eq!(write_step("sendMessage", "begins").as_deref(), Some("chatgpt write begins method=sendMessage"));
+        assert_eq!(write_step("createSession", "ends").as_deref(), Some("chatgpt write ends method=createSession"));
+        assert_eq!(write_step("getSessionMessages", "begins"), None);
     }
 
     #[test]

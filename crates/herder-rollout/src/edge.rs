@@ -17,6 +17,8 @@ pub const UNIT: &str = "agent-herder.service";
 pub struct Place {
     pub home: PathBuf,
     pub proc: PathBuf,
+    /// The web UI: a folder per version and the link `current`.
+    pub ui: PathBuf,
     /// Between two looks at adapters that have not come up yet.
     pub pause: Duration,
 }
@@ -25,8 +27,9 @@ impl Place {
     pub fn from_env() -> Res<Self> {
         let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
         let proc = std::env::var_os("HERDER_ROLLOUT_PROC").unwrap_or("/proc".into());
+        let ui = std::env::var_os("HERDER_ROLLOUT_UI").unwrap_or("/var/www/agent-herder-ui".into());
         let pause = std::env::var("HERDER_ROLLOUT_PAUSE_MS").ok().and_then(|p| p.parse().ok()).unwrap_or(10_000);
-        Ok(Self { home: home.into(), proc: proc.into(), pause: Duration::from_millis(pause) })
+        Ok(Self { home: home.into(), proc: proc.into(), ui: ui.into(), pause: Duration::from_millis(pause) })
     }
     pub fn repo(&self) -> PathBuf {
         self.home.join("agents-projects/agent-herder")

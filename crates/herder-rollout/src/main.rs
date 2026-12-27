@@ -2,6 +2,7 @@
 mod edge;
 mod plan;
 mod steps;
+mod ui;
 
 use edge::{Place, Res};
 use steps::say;

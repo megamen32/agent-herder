@@ -16,7 +16,7 @@ class Needed(unittest.TestCase):
             self.assertTrue(m.needed([f], []), f)
 
     def test_docs_only_and_unrelated_changes_do_not_need_the_heavy_fixture(self):
-        self.assertFalse(m.needed(["docs/dev-release.md", "ROADMAP.md", "deploy/fleet/ui_publish.py", "src/web-ui/a.tsx"], []))
+        self.assertFalse(m.needed(["docs/dev-release.md", "ROADMAP.md", "deploy/fleet/owner_list.py", "src/web-ui/a.tsx"], []))
         self.assertFalse(m.needed([], []))
 
     def test_the_full_ci_label_forces_the_fixture(self):

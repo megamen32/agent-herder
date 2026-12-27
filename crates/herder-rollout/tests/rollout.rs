@@ -23,6 +23,8 @@ case "$name $*" in
   *"artifacts/2/zip"*)
     if [ -e "$M/torn" ]; then rm "$M/torn"; head -c 20 "$M/bin.zip"; exit 1; fi; cat "$M/bin.zip";;
   "git "*"worktree add"*) mkdir -p "$M/agents-projects/agent-herder/.worktrees/rollout";;
+  "sudo -n install "*) shift; exec "$@";;
+  "sudo -n "*ui-switch*) [ "$(readlink "$M/web/current")" = "$6" ] && ln -sfn "$4" "$M/web/current";;
   "systemctl "*MainPID*) echo 100;;
   "systemd-run "*)
     while [ $# -gt 0 ] && [ "${1#--}" != "$1" ]; do
@@ -35,7 +37,7 @@ case "$name $*" in
     if [ -e "$M/refuse" ]; then echo '{"state":"failed","error":"post_rollout_check_rolled_back"}'; exit 1; fi
     echo '{"sourceSha":"@NEW@"}' > "$M/agents-projects/.fleet-candidate/node-config.json"
     rm -rf "$M/proc"; mv "$M/proc-new" "$M/proc"
-    echo 'noise'; echo '{"state":"completed","ui":{"state":"published"}}';;
+    echo 'noise'; echo '{"state":"completed"}';;
   "python3 "*rollout-rust-http.py*) echo '{"state":"planned"}';;
 esac
 "##;
@@ -100,7 +102,7 @@ impl Machine {
         self.artifacts();
         self.children("proc", OLD, &["runner", "elsewhere"]);
         self.children("proc-new", NEW, &["runner", "runner"]);
-        for name in ["gh", "git", "nice", "python3", "systemctl", "systemd-run", "journalctl"] {
+        for name in ["gh", "git", "nice", "python3", "systemctl", "systemd-run", "journalctl", "sudo"] {
             let path = self.at(&format!("tools/{name}"));
             let home = self.home.path().to_string_lossy().into_owned();
             let code = TOOL.replace("@M@", &home).replace("@OLD@", OLD).replace("@NEW@", NEW).replace("@PYTHON@", &python());
@@ -116,10 +118,13 @@ impl Machine {
         }
         file(&pack.join("SOURCE_SHA"), format!("{NEW}\n").as_bytes());
         real("sh", &["-c", "sha256sum herder* runner > SHA256SUMS && tar --zstd -cf ../release-binaries.tar.zst *"], &pack);
-        file(&self.at("index.html"), b"<html>");
+        file(&self.at("index.html"), br#"<script src="/assets/new-1.js">"#);
+        file(&self.at("assets/new-1.js"), b"new page");
+        file(&self.at(&format!("web/{OLD}/index.html")), br#"<script src="/assets/old-1.js">"#);
+        symlink(OLD, self.at("web/current")).unwrap();
         let zip = |to: &str, from: &str| real(&python(), &["-I", "-m", "zipfile", "-c", to, from], self.home.path());
         zip("bin.zip", "release-binaries.tar.zst");
-        zip("ui.zip", "index.html");
+        real(&python(), &["-I", "-m", "zipfile", "-c", "ui.zip", "index.html", "assets"], self.home.path());
         let digest = |name: &str| format!("sha256:{}", hex(&self.at(name)));
         let list = json!({"artifacts": [
             {"id": 1, "name": "web-static", "digest": digest("ui.zip"), "expired": false},
@@ -152,7 +157,7 @@ impl Machine {
         let path = format!("{}:{}", self.at("tools").display(), std::env::var("PATH").unwrap());
         let done = Command::new(env!("CARGO_BIN_EXE_herder-rollout"))
             .args(args).env("HOME", self.home.path()).env("PATH", path)
-            .env("HERDER_ROLLOUT_PROC", self.at("proc")).env("HERDER_ROLLOUT_PAUSE_MS", "1").output().unwrap();
+            .env("HERDER_ROLLOUT_PROC", self.at("proc")).env("HERDER_ROLLOUT_UI", self.at("web")).env("HERDER_ROLLOUT_PAUSE_MS", "1").output().unwrap();
         (done.status.code().unwrap(), String::from_utf8(done.stdout).unwrap())
     }
 
@@ -190,6 +195,8 @@ fn one_command_installs_the_newest_green_main_and_moves_the_adapters_that_run_it
     assert!(input["worker"].as_str().unwrap().ends_with("/bin/herder_process_worker"));
     assert_eq!(fs::read(m.at(".local/bin/herder-rollout")).unwrap(), b"me", "the next rollout uses the new command");
 
+    assert_eq!(fs::read(m.at("web/current/assets/new-1.js")).unwrap(), b"new page");
+
     let (code, said) = m.run(&["apply"]);
     assert_eq!((code, said.trim()), (0, format!("already running: {NEW}").as_str()));
 }
@@ -220,9 +227,11 @@ fn a_plan_or_a_red_build_never_restarts_and_a_failed_restart_is_reported() {
 fn back_returns_to_the_version_before() {
     let m = Machine::new();
     assert_eq!(m.run(&["apply"]).0, 0);
+    assert_eq!(fs::read_link(m.at("web/current")).unwrap(), Path::new(NEW));
     let (code, said) = m.run(&["back"]);
     assert_eq!(code, 0, "{said}");
     assert!(said.contains(&format!("now running: {OLD}")), "{said}");
+    assert_eq!(fs::read_link(m.at("web/current")).unwrap(), Path::new(OLD), "the page too");
 }
 
 #[test]

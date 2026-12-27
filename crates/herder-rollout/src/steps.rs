@@ -1,5 +1,6 @@
 //! The order of a rollout. Everything up to `apply` leaves the running service alone.
 use crate::edge::{self, Place, Res};
+use crate::ui;
 use crate::plan::{self, Launch, Release};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -59,9 +60,9 @@ pub fn prepare(place: &Place, build: &plan::Build, previous: &str) -> Res<Ready>
     let mut input = edge::json(Path::new(&launch.process_config))?;
     input["worker"] = Value::from(edge::text(&bin.join("herder_process_worker")));
     edge::write(&config, input.to_string().as_bytes(), 0o600)?;
-    let (catalog, ui) = (edge::text(&place.catalog()), edge::text(&work.join("ui")));
+    let catalog = edge::text(&place.catalog());
     let release = Release {
-        sha: &build.sha, previous, unit: edge::UNIT, catalog: &catalog, ui: &ui,
+        sha: &build.sha, previous, unit: edge::UNIT, catalog: &catalog,
         launch: &launch, selected: &selected,
     };
     let common = plan::build_args(&release, &edge::text(&bin), &edge::text(&config));
@@ -193,23 +194,24 @@ pub fn apply(place: &Place, ready: &Ready) -> Res<bool> {
     let since = now()?;
     let args = [ready.args.clone(), vec!["--apply".to_owned()]].concat();
     let result = script(place, "rollout-rust-http.py", &args)?;
-    let done = result["state"] == "completed";
-    let expected: Vec<String> = ready.moves.iter().filter(|m| ran.contains(&m.from)).map(|m| m.to.clone()).collect();
-    let missing = if done { missing(place, &expected) } else { vec![] };
+    let expected = plan::expected(ready.moves.iter().map(|m| (m.from.as_str(), m.to.as_str())), &ran);
+    let missing = if result["state"] == "completed" { missing(place, &expected) } else { vec![] };
     let log = journal(since);
     plan::last_words(&log).iter().for_each(|l| say(&format!("the old version: {l}")));
     let mut notes = plan::attention(&result, &missing, log.matches("panicked at").count());
     notes.extend(plan::harmed(&before, &jobs(&ready.jobs)));
+    let next = plan::next(&result, &missing);
+    if next == plan::Next::Finish {
+        notes.extend(web_ui(place, &ready.sha));
+        own_copy(place, &ready.sha);
+    }
     notes.iter().for_each(|n| say(&format!("attention: {n}")));
-    if !missing.is_empty() {
+    if next == plan::Next::Return {
         say("an adapter did not come up: returning to the version before");
         back(place)?;
         return Ok(false);
     }
     say(&format!("now running: {}", running(place)?));
-    if done {
-        own_copy(place, &ready.sha);
-    }
     Ok(notes.is_empty())
 }
 
@@ -260,6 +262,10 @@ fn journal(since: u64) -> String {
     edge::run("journalctl", &["--user", "-u", edge::UNIT, "--since", &since, "-o", "cat"]).unwrap_or_default()
 }
 
+fn web_ui(place: &Place, sha: &str) -> Option<String> {
+    ui::publish(place, sha, &place.work(sha).join("ui")).err().map(|e| format!("the web UI: {e}"))
+}
+
 /// The next rollout is made by the command of the version that now runs.
 fn own_copy(place: &Place, sha: &str) {
     let new = place.work(sha).join("bin/herder-rollout");
@@ -280,6 +286,9 @@ pub fn back(place: &Place) -> Res<bool> {
     if !good {
         say(&format!("attention: the return failed: {result}"));
     }
-    say(&format!("now running: {}", running(place)?));
-    Ok(good)
+    let now = running(place)?;
+    let note = web_ui(place, &now);
+    note.iter().for_each(|n| say(&format!("attention: {n}")));
+    say(&format!("now running: {now}"));
+    Ok(good && note.is_none())
 }

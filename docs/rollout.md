@@ -21,9 +21,9 @@ What `apply` does, in order:
    decide, not the adapter's name; an adapter with a program of its own stays as it is. The old profiles stay on
    disk, so the way back is complete.
 4. Builds and checks the release and asks `rollout-rust-http.py` for its plan.
-5. Waits for a quiet moment: up to 5 minutes until no adapter has sent a message for 2 minutes (a cut send ends as
-   "unknown"), up to a minute for a running workflow. Then it goes on in any case. A holder of `herder-restart` is
-   named, never waited for.
+5. Waits for a quiet moment: up to 5 minutes while an adapter writes into a chat (browser adapters mark both ends of a
+   write in their `native-diag.log`; a cut one ends as "unknown"), up to a minute for a running workflow. Then it goes
+   on in any case. A holder of `herder-restart` is named, never waited for.
 6. Restarts, once. The script watches the new version and returns to the old one by itself when it does not settle.
    The command returns as well when an adapter that ran before is still absent after three minutes.
 7. Publishes the web UI, and prints how the old version stopped, workflow runs that failed or vanished with the
@@ -33,7 +33,7 @@ What `apply` does, in order:
 herder started, and an agent that asked for the rollout may be one of them. The output is also in
 `~/herder-artifacts/rollouts/<sha>/apply-here.log`. While that unit runs, a second one cannot start.
 
-Administrator rights are used only for the files of the web UI, through `sudo` in `ui_publish.py`: that folder
+Administrator rights are used only for the files of the web UI, through `sudo` (`ui.rs`): that folder
 belongs to root and its switch script accepts no other owner.
 
 The command renews itself: after a clean rollout `~/.local/bin/herder-rollout` is the one of the version that runs.

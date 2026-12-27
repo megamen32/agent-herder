@@ -93,9 +93,9 @@ fn a_program_others_can_replace_is_named() {
 fn the_new_start_keeps_the_settings_and_names_each_changed_profile() {
     let l = launch(DROPIN).unwrap();
     let selected = ["/a.json".to_owned(), "/b2.json".to_owned()];
-    let r = Release { sha: NEW, previous: "b", unit: "h.service", catalog: "/c", ui: "/ui", launch: &l, selected: &selected };
+    let r = Release { sha: NEW, previous: "b", unit: "h.service", catalog: "/c", launch: &l, selected: &selected };
     let line = rollout_args(&r).join(" ");
-    assert!(line.contains("--port 18787 --public-origin https://h --web-root /w --ui-dist /ui"));
+    assert!(line.contains("--port 18787 --public-origin https://h --web-root /w"));
     assert!(line.ends_with("--swap-owner-profile /b.json=/b2.json --trusted-owner-profile /a.json --trusted-owner-profile /b2.json"));
     let line = build_args(&r, "/bin", "/in.json").join(" ");
     assert!(line.contains("--rust-binary /bin/herder-http --process-worker /bin/herder_process_worker --process-config /in.json"));
@@ -116,11 +116,10 @@ fn two_owners_of_one_program_need_two_processes() {
 
 #[test]
 fn nothing_is_said_about_a_clean_rollout_and_anything_else_is_named() {
-    let good = json!({"state": "completed", "ui": {"state": "published"}});
+    let good = json!({"state": "completed"});
     assert!(attention(&good, &[], 0).is_empty());
     let notes = attention(&json!({"state": "rolled_back", "reason": "hang"}), &["/r".to_owned()], 2);
     assert_eq!(notes, ["the rollout ended as rolled_back: hang", "not running: /r", "2 panics in the log since the restart"]);
-    assert_eq!(attention(&json!({"state": "completed", "ui": {"warning": "ui stale"}}), &[], 0), ["ui stale"]);
 }
 
 fn some_jobs(list: &[(&str, &str)]) -> Jobs {
@@ -130,9 +129,10 @@ fn some_jobs(list: &[(&str, &str)]) -> Jobs {
 
 #[test]
 fn a_restart_waits_for_a_send_and_a_short_run_but_not_for_ever() {
-    let log = "100 chatgpt rpc method=sendMessage outcome=ok\n150 chatgpt rpc method=getSessionMessages\n";
-    assert!(sending(log, 219) && !sending(log, 220));
-    assert!(!sending("no time sendMessage\n", 5));
+    let begun = "90 chatgpt write ends method=sendMessage\n100 chatgpt write begins method=sendMessage\n150 chatgpt rpc x\n";
+    assert!(sending(begun, 399) && !sending(begun, 400), "an old mark is of a stopped adapter");
+    assert!(!sending(&format!("{begun}160 chatgpt write ends method=sendMessage\n"), 161));
+    assert!(!sending("", 5) && !sending("no time write begins x\n", 5));
     let (idle, busy) = (some_jobs(&[("a", "completed"), ("b", "waiting")]), some_jobs(&[("a", "running")]));
     assert_eq!(not_yet(false, &idle, 0), None);
     assert!(not_yet(true, &idle, 299).is_some());
@@ -152,4 +152,16 @@ fn only_runs_that_were_open_can_be_harmed() {
 fn the_old_version_tells_how_it_stopped() {
     let log = "x\nherder-http: runners dismissed in 40 ms, still there: []\nMain process exited, code=exited, status=124/n/a\n";
     assert_eq!(last_words(log).len(), 2);
+}
+
+#[test]
+fn an_absent_adapter_brings_the_old_version_back_and_a_failed_rollout_is_only_reported() {
+    let (done, failed) = (json!({"state": "completed"}), json!({"state": "failed"}));
+    let absent = ["/r".to_owned()];
+    assert_eq!(next(&done, &[]), Next::Finish);
+    assert_eq!(next(&done, &absent), Next::Return);
+    assert_eq!(next(&failed, &absent), Next::Report);
+    assert_eq!(next(&Value::Null, &[]), Next::Report);
+    let moves = [("/old/a", "/new/a"), ("/old/b", "/new/b")];
+    assert_eq!(expected(moves.into_iter(), &["/old/b".to_owned(), "/other".to_owned()]), ["/new/b"], "what did not run is not missed");
 }

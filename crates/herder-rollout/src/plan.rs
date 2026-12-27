@@ -157,7 +157,6 @@ pub struct Release<'a> {
     pub previous: &'a str,
     pub unit: &'a str,
     pub catalog: &'a str,
-    pub ui: &'a str,
     pub launch: &'a Launch,
     /// The profiles of the new start, in the order of the old ones.
     pub selected: &'a [String],
@@ -175,7 +174,7 @@ pub fn rollout_args(r: &Release) -> Vec<String> {
     let mut out = args([
         "--resource", r.unit, "--unit", r.unit, "--fleet-dir", r.catalog, "--sha", r.sha,
         "--previous-sha", r.previous, "--port", &r.launch.port, "--public-origin",
-        &r.launch.public_origin, "--web-root", &r.launch.web_root, "--ui-dist", r.ui,
+        &r.launch.public_origin, "--web-root", &r.launch.web_root,
     ]);
     if let Some(path) = &r.launch.auth_config {
         out.extend(args(["--auth-config", path]));
@@ -216,16 +215,13 @@ pub fn not_running(expected: &[String], running: &[String]) -> Vec<String> {
     missing
 }
 
-/// How long an adapter must not have sent a message before herder is stopped, in seconds: a cut
-/// send ends as "unknown", and nobody can say whether the other side got it.
-const CALM: u64 = 120;
-
-/// Do the last lines of an adapter's log, each starting with its time, show a message being sent?
+/// Is an adapter writing into a chat? Its log marks both ends of a write, each line starting with its time.
+/// A cut write ends as "unknown", and nobody can say whether the other side got it. An old mark without an end
+/// is left by an adapter that was stopped.
 pub fn sending(log: &str, now: u64) -> bool {
-    log.lines().rev().take(200).filter(|l| l.contains("sendMessage")).any(|l| {
-        let at = l.split_whitespace().next().and_then(|t| t.parse::<u64>().ok());
-        at.is_some_and(|at| now.saturating_sub(at) < CALM)
-    })
+    let last = log.lines().rev().find(|l| l.contains(" write begins ") || l.contains(" write ends "));
+    let begun = last.filter(|l| l.contains(" write begins ")).and_then(|l| l.split_whitespace().next()?.parse::<u64>().ok());
+    begun.is_some_and(|at| now.saturating_sub(at) < 300)
 }
 
 /// Workflow runs by id, with a name a person knows and their state.
@@ -271,6 +267,30 @@ pub fn last_words(log: &str) -> Vec<&str> {
     log.lines().filter(|l| told.iter().any(|t| l.contains(t))).map(str::trim).collect()
 }
 
+#[derive(Debug, PartialEq)]
+pub enum Next {
+    /// The new version runs with all its adapters.
+    Finish,
+    /// It runs, but an adapter that ran before does not.
+    Return,
+    /// The rollout script ended without the new version, or nobody knows how.
+    Report,
+}
+
+/// What to do after the restart.
+pub fn next(result: &Value, missing: &[String]) -> Next {
+    match (result["state"] == "completed", missing.is_empty()) {
+        (true, true) => Next::Finish,
+        (true, false) => Next::Return,
+        (false, _) => Next::Report,
+    }
+}
+
+/// The adapters that ran before the restart, by the program each must run after it.
+pub fn expected<'a>(moves: impl Iterator<Item = (&'a str, &'a str)>, ran: &[String]) -> Vec<String> {
+    moves.filter(|(from, _)| ran.iter().any(|r| r == from)).map(|(_, to)| to.to_owned()).collect()
+}
+
 /// What a person should look at after the restart; nothing when all is well.
 pub fn attention(result: &Value, missing: &[String], panics: usize) -> Vec<String> {
     let state = result["state"].as_str().unwrap_or("unknown");
@@ -278,9 +298,6 @@ pub fn attention(result: &Value, missing: &[String], panics: usize) -> Vec<Strin
     if state != "completed" {
         let why = ["error", "reason"].iter().find_map(|k| result[k].as_str()).unwrap_or("no reason given");
         notes.push(format!("the rollout ended as {state}: {why}"));
-    }
-    if let Some(warning) = result["ui"]["warning"].as_str() {
-        notes.push(warning.to_owned());
     }
     notes.extend(missing.iter().map(|p| format!("not running: {p}")));
     if panics > 0 {
