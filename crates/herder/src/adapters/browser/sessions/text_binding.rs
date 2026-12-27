@@ -258,6 +258,9 @@ mod tests {
             (vec![chat("a", Some("hello  there\n"))], Pick::One { route: "a".into(), message: "m-a".into() }),
             (vec![chat("a", Some("other")), chat("b", Some("hello there"))], Pick::One { route: "b".into(), message: "m-b".into() }),
             (vec![chat("a", Some("other")), chat("b", None)], Pick::Nothing),
+            (vec![chat("a", Some("hello there")), chat("b", None)], Pick::Nothing),
+            (vec![chat("a", None), chat("b", Some("hello there"))], Pick::Nothing),
+            (vec![chat("a", Some("hello there")), chat("b", None), chat("c", Some("hello there"))], Pick::Ambiguous),
             (vec![], Pick::Nothing),
             (vec![chat("a", Some("hello there")), chat("b", Some("hello there"))], Pick::Ambiguous),
         ] {
@@ -295,6 +298,9 @@ mod tests {
         assert_eq!(page.reads, 2);
         let mut unreadable = Fake { listed: None, chats: vec![], reads: 0 };
         assert_eq!(find(&mut unreadable, &[], marker).await, Pick::Nothing);
+        let mut incomplete = Fake { listed: Some(s(&["a", "b"])), chats: vec![("a", marker)], reads: 0 };
+        assert_eq!(find(&mut incomplete, &[], marker).await, Pick::Nothing);
+        assert_eq!(incomplete.reads, 2);
         let mut twice = Fake { listed: Some(s(&["a", "b"])), chats: vec![("a", marker), ("b", marker)], reads: 0 };
         assert_eq!(find(&mut twice, &[], marker).await, Pick::Ambiguous);
     }
