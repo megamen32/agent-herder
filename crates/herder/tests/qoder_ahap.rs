@@ -132,7 +132,12 @@ fn qoder_stdio() {
     assert_eq!(rpc!("initialize",{"harness":"qoder","ahapVersion":"0.1"})["harness"], "qoder");
     assert!(rpc!("init", {}).is_null());
     assert_eq!(rpc!("listModels", {}), json!(["Ultimate", "Lite"]));
-    assert_eq!(rpc!("listSessions", {}).as_array().unwrap().len(), 2);
+    let sessions = rpc!("listSessions", {});
+    let sessions = sessions.as_array().unwrap();
+    assert_eq!(sessions.len(), 3);
+    // Qoder keeps a fallback session even when every transcript line is malformed.
+    let bad = sessions.iter().find(|s| s["id"] == "bad").unwrap();
+    assert_eq!(bad["title"], "Untitled Qoder session");
     assert_eq!(rpc!("getSession",{"id":"qs_test"})["model"], "Lite");
     assert_eq!(rpc!("getSessionMessages",{"id":"qs_test","limit":1})[0]["id"], "reply");
     assert_eq!(rpc!("resumeSession",{"id":"missing"})["ok"], false);
