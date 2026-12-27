@@ -1,5 +1,7 @@
 # CDP website chat MCP
 
+> **Historical TypeScript setup.** [PR #662](https://github.com/megamen32/agent-herder/pull/662) retired the entrypoint behind `dist/cdp-chat-mcp.js` and its `CDP_CHAT_DRIVER_MODULE` setup. For current adapters, see [Native browser routes](browser-chat-adapters.md#native-browser-routes).
+
 This capability exposes bounded ChatGPT/E-Frontier chat operations over one
 injected Chrome CDP page. It has two MCP entrypoints:
 

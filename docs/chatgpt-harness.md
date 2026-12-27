@@ -1,5 +1,7 @@
 # ChatGPT harness
 
+> **Historical TypeScript setup.** The `CDP_CHAT_DRIVER_MODULE` examples below describe the driver setup retired in [PR #662](https://github.com/megamen32/agent-herder/pull/662). For the current ChatGPT adapter, see [Native browser routes](browser-chat-adapters.md#native-browser-routes).
+
 The `chatgpt` harness turns ChatGPT chats into BezHarness sessions. A
 session is one chat in the one ChatGPT page the driver owns: the sidebar is
 the session list, a message is a chat message, and the model picker of the
