@@ -13,7 +13,7 @@ fn trusted_owner_other_ahap_types_use_same_public_create_read_and_restart() {
 }
 
 #[test]
-fn chatgpt_public_task_keeps_only_correlated_draft_warnings_for_every_outcome() {
+fn trusted_owner_other_ahap_types_keep_only_correlated_draft_warnings_for_every_outcome() {
     for outcome in ["refused", "unknown", "accepted"] {
         for correlation in ["exact", "uncorrelated", "none"] {
             owner_ahap_public_flow_with_warning("chatgpt", Some((outcome, correlation)));
