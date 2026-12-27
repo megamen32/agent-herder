@@ -237,6 +237,7 @@ async fn assemble(
 /// process serves; each request reads the owners as they are at that moment.
 #[derive(Clone)]
 pub struct LiveOwners {
+    desired_profiles: Arc<std::sync::RwLock<Option<std::collections::HashMap<String, String>>>>,
     roster: Arc<Roster<BoundOwner>>,
     caller_instances: Arc<std::sync::RwLock<Option<std::collections::HashSet<String>>>>,
     registry: Arc<DependencyRegistry>,
@@ -257,6 +258,19 @@ fn caller_owner_counts(
 }
 
 impl LiveOwners {
+    pub(crate) fn set_desired_profiles(&self, profiles: std::collections::HashMap<String, String>) {
+        *self.desired_profiles.write().unwrap_or_else(|e| e.into_inner()) = Some(profiles);
+    }
+
+    pub fn still_wanted(&self, profile: &OpenedOwner) -> bool {
+        let desired = self.desired_profiles.read().unwrap_or_else(|e| e.into_inner());
+        desired.as_ref().is_none_or(|profiles| {
+            profiles.get(&profile.owner.instance).is_some_and(|fingerprint| {
+                Some(fingerprint) == profile.fingerprint.as_ref()
+            })
+        })
+    }
+
     // Removed runners stay alive until restart, but cannot vouch for new callers.
     pub(crate) fn set_caller_instances(&self, instances: std::collections::HashSet<String>) {
         *self.caller_instances.write().unwrap_or_else(|e| e.into_inner()) = Some(instances);
@@ -384,6 +398,9 @@ impl LiveOwners {
     /// otherwise the old seat stays and the reason comes back.
     pub async fn reconnect(&self, profile: OpenedOwner) -> Result<(), String> {
         let _admission = self.admission.lock().await;
+        let claimed = owner_launch::has_native_opencode_binding(&profile.owner)
+            && profile.owner.opencode_recovery.is_some();
+        let original = claimed.then(|| profile.clone());
         let instance = profile.owner.instance.clone();
         let index = self
             .roster
@@ -401,6 +418,9 @@ impl LiveOwners {
         let mut binding = built?;
         if !binding.adapter_available {
             return Err(unavailable_reason(&binding));
+        }
+        if original.as_ref().is_some_and(|opened| !self.still_wanted(opened)) {
+            return Err("OpenCode profile changed during startup".into());
         }
         self.limits
             .lock()
@@ -455,6 +475,7 @@ pub async fn build_http(
     let waker = super::super::owner_callbacks::start(Arc::downgrade(&roster));
     super::port::FleetPort::attach(&roster);
     Ok(LiveOwners {
+        desired_profiles: Default::default(),
         roster,
         caller_instances: Arc::new(std::sync::RwLock::new(None)),
         registry,

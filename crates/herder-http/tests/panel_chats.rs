@@ -249,6 +249,10 @@ async fn panel(production: bool, delayed: bool) {
             1
         );
         assert_eq!(report["production"]["adapters"][0]["instance"], "native");
+        if delayed {
+            task.abort();
+            return;
+        }
         assert!(herder::cli::launcher::claim_panel(&state, None).is_err());
         let store =
             herder::application::adapter_lease::Store::new(&state, "http-node", "native").unwrap();

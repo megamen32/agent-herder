@@ -248,6 +248,7 @@ async fn watch(live: LiveOwners, options: Options) {
             }
             loaded = match reload(&options, &loaded) {
                 Some(next) => {
+                    live.set_desired_profiles(next.effective.iter().map(|(id, want, _)| (id.clone(), want.fingerprint.clone())).collect());
                     live.set_caller_instances(next.effective.iter().map(|(id, _, _)| id.clone()).collect());
                     next
                 }
@@ -256,7 +257,8 @@ async fn watch(live: LiveOwners, options: Options) {
             };
         }
         let waiting_work = !memory.failures.is_empty() || !memory.busy.is_empty() || !memory.outcomes.is_empty();
-        if !dirty && !waiting_work {
+        let awaiting_native = memory.shown.values().any(|(state, _, _)| *state == State::Failed);
+        if !dirty && !waiting_work && !awaiting_native {
             continue;
         }
         let seats = live.seats();
