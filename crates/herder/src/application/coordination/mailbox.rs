@@ -429,7 +429,7 @@ fn dispatch(store: &ChannelStore, name: &str, mut args: Value, ctx: &Context) ->
                 .transact(&path, |channel| {
                     let introduce = needs_introduction(channel, me, args.help == Some(true));
                     let mut view = read_view(channel, ask, ctx.now_ms);
-                    let line = read_line(channel, ask, &view, &ctx.at);
+                    let line = read_line(channel, ask, &view, ctx.now_ms, &ctx.at);
                     let roles = mailbox_address::roles_json(channel, ctx.now_ms);
                     if let Some(me) = me {
                         view["wake"] = wake_json(channel, &args.topic, me);

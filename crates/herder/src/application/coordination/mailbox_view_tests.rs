@@ -41,11 +41,30 @@ fn cursor_unread_and_limit() {
     assert_eq!(paged["cursor"], 2);
     assert_eq!(paged["truncated"], true);
     let jump = ask(Some("c"), Some(2), 50);
-    let skipped = read_line(&channel, jump, &view(jump), "t");
+    let skipped = read_line(&channel, jump, &view(jump), 0, "t");
     assert_eq!(skipped, None, "skipped letters stay unread");
     let last = view(ask(None, None, 2));
     assert_eq!(seqs(&last), [2, 3], "the newest letters are kept");
     assert_eq!(last["truncated"], true);
+}
+
+#[test]
+fn a_cursor_after_given_letters_and_letters_to_others_marks_what_it_shows() {
+    let lines = |given: &str, to: &str| {
+        fold(&format!(
+            r#"{{"from":"a","text":"m1","to":["c"]}}
+{{"type":"wake","from":"c","upTo":1,"atMs":5{given}}}
+{{"from":"a","text":"m2"{to}}}
+{{"from":"a","text":"m3","to":["c"]}}"#
+        ))
+    };
+    let marks = |channel: &Channel| {
+        let after = ask(Some("c"), Some(2), 50);
+        read_line(channel, after, &read_view(channel, after, 0), 0, "t").is_some()
+    };
+    assert!(marks(&lines(r#","given":[1]"#, r#","to":["b"]"#)));
+    assert!(!marks(&lines("", r#","to":["b"]"#)), "letter 1 was only named");
+    assert!(!marks(&lines(r#","given":[1]"#, "")), "letter 2 is for everyone");
 }
 
 /// 1 log, 2 plain, 3 report to b, 4 log, 5 plan, 6 log.
@@ -148,5 +167,5 @@ fn opening_by_tag_shows_read_letters_and_marks_nothing() {
     };
     let view = read_view(&channel, open, 0);
     assert_eq!(seqs(&view), [4, 6]);
-    assert_eq!(read_line(&channel, open, &view, "t"), None);
+    assert_eq!(read_line(&channel, open, &view, 0, "t"), None);
 }

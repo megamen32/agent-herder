@@ -167,12 +167,14 @@ fn read_mark(channel: &Channel, me: &str) -> u64 {
 }
 
 /// The read mark a view earns: none when `cursor` jumped over unread letters
-/// or only some tags were shown.
-pub fn read_line(channel: &Channel, ask: Ask<'_>, view: &Value, at: &str) -> Option<String> {
+/// for `me` or for everyone, or only some tags were shown. A letter that came
+/// in a notice is read, and one to others is no loss.
+pub fn read_line(channel: &Channel, ask: Ask<'_>, view: &Value, now_ms: i64, at: &str) -> Option<String> {
     let me = ask.me?;
-    let jumped = ask
-        .cursor
-        .is_some_and(|cursor| cursor > read_mark(channel, me));
+    let concerns = |post: &Post| post.to.is_empty() || calls_for(channel, post, me);
+    let jumped = ask.cursor.is_some_and(|cursor| {
+        unread_for(channel, me, now_ms).into_iter().any(|post| post.seq <= cursor && concerns(post))
+    });
     if jumped || !ask.tags.is_empty() {
         return None;
     }
