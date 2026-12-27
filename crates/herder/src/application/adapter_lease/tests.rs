@@ -65,6 +65,38 @@ fn http_recovery_requires_the_same_directory_and_free_writer_lock() {
 }
 
 #[test]
+fn panel_claim_waits_for_a_briefly_inherited_directory_lock() {
+    use crate::cli::launcher::claim_panel;
+    use std::{os::unix::fs::PermissionsExt, sync::mpsc, thread, time::Duration};
+
+    let dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(dir.path().join("unfinished-sessions.json"), r#"{"version":1,"sessions":[]}"#).unwrap();
+    let owner = fs::File::open(dir.path()).unwrap();
+    owner.try_lock().unwrap();
+    // Model the transient inherited file description without forking or touching a live directory.
+    let inherited = owner.try_clone().unwrap();
+    drop(owner);
+    let path = dir.path().to_owned();
+    let (started, ready) = mpsc::channel();
+    let (finished, result) = mpsc::channel();
+    let contender = thread::spawn(move || {
+        started.send(()).unwrap();
+        finished.send(claim_panel(&path, Some("rust")).map(|_| ()).map_err(|error| error.to_string())).unwrap();
+    });
+    ready.recv_timeout(Duration::from_secs(2)).unwrap();
+    let early = result.recv_timeout(Duration::from_millis(150));
+    drop(inherited);
+    let outcome = match early {
+        Ok(outcome) => outcome,
+        Err(mpsc::RecvTimeoutError::Timeout) => result.recv_timeout(Duration::from_secs(2)).unwrap(),
+        Err(error) => panic!("claim did not report: {error}"),
+    };
+    contender.join().unwrap();
+    assert!(outcome.is_ok(), "briefly inherited directory lock: {outcome:?}");
+}
+
+#[test]
 fn panel_publication_observes_the_saved_claim_and_failed_save_publishes_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::new(dir.path(), "host", "panel").unwrap();
