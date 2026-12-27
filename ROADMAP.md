@@ -99,7 +99,6 @@
 # Workflow step/resume/leader follow-ups (PRs #273, #274; 2026-12-11)
 
 - [x] Тесты: `exported_cpu_budget_survives_prior_global_this_assignment` (limits после присваивания через `globalThis`) и `rerun_nonzero_frontier_invalidates_downstream_even_with_same_dependency_digest` (ненулевые `rev`/`issued_rev`, значение B и ключ C не меняются). Обе проверки отдельно прошли на `8c6d9f1` (1/1 каждая).
-- [ ] CI-флейки: recovery e2e «Codex did not reconcile the crash turn with the same owner».
 
 Из плана [`docs/plans/workflow-step-resume-leader.md`](docs/plans/workflow-step-resume-leader.md):
 
