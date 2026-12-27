@@ -13,6 +13,14 @@ const PERMISSION_PROMPTS: &str =
 const PERMISSIONS_AT_STARTUP: &str = "Qoder permissions must be configured at CLI startup";
 
 type Sessions = HashMap<String, (Value, Vec<Value>)>;
+
+fn qoder_args(raw: Option<&str>) -> Result<Vec<String>, &'static str> {
+    match raw {
+        None | Some("") => Ok(Vec::new()),
+        Some(value) => serde_json::from_str(value).map_err(|_| "QODER_ARGS must be a JSON array of strings"),
+    }
+}
+
 enum Plan<'a> {
     Unavailable,
     Reply(Value),

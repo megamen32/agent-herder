@@ -45,9 +45,14 @@
 | `getSessionMessages`, фильтр `cwd` в `listSessions`, `getParent`/`listChildren` | `plan` | только в Rust (расширение AHAP, в TS нет) |
 | Бинарь `herder_qoder_ahap` | `bin/herder_qoder_ahap.rs` | без изменений, вызывает `serve()` |
 
+## Настройка запуска (#1457)
+
+В `ea0891892^:src/index.ts` рабочий путь через `AcpAdapter` читал `QODER_ARGS` для запуска и каталога. В реестре AHAP задайте `env.QODER_ARGS` строкой с JSON-массивом строк. Пустая строка или отсутствие переменной оставляют команду без префикса. Каждый элемент передаётся отдельным аргументом перед параметрами CLI без оболочки. Поле `args` реестра относится к самому процессу AHAP.
+
+`crates/herder/tests/qoder_ahap.rs::configured_qoder_prefix` проверяет на подставном CLI аргументы и маркер окружения: версия и каталог используют `QODER_CWD`, продолжение — каталог сессии. Без `QODER_CWD` используется рабочий каталог процесса AHAP. [До исправления](https://github.com/megamen32/agent-herder/actions/runs/52077359694/job/161025746113) маркер дошёл, а CLI получил только `--version`.
+
 ## Открыто (не в этом PR)
 
-- `qoderArgs`, `cwd` и `env` из конструктора TS не переносятся: Rust читает только `QODER_BIN`, `QODER_DIR`, `QODER_CWD`, `QODER_MODEL`, `HOME`.
 - Слотовый лимит у `init` оставлен как есть.
 - Удаление `src/adapters/qoder.ts` выполнено вместе с `src/model-catalog/qoder.ts` (единственный импортёр), парсером `parseQoderListModels` и его тестами. Живых вызовов TS-класса не было. Правило `ts-removal-with-port` выполнено.
 - Непокрытое Rust-тестами правило фильтра `--list-models` (строки `Model`, `----`, `error reading model list`) было проверено только TS-тестом, который удалён. Нужен Rust-тест на `qoder_port::models`, см. `ROADMAP.md`.
