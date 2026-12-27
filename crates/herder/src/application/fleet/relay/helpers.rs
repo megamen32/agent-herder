@@ -87,6 +87,9 @@ pub(super) fn tool_failure_code(value: &Value) -> &'static str {
         "gptadmin_outcome_unknown"
     } else if payload["code"] == "create_not_sent" {
         "gptadmin_create_not_sent"
+    } else if payload["code"] == "chatgpt_tab_limit" {
+        // Nothing was sent: the profile had no tab herder could close.
+        "gptadmin_chatgpt_tab_limit"
     } else {
         "gptadmin_tool_failed"
     }
