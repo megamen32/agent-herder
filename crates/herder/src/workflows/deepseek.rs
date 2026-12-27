@@ -474,3 +474,5 @@ fn tool_results_prompt(results: &[Value]) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod generation_tests;
