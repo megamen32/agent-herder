@@ -238,6 +238,15 @@ fn a_page_built_without_one_of_its_files_is_never_served() {
     assert_eq!(fs::read_link(m.at("web/current")).unwrap(), Path::new(OLD));
 }
 
+#[test]
+fn a_release_that_was_installed_by_half_is_never_served() {
+    let m = Machine::new();
+    file(&m.at(&format!("web/{NEW}/assets/new-1.js")), b"new page");
+    let (code, said) = m.run(&["apply"]);
+    assert!(code == 1 && said.contains("attention: the web UI:"), "{said}");
+    assert_eq!(fs::read_link(m.at("web/current")).unwrap(), Path::new(OLD));
+}
+
 /// The release is bound to the very files it was built with, down to their inode.
 #[test]
 fn a_rollout_after_its_plan_leaves_the_files_of_the_plan_untouched() {

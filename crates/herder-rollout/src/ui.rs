@@ -6,10 +6,9 @@ use std::fs::{self, Permissions};
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-/// The scripts and styles a page loads from `/assets/`.
+/// The files a page loads from `/assets/`.
 fn assets(html: &str) -> Vec<&str> {
-    let quoted = html.split(['"', '\'']);
-    quoted.filter_map(|part| part.strip_prefix("/assets/")).filter(|f| f.ends_with(".js") || f.ends_with(".css")).collect()
+    html.split(['"', '\'']).filter_map(|part| part.strip_prefix("/assets/")).collect()
 }
 
 /// What the page loads though it is not among the files.
@@ -36,7 +35,7 @@ fn step(current: &str, sha: &str, installed: bool) -> Step {
 /// Makes the UI of `sha` the served one; `files` is the UI as CI built it.
 pub fn publish(place: &Place, sha: &str, files: &Path) -> Res<()> {
     let current = edge::at(&place.ui, fs::read_link(place.ui.join("current")))?;
-    match step(&edge::text(&current), sha, place.ui.join(sha).exists()) {
+    match step(&edge::text(&current), sha, place.ui.join(sha).join("index.html").exists()) {
         Step::Nothing => return Ok(()),
         Step::Switch => {}
         Step::Install => install(files, &place.ui, sha)?,
@@ -103,11 +102,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_script_and_style_of_a_page_must_have_been_built() {
+    fn every_file_of_a_page_must_have_been_built() {
         let page = r#"<script src="/assets/a-1.js"></script><link href='/assets/b-2.css'><img src="/assets/c.png"><a href="https://x/assets/d.js">"#;
-        assert_eq!(assets(page), ["a-1.js", "b-2.css"]);
-        assert!(lost(page, &["a-1.js".into(), "b-2.css".into()]).is_empty());
-        assert_eq!(lost(page, &["b-2.css".into()]), ["a-1.js"]);
+        assert_eq!(assets(page), ["a-1.js", "b-2.css", "c.png"]);
+        assert!(lost(page, &["a-1.js".into(), "b-2.css".into(), "c.png".into()]).is_empty());
+        assert_eq!(lost(page, &["b-2.css".into()]), ["a-1.js", "c.png"]);
     }
 
     #[test]
