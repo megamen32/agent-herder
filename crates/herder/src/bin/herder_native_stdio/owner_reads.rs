@@ -103,7 +103,9 @@ mod tests;
 
 fn export_link<E>(policy:&OwnerPolicy,instance:&InstanceRef,session_ref:&str,
     native:&impl Fn(&str,Value)->Result<Value,E>)->Result<Value,&'static str>{
-    if policy.harness != "claude" || instance.instance_id != "claude-web" {
+    if instance.instance_id != "claude-web"
+        || !herder::application::claude_web_parent::owns_cloud_host(&policy.harness, "claude-web")
+    {
         return Err("owner_profile_mismatch");
     }
     let id = herder::adapters::claude::link::parse(session_ref).ok_or("invalid_claude_link")?;

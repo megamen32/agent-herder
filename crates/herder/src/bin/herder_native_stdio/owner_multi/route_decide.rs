@@ -104,16 +104,16 @@ pub(super) fn branch(name: &str, args: &Map<String, Value>, views: &[BindingView
     if let Some(session) = register_route(name, Some(args)) {
         return Branch::Register(session);
     }
-    let cloud_create = route_name == "create" && action == Some("cloud");
-    if views.len() == 1 || route_name == "accounts" || cloud_create {
-        return Branch::Call(primary_index(views));
-    }
-    let queue = route_name == "session" && matches!(action, Some("queue_get" | "queue_resume"));
     if route_name == "export" && (args.contains_key("link")
         || session_argument(args).is_some_and(|s| s.starts_with("https://claude.ai/"))) {
         return index_by_instance(views, "claude-web")
             .map_or(Branch::Denied("claude_web_unavailable"), Branch::Call);
     }
+    let cloud_create = route_name == "create" && action == Some("cloud");
+    if views.len() == 1 || route_name == "accounts" || cloud_create {
+        return Branch::Call(primary_index(views));
+    }
+    let queue = route_name == "session" && matches!(action, Some("queue_get" | "queue_resume"));
     if queue || route_name == "export" {
         return match session_argument(args) {
             Some(session) => Branch::SelectSession {
