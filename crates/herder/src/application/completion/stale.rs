@@ -316,6 +316,7 @@ mod tests {
                 })
                 .into_iter()
                 .collect(),
+            parent_busy: false,
             attempt_log_truncated: 0,
         }
     }

@@ -87,6 +87,7 @@ impl<F: Fn() -> u64> CompletionCore<F> {
             attempts: 0,
             ready_at: 0,
             finished: false,
+            parent_busy: false,
             cloud_dispatch_unsettled: None,
             receipt: None,
             attempt_log: Vec::new(),

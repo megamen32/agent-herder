@@ -365,11 +365,20 @@ fn busy_parent_is_probed_once_without_failure_notices_or_lost_rows() {
     let mut attempts: Vec<_> = events[..3].iter().map(|event| status(event)["attempts"].as_u64().unwrap()).collect();
     attempts.sort_unstable();
     assert_eq!(attempts, vec![0, 0, 1], "the skipped rows have no attempt");
+    let probed = events[..3].iter().find(|event| status(event)["attempts"] == 1).unwrap();
+    assert_eq!(status(probed)["last_attempt"]["outcome"], "retrying");
     assert_eq!(status(&events[3])["state"], "acked");
+    assert!(events[..3].iter().all(|event| status(event)["retry_at"] == 30_100));
+    now.set(1_100);
+    assert_eq!(deliver_due(&store, || now.get(), &mut send, |_| {}), 0);
+    assert_eq!(calls.get(), 2);
+    now.set(30_100);
+    assert_eq!(deliver_due(&store, || now.get(), &mut send, |line| notes.push(line)), 0);
+    assert_eq!(calls.get(), 3);
 
     now.set(360_100);
     assert_eq!(deliver_due(&store, || now.get(), &mut send, |line| notes.push(line)), 0);
-    assert_eq!(calls.get(), 3);
+    assert_eq!(calls.get(), 4);
     for event in &events[..3] {
         let failure = outbox_key(&event.child.0, &format!("delivery-failure:{}", key(event)));
         assert!(outbox_status(open().writer.connection(), &failure).is_none());
@@ -383,5 +392,74 @@ fn busy_parent_is_probed_once_without_failure_notices_or_lost_rows() {
     assert!(events.iter().all(|event| status(event)["state"] == "acked"));
     now.set(500_100);
     assert_eq!(deliver_due(&store, || now.get(), &mut send, |_| {}), 0);
-    assert_eq!(calls.get(), 6);
+    assert_eq!(calls.get(), 7);
+}
+
+#[test]
+fn busy_siblings_stay_deferred_across_quick_passes_and_an_overdue_scan() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let path = temp.path().join("busy-siblings.sqlite");
+    drop(Writer::create_file(&path).unwrap());
+    let now = Cell::new(100);
+    let open = || CompletionCore::new(Writer::open_file(&path).unwrap(), || now.get());
+    let events: Vec<_> = (0..5).map(|i| ChildCompletion {
+        event_id: "turn".into(),
+        child: SessionRef(format!("fixture-child-{i}")),
+        parent: Some(SessionRef("fixture-parent".into())),
+        confirmed: true,
+        parent_stopped: false,
+    }).collect();
+    for event in &events {
+        open().accept_payload(event, json!({"message":"fixture"})).unwrap();
+    }
+    let store = Store(path.clone());
+    let calls = Cell::new(0);
+    let mut send = |item: &OutboxItem| {
+        assert_ne!(item.payload["kind"], "callback_delivery_failure");
+        calls.set(calls.get() + 1);
+        Err(ParentSinkError::unknown(PARENT_BUSY))
+    };
+    now.set(360_100);
+    for offset in 0..5 {
+        now.set(360_100 + offset * 1_000);
+        assert_eq!(deliver_due(&store, || now.get(), &mut send, |_| {}), 0);
+    }
+    assert_eq!(calls.get(), 1);
+    for event in &events {
+        let (_, record) = open().load(&key(event)).unwrap().unwrap();
+        assert!(record.parent_busy);
+        assert_eq!(record.ready_at, 390_100);
+        let failure = outbox_key(&event.child.0, &format!("delivery-failure:{}", key(event)));
+        assert!(outbox_status(open().writer.connection(), &failure).is_none());
+    }
+    now.set(390_100);
+    assert_eq!(deliver_due(&store, || now.get(), &mut send, |_| {}), 0);
+    assert_eq!(calls.get(), 2);
+}
+
+#[test]
+fn actual_failure_still_queues_an_overdue_notice() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let path = temp.path().join("real-failure.sqlite");
+    drop(Writer::create_file(&path).unwrap());
+    let now = Cell::new(100);
+    let open = || CompletionCore::new(Writer::open_file(&path).unwrap(), || now.get());
+    let event = ChildCompletion {
+        event_id: "turn".into(),
+        child: SessionRef("failure-child".into()),
+        parent: Some(SessionRef("failure-parent".into())),
+        confirmed: true,
+        parent_stopped: false,
+    };
+    open().accept_payload(&event, json!({"message":"fixture"})).unwrap();
+    let store = Store(path.clone());
+    let mut send = |_: &OutboxItem| Err(ParentSinkError::unknown("delivery_unconfirmed"));
+    assert_eq!(deliver_due(&store, || now.get(), &mut send, |_| {}), 0);
+    let failure = outbox_key(&event.child.0, &format!("delivery-failure:{}", key(&event)));
+    assert!(outbox_status(open().writer.connection(), &failure).is_none());
+    now.set(360_100);
+    assert_eq!(deliver_due(&store, || now.get(), &mut send, |_| {}), 0);
+    let status = outbox_status(open().writer.connection(), &failure).unwrap();
+    assert_eq!(status["state"], "queued");
+    assert_eq!(status["attempts"], 0);
 }

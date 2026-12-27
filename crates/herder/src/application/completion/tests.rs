@@ -37,6 +37,8 @@ fn release_decision_table() {
         (true, "cloud_sender_unreachable", None, (false, "failed")),
         (true, "cloud_send_failed", Some(42), (false, "retrying")),
         (false, "cloud_send_failed", None, (false, "failed")),
+        (false, PARENT_BUSY, None, (false, "retrying")),
+        (true, PARENT_BUSY, None, (false, "retrying")),
     ] {
         let error = ParentSinkError {
             code,
@@ -262,4 +264,58 @@ fn a_long_retry_keeps_the_row_writable() {
             .unwrap()
     );
     std::fs::remove_file(path).unwrap();
+}
+
+fn busy_fixture_record() -> Record {
+    // Older records omit the occupancy marker. Decoding must retain the old meaning.
+    serde_json::from_value(json!({
+        "item": {"child":"child","parent":"parent","event_id":"turn","request_key":"key","payload":{}},
+        "created_at":100,"attempts":0,"ready_at":200,"finished":false,"receipt":null
+    })).unwrap()
+}
+
+#[test]
+fn deferred_busy_notice_policy_preserves_real_failure_evidence() {
+    for (marked, error, expected) in [
+        (false, None, true),
+        (true, None, false),
+        (true, Some(PARENT_BUSY), false),
+        (true, Some("delivery_unconfirmed"), true),
+        (true, Some("delivery_refused"), true),
+    ] {
+        let mut record = busy_fixture_record();
+        assert!(!record.parent_busy);
+        record.parent_busy = marked;
+        if let Some(error) = error {
+            record.attempt_log.push(AttemptRecord {
+                attempt: 1, started_at: 100, finished_at: Some(110),
+                outcome: "failed".into(), error: Some(error.into()),
+            });
+        }
+        assert_eq!(needs_overdue_notice(&record, 400_100, 300_000), expected);
+        assert!(!needs_overdue_notice(&record, 200, 300_000));
+    }
+}
+
+#[test]
+fn busy_deferral_requires_an_exact_due_unsettled_free_row() {
+    for (parent, now, finished, unsettled, in_flight, expected) in [
+        ("parent", 200, false, false, false, true),
+        ("other", 200, false, false, false, false),
+        ("parent", 199, false, false, false, false),
+        ("parent", 200, true, false, false, false),
+        ("parent", 200, false, true, false, false),
+        ("parent", 200, false, false, true, false),
+    ] {
+        let mut record = busy_fixture_record();
+        record.finished = finished;
+        record.cloud_dispatch_unsettled = Some(unsettled);
+        if in_flight {
+            record.attempt_log.push(AttemptRecord {
+                attempt: 1, started_at: 100, finished_at: None,
+                outcome: "sending".into(), error: None,
+            });
+        }
+        assert_eq!(can_defer_busy(&record, &SessionRef(parent.into()), now), expected);
+    }
 }
