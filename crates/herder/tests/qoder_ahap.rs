@@ -83,11 +83,7 @@ fn qoder_stdio() {
     for id in ["qs_test", "other"] {
         let user = json!({"type":"user","cwd":root,"message":{"content":"Inspect"}});
         let reply = json!({"type":"assistant","uuid":"reply","message":{"model":"Lite","content":[{"type":"text","text":"Done"}]}});
-        fs::write(
-            dir.join(format!("{id}.jsonl")),
-            format!("broken\n{user}\n{reply}"),
-        )
-        .unwrap();
+        fs::write(dir.join(format!("{id}.jsonl")), format!("broken\n{user}\n{reply}")).unwrap();
     }
     fs::write(dir.join("bad.jsonl"), "broken").unwrap();
     let cli = root.join("cli");
@@ -105,13 +101,7 @@ fn qoder_stdio() {
  }"#,
     )
     .unwrap();
-    assert!(Command::new("rustc")
-        .arg(src)
-        .arg("-o")
-        .arg(&cli)
-        .status()
-        .unwrap()
-        .success());
+    assert!(Command::new("rustc").arg(src).arg("-o").arg(&cli).status().unwrap().success());
     let mut child = Command::new(env!("CARGO_BIN_EXE_herder_qoder_ahap"))
         .env_clear()
         .env("HOME", root)
@@ -124,12 +114,7 @@ fn qoder_stdio() {
     let mut input = child.stdin.take().unwrap();
     let mut output = BufReader::new(child.stdout.take().unwrap());
     let mut send = |id: u32, method: &str, params: Value| {
-        writeln!(
-            input,
-            "{}",
-            json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
-        )
-        .unwrap()
+        writeln!(input, "{}", json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})).unwrap()
     };
     let mut read = || {
         let mut s = String::new();
@@ -144,50 +129,25 @@ fn qoder_stdio() {
             r.get("result").expect("AHAP error").clone()
         }};
     }
-    assert_eq!(
-        rpc!("initialize",{"harness":"qoder","ahapVersion":"0.1"})["harness"],
-        "qoder"
-    );
+    assert_eq!(rpc!("initialize",{"harness":"qoder","ahapVersion":"0.1"})["harness"], "qoder");
     assert!(rpc!("init", {}).is_null());
     assert_eq!(rpc!("listModels", {}), json!(["Ultimate", "Lite"]));
     assert_eq!(rpc!("listSessions", {}).as_array().unwrap().len(), 2);
     assert_eq!(rpc!("getSession",{"id":"qs_test"})["model"], "Lite");
-    assert_eq!(
-        rpc!("getSessionMessages",{"id":"qs_test","limit":1})[0]["id"],
-        "reply"
-    );
+    assert_eq!(rpc!("getSessionMessages",{"id":"qs_test","limit":1})[0]["id"], "reply");
     assert_eq!(rpc!("resumeSession",{"id":"missing"})["ok"], false);
     assert_eq!(rpc!("resumeSession",{"id":"qs_test"})["ok"], true);
-    assert_eq!(
-        rpc!("sendMessage",{"id":"qs_test","options":{"message":"m","start":true}})["ok"],
-        false
-    );
-    assert_eq!(
-        rpc!("changeModel",{"id":"qs_test","model":"Ultimate"})["ok"],
-        true
-    );
-    assert_eq!(
-        rpc!("sendMessage",{"id":"qs_test","options":{"message":"Continue","queue":false}})["ok"],
-        true
-    );
+    assert_eq!(rpc!("sendMessage",{"id":"qs_test","options":{"message":"m","start":true}})["ok"], false);
+    assert_eq!(rpc!("changeModel",{"id":"qs_test","model":"Ultimate"})["ok"], true);
+    assert_eq!(rpc!("sendMessage",{"id":"qs_test","options":{"message":"Continue","queue":false}})["ok"], true);
     assert_eq!(
         fs::read_to_string(root.join("args")).unwrap(),
         "-p Continue --resume qs_test --output-format json --model Ultimate"
     );
-    assert_eq!(
-        rpc!("sendMessage",{"id":"qs_test","options":{"message":"fail"}})["ok"],
-        false
-    );
+    assert_eq!(rpc!("sendMessage",{"id":"qs_test","options":{"message":"fail"}})["ok"], false);
     assert_eq!(rpc!("stopSession",{"id":"other"})["ok"], false);
-    assert_eq!(
-        rpc!("sendMessage",{"id":"other","options":{"message":"wait","queue":true}})["ok"],
-        true
-    );
-    send(
-        2,
-        "sendMessage",
-        json!({"id":"qs_test","options":{"message":"wait"}}),
-    );
+    assert_eq!(rpc!("sendMessage",{"id":"other","options":{"message":"wait","queue":true}})["ok"], true);
+    send(2, "sendMessage", json!({"id":"qs_test","options":{"message":"wait"}}));
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let pid = |id| loop {
         if let Ok(n) = fs::read_to_string(root.join(id))
@@ -207,11 +167,7 @@ fn qoder_stdio() {
     assert_eq!(unsafe { libc::kill(a, 0) }, -1);
     assert_eq!(unsafe { libc::kill(b, 0) }, 0);
     fs::remove_file(root.join("qs_test")).unwrap();
-    send(
-        4,
-        "sendMessage",
-        json!({"id":"qs_test","options":{"message":"wait"}}),
-    );
+    send(4, "sendMessage", json!({"id":"qs_test","options":{"message":"wait"}}));
     let c = pid("qs_test");
     drop(input);
     assert!(child.wait().unwrap().success());

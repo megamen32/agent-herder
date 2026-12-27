@@ -199,6 +199,16 @@ async fn serve_cli(claude: bool) -> io::Result<()> {
         jobs: HashMap::new(),
     };
     let bin = env::var_os(bin_key).unwrap_or(executable.into());
+    let prefix = if claude {
+        Vec::new()
+    } else {
+        let raw = match env::var("QODER_ARGS") {
+            Ok(value) => Some(value),
+            Err(env::VarError::NotPresent) => None,
+            Err(env::VarError::NotUnicode(_)) => return Err(io::ErrorKind::InvalidInput.into()),
+        };
+        qoder_args(raw.as_deref()).map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?
+    };
     let cap = if claude {
         process::LEGACY_OUTPUT
     } else {
@@ -346,7 +356,8 @@ async fn serve_cli(claude: bool) -> io::Result<()> {
                         .map(PathBuf::from)
                         .unwrap_or_else(|| state.cwd.clone());
                     let mut cmd = Command::new(&bin);
-                    cmd.args(args)
+                    cmd.args(&prefix)
+                        .args(args)
                         .current_dir(cwd)
                         .kill_on_drop(true)
                         .stdin(Stdio::null())

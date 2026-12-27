@@ -46,22 +46,6 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  qoder-red:
-    runs-on: ubuntu-24.04
-    env:
-      CARGO_INCREMENTAL: '0'
-      CARGO_PROFILE_DEV_DEBUG: '0'
-      CARGO_TARGET_DIR: ${{ github.workspace }}/target-rust-core
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: |
-            crates/herder -> ../../target-rust-core
-          save-if: false
-      - run: cargo test --locked --manifest-path crates/herder/Cargo.toml --test qoder_ahap configured_qoder_prefix
   routing:
     uses: ./.github/workflows/routing.yml
     with:

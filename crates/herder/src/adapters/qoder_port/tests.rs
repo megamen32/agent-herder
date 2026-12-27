@@ -2,6 +2,20 @@ use super::*;
 use crate::adapters::ahap_contract::by_name;
 use crate::adapters::ahap_dispatch::Profile;
 
+#[test]
+fn literal_qoder_args() {
+    for raw in [None, Some(""), Some(" [] ")] {
+        assert!(qoder_args(raw).unwrap().is_empty());
+    }
+    assert_eq!(
+        qoder_args(Some(r#" ["", " a b ", "$(echo foo);$HOME", "*"] "#)).unwrap(),
+        ["", " a b ", "$(echo foo);$HOME", "*"]
+    );
+    for raw in [" \t", "null", "{}", "secret", r#""secret""#, r#"["secret",1]"#] {
+        assert_eq!(qoder_args(Some(raw)).unwrap_err(), "QODER_ARGS must be a JSON array of strings");
+    }
+}
+
 /// Every method of the TS `QoderAdapter` class (`src/adapters/qoder.ts`).
 const TS_METHODS: [&str; 12] = [
     "init",
