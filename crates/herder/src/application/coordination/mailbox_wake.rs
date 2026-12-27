@@ -118,11 +118,23 @@ pub enum ReconcileLookup { Delivered, MissingAfterTurn, Running, ReadFailed }
 pub enum ReconcileDecision { Confirm, Resend, KeepUnknown }
 
 /// Never resend while either the transcript or the turn state is uncertain.
-pub fn reconcile_unconfirmed(lookup: ReconcileLookup, age_ms: i64, max_age_ms: i64) -> ReconcileDecision {
+pub fn reconcile_unconfirmed(
+    lookup: ReconcileLookup,
+    age_ms: i64,
+    max_age_ms: i64,
+    complete_reads: u8,
+    gap_ms: i64,
+) -> ReconcileDecision {
     match lookup {
         ReconcileLookup::Delivered => ReconcileDecision::Confirm,
-        ReconcileLookup::MissingAfterTurn if age_ms >= max_age_ms => ReconcileDecision::Resend,
-        ReconcileLookup::MissingAfterTurn | ReconcileLookup::Running | ReconcileLookup::ReadFailed => ReconcileDecision::KeepUnknown,
+        ReconcileLookup::MissingAfterTurn
+            if age_ms >= max_age_ms && complete_reads >= 2 && gap_ms >= 60_000 =>
+        {
+            ReconcileDecision::Resend
+        }
+        ReconcileLookup::MissingAfterTurn
+        | ReconcileLookup::Running
+        | ReconcileLookup::ReadFailed => ReconcileDecision::KeepUnknown,
     }
 }
 
