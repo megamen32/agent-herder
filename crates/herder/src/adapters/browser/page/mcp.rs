@@ -54,25 +54,29 @@ fn release_failure_line(tab: u64, error: &ParentSinkError) -> String {
     format!("chatgpt tab release failed tab={tab} error={code}")
 }
 
-/// A close is best effort. Retry the exact lease once only while it remains
-/// unused; never reclaim it (the completed answer belongs to the caller).
+/// A release is complete when the bridge accepted it or the old lease is gone.
+/// Otherwise the bounded retry may end unconfirmed; never reclaim the lease.
 pub(super) async fn release_tab(
     mcp: Arc<dyn BrowserMcp + Send + Sync>,
     browser: &str,
     tab: u64,
     lease_id: &str,
     may_release: impl Fn() -> bool,
-) {
+) -> Result<(), CdpError> {
     let args = json!({"browserId":browser,"tabId":tab,"leaseId":lease_id});
     for attempt in 0..2 {
-        if !may_release() { return; }
+        if !may_release() { return Ok(()); }
         match call_mcp_raw(mcp.clone(), "browser_tab_release", args.clone()).await {
-            Ok(_) => return,
-            Err(error) if release_gone(&error) => return,
-            Err(error) if attempt == 1 => crate::adapters::chatgpt::diag_emit(&release_failure_line(tab, &error)),
+            Ok(_) => return Ok(()),
+            Err(error) if release_gone(&error) => return Ok(()),
+            Err(error) if attempt == 1 => {
+                crate::adapters::chatgpt::diag_emit(&release_failure_line(tab, &error));
+                return Err(map_mcp_error(error));
+            }
             Err(_) => {}
         }
     }
+    Err(CdpError::Protocol)
 }
 
 #[test]
@@ -108,15 +112,9 @@ pub(in crate::adapters::browser) async fn call_mcp_blocking(
 
 use super::super::refusal::map_mcp_error;
 
-pub(super) async fn renew_lease(
-    mcp: &Arc<dyn BrowserMcp + Send + Sync>,
-    browser_id: &str,
-    session_id: &str,
-    tab: u64,
-    lease: &mut BezbrowserLease,
-) -> Result<(), CdpError> {
-    if lease.expires_at.saturating_duration_since(Instant::now()) > LEASE_RENEWAL_WINDOW {
-        return Ok(());
+fn renewal_args(browser_id: &str, session_id: &str, tab: u64, lease: &BezbrowserLease, now: Instant) -> Option<Value> {
+    if lease.expires_at.saturating_duration_since(now) > LEASE_RENEWAL_WINDOW {
+        return None;
     }
     let mut args = json!({
         "browserId": browser_id,
@@ -128,10 +126,71 @@ pub(super) async fn renew_lease(
     if !session_id.is_empty() {
         args["sessionId"] = json!(session_id);
     }
-    let result = call_mcp(mcp.clone(), "browser_tab_claim", args).await?;
-    if let Some(id) = lease_id(&result) {
+    Some(args)
+}
+
+fn record_renewal(lease: &mut BezbrowserLease, result: &Value, now: Instant) {
+    if let Some(id) = lease_id(result) {
         lease.id = id;
     }
-    lease.expires_at = Instant::now() + LEASE_TTL;
+    lease.expires_at = now + LEASE_TTL;
+}
+
+pub(super) async fn renew_lease(
+    mcp: &Arc<dyn BrowserMcp + Send + Sync>,
+    browser_id: &str,
+    session_id: &str,
+    tab: u64,
+    lease: &mut BezbrowserLease,
+) -> Result<(), CdpError> {
+    if let Some(args) = renewal_args(browser_id, session_id, tab, lease, Instant::now()) {
+        let result = call_mcp(mcp.clone(), "browser_tab_claim", args).await?;
+        record_renewal(lease, &result, Instant::now());
+    }
     Ok(())
+}
+
+/// The same renewal as before, but preserve proof that the old lease is gone.
+/// False means no release authority; other refusals leave explicit cleanup unconfirmed.
+pub(super) async fn renew_lease_for_release(
+    mcp: &Arc<dyn BrowserMcp + Send + Sync>,
+    browser_id: &str,
+    session_id: &str,
+    tab: u64,
+    lease: &mut BezbrowserLease,
+) -> Result<bool, CdpError> {
+    let Some(args) = renewal_args(browser_id, session_id, tab, lease, Instant::now()) else {
+        return Ok(true);
+    };
+    match call_mcp_raw(mcp.clone(), "browser_tab_claim", args).await {
+        Ok(result) => {
+            record_renewal(lease, &result, Instant::now());
+            Ok(true)
+        }
+        Err(error) if release_gone(&error) || super::super::refusal::is_leased(&error) => Ok(false),
+        Err(error) => {
+            crate::adapters::chatgpt::diag_emit(&release_failure_line(tab, &error));
+            Err(map_mcp_error(error))
+        }
+    }
+}
+
+
+#[test]
+fn cleanup_renewal_uses_the_same_existing_lease_and_expiry_window() {
+    let now = Instant::now();
+    let mut lease = BezbrowserLease {
+        id: "lease-old".into(), owner: "owner-old".into(),
+        expires_at: now + LEASE_TTL, user: super::lease_users::LeaseUser::none(),
+    };
+    assert!(renewal_args("browser", "session", 41, &lease, now).is_none());
+    lease.expires_at = now + LEASE_RENEWAL_WINDOW;
+    assert_eq!(renewal_args("browser", "session", 41, &lease, now), Some(json!({
+        "browserId":"browser", "sessionId":"session", "tabId":41,
+        "leaseId":"lease-old", "owner":"owner-old", "ttlMs":LEASE_TTL.as_millis(),
+    })));
+    assert!(renewal_args("browser", "", 41, &lease, now).unwrap().get("sessionId").is_none());
+    record_renewal(&mut lease, &json!({"lease":{"leaseId":"lease-old"}}), now);
+    assert_eq!(lease.expires_at, now + LEASE_TTL);
+    assert_eq!(lease.id, "lease-old");
 }

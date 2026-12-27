@@ -156,7 +156,7 @@ impl PageConnection {
                         return;
                     }
                     if renew_lease(&mcp, &browser, &session, tab, &mut lease).await.is_ok() {
-                        release_tab(mcp.clone(), &browser, tab, &lease.id, ||
+                        let _ = release_tab(mcp.clone(), &browser, tab, &lease.id, ||
                             !is_held(&browser, tab) && !super::lease_users::active(&browser, tab)).await;
                     }
                     return;
@@ -307,7 +307,7 @@ mod tests {
         page.hold_for_turn(CHAT, 1_000);
         assert!(is_held("browser-hold-live", 77));
         // Another operation of the runner finishes with the tab.
-        connection(ring.clone(), "browser-hold-live", 77).close().await;
+        connection(ring.clone(), "browser-hold-live", 77).close_checked().await.unwrap();
         assert!(!ring.calls.lock().unwrap().iter().any(|tool| tool == "browser_tab_release"), "released while the turn runs");
         // The turn ends: the page's `done` arrives.
         ring.events.lock().unwrap().push(json!({"name": "done", "ts": 5_000, "data": {"conversationId": CHAT, "reason": "turn_complete"}}));

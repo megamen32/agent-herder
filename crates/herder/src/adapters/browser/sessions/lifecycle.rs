@@ -12,19 +12,25 @@ async fn wait_close<F: Future>(deadline: Option<Instant>, work: F) -> Result<F::
 /// Keep the current release handle and all not-yet-released pages across RPCs.
 /// Once a page release has started it cannot be undone; retry joins that same task.
 #[derive(Default)]
-pub(in crate::adapters::browser) enum CloseProgress {
+pub(in crate::adapters::browser) struct CloseProgress {
+    state: CloseState,
+    unconfirmed: bool,
+}
+
+#[derive(Default)]
+enum CloseState {
     #[default]
     Idle,
     Preparing,
     Ready,
-    Releasing(JoinHandle<()>),
-    Anchor(JoinHandle<()>),
+    Releasing(JoinHandle<Result<(), RpcError>>),
+    Anchor(JoinHandle<Result<(), RpcError>>),
     Failed,
 }
 
 impl CloseProgress {
     pub(in crate::adapters::browser) fn active(&self) -> bool {
-        !matches!(self, Self::Idle)
+        !matches!(self.state, CloseState::Idle)
     }
 
     pub(in crate::adapters::browser) async fn shutdown(
@@ -41,47 +47,55 @@ impl CloseProgress {
         self.close_until(sessions, None).await
     }
 
+    fn complete(&mut self) -> Result<(), RpcError> {
+        if self.unconfirmed {
+            self.state = CloseState::Failed;
+            Err(RpcError::Unavailable)
+        } else {
+            self.state = CloseState::Idle;
+            Ok(())
+        }
+    }
+
     async fn close_until(
         &mut self, sessions: &mut Option<Sessions>, deadline: Option<Instant>,
     ) -> Result<(), RpcError> {
         loop {
-            let anchor = matches!(self, Self::Anchor(_));
-            match self {
-                Self::Idle => *self = Self::Preparing,
-                Self::Preparing => {
+            let anchor = matches!(self.state, CloseState::Anchor(_));
+            match &mut self.state {
+                CloseState::Idle => self.state = CloseState::Preparing,
+                CloseState::Preparing => {
                     if let Some(current) = sessions.as_mut() {
                         current.prepare_close_until(deadline).await?;
+                        self.unconfirmed |= current.retired_release_failed;
                     }
-                    *self = Self::Ready;
+                    self.state = CloseState::Ready;
                 }
-                Self::Ready => {
+                CloseState::Ready => {
                     let Some(current) = sessions.as_mut() else {
-                        *self = Self::Idle;
-                        return Ok(());
+                        return self.complete();
                     };
                     if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                         return Err(RpcError::Unavailable);
                     }
                     if let Some(page) = current.take_close_page() {
-                        *self = Self::Releasing(tokio::spawn(page.release()));
+                        self.state = CloseState::Releasing(tokio::spawn(page.release_checked()));
                     } else {
                         let current = sessions.take().expect("session to close");
-                        *self = Self::Anchor(tokio::spawn(current.close_anchor()));
+                        self.state = CloseState::Anchor(tokio::spawn(current.close_anchor()));
                     }
                 }
-                Self::Releasing(task) | Self::Anchor(task) => {
+                CloseState::Releasing(task) | CloseState::Anchor(task) => {
                     let joined = wait_close(deadline, task).await?;
-                    if joined.is_err() {
-                        *self = Self::Failed;
-                        return Err(RpcError::Unavailable);
-                    }
+                    // A terminal refusal is not a timeout. Finish other owned pages,
+                    // but do not claim success or ever replay the failed release.
+                    self.unconfirmed |= !matches!(joined, Ok(Ok(())));
                     if anchor {
-                        *self = Self::Idle;
-                        return Ok(());
+                        return self.complete();
                     }
-                    *self = Self::Ready;
+                    self.state = CloseState::Ready;
                 }
-                Self::Failed => return Err(RpcError::Unavailable),
+                CloseState::Failed => return Err(RpcError::Unavailable),
             }
         }
     }
@@ -107,6 +121,7 @@ impl Sessions {
             reserved: Default::default(),
             answer_ready: None,
             retired_releases: Vec::new(),
+            retired_release_failed: false,
             accepted: Default::default(),
         })
     }
@@ -118,7 +133,7 @@ impl Sessions {
             page.release().await;
         }
         for (_, page) in self.at_tools.drain() { page.release().await; }
-        self.close_anchor().await;
+        let _ = self.close_anchor().await;
     }
 
     fn take_close_page(&mut self) -> Option<Page> {
@@ -132,8 +147,13 @@ impl Sessions {
         self.at_tools.remove(&id)
     }
 
-    async fn close_anchor(mut self) {
-        if matches!(&self.anchor, Page::ChatGpt(_)) && self.anchor.connection().reusable() { self.anchor.release().await; } else { self.anchor.close_created().await; }
+    async fn close_anchor(mut self) -> Result<(), RpcError> {
+        if matches!(&self.anchor, Page::ChatGpt(_)) && self.anchor.connection().reusable() {
+            self.anchor.release_checked().await
+        } else {
+            self.anchor.close_created().await;
+            Ok(())
+        }
     }
 
     pub(super) async fn release_writer(&mut self) {
@@ -184,7 +204,8 @@ impl Sessions {
 
     async fn wait_retired_releases_until(&mut self, deadline: Option<Instant>) -> Result<(), RpcError> {
         while let Some(task) = self.retired_releases.last_mut() {
-            let _ = wait_close(deadline, task).await?;
+            let joined = wait_close(deadline, task).await?;
+            self.retired_release_failed |= !matches!(joined, Ok(Ok(())));
             self.retired_releases.pop();
         }
         Ok(())
@@ -202,9 +223,18 @@ impl Sessions {
         hint.unavailable = disable;
         hint.active = None;
         let retired = std::mem::take(&mut hint.retired);
-        self.retired_releases.retain(|task|!task.is_finished());
+        // Collect completed cleanup receipts without blocking a foreground read.
+        let mut i = 0;
+        while i < self.retired_releases.len() {
+            if self.retired_releases[i].is_finished() {
+                let joined = self.retired_releases.swap_remove(i).await;
+                self.retired_release_failed |= !matches!(joined, Ok(Ok(())));
+            } else {
+                i += 1;
+            }
+        }
         for page in retired {
-            self.retired_releases.push(tokio::spawn(async move { page.release().await; }));
+            self.retired_releases.push(tokio::spawn(page.release_checked()));
         }
     }
 

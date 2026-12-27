@@ -116,6 +116,6 @@ async fn a_refused_tab_release_retries_only_the_same_lease_once() {
 async fn a_new_user_prevents_the_second_release() {
     let fake = Arc::new(FakeMcp { release_errors: Mutex::new(vec!["FIXTURE_TEMPORARY"].into()), ..FakeMcp::default() });
     release_tab(fake.clone(), "release-new-user", 41, "lease-1", ||
-        !fake.calls.lock().unwrap().iter().any(|(tool,_)| tool == "browser_tab_release")).await;
+        !fake.calls.lock().unwrap().iter().any(|(tool,_)| tool == "browser_tab_release")).await.unwrap();
     assert_eq!(fake.calls.lock().unwrap().iter().filter(|(tool,_)| tool == "browser_tab_release").count(),1);
 }

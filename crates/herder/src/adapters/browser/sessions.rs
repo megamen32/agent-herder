@@ -230,7 +230,8 @@ pub(super) struct Sessions {
     foreign_warning: Option<Value>,
     foreign_copy: Option<super::drafts::foreign::ForeignDraft>, model: Option<String>,
     answer_ready: Option<AnswerReadyState>,
-    retired_releases: Vec<tokio::task::JoinHandle<()>>,
+    retired_releases: Vec<tokio::task::JoinHandle<Result<(), RpcError>>>,
+    retired_release_failed: bool,
     accepted: accepted::Accepted,
 }
 fn retry_cleanup(attempt: usize, cleared: bool) -> bool {
