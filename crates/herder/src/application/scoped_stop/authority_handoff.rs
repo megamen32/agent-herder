@@ -276,6 +276,13 @@ impl ScopedAuthority {
                 control.submit_bounded_payload(plan, message, &RequestKey(b.request_key.into())),
             )
         };
+        let (outcome, error_warning) = match outcome {
+            Err(error) => {
+                let (error, warning) = error.into_warning();
+                (Err(error), warning)
+            }
+            ok => (ok, None),
+        };
         // Re-acquire the gate to record the outcome durably. The intent state
         // guards below make a concurrent stop authoritative.
         let (_gate, mut writer) = self.lock_bounded(Self::CONTENTION_WAIT)?;
@@ -289,7 +296,9 @@ impl ScopedAuthority {
         }
         if let Err(SubmitError::DefinitelyNotSent { reason }) = &outcome {
             let reason = crate::error::delivery_refusal_reason(reason, message.text);
-            let diagnostic = serde_json::json!({"outcome": "rejected", "native_submit": "definitely_not_sent", "reason": reason, "reason_sanitized": true}).to_string();
+            let mut diagnostic = serde_json::json!({"outcome": "rejected", "native_submit": "definitely_not_sent", "reason": reason, "reason_sanitized": true});
+            if let Some(warning) = &error_warning { diagnostic["native_warning"] = warning.clone(); }
+            let diagnostic = diagnostic.to_string();
             let tx = writer
                 .connection_mut()
                 .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -346,6 +355,9 @@ impl ScopedAuthority {
         }
         writer.connection().execute("UPDATE intents SET state='unknown',updated_at=?2 WHERE intent_id=?1 AND state='dispatching'", params![b.intent_id,now]).map_err(|_|GateError::Store)?;
         writer.connection().execute("UPDATE humanstop_dispatches SET phase='finished',updated_at=?2 WHERE intent_id=?1 AND phase='handing_off'",params![b.intent_id,now]).map_err(|_|GateError::Store)?;
+        if let Some(warning) = error_warning {
+            let _ = writer.connection().execute("UPDATE tasks SET result_json=json_set(CASE WHEN json_type(result_json)='object' THEN result_json ELSE '{}' END,'$.native_warning',json(?2)) WHERE task_id=(SELECT task_id FROM intents WHERE intent_id=?1) AND status<>'completed'",params![b.intent_id,warning.to_string()]);
+        }
         Ok(DurableDispatch::Unknown)
     }
 }

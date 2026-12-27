@@ -12,7 +12,20 @@ fn trusted_owner_other_ahap_types_use_same_public_create_read_and_restart() {
     }
 }
 
+#[test]
+fn trusted_owner_other_ahap_types_keep_only_correlated_draft_warnings_for_every_outcome() {
+    for outcome in ["refused", "unknown", "accepted"] {
+        for correlation in ["exact", "uncorrelated", "none"] {
+            owner_ahap_public_flow_with_warning("chatgpt", Some((outcome, correlation)));
+        }
+    }
+}
+
 fn owner_ahap_public_flow(kind: &str) {
+    owner_ahap_public_flow_with_warning(kind, None);
+}
+
+fn owner_ahap_public_flow_with_warning(kind: &str, warning_case: Option<(&str, &str)>) {
     use std::io::{BufRead, BufReader, Write};
     let binary = std::env::var_os("HERDER_V1_CANDIDATE_BINARY")
         .unwrap_or_else(|| env!("CARGO_BIN_EXE_herder_native_stdio").into());
@@ -34,6 +47,21 @@ for line in sys.stdin:
  elif m=='listSessions':v=[{'id':'sesABC','harness':harness,'status':'idle','cwd':home}]
  elif m=='sendMessage':
   assert p['id']=='sesABC' and p['options']['queue'] is (harness!='opencode') and p['options']['activeTurnOnly'] is False and p['options']['inputId']
+  if p['options']['message'].startswith('warningcase:') and harness=='chatgpt':
+   _,outcome,correlation=p['options']['message'].split(':')
+   v={'harness':harness,'sessionId':p['id'],'inputId':p['options']['inputId']}
+   if outcome=='refused':v.update({'ok':False,'admission':'not_submitted','notSubmitted':True,'reason':'chatgpt_fill_refused'})
+   elif outcome=='unknown':v.update({'ok':False,'admissionUnknown':True,'admission':'unknown','retryable':False})
+   else:
+    rows=messages();mid='msg_ABC'+str(len(rows));rows.append({'id':mid,'role':'user','text':p['options']['message']})
+    with open(events,'w') as out:json.dump(rows,out)
+    v.update({'ok':True,'admitted':True,'nativeInputMessageId':mid})
+   if outcome!='refused':
+    with open(os.path.join(home,'sent'),'a') as out:out.write('1')
+   if correlation!='none':v['warning']={'code':'chatgpt_foreign_draft_restore_failed','path':'/fixture/backup.json','text':'synthetic draft'}
+   if correlation=='uncorrelated':v.pop('harness')
+   print(json.dumps({'jsonrpc':'2.0','id':r['id'],'result':v}),flush=True)
+   continue
   if p['options']['message']=='unknownmarker' and harness in ('chatgpt','zai'):
    with open(os.path.join(home,'sent'),'a') as out:out.write('1')
    stage,reason=('wait_route','wrong_native') if harness=='chatgpt' else ('userio_preclick','route_timeout')
@@ -136,6 +164,49 @@ for line in sys.stdin:
     assert!(direct.to_string().contains("unsupported"), "{direct}");
     assert_eq!(fs::read_to_string(f.root.join("sent")).unwrap(), "1");
     let mode = if kind == "opencode" { "start" } else { "queue" };
+    if let Some((outcome, correlation)) = warning_case {
+        let args = serde_json::json!({"session_ref":session,"message":format!("warningcase:{outcome}:{correlation}"),"mode":mode,"request_key":"warning-once"});
+        let start = call(&mut input, &mut output, serde_json::json!({"jsonrpc":"2.0","id":31,"method":"tools/call","params":{"_meta":meta,"name":"deliver_message","arguments":args}}));
+        let id = start["result"]["taskId"].as_str().expect("warning case task");
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        let terminal = loop {
+            let result = call(&mut input, &mut output, serde_json::json!({"jsonrpc":"2.0","id":32,"method":"tasks/get","params":{"_meta":meta,"taskId":id}}));
+            match result["result"]["status"].as_str() {
+                Some("completed") => break result,
+                Some("working") if std::time::Instant::now() < until => std::thread::sleep(std::time::Duration::from_millis(20)),
+                _ => panic!("warning fixture did not settle: {outcome}/{correlation}: {result}"),
+            }
+        };
+        let result = &terminal["result"]["result"];
+        let body = &result["structuredContent"];
+        match outcome {
+            "refused" => {
+                assert_eq!(result["isError"], true, "{terminal}");
+                assert_eq!(body["code"], "adapter_refused", "{terminal}");
+                assert_eq!(body["retry"], "forbidden", "{terminal}");
+                assert_eq!(fs::read_to_string(f.root.join("sent")).unwrap(), "1");
+            }
+            "unknown" => {
+                assert_eq!(result["isError"], true, "{terminal}");
+                assert_eq!(body["code"], "outcome_unknown", "{terminal}");
+                assert_eq!(body["retry"], "forbidden", "{terminal}");
+                assert_eq!(fs::read_to_string(f.root.join("sent")).unwrap(), "11");
+            }
+            _ => {
+                assert_ne!(result["isError"], true, "{terminal}");
+                assert_eq!(body["outcome"], "confirmed", "{terminal}");
+                assert_eq!(fs::read_to_string(f.root.join("sent")).unwrap(), "11");
+            }
+        }
+        if correlation == "exact" {
+            assert_eq!(body["warning"], serde_json::json!({"code":"chatgpt_foreign_draft_restore_failed","path":"/fixture/backup.json","text":"synthetic draft"}), "{outcome}/{correlation}: correlated protected warning missing");
+        } else {
+            assert!(body.get("warning").is_none(), "{outcome}/{correlation}: uncorrelated warning was carried");
+        }
+        drop(input);
+        let _ = child.wait();
+        return;
+    }
     let second_args = serde_json::json!({"session_ref":session,"message":"secondmarker","mode":mode,"request_key":"second-once"});
     let second = call(
         &mut input,

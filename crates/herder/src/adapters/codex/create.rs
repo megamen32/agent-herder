@@ -113,6 +113,9 @@ fn classify_create_result(request_key: &str, response: CreateResponse) -> Native
             native_session_id: address.native_session_id,
             parent_ref: None,
         },
+        Err(SubmitError::WithWarning { source, .. }) => {
+            classify_create_result(request_key, Err(*source))
+        }
         Err(SubmitError::DefinitelyNotSent { reason }) => {
             NativeCreateOutcome::DefinitelyNotSent { reason }
         }
