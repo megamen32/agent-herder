@@ -15,7 +15,18 @@ use tokio::{
     time::{Instant, sleep},
 };
 
+#[cfg(test)]
 pub(super) fn preview(line: &str) -> Option<String> {
+    preview_step(false, line).1
+}
+
+fn preview_step(pending: bool, line: &str) -> (bool, Option<String>) {
+    static EMPTY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?:\b(?:credential|apikey|api_key|api-key|password|secret|token|authorization)\s*[:=]|[?&](?:key|signature)=|\bbearer)$",
+        )
+        .expect("valid Hermes continuation pattern")
+    });
     static SENSITIVE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"\b(?:credential|apikey)\s*[:=]\s*[^\s,;]|[?&](?:key|signature)=[^&\s]")
             .expect("valid Hermes preview pattern")
@@ -26,7 +37,7 @@ pub(super) fn preview(line: &str) -> Option<String> {
     });
     let plain = SGR.replace_all(line, "");
     if plain.chars().any(|c| c.is_control() && c != '\t') {
-        return Some("[redacted]".into());
+        return (false, Some("[redacted]".into()));
     }
     let s = plain.trim();
     let lower = s.to_ascii_lowercase();
@@ -40,7 +51,11 @@ pub(super) fn preview(line: &str) -> Option<String> {
             .split_once([':', '='])
             .is_some_and(|(k, _)| matches!(k.trim(), "session" | "session_id" | "session id"))
     {
-        return None;
+        return (pending, None);
+    }
+    let opens = EMPTY.is_match(&lower);
+    if pending || opens {
+        return (opens, Some("[redacted]".into()));
     }
     if [
         "bearer",
@@ -56,9 +71,20 @@ pub(super) fn preview(line: &str) -> Option<String> {
     .any(|k| lower.contains(k))
         || SENSITIVE.is_match(&lower)
     {
-        return Some("[redacted]".into());
+        return (false, Some("[redacted]".into()));
     }
-    Some(s.chars().take(500).collect())
+    (false, Some(s.chars().take(500).collect()))
+}
+
+fn stream_preview(
+    mut pending: [bool; 2],
+    stream: &str,
+    line: Option<&str>,
+) -> ([bool; 2], Option<String>) {
+    let index = usize::from(stream == "stderr");
+    let (next, text) = line.map_or((false, None), |s| preview_step(pending[index], s));
+    pending[index] = next;
+    (pending, text)
 }
 
 #[derive(Default)]
@@ -265,6 +291,7 @@ async fn watch(
     let mut out = BufReader::new(child.stdout.take().unwrap().take(1048576)).lines();
     let mut err = BufReader::new(child.stderr.take().unwrap().take(1048576)).lines();
     let (mut a, mut b) = (true, true);
+    let mut pending = [false; 2];
     let wall = sleep(POLICY.wall);
     let silence = sleep(POLICY.silence);
     tokio::pin!(wall, silence);
@@ -282,16 +309,16 @@ async fn watch(
             Next::Kill(reason) => break reason,
             Next::Finish(reason) => return reason,
             Next::Continue => {
-                if let Some(s) = line {
-                    if let Some(text) = preview(&s) {
-                        silence.as_mut().reset(Instant::now() + POLICY.silence);
-                        let mut msgs = messages.lock().unwrap();
-                        let n = msgs.len();
-                        if n < 200 {
-                            msgs.push(json!({"id":format!("progress:{n}"),"role":"assistant","text":text,"parts":[{"type":"text","text":text}],"timestamp":chrono::Utc::now().to_rfc3339()}));
-                            drop(msgs);
-                            sink::emit(tx, events::output(session, stream, &now()));
-                        }
+                let (next, text) = stream_preview(pending, stream, line.as_deref());
+                pending = next;
+                if let Some(text) = text {
+                    silence.as_mut().reset(Instant::now() + POLICY.silence);
+                    let mut msgs = messages.lock().unwrap();
+                    let n = msgs.len();
+                    if n < 200 {
+                        msgs.push(json!({"id":format!("progress:{n}"),"role":"assistant","text":text,"parts":[{"type":"text","text":text}],"timestamp":chrono::Utc::now().to_rfc3339()}));
+                        drop(msgs);
+                        sink::emit(tx, events::output(session, stream, &now()));
                     }
                 }
             }
@@ -313,6 +340,67 @@ fn line_event(line: std::io::Result<Option<String>>) -> (Event, Option<String>) 
     }
 }
 #[test]
+fn preview_masks_one_continuation() {
+    let lines = ["credential=", "sample-one", "working"];
+    let mut pending = false;
+    let previews = lines.map(|line| {
+        let (next, text) = preview_step(pending, line);
+        pending = next;
+        text
+    });
+    assert_eq!(
+        previews.each_ref().map(|p| p.as_deref()),
+        [Some("[redacted]"), Some("[redacted]"), Some("working")]
+    );
+}
+
+#[test]
+fn continuation_is_per_stream_and_ends_at_eof() {
+    let masked = Some("[redacted]");
+    let mut pending = [false; 2];
+    for (stream, line, expected) in [
+        ("stdout", Some("password:"), masked),
+        ("stderr", Some("building"), Some("building")),
+        ("stdout", Some(" \t"), None),
+        ("stdout", Some("Initializing agent..."), None),
+        ("stderr", Some("?key="), masked),
+        ("stdout", Some("API\x1b[31mKey= "), masked),
+        ("stderr", Some("sample-two"), masked),
+        ("stderr", Some("done"), Some("done")),
+        ("stdout", Some("sample-one"), masked),
+        ("stderr", Some("&Signature="), masked),
+        ("stdout", Some("working"), Some("working")),
+        ("stderr", None, None),
+    ] {
+        let (next, text) = stream_preview(pending, stream, line);
+        assert_eq!(text.as_deref(), expected, "{line:?}");
+        pending = next;
+    }
+    assert_eq!(pending, [false; 2]);
+    let (_, text) = stream_preview([false; 2], "stderr", Some("new job"));
+    assert_eq!(text.as_deref(), Some("new job"));
+}
+
+#[test]
+fn only_empty_introducers_arm_continuation() {
+    let long = format!("{} Authorization: Be\x1b[0marer", "x".repeat(501));
+    for line in [long.as_str(), "?signature=", "&key=", "token :", "secret="] {
+        assert_eq!(preview_step(false, line), (true, Some("[redacted]".into())));
+    }
+    for line in [
+        "credential=sample-one",
+        "Bearer sample",
+        "password: sample",
+        "?key=value",
+    ] {
+        assert_eq!(
+            preview_step(false, line),
+            (false, Some("[redacted]".into()))
+        );
+    }
+}
+
+#[test]
 fn preview_filters_ansi_before_matching_and_truncation() {
     for line in [
         "creden\x1b[31mtial=sentinel",
@@ -327,7 +415,10 @@ fn preview_filters_ansi_before_matching_and_truncation() {
     }
     let long = format!("{} cre\x1b[31mdential=sentinel", "é".repeat(501));
     assert_eq!(preview(&long).as_deref(), Some("[redacted]"));
-    assert_eq!(preview("\x1b[32mworking\x1b[0m").as_deref(), Some("working"));
+    assert_eq!(
+        preview("\x1b[32mworking\x1b[0m").as_deref(),
+        Some("working")
+    );
     assert_eq!(preview("ses\x1b[0msion_id=sentinel"), None);
 }
 
