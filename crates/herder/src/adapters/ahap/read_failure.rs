@@ -183,6 +183,18 @@ fn an_own_pause_keeps_its_code_and_its_wait_and_is_not_a_rate_limit() {
 }
 
 #[test]
+fn history_holder_changes_only_the_caller_message() {
+    let busy = |holder: &str| ReadFailure::remote(&json!({"data": {
+        "error": "runner_busy_with_a_write", "busyMethod": holder
+    }})).diagnostic("owner");
+    let mut expected = busy("sendMessage");
+    assert_eq!(expected["error"], "runner_busy_with_a_write");
+    assert!(expected["message"].as_str().unwrap().contains("runner_busy_with_a_write"));
+    expected["message"] = json!("Не удалось прочитать данные owner: исполнитель занят чтением истории.");
+    assert_eq!(busy("getSessionMessages"), expected);
+}
+
+#[test]
 fn a_cause_the_runner_named_is_shown_and_any_other_text_is_not() {
     let named = ReadFailure::remote(&json!({"code": -32000, "data": {"error": "draft_limit"}}));
     assert_eq!(named, ReadFailure::Why("draft_limit"));
