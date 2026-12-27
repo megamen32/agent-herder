@@ -262,18 +262,17 @@ async fn deferred(
     cursor: &mut usize,
     policy: &Policy,
 ) -> io::Result<()> {
-    deferred_with(store, cursor, policy, now(), async |row| deliver(store, owners, row, policy.grace).await).await
+    for row in deferred_batch(store, cursor, policy, now())? {
+        deliver(store, owners, &row, policy.grace).await?;
+    }
+    Ok(())
 }
 
-async fn deferred_with(store: &FileStorage, cursor: &mut usize, policy: &Policy, at: u64,
-    mut visit: impl AsyncFnMut(&DeferredMessage) -> io::Result<()>) -> io::Result<()> {
+fn deferred_batch(store: &FileStorage, cursor: &mut usize, policy: &Policy, at: u64) -> io::Result<Vec<DeferredMessage>> {
     let (_, inbox) = store.load()?;
     let (rows, next) = candidates(&inbox, policy, at, *cursor);
     *cursor = next;
-    for row in rows {
-        visit(row).await?;
-    }
-    Ok(())
+    Ok(rows.into_iter().cloned().collect())
 }
 
 fn watch(inbox: PathBuf, receipts: PathBuf) -> notify::Result<notify::RecommendedWatcher> {
@@ -430,8 +429,8 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn missing_status_is_not_read_again_until_its_age_based_retry() {
+    #[test]
+    fn missing_status_is_not_read_again_until_its_age_based_retry() {
         let dir = tempfile::tempdir().unwrap();
         let store = FileStorage::new(dir.path().join("inbox.json"));
         let now = 4 * 3600 * 1000;
@@ -445,16 +444,15 @@ mod tests {
         let mut looked = Vec::new();
         let mut delivered = Vec::new();
         for (at, reachable, wanted) in [(now, false, 2), (now+30_000, false, 2), (now+60_000, true, 3)] {
-            deferred_with(&store, &mut cursor, &policy, at, async |row| {
+            for row in deferred_batch(&store, &mut cursor, &policy, at).unwrap() {
                 looked.push(row.id.clone());
                 let response = if reachable { json!({"status":"idle","lastActivityAt":at}) } else { json!({"code":"rollout_unavailable"}) };
-                if let Some(snapshot) = observed_status(&store, row, Some(response), at)?
-                    && eligible(row, &snapshot, false, at, policy.grace) {
+                if let Some(snapshot) = observed_status(&store, &row, Some(response), at).unwrap()
+                    && eligible(&row, &snapshot, false, at, policy.grace) {
                     delivered.push(row.id.clone());
-                    replace(&store, row, State::Admitted)?;
+                    replace(&store, &row, State::Admitted).unwrap();
                 }
-                Ok(())
-            }).await.unwrap();
+            }
             assert_eq!(looked.len(), wanted, "a failed snapshot is not requested before its retry");
         }
         assert_eq!(delivered, ["fresh"]);
