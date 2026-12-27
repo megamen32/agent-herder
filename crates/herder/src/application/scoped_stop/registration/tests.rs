@@ -211,6 +211,44 @@ impl BoundedSessionProbe for Probe {
 }
 
 #[test]
+fn registration_waits_for_a_short_gate_writer_and_then_succeeds() {
+    let fixture = Fixture::new();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let gate = fixture.gate.clone();
+    let holder = std::thread::spawn(move || {
+        let file = OpenOptions::new().read(true).write(true).open(&gate).unwrap();
+        let meta = file.metadata().unwrap();
+        let guard = acquire_pinned(&gate, meta.dev(), meta.ino()).unwrap();
+        ready_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+        drop(guard);
+    });
+    ready_rx.recv().unwrap();
+    let db = fixture.db.clone();
+    let gate = fixture.gate.clone();
+    let register = std::thread::spawn(move || {
+        let authority = ScopedAuthority::new(db, gate, "authority".into()).unwrap();
+        let probe = Probe::new("profile");
+        authority.register_existing(
+            &identity("owner"),
+            &instance_grants("owner", probe.instance()),
+            &probe,
+            RegistrationRequest {
+                native_session_id: "native",
+                workspace: None,
+                request_key: "bounded",
+                now: "now",
+            },
+        )
+    });
+    release_tx.send(()).unwrap();
+    let result = register.join().unwrap();
+    holder.join().unwrap();
+    assert!(result.is_ok(), "{result:?}");
+}
+
+#[test]
 fn registration_reopens_reuses_route_and_never_releases_stop() {
     for migrate_v4 in [false, true] {
         let f = Fixture::new();
