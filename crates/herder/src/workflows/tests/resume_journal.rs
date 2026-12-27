@@ -449,6 +449,26 @@ async fn exact_same_generation_success_keeps_confirmed_dispatch() {
 }
 
 #[tokio::test]
+async fn a_rerun_of_a_failed_answer_records_the_generation_its_chat_is_named_after() {
+    let directory = tempfile::tempdir().unwrap();
+    let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+    let job = application.jobs.start("workflow", "named-rerun", None).unwrap();
+    let key = "0:agent.ask";
+    let journal = Journal::from([(key.into(), revised_err("answer lost", 1, 0))]);
+    let dispatch = json!({(key):{"stage":"answered"}});
+    application.jobs.update(&job.id, |job| {
+        job.state = JobState::Failed;
+        job.metadata = Some(json!({"source":"async function main() { return 7; }",
+            "journal":journal,"dispatch":dispatch,"generations":{(key):3}}));
+        job.result = Some(json!({"journal":journal,"dispatch":dispatch,"generations":{(key):3},"pending":[]}));
+    }).unwrap();
+    let resumed = application.resume_run(&job.id, catalog::WorkflowResumeSource::Same, &[]).await.unwrap();
+    let result = resumed.result.as_ref().unwrap();
+    assert_eq!(result["generations"][key], 4);
+    assert_eq!(result["named_generations"][key], 4);
+}
+
+#[tokio::test]
 async fn named_step_completes_through_the_application() {
     let directory = tempfile::tempdir().unwrap();
     let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();

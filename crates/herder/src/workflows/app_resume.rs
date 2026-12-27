@@ -189,6 +189,7 @@ impl WorkflowApplication {
                     if snapshot["dispatch"][key].is_object() {
                         let generation = next["generations"][key].as_u64().unwrap_or(0) + 1;
                         next["generations"][key] = json!(generation);
+                        next["named_generations"][key] = json!(generation);
                     }
                 }
                 if let Some(dispatch) = next["dispatch"].as_object_mut() {
