@@ -108,9 +108,9 @@ fn replace(store: &FileStorage, m: &DeferredMessage, state: State) -> io::Result
     }
 }
 
-async fn call(owner: &BoundOwner, tool: &str, args: Value) -> Option<Value> {
+async fn call(owner: &BoundOwner, tool: &str, args: Value) -> Option<rmcp::model::CallToolResult> {
     let request = catalog::dispatch(tool, args).ok()?;
-    owner.server.panel_call(request).await?.structured_content
+    owner.server.panel_call(request).await
 }
 
 fn target<'a>(owners: &'a [Arc<BoundOwner>], m: &DeferredMessage) -> Option<(&'a BoundOwner, String)> {
@@ -128,7 +128,19 @@ fn target<'a>(owners: &'a [Arc<BoundOwner>], m: &DeferredMessage) -> Option<(&'a
 
 // The status observation and its durable disposition are shared by the real
 // deferred pass and its synthetic status fixture.
-fn observed_status(_store: &FileStorage, _row: &DeferredMessage, snapshot: Option<Value>, _at: u64) -> io::Result<Option<Value>> {
+fn status_retry_at(created_at: u64, at: u64) -> u64 {
+    at.saturating_add(at.saturating_sub(created_at).clamp(60_000, 3_600_000))
+}
+
+fn failed_status(snapshot: Option<&Value>) -> bool {
+    snapshot.is_none_or(|value| value.get("code").and_then(Value::as_str).is_some())
+}
+
+fn observed_status(store: &FileStorage, row: &DeferredMessage, snapshot: Option<Value>, at: u64) -> io::Result<Option<Value>> {
+    if failed_status(snapshot.as_ref()) {
+        replace(store, row, State::RetryAt(status_retry_at(row.created_at, at)))?;
+        return Ok(None);
+    }
     Ok(snapshot)
 }
 
@@ -149,6 +161,7 @@ async fn deliver(
             json!({"session_ref":reference,"request_key":key}),
         )
         .await
+        .and_then(|reply| reply.structured_content)
         .unwrap_or_default();
         if after_delivery(&receipt, now()) == State::Admitted {
             replace(store, m, State::Admitted)?;
@@ -166,7 +179,8 @@ async fn deliver(
     {
         return Ok(());
     }
-    let snapshot = call(owner, "session_status", json!({"session_ref":reference})).await;
+    let snapshot = call(owner, "session_status", json!({"session_ref":reference})).await
+        .filter(|reply| reply.is_error != Some(true)).and_then(|reply| reply.structured_content);
     let Some(snapshot) = observed_status(store, m, snapshot, now())? else { return Ok(()); };
     let allowed = owner
         .waits
@@ -426,6 +440,19 @@ mod tests {
             created_at: 0,
             task_options: None,
             state: State::Pending,
+        }
+    }
+
+    #[test]
+    fn status_retry_is_bounded_by_row_age_not_failure_count() {
+        for (created, at, delay) in [(0,0,60_000),(50,1,60_000),(0,60_001,60_001),
+            (0,3_600_000,3_600_000),(0,86_400_000,3_600_000)] {
+            assert_eq!(status_retry_at(created, at), at + delay);
+        }
+        assert_eq!(status_retry_at(0, u64::MAX), u64::MAX);
+        for (reply, failed) in [(None,true),(Some(json!({"code":"rollout_unavailable"})),true),
+            (Some(json!({"status":"unknown"})),false),(Some(json!({"status":"idle"})),false)] {
+            assert_eq!(failed_status(reply.as_ref()),failed);
         }
     }
 
