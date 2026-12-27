@@ -1,7 +1,7 @@
 use super::*;
 use std::{
     fs, io,
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::PathBuf,
     sync::LazyLock,
 };
@@ -16,9 +16,16 @@ fn mask(text: &str) -> String {
 pub(super) fn private(path: &Path) -> io::Result<()> {
     match fs::DirBuilder::new().mode(0o700).create(path) {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            let stat = fs::symlink_metadata(path)?;
-            if !stat.is_dir() || stat.permissions().mode() & 0o077 != 0 {
+            let dir = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+                .open(path)?;
+            let stat = dir.metadata()?;
+            if stat.uid() != fs::metadata("/proc/self")?.uid() {
                 return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            if stat.permissions().mode() & 0o777 != 0o700 {
+                dir.set_permissions(fs::Permissions::from_mode(0o700))?;
             }
             Ok(())
         }

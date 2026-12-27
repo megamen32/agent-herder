@@ -11,14 +11,13 @@ async fn project_link_writes_every_page_and_resolved_thread_after_backoff() {
     let link =
         format!("https://claude.ai/code/project/{CHANNEL}?thread={THREAD}&overviewTab=threads");
     let target = parse(&link).unwrap();
-    let mut calls = 0;
+    let mut calls = 1;
     let mut read = |account: usize, path: String| {
+        if account == 0 {
+            return std::future::ready(Err(Failure::Expired));
+        }
         calls += 1;
         let result = match calls {
-            1 => {
-                assert_eq!(account, 0);
-                Err(Failure::Expired)
-            }
             2 => {
                 assert_eq!(account, 1);
                 assert!(path.ends_with(CHANNEL));
@@ -68,7 +67,7 @@ async fn project_link_writes_every_page_and_resolved_thread_after_backoff() {
 fn link_contract_and_targets() {
     use crate::mcp::catalog;
     let link = "https://claude.ai/code/cse_01Ab";
-    let input = json!({"link":link});
+    let input = json!({"session_ref":link});
     let tool = catalog::discovery()
         .into_iter()
         .find(|t| t.name == "session_export")
@@ -169,4 +168,91 @@ async fn duet_discovers_threads_on_old_pages_and_reports_unread_replies() {
     let dir = std::path::Path::new(receipt["directory"].as_str().unwrap());
     let index = fs::read_to_string(dir.join("index.md")).unwrap();
     assert!(index.contains(THREAD) && index.contains("access refused"));
+}
+
+#[tokio::test]
+async fn link_project_includes_unlisted_timeline_branches_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut read = |_, url: String| {
+        std::future::ready(Ok(match url.as_str() {
+            s if s.ends_with(CHANNEL) => json!({"channel":{"id":CHANNEL,"name":"project"}}),
+            s if s.contains("timeline") => {
+                json!({"data":[{"id":THREAD,"has_thread":true,"body":"root"}]})
+            }
+            s if s.ends_with("/threads?limit=100") => json!({"sections":[]}),
+            s if s.contains(THREAD) => {
+                json!({"data":[{"id":THREAD,"body":"root"},{"body":"unlisted reply"}]})
+            }
+            _ => panic!("{url}"),
+        }))
+    };
+    let receipt = export(tmp.path(), CHANNEL, &["me"], &mut read)
+        .await
+        .unwrap();
+    assert_eq!(receipt["chats"], 2);
+    assert_eq!(receipt["messages"], 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn link_retries_transient_errors_and_reopens_once_after_expiry() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut n = 0;
+    let mut read = |_, url: String| {
+        n += 1;
+        std::future::ready(match n {
+            1 => Ok(json!({"id":"session_A"})),
+            2 => Err(Failure::Expired),
+            3 | 4 => Err(Failure::Unavailable),
+            5 => {
+                assert!(url.contains("events"));
+                Ok(json!({"data":[{"payload":{"type":"user","message":{"content":"yes"}}}]}))
+            }
+            _ => panic!(),
+        })
+    };
+    let receipt = export(tmp.path(), "session_A", &["me"], &mut read)
+        .await
+        .unwrap();
+    assert_eq!(receipt["messages"], 1);
+    assert_eq!(n, 5)
+}
+
+#[tokio::test(start_paused = true)]
+async fn link_transient_exhaustion_preserves_saved_pages() {
+    let tmp = tempfile::tempdir().unwrap();
+    for failure in [Failure::Expired, Failure::Unavailable] {
+        let mut read = |_, url: String| {
+            std::future::ready(if url == "session_A" {
+                Ok(json!({"id":"session_A"}))
+            } else {
+                Err(failure)
+            })
+        };
+        let receipt = export(tmp.path(), "session_A", &["me"], &mut read)
+            .await
+            .unwrap();
+        assert_eq!(receipt["resumable"], true);
+    }
+}
+
+#[tokio::test]
+async fn link_existing_owner_directory_is_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    let mut read = |_, url: String| {
+        std::future::ready(Ok(if url == "session_A" {
+            json!({"id":"session_A"})
+        } else {
+            json!({"data":[{"payload":{"type":"user","message":{"content":"yes"}}}]})
+        }))
+    };
+    let result = export(tmp.path(), "session_A", &["me"], &mut read)
+        .await
+        .unwrap();
+    assert_eq!(result["messages"], 1);
+    assert_eq!(
+        fs::metadata(tmp.path()).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
 }

@@ -534,9 +534,8 @@ pub(super) fn flat_schema(row: &Flat) -> serde_json::Value {
             .action
             .map_or(schema.clone(), |action| variant_schema(schema, action));
         if row.name == "session_export" {
-            schema["properties"]["link"] = serde_json::json!({"type":"string","pattern":"^https://claude[.]ai/"});
-            schema["required"] = serde_json::json!([]);
-            schema["oneOf"] = serde_json::json!([{"required":["session_ref"]},{"required":["link"]}]);
+            schema["properties"]["session_ref"]["description"] = serde_json::json!(
+                "Herder session reference or https://claude.ai/ project, thread, session or Duet link.");
         }
         if row.name == "search_transcripts" {
             schema["properties"]["session_ref"] = serde_json::json!({"type":["string","null"],

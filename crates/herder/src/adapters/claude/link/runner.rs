@@ -49,7 +49,7 @@ async fn collect(
         .iter()
         .map(|d| d.to_str().unwrap_or("unknown"))
         .collect();
-    let clients: Vec<_> = dirs.iter().map(|_| tokio::sync::OnceCell::new()).collect();
+    let clients: Vec<_> = dirs.iter().map(|_| tokio::sync::Mutex::new(None)).collect();
     export(root, id, &accounts, &mut |i, path| {
         let client = &clients[i];
         let dir = &dirs[i];
@@ -58,13 +58,22 @@ async fn collect(
             dir.to_str().unwrap_or("unknown"),
             path,
             move |url| async move {
-                let web = client
-                    .get_or_try_init(|| web::connected(api, dir))
-                    .await
-                    .map_err(|_| Failure::Expired)?;
-                tokio::time::timeout(Duration::from_secs(30), web.fetch_checked(&url, &[], false))
-                    .await
-                    .unwrap_or(Err(Failure::Unavailable))
+                let mut slot = client.lock().await;
+                if slot.is_none() {
+                    *slot = Some(web::web(api, dir).await.map_err(|_| Failure::Expired)?);
+                }
+                let web = slot.as_ref().unwrap();
+                let result = tokio::time::timeout(
+                    Duration::from_secs(30),
+                    web.fetch_checked(&url, &[], false),
+                )
+                .await
+                .unwrap_or(Err(Failure::Unavailable));
+                // The next attempt goes through the runner's normal CLI renewal again.
+                if matches!(result, Err(Failure::Expired)) {
+                    *slot = None;
+                }
+                result
             },
         )
     })
@@ -110,7 +119,9 @@ async fn start(api: &'static str, dirs: Vec<PathBuf>, id: &str, root: &Path) -> 
         let tmp = job.join("receipt.tmp");
         let _ = fs::remove_file(&tmp);
         files::save(&tmp, &serde_json::to_vec(&result)?)?;
-        fs::remove_dir_all(cache)?;
+        if result["resumable"] != true {
+            fs::remove_dir_all(cache)?;
+        }
         fs::rename(tmp, &receipt)?;
         Ok::<_, io::Error>((result, receipt, lock))
     });

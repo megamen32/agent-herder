@@ -47,18 +47,21 @@ itself; `session_register` is only a fallback.
 ## Export by link
 
 Call the existing MCP tool `session_export` with
-`{"link":"https://claude.ai/code/project/chan_…"}`. The same URL also works
-in `session_ref`. The project page's selected `?thread=cmsg_…` is only UI
+`{"session_ref":"https://claude.ai/code/project/chan_…"}`.
+The dispatcher also accepts `link` as an alias. The project page's selected `?thread=cmsg_…` is only UI
 state. The export includes the coordinator and every thread section, including
-resolved threads. For one thread use a URL ending in its `cmsg_…`. Session
+resolved threads and branches found only on the timeline. For one thread use a URL ending in its `cmsg_…`. Session
 links ending in `session_…` or `cse_…` and Duet links ending in `chan_…`
 also work.
 
-The claude-web runner uses GET with the connected profiles in order. It does
-not renew sign-in. A 401 means sign in again, a 402/403 means the plan or
+The claude-web runner uses GET with the connected profiles in order. It uses the
+existing CLI renewal path and reopens the profile once on a 401. A repeated
+401 means sign in again. A 402/403 means the plan or
 access may prevent reading. A 429 waits and retries at the same cursor.
 Repeat the same call on `claude_export_running` to collect the result. After
 a restart the same call reuses pages saved privately per profile and link.
+Temporary failures get three retries. If the result includes `resumable: true`,
+repeat the link when the service or sign-in is available again.
 
 On server-100, open `index.md` in the returned directory under
 `/home/roomhacker/claude-export/YYYY-MM-DD-title/`. A repeat export adds a

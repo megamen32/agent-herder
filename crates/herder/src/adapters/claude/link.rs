@@ -47,6 +47,10 @@ pub(super) enum Failure {
     Invalid,
 }
 impl Failure {
+    fn resumable(self) -> bool {
+        matches!(self, Self::Expired | Self::Unavailable)
+    }
+
     pub(super) fn reason(self) -> String {
         match self {
             Self::Expired => "sign-in expired or missing; sign in again".into(),
@@ -66,11 +70,18 @@ async fn get<F: Future<Output = Page>>(
     path: String,
 ) -> Page {
     let mut delay = 1;
+    let mut reopened = false;
+    let mut retries = 0;
     loop {
         match read(i, path.clone()).await {
             Err(Failure::Wait(seconds)) => {
                 tokio::time::sleep(std::time::Duration::from_secs(seconds.max(delay))).await;
                 delay = (delay * 2).min(300);
+            }
+            Err(Failure::Expired) if !reopened => reopened = true,
+            Err(Failure::Unavailable) if retries < 3 => {
+                tokio::time::sleep(std::time::Duration::from_secs(1 << retries)).await;
+                retries += 1;
             }
             result => return result,
         }
@@ -213,6 +224,7 @@ pub(super) async fn export<F: Future<Output = Page>>(
 ) -> std::io::Result<Value> {
     let channel = matches!(channels::address(id), Some(Address::Channel(_)));
     let mut tried = vec![];
+    let mut resume = false;
     for (i, account) in accounts.iter().enumerate() {
         let probe = if channel {
             format!("{CHANNELS}/{id}")
@@ -228,7 +240,9 @@ pub(super) async fn export<F: Future<Output = Page>>(
             Ok(v) if web_id(id) && v["id"] == id => v,
             Ok(v) if id.starts_with("cmsg_") && v["data"].is_array() => v,
             result => {
-                tried.push(json!({"account":account,"reason":result.err().unwrap_or(Failure::Invalid).reason()}));
+                let failure = result.err().unwrap_or(Failure::Invalid);
+                resume |= failure.resumable();
+                tried.push(json!({"account":account,"reason":failure.reason()}));
                 continue;
             }
         };
@@ -239,6 +253,7 @@ pub(super) async fn export<F: Future<Output = Page>>(
             .to_owned();
         let mut chats = vec![];
         let mut issues = vec![];
+        let mut interrupted = false;
 
         let mut pending = vec![(id.to_owned(), meta.clone())];
         while let Some((key, row)) = pending.pop() {
@@ -271,6 +286,7 @@ pub(super) async fn export<F: Future<Output = Page>>(
 
             let initial = (first && id.starts_with("cmsg_")).then(|| meta.clone());
             if let Err(e) = history(read, i, &key, initial, &mut chat).await {
+                interrupted |= e.resumable();
                 issues.push(format!("{key}: {}", e.reason()));
             }
             finish(&mut chat, &key);
@@ -279,35 +295,40 @@ pub(super) async fn export<F: Future<Output = Page>>(
             }
             if first && channel {
                 let mut roots = BTreeMap::new();
-                if meta["template"]
-                    .as_str()
-                    .is_some_and(|s| s.starts_with("aibo"))
-                {
-                    for row in &chat.rows {
-                        if row["has_thread"] == true {
-                            match row["id"].as_str().and_then(channels::address) {
-                                Some(Address::Thread { channel, message }) if channel == id => {
-                                    roots.insert(message, row.clone());
-                                }
-                                _ => issues.push("Invalid Duet thread id".into()),
+                for row in &chat.rows {
+                    if row["has_thread"] == true {
+                        match row["id"].as_str().and_then(channels::address) {
+                            Some(Address::Thread { channel, message }) if channel == id => {
+                                roots.insert(message, row.clone());
                             }
+                            _ => issues.push("Invalid timeline thread id".into()),
                         }
                     }
-                } else if let Err(e) = threads(read, i, id, &mut roots).await {
+                }
+                if !meta["template"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("aibo"))
+                    && let Err(e) = threads(read, i, id, &mut roots).await
+                {
+                    interrupted |= e.resumable();
                     issues.push(format!("Thread list: {}", e.reason()));
                 }
                 pending.extend(roots);
             }
             chats.push(chat);
         }
-        let receipt = files::write(root, &title, account, &chats, &issues)?;
+        let mut receipt = files::write(root, &title, account, &chats, &issues)?;
+        if interrupted {
+            receipt["resumable"] = json!(true);
+        }
         if receipt["messages"] == 0 {
+            resume |= interrupted;
             tried.push(json!({"account":account,"reason":issues,"directory":receipt["directory"]}));
             continue;
         }
         return Ok(receipt);
     }
-    Ok(json!({"code":"claude_export_unreadable","tried":tried}))
+    Ok(json!({"code":"claude_export_unreadable","tried":tried,"resumable":resume}))
 }
 mod runner;
 pub(super) use runner::run;
