@@ -14,3 +14,8 @@ export type Check = { kind: "ok" } | { kind: "fault"; step: Step; code: string; 
 export function classify(_steps: readonly Observation[]): Check {
   return { kind: "ok" };
 }
+
+// Test-only adapter seam. The scaffold intentionally does not run observations yet.
+export async function runRecorded(_mcp: (step: Step) => Promise<Observation>): Promise<Check> {
+  return { kind: "ok" };
+}
