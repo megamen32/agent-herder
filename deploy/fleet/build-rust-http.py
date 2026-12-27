@@ -76,8 +76,11 @@ def build_candidate(binary: Path, catalog: Path, source_sha: str, port: int, *,
         manifest["process_runtime"] = runtime
         prepared = worker, config_bytes
     manifest_path = candidate / "rust-runtime.json"
-    if manifest_path.exists() and json.loads(manifest_path.read_text()) != manifest:
-        raise ValueError("candidate manifest already contains different identity")
+    if manifest_path.exists():
+        there = json.loads(manifest_path.read_text())
+        if not pair.same_manifest(there, manifest):
+            raise ValueError("candidate manifest already contains different identity")
+        manifest = there
     candidate.mkdir(parents=True, exist_ok=True, mode=0o700)
     def stage(path, expected, *, source=None, content=None, mode=0o500):
         if not path.exists():
