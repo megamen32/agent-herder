@@ -156,7 +156,8 @@ impl PageConnection {
                         return;
                     }
                     if renew_lease(&mcp, &browser, &session, tab, &mut lease).await.is_ok() {
-                        let _ = call_mcp_blocking(mcp.clone(), "browser_tab_release", json!({"browserId": browser, "tabId": tab, "leaseId": lease.id})).await;
+                        release_tab(mcp.clone(), &browser, tab, &lease.id, ||
+                            !is_held(&browser, tab) && !super::lease_users::active(&browser, tab)).await;
                     }
                     return;
                 }
@@ -267,11 +268,15 @@ mod tests {
     struct Ring {
         events: Mutex<Vec<Value>>,
         calls: Mutex<Vec<String>>,
+        refuse_release_once: std::sync::atomic::AtomicBool,
     }
     impl crate::application::browser_chat_parent::BrowserMcp for Ring {
         fn call(&self, tool: &str, args: Value) -> Result<Value, crate::application::completion::ParentSinkError> {
             crate::adapters::browser::schema_check::assert_valid(tool, &args);
             self.calls.lock().unwrap().push(tool.to_owned());
+            if tool == "browser_tab_release" && self.refuse_release_once.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                return Err(crate::application::completion::ParentSinkError { code: "browser_chat_tool_error", retry_at: None, retry_after_ms: None, message: "FIXTURE_TEMPORARY".into() });
+            }
             Ok(match tool {
                 "browser_script_events" => json!({"events": self.events.lock().unwrap().clone(), "next": self.events.lock().unwrap().len()}),
                 "browser_tab_claim" => json!({"lease": {"leaseId": "lease-1"}}),
@@ -297,7 +302,7 @@ mod tests {
     /// (the page script's events need it). The hold ends it when the page says the turn is done.
     #[tokio::test]
     async fn a_held_tab_keeps_its_lease_through_other_releases_until_the_page_says_done() {
-        let ring = Arc::new(Ring { events: Mutex::new(vec![]), calls: Mutex::new(vec![]) });
+        let ring = Arc::new(Ring { events: Mutex::new(vec![]), calls: Mutex::new(vec![]), refuse_release_once: std::sync::atomic::AtomicBool::new(true) });
         let page = connection(ring.clone(), "browser-hold-live", 77);
         page.hold_for_turn(CHAT, 1_000);
         assert!(is_held("browser-hold-live", 77));
@@ -307,13 +312,13 @@ mod tests {
         // The turn ends: the page's `done` arrives.
         ring.events.lock().unwrap().push(json!({"name": "done", "ts": 5_000, "data": {"conversationId": CHAT, "reason": "turn_complete"}}));
         for _ in 0..200 {
-            if ring.calls.lock().unwrap().iter().any(|tool| tool == "browser_tab_release") { break; }
+            if ring.calls.lock().unwrap().iter().filter(|tool| *tool == "browser_tab_release").count() == 2 { break; }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert!(ring.calls.lock().unwrap().iter().any(|tool| tool == "browser_tab_release"), "the hold never released");
+        assert_eq!(ring.calls.lock().unwrap().iter().filter(|tool| *tool == "browser_tab_release").count(),2,"the hold must retry one refused release");
         assert!(!is_held("browser-hold-live", 77));
         // Free again: an ordinary release goes through.
         connection(ring.clone(), "browser-hold-live", 77).close().await;
-        assert!(ring.calls.lock().unwrap().iter().filter(|tool| *tool == "browser_tab_release").count() >= 2);
+        assert_eq!(ring.calls.lock().unwrap().iter().filter(|tool| *tool == "browser_tab_release").count(),3);
     }
 }

@@ -21,6 +21,7 @@ struct FakeMcp {
     guard_unknown: bool,
     no_literal: bool,
     lease_lost_once: AtomicBool,
+    release_errors: Mutex<std::collections::VecDeque<&'static str>>,
     /// The scope of the saved page script; without one the script cannot be read.
     script_scope: Mutex<Option<Value>>,
 }
@@ -29,6 +30,11 @@ impl BrowserMcp for FakeMcp {
     fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
         crate::adapters::browser::schema_check::assert_valid(tool, &args);
         self.calls.lock().unwrap().push((tool.into(), args.clone()));
+        if tool == "browser_tab_release" {
+            if let Some(message) = self.release_errors.lock().unwrap().pop_front() {
+                return Err(ParentSinkError { code: "browser_chat_tool_error", retry_at: None, retry_after_ms: None, message: message.into() });
+            }
+        }
         if tool == "browser_tab_claim" && self.fail_claim {
             return Err(ParentSinkError::unknown("browser_chat_tool_error"));
         }
@@ -617,4 +623,32 @@ async fn the_sweep_deletes_the_script_of_a_closed_tab_from_the_bridges_wrapped_l
     page.sweep_network_scripts().await;
     let deleted: Vec<Value> = fake.calls.lock().unwrap().iter().filter(|(tool, _)| tool == "browser_script_delete").map(|(_, args)| args["name"].clone()).collect();
     assert_eq!(deleted, vec![json!("herder-chatgpt-network-99")]);
+}
+
+#[tokio::test]
+async fn a_refused_tab_release_retries_only_the_same_lease_once() {
+    for (case, errors, expected) in [
+        ("retry", vec!["FIXTURE_TEMPORARY"], 2),
+        ("double", vec!["FIXTURE_TEMPORARY","FIXTURE_TEMPORARY"], 2),
+        ("gone-lease", vec!["LEASE_REQUIRED"], 1),
+        ("gone-tab", vec!["TAB_NOT_FOUND"], 1),
+        ("ok", vec![], 1),
+    ] {
+        let fake = Arc::new(FakeMcp { release_errors: Mutex::new(errors.into()), ..FakeMcp::default() });
+        let page = PageConnection::claim_bezbrowser(fake.clone(), format!("release-{case}"), identity(), None, "https://chatgpt.com", None, None)
+            .await.unwrap();
+        page.close().await;
+        let calls = fake.calls.lock().unwrap();
+        let releases: Vec<_> = calls.iter().filter(|(tool,_)| tool=="browser_tab_release").map(|(_,args)| args).collect();
+        assert_eq!(releases.len(),expected,"{case}");
+        assert!(releases.iter().all(|args| *args == releases[0]), "retry must not claim or change the lease");
+    }
+}
+
+#[tokio::test]
+async fn a_new_user_prevents_the_second_release() {
+    let fake = Arc::new(FakeMcp { release_errors: Mutex::new(vec!["FIXTURE_TEMPORARY"].into()), ..FakeMcp::default() });
+    release_tab(fake.clone(), "release-new-user", 41, "lease-1", ||
+        !fake.calls.lock().unwrap().iter().any(|(tool,_)| tool == "browser_tab_release")).await;
+    assert_eq!(fake.calls.lock().unwrap().iter().filter(|(tool,_)| tool == "browser_tab_release").count(),1);
 }
