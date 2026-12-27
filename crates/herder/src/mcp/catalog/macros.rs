@@ -4,6 +4,15 @@ macro_rules! catalog {
     ($( $name:literal => $variant:ident($ty:ty) { read: [$($read:literal),* $(,)?], mutate: [$($write:literal),* $(,)?] } ),* $(,)?) => {
         #[derive(Debug, Clone, PartialEq)]
         pub enum Request { $($variant($ty)),*, Coordination { name: &'static str, arguments: serde_json::Value } }
+        impl Request {
+            /// Fixed catalog group for internal diagnostics, never payload fields.
+            pub(crate) fn diagnostic_group(&self) -> &'static str {
+                match self {
+                    $(Self::$variant(_) => $name,)*
+                    Self::Coordination { .. } => "coordination",
+                }
+            }
+        }
         pub fn legacy_schema(name: &str) -> Option<serde_json::Value> {
             Some(match name {
                 $($name => {

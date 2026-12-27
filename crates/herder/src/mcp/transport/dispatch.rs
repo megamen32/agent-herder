@@ -1,5 +1,34 @@
 use super::*;
 
+/// Only diagnostic labels: explicit wire names and admission policy are unchanged.
+fn internal_operation(request: &catalog::Request) -> &'static str {
+    use catalog::{Deliver, Discover, Export, Request, Session, Sessions};
+    match request {
+        Request::Session(Session::Messages { .. }) => "session_messages",
+        Request::Session(Session::Recent { .. }) => "session_recent",
+        Request::Session(Session::Context { .. }) => "session_context",
+        Request::Session(Session::Search { .. }) => "session_search",
+        Request::Session(Session::LastAssistant { .. }) => "session_last_assistant",
+        Request::Session(Session::Attachment { .. }) => "session_attachment",
+        Request::Session(Session::Resolve { .. }) => "session_resolve",
+        Request::Session(Session::Status { .. }) => "session_status",
+        Request::Session(Session::WatchSnapshot { .. }) => "session_watch_snapshot",
+        Request::Sessions(Sessions::List { .. }) => "session_list",
+        Request::Sessions(Sessions::Inventory { .. }) => "session_inventory",
+        Request::Export(Export::Export { options, .. }) if options.observation_only => "session_observation",
+        Request::Export(_) => "session_export",
+        Request::Discover(Discover::Projects { .. }) => "discover_projects",
+        Request::Discover(Discover::Models { .. }) => "discover_models",
+        Request::Discover(Discover::ModelQuotas {}) => "discover_model_quotas",
+        Request::Discover(Discover::Nodes {}) => "discover_nodes",
+        Request::Discover(Discover::Instances { .. }) => "discover_instances",
+        Request::Discover(Discover::Extensions { .. }) => "discover_extensions",
+        Request::Deliver(Deliver::Session { .. }) => "deliver_message",
+        Request::Deliver(Deliver::Receipt { .. }) => "deliver_receipt",
+        _ => request.diagnostic_group(),
+    }
+}
+
 impl NativeServer {
     pub(super) async fn call_application_with_method(
         &self,
@@ -148,7 +177,7 @@ impl NativeServer {
                     Caller::Principal(p) => Some(p.id.0.clone()),
                     _ => None,
                 },
-                method: method.unwrap_or("internal").to_owned(),
+                method: method.unwrap_or_else(|| internal_operation(&request.request)).to_owned(),
             },
         };
         let fresh_create = matches!(
