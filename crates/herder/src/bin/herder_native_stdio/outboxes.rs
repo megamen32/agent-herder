@@ -126,6 +126,12 @@ fn target<'a>(owners: &'a [Arc<BoundOwner>], m: &DeferredMessage) -> Option<(&'a
     matched.next().is_none().then_some(first)
 }
 
+// The status observation and its durable disposition are shared by the real
+// deferred pass and its synthetic status fixture.
+fn observed_status(_store: &FileStorage, _row: &DeferredMessage, snapshot: Option<Value>, _at: u64) -> io::Result<Option<Value>> {
+    Ok(snapshot)
+}
+
 async fn deliver(
     store: &FileStorage,
     owners: &[Arc<BoundOwner>],
@@ -160,10 +166,8 @@ async fn deliver(
     {
         return Ok(());
     }
-    let Some(snapshot) = call(owner, "session_status", json!({"session_ref":reference})).await
-    else {
-        return Ok(());
-    };
+    let snapshot = call(owner, "session_status", json!({"session_ref":reference})).await;
+    let Some(snapshot) = observed_status(store, m, snapshot, now())? else { return Ok(()); };
     let allowed = owner
         .waits
         .wait_status_current(&owner.identity, &m.session_id, Some(&owner.instance.node.0))
@@ -258,11 +262,16 @@ async fn deferred(
     cursor: &mut usize,
     policy: &Policy,
 ) -> io::Result<()> {
+    deferred_with(store, cursor, policy, now(), async |row| deliver(store, owners, row, policy.grace).await).await
+}
+
+async fn deferred_with(store: &FileStorage, cursor: &mut usize, policy: &Policy, at: u64,
+    mut visit: impl AsyncFnMut(&DeferredMessage) -> io::Result<()>) -> io::Result<()> {
     let (_, inbox) = store.load()?;
-    let (rows, next) = candidates(&inbox, policy, now(), *cursor);
+    let (rows, next) = candidates(&inbox, policy, at, *cursor);
     *cursor = next;
-    for m in rows {
-        deliver(store, owners, m, policy.grace).await?;
+    for row in rows {
+        visit(row).await?;
     }
     Ok(())
 }
@@ -419,6 +428,41 @@ mod tests {
             task_options: None,
             state: State::Pending,
         }
+    }
+
+    #[tokio::test]
+    async fn missing_status_is_not_read_again_until_its_age_based_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileStorage::new(dir.path().join("inbox.json"));
+        let now = 4 * 3600 * 1000;
+        let mut inbox = Inbox::default();
+        for (id, session, created_at) in [("old", "old-session", 0), ("old-later", "old-session", 1), ("fresh", "fresh-session", now)] {
+            inbox.messages.push(DeferredMessage { id:id.into(), session_id:session.into(), created_at, ..parked() });
+        }
+        assert!(store.compare_exchange(0, &inbox).unwrap());
+        let policy = Policy {grace:0,budget:8,enabled:vec!["codex".into()]};
+        let mut cursor = 0;
+        let mut looked = Vec::new();
+        let mut delivered = Vec::new();
+        for (at, reachable, wanted) in [(now, false, 2), (now+30_000, false, 2), (now+60_000, true, 3)] {
+            deferred_with(&store, &mut cursor, &policy, at, async |row| {
+                looked.push(row.id.clone());
+                let response = if reachable { json!({"status":"idle","lastActivityAt":at}) } else { json!({"code":"rollout_unavailable"}) };
+                if let Some(snapshot) = observed_status(&store, row, Some(response), at)?
+                    && eligible(row, &snapshot, false, at, policy.grace) {
+                    delivered.push(row.id.clone());
+                    replace(&store, row, State::Admitted)?;
+                }
+                Ok(())
+            }).await.unwrap();
+            assert_eq!(looked.len(), wanted, "a failed snapshot is not requested before its retry");
+        }
+        assert_eq!(delivered, ["fresh"]);
+        let (_, after) = store.load().unwrap();
+        assert_eq!(after.messages.len(), 2);
+        assert_eq!(after.messages[0].state, State::RetryAt(now + 3_600_000));
+        assert_eq!(after.messages[1].state, State::Pending, "a later row cannot overtake its own session");
+        assert!(!looked.iter().any(|id| id=="old-later"));
     }
 
     #[test]
