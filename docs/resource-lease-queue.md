@@ -38,6 +38,22 @@ plain TTL.
 The grant stays marked in the lease file until the letter is written. `grep`
 the topic file for `wake` lines to see when each letter arrived.
 
+## A hold that ends by itself
+
+Whoever holds a resource because of something else says so in `until`:
+`session:<ref>` (or `harness:native id`) until that session has rested for ten
+minutes, `run:<id>` until that workflow run has ended, `item:<topic>/<id>`
+until that item of the shared list is closed, by anyone. Herder looks every 30
+seconds, lifts the hold when that has happened, writes it to the topic `agents`
+and tells the next in the queue. The holder need not be awake. `ttl` ends the
+hold in any case; with `until` it is 6 hours unless given. What herder cannot
+read it does not take for ended. An `until` it does not understand is left out
+with a `warning`; the lease stands.
+
+So a ban in words ("no restarts until I confirm") is written as a hold:
+`resource_acquire {"resource_ref":"herder-restart","holder":"<id>","until":"session:…","info":{"purpose":"…"}}`,
+and whoever wants to restart acquires the same resource and gets the letter.
+
 ## Shared resources are advisory
 
 `resource_acquire` says who uses a shared resource (`herder-restart`,

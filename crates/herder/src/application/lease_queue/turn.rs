@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 /// Turn letters have a topic of their own: they concern one reader each.
 pub const TURNS: &str = "resources";
 /// The sender of turn letters.
-const HERDER: &str = "herder-queue";
+pub(super) const HERDER: &str = "herder-queue";
 
 /// The mailbox id of a holder: ids have no spaces, and the code that a notice
 /// adds to an id is not a part of it.

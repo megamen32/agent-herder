@@ -5,6 +5,7 @@ pub mod authority_channel;
 pub mod fleet_api;
 pub mod history;
 #[cfg(unix)]
+pub mod lease_hold;
 pub mod mailbox;
 #[cfg(unix)]
 pub mod mailbox_first;

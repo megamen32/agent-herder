@@ -2,6 +2,7 @@
 //! need a database or the daemon. All times are Unix seconds.
 
 mod apply;
+pub mod hold;
 mod liveness;
 mod notice;
 mod queue;

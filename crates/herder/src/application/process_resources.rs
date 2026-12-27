@@ -91,9 +91,10 @@ impl ApplicationPort for ProcessResourceApplication {
                     holder,
                     ttl,
                     info,
+                    until,
                 } => Some((
                     resource_ref,
-                    lease_queue::acquire_op(holder, *ttl, info.as_ref(), now),
+                    lease_queue::acquire_op(holder, *ttl, info.as_ref(), until.as_deref(), now),
                 )),
                 Resource::Status { resource_ref } => Some((resource_ref, Operation::Status)),
                 Resource::Cancel {
@@ -122,6 +123,10 @@ impl ApplicationPort for ProcessResourceApplication {
                     )
                 } else {
                     let acquiring = matches!(op, Operation::Acquire(_));
+                    let warning = match &request {
+                        Resource::Acquire { until, .. } => lease_queue::hold::unusable(until.as_deref()),
+                        _ => None,
+                    };
                     let mut answer = lease_queue::apply(&dir, &resource.0, op, now.as_secs());
                     if acquiring {
                         answer = lease_announce::announce(self.channels.clone(), &resource.0, answer);
@@ -130,6 +135,9 @@ impl ApplicationPort for ProcessResourceApplication {
                             mark: identity.caller_mark().map(str::to_owned),
                         };
                         answer = lease_announce::promise(self.channels.clone(), answer, caller);
+                        if let Some(warning) = warning {
+                            answer["warning"] = json!(warning);
+                        }
                     }
                     CallToolResult::structured(answer)
                 });

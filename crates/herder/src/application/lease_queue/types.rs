@@ -27,6 +27,9 @@ pub struct Entry {
     pub(super) offered: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub info: Option<HolderInfo>,
+    /// What ends it before its time (`hold`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<String>,
 }
 
 #[derive(Default, PartialEq, Eq)]
