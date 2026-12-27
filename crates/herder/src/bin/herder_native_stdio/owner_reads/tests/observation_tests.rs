@@ -26,7 +26,7 @@ use super::*;
         let address = f.own();
         f.index_v5();
         let (text, raw) = hermes_trace();
-        let denied = payload(f.invoke(export("native-owned", catalog::ExportFormat::Native), never));
+        let denied = payload(f.invoke(export("unregistered-cli", catalog::ExportFormat::Native), never));
         assert_eq!(denied["code"], "unauthorized");
         let exported = payload(f.invoke(
             export("owned", catalog::ExportFormat::Native),
