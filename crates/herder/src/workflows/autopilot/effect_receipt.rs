@@ -84,7 +84,10 @@ fn move_refused_callbacks(callbacks: &mut [Intent], not_sent: &[String]) -> bool
     for intent in callbacks.iter_mut().filter(|intent| not_sent.contains(&intent.key)) {
         let (key, refusals) = next_send_key(&intent.key);
         intent.key = key;
-        intent.handed = None;
+        // A move has already cleared the source run, so its level cannot be inferred again.
+        if !matches!(intent.effect, Effect::OpenChat { .. }) {
+            intent.handed = None;
+        }
         if refusals <= FREE_REFUSALS {
             intent.attempts = intent.attempts.saturating_sub(1);
         }
