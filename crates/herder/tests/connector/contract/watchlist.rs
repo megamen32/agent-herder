@@ -79,7 +79,9 @@ fn watchlist_stdio_owner_lifecycle_and_offline_peer() {
     profile["database"] = json!(a.db);
     profile["gate"] = json!(a.gate);
     profile["owner"]["principal"] = json!("owner-b");
-    fs::write(&b.profile, profile.to_string()).unwrap();
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&b.profile).unwrap();
+    serde_json::to_writer(file, &profile).unwrap();
     let mut other = Client::open(&b, None);
     assert_eq!(
         other.call("watch_list", json!({}), false)["pins"],
