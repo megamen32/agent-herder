@@ -172,10 +172,12 @@ async function chatGptDots(request, {get, fail, sameAccount, visible}) {
     try {
       if (wasShown) { summary().click(); await until(() => !shown(), 2000); }
       summary().click();
-      await until(() => (listed || refused) && !pending, 6000);
+      const shownRows = () => Array.from(document.querySelectorAll('[data-activity-topic-id]'));
+      // An individual task can open from cached rows. A list read still needs
+      // the site's answer: the rendered rows never prove a complete inventory.
+      await until(() => (listed || refused || (request.topic && shown() && shownRows().length)) && !pending, 6000);
       if (request.topic) {
         // The panel shows the first tasks of a section; the others come by its "show more" and by scrolling to the end.
-        const shownRows = () => Array.from(document.querySelectorAll('[data-activity-topic-id]'));
         const wantedRow = () => shownRows().find(row => row.getAttribute('data-activity-topic-id') === request.topic);
         let row = await until(wantedRow, 2000);
         while (!row && shownRows().length) {
