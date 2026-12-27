@@ -1,9 +1,11 @@
+pub(super) use super::message_values::chatgpt_values;
+use super::message_values::message;
 use super::{
-    BrowserActivity, BrowserAttachment, BrowserFile, BrowserSubmitError, Config, Provider,
+    BrowserActivity, BrowserAttachment, BrowserSubmitError, Config, Provider,
     RecoveryInput, page::PageConnection, protocol::RpcError,
 };
 use crate::adapters::{
-    chatgpt::{ChatGptReadError, ChatGptReader, Role as ChatGptRole},
+    chatgpt::{ChatGptReadError, ChatGptReader},
     deepseek::{DeepSeekReadError, DeepSeekReader, Role as DeepSeekRole},
     zai::{Role as ZaiRole, ZaiReadError, ZaiReader},
 };
@@ -556,53 +558,4 @@ impl Page {
             Self::Zai(page) => Ok(page.read_attachment(remote, message, attachment).await?),
         }
     }
-}
-
-/// Pure: the rows of a ChatGPT read as the messages answer presents them (the last `limit`, each with its evidence).
-pub(super) fn chatgpt_values(rows: Vec<crate::adapters::chatgpt::NormalizedMessage>, session: &str, limit: usize) -> Vec<Value> {
-    let skip = rows.len().saturating_sub(limit);
-    rows.into_iter()
-        .skip(skip)
-        .map(|m| {
-            let role = match m.role {
-                ChatGptRole::User => "user",
-                ChatGptRole::Assistant => "assistant",
-            };
-            let evidence = json!({"phase":m.phase,"completionStatus":m.completion_status,"endTurn":m.end_turn});
-            let mut row = message(session, m.id, role, m.text, m.model, m.attachments);
-            // The AHAP presentation boundary strips this field or
-            // moves it to the explicitly requested internal sidecar.
-            row["_herder_index"] = evidence;
-            if let Some(t) = m.create_time.and_then(|s| chrono::DateTime::from_timestamp_millis((s * 1000.0) as i64)) {
-                row["timestamp"] = json!(t.to_rfc3339());
-            }
-            row
-        })
-        .collect()
-}
-
-fn message(
-    session: &str,
-    id: String,
-    role: &str,
-    text: String,
-    model: Option<String>,
-    files: Vec<BrowserFile>,
-) -> Value {
-    let parts: Vec<_> = (!text.is_empty())
-        .then(|| json!({"type":"text","text":text}))
-        .into_iter()
-        .chain(files.into_iter().map(|file| {
-            json!({
-            "type": if file.image || file.mime_type.starts_with("image/") { "image" } else { "file" },
-                "attachment_id":file.id,"name":file.name,"mime_type":file.mime_type
-            })
-        }))
-        .collect();
-    let mut row = json!({"id":id,"nativeMessageId":id,"role":role,"sessionId":session,
-        "text":text,"parts":parts});
-    if let Some(model) = model {
-        row["model"] = Value::String(model);
-    }
-    row
 }
