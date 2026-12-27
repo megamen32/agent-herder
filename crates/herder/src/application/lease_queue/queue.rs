@@ -61,6 +61,18 @@ impl Entry {
         self.offered = false;
         self.heartbeat_at = Some(now);
     }
+    /// Its session asks for the resource once more. Taking an offered turn starts
+    /// the TTL. An agent prolongs what it has, never shortens it. Release tooling
+    /// asks again only to find its place.
+    fn asked_again(&mut self, asked: Entry, now: u64) {
+        let prolongs = asked.patient && now.saturating_add(asked.ttl) > self.expiry();
+        self.until = asked.until.or(self.until.take());
+        if self.offered || prolongs || (asked.patient && self.granted_at.is_none()) {
+            self.ttl = asked.ttl;
+            self.info = asked.info.or(self.info.take());
+            self.seen(now);
+        }
+    }
     fn lasts(&self) -> u64 {
         match (self.offered, self.granted_at) {
             (true, _) => OFFER,
@@ -138,7 +150,11 @@ impl Queue {
         }) {
             self.holder = None;
             self.advance(now);
-        } else if queue_id.is_some() {
+            return json!({"status":"released"});
+        }
+        let before = self.waiting.len();
+        self.waiting.retain(|e| e.session_id != session || queue_id.is_some_and(|id| e.queue_id != id));
+        if queue_id.is_some() && self.waiting.len() == before {
             return json!({"status":"absent"});
         }
         json!({"status":"released"})
@@ -150,15 +166,6 @@ impl Queue {
                 if entry.ttl == 0 || entry.session_id.is_empty() || entry.queue_id.is_empty() {
                     return json!({"error":"invalid_lease_request"});
                 }
-                if let Some(e) = &mut self.holder
-                    && e.offered
-                    && e.session_id == entry.session_id
-                {
-                    (e.ttl, e.info) = (entry.ttl, entry.info.or(e.info.take()));
-                    e.until = entry.until.or(e.until.take());
-                    e.seen(now);
-                    return disposition(e, 0, now);
-                }
                 if let Some((pos, e)) = self
                     .holder
                     .iter_mut()
@@ -166,7 +173,7 @@ impl Queue {
                     .enumerate()
                     .find(|(_, e)| e.session_id == entry.session_id)
                 {
-                    e.until = entry.until.or(e.until.take());
+                    e.asked_again(entry, now);
                     let mut result = disposition(e, pos, now);
                     if pos > 0 {
                         result["held_by"] = json!(self.holder.as_ref().map(|h| h.view(0, now)));

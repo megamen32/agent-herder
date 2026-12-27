@@ -1,6 +1,6 @@
 use super::declarations::*;
 use super::*;
-use crate::application::lease_queue;
+use crate::{application::lease_queue, domain::resource::ResourceKind};
 
 impl ProcessResourceApplication {
     pub(super) fn snapshot(
@@ -71,5 +71,29 @@ impl ProcessResourceApplication {
             }
         }
         Ok(snapshot)
+    }
+
+    /// What agents share: registered resources but for release records, and all
+    /// that is held now. Leases are shown even when the register cannot be read.
+    pub(super) fn overview(&self, now: u64) -> Value {
+        let registered = registry::list(&self.config.resources, Authorization::Authorized);
+        let warning = registered.as_ref().err().map(|error| format!("registered resources unreadable: {error}"));
+        let known = registered
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|resource| resource.kind != ResourceKind::Deployment)
+            .map(|resource| (resource.resource_ref().0.clone(), resource.external_ref))
+            .collect();
+        let dir = lease_queue::directory();
+        let live = lease_queue::resources(&dir)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|resource| lease_queue::peek(&dir, &resource, now).map(|lease| (resource, lease)))
+            .collect();
+        let mut answer = json!({"resources": lease_queue::overview(known, live)});
+        if let Some(warning) = warning {
+            answer["warning"] = json!(warning);
+        }
+        answer
     }
 }

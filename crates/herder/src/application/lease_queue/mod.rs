@@ -1,10 +1,13 @@
 //! Advisory FIFO leases. The two JSONL files are authoritative; readers never
 //! need a database or the daemon. All times are Unix seconds.
 
+#[cfg(test)]
+mod agent_tests;
 mod apply;
 pub mod hold;
 mod liveness;
 mod notice;
+mod overview;
 mod queue;
 mod scan;
 mod storage;
@@ -16,6 +19,7 @@ mod types;
 pub use crate::domain::lease_holder::{HolderInfo, is_orphan};
 pub use apply::*;
 pub use notice::{TOPIC, advice, letter};
+pub use overview::overview;
 pub use queue::*;
 pub use scan::LiveScan;
 pub use storage::*;

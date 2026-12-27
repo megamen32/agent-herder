@@ -78,7 +78,7 @@ use super::*;
                 "/target",
             ),
         ];
-        let tools = discovery();
+        let tools = definitions(FLAT);
         for (name, mut value, pointer) in cases {
             let schema = &tools
                 .iter()

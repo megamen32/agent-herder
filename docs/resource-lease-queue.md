@@ -7,15 +7,25 @@ must use that authority for the same rollout. Each reply names both absolute
 paths in `files`. The filename uses the resource name with UTF-8 bytes outside
 `A–Z a–z 0–9 . _ -` encoded as uppercase `%HH`.
 
-Use the Rust MCP tool `resource` with `action=acquire`, `resource_ref`, your
-native or Herder session ID as `holder`, and an optional `ttl` in seconds
-(default 300). Position 0 holds the lease. Position 1 has one session ahead.
-Repeat acquire to recover the original position and queue ID. Use
-`heartbeat(resource_ref,holder)` before expiry, including while waiting.
-Use `lease_release(resource_ref,holder)` when finished, or
-`cancel(resource_ref,queue_id)` to leave the waiting list. `status` shows the
-holder, FIFO, ages and expiry times. When the turn of a waiting
-session comes, herder writes it a letter (see below).
+Agents have three MCP tools:
+
+- `resource_acquire {resource_ref, holder, ttl}` takes a resource or a place in
+  its queue. `holder` is your mailbox, native or Herder session ID, `ttl` is in
+  seconds (default 300). Position 0 holds the lease, position 1 has one session
+  ahead. Asking again returns the same position and queue ID and prolongs it: a
+  lease until `ttl` from now, never shorter than it was; a place by a day.
+- `resource_status {}` lists what agents share and who has each, until when, why
+  and who waits. With `resource_ref` it shows that resource in full: holder,
+  FIFO, ages and expiry times. It takes nothing.
+- `resource_lease_release {resource_ref, holder}` ends the lease or leaves the
+  queue. With `queue_id` only that one.
+
+Exclusive claims (`resource_claim`, `resource_renew`, `resource_release`,
+`resource_bind`, `resource_register`, `resource_update`, `resource_get`) belong
+to release tooling and supervised processes. They answer by name and are not in
+`tools/list`. A resource needs no registration to be taken: any name works.
+
+When the turn of a waiting session comes, herder writes it a letter (see below).
 
 ## Waiting without polling
 
@@ -30,8 +40,8 @@ The turn letter goes to the mailbox topic `resources` with the waiter in `to`,
 so it takes the same road as every letter: into the running turn or as a new
 one, repeated after a refusal (1, 5, 15, 30, 60 minutes), not lost by a restart.
 An agent keeps its place for a day without asking again. When its turn comes,
-the resource is kept for it for 15 minutes; `resource_acquire` or
-`resource_heartbeat` takes it, and its own `ttl` counts from then. If it does
+the resource is kept for it for 15 minutes; `resource_acquire`
+takes it, and its own `ttl` counts from then. If it does
 not, the next one is told. Release tooling and rows appended by hand keep the
 plain TTL.
 
@@ -61,7 +71,7 @@ and whoever wants to restart acquires the same resource and gets the letter.
 (`ttl`) and why (`info.purpose`). A new grant writes one letter to the mailbox
 topic `agents`; asking again for the same lease writes nothing. A caller who
 finds the resource taken is queued and gets `advice` with the holder, the time
-and the reason. `resource_list` shows the current holder in `lease`. A letter
+and the reason. A letter
 that could not be written is reported in `letter.unsent` and never costs the lease.
 
 Nothing may refuse work because of this state. `rollout-rust-http.py` holds

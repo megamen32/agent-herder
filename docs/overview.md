@@ -20,7 +20,7 @@ Herder (BezHarness, репозиторий `agent-herder`) видит сесси
 | Workflow | Сохранённые сценарии на TypeScript с шагами, повторами, расписанием и вопросами человеку | [workflow-native-exec](workflow-native-exec.md), [cadence](cadence-scheduler.md) |
 | Квоты и модели | Остатки лимитов по аккаунтам, запасная модель, передача работы при лимите | [models-and-routing](system/models-and-routing.md), [limit-handoff](limit-handoff.md) |
 | Общая почта, цели, память проекта | Агенты переписываются по темам, показывают цели, разбирают общий список дел темы, хранят факты о проекте | инструменты `mailbox_*`, `goal_*`, `project_memory_*` |
-| Общие ресурсы | Очередь и аренда того, что нельзя трогать вдвоём: рестарт, профиль браузера, телефон | [resources-and-leases](system/resources-and-leases.md) |
+| Общие ресурсы | `resource_acquire` (занять, продлить, встать в очередь), `resource_status` (посмотреть, что есть и кем занято), `resource_lease_release` (освободить, выйти из очереди) |
 | Вопросы человеку и разрешения | Вопрос агента доходит до владельца, ответ возвращается в ту же сессию | [human-requests](system/human-requests.md) |
 | Остановка | Стоп от человека держится, автоматика его не обходит | [stop-and-permissions](system/stop-and-permissions.md) |
 | Несколько машин | Один центральный herder, сессии живут на своих машинах | [fleet-routing](system/fleet-routing.md) |
@@ -45,7 +45,7 @@ Herder (BezHarness, репозиторий `agent-herder`) видит сесси
 | Workflow: запуски | `workflow_run`, `workflow_runs`, `workflow_status`, `workflow_cancel`, `workflow_resume`, `workflow_answer`, `workflow_artifact`, `workflow_automations`, `workflow_automation_update`, `workflow_state_list`, `workflow_state_set`, `workflow_state_delete` |
 | Фоновые задания | `job_list`, `job_get`, `job_cancel` |
 | Почта, цели, память | `mailbox_read`, `mailbox_post`, `mailbox_list`, `mailbox_join`, `mailbox_share`, `mailbox_invite`, `goal_set`, `goal_list`, `project_memory_read`, `project_memory_write` |
-| Общие ресурсы | `resource_list`, `resource_get`, `resource_status`, `resource_register`, `resource_update`, `resource_claim`, `resource_renew`, `resource_release`, `resource_declare`, `resource_bind`, `resource_acquire`, `resource_heartbeat`, `resource_lease_release`, `resource_cancel` |
+| Общие ресурсы | `resource_acquire` (занять, продлить, встать в очередь), `resource_status` (посмотреть, что есть и кем занято), `resource_lease_release` (освободить, выйти из очереди) |
 | Человек | `human_request_create`, `human_request_get`, `human_request_resolve`, `human_request_resolve_interactive`, `permission_get`, `permission_respond` |
 | Настройки | `config_get`, `config_set` |
 
