@@ -275,6 +275,20 @@ fn seen(text: &str) -> String {
         .collect()
 }
 
+/// Only the sent Markdown interprets URI autolinks; the rendered row is already text.
+fn sent_seen(text: &str) -> String {
+    static URI: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"<([A-Za-z][A-Za-z0-9+.-]{1,31}:[^\x00-\x20\x7f<>]*)>").expect("static URI pattern")
+    });
+    // Do not guess Markdown inside code or escaped literals.
+    if text.contains("```") || text.contains("~~~") { return seen(text); }
+    let plain = text.lines().map(|line| {
+        if line.contains('`') || line.contains('\\') { std::borrow::Cow::Borrowed(line) }
+        else { URI.replace_all(line, "$1") }
+    }).collect::<Vec<_>>().join("\n");
+    seen(&plain)
+}
+
 /// The id of the message a send put into the room: the first own row of `rows` (`[{id, own, text}]`,
 /// as the page renders them, oldest first) that was not there `before` and says `text` (whitespace and
 /// markdown aside, the exact words first). `None` while it has not shown up, and while it still carries the page's client UUID: the
@@ -292,7 +306,10 @@ pub fn receipt(before: &Value, rows: &Value, text: &str) -> Option<String> {
         .collect();
     new.iter()
         .find(|(_, said)| squash(said) == wanted)
-        .or_else(|| new.iter().find(|(_, said)| !seen(said).is_empty() && seen(said) == seen(text)))
+        .or_else(|| {
+            let wanted = sent_seen(text);
+            new.iter().find(|(_, said)| !wanted.is_empty() && seen(said) == wanted)
+        })
         .map(|(id, _)| (*id).to_owned())
 }
 
