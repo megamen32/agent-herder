@@ -353,6 +353,7 @@ async fn workflow_transient_retry_uses_the_same_native_session() {
     );
     assert_eq!(events[2]["native"], "native-0");
     assert_eq!(events[4]["native"], "native-0");
+    assert_ne!(events[2]["turn"], events[4]["turn"], "a fresh accepted turn has a different identity");
     assert_eq!(events[1]["ref"], events[3]["ref"]);
     let prompt = events[3]["text"].as_str().unwrap();
     assert!(

@@ -449,13 +449,17 @@ impl ApplicationPort for RetryingChild {
                     ..
                 }) => {
                     let busy = self.2 && !events.iter().any(|event| event["op"] == "deliver");
+                    let prior: Vec<_> = events.iter().filter(|event| event["op"] == "deliver"
+                        && event["ref"] == session_ref).filter_map(|event| event["key"].as_str()).collect();
+                    let index = prior.iter().position(|key| *key == request_key).unwrap_or(prior.len());
+                    let turn = if index == 0 { "fixture-turn".to_owned() } else { format!("fixture-turn-{index}") };
                     events.push(json!({"op":"deliver","ref":session_ref,"text":message,"key":request_key}));
                     if busy {
                         return Some(CallToolResult::structured_error(json!(
                             crate::error::Diagnostic::scope_busy()
                         )));
                     }
-                    json!({"outcome":"confirmed","native_receipt_id":"fixture-turn"})
+                    json!({"outcome":"confirmed","native_receipt_id":turn})
                 }
                 catalog::Request::Stop(catalog::Stop::Stop { session_ref, .. }) => {
                     events.push(json!({"op":"stop","ref":session_ref}));
@@ -485,7 +489,11 @@ impl WorkflowCompletionReader for RetryObservation {
 
     fn observe(&self, native: &str, turn: Option<&str>, _: Option<&str>) -> AskObservation {
         let mut events = self.events.0.lock().unwrap();
-        let first = !events.iter().any(|event| event["op"] == "observe");
+        // A terminal result belongs to a turn, not to the first read of the fake.
+        // A transient transport timeout, unlike a terminal error, can clear on the next read.
+        let prior = events.iter().find(|event| event["op"] == "observe");
+        let first = prior.is_none() || (self.terminal && prior.is_some_and(|event|
+            event["native"] == native && event["turn"] == json!(turn)));
         events.push(json!({"op":"observe","native":native,"turn":turn}));
         AskObservation {
             native_question: None,
