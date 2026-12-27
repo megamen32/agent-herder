@@ -137,6 +137,34 @@ impl Sessions {
         Ok(&mut self.writer.insert((remote.to_owned(), page)).1)
     }
 
+    /// Only after a proven pre-input refusal: never select the refused target again.
+    async fn alternate_writer(&mut self, config: &Config, remote: &str, broken: &str) -> Result<&mut Page, RpcError> {
+        self.release_writer().await;
+        if self.anchor.target() != broken && self.anchor.on_route(config.provider, remote).await.unwrap_or(false) {
+            return Ok(&mut self.anchor);
+        }
+        let listing = super::super::tab_open::list_tabs(config).await?;
+        let tabs = text_binding::tabs_on(&listing, config.browser_id.as_deref(), remote);
+        let free = |id: u64| !listing["leases"].as_array().into_iter().flatten().any(|lease| lease["tabId"] == id)
+            && !listing["tabs"].as_array().into_iter().flatten().any(|tab| (tab["tabId"] == id || tab["id"] == id) && tab["leased"] == true);
+        let mut selected = None;
+        for tab in tabs.into_iter().filter(|id| free(*id)).filter(|id| format!("bezbrowser-tab-{id}") != broken).take(3) {
+            let target = format!("bezbrowser-tab-{tab}");
+            if target == self.anchor.target() { continue; }
+            let Ok(mut page) = Page::attach(config, &target).await else { continue };
+            if matches!(page.on_route(config.provider, remote).await, Ok(true)) {
+                selected = Some(page);
+                break;
+            }
+            page.release().await;
+        }
+        let page = match selected {
+            Some(page) => page,
+            None => completed::open_chat_tab(config, remote).await?,
+        };
+        Ok(&mut self.writer.insert((remote.to_owned(), page)).1)
+    }
+
     pub(in crate::adapters::browser) async fn send(
         &mut self,
         config: &Config,
@@ -196,15 +224,18 @@ impl Sessions {
         completed::invalidate(config, remote).map_err(|_| BeforeSend)?;
         // A status poll must not hand out the idle read that was kept before this send.
         super::super::protocol::quiet_poll::forget(remote);
-        let sent_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
-        writer.set_model(model);
-        let submitted = writer.submit(Some(&place), text, files, recovery).await;
-        // The tab keeps its lease while the turn runs: the events of the page script need it (see `page::hold`). Also
-        // when the outcome is unknown (the click happened, nothing confirmed it): that is where the events are needed most.
-        if matches!(submitted, Ok(_) | Err(Unknown)) && config.provider.reports_turn_end(remote) {
-            writer.connection().hold_for_turn(remote, sent_ms);
+        let broken = writer.target().to_owned();
+        let mut submitted = Box::pin(submit_on_page(writer, config.provider, remote, &place, text, files, recovery, model)).await;
+        let ordinary = config.provider == Provider::ChatGpt && config.bezbrowser.is_some()
+            && task.is_none() && !crate::adapters::chatgpt::dots::is_session(remote) && recovery.is_none()
+            && Instant::now() < deadline;
+        if retry_other_tab(submitted.0.as_ref().err().copied(), ordinary, submitted.1.is_some()) {
+            crate::adapters::chatgpt::diag_emit("chatgpt editor unavailable before input; trying another tab once");
+            if let Ok(another) = Box::pin(super::super::page::SENDING.scope(true, self.alternate_writer(config, remote, &broken))).await {
+                submitted = Box::pin(submit_on_page(another, config.provider, remote, &place, text, files, recovery, model)).await;
+            }
         }
-        let warning = writer.take_dot_warning();
+        let (submitted, warning) = submitted;
         let (confirmed, message) = submitted?;
         if confirmed != place || !super::super::valid_label(&message) {
             return Err(Unknown);
@@ -215,6 +246,40 @@ impl Sessions {
         }
         observed::record(config, remote, BrowserActivity::Busy, observed::Kind::Sent); Ok(message)
     }
+}
+
+/// Only an ordinary ChatGPT editor preflight refusal proves that no text or attachment was entered.
+fn retry_other_tab(error: Option<BrowserSubmitError>, ordinary: bool, warning: bool) -> bool {
+    ordinary && !warning && error == Some(BrowserSubmitError::Refused(super::super::Refusal::Editor))
+}
+
+async fn submit_on_page(writer: &mut Page, provider: Provider, remote: &str, place: &str, text: &str,
+    files: &[BrowserAttachment], recovery: Option<&RecoveryInput>, model: Option<&str>)
+    -> (Result<(String, String), BrowserSubmitError>, Option<Value>) {
+    let sent_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+    writer.set_model(model);
+    let submitted = writer.submit(Some(place), text, files, recovery).await;
+    // Keep the tab's lease for a running or possibly admitted turn (including unknown receipt).
+    if matches!(submitted, Ok(_) | Err(BrowserSubmitError::Unknown)) && provider.reports_turn_end(remote) {
+        writer.connection().hold_for_turn(remote, sent_ms);
+    }
+    (submitted, writer.take_dot_warning())
+}
+
+#[test]
+fn retry_other_tab_requires_a_definite_editor_preflight_refusal() {
+    use crate::adapters::browser::Refusal;
+    use BrowserSubmitError::*;
+    for (error, ordinary, warning, expected) in [
+        (Some(Refused(Refusal::Editor)), true, false, true),
+        (Some(Refused(Refusal::Editor)), false, false, false),
+        (Some(Refused(Refusal::Editor)), true, true, false),
+        (Some(Refused(Refusal::Fill)), true, false, false),
+        (Some(Refused(Refusal::Click)), true, false, false),
+        (Some(Unknown), true, false, false),
+        (Some(BeforeSend), true, false, false),
+        (None, true, false, false),
+    ] { assert_eq!(retry_other_tab(error, ordinary, warning), expected); }
 }
 
 /// Pure: why no tab could take a send, named for the diag (the refusal itself stays `browser_before_send`).

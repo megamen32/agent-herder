@@ -9,6 +9,7 @@ struct NoTab {
     clicks: AtomicUsize,
     last_click: AtomicUsize,
     broken_tab: AtomicUsize,
+    all_editors_unavailable: AtomicBool,
     anchor_key: String,
     /// How many readiness probes of a new tab say "still loading" (the home page has no composer yet).
     loading_probes: AtomicUsize,
@@ -86,7 +87,7 @@ impl BrowserMcp for NoTab {
                 if expr.contains("herder.open-again press") {
                     return Ok(json!({"result":{"value":self.not_opened.swap(false, Ordering::SeqCst)}}));
                 }
-                if expr.contains("herder.chatgpt.baseline") && (self.not_opened.load(Ordering::SeqCst) || (broken != 0 && tab == broken)) {
+                if expr.contains("herder.chatgpt.baseline") && (self.not_opened.load(Ordering::SeqCst) || (broken != 0 && tab == broken) || self.all_editors_unavailable.load(Ordering::SeqCst)) {
                     return Ok(json!({"result":{"value":{"origin":"https://chatgpt.com","scope":"a".repeat(64),"error":"preflight","blocker":"editor_unavailable"}}}));
                 }
                 if expr.contains("herder.page-limited") {
@@ -137,7 +138,7 @@ fn no_tab_config(home: &std::path::Path, name: &str) -> (Config, Arc<NoTab>) {
     let mut config = config(home, Arc::new(Browser::default()));
     config.browser_id = Some(name.into());
     let route = DraftStore::target_binding("chatgpt", &config.scope, "fixture", "node", "instance", "anchor");
-    let browser = Arc::new(NoTab { created: AtomicUsize::new(0), navigated: Default::default(), clicks: AtomicUsize::new(0), last_click: Default::default(), broken_tab: Default::default(), anchor_key: format!("chatgpt:{route}"), loading_probes: AtomicUsize::new(0), probes: AtomicUsize::new(0), chat_tab_says: Default::default(), needs_reload: Default::default(), limited: Default::default(), not_opened: Default::default(), reload_fails: Default::default(), keep_broken: Default::default(), unreadable: Default::default(), reloads: AtomicUsize::new(0), anchor_closed: AtomicUsize::new(0), asked_777: Default::default(), released_777:Default::default() });
+    let browser = Arc::new(NoTab { created: AtomicUsize::new(0), navigated: Default::default(), clicks: AtomicUsize::new(0), last_click: Default::default(), broken_tab: Default::default(), all_editors_unavailable: Default::default(), anchor_key: format!("chatgpt:{route}"), loading_probes: AtomicUsize::new(0), probes: AtomicUsize::new(0), chat_tab_says: Default::default(), needs_reload: Default::default(), limited: Default::default(), not_opened: Default::default(), reload_fails: Default::default(), keep_broken: Default::default(), unreadable: Default::default(), reloads: AtomicUsize::new(0), anchor_closed: AtomicUsize::new(0), asked_777: Default::default(), released_777:Default::default() });
     config.bezbrowser = Some(browser.clone());
     (config, browser)
 }
@@ -568,10 +569,11 @@ async fn recovery_reads_failed_boundary_and_exact_parent_only_in_the_mounted_cha
 /// The saved same-chat tab never draws an editor, but a second tab already shows the chat.
 #[tokio::test(start_paused = true)]
 async fn definite_editor_refusal_uses_another_tab_before_any_input() {
-    for (name, mounted, clicked, created) in [("other-tab-pre-input", true, 777, 0), ("new-tab-pre-input", false, 100, 1)] {
+    for (name, mounted, all_broken, clicked, created) in [("other-tab-pre-input", true, false, 777, 0), ("new-tab-pre-input", false, false, 100, 1), ("both-tabs-pre-input", false, true, 0, 1)] {
         let home = tempfile::tempdir().unwrap();
         let (config, browser) = no_tab_config(home.path(), name);
         browser.broken_tab.store(888, Ordering::SeqCst);
+        browser.all_editors_unavailable.store(all_broken, Ordering::SeqCst);
         if mounted { *browser.chat_tab_says.lock().unwrap() = Some("fixture first".into()); }
         let mut sessions = Sessions::open(&config).await.unwrap();
         let draft = sessions.drafts.create("fixture").unwrap();
@@ -579,8 +581,9 @@ async fn definite_editor_refusal_uses_another_tab_before_any_input() {
         sessions.drafts.bind(&draft.id, REMOTE, "input", "bezbrowser-tab-888").unwrap();
         let id = config.provider.public_draft(&draft);
         let result = sessions.send(&config, &id, "followup", "synthetic message", &[], None, None).await;
-        assert_eq!(result, Ok("receipt".into()), "{name}: healthy alternative should take the only send");
-        assert_eq!(browser.clicks.load(Ordering::SeqCst), 1);
+        let expected = if all_broken { Err(BrowserSubmitError::Refused(crate::adapters::browser::Refusal::Editor)) } else { Ok("receipt".into()) };
+        assert_eq!(result, expected, "{name}: at most one alternate attempt");
+        assert_eq!(browser.clicks.load(Ordering::SeqCst), usize::from(!all_broken));
         assert_eq!(browser.last_click.load(Ordering::SeqCst), clicked);
         assert_eq!(browser.created.load(Ordering::SeqCst), created);
         sessions.close().await;
