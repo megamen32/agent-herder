@@ -331,6 +331,7 @@ impl WorkflowApplication {
             // Whether the turn runs, as the child's own status says (None: it says nothing, e.g. a chat with no tab).
             let turn = super::ask_accepted::child_turn(&status, dispatch["dispatched_at"].as_u64().unwrap_or(u64::MAX));
             let mut observed = AskObservation {
+                native_question: None,
                 activity: (evidence_current && !messages.is_null()).then(|| {
                     digest(
                         json!([

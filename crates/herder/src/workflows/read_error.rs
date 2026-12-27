@@ -1,7 +1,19 @@
 use super::*;
 
+/// Read-only observation of a pending native question, not a delivery admission.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeQuestion {
+    pub form_id: String,
+    pub field_key: String,
+    pub message_id: String,
+    pub tool_id: String,
+    pub question: ChildQuestion,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct AskObservation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_question: Option<NativeQuestion>,
     pub activity: Option<String>,
     pub last_assistant: Option<String>,
     pub terminal_turn: bool,
@@ -157,6 +169,7 @@ impl From<crate::adapters::codex::read::CodexReadError> for WorkflowReadError {
 impl Default for AskObservation {
     fn default() -> Self {
         Self {
+            native_question: None,
             activity: None,
             last_assistant: None,
             terminal_turn: false,
