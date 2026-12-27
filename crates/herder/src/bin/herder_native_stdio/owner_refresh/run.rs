@@ -327,12 +327,21 @@ fn status_table(
         let down = seat
             .filter(|seat| !seat.available)
             .map(|seat| seat.reason.clone().unwrap_or_else(|| "adapter unavailable".into()));
-        let (state, reason) = settle::row_state(
+        let (state, mut reason) = settle::row_state(
             action,
             memory.busy.contains(instance),
             down.as_deref(),
             memory.outcomes.get(instance),
         );
+        // Native owners without a runner cannot reclaim production at refresh.
+        // Keep the failure/status and show the next step in its existing reason.
+        if state == State::Failed && matches!(action, Action::Keep)
+            && seat.is_some_and(|seat| !seat.available && seat.runner == plan::Runner::None)
+            && effective.iter().any(|(name, want, _)| name == instance && want.needs_claim)
+            && let Some(reason) = reason.as_mut()
+        {
+            reason.push_str("; restart required to retry native startup");
+        }
         let at = match memory.shown.get(instance) {
             Some((old_state, old_reason, at)) if *old_state == state && *old_reason == reason => *at,
             _ => {
