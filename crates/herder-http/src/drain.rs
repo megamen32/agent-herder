@@ -211,7 +211,7 @@ impl Drain {
         &mut self,
         listener: TcpListener,
         app: Router,
-        signal: impl Future<Output = ()>,
+        signal: impl Future<Output = Vec<String>>,
         dismiss: impl FnOnce(Duration) + Send + 'static,
     ) -> io::Result<()> {
         let counts = Arc::new(Counts::default());
@@ -243,10 +243,11 @@ impl Drain {
         })
         .into_future();
         tokio::pin!(server);
-        tokio::select! {
+        let active = tokio::select! {
             result = &mut server => return result,
-            _ = signal => {}
-        }
+            active = signal => active,
+        };
+        self.track_panels(active.iter().map(String::as_str));
         let started = Instant::now();
         let _ = stop.send(());
         end_subscriptions.send_replace(true);
