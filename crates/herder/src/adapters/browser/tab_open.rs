@@ -3,19 +3,19 @@ use serde_json::{Value, json};
 use tokio::time::Duration;
 
 pub(super) async fn open(config: &Config, intent: Intent<'_>) -> Result<Page, RpcError> {
-    let create = matches!(intent, Intent::Anchor | Intent::Fresh);
+    let create = matches!(intent, Intent::Anchor | Intent::Fresh | Intent::Read);
     resolve(config, intent, create, super::tab_capacity::WAIT, &[]).await
 }
 
 /// `held` lists tabs the caller keeps a page on: they are never evicted.
 pub(super) async fn open_holding(config: &Config, intent: Intent<'_>, held: &[u64]) -> Result<Page, RpcError> {
-    let create = matches!(intent, Intent::Anchor | Intent::Fresh);
+    let create = matches!(intent, Intent::Anchor | Intent::Fresh | Intent::Read);
     resolve(config, intent, create, super::tab_capacity::WAIT, held).await
 }
 
 /// The same without polling a full profile, for retries inside one request.
 pub(super) async fn open_now(config: &Config, intent: Intent<'_>, held: &[u64]) -> Result<Page, RpcError> {
-    let create = matches!(intent, Intent::Anchor | Intent::Fresh);
+    let create = matches!(intent, Intent::Anchor | Intent::Fresh | Intent::Read);
     resolve(config, intent, create, Duration::ZERO, held).await
 }
 
@@ -51,15 +51,16 @@ fn choose(intent: &Intent<'_>, scope: &Scope<'_>, remembered: Option<u64>, facts
         };
         if let Some(id) = candidate { return TabChoice::Exact(id); }
     }
-    if allow_create && matches!(intent, Intent::Anchor | Intent::Fresh) { TabChoice::Create } else { TabChoice::Reject }
+    if allow_create && matches!(intent, Intent::Anchor | Intent::Fresh | Intent::Read) { TabChoice::Create } else { TabChoice::Reject }
 }
 
 async fn resolve(config: &Config, intent: Intent<'_>, allow_create: bool, wait: Duration, held: &[u64]) -> Result<Page, RpcError> {
     let mcp = config.bezbrowser.clone().ok_or(RpcError::Unavailable)?;
     let browser = config.browser_id.as_deref().ok_or(RpcError::Unavailable)?;
     let namespace = config.bezbrowser_namespace.as_deref().ok_or(RpcError::Unavailable)?;
-    let route = match intent { Intent::Anchor => "anchor".to_owned(), Intent::Conversation(id) => format!("conversation/{id}"), Intent::Fresh => "fresh".to_owned() };
-    let owner = "herder-chatgpt"; let route_key = format!("chatgpt:{}", super::drafts::DraftStore::target_binding("chatgpt", &config.scope, namespace, &config.identity.node_id, &config.identity.instance_id, &route));
+    let route = match intent { Intent::Anchor => "anchor".to_owned(), Intent::Conversation(id) => format!("conversation/{id}"), Intent::Fresh => "fresh".to_owned(), Intent::Read => "read".to_owned() };
+    let instance = if intent == Intent::Read { config.identity.instance_id.strip_suffix("-quick").unwrap_or(&config.identity.instance_id) } else { &config.identity.instance_id };
+    let owner = "herder-chatgpt"; let route_key = format!("chatgpt:{}", super::drafts::DraftStore::target_binding("chatgpt", &config.scope, namespace, &config.identity.node_id, instance, &route));
     let memory = memory(config)?;
     let remembered = memory.remembered_tab(&route).map_err(|_| RpcError::Unavailable)?;
     // Each snapshot and create is serialized across native processes sharing a
@@ -166,7 +167,7 @@ async fn resolve(config: &Config, intent: Intent<'_>, allow_create: bool, wait: 
     }.await;
     if let Err(error) = label_result { if created { page.close_created().await; } else { page.release().await; } return Err(error); }
     page.connection().mark_reusable();
-    if !matches!(intent, Intent::Fresh) {
+    if !matches!(intent, Intent::Fresh | Intent::Read) {
         let id = page.target().strip_prefix("bezbrowser-tab-").and_then(|v| v.parse().ok()).ok_or(RpcError::Unavailable)?;
         if memory.remember_tab(&route, id).is_err() { page.release().await; return Err(RpcError::Unavailable); }
     }

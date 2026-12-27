@@ -278,7 +278,7 @@ const ATTACH_TRIES: usize = 3;
 pub(super) async fn open_chat_tab(config: &Config, remote: &str) -> Result<Page, RpcError> {
     // The tab is created on the chat itself (one load of the site, the network script in front of it).
     let landing = format!("{}{}", config.provider.origin(), crate::adapters::chatgpt::dots::path(remote));
-    let mut page = super::super::page::LANDING.scope(landing, tab_open::open(config, super::super::tab_choice::Intent::Fresh)).await?;
+    let mut page = super::super::page::LANDING.scope(landing, tab_open::open(config, super::super::tab_choice::Intent::Read)).await?;
     // The page script refuses to leave a home page that has no composer yet: wait for it, and once more after a refusal.
     let opened = async {
         if !page.on_route(config.provider, remote).await.unwrap_or(false) {
@@ -405,7 +405,7 @@ pub(super) async fn with_opened_tab<T: Send + 'static>(
             let page = match kept {
                 Some(page) => Ok(page),
                 // Created on the chat itself: one load of the site, the network script in front of it.
-                None => super::super::page::LANDING.scope(landing.clone(), tab_open::open(config, super::super::tab_choice::Intent::Fresh)).await,
+                None => super::super::page::LANDING.scope(landing.clone(), tab_open::open(config, super::super::tab_choice::Intent::Read)).await,
             };
             // Remember the tab as one opened only to read: after a restart it is an orphan eviction may close.
             if let Ok(page) = &page && let Some(id) = page.target().strip_prefix("bezbrowser-tab-").and_then(|n| n.parse::<u64>().ok())
