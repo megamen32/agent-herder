@@ -229,7 +229,7 @@ pub(super) const FLAT_ROWS_A: &[Flat] = &[
         name: "session_export",
         tool: "export",
         action: Some("export"),
-        description: "Export an archived session or a Claude Web project supplied by the browser boundary.",
+        description: "Export a session by session_ref, or pass link (https://claude.ai/…) for Markdown and sensitive JSON on server-100. Project links include every thread.",
         read_only: true,
     },
     Flat {

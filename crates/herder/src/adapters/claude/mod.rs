@@ -62,3 +62,6 @@ mod tests {
         assert!(supported_models(&["supportedModels".into()]));
     }
 }
+#[cfg(test)]
+mod link_tests;
+pub mod link;

@@ -43,3 +43,25 @@ itself; `session_register` is only a fallback.
 - The list is served from memory and renewed behind the answer, at most every
   90 seconds, so something new shows up in the next `session_list`. One failing
   account does not affect the others.
+
+## Export by link
+
+Call the existing MCP tool `session_export` with
+`{"link":"https://claude.ai/code/project/chan_…"}`. The same URL also works
+in `session_ref`. The project page's selected `?thread=cmsg_…` is only UI
+state. The export includes the coordinator and every thread section, including
+resolved threads. For one thread use a URL ending in its `cmsg_…`. Session
+links ending in `session_…` or `cse_…` and Duet links ending in `chan_…`
+also work.
+
+The claude-web runner uses GET with the connected profiles in order. It does
+not renew sign-in. A 401 means sign in again, a 402/403 means the plan or
+access may prevent reading. A 429 waits and retries at the same cursor.
+Repeat the same call on `claude_export_running` to collect the result. After
+a restart the same call reuses pages saved privately per profile and link.
+
+On server-100, open `index.md` in the returned directory under
+`/home/roomhacker/claude-export/YYYY-MM-DD-title/`. A repeat export adds a
+suffix if needed. The index lists counts and unread items. Incomplete and
+empty reads are errors. Markdown masks common secret patterns. Treat raw
+JSON and temporary page files as sensitive, as they retain original text.

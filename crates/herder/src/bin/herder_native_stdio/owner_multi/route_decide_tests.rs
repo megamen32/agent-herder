@@ -371,3 +371,11 @@ fn only_process_and_wait_and_autopilot_rules_route_by_ref() {
     assert!(!is_process_or_wait_rule("other:1"));
     assert!(!is_process_or_wait_rule("rule:process-rule:1"));
 }
+
+#[test]
+fn link_export_uses_the_web_instance_even_before_catalog_registration() {
+    let owners = [view("local","host","claude",true,false),view("claude-web","roomhacker-server-100","claude",true,false)];
+    let input = args(json!({"link":"https://claude.ai/code/session_abc"}));
+    assert_eq!(branch("session_export",&input,&owners),Branch::Call(1));
+    assert!(matches!(branch("session_export",&input,&owners[..1]),Branch::Denied(_)));
+}

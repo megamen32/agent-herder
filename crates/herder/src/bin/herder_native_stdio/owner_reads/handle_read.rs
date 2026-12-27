@@ -32,7 +32,6 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
     if principal.id != policy.principal || instance != &policy.instance {
         return Some(error("unauthorized"));
     }
-    // Who asks for chat messages, once a minute in the log: a pass over many chats has no other name.
     if let Request::Session(Session::Messages { .. } | Session::Recent { .. }) = request {
         let kind = if matches!(request, Request::Session(Session::Messages { .. })) { "messages" } else { "recent" };
         let (harness, session) = caller_session.map_or(("-", "-"), |peer| (peer.harness.as_str(), peer.native_session_id.as_str()));
@@ -61,6 +60,9 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
                 .is_some_and(|host| host != instance.node.0)
             {
                 return Err("owner_profile_mismatch");
+            }
+            if session_ref.starts_with("https://claude.ai/") && !options.observation_only {
+                return export_link(policy, instance, session_ref, native);
             }
             let (canonical, address, _) =
                 authorize_reference(identity, policy, instance, session_ref)?;
