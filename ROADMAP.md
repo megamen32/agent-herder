@@ -1,5 +1,7 @@
 # Roadmap
 
+- [ ] Embedded OpenCode: reproduce a process crash while an unavailable HTTP owner is still `Starting`, then recover only with proof of the prior HTTP claim and exclusive launcher ownership. Other writers share this phase.
+
 [Сверка 27.12 после #1430: основания и следующий шаг по каждому пункту](docs/roadmap-20261227.md)
 
 ## Очередь оставшихся задач (аудит 25.12.2026)
@@ -123,7 +125,6 @@
 
 ## Остатки ревью #521 (аренда: кто держит)
 - **Текст цели для релиз-моста:** `purpose` сейчас передаётся только через `resource_acquire` (`info`); TS-клиент релиза его не отправляет.
-- **Освобождение по queue_id:** `lease_release` освобождает по session_id; привязать к queue_id, проверенному под той же блокировкой.
 
 ## Разбиение файлов: остаток смешанной логики
 - **`owner_reads/handle_read.rs` (`handle`, ~570 строк):** решения доступа, поиска и индексации смешаны с I/O в одной функции. Вынесено без переписывания (только перенос); выделить чистые решения за прежним интерфейсом отдельным PR, зафиксировав поведение тестом.

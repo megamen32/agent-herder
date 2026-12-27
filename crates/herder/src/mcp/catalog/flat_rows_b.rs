@@ -166,7 +166,7 @@ pub(super) const FLAT_ROWS_B: &[Flat] = &[
         name: "resource_lease_release",
         tool: "resource",
         action: Some("lease_release"),
-        description: "Say that you are done with a resource taken by resource_acquire.",
+        description: "Say that you are done with a resource taken by resource_acquire. Pass its queue_id to release only that lease; a missing or different current lease returns absent. Omitting queue_id preserves holder-only release.",
         read_only: false,
     },
     Flat {

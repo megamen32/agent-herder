@@ -244,6 +244,16 @@ async fn run(ownership: &mut production::Ownership) -> Result<(), Box<dyn std::e
     ownership.claim(&mut profiles)?;
     let owner = profiles[0].owner.clone();
     if profiles.len() == 1 && watch.is_none() {
+        if ownership.embedded_opencode() {
+            let live = local_owner::owner_multi::build_http(profiles).await?;
+            let current = live.clone();
+            let server = herder_http::primary::Primary::live(move || current.primary());
+            let handler = live.clone();
+            return serve_http(
+                listener, address, origin, web, cfg, insecure, owner, Some(live),
+                move || handler.primary(), server, Arc::new(Vec::new), ownership, oauth,
+            ).await;
+        }
         let profile = profiles.pop().ok_or("--trusted-owner-profile required")?;
         let (server, _callback_bindings) = local_owner::server(profile).await?;
         let server = Arc::new(server);
@@ -414,10 +424,14 @@ async fn serve_http<S: ServerHandler + 'static>(
     #[cfg(unix)]
     let wake_owners = herder_http::mailbox::Owners::new((&node, &fleet.profile, &harness, server.clone()), readers.clone());
     let sources = preflight::live_sources(
-        readers.clone(),
+        live.clone().map(preflight::live_readers).unwrap_or_else(|| readers.clone()),
         panel::Source::new(&fleet.profile, &node, &harness, server.now()),
     );
-    let production = ownership.bind(&fleet.peers[0], &readers()).await?;
+    let primary = fleet.peers[0].clone();
+    let initial = ownership.bind(&primary, &readers(), live.as_ref(), false).await?;
+    let (report, production) = tokio::sync::watch::channel(initial);
+    let refresh_live = live.clone();
+    let refresh_readers = readers.clone();
     let guard_sessions = guards_sessions(auth_mode, readers().len());
     let panel = panel::Panel {
         sources,
@@ -552,11 +566,18 @@ async fn serve_http<S: ServerHandler + 'static>(
         .layer(Extension(Closing(closing)))
         .layer(middleware::from_fn(auth_trace::request_id));
     let shutdown = production::shutdown(ownership.enabled())?;
-    let shutdown = async move {
-        shutdown.await;
-        let _ = close.send(true);
-    };
     ownership.activate()?;
+    let mut drain = std::mem::take(&mut ownership.drain);
+    let shutdown = async {
+        tokio::pin!(shutdown);
+        tokio::select! {
+            biased;
+            _ = &mut shutdown => {},
+            _ = ownership.refresh(refresh_live, &primary, refresh_readers, report) => shutdown.await,
+        }
+        let _ = close.send(true);
+        ownership.active_panels()
+    };
     #[cfg(unix)]
     if let Some(store) = mailbox {
         herder::application::limit_resets::spawn(store.clone());
@@ -564,7 +585,9 @@ async fn serve_http<S: ServerHandler + 'static>(
         herder_http::mailbox::spawn_waker(store, wake_owners);
     }
     herder::qlog!("herder-http: listening on {address}");
-    ownership.drain.serve(listener, app, shutdown, production::dismiss_runners).await?;
+    let result = drain.serve(listener, app, shutdown, production::dismiss_runners).await;
+    ownership.drain = drain;
+    result?;
     Ok(())
 }
 

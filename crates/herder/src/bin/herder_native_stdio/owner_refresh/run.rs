@@ -180,6 +180,8 @@ pub struct Options {
 
 /// The watch loop, as a background task of the running process.
 pub fn start(live: LiveOwners, options: Options) {
+    live.set_desired_profiles(reload::effective(&options.base, &options.listed).into_iter()
+        .map(|(id, want, _)| (id, want.fingerprint)).collect());
     tokio::spawn(watch(live, options));
 }
 
@@ -248,6 +250,7 @@ async fn watch(live: LiveOwners, options: Options) {
             }
             loaded = match reload(&options, &loaded) {
                 Some(next) => {
+                    live.set_desired_profiles(next.effective.iter().map(|(id, want, _)| (id.clone(), want.fingerprint.clone())).collect());
                     live.set_caller_instances(next.effective.iter().map(|(id, _, _)| id.clone()).collect());
                     next
                 }
@@ -256,7 +259,8 @@ async fn watch(live: LiveOwners, options: Options) {
             };
         }
         let waiting_work = !memory.failures.is_empty() || !memory.busy.is_empty() || !memory.outcomes.is_empty();
-        if !dirty && !waiting_work {
+        let awaiting_native = memory.shown.values().any(|(state, _, _)| *state == State::Failed);
+        if !dirty && !waiting_work && !awaiting_native {
             continue;
         }
         let seats = live.seats();
@@ -287,7 +291,7 @@ async fn watch(live: LiveOwners, options: Options) {
                 let _ = done.send((instance, outcome));
             });
         }
-        let table = status_table(&rows, &seats, &loaded.effective, &memory, now);
+        let table = status_table(&rows, &seats, &loaded.effective, &memory, now, &live.active_retries());
         for (instance, state, reason, _) in &table.changed {
             herder::qlog!(
                 "owner refresh instance={instance} state={} reason={}",
@@ -320,6 +324,7 @@ fn status_table(
     effective: &[Entry],
     memory: &Memory,
     now: u64,
+    retries: &HashMap<String, String>,
 ) -> Table {
     let mut table = Table { rows: Vec::new(), shown: HashMap::new(), changed: Vec::new() };
     for (instance, action) in rows {
@@ -337,7 +342,8 @@ fn status_table(
         // Keep the failure/status and show the next step in its existing reason.
         if state == State::Failed && matches!(action, Action::Keep)
             && seat.is_some_and(|seat| !seat.available && seat.runner == plan::Runner::None)
-            && effective.iter().any(|(name, want, _)| name == instance && want.needs_claim)
+            && effective.iter().any(|(name, want, _)| name == instance && want.needs_claim
+                && retries.get(instance) != Some(&want.fingerprint))
             && let Some(reason) = reason.as_mut()
         {
             reason.push_str("; restart required to retry native startup");
