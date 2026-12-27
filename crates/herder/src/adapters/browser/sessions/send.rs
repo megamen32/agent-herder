@@ -229,9 +229,11 @@ impl Sessions {
         let ordinary = config.provider == Provider::ChatGpt && config.bezbrowser.is_some()
             && task.is_none() && !crate::adapters::chatgpt::dots::is_session(remote) && recovery.is_none()
             && Instant::now() < deadline;
+        let mut replacement = None;
         if retry_other_tab(submitted.0.as_ref().err().copied(), ordinary, submitted.1.is_some()) {
             crate::adapters::chatgpt::diag_emit("chatgpt editor unavailable before input; trying another tab once");
             if let Ok(another) = Box::pin(super::super::page::SENDING.scope(true, self.alternate_writer(config, remote, &broken))).await {
+                replacement = Some(another.target().to_owned());
                 submitted = Box::pin(submit_on_page(another, config.provider, remote, &place, text, files, recovery, model)).await;
             }
         }
@@ -239,6 +241,15 @@ impl Sessions {
         let (confirmed, message) = submitted?;
         if confirmed != place || !super::super::valid_label(&message) {
             return Err(Unknown);
+        }
+        // The successful alternate belongs to this exact chat. Update only its unique, still-current binding;
+        // a contended or changed record must not turn a confirmed delivery into a refusal or another send.
+        if let Some(new) = replacement && let Ok(drafts) = self.drafts.list() {
+            let mut matching = drafts.iter().filter(|draft| draft.state == DraftState::Admitted && draft.remote_id.as_deref() == Some(remote));
+            if let Some(draft) = matching.next() && matching.next().is_none() && draft.target_id.as_deref() == Some(broken.as_str())
+                && self.drafts.retarget(&draft.id, &broken, &new).is_err() {
+                crate::adapters::chatgpt::diag_emit("chatgpt alternate tab binding update refused after confirmed send");
+            }
         }
         if let Some(mut warning) = warning {
             if let Some(previous) = self.foreign_warning.take() { warning["previous_warning"] = previous; }
