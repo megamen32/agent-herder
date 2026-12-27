@@ -21,8 +21,9 @@ pub(super) fn dispatch(kind: &str, args: &Value) -> Dispatch {
         "log" | "phase" | "report" => Dispatch::Event,
         "step" => Dispatch::Step,
         "artifact" => Dispatch::Artifact,
-        "mcp" | "deliver" | "callback" | "git" | "herder" | "autopilot.tick" | "autopilot.run" => Dispatch::External,
-        "http" | "browser" | "state.get" | "state.list" | "state.set" | "state.delete" => {
+        "mcp" | "deliver" | "callback" | "git" | "herder" | "autopilot.tick" => Dispatch::External,
+        // `autopilot.run` only reads the chat record, so a look cut by a restart is asked again. A tick sends: never twice.
+        "http" | "browser" | "autopilot.run" | "state.get" | "state.list" | "state.set" | "state.delete" => {
             Dispatch::Immediate
         }
         "sleep" => Dispatch::Timer,
@@ -91,7 +92,7 @@ mod tests {
             ("git", json!({}), Dispatch::External),
             ("herder", json!({}), Dispatch::External),
             ("autopilot.tick", json!({}), Dispatch::External),
-            ("autopilot.run", json!({}), Dispatch::External),
+            ("autopilot.run", json!({}), Dispatch::Immediate),
             ("http", json!({}), Dispatch::Immediate),
             ("browser", json!({}), Dispatch::Immediate),
             ("state.get", json!({}), Dispatch::Immediate),
@@ -129,6 +130,7 @@ mod tests {
             ("state.delete", true),
             ("state.get", false),
             ("state.list", false),
+            ("autopilot.run", false),
         ] {
             assert_eq!(guarded(kind), expected);
         }

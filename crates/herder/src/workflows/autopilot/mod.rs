@@ -8,6 +8,8 @@ mod ask_session_tests;
 #[cfg(test)]
 mod chat_delivery_e2e_tests;
 #[cfg(test)]
+mod restart_e2e_tests;
+#[cfg(test)]
 mod new_chat_e2e_tests;
 #[cfg(test)]
 mod outage_e2e_tests;
