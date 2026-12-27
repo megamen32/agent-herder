@@ -93,6 +93,9 @@ impl Provider {
         let mut controls = serde_json::json!({"cancelTurn":true,"permissionReply":false,"steer":false});
         if self == Self::ChatGpt {
             controls["sessionAttachmentDeliveryV1"] = serde_json::json!(true);
+        } else if self == Self::Zai && self.supports_attachments() {
+            controls["imageInput"] = serde_json::json!(true);
+            controls["fileInput"] = serde_json::json!(true);
         }
         controls
     }
