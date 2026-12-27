@@ -296,8 +296,16 @@ jobs:
               cargo test --locked --manifest-path "$m" --lib --bins --test ahap_opencode_lifecycle --no-fail-fast
               # The watchdog and auto-continue scenarios live in an integration target that no other job runs.
               cargo test --locked --manifest-path "$m" --test canonical_waits
-              cargo test --locked --manifest-path "$m" --test process_diagnostics --test workflow_native_exec
-              cargo test --locked --manifest-path "$m" --test launcher_scoped_profile -- connector_contract::
+              cargo test --locked --manifest-path "$m" --test process_diagnostics --test workflow_native_exec --test project_release_bridge
+              cargo build --locked --manifest-path crates/herder-compat/Cargo.toml --bin herder-compat
+              HERDER_COMPAT_BINARY="$CARGO_TARGET_DIR/debug/herder-compat" \
+                cargo test --locked --manifest-path "$m" --test launcher_scoped_profile -- --ignored --exact \
+                  connector_contract::quota_transport_error_and_timeout_allow_create_and_deliver \
+                  connector_contract::claude_stdio_connector_contract \
+                  connector_contract::transcript_digest_over_stdio \
+                  connector_contract::export_resolves_peer_before_writing \
+                  connector_contract::watchlist_stdio_owner_lifecycle_and_offline_peer \
+                  connector_contract::watch_automatically_tracks_children_of_the_trusted_caller
               # Calls between machines over a real pair of sockets.
               cargo test --locked --manifest-path "$m" --test meshd_fleet
               # Runs unprivileged (GitHub runner user): root skips default native exec.
