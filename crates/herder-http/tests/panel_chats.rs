@@ -69,9 +69,11 @@ async fn crashed_delayed_http_claim_recovers_on_restart() {
     panel(true, true, true).await;
 }
 
-async fn panel(production: bool, delayed: bool, crash: bool) {
-    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
-    let ready = Arc::new(AtomicBool::new(!delayed));
+#[cfg(target_os = "linux")]
+#[path = "fixtures/codex_cold.rs"]
+mod codex_cold;
+
+fn authority() -> tempfile::TempDir {
     let root = tempfile::Builder::new()
         .prefix("herder-http-")
         .tempdir_in(std::env::var_os("HOME").unwrap())
@@ -114,6 +116,15 @@ async fn panel(production: bool, delayed: bool, crash: bool) {
         .unwrap();
     writer.migrate_search_v4(&pin).unwrap();
     drop(pin);
+    root
+}
+
+async fn panel(production: bool, delayed: bool, crash: bool) {
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+    let ready = Arc::new(AtomicBool::new(!delayed));
+    let root = authority();
+    let db = root.path().join("state.db");
+    let gate = root.path().join("gate");
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     fs::copy(fixtures.join("adapter.py"), root.path().join("adapter.py")).unwrap();
     let profile = root.path().join("owner.json");
