@@ -7,6 +7,8 @@ struct NoTab {
     created: AtomicUsize,
     navigated: std::sync::Mutex<std::collections::HashSet<u64>>,
     clicks: AtomicUsize,
+    last_click: AtomicUsize,
+    broken_tab: AtomicUsize,
     anchor_key: String,
     /// How many readiness probes of a new tab say "still loading" (the home page has no composer yet).
     loading_probes: AtomicUsize,
@@ -35,7 +37,8 @@ struct NoTab {
 impl BrowserMcp for NoTab {
     fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
         let tab = args["tabId"].as_u64().unwrap_or(0);
-        let on_chat = self.navigated.lock().unwrap().contains(&tab) || tab == 777;
+        let broken = self.broken_tab.load(Ordering::SeqCst) as u64;
+        let on_chat = self.navigated.lock().unwrap().contains(&tab) || tab == 777 || (broken != 0 && tab == broken);
         let closed = self.anchor_closed.load(Ordering::SeqCst) as u64;
         if closed != 0 && tab == closed {
             return Err(ParentSinkError { code: "browser_chat_tool_error", message: "TAB_NOT_FOUND".into(), retry_at: None, retry_after_ms: None });
@@ -46,7 +49,8 @@ impl BrowserMcp for NoTab {
             // The one tab the profile has: a blank home page (the anchor).
             "browser_tabs" if args["action"] == "list" => json!({"browserId":args["browserId"],"routeLabelsVersion":1,"leases":[],
                 "tabs":std::iter::once(json!({"tabId":1,"windowId":7,"routeKey":self.anchor_key,"url":"https://chatgpt.com/"})).filter(|_| closed != 1)
-                    .chain(self.chat_tab_says.lock().unwrap().as_ref().map(|_| json!({"tabId":777,"windowId":7,"url":format!("https://chatgpt.com/c/{REMOTE}")}))).collect::<Vec<_>>()}),
+                    .chain(self.chat_tab_says.lock().unwrap().as_ref().map(|_| json!({"tabId":777,"windowId":7,"url":format!("https://chatgpt.com/c/{REMOTE}")})))
+                    .chain((broken != 0).then(|| json!({"tabId":broken,"windowId":7,"url":format!("https://chatgpt.com/c/{REMOTE}")}))).collect::<Vec<_>>()}),
             "browser_tabs" if args["action"] == "create" => {
                 let tab = self.created.fetch_add(1, Ordering::SeqCst) as u64 + 100;
                 json!({"tab":{"tabId":tab},"lease":{"leaseId":format!("lease-{tab}")}})
@@ -82,7 +86,7 @@ impl BrowserMcp for NoTab {
                 if expr.contains("herder.open-again press") {
                     return Ok(json!({"result":{"value":self.not_opened.swap(false, Ordering::SeqCst)}}));
                 }
-                if expr.contains("herder.chatgpt.baseline") && self.not_opened.load(Ordering::SeqCst) {
+                if expr.contains("herder.chatgpt.baseline") && (self.not_opened.load(Ordering::SeqCst) || (broken != 0 && tab == broken)) {
                     return Ok(json!({"result":{"value":{"origin":"https://chatgpt.com","scope":"a".repeat(64),"error":"preflight","blocker":"editor_unavailable"}}}));
                 }
                 if expr.contains("herder.page-limited") {
@@ -117,7 +121,7 @@ impl BrowserMcp for NoTab {
                         json!({"id":REMOTE,"messages":[{"id":if exact {"recovery-input"} else {"other-input"},"role":"user","text":"synthetic","create_time":null,"model":null}]})
                     }
                     else if expr.contains("herder.chatgpt.baseline") { json!([]) }
-                    else if expr.contains("herder.chatgpt.click") { self.clicks.fetch_add(1, Ordering::SeqCst); json!(true) }
+                    else if expr.contains("herder.chatgpt.click") { self.clicks.fetch_add(1, Ordering::SeqCst); self.last_click.store(tab as usize, Ordering::SeqCst); json!(true) }
                     else if expr.contains("herder.chatgpt.receipt") { json!({"id":REMOTE,"messageId":"receipt"}) }
                     else if expr == "location.href" { json!(format!("https://chatgpt.com{path}")) }
                     else { json!(true) };
@@ -133,7 +137,7 @@ fn no_tab_config(home: &std::path::Path, name: &str) -> (Config, Arc<NoTab>) {
     let mut config = config(home, Arc::new(Browser::default()));
     config.browser_id = Some(name.into());
     let route = DraftStore::target_binding("chatgpt", &config.scope, "fixture", "node", "instance", "anchor");
-    let browser = Arc::new(NoTab { created: AtomicUsize::new(0), navigated: Default::default(), clicks: AtomicUsize::new(0), anchor_key: format!("chatgpt:{route}"), loading_probes: AtomicUsize::new(0), probes: AtomicUsize::new(0), chat_tab_says: Default::default(), needs_reload: Default::default(), limited: Default::default(), not_opened: Default::default(), reload_fails: Default::default(), keep_broken: Default::default(), unreadable: Default::default(), reloads: AtomicUsize::new(0), anchor_closed: AtomicUsize::new(0), asked_777: Default::default(), released_777:Default::default() });
+    let browser = Arc::new(NoTab { created: AtomicUsize::new(0), navigated: Default::default(), clicks: AtomicUsize::new(0), last_click: Default::default(), broken_tab: Default::default(), anchor_key: format!("chatgpt:{route}"), loading_probes: AtomicUsize::new(0), probes: AtomicUsize::new(0), chat_tab_says: Default::default(), needs_reload: Default::default(), limited: Default::default(), not_opened: Default::default(), reload_fails: Default::default(), keep_broken: Default::default(), unreadable: Default::default(), reloads: AtomicUsize::new(0), anchor_closed: AtomicUsize::new(0), asked_777: Default::default(), released_777:Default::default() });
     config.bezbrowser = Some(browser.clone());
     (config, browser)
 }
@@ -558,4 +562,25 @@ async fn recovery_reads_failed_boundary_and_exact_parent_only_in_the_mounted_cha
         assert_eq!(browser.clicks.load(Ordering::SeqCst), 0, "boundary read never clicks");
         sessions.close().await;
     }
+}
+
+
+/// The saved same-chat tab never draws an editor, but a second tab already shows the chat.
+#[tokio::test(start_paused = true)]
+async fn definite_editor_refusal_uses_another_tab_before_any_input() {
+    let home = tempfile::tempdir().unwrap();
+    let (config, browser) = no_tab_config(home.path(), "other-tab-pre-input");
+    browser.broken_tab.store(888, Ordering::SeqCst);
+    *browser.chat_tab_says.lock().unwrap() = Some("fixture first".into());
+    let mut sessions = Sessions::open(&config).await.unwrap();
+    let draft = sessions.drafts.create("fixture").unwrap();
+    sessions.drafts.begin(&draft.id).unwrap();
+    sessions.drafts.bind(&draft.id, REMOTE, "input", "bezbrowser-tab-888").unwrap();
+    let id = config.provider.public_draft(&draft);
+    let result = sessions.send(&config, &id, "followup", "synthetic message", &[], None, None).await;
+    assert_eq!(result, Ok("receipt".into()), "healthy same-chat tab should take the only send");
+    assert_eq!(browser.clicks.load(Ordering::SeqCst), 1);
+    assert_eq!(browser.last_click.load(Ordering::SeqCst), 777);
+    assert_eq!(browser.created.load(Ordering::SeqCst), 0);
+    sessions.close().await;
 }
