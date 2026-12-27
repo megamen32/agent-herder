@@ -199,7 +199,14 @@ impl ChatGptReader {
     async fn dot_tasks(&mut self, tbo: &str, topic: Option<&str>, keep: bool) -> Result<Value, ChatGptReadError> {
         // The page's own requests count against the account too: none while it is cooling down, and a 429 starts that.
         let file = gate(self).await?;
-        self.dots_op("dotTasks", json!({"tbo": tbo, "topic": topic, "keep": keep}), file).await
+        let started = Instant::now();
+        let mut answer = self.dots_op("dotTasks", json!({"tbo": tbo, "topic": topic, "keep": keep}), file).await?;
+        if let Some(timings) = answer.as_object_mut().and_then(|object| object.remove("timingMs")) {
+            if topic.is_some() && !keep {
+                if let Some(line) = super::diag::dot_task_steps(&timings, started.elapsed().as_millis()) { super::diag::emit(&line); }
+            }
+        }
+        Ok(answer)
     }
 
     /// The tasks of the Dot this tab shows; `None` when the page did not tell (no panel, no answer).

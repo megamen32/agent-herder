@@ -127,7 +127,12 @@ async function chatGptDots(request, {get, fail, sameAccount, visible}) {
     // there: open them, look at the answers it gets, and close them again. No request of ours.
     const summary = () => labelled('Summary', 'Сводка').find(button => button.hasAttribute('aria-expanded'));
     const shown = () => summary()?.getAttribute('aria-expanded') === 'true';
-    if (!await until(summary, 10000)) return {tasks: null, reason: 'no_summary'};
+    const timingMs = {};
+    let marked = performance.now();
+    const mark = name => { const now = performance.now(); timingMs[name] = Math.min(14000, Math.max(0, Math.round(now - marked))); marked = now; };
+    const hasSummary = await until(summary, 10000);
+    mark('summary');
+    if (!hasSummary) return {tasks: null, reason: 'no_summary', timingMs};
     const moreTasks = row => {
       let panel = row?.parentElement;
       const found = () => Array.from(panel.querySelectorAll('button:not([aria-label])')).find(button => ['Показать ещё', 'Show more'].includes(button.innerText.trim()));
@@ -171,15 +176,21 @@ async function chatGptDots(request, {get, fail, sameAccount, visible}) {
     let task = null;
     try {
       if (wasShown) { summary().click(); await until(() => !shown(), 2000); }
+      mark('panelCloseBefore');
       summary().click();
       const shownRows = () => Array.from(document.querySelectorAll('[data-activity-topic-id]'));
       // An individual task can open from cached rows. A list read still needs
       // the site's answer: the rendered rows never prove a complete inventory.
       await until(() => (listed || refused || (request.topic && shown() && shownRows().length)) && !pending, 6000);
+      mark('list');
       if (request.topic) {
         // The panel shows the first tasks of a section; the others come by its "show more" and by scrolling to the end.
         const wantedRow = () => shownRows().find(row => row.getAttribute('data-activity-topic-id') === request.topic);
-        let row = await until(wantedRow, 2000);
+        // If cached rows and Show more already exist, waiting for a hidden
+        // row cannot reveal it. Keep the original wait for a fresh list.
+        let row = wantedRow();
+        const more = row ? null : moreTasks(shownRows()[0]);
+        if (!row && (listed || pending || !more || more.disabled || !visible(more))) row = await until(wantedRow, 2000);
         while (!row && shownRows().length) {
           const count = shownRows().length;
           moreTasks(shownRows()[0])?.click();
@@ -187,15 +198,21 @@ async function chatGptDots(request, {get, fail, sameAccount, visible}) {
           if (!await until(() => shownRows().length > count, 3000)) break;
           row = wantedRow();
         }
+        mark('row');
         // Another task may stand open, even one of the same title: only a dialog that opens after it is closed is this one.
         const cleared = await closeTask();
+        mark('oldTaskClose');
         if (cleared) row?.click();
         const title = row?.getAttribute('aria-label');
         const mine = () => cleared && row && opened()?.getAttribute('aria-label') === title;
-        if (await until(mine, 4000)) {
+        const openedMine = await until(mine, 4000);
+        mark('taskOpen');
+        if (openedMine) {
           // The page may still have the transcript from the last time and not load it again: then it is what it shows.
           await until(() => transcripts.has(request.topic) || opened()?.querySelector('article.message-row'), 5000);
+          mark('rows');
           await until(() => !pending, 2000);
+          mark('drain');
           request.task = true;
           task = transcripts.get(request.topic) ?? {rows: rows()};
         }
@@ -204,13 +221,15 @@ async function chatGptDots(request, {get, fail, sameAccount, visible}) {
       watching = false;
       if (window.fetch === observed) window.fetch = native;
       if (shown()) { summary().click(); await until(() => !shown(), 2000); }
+      mark('panelClose');
       if ((request.topic || !wasOpen) && !(request.keep && task)) await closeTask();
+      mark('taskClose');
     }
     // What the site refused the page is told like a refusal of our own request: the profile cools down after a 429.
     if (refused && !task && (request.topic || !listed || refused.status === 429)) {
       try { fail('provider'); } catch (error) { throw Object.assign(error, refused); }
     }
-    return {tasks: listed ? Array.from(tasks.values()) : null, tasksComplete: tasksComplete && listReads === 1 && !pending && !refused, task};
+    return {tasks: listed ? Array.from(tasks.values()) : null, tasksComplete: tasksComplete && listReads === 1 && !pending && !refused, task, timingMs};
   }
   // Scope is the room composer, never a placed task. A cleared input is not a completed upload.
   const slots = () => Array.from(document.querySelectorAll('[data-composer-attachments]')).filter(wanted);
