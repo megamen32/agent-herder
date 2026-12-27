@@ -384,10 +384,10 @@ async fn lease_release_json_checks_the_current_lease_and_preserves_legacy_caller
 
     for (holder, queue_id) in [("alice", "old"), ("other", "new")] {
         let result = release(&app, &identity, json!({"resource_ref":resource,"holder":holder,"queue_id":queue_id})).await;
-        assert_eq!(result["status"], "absent", "{holder}/{queue_id}: {result}");
         let status = run(Operation::Status, now);
-        assert_eq!(status["holder"]["queue_id"], "new");
+        assert_eq!(status["holder"]["queue_id"], "new", "{holder}/{queue_id} must not release the current lease");
         assert_eq!(status["queue"][0]["queue_id"], "q-waiter");
+        assert_eq!(result["status"], "absent", "{holder}/{queue_id}: {result}");
     }
     let matched = release(&app, &identity, json!({"resource_ref":resource,"holder":"alice","queue_id":"new"})).await;
     assert_eq!(matched["status"], "released");

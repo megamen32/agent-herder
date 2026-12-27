@@ -103,6 +103,7 @@ impl ApplicationPort for ProcessResourceApplication {
                 Resource::LeaseRelease {
                     resource_ref,
                     holder,
+                    queue_id: _,
                 } => Some((resource_ref, Operation::Release(holder.clone()))),
                 Resource::Heartbeat {
                     resource_ref,
