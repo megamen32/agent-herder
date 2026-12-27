@@ -91,12 +91,15 @@ pub(super) fn plans(ready: &[Record]) -> Vec<Plan> {
 fn bundle_key(keys: &[String]) -> String {
     let mut sorted = keys.to_vec();
     sorted.sort();
-    let hash = Sha256::digest(serde_json::to_vec(&sorted).expect("string keys"));
-    format!("callback-bundle:{:x}", hash)
+    format!("callback-bundle:{}", sha256_hex(&serde_json::to_vec(&sorted).expect("string keys")))
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn checksum(members: &[String], transport: &OutboxItem) -> String {
-    format!("{:x}", Sha256::digest(serde_json::to_vec(&(members, transport)).expect("serializable bundle")))
+    sha256_hex(&serde_json::to_vec(&(members, transport)).expect("serializable bundle"))
 }
 
 fn manifest(leases: &[Lease]) -> Manifest {
