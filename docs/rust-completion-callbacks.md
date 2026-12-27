@@ -6,7 +6,7 @@ A callback is a short Herder message containing the child ID, title, terminal st
 
 ## Web parents and MCP clients
 
-The TypeScript ChatGPT wake tools bind a verified registry session to a workflow. The caller can await a job and redeem its terminal result. ChatGPT's MCP initialization metadata does not supply a routable conversation ID. Browser delivery requires a configured adapter and an owned conversation. See `src/mcp/chatgpt-wake-tools.ts` and `src/browser-wake.ts`.
+The former TypeScript ChatGPT wake tools bound a verified registry session to a workflow. The caller could await a job and redeem its terminal result. [PR #662](https://github.com/megamen32/agent-herder/pull/662) removed `src/mcp/chatgpt-wake-tools.ts` and `src/browser-wake.ts`. ChatGPT's MCP initialization metadata does not supply a routable conversation ID. Browser delivery requires a configured adapter and an owned conversation. See [Native browser routes](browser-chat-adapters.md#native-browser-routes).
 
 Anthropic documents a cloud follow-up command. Pipe the message into `claude -p --cloud <session-id> --output-format json` and check both `ok` and the returned `session_id`. This requires a Claude Code cloud session ID, an existing Anthropic account login for the CLI and the organization's `allow_remote_sessions` permission. A message ID such as `cmsg_...` does not identify a documented cloud target. The command’s documented response does not include a client-supplied deduplication key. An adapter would need receipt reconciliation before replaying an interrupted send. [Claude Code cloud follow-ups](https://code.claude.com/docs/en/claude-code-on-the-web#send-follow-ups-from-the-cli)
 
