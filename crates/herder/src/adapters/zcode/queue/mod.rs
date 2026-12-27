@@ -21,6 +21,8 @@ mod decision;
 mod create;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod delivery;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod draft_values;
 mod frames;
 mod session;
 mod subscription;
