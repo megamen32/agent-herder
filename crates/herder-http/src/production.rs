@@ -20,6 +20,9 @@ fn rust_owner(enabled: bool, kind: &str, url: bool, native_codex: bool) -> bool 
         }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+mod shutdown;
+
 struct Binding {
     _http_writer: Option<fs::File>,
     startup: Option<OpenedOwner>,
@@ -36,6 +39,8 @@ fn orphaned_panel(phase: Phase, owner: Backend, pending: bool) -> bool {
 
 #[derive(Default)]
 pub struct Ownership {
+    #[cfg(all(test, target_os = "linux"))]
+    before_exit: Option<std::sync::mpsc::SyncSender<()>>,
     pub drain: crate::drain::Drain,
     launcher: Option<PanelLauncher>,
     bindings: Vec<Binding>,
@@ -350,6 +355,13 @@ impl Ownership {
             fs::remove_file(path)?;
         }
         for b in self.bindings {
+            #[cfg(all(test, target_os = "linux"))]
+            if b.instance == "second" && let Some(reached) = &self.before_exit {
+                reached.send(()).unwrap();
+                loop {
+                    std::thread::park();
+                }
+            }
             b.store.lifecycle(&b.journal, || Ok(Step::PanelExited))?;
             if b.journal.phase == Phase::PanelActive {
                 self.drain.panel_exited();

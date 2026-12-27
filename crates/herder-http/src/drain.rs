@@ -190,6 +190,16 @@ pub struct Drain {
 }
 
 impl Drain {
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn test_expiry(&self) -> impl FnOnce() + Send + 'static + use<> {
+        let panels = self.panels.clone();
+        move || {
+            let Watch::Exit(code) = watch(Duration::from_secs(25), "owner cleanup", true,
+                Err(mpsc::RecvTimeoutError::Timeout)) else { std::process::exit(98) };
+            panels.expire(code);
+        }
+    }
+
     pub fn track_panels<'a>(&mut self, names: impl IntoIterator<Item = &'a str>) {
         self.panels = Arc::new(Panels {
             names: names.into_iter().map(str::to_owned).collect(),
