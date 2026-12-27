@@ -8,6 +8,7 @@ pub mod history;
 pub mod mailbox;
 #[cfg(unix)]
 pub mod mailbox_first;
+pub mod mailbox_limit;
 #[cfg(unix)]
 pub mod mailbox_said;
 pub mod primary;

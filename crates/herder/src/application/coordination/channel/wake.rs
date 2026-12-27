@@ -119,7 +119,7 @@ pub fn due_wakes(channel: &Channel, now_ms: i64) -> Vec<Wake> {
 }
 
 /// The answer to a question of `me` cannot wait, whatever its tag: `me` does.
-fn can_wait(channel: &Channel, me: &str, post: &Post) -> bool {
+pub fn can_wait(channel: &Channel, me: &str, post: &Post) -> bool {
     let answers = |seq| {
         let mut asked = channel.posts.iter().filter(|known| known.seq == seq && known.from == me);
         asked.any(|known| known.tag == Some(Tag::Question))

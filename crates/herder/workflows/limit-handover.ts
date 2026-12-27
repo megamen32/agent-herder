@@ -61,6 +61,16 @@ function deliveryFailure(error: unknown) {
 // The letter wakes the coordinator too, so it only stands in for an unconfirmed channel send.
 export const needsLetter = (phase: Item["phase"]) => phase === "unknown";
 
+// While it works, the deputy holds the role `deputy` of the project's topic, so
+// herder passes it the questions that the coordinator cannot answer now.
+const seatKey = (c: Config, reset: number) => `deputy:${c.channel}:${reset}`;
+
+async function seat(c: Config, reset: number, session: string) {
+  const joined = await read("mailbox_join", { topic: c.project, me: "limit-deputy", session, role: "deputy",
+    about: `Answers for ${c.channel} until its limit resets` });
+  if (joined) await save(seatKey(c, reset), session as any, 0);
+}
+
 async function handBack(c: Config, key: string, item: Item, revision: number) {
   const message = item.message ?? `Deputy ${item.child ?? "(session unavailable)"}: ${item.report || "no answer received"}`;
   const claim = await save(key, { ...item, message, phase: "returning" }, revision);
@@ -76,6 +86,7 @@ async function handBack(c: Config, key: string, item: Item, revision: number) {
       text: message, nonce: key, tag: "report" });
   }
   await save(key, { ...item, phase, message }, claim.revision);
+  if (phase !== "retry") await read("mailbox_join", { topic: c.project, me: "limit-deputy", role: "deputy", release: true });
   return phase;
 }
 
@@ -89,12 +100,15 @@ export default async function main() {
   }
   const reading: Reading = (await read("session_status", { session_ref: c.channel, include_limit: true }))?.limit ?? null;
   const prefix = `handover:${c.channel}:`;
-  const rows: Row[] = (await state.list()).filter(row => row.key.startsWith(prefix));
+  const all = await state.list();
+  const rows: Row[] = all.filter(row => row.key.startsWith(prefix));
   const row = rows.find(r => !["done", "unknown", "returning"].includes(r.value.phase))
     ?? rows.find(r => r.key === prefix + reading?.resets_at_ms);
   const item = row?.value ?? null;
   const move = nextMove(item, reading, await now());
-  if (move === "wait") return "waiting";
+  const unseated = item && (item.phase === "asking" || item.phase === "answered")
+    && !all.some(r => r.key === seatKey(c, item.reset));
+  if (move === "wait" && !unseated) return "waiting";
   const reset = item?.reset ?? reading!.resets_at_ms;
   const key = prefix + reset;
   if (move === "close" && item && row) return save(key, { ...item, phase: "done" }, row.revision);
@@ -102,6 +116,8 @@ export default async function main() {
   if (move !== "start" && !child && row?.last_writer_run) {
     child = (await read("workflow_status", { run_id: row.last_writer_run }))?.run?.child_session_ref;
   }
+  if (unseated && child && move !== "return") await seat(c, reset, child);
+  if (move === "wait") return "waiting";
   if (move === "return" && item && row) return handBack(c, key, { ...item, child }, row.revision);
   if (move === "continue" && !child) { await log({ warning: "Cannot continue without the original deputy" }); return "waiting"; }
   const prompt = item?.prompt ?? brief(c, reset, await read("goal_list", { topic: c.project }),

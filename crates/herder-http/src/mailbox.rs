@@ -137,6 +137,9 @@ pub type Holds = Arc<dyn Fn(String, i64) -> BoxFuture<'static, bool> + Send + Sy
 /// Whether the questions of a wake got an answer without waking anyone.
 pub type Tries = Arc<dyn Fn(TopicWake) -> BoxFuture<'static, bool> + Send + Sync>;
 
+/// What follows a letter that has gone to its addressee.
+pub type Follows = Arc<dyn Fn(TopicWake) -> BoxFuture<'static, ()> + Send + Sync>;
+
 enum Ended {
     Tried(Result<(), String>),
     /// Nothing was sent: the chat has gone cold, and the letters can wait or
@@ -155,6 +158,7 @@ pub struct Waker {
     holds: Option<Holds>,
     /// Without it every question goes to its addressee.
     tries: Option<Tries>,
+    follows: Option<Follows>,
     /// (topic, member) of letters that stay, and when to ask about them again.
     held: BTreeMap<(String, String), i64>,
     tasks: JoinSet<Ended>,
@@ -171,6 +175,11 @@ impl Waker {
     /// `tries` is asked only about chats that `holds` finds cold.
     pub fn trying(self, tries: Tries) -> Self {
         Self { tries: Some(tries), ..self }
+    }
+
+    /// `follows` runs beside the waker, which does not wait for it.
+    pub fn following(self, follows: Follows) -> Self {
+        Self { follows: Some(follows), ..self }
     }
 
     /// One pass: starts the deliveries that are due; `settle` records them.
@@ -266,6 +275,9 @@ impl Waker {
             Step::Record(failed) => {
                 self.pending.remove(&id);
                 mailbox_wake::record(store, &due, &given, failed.as_deref(), now_ms)?;
+                if let Some(follows) = &self.follows {
+                    tokio::spawn(follows(due));
+                }
             }
         }
         Ok(true)
@@ -404,8 +416,8 @@ impl Owners {
     }
 
     /// `session_status` of a session; nothing when it gave no answer in time.
-    async fn status(self: Arc<Self>, address: String) -> Option<Value> {
-        tokio::time::timeout(OBSERVE, self.read("session_status", &address, json!({}))).await.ok().flatten()
+    async fn status(self: Arc<Self>, address: String, args: Value) -> Option<Value> {
+        tokio::time::timeout(OBSERVE, self.read("session_status", &address, args)).await.ok().flatten()
     }
 
     /// What a reading tool says about one session.
@@ -426,11 +438,17 @@ pub fn spawn_waker(store: ChannelStore, owners: Owners) {
     let holds: Holds = Arc::new(move |session, since_ms| {
         let owners = observed.clone();
         Box::pin(async move {
-            let Some(status) = owners.status(session).await else { return false };
+            let Some(status) = owners.status(session, json!({})).await else { return false };
             let Ok(now) = Context::now("wake".into()) else { return false };
             let cooling = tokio::task::spawn_blocking(mailbox_cold::load).await.ok().flatten();
             cooling.is_some_and(|cooling| cooling.holds(&status, since_ms, now.now_ms))
         })
+    });
+    let (asked, mail) = (owners.clone(), store.clone());
+    let follows: Follows = Arc::new(move |due| {
+        let owners = asked.clone();
+        let status = move |session: String| owners.clone().status(session, json!({"include_limit": true}));
+        Box::pin(crate::mailbox_limit::relay(mail.clone(), due, status, crate::mailbox_limit::AGAIN))
     });
     let deliver = move |mut args: Value| {
         let owners = owners.clone();
@@ -458,7 +476,7 @@ pub fn spawn_waker(store: ChannelStore, owners: Owners) {
     let mail = store.clone();
     let tries: Tries = Arc::new(move |due| Box::pin(crate::mailbox_first::answered(mail.clone(), due)));
     tokio::spawn(async move {
-        let mut waker = Waker::holding(holds).trying(tries);
+        let mut waker = Waker::holding(holds).trying(tries).following(follows);
         for round in 0u64.. {
             let full = round.is_multiple_of(FULL_SCAN_TICKS);
             let mut outcome = waker.round(&store, full, &deliver).await;

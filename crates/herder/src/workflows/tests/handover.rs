@@ -80,7 +80,7 @@ fn recorded_refusal_starts_one_deputy_then_returns_one_report_after_restart() {
                     "herder" => match args["tool"].as_str().unwrap() {
                         "session_status" => json!({"limit":crate::adapters::claude::limit_observation(&events, time as i64)}),
                         "workflow_status" => json!({"run":{"child_session_ref":"session:worker"}}),
-                        "goal_list" | "mailbox_read" => json!({}),
+                        "goal_list" | "mailbox_read" | "mailbox_join" => json!({}),
                         _ => panic!("{args}"),
                     },
                     "deliver" => { assert_eq!(time,reset); sends.push(args.clone()); Value::Null },
