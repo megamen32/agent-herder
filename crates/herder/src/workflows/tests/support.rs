@@ -121,6 +121,14 @@ pub(super) fn fixture_key(native_or_session: &str) -> String {
 }
 
 pub(super) fn question_host(directory: &Path, fixture: Arc<QuestionFixture>) -> Arc<WorkflowApplication> {
+    question_host_reading(directory, fixture.clone(), fixture)
+}
+
+pub(super) fn question_host_reading(
+    directory: &Path,
+    fixture: Arc<QuestionFixture>,
+    reader: Arc<dyn WorkflowCompletionReader>,
+) -> Arc<WorkflowApplication> {
     Arc::new(
         WorkflowApplication::open(&directory.join("owner.db"))
             .unwrap()
@@ -128,10 +136,10 @@ pub(super) fn question_host(directory: &Path, fixture: Arc<QuestionFixture>) -> 
                 identity: principal(),
                 create: fixture.clone(),
                 create_resolver: None,
-                deliver: fixture.clone(),
+                deliver: fixture,
                 mcp: RelayLink::off(RelayOffReason::NoPin),
                 callback: None,
-                reader: fixture,
+                reader,
                 instance_ref: "test-instance".into(),
                 cwd: directory.to_string_lossy().into_owned(),
                 reads: OnceLock::new(),

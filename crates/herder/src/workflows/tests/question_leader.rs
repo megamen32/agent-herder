@@ -129,7 +129,7 @@ async fn structured_ask_corrects_in_the_same_child_session() {
     );
 }
 
-async fn wait_until(application: &Arc<WorkflowApplication>, check: impl Fn() -> bool) {
+pub(super) async fn wait_until(application: &Arc<WorkflowApplication>, check: impl Fn() -> bool) {
     for _ in 0..1000 {
         application.tick();
         if check() {

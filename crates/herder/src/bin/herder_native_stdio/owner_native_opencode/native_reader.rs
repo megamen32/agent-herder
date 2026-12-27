@@ -269,6 +269,14 @@ impl WorkflowCompletionReader for NativeReader {
         "opencode"
     }
 
+    fn answer_form(&self, native_session_id: &str, form_id: &str, field: &str, text: &str) -> herder::workflows::FormReply {
+        let target = SessionAddress {
+            instance: self.reader.instance().clone(),
+            native_session_id: native_session_id.into(),
+        };
+        thread_block_on(self.reader.answer_question(&target, form_id, field, text))
+    }
+
     fn completion(
         &self,
         native_session_id: &str,

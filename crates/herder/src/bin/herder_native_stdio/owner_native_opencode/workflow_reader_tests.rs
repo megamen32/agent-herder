@@ -17,7 +17,7 @@ async fn observes_a_native_question_without_answering_a_form() {
 
 async fn check_opencode_reader(empty: bool, question_fixture: bool) {
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
     let listener = crate::test_ports::loopback_listener_async();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
@@ -30,7 +30,14 @@ async fn check_opencode_reader(empty: bool, question_fixture: bool) {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut lines = BufReader::new(&mut socket).lines();
             let request = lines.next_line().await.unwrap().unwrap();
-            while lines.next_line().await.unwrap().is_some_and(|s| !s.is_empty()) {}
+            let mut length = 0;
+            while let Some(header) = lines.next_line().await.unwrap().filter(|s| !s.is_empty()) {
+                if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let mut given = vec![0; length];
+            lines.get_mut().read_exact(&mut given).await.unwrap();
             if !request.starts_with("GET ") {
                 sent.fetch_add(1, SeqCst);
             }
@@ -38,6 +45,13 @@ async fn check_opencode_reader(empty: bool, question_fixture: bool) {
             let mut status = "200 OK";
             let body = match request.split_whitespace().nth(1).unwrap() {
                 "/openapi.json" => json!({"openapi":"3.1.0","paths":{"/api/session":{"get":{},"post":{}},"/api/event":{"get":{}}}}),
+                "/api/session/ses_fixture/form/form_fixture/reply" if request.starts_with("POST ") => {
+                    let given: serde_json::Value = serde_json::from_slice(&given).unwrap();
+                    // OpenCode settles a form once and refuses every later answer.
+                    let first = sent.load(SeqCst) == 1 && given == json!({"answer":{"q0":"blue"}});
+                    status = if first { "204 No Content" } else { "409 Conflict" };
+                    json!({})
+                }
                 "/api/session/ses_fixture/form" => {
                     // Synthetic shape from OpenCode v2.6.7 question tool form.
                     let form = json!({"id":"form_fixture","sessionID":if step == 7 {"ses_other"} else {"ses_fixture"},
@@ -100,6 +114,10 @@ async fn check_opencode_reader(empty: bool, question_fixture: bool) {
             assert!(other["native_question"].is_null(), "unmarked or other-session forms are not delegated");
         }
         assert_eq!(writes.load(SeqCst), 0, "observation must not reply or send");
+        use herder::workflows::FormReply::{Answered, Closed};
+        for reply in [Answered, Closed] {
+            assert_eq!(reader.answer_form("ses_fixture", "form_fixture", "q0", "blue"), reply);
+        }
         server.abort();
         return;
     }

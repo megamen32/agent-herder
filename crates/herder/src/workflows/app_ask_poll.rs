@@ -88,6 +88,9 @@ impl WorkflowApplication {
             false
         } else {
             let dispatch = self.record_ask_activity(id, &call.key, dispatch, &observed);
+            if self.follow_form(id, call, &dispatch, &observed) {
+                return;
+            }
             match observed.outcome {
                 Ok(Some(ref answer)) => {
                     self.settle_agent_answer(id, source, journal, call, &dispatch, answer, host)

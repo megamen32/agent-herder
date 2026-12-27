@@ -188,7 +188,7 @@ impl WorkflowApplication {
                             false, Some(dispatch));
                         return;
                     }
-                    self.record_child_question(id, call, dispatch, completion, question);
+                    self.record_child_question(id, call, dispatch, &completion.message_id, question, Value::Null);
                     return;
                 }
                 serde_json::from_str(&completion.text)
@@ -234,18 +234,22 @@ impl WorkflowApplication {
     }
 
     /// Park a child question: record it durably, route it to the leader (or
-    /// straight to the human without one), and keep the ask pending.
+    /// straight to the human without one), and keep the ask pending. `form` is
+    /// the child's own open question, when it waits inside its turn for it.
     pub(super) fn record_child_question(
         &self,
         id: &str,
         call: &PendingCall,
         dispatch: &Value,
-        completion: &WorkflowCompletion,
+        message_id: &str,
         question: ChildQuestion,
+        form: Value,
     ) {
         let mut routed_human = false;
         let saved = self.jobs.update(id, |job| {
-            if !poll_matches(job, &call.key, dispatch) {
+            // Every poll reads the turn that asked again: one question, once.
+            let parked = job.result.as_ref().map(|result| &result["dispatch"][&call.key]["question"]["message_id"]);
+            if !poll_matches(job, &call.key, dispatch) || parked.is_some_and(|parked| *parked == json!(message_id)) {
                 return;
             }
             let to_leader = leader_config(job.metadata.as_ref().unwrap_or(&Value::Null)).is_some();
@@ -261,7 +265,8 @@ impl WorkflowApplication {
                     "options": question.options,
                     "asked_at": unix_ms(),
                     "state": if to_leader { "leader" } else { "human" },
-                    "message_id": completion.message_id,
+                    "message_id": message_id,
+                    "form": form,
                     "attempts": 0,
                     "notified": !to_leader,
                 });

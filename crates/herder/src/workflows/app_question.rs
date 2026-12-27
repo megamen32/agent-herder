@@ -13,6 +13,9 @@ impl WorkflowApplication {
         text: &str,
         host: &Arc<WorkflowHost>,
     ) -> bool {
+        if question["form"].is_object() {
+            return self.answer_form(id, call, dispatch, question, source, text, host).await;
+        }
         let Some(session_ref) = dispatch["session_ref"].as_str() else {
             return false;
         };
