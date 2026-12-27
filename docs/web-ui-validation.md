@@ -12,7 +12,7 @@ Follow the current owner resource policy in `ServersAdministartion/templates/age
 
 - TypeScript and Vite production build.
 - Focused web-ui, web-ui-controls and launch-policy-settings tests.
-- For `agent.bezrabotnyi.com` there is one UI directory: `/var/www/agent-herder-ui/<commit>` with a `current` pointer, read by both nginx (`/` and `/assets/`, see the vhost in `ServersAdministartion/nginx-dev`) and herder-http (`dist/web-static` is a symlink to `current`). `herder-rollout` publishes it (install, move `current`, verify that the served page loads the built bundle, revert on mismatch); see `docs/dev-release.md`. Keep the previous release intact for rollback.
+- For `agent.bezrabotnyi.com` there is one UI directory: `/var/www/agent-herder-ui/<commit>` with a `current` pointer, read by both nginx (`/` and `/assets/`, see the vhost in `ServersAdministartion/nginx-dev`) and herder-http (`dist/web-static` is a symlink to `current`). `herder-rollout` publishes it (check that every file the page loads was built, install, move `current`); see `docs/dev-release.md`. Keep the previous release intact for rollback.
 - A release has directories `0755` and files `0644`; `herder-rollout` sets them. Build artifacts may contain private `0600` file modes; `cp -a` preserves those and nginx then returns 404 through `try_files`. Verify `sudo -u www-data test -r /var/www/agent-herder-ui/<commit>/index.html` and the staged asset files before publication.
 - Real browser desktop and 390px mobile: open existing session messages, navigate rail sections, confirm Fast Agent and MiniMax in the new-chat form without launching work merely for a visual check.
 - Mobile folder suggestions must scroll inside the form while model/Create and composer remain reachable.

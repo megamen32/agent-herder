@@ -192,7 +192,7 @@ checkout, это символическая ссылка на `current` (herder-
 
 UI ставит команда [`herder-rollout`](rollout.md) после рестарта (`crates/herder-rollout/src/ui.rs`): готовые файлы из CI
 (артефакт `web-static`) ложатся релизом `/var/www/agent-herder-ui/<sha>` (0755/0644), его файлы остаются и в
-`retained/assets` для уже открытых страниц, `current` переключается, и страница, которую реально отдаёт `current/index.html`, сверяется с поставленной.
-При несовпадении указатель возвращается на прежний sha. Ошибка этого шага видна строкой `attention:`, но выкат не
+`retained/assets` для уже открытых страниц, `current` переключается. Страница, которой не хватает собранного файла, не
+ставится: остаётся прежняя. Ошибка этого шага видна строкой `attention:`, но выкат не
 отменяет. На сервере UI не собирается. `herder-rollout back` возвращает и UI. Сам `rollout-rust-http.py` UI не трогает.
 Вручную: `cd /var/www/agent-herder-ui && ln -s <прежний> .next && mv -T .next current`.

@@ -3,7 +3,6 @@
 //! rolls out. A failure leaves the UI that is there; it never undoes the rollout.
 use crate::edge::{self, Place, Res};
 use std::fs::{self, Permissions};
-use std::io::ErrorKind;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -13,10 +12,9 @@ fn assets(html: &str) -> Vec<&str> {
     quoted.filter_map(|part| part.strip_prefix("/assets/")).filter(|f| f.ends_with(".js") || f.ends_with(".css")).collect()
 }
 
-/// What the served page does not load, though the published one does.
-fn unserved<'a>(published: &'a str, served: &str) -> Vec<&'a str> {
-    let served = assets(served);
-    assets(published).into_iter().filter(|file| !served.contains(file)).collect()
+/// What the page loads though it is not among the files.
+fn lost<'a>(page: &'a str, files: &[String]) -> Vec<&'a str> {
+    assets(page).into_iter().filter(|name| !files.iter().any(|file| file == name)).collect()
 }
 
 #[derive(Debug, PartialEq)]
@@ -35,33 +33,31 @@ fn step(current: &str, sha: &str, installed: bool) -> Step {
     }
 }
 
-/// Makes the UI of `sha` the served one; `files` is the UI as CI built it. A mismatch is switched back.
+/// Makes the UI of `sha` the served one; `files` is the UI as CI built it.
 pub fn publish(place: &Place, sha: &str, files: &Path) -> Res<()> {
-    let release = place.ui.join(sha);
     let current = edge::at(&place.ui, fs::read_link(place.ui.join("current")))?;
-    let current = edge::text(&current);
-    match step(&current, sha, release.exists()) {
+    match step(&edge::text(&current), sha, place.ui.join(sha).exists()) {
         Step::Nothing => return Ok(()),
         Step::Switch => {}
         Step::Install => install(files, &place.ui, sha)?,
     }
-    switch(&place.ui, sha)?;
-    let served = edge::read(&place.ui.join("current/index.html"))?;
-    let missing = unserved(&edge::read(&release.join("index.html"))?, &served).join(", ");
-    if missing.is_empty() {
-        return Ok(());
-    }
-    switch(&place.ui, &current)?;
-    Err(format!("the served page does not load {missing}; switched back to {current}"))
+    switch(&place.ui, sha)
 }
 
 /// Laid out beside the releases and renamed, so a release that exists is a whole one.
 fn install(files: &Path, ui: &Path, sha: &str) -> Res<()> {
+    let built = listed(&files.join("assets"))?;
+    let names: Vec<String> = built.iter().filter_map(|file| file.file_name()).map(|n| n.to_string_lossy().into()).collect();
+    let page = files.join("index.html");
+    let lost = lost(&edge::read(&page)?, &names).join(", ");
+    if !lost.is_empty() {
+        return Err(format!("the page needs {lost}, which CI did not build"));
+    }
     let part = ui.join(format!(".part-{sha}"));
     let _ = fs::remove_dir_all(&part);
     folder(&part.join("assets"))?;
     folder(&part)?;
-    for file in listed(&files.join("assets"))?.into_iter().chain([files.join("index.html")]) {
+    for file in built.into_iter().chain([page]) {
         let to = part.join(edge::at(&file, file.strip_prefix(files).map_err(std::io::Error::other))?);
         edge::at(&file, fs::copy(&file, &to))?;
         edge::at(&to, fs::set_permissions(&to, Permissions::from_mode(0o644)))?;
@@ -87,9 +83,8 @@ fn retain(ui: &Path, release: &Path) -> Res<()> {
     folder(&ui.join("retained"))?;
     for file in listed(&release.join("assets"))? {
         let to = kept.join(file.file_name().unwrap_or_default());
-        match fs::hard_link(&file, &to) {
-            Err(e) if e.kind() != ErrorKind::AlreadyExists => return edge::at(&to, Err(e)),
-            _ => {}
+        if !to.exists() {
+            edge::at(&to, fs::hard_link(&file, &to))?;
         }
     }
     Ok(())
@@ -108,11 +103,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_served_page_must_load_every_script_and_style_of_the_published_one() {
+    fn every_script_and_style_of_a_page_must_have_been_built() {
         let page = r#"<script src="/assets/a-1.js"></script><link href='/assets/b-2.css'><img src="/assets/c.png"><a href="https://x/assets/d.js">"#;
         assert_eq!(assets(page), ["a-1.js", "b-2.css"]);
-        assert!(unserved(page, page).is_empty());
-        assert_eq!(unserved(page, r#"<link href="/assets/b-2.css">"#), ["a-1.js"]);
+        assert!(lost(page, &["a-1.js".into(), "b-2.css".into()]).is_empty());
+        assert_eq!(lost(page, &["b-2.css".into()]), ["a-1.js"]);
     }
 
     #[test]
