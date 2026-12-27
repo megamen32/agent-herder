@@ -7,8 +7,8 @@ use std::{collections::HashMap, sync::{Mutex, OnceLock}, time::{Duration, Instan
 
 /// How long a tab of ours may stand unused.
 pub(super) const IDLE: Duration = Duration::from_secs(5 * 60);
-/// A tab of ours that was used (taken, or its lease released after a turn) less than this ago is not closed to make room
-/// and not swept: live 24.12 a chat created by the autopilot lost its tab 18 s after its turn ended and the next read
+/// A tab of ours that was used (taken, or its lease released after a turn) less than this ago makes room
+/// only when no other tab can (and is too young for the sweep): live 24.12 a chat created by the autopilot lost its tab 18 s after its turn ended and the next read
 /// had nothing to read from.
 pub(super) const RECENT: Duration = Duration::from_secs(2 * 60);
 /// How often the sweep looks, at most.
@@ -40,6 +40,14 @@ pub(in crate::adapters::browser) fn touch(browser: &str, tab: u64) {
     }
 }
 
+/// A use of the tab `ago`, for the tests that need tabs used lately (`touch` does nothing in tests).
+#[cfg(test)]
+pub(super) fn used_before(browser: &str, tab: u64, ago: Duration) {
+    if let Some(at) = Instant::now().checked_sub(ago) {
+        used().lock().unwrap().insert((browser.to_owned(), tab), at);
+    }
+}
+
 /// What a tab this process never touched is counted older than the process: its real last use is unknown, and a runner that is
 /// replaced every twenty minutes (live 25.12: rollouts at 04:55 and 05:17, 23 and 21 tabs open after 20 minutes) would otherwise
 /// restart the idle clock of every tab of its predecessor and close none. The close itself looks at the page first and keeps
@@ -68,16 +76,11 @@ pub(super) fn used_ago(browser: &str, tab: u64) -> Option<Duration> {
     last_used(browser, tab).map(|at| at.elapsed())
 }
 
-/// Pure: tabs of ours used lately are pinned, whatever they are (never closed to make room, shown as pinned to the owner).
-pub(super) fn protect_recent(slots: Vec<Slot>, used_ago: &dyn Fn(u64) -> Option<Duration>, recent: Duration) -> Vec<Slot> {
+/// Pure: tabs of ours used lately carry how long ago that was, so that they make room last (`tab_capacity::eviction_plan`).
+pub(super) fn mark_recent(slots: Vec<Slot>, used_ago: &dyn Fn(u64) -> Option<Duration>, recent: Duration) -> Vec<Slot> {
     slots
         .into_iter()
-        .map(|mut slot| {
-            if slot.herder && matches!(slot.used, Use::Read | Use::Unread | Use::Home) && used_ago(slot.id).is_some_and(|ago| ago < recent) {
-                slot.used = Use::Pinned;
-            }
-            slot
-        })
+        .map(|slot| Slot { used_ago: used_ago(slot.id).filter(|ago| slot.herder && *ago < recent), ..slot })
         .collect()
 }
 
@@ -107,7 +110,7 @@ mod tests {
     const DOT: &str = "/dots/35ff2d12a14b7a36af7b888a77fa7c540775de6088f229e28fa98cd2db28cf17~6b194f3b506081929df3a21f625fe807";
 
     fn slot(id: u64, route: &str, used: Use, lease: Lease, herder: bool) -> Slot {
-        Slot { id, title: String::new(), route: route.into(), used, lease, herder, read_at: 0, lease_id: None }
+        Slot { id, title: String::new(), route: route.into(), used, lease, herder, read_at: 0, lease_id: None, used_ago: None }
     }
     fn chat(n: u64) -> String { format!("/c/c0010000-0000-4000-8000-{n:012}") }
     const MIN: Duration = Duration::from_secs(60);
@@ -125,24 +128,24 @@ mod tests {
     }
 
     #[test]
-    fn a_chat_created_a_moment_ago_is_never_the_tab_that_makes_room_for_the_next_request() {
+    fn a_tab_used_a_moment_ago_makes_room_last_and_the_longest_unused_of_them_first() {
         use super::super::tab_capacity::{Plan, eviction_plan};
-        let fresh = |id: u64| Some(if id == 30 { 18 * Duration::from_secs(1) } else { 10 * MIN });
-        let full = vec![
-            slot(30, &chat(30), Use::Read, Lease::Free, true), // the new chat: its turn ended 18 s ago
-            slot(31, &chat(31), Use::Read, Lease::Free, true), // read ten minutes ago
-        ];
-        let slots = protect_recent(full.clone(), &fresh, RECENT);
-        assert_eq!(eviction_plan(&slots, 0, 0, &std::collections::HashSet::new()), Plan::Evict(31), "the older tab goes, not the new chat");
-        // Nothing else to close: the request asks instead of closing the new chat.
-        let only_new = protect_recent(vec![full[0].clone()], &fresh, RECENT);
-        assert_eq!(eviction_plan(&only_new, 0, 0, &std::collections::HashSet::new()), Plan::Ask);
-        // An unread chat, a home page of ours: the same; the owner's own tab and a tab used long ago are as they were.
-        let unread = protect_recent(vec![slot(30, &chat(30), Use::Unread, Lease::Free, true), slot(32, "/", Use::Foreign, Lease::Free, false)], &|_| Some(Duration::ZERO), RECENT);
-        assert_eq!((unread[0].used, unread[1].used), (Use::Pinned, Use::Foreign));
-        let former = protect_recent(vec![slot(33, &chat(33), Use::Read, Lease::Free, true)], &|_| None, RECENT);
-        assert_eq!(former[0].used, Use::Read, "a tab this process never used is no recent use");
-        assert!(pick(&only_new, &|_| 10 * MIN, IDLE, 9).is_empty(), "a pinned tab is not swept either");
+        let ago = |id: u64| match id { 30 => Some(Duration::from_secs(18)), 32 => Some(Duration::from_secs(90)), 31 => Some(10 * MIN), _ => None };
+        let plan = |slots: Vec<Slot>| eviction_plan(&mark_recent(slots, &ago, RECENT), 0, 0, &std::collections::HashSet::new());
+        let new = slot(30, &chat(30), Use::Read, Lease::Free, true); // its turn ended 18 s ago
+        let old = slot(31, &chat(31), Use::Unread, Lease::Free, true); // used ten minutes ago
+        let looked_at = slot(32, &chat(32), Use::Unread, Lease::Free, true); // used 90 s ago
+        let former = slot(33, &chat(33), Use::Unread, Lease::Free, true); // never used by this process
+        assert_eq!(plan(vec![new.clone(), looked_at.clone(), old]), Plan::Evict(31), "an older tab goes before the recent ones");
+        assert_eq!(plan(vec![new.clone(), looked_at.clone(), former]), Plan::Evict(33), "a tab this process never used is no recent use");
+        assert_eq!(plan(vec![new.clone(), looked_at]), Plan::Evict(32), "among recent tabs the longest unused goes, whatever its kind");
+        assert_eq!(plan(vec![new.clone()]), Plan::Evict(30), "the profile is never refused because its tabs are recent");
+        // What a caller pinned, and what somebody holds, stays whatever its age.
+        for kept in [Slot { used: Use::Pinned, ..new.clone() }, Slot { lease: Lease::Live, ..new }] {
+            assert_eq!(plan(vec![kept]), Plan::Ask);
+        }
+        let own = mark_recent(vec![slot(34, "/", Use::Foreign, Lease::Free, false)], &|_| Some(Duration::ZERO), RECENT);
+        assert_eq!(own[0].used_ago, None, "the owner's own tab is not herder's use");
     }
 
     #[test]
