@@ -84,7 +84,7 @@ jobs:
           if-no-files-found: error
 
   rust-core-build:
-    # The three release builds have separate lock files and share nothing, so each gets its own machine.
+    # The release builds have separate lock files and share nothing, so each gets its own machine.
     if: (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci'))
     name: Rust release build (${{ matrix.part }})
     # The server runs glibc 2.35: a binary linked on a newer image does not start there.
@@ -99,6 +99,9 @@ jobs:
           - part: owner-bootstrap
             manifest: deploy/fleet/owner-bootstrap/Cargo.toml
             files: ahap-owner-bootstrap
+          - part: herder-rollout
+            manifest: crates/herder-rollout/Cargo.toml
+            files: herder-rollout
           - part: herder
             manifest: crates/herder/Cargo.toml
             files: herder_native_stdio herder_process_worker herder_state_migrate herder_zcode_ahap
@@ -114,6 +117,7 @@ jobs:
           workspaces: |
             crates/herder-http -> ../../target-rust-core
             deploy/fleet/owner-bootstrap -> ../../../target-rust-core
+            crates/herder-rollout -> ../../target-rust-core
             crates/herder -> ../../target-rust-core
           shared-key: rust-release-22.04-${{ matrix.part }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -164,7 +168,7 @@ jobs:
         run: |
           mkdir release-binaries
           cd target-rust-core/release
-          cp herder-http herder_native_stdio herder_process_worker herder_state_migrate herder_zcode_ahap ahap-owner-bootstrap ../../release-binaries/
+          cp herder-http herder_native_stdio herder_process_worker herder_state_migrate herder_zcode_ahap herder-rollout ahap-owner-bootstrap ../../release-binaries/
           cd ../../release-binaries
           git rev-parse HEAD > SOURCE_SHA
           sha256sum herder* ahap-owner-bootstrap > SHA256SUMS
@@ -205,6 +209,7 @@ jobs:
             crates/cd-updater-core -> ../../target-rust-core
             crates/load-watch -> ../../target-rust-core
             crates/leak-watch -> ../../target-rust-core
+            crates/herder-rollout -> ../../target-rust-core
           shared-key: rust-core-tests
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: TypeScript for the workflow compiler tests
@@ -226,6 +231,8 @@ jobs:
         run: cargo test --locked --manifest-path crates/load-watch/Cargo.toml --target-dir target-rust-core
       - name: leak-watch tests, against a real git repository
         run: cargo test --locked --manifest-path crates/leak-watch/Cargo.toml --target-dir target-rust-core
+      - name: herder-rollout tests, the command on a made-up machine
+        run: cargo test --locked --manifest-path crates/herder-rollout/Cargo.toml --target-dir target-rust-core
       - name: herder library tests and focused integration tests
         env:
           AGENT_HERDER_TYPESCRIPT_MODULE: ${{ runner.temp }}/ts/node_modules/typescript/lib/typescript.js
@@ -280,6 +287,7 @@ jobs:
             crates/cd-updater-core -> ../../target-rust-core
             crates/load-watch -> ../../target-rust-core
             crates/leak-watch -> ../../target-rust-core
+            crates/herder-rollout -> ../../target-rust-core
           shared-key: rust-core-tests
           save-if: false
       - name: TypeScript for the workflow compiler tests
@@ -324,6 +332,8 @@ jobs:
               lib=; [ ! -f "crates/$c/src/lib.rs" ] || lib=--lib
               if [ "$c" = herder-http ]; then
                 (umask 077; cargo test --locked --manifest-path "$m" $lib --bins --test permission_respond_blackbox --test panel_chats)
+              elif [ "$c" = herder-rollout ]; then
+                cargo test --locked --manifest-path "$m"
               elif [ "$c" != herder ]; then
                 cargo test --locked --manifest-path "$m" $lib --bins
               fi

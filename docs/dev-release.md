@@ -1,5 +1,7 @@
 # Короткий dev-release контур
 
+На server-100 всё это делает одна команда, [`herder-rollout`](rollout.md); ниже описаны шаги, из которых она состоит.
+
 Для первого изолированного запуска из исходников см. [документ про dev-инстанс](dev-instance.md).
 
 Короткие команды поверх существующего guarded rollout:
@@ -188,24 +190,9 @@ node/store/authority/administrators/remote settings. Откат восстана
 checkout, это символическая ссылка на `current` (herder-http по-прежнему стартует с
 `--web-root .../dist/web-static`), отдельной копии статики больше нет.
 
-После успешного `promote` (не rollback и не same-revision) `rollout-rust-http.py` через
-`ui_publish`: собирает UI во временный каталог (`npm ci --ignore-scripts` только если
-зависимости устарели, затем `vite build`), ставит релиз `/var/www/agent-herder-ui/<sha>`
-(`sudo install`, root:root 0755/0644), переключает `current` (`--expect` прежний sha) и
-сверяет: страница, которую реально отдаёт `current/index.html`, обязана ссылаться на
-собранные `assets/index-*.js`/`css`. При несовпадении указатель возвращается на прежний
-sha, а в stderr и в поле `ui` результата выводится громкое предупреждение. Любая ошибка
-этого шага только предупреждает: сам релиз не падает. Условие запуска: HEAD checkout
-равен выкатываемому sha (`ui_publish.plan`). Откат UI вручную:
-`sudo bezharness-dev-ui-switch --sha <прежний> --expect <текущий>`.
-
-## Кто запустил выкат
-
-`rollout-rust-http.py` (через `invoker_identity.begin`) пишет рядом с receipt
-`ci-receipts/<sha>.invoker.json` (история запусков этого sha): агент по цепочке
-родителей (`codex`/`claude`/`opencode`/…), только имена команд без аргументов,
-маркеры сессии из белого списка (`CODEX_THREAD_ID`, `HERDER_SESSION`, …), клиент SSH
-(только адрес), пользователь и cwd; произвольное окружение и аргументы не сохраняются.
-Кроме того, он оставляет маркер `~/.local/state/agent-herder/rollout-active-<unit>.json`,
-и если там живой чужой pid, в stderr выводится громкое предупреждение
-`ANOTHER ROLLOUT IS RUNNING` с тем, кто запустил. Ошибка записи только предупреждает.
+UI ставит команда [`herder-rollout`](rollout.md) после рестарта (`crates/herder-rollout/src/ui.rs`): готовые файлы из CI
+(артефакт `web-static`) ложатся релизом `/var/www/agent-herder-ui/<sha>` (`sudo install`, root:root 0755/0644), `current`
+переключается (`--expect` прежний sha), и страница, которую реально отдаёт `current/index.html`, сверяется с поставленной.
+При несовпадении указатель возвращается на прежний sha. Ошибка этого шага видна строкой `attention:`, но выкат не
+отменяет. На сервере UI не собирается. `herder-rollout back` возвращает и UI. Сам `rollout-rust-http.py` UI не трогает.
+Вручную: `sudo bezharness-dev-ui-switch --sha <прежний> --expect <текущий>`.

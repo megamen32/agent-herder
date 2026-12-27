@@ -37,6 +37,7 @@ jobs:
             crates/cd-updater-core -> ../../target-rust-core
             crates/load-watch -> ../../target-rust-core
             crates/leak-watch -> ../../target-rust-core
+            crates/herder-rollout -> ../../target-rust-core
           shared-key: rust-core-tests
           save-if: false
       - run: cargo check --locked --manifest-path crates/herder/Cargo.toml --all-targets

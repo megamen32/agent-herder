@@ -167,6 +167,12 @@ class PairRules(unittest.TestCase):
         with self.assertRaises(ValueError):
             pair.preserve_launch_settings(launch, dict(grown, port=1), added=[claude])
 
+    def test_a_runner_profile_may_be_named_too(self):
+        old, new = ["/auth/profile-chatgpt-maha-srv-" + c * 64 + ".json" for c in "ab"]
+        swap = pair.ProfileSwap(old, new, True, True)
+        self.assertTrue(pair.swapped_profiles_only([old], [new], [swap]))
+        self.assertFalse(pair.swapped_profiles_only([old], [new], [swap._replace(same_instance=False)]))
+
     def test_named_profile_swap_replaces_exactly_the_named_pair(self):
         h = "c" * 64
         other = "/auth/profile-opencode-production.json"
