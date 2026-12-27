@@ -565,27 +565,9 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
             }
             let corpus = registered_corpus(identity, policy, instance)?;
             let observed = observe(&corpus, native)?;
-            let mut paths = Vec::new();
-            for path in observed.values().filter_map(project) {
-                if let Some(path) = registration::canonical_nested_workspace_path(path)
-                    && !paths.contains(&path)
-                {
-                    paths.push(path);
-                }
-            }
-            paths.sort();
-            if paths.is_empty() {
-                return Ok(
-                    json!({"projects":[],"complete":false,"scope":"authorized_registered_sessions",
-                    "limitations":["No native project observed for the authorized registered corpus."]}),
-                );
-            }
-            let inventory = native("listProjects", json!({})).ok();
-            let projects = observed_projects(&paths, inventory.as_ref());
-            Ok(
-                json!({"projects":projects,"complete":false,"scope":"authorized_registered_sessions",
-                "limitations":["Only projects observed in authorized registered sessions are exposed; inventory is not globally exhaustive."]}),
-            )
+            let paths = project_paths(observed.values().filter_map(project));
+            let inventory = if paths.is_empty() { None } else { native("listProjects", json!({})).ok() };
+            Ok(projects_response(&paths, inventory.as_ref()))
         }
         _ => unreachable!("request ownership checked above"),
     })();

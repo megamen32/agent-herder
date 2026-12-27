@@ -1,5 +1,24 @@
 use super::*;
 
+#[test]
+fn project_values_only_include_normalized_observations() {
+    let paths = project_paths(["/z", "/a/./b", "relative", "/a/b/", "/a/../x"]);
+    assert_eq!(paths, ["/a/b", "/z"]);
+    let inventory = json!([{"path":"/other"}, {"cwd":"/z"}]);
+    assert_eq!(projects_response(&paths, Some(&inventory)), json!({
+        "projects":[
+            {"project_ref":"/a/b","source":"authorized_native_session","native":null},
+            {"project_ref":"/z","source":"native_project_inventory","native":{"cwd":"/z"}}
+        ],
+        "complete":false,"scope":"authorized_registered_sessions",
+        "limitations":["Only projects observed in authorized registered sessions are exposed; inventory is not globally exhaustive."]
+    }));
+    assert_eq!(projects_response(&project_paths(["relative"]), None), json!({
+        "projects":[],"complete":false,"scope":"authorized_registered_sessions",
+        "limitations":["No native project observed for the authorized registered corpus."]
+    }));
+}
+
 pub(in super::super) fn search_failure_policy(is_rag: bool, error: &rusqlite::Error) -> SearchFailurePolicy {
     let query_limit = matches!(error,
         rusqlite::Error::InvalidParameterName(code) if code == "search_query_limit_exceeded"
@@ -39,6 +58,26 @@ pub(in super::super) fn session_matches_project(
     requested: &str,
 ) -> bool {
     registration::nested_project_matches(requested, workspace, metadata.and_then(project))
+}
+
+pub(super) fn project_paths<'a>(paths: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut paths: Vec<_> = paths
+        .into_iter()
+        .filter_map(registration::canonical_nested_workspace_path)
+        .collect();
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
+pub(super) fn projects_response(paths: &[String], inventory: Option<&Value>) -> Value {
+    let limitation = if paths.is_empty() {
+        "No native project observed for the authorized registered corpus."
+    } else {
+        "Only projects observed in authorized registered sessions are exposed; inventory is not globally exhaustive."
+    };
+    json!({"projects":observed_projects(paths, inventory),"complete":false,
+        "scope":"authorized_registered_sessions","limitations":[limitation]})
 }
 
 pub(in super::super) fn observed_projects(paths: &[String], inventory: Option<&Value>) -> Vec<Value> {
