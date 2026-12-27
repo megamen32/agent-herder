@@ -82,11 +82,23 @@ pub fn alone(place: &Place) -> Res<fs::File> {
 /// A folder for this user only.
 pub fn private_dir(path: &Path) -> Res<()> {
     at(path, fs::create_dir_all(path))?;
+    if mode_of(path) == Some(0o700) {
+        return Ok(());
+    }
     at(path, fs::set_permissions(path, fs::Permissions::from_mode(0o700)))
 }
 
-/// Written beside the target and renamed, so a reader never sees half of it.
+fn mode_of(path: &Path) -> Option<u32> {
+    fs::symlink_metadata(path).ok().map(|m| m.mode() & 0o7777)
+}
+
+/// Written beside the target and renamed, so a reader never sees half of it. A file that is right already stays the
+/// same file: a release is bound to the inodes and times of what it was built with.
 pub fn write(path: &Path, bytes: &[u8], mode: u32) -> Res<()> {
+    let plain = fs::symlink_metadata(path).is_ok_and(|m| m.is_file());
+    if plain && mode_of(path) == Some(mode) && fs::read(path).is_ok_and(|there| there == bytes) {
+        return Ok(());
+    }
     let part = path.with_extension(format!("part-{}", std::process::id()));
     let _ = fs::remove_file(&part);
     let mut file = at(&part, File::options().write(true).create_new(true).mode(mode).open(&part))?;
