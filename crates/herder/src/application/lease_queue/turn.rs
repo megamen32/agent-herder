@@ -55,7 +55,7 @@ you have. Do not poll. End your turn to wait only if nothing else is left."
 pub fn turn_letter(resource: &str, holder: &Value) -> Option<Value> {
     let name = holder["session_id"].as_str()?;
     let queue_id = holder["queue_id"].as_str()?;
-    let args = json!({"resource_ref": resource, "holder": name});
+    let args = json!({"resource_ref": resource, "holder": name, "queue_id": queue_id});
     let take = json!({"resource_ref": resource, "holder": name, "ttl": holder["ttl"]});
     Some(json!({
         "topic": TURNS,
@@ -133,7 +133,7 @@ mod tests {
         let text = letter["text"].as_str().unwrap();
         for part in [
             "chrome-maha is kept for you until 16:10 МСК 24.12",
-            r#"resource_lease_release {"holder":"claude deploy","resource_ref":"chrome-maha"}"#,
+            r#"resource_lease_release {"holder":"claude deploy","queue_id":"q-1","resource_ref":"chrome-maha"}"#,
             r#"resource_acquire {"holder":"claude deploy","resource_ref":"chrome-maha","ttl":60}"#,
         ] {
             assert!(text.contains(part), "{part}: {text}");

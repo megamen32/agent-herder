@@ -127,6 +127,17 @@ impl Queue {
             self.holder = Some(e);
         }
     }
+    fn release(&mut self, session: &str, queue_id: Option<&str>, now: u64) -> Value {
+        if self.holder.as_ref().is_some_and(|e| {
+            e.session_id == session && queue_id.is_none_or(|id| e.queue_id == id)
+        }) {
+            self.holder = None;
+            self.advance(now);
+        } else if queue_id.is_some() {
+            return json!({"status":"absent"});
+        }
+        json!({"status":"released"})
+    }
     pub(super) fn run(&mut self, op: Operation, now: u64) -> Value {
         self.advance(now);
         match op {
@@ -168,16 +179,9 @@ impl Queue {
                     result
                 }
             }
-            Operation::Release(session) => {
-                if self
-                    .holder
-                    .as_ref()
-                    .is_some_and(|e| e.session_id == session)
-                {
-                    self.holder = None;
-                    self.advance(now);
-                }
-                json!({"status":"released"})
+            Operation::Release(session) => self.release(&session, None, now),
+            Operation::ReleaseExact(session, queue_id) => {
+                self.release(&session, Some(&queue_id), now)
             }
             Operation::Renew(session, ttl) => {
                 if let Some(e) = &mut self.holder

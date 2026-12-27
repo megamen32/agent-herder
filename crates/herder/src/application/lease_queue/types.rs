@@ -40,6 +40,7 @@ pub enum Operation {
     Heartbeat(String),
     Renew(String, u64),
     Release(String),
+    ReleaseExact(String, String),
     Cancel(String),
     Status,
     TakeNotification(String),

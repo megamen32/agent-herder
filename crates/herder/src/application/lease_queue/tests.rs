@@ -330,3 +330,96 @@ fn wait_to_offer_survives_exact_disk_reopen_and_renewal_without_claiming_resume(
         assert_eq!(view.get("queue_wait_seconds"), Some(&json!(50)), "lost durable wait interval: {view}");
     }
 }
+
+#[tokio::test]
+async fn lease_release_json_checks_the_current_lease_and_preserves_legacy_callers() {
+    use crate::{
+        application::{process_bindings::ProcessRuntimeConfig, process_resources::ProcessResourceApplication},
+        auth::identity::{Caller, ConnectionIdentity, PrincipalId, VerifiedPrincipal},
+        domain::address::NodeRef,
+        mcp::{catalog, transport::ApplicationPort},
+        ownership::manifest::{AuthorityRoute, StorageAuthority, StorageId},
+    };
+    use serde_json::Value;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let fixture = tempfile::tempdir().unwrap();
+    let resource = format!("lease-release-{}", fixture.path().file_name().unwrap().to_string_lossy());
+    let app = ProcessResourceApplication::new(ProcessRuntimeConfig {
+        version: 1,
+        node_ref: "fixture-node".into(),
+        worker: "/fixture/worker".into(),
+        execution_root: fixture.path().join("executions"),
+        resources: StorageAuthority {
+            storage_id: StorageId("fixture-storage".into()),
+            authority_node: NodeRef("fixture-node".into()),
+            root: fixture.path().join("resources"),
+            schema: "v1".into(),
+            route: AuthorityRoute::Local,
+        },
+        administrators: vec!["alice".into()],
+        scratch_policy: None,
+        remote_executors: Vec::new(),
+    }).unwrap();
+    let identity = ConnectionIdentity::new(Caller::Principal(VerifiedPrincipal {
+        id: PrincipalId("alice".into()),
+    }), None);
+    async fn release(app: &ProcessResourceApplication, identity: &ConnectionIdentity, args: Value) -> Value {
+        let request = catalog::dispatch("resource_lease_release", args)
+            .expect("resource_lease_release must accept the optional queue_id").request;
+        let answer = app.call(identity, request).await.unwrap();
+        assert_ne!(answer.is_error, Some(true), "{answer:?}");
+        answer.structured_content.unwrap()
+    }
+
+    let dir = directory();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    let run = |op, time| apply(&dir, &resource, op, time);
+    let old = run(Operation::Acquire(Entry::new("alice".into(), "old".into(), 1, now - 2)), now - 2);
+    assert_eq!(old["queue_id"], "old");
+    let new = run(Operation::Acquire(Entry::new("alice".into(), "new".into(), 3600, now)), now);
+    assert_eq!(new["status"], "granted");
+    assert_eq!(new["queue_id"], "new");
+    assert_eq!(run(acquire("waiter", 3600, now), now)["status"], "queued");
+
+    for (holder, queue_id) in [("alice", "old"), ("other", "new")] {
+        let result = release(&app, &identity, json!({"resource_ref":resource,"holder":holder,"queue_id":queue_id})).await;
+        let status = run(Operation::Status, now);
+        assert_eq!(status["holder"]["queue_id"], "new", "{holder}/{queue_id} must not release the current lease");
+        assert_eq!(status["queue"][0]["queue_id"], "q-waiter");
+        assert_eq!(result["status"], "absent", "{holder}/{queue_id}: {result}");
+    }
+    let matched = release(&app, &identity, json!({"resource_ref":resource,"holder":"alice","queue_id":"new"})).await;
+    assert_eq!(matched["status"], "released");
+    assert_eq!(run(Operation::Status, now)["holder"]["queue_id"], "q-waiter");
+    let other = release(&app, &identity, json!({"resource_ref":resource,"holder":"other"})).await;
+    assert_eq!(other["status"], "released");
+    assert_eq!(run(Operation::Status, now)["holder"]["queue_id"], "q-waiter");
+    let legacy = release(&app, &identity, json!({"resource_ref":resource,"holder":"waiter"})).await;
+    assert_eq!(legacy["status"], "released");
+    assert!(run(Operation::Status, now)["holder"].is_null());
+}
+
+#[test]
+fn release_decision_matches_both_fields_only_when_queue_id_is_provided() {
+    for (holder, id, expected, next) in [
+        ("a", Some("old"), "absent", "q-a"),
+        ("b", Some("q-a"), "absent", "q-a"),
+        ("a", Some("q-a"), "released", "q-b"),
+        ("b", None, "released", "q-a"),
+        ("a", None, "released", "q-b"),
+    ] {
+        let mut q = Queue::default();
+        q.run(acquire("a", 60, 1), 1);
+        q.run(acquire("b", 60, 1), 1);
+        let op = match id {
+            Some(id) => Operation::ReleaseExact(holder.into(), id.into()),
+            None => Operation::Release(holder.into()),
+        };
+        assert_eq!(q.run(op, 2)["status"], expected, "{holder}/{id:?}");
+        assert_eq!(q.run(Operation::Status, 2)["holder"]["queue_id"], next);
+    }
+    let mut empty = Queue::default();
+    assert_eq!(empty.run(Operation::ReleaseExact("a".into(), "q-a".into()), 1)["status"], "absent");
+    assert_eq!(empty.run(Operation::Release("a".into()), 1)["status"], "released");
+}
