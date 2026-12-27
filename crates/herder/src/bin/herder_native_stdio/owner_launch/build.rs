@@ -1,4 +1,26 @@
 use super::*;
+use herder::adapters::codex::{connection::RpcError, read::CodexReadError};
+
+fn retry_initialize(error: &(dyn std::error::Error + 'static), same_claim: bool) -> bool {
+    same_claim && matches!(
+        error.downcast_ref::<CodexReadError>(),
+        Some(CodexReadError::Rpc(RpcError::Remote { code: Some(-32000), .. }))
+    )
+}
+
+#[test]
+fn initialize_retry_requires_server_rejection_and_current_claim() {
+    let rejected = |code| CodexReadError::Rpc(RpcError::Remote {
+        request_id: 1, code: Some(code), message: String::new(),
+    });
+    assert!(retry_initialize(&rejected(-32000), true));
+    assert!(!retry_initialize(&rejected(-32000), false));
+    assert!(!retry_initialize(&rejected(-32602), true));
+    assert!(!retry_initialize(&CodexReadError::Rpc(RpcError::Timeout { request_id: 1 }), true));
+    assert!(!retry_initialize(&CodexReadError::ProfileMismatch {
+        expected: "home".into(), observed: "other".into(),
+    }, true));
+}
 
 pub(crate) fn build(
     opened: OpenedOwner,
@@ -35,11 +57,22 @@ pub(crate) fn build_owner(
         .codex_metadata_inventory
         .then(|| process.code_home.clone());
     let timeout = Duration::from_secs(20);
-    let reopened = Arc::new(NativeReader::open(
-        process.clone(),
-        instance.clone(),
-        timeout,
-    )?);
+    // Retry only the first read-only handshake, before creating controls or recovery jobs.
+    let open = || NativeReader::open(process.clone(), instance.clone(), timeout);
+    let reopened = Arc::new(open().or_else(|error| {
+        let (Some(expected), Some(recovery)) = (&opened.codex_http_start, &opened.owner.codex_recovery)
+        else { return Err(error) };
+        let store = herder::application::adapter_lease::Store::new(
+            &recovery.autopilot_state_dir, &instance.node.0, &instance.instance_id,
+        )?;
+        let current = || expected.http_starting() && store.load().is_ok_and(|j| &j == expected);
+        if !retry_initialize(error.as_ref(), current()) {
+            return Err(error);
+        }
+        std::thread::sleep(Duration::from_millis(250));
+        if !current() { return Err(error); }
+        open()
+    })?);
     let messages = Arc::new(Mutex::new(CodexReader::open(process.clone(), timeout)?));
     let workflow_messages = Arc::new(Mutex::new(CodexReader::open(
         process.clone(),

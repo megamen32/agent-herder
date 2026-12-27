@@ -137,7 +137,7 @@ impl Ownership {
             let journal = store.load()?;
             if journal.pending.is_some()
                 || !(journal.phase == Phase::Stopped
-                    || p.kind == "opencode" && journal.http_starting()
+                    || journal.http_starting()
                     || journal.phase == Phase::Draining && journal.generation == 0
                     || orphaned_panel(journal.phase, journal.owner, journal.pending.is_some()))
             {
@@ -180,7 +180,7 @@ impl Ownership {
             "AGENT_HERDER_AUTOPILOT_CHOICE_STORE",
             dir.join("choices.json"),
         );
-        for opened in profiles {
+        for opened in profiles.iter_mut() {
             let p = &mut opened.owner;
             let Some(binding) = candidates
                 .iter_mut()
@@ -230,14 +230,21 @@ impl Ownership {
             if b.journal.phase == Phase::Draining {
                 b.journal = b.store.lifecycle(&b.journal, || Ok(Step::FreshReader))?;
             }
-            if b.startup.is_some() {
-                let (journal, writer) = b.store.start_http(&b.journal, launcher)?;
-                b.journal = journal;
-                b._http_writer = Some(writer);
-            } else {
-                b.journal = b.store.start(&b.journal, Backend::Rust, |_| Ok(()))?;
-            }
+            let (journal, writer) = b.store.start_http(&b.journal, launcher)?;
+            b.journal = journal;
+            b._http_writer = Some(writer);
             self.bindings.push(b);
+        }
+        // Attach the fence only after all claims succeeded, before constructing any seat.
+        for opened in profiles {
+            let p = &opened.owner;
+            if p.has_native_codex_binding()
+                && let Some(b) = self.bindings.iter().find(|b| {
+                    b.kind == "codex" && b.kind == p.kind && b.node == p.node && b.instance == p.instance
+                })
+            {
+                opened.codex_http_start = Some(b.journal.clone());
+            }
         }
         Ok(())
     }

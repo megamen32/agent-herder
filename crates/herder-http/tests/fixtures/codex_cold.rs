@@ -37,7 +37,7 @@ for line in sys.stdin:
 "#;
 
 #[tokio::test]
-async fn codex_ready_binds_but_rejected_initialize_stops_the_claim() {
+async fn restored_codex_binds_the_original_generation() {
     for cold in [false, true] {
         tokio::time::timeout(Duration::from_secs(40), exercise(cold))
             .await
@@ -86,8 +86,6 @@ async fn exercise(cold: bool) {
         .unwrap();
     let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
     let mut first = None;
-    let mut rejected = false;
-    let mut unavailable = false;
     let addr = loop {
         tokio::select! {
             accepted = gate.accept(), if first.is_none() => {
@@ -97,30 +95,19 @@ async fn exercise(cold: bool) {
                 assert_eq!(start.owner, Backend::Rust);
                 assert_eq!(start.generation, 1);
                 assert!(start.pending.is_none());
+                assert!(start.http_starting());
+                assert!(matches!(store.writer_lock().unwrap().try_lock(), Err(fs::TryLockError::WouldBlock)));
                 first = Some(start);
                 fs::write(home.join("ready"), []).unwrap();
                 stream.write_all(if cold { b"0" } else { b"1" }).await.unwrap();
             }
             line = lines.next_line() => {
                 let Some(line) = line.unwrap() else {
-                    // Characterize the hosted failure until native startup gains retry.
-                    assert!(cold && rejected && unavailable);
-                    assert!(!child.wait().await.unwrap().success());
-                    let start = first.expect("native initialize was bypassed");
-                    let stopped = store.load().unwrap();
-                    assert_eq!(stopped.phase, Phase::Stopped);
-                    assert_eq!(stopped.owner, start.owner);
-                    assert_eq!(stopped.generation, start.generation);
-                    assert!(stopped.pending.is_none());
-                    assert_eq!(fs::read_to_string(profile).unwrap(), config);
-                    return;
+                    panic!("HTTP ended before listening: cold={cold}, initialize={}, journal={:?}",
+                        first.is_some(), store.load());
                 };
                 eprintln!("cold={cold}: {line}");
-                rejected |= line.contains("owner adapter startup unavailable")
-                    && line.contains("fixture cold start");
-                unavailable |= rejected && line.contains("production adapter unavailable or mismatched");
                 if let Some(addr) = line.strip_prefix("herder-http: listening on ") {
-                    assert!(!cold, "native startup changed; assert recovery on the original claim");
                     break addr.trim().to_owned();
                 }
             }
@@ -141,6 +128,7 @@ async fn exercise(cold: bool) {
             .unwrap();
         let adapters = &report["production"]["adapters"];
         if adapters == &json!([]) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
             continue;
         }
         assert_eq!(report["inventory_complete"], true, "{report}");
@@ -154,6 +142,7 @@ async fn exercise(cold: bool) {
     }
     let active = store.load().unwrap();
     assert_eq!(active.phase, Phase::PanelActive);
+    assert!(matches!(store.writer_lock().unwrap().try_lock(), Err(fs::TryLockError::WouldBlock)));
     assert_eq!(active.owner, start.owner);
     assert_eq!(active.generation, start.generation);
     assert!(active.pending.is_none());
