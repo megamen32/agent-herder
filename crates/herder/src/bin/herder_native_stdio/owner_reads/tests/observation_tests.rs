@@ -20,8 +20,9 @@ use super::*;
 
     #[test]
     fn hermes_cli_trace_v1_is_archived_and_searchable_as_opaque_output() {
-        let mut f = Fixture::new();
-        f.policy.harness = "hermes".into();
+        // Keep the fixture's authorized, refresh-capable profile. Hermes supplies
+        // the wire format here; its MCP profile does not enable search refresh.
+        let f = Fixture::new();
         let address = f.own();
         f.index_v5();
         let (text, raw) = hermes_trace();
@@ -43,7 +44,7 @@ use super::*;
             &fs::read(handle["manifestPath"].as_str().unwrap()).unwrap(),
         ).unwrap();
         assert_eq!(manifest["target"]["sessionId"], "native-owned");
-        assert_eq!(manifest["target"]["harness"], "hermes");
+        assert_eq!(manifest["target"]["harness"], f.policy.harness.as_str());
         for field in ["source", "complete", "timestampCoverage", "limitations"] {
             assert_eq!(exported[field], raw[field]);
             assert_eq!(manifest["target"][field], raw[field]);
@@ -194,8 +195,7 @@ use super::*;
 
     #[test]
     fn skipped_opaque_export_is_not_reported_or_counted_as_indexed() {
-        let mut f = Fixture::new();
-        f.policy.harness = "hermes".into();
+        let f = Fixture::new();
         let address = f.own();
         f.index(&[]);
         let authority = ScopedAuthority::new(
