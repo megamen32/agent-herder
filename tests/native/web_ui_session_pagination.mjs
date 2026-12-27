@@ -14,6 +14,7 @@ const origin = 'http://bezharness-fixture.test';
   try {
    const hostId='pagination-fixture',harness='chatgpt',scope='pagination-fixture-scope';
    const rows=Array.from({length:firstSize===100?110:45},(_,i)=>({id:'chatgpt::pagination-'+i,harness,hostId,title:'Pagination fixture '+String(i).padStart(3,'0'),cwd:'/fixture',status:'idle',messageCount:1,meta:{}}));
+   rows[1]={...rows[1],harness:'zai',id:'zai::pagination-1'};
    const reads=[],writes=[];let phase=0,failRefresh=false,holdPage,releasePage;
    await pagination.addInitScript(()=>{
     const streams=new Set();
@@ -42,7 +43,16 @@ const origin = 'http://bezharness-fixture.test';
    });
    await pagination.goto(origin+'/');
    const older=pagination.locator('.session-row').filter({hasText:rows[firstSize+4].title});
-   await pagination.locator('.session-row').filter({hasText:'Pagination fixture 000'}).waitFor();
+   const moves=[];
+   for(const {harness,title} of rows.slice(0,2)){
+    const row=pagination.locator(`button.session-row[data-harness="${harness}"]`).filter({hasText:title});
+    await row.waitFor();
+    assert.ok(await row.isEnabled(),`${harness} row remains selectable`);
+    const controls=row.locator('..');
+    assert.equal(await controls.getByRole('button',{name:`Закрепить сессию: ${title}`,exact:true}).count(),1);
+    if(await controls.locator('button').filter({hasText:'В проект'}).count())moves.push(harness);
+   }
+   assert.deepEqual(moves,[],'sidebar must omit unavailable project moves');
    phase=1;await pagination.evaluate(()=>window.emitPaginationEvent());
    await pagination.locator('.session-row').filter({hasText:'Updated first row'}).waitFor();
    assert.ok(reads.some(row=>row.phase===1&&row.cursor===null),'single-page event refresh still fetches current list');
