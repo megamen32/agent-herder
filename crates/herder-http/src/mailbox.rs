@@ -516,6 +516,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn wake_diagnostic_marks_retry_decision() {
+        assert!(will_retry(&Step::Retry(Pending { failures: 1, retry_at_ms: 10 })));
+        assert!(!will_retry(&Step::Record(Some("adapter_refused".into()))));
+        assert!(!will_retry(&Step::Record(None)));
+    }
+
+    #[test]
     fn body_forms_mean_the_same() {
         let query = Params::from([("from".into(), "a".into())]);
         let json = merge(
