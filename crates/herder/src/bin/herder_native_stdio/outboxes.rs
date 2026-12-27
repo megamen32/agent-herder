@@ -108,9 +108,9 @@ fn replace(store: &FileStorage, m: &DeferredMessage, state: State) -> io::Result
     }
 }
 
-async fn call(owner: &BoundOwner, tool: &str, args: Value) -> Option<Value> {
+async fn call(owner: &BoundOwner, tool: &str, args: Value) -> Option<rmcp::model::CallToolResult> {
     let request = catalog::dispatch(tool, args).ok()?;
-    owner.server.panel_call(request).await?.structured_content
+    owner.server.panel_call(request).await
 }
 
 fn target<'a>(owners: &'a [Arc<BoundOwner>], m: &DeferredMessage) -> Option<(&'a BoundOwner, String)> {
@@ -124,6 +124,24 @@ fn target<'a>(owners: &'a [Arc<BoundOwner>], m: &DeferredMessage) -> Option<(&'a
         });
     let first = matched.next()?;
     matched.next().is_none().then_some(first)
+}
+
+// The status observation and its durable disposition are shared by the real
+// deferred pass and its synthetic status fixture.
+fn status_retry_at(created_at: u64, at: u64) -> u64 {
+    at.saturating_add(at.saturating_sub(created_at).clamp(60_000, 3_600_000))
+}
+
+fn failed_status(snapshot: Option<&Value>) -> bool {
+    snapshot.is_none_or(|value| value.get("code").and_then(Value::as_str).is_some())
+}
+
+fn observed_status(store: &FileStorage, row: &DeferredMessage, snapshot: Option<Value>, at: u64) -> io::Result<Option<Value>> {
+    if failed_status(snapshot.as_ref()) {
+        replace(store, row, State::RetryAt(status_retry_at(row.created_at, at)))?;
+        return Ok(None);
+    }
+    Ok(snapshot)
 }
 
 async fn deliver(
@@ -143,6 +161,7 @@ async fn deliver(
             json!({"session_ref":reference,"request_key":key}),
         )
         .await
+        .and_then(|reply| reply.structured_content)
         .unwrap_or_default();
         if after_delivery(&receipt, now()) == State::Admitted {
             replace(store, m, State::Admitted)?;
@@ -160,10 +179,9 @@ async fn deliver(
     {
         return Ok(());
     }
-    let Some(snapshot) = call(owner, "session_status", json!({"session_ref":reference})).await
-    else {
-        return Ok(());
-    };
+    let snapshot = call(owner, "session_status", json!({"session_ref":reference})).await
+        .filter(|reply| reply.is_error != Some(true)).and_then(|reply| reply.structured_content);
+    let Some(snapshot) = observed_status(store, m, snapshot, now())? else { return Ok(()); };
     let allowed = owner
         .waits
         .wait_status_current(&owner.identity, &m.session_id, Some(&owner.instance.node.0))
@@ -258,13 +276,17 @@ async fn deferred(
     cursor: &mut usize,
     policy: &Policy,
 ) -> io::Result<()> {
-    let (_, inbox) = store.load()?;
-    let (rows, next) = candidates(&inbox, policy, now(), *cursor);
-    *cursor = next;
-    for m in rows {
-        deliver(store, owners, m, policy.grace).await?;
+    for row in deferred_batch(store, cursor, policy, now())? {
+        deliver(store, owners, &row, policy.grace).await?;
     }
     Ok(())
+}
+
+fn deferred_batch(store: &FileStorage, cursor: &mut usize, policy: &Policy, at: u64) -> io::Result<Vec<DeferredMessage>> {
+    let (_, inbox) = store.load()?;
+    let (rows, next) = candidates(&inbox, policy, at, *cursor);
+    *cursor = next;
+    Ok(rows.into_iter().cloned().collect())
 }
 
 fn watch(inbox: PathBuf, receipts: PathBuf) -> notify::Result<notify::RecommendedWatcher> {
@@ -419,6 +441,53 @@ mod tests {
             task_options: None,
             state: State::Pending,
         }
+    }
+
+    #[test]
+    fn status_retry_is_bounded_by_row_age_not_failure_count() {
+        for (created, at, delay) in [(0,0,60_000),(50,1,60_000),(0,60_001,60_001),
+            (0,3_600_000,3_600_000),(0,86_400_000,3_600_000)] {
+            assert_eq!(status_retry_at(created, at), at + delay);
+        }
+        assert_eq!(status_retry_at(0, u64::MAX), u64::MAX);
+        for (reply, failed) in [(None,true),(Some(json!({"code":"rollout_unavailable"})),true),
+            (Some(json!({"status":"unknown"})),false),(Some(json!({"status":"idle"})),false)] {
+            assert_eq!(failed_status(reply.as_ref()),failed);
+        }
+    }
+
+    #[test]
+    fn missing_status_is_not_read_again_until_its_age_based_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileStorage::new(dir.path().join("inbox.json"));
+        let now = 4 * 3600 * 1000;
+        let mut inbox = Inbox::default();
+        for (id, session, created_at) in [("old", "old-session", 0), ("old-later", "old-session", 1), ("fresh", "fresh-session", now)] {
+            inbox.messages.push(DeferredMessage { id:id.into(), session_id:session.into(), created_at, ..parked() });
+        }
+        assert!(store.compare_exchange(0, &inbox).unwrap());
+        let policy = Policy {grace:0,budget:8,enabled:vec!["codex".into()]};
+        let mut cursor = 0;
+        let mut looked = Vec::new();
+        let mut delivered = Vec::new();
+        for (at, reachable, wanted) in [(now, false, 2), (now+30_000, false, 2), (now+60_000, true, 3)] {
+            for row in deferred_batch(&store, &mut cursor, &policy, at).unwrap() {
+                looked.push(row.id.clone());
+                let response = if reachable { json!({"status":"idle","lastActivityAt":at}) } else { json!({"code":"rollout_unavailable"}) };
+                if let Some(snapshot) = observed_status(&store, &row, Some(response), at).unwrap()
+                    && eligible(&row, &snapshot, false, at, policy.grace) {
+                    delivered.push(row.id.clone());
+                    replace(&store, &row, State::Admitted).unwrap();
+                }
+            }
+            assert_eq!(looked.len(), wanted, "a failed snapshot is not requested before its retry");
+        }
+        assert_eq!(delivered, ["fresh"]);
+        let (_, after) = store.load().unwrap();
+        assert_eq!(after.messages.len(), 2);
+        assert_eq!(after.messages[0].state, State::RetryAt(now + 3_600_000));
+        assert_eq!(after.messages[1].state, State::Pending, "a later row cannot overtake its own session");
+        assert!(!looked.iter().any(|id| id=="old-later"));
     }
 
     #[test]
