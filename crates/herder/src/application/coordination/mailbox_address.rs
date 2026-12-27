@@ -270,6 +270,7 @@ pub fn forward_outcome(channel: &Channel, forward: &Forward, now_ms: i64, at: &s
                     failed: None,
                     unconfirmed: false,
                     given: vec![post.seq],
+                    request_key: None,
                 })
             });
             let lines: Vec<String> = [Some(line), given].into_iter().flatten().collect();
