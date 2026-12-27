@@ -373,6 +373,8 @@ fn child_harness_does_not_inherit_herder_credentials() {
             .env("AGENT_HERDER_EMBEDDING_TOKEN", "synthetic-only")
             .env("HTTPS_PROXY", "http://fixture.invalid")
             .env("OPENAI_API_KEY", "synthetic-provider")
+            .env("AGENT_HERDER_MCP_TOKEN", "synthetic-harness")
+            .env("HERDER_MCP_TOKEN", "synthetic-harness")
             .output().unwrap();
         assert!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
             "fake harness must execute its credential boundary test successfully");
@@ -386,6 +388,8 @@ test -z "${AGENT_HERDER_EMBEDDING_TOKEN+x}" || exit 22
 test "$HTTPS_PROXY" = "http://fixture.invalid" || exit 23
 test "$OPENAI_API_KEY" = "synthetic-provider" || exit 24
 test -n "$PATH" || exit 25
+test "$AGENT_HERDER_MCP_TOKEN" = "synthetic-harness" || exit 26
+test "$HERDER_MCP_TOKEN" = "synthetic-harness" || exit 27
 printf '%s' '{"ok":true,"session_id":"session_test"}'
 "#).unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
