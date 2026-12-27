@@ -269,8 +269,9 @@ impl Edge {
             if o["origin"] != "human" {
                 store(&self.stops, &next)?;
             }
-            Command::new(&self.instance.executable)
-                .args(argv)
+            let mut command = Command::new(&self.instance.executable);
+            crate::child_env::strip_owner_credentials(command.as_std_mut());
+            command.args(argv)
                 .current_dir(row["cwd"].as_str().ok_or(BAD)?)
                 .env("CODEX_HOME", &self.instance.code_home)
                 .kill_on_drop(true)

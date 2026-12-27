@@ -70,7 +70,9 @@ fn some(usage: Usage) -> Result<Usage, Failure> {
 
 /// One turn of the smallest model; its answer carries the account's limits.
 pub async fn ask_claude(dir: &Path) -> Result<Usage, Failure> {
-    let child = Command::new(super::logins::claude_cli())
+    let mut command = Command::new(super::logins::claude_cli());
+    crate::child_env::strip_owner_credentials(command.as_std_mut());
+    let child = command
         .args(["-p", "Reply with: ok", "--model", "haiku", "--output-format", "stream-json", "--verbose"])
         .args(["--strict-mcp-config", "--tools", "", "--no-session-persistence"])
         .current_dir(std::env::temp_dir())
