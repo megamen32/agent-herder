@@ -1,8 +1,12 @@
 # Per-project model policy
 
-The launch policy decides where a project runs and with which model. This
-document describes the per-project model lists: which models a project may run
-on, and which models it must never run on.
+The Rust operator API validates and saves `allowedModels` and `deniedModels`.
+**Do not rely on these lists to block a Rust launch.** The only Rust references
+to these route fields are in the operator's policy writer and validator.
+The web UI still uses [TypeScript matching helpers](../src/project-model-gate.ts)
+in [project settings](../src/web-ui/projects-settings.tsx) and
+[model status](../src/web-ui/model-status.ts). A UI warning or a successful
+save does not establish runtime enforcement.
 
 ## Where the lists live
 
@@ -27,10 +31,24 @@ Both lists belong to one project route of the launch policy document
 }
 ```
 
-- `allowedModels` — the model ids this project may run on.
-- `deniedModels` — the model ids this project must never run on.
+Both fields are optional. The [Rust validator](../crates/herder-http/src/operator/automation/validation.rs)
+accepts up to 64 strings per list. It rejects blank strings, ASCII control
+characters and entries longer than 256 UTF-16 code units before trimming.
+It stores trimmed entries and rejects duplicates within or across the two
+lists on a route after trimming and lowercasing.
 
-Both are optional. A missing or empty `allowedModels` means **no restriction**:
+The [policy writer](../crates/herder-http/src/operator/automation/policy.rs)
+copies each omitted list from the previous route with the same key, then
+validates the merged document before saving. Send `[]` to clear a list.
+This preservation applies only to routes included in the update.
+
+## Historical TypeScript launch behavior
+
+The remainder of this guide records the former TypeScript launch path,
+including its operator workflow and deployment examples. All sections below
+describe that implementation in the present tense for reference.
+
+A missing or empty `allowedModels` means **no restriction**:
 the global model of the harness decides, exactly as before this feature.
 
 ## The rules
@@ -176,6 +194,8 @@ belongs to the working folder and the work key.
 
 ## Where the gate applies
 
+> Historical TypeScript launch sites. For current Rust handling, see [Where the lists live](#where-the-lists-live).
+
 One module decides, so a denied model cannot slip through another path:
 `src/project-model-policy.ts` holds the rules and the two lookups, and
 `src/project-model-gate.ts` is the single gate the callers use. The model
@@ -261,6 +281,8 @@ catalog: the same route resolves to a different catalog identifier on every
 runtime.
 
 ## How the operator configures it
+
+> Historical workflow. For current write semantics, see [Where the lists live](#where-the-lists-live).
 
 Everything is done in the web UI, on the **Projects** tab. For every project
 card there is a **Модели проекта** block with two sections:
