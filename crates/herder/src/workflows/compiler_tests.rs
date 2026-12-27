@@ -57,3 +57,8 @@ fn the_hand_out_workflow_compiles_and_asks_to_run_every_minute() {
     let triggers = workflow_triggers_from_source(source).unwrap();
     assert_eq!(triggers[0].cron.as_deref(), Some("* * * * *"));
 }
+
+#[test]
+fn the_nightly_live_path_workflow_compiles() {
+    compile_workflow(include_str!("../../workflows/nightly-live-path.ts")).unwrap();
+}
