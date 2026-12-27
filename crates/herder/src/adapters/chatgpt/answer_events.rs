@@ -240,7 +240,7 @@ pub fn overlay(rows: &mut Vec<NormalizedMessage>, confirmed: &Confirmed) {
             model: None,
             phase: Some("final".into()),
             completion_status: Some("finished_successfully".into()),
-            end_turn: Some(true), tools: *tools,
+            end_turn: Some(true), tools: *tools, effort: None,
         }),
     }
     if let Some(prompt) = prompt.as_ref().filter(|prompt| !rows.iter().any(|row| row.id == prompt.message_id)) {
@@ -254,7 +254,7 @@ pub fn overlay(rows: &mut Vec<NormalizedMessage>, confirmed: &Confirmed) {
             model: None,
             phase: None,
             completion_status: None,
-            end_turn: None, tools: None,
+            end_turn: None, tools: None, effort: None,
         });
     }
 }
@@ -462,7 +462,7 @@ mod tests {
     }
 
     fn row(id: &str, text: &str) -> NormalizedMessage {
-        NormalizedMessage { id: id.into(), role: Role::Assistant, text: text.into(), attachments: vec![], create_time: Some(1.0), model: None, phase: None, completion_status: None, end_turn: None, tools: None }
+        NormalizedMessage { id: id.into(), role: Role::Assistant, text: text.into(), attachments: vec![], create_time: Some(1.0), model: None, phase: None, completion_status: None, end_turn: None, tools: None, effort: None }
     }
 
     /// Live 23.12: the hidden tab showed 84 characters of an answer of 2573, with no end of the turn.

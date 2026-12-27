@@ -17,7 +17,7 @@ fn message(
         model: None,
         phase: None,
         completion_status: status.map(str::to_owned),
-        end_turn, tools: None,
+        end_turn, tools: None, effort: None,
     }
 }
 fn user(id: &str) -> NormalizedMessage {

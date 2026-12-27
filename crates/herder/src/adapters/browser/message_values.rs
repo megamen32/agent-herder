@@ -57,7 +57,7 @@ fn last_chatgpt_row_preserves_message_and_evidence() {
         id: "last".into(), role: crate::adapters::chatgpt::Role::Assistant,
         text: "ok".into(), model: Some("model".into()), create_time: Some(1.125),
         phase: Some("final".into()), completion_status: Some("done".into()),
-        end_turn: Some(true), tools: None,
+        end_turn: Some(true), tools: None, effort: None,
         attachments: vec![super::BrowserFile {
             id: "a".into(), name: "a.png".into(), mime_type: "image/png".into(), image: false,
         }],

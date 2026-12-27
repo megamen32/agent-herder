@@ -135,23 +135,25 @@ pub fn first_result(messages: &[NormalizedMessage]) -> Option<NormalizedMessage>
     messages.iter().find(|message| is_result(message)).cloned()
 }
 
-/// Only observed picker equivalents. A missing user slug can be supplied by the
-/// single finished reply in this turn. Ambiguous or unfamiliar evidence stays unset.
-pub(crate) fn turn_model(user: &NormalizedMessage, replies: &[NormalizedMessage]) -> Option<&'static str> {
-    let reply = match replies {
-        [] => None,
-        [answer] if is_result(answer) => answer.model.as_deref(),
-        _ => return None,
-    };
-    let slug = match (user.model.as_deref(), reply) {
-        (Some(a), Some(b)) if a != b => return None,
-        (selected, answered) => selected.or(answered)?,
-    };
-    match slug {
-        "gpt-6-2" => Some("6.2 Sol Instant"),
-        "gpt-6-2-thinking-wm" => Some("6.2 Sol Medium"),
+/// Pure: the picker label of a model and its thinking effort. Only pairs seen beside the picker (28.12.2026).
+/// The thinking model without an effort stands in chats set to Instant: the site itself let the model think.
+fn picker_level(model: &str, effort: Option<&str>) -> Option<&'static str> {
+    match (model, effort) {
+        ("gpt-6-2" | "gpt-6-2-instant", _) => Some("6.2 Sol Instant"),
+        ("gpt-6-2-thinking-wm", Some("standard")) => Some("6.2 Sol Medium"),
+        ("gpt-6-2-thinking-wm", Some("extended")) => Some("6.2 Sol High"),
         _ => None,
     }
+}
+
+/// Pure: the level a person's turn ran on. Its answer may hold many comments before the final message; all of them have
+/// to name one model and effort. Ambiguous or unfamiliar evidence stays unset.
+pub(crate) fn turn_model(user: &NormalizedMessage, replies: &[NormalizedMessage]) -> Option<&'static str> {
+    let answer = replies.iter().rev().find(|reply| is_result(reply))?;
+    let model = answer.model.as_deref()?;
+    let one = replies.iter().all(|reply| reply.model == answer.model && reply.effort == answer.effort);
+    let agrees = user.model.as_deref().is_none_or(|chosen| chosen == model);
+    (one && agrees).then(|| picker_level(model, answer.effort.as_deref())).flatten()
 }
 
 /// Pure: the task body of a command message, the text after the command word, trimmed. A body on the

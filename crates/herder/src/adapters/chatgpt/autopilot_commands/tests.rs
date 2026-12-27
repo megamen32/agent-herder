@@ -10,7 +10,7 @@ fn message(id: &str, role: Role, text: &str) -> NormalizedMessage {
         model: None,
         phase: None,
         completion_status: None,
-        end_turn: None, tools: None,
+        end_turn: None, tools: None, effort: None,
     }
 }
 fn answer(id: &str) -> NormalizedMessage {
@@ -465,5 +465,29 @@ fn goal_command_table() {
     for (text, expected) in cases {
         let (_, commands, _) = detect(&[user("b", "hi"), user("cmd", text)], Some("b"), &HashSet::new());
         assert_eq!(commands.into_iter().next().map(|c| c.command), expected, "{text}");
+    }
+}
+
+#[test]
+fn a_turn_names_its_level_only_when_all_its_replies_agree() {
+    let reply = |id: &str, model: &str, effort: &str| {
+        let mut m = message(id, Role::Assistant, "text");
+        (m.model, m.effort) = (Some(model.into()), Some(effort.into()));
+        m
+    };
+    let end = |model: &str, effort: &str| NormalizedMessage { model: Some(model.into()), effort: Some(effort.into()), ..answer("end") };
+    let medium = "gpt-6-2-thinking-wm";
+    let chosen = |model: &str| NormalizedMessage { model: Some(model.into()), ..user("u", "go") };
+    for (person, replies, expected) in [
+        (user("u", "go"), vec![reply("c1", medium, "standard"), reply("c2", medium, "standard"), end(medium, "standard")], Some("6.2 Sol Medium")),
+        (user("u", "go"), vec![reply("c1", medium, "extended"), end(medium, "standard")], None),
+        (user("u", "go"), vec![reply("c1", "gpt-6-2", "standard"), end(medium, "standard")], None),
+        (user("u", "go"), vec![message("c1", Role::Assistant, "text"), end(medium, "standard")], None),
+        (user("u", "go"), vec![reply("c1", medium, "standard")], None),
+        (user("u", "go"), vec![], None),
+        (chosen("gpt-6-2"), vec![end(medium, "standard")], None),
+        (chosen(medium), vec![end(medium, "extended")], Some("6.2 Sol High")),
+    ] {
+        assert_eq!(turn_model(&person, &replies), expected, "{replies:?}");
     }
 }

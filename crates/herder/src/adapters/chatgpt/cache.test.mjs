@@ -350,3 +350,19 @@ test('a final message with end_turn before the tool calls of its turn is not the
   // A reasoning model hides its calls in its thoughts: nobody can say there was none.
   assert.deepEqual((await read('f3')).f3,[true,{calls:[],hidden:true}]);
 });
+
+test('a reading keeps the thinking effort, which tells the levels of one model apart',async()=>{
+  const data=JSON.parse(await readFile(new URL('../../../tests/fixtures/chatgpt-runner/level_turn.conversation.json',import.meta.url),'utf8'));
+  data.conversation_id='abc';
+  const context=vm.createContext({performance,crypto:webcrypto,TextEncoder,TextDecoder,URL,location:{origin:'https://chatgpt.com',href:'https://chatgpt.com/c/abc',pathname:'/c/abc'},
+    setTimeout:(fn,ms)=>setTimeout(fn,ms).unref(),document:{documentElement:{dataset:{themeAccountId:'fixture',themeUserId:'user'}},readyState:'loading',querySelector:()=>null},fetch:async()=>Response.json(data)});
+  vm.runInContext('globalThis.window=globalThis',context);
+  const load=async file=>vm.runInContext(`(${await readFile(new URL(file,import.meta.url),'utf8')})`,context);
+  const native=await load('native.js'),readJs=await load('read.js');
+  const base={id:'abc',gateDenied:true,cachePolicy:{localOnly:false,reuse:15000,maxAge:30000,observeBytes:1048576},scope:createHash('sha256').update('fixture').digest('hex')};
+  await native(readJs,{...base,op:'activity',cachePolicy:{...base.cachePolicy,localOnly:true}});
+  await context.fetch('/backend-api/conversation/abc');
+  const result=await native(readJs,{...base,op:'read'});
+  assert.deepEqual(JSON.parse(JSON.stringify(result.value.messages)).map(m=>[m.role,m.effort]),
+    [['user',undefined],...Array(4).fill(['assistant','standard'])]);
+});

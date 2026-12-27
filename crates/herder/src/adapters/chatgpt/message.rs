@@ -11,6 +11,9 @@ pub struct NormalizedMessage {
     pub attachments: Vec<BrowserFile>,
     pub create_time: Option<f64>,
     pub model: Option<String>,
+    /// How hard the model was told to think; it tells the picker levels of one `model` apart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub phase: Option<String>,
     #[serde(rename = "completionStatus", skip_serializing_if = "Option::is_none")]

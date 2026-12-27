@@ -72,8 +72,10 @@ The goal is kept: its run begins with the first answer in that session. A turn a
   without the setting nothing is added. The file is read on every sweep.
 - `model` of an account with a ChatGPT browser profile is a label of the model picker, model and level, for example
   `6.2 Sol Instant`. Every message of the autopilot to a work chat names it, a pause notice and the first message of a chat the
-  task moves to as well. Without it they go out on herder's default, the free Instant, whatever the first message used. The
-  questions to the summarizer and the leader do not take it. A level above Instant spends the account's paid limits.
+  task moves to as well. Without it they stay on the level the person's own turn ran on
+  (Instant, Medium or High, read from the model and thinking effort of its answer); when that is not known they go out on
+  herder's default, the free Instant. The questions to the summarizer and the leader do not take the level. A level above
+  Instant spends the account's paid limits.
 - Every chat with an open run is read every minute, up to 5 chats a tick; of the other chats one is read a minute.
 - A work chat whose tab is closed is opened again, one chat a minute. Until then its run is
   kept by the stored record: a correction that is already decided is sent, and the time limit still counts. An answer of
