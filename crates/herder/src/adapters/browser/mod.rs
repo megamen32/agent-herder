@@ -81,13 +81,25 @@ pub enum BrowserActivity {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Provider {
+pub enum Provider {
     ChatGpt,
     DeepSeek,
     Zai,
 }
 
 impl Provider {
+    /// Controls advertised in this adapter's initialize manifest.
+    pub fn control_capabilities(self) -> serde_json::Value {
+        let mut controls = serde_json::json!({"cancelTurn":true,"permissionReply":false,"steer":false});
+        if self == Self::ChatGpt {
+            controls["sessionAttachmentDeliveryV1"] = serde_json::json!(true);
+        } else if self == Self::Zai && self.supports_attachments() {
+            controls["imageInput"] = serde_json::json!(true);
+            controls["fileInput"] = serde_json::json!(true);
+        }
+        controls
+    }
+
     /// The longest message of the site, in UTF-16 units. Measured for ChatGPT only.
     fn message_units(self) -> usize {
         match self {

@@ -73,7 +73,7 @@ async fn malformed_message_attachments_are_explicitly_refused_without_delivery()
 }
 
 #[derive(Default)]
-struct DeclaredOwner(AtomicUsize);
+struct DeclaredOwner(AtomicUsize, Option<Value>);
 impl ApplicationPort for DeclaredOwner {
     fn call<'a>(
         &'a self,
@@ -118,7 +118,8 @@ impl ApplicationPort for DeclaredOwner {
                         Some("host-b") => ("host-b", "instance-b"),
                         _ => panic!("unknown fixture host"),
                     };
-                    json!({"instances":[{"instance_ref":instance,"node_ref":host,"harness":"fixture","availability":"available","capabilities":{"controlCapabilities":{"imageInput":true,"fileInput":true}}}]})
+                    let controls = self.1.clone().unwrap_or_else(|| json!({"imageInput":true,"fileInput":true}));
+                    json!({"instances":[{"instance_ref":instance,"node_ref":host,"harness":"fixture","availability":"available","capabilities":{"controlCapabilities":controls}}]})
                 }
                 catalog::Request::Deliver(catalog::Deliver::Session {
                     session_ref,
@@ -328,6 +329,30 @@ async fn exact_declared_owner_details_advertise_the_inline_delivery_budget() {
     assert_eq!(result["admitted"], true);
     assert_eq!(fixture.0.load(Ordering::SeqCst), 1);
     server.abort();
+}
+
+/// The actual browser adapter declaration, carried through the HTTP details route.
+#[tokio::test]
+async fn browser_owner_attachment_controls_reach_the_chat_details() {
+    use herder::adapters::browser::Provider;
+    for (provider, allowed) in [(Provider::Zai, true), (Provider::DeepSeek, false), (Provider::ChatGpt, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = Arc::new(DeclaredOwner(AtomicUsize::new(0), Some(provider.control_capabilities())));
+        let panel = two_host_panel(dir.path(), fixture.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let route = routes_with_store(panel, None, false, false, attachments::Directory(Some(dir.path().join("files"))));
+        let server = tokio::spawn(async move { axum::serve(listener, route).await.unwrap() });
+        let page = reqwest::Client::builder().no_proxy().build().unwrap()
+            .get(format!("{base}/api/sessions/fixture/same-id/details?hostId=host-a"))
+            .send().await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap();
+        let view = &page["attachmentDelivery"];
+        assert_eq!(view["available"], allowed, "{provider:?}");
+        assert_eq!(view["imageInput"], allowed, "{provider:?}");
+        assert_eq!(view["fileInput"], allowed, "{provider:?}");
+        assert_eq!(fixture.0.load(Ordering::SeqCst), 0);
+        server.abort();
+    }
 }
 
 const ORDINARY_CHAT: &str = "chatgpt::c0010000-0000-4000-8000-000000000001";
