@@ -28,10 +28,13 @@ fn started() -> Instant {
     *START.get_or_init(Instant::now)
 }
 
-/// The runner took or used this tab now.
+/// The runner took or used this tab now. Herder's own look at a tab is no use of it: live 27.12 the round over old chats
+/// read every open tab again within two minutes, so all 12 tabs of pro100 counted as just used, none was ever closed, and
+/// no new chat could be created. The end of a turn (`page/hold.rs`) still counts, whoever asked for it.
 pub(in crate::adapters::browser) fn touch(browser: &str, tab: u64) {
     // The process-wide clock would make every test that takes a tab protect it for the next ones.
-    if cfg!(test) { return; }
+    if cfg!(test) && !browser.starts_with("browser-idle-") { return; }
+    if !super::sessions::read_gap::asker().uses_the_tab() { return; }
     let _ = started();
     if let Ok(mut map) = used().lock() {
         map.insert((browser.to_owned(), tab), Instant::now());

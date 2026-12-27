@@ -158,3 +158,18 @@ async fn the_page_script_of_a_lost_lease_is_saved_for_the_new_one_before_the_com
         assert_eq!(tools.last(), Some(&"browser_cdp"), "{scope}: the command runs after the script is heard: {tools:?}");
     }
 }
+
+/// Live 27.12.2026: the round over old chats claimed each open tab of pro100 every two minutes; each claim counted as a
+/// use, so no tab was ever idle and the full profile refused every new chat.
+#[tokio::test]
+async fn only_a_requested_read_makes_a_tab_recently_used() {
+    use crate::adapters::browser::{idle_tabs::used_ago, sessions::read_gap::{Asker, asked_by}};
+    for (asker, browser, used) in [(Asker::Background, "browser-idle-round", false), (Asker::Requested, "browser-idle-asked", true)] {
+        let fake = Arc::new(FakeMcp::default());
+        asked_by(asker, async {
+            let page = PageConnection::claim_bezbrowser(fake.clone(), browser.into(), identity(), Some("bezbrowser-tab-7"), "https://chatgpt.com", None, None).await.unwrap();
+            page.close().await;
+        }).await;
+        assert_eq!(used_ago(browser, 7).is_some(), used, "{asker:?}");
+    }
+}

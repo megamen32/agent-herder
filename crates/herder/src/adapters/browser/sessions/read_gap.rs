@@ -47,6 +47,10 @@ impl Asker {
     pub(in crate::adapters::browser) fn of(params: &serde_json::Value) -> Self {
         if params["background"] == true { Self::Background } else { Self::Requested }
     }
+    /// Pure: whether a look at a tab counts as a use that keeps it open; herder's own round does not.
+    pub(in crate::adapters::browser) fn uses_the_tab(self) -> bool {
+        self == Self::Requested
+    }
     fn other(self) -> Self {
         match self { Self::Requested => Self::Background, Self::Background => Self::Requested }
     }
@@ -64,7 +68,7 @@ pub(in crate::adapters::browser) async fn asked_by<T>(asker: Asker, work: impl F
 }
 
 /// The asker of the current call.
-pub(super) fn asker() -> Asker {
+pub(in crate::adapters::browser) fn asker() -> Asker {
     ASKER.try_with(|asker| *asker).unwrap_or(Asker::Requested)
 }
 
@@ -456,6 +460,12 @@ mod tests {
         for params in [json!({"id":"c"}), json!({"id":"c","background":false}), json!(null)] {
             assert_eq!(Asker::of(&params), Asker::Requested, "{params}");
         }
+    }
+
+    #[test]
+    fn only_a_requested_look_is_a_use_of_the_tab() {
+        assert!(Asker::Requested.uses_the_tab());
+        assert!(!Asker::Background.uses_the_tab());
     }
 
     #[test]
