@@ -365,7 +365,7 @@ impl Writer<'_> {
             return Err(DENIED);
         }
         let owned = drafts.remove(sid);
-        let proof = owned.as_ref().map(|(_, v, _, _)| v.clone());
+        let original = owned.as_ref().map(|(_, proof, cwd, age)| (proof.clone(), cwd.clone(), *age));
         let attached = match owned {
             Some((conn, authority, _, age)) => {
                 let workspace = json!({"workspacePath":self.cwd,"workspaceIdentity":self.cwd,"workspaceKey":self.cwd});
@@ -385,9 +385,28 @@ impl Writer<'_> {
             }),
         };
         let mut sub = attached.map_err(|_| DENIED)?;
-        let authority = proof.as_ref().map_or(Authority::Loaded, Authority::Draft);
-        let result = self.mutate(rt, &j, &mut sub, authority, cancel, p.input_id.as_deref(), o);
-        rt.block_on(sub.close());
+        let authority = original.as_ref().map_or(Authority::Loaded, |(proof, _, _)| Authority::Draft(proof));
+        let mut rejected = None;
+        let result = self.mutate(rt, &j, &mut sub, authority, cancel, p.input_id.as_deref(), o, &mut rejected);
+        let mut sub = Some(sub);
+        if let (Some((proof, cwd, age)), Some(settled)) = (original, rejected)
+            && cwd == self.cwd
+            && !(self.stopped)(sid)
+        {
+            // Return only the original create connection, under the exact settled journal fence.
+            // A changed fence or failed detach cannot restore draft authority.
+            let _ = self.lease.event(&settled, || {
+                let subscription = sub.take().ok_or_else(|| io::Error::other("draft subscription"))?;
+                let conn = rt
+                    .block_on(subscription.transport.detach())
+                    .map_err(|_| io::Error::other("draft detach"))?;
+                drafts.insert(sid.to_owned(), (conn, proof, cwd, age));
+                Ok(())
+            });
+        }
+        if let Some(sub) = sub {
+            rt.block_on(sub.close());
+        }
         result
     }
 
@@ -416,7 +435,7 @@ impl Writer<'_> {
     /// The queued write on a proven subscription, fenced: stage, then the native command
     /// inside `Store::send`. Shared by the Writer; the cold handoff calls `stage` and `native`
     /// inside its own fence, so it never takes the journal lock twice.
-    pub(crate) fn mutate(
+    fn mutate(
         &self,
         rt: &Runtime,
         j: &Journal,
@@ -425,20 +444,33 @@ impl Writer<'_> {
         cancel: bool,
         target: Option<&str>,
         o: &Value,
+        rejected: &mut Option<Journal>,
     ) -> Reply {
         let staged = self.stage(rt, j, sub, authority, cancel, target, o)?;
         let (key, sid) = staged.fence();
         let mut result = None;
-        self.lease
+        let settled = self
+            .lease
             .send(j, sid, key, || {
-                let (receipt, reply) = self.native(rt, sub, &staged)?;
-                result = Some(reply);
+                let (receipt, reply, corroborated) = self.native(rt, sub, &staged)?;
+                result = Some((reply, corroborated));
                 Ok(receipt)
             })
             .map_err(|_| UNKNOWN)?;
-        let reply = result.ok_or(UNKNOWN)?;
+        let (reply, corroborated) = result.ok_or(UNKNOWN)?;
         match reply["rejected"].as_str() {
-            Some(reason) => Err(refusal(reason)),
+            Some(reason) => {
+                if corroborated && matches!(authority, Authority::Draft(_))
+                    && matches!(&staged, Staged::Send { .. })
+                    && settled.owner == Backend::Rust && settled.generation == self.generation
+                    && settled.pending.is_none()
+                    && settled.sessions.get(key).is_some_and(|session| session == sid)
+                    && settled.receipts.get(key).is_some_and(|receipt| receipt == "rejected")
+                {
+                    *rejected = Some(settled);
+                }
+                Err(refusal(reason))
+            }
             None => Ok(match &staged {
                 Staged::Send { key, sid, input, .. } => self.confirmed(sid, input, key, reply),
                 Staged::Cancel { .. } => reply,
@@ -550,7 +582,7 @@ impl Writer<'_> {
     /// The native command of a staged write, on the proven subscription. Returns the journal
     /// receipt and the Writer's reply; the stop is read after the send. A
     /// proven native refusal is a settled command too: its reply holds the reason in `rejected`.
-    pub(crate) fn native(&self, rt: &Runtime, sub: &mut QueueSubscription, staged: &Staged) -> io::Result<(String, Value)> {
+    pub(crate) fn native(&self, rt: &Runtime, sub: &mut QueueSubscription, staged: &Staged) -> io::Result<(String, Value, bool)> {
         let t = &mut sub.transport;
         match staged {
             Staged::Cancel { sid, .. } => {
@@ -562,15 +594,21 @@ impl Writer<'_> {
                 if reply.payload == false || reply.payload["ok"] == false {
                     return Err(io::Error::other("stop"));
                 }
-                Ok(("stopped".into(), json!({"ok": true})))
+                Ok(("stopped".into(), json!({"ok": true}), false))
             }
             Staged::Send { key: k, sid, input, command, envelope } => {
                 let ack = rt
                     .block_on(t.rpc("sendConversationCommandV4", json!({"envelope": envelope})))
                     .map_err(|_| io::Error::other("send"))?;
-                let dropped = || self.stored(sid, input, k, 5).is_some_and(|a| a["state"] == "failed");
-                if let Some(reason) = rejection(&ack, command, dropped) {
-                    return Ok(("rejected".into(), json!({"ok": false, "rejected": reason})));
+                let dropped = std::cell::LazyCell::new(|| {
+                    self.stored(sid, input, k, 5).is_some_and(|a| a["state"] == "failed")
+                });
+                if let Some(reason) = rejection(&ack, command, || *dropped) {
+                    // A clean rejection settles the journal even without proof of a reusable draft.
+                    let corroborated = ack.get("sessionId").is_none_or(|s| s == sid.as_str())
+                        && ack.get("inputId").is_none_or(|i| i == input.as_str())
+                        && *dropped;
+                    return Ok(("rejected".into(), json!({"ok": false, "rejected": reason}), corroborated));
                 }
                 let r = receipt(&ack, command, sid, input).ok_or(io::Error::other("ack"))?;
                 let mut reply = r.clone();
@@ -578,7 +616,7 @@ impl Writer<'_> {
                     reply["ok"] = json!(false);
                     reply["held"] = json!(true);
                 }
-                Ok((r.to_string(), reply))
+                Ok((r.to_string(), reply, false))
             }
         }
     }
