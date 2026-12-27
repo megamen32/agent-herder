@@ -112,3 +112,5 @@ mod app_ask_fail;
 
 #[cfg(test)]
 mod tests;
+
+pub use autopilot::{InstanceSource, publish_running_source};
