@@ -172,6 +172,34 @@ fn first_send_into_a_new_draft_and_a_queue_send_into_another_directory_reach_nat
     );
 }
 
+/// A definitive first-input refusal leaves the new session empty. A separate input should
+/// reach the same native draft, rather than being refused as a loaded session without history.
+#[test]
+fn a_refused_first_input_does_not_block_the_next_input_into_the_owned_draft() {
+    let (fixture, _) = projects();
+    let fake = Fake::spawn(
+        &fixture.server_root(),
+        Scenario { refuse_first_send: true, ..Scenario::default() },
+    );
+    let requests = [
+        create(10, &fixture.cwd, "draft"),
+        send(11, FIRST, json!({"queue": true, "inputId": "d1", "message": "first"})),
+        send(12, FIRST, json!({"queue": true, "inputId": "d2", "message": "second"})),
+    ];
+    let (_, replies) = run_writer(&fixture, &requests);
+    assert_eq!(replies[0]["result"]["id"], FIRST, "{}", replies[0]);
+    assert_eq!(replies[1]["error"]["code"], -32000, "{}", replies[1]);
+    assert!(replies[1]["error"]["data"]["reason"].as_str().unwrap().contains("modelUnavailable"));
+    assert_eq!(fake.creates(), 1);
+    assert_eq!(replies[2]["result"]["ok"], true, "{}", replies[2]);
+    let sent = fake.sent();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0]["sessionId"], FIRST);
+    assert_eq!(sent[1]["sessionId"], FIRST);
+    assert_ne!(sent[0]["commandId"], sent[1]["commandId"]);
+    assert!(fixture.journal().pending.is_none());
+}
+
 /// The owner reads this state before the first send and refuses an unobserved session.
 #[test]
 fn a_new_draft_without_a_native_row_is_observed_as_loaded_and_idle() {
