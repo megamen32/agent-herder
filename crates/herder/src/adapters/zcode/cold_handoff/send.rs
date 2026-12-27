@@ -59,7 +59,7 @@ pub fn run(
         .stage(rt, journal, &mut prepared.subscription, Authority::Prepared(&prepared.before), false, None, options)
         .ok()
         .and_then(|staged| writer.native(rt, &mut prepared.subscription, &staged).ok())
-        .map(|(_, reply)| reply);
+        .map(|(_, reply, _)| reply);
     rt.block_on(prepared.close());
     settle(reply, input)
 }

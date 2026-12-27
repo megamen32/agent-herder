@@ -272,6 +272,7 @@ try {
     const section=settingsPage.getByRole('region',{name:'Подключение к центру уведомлений'});
     const button=section.getByRole('button',{name:/Проверить (сохранённую запись|отзыв)/});
     await button.waitFor({timeout:8000});
+    assert.match(await section.innerText(), /Запуск проекта из центра уведомлений недоступен/);
     await section.getByRole('textbox',{name:'Адрес центра уведомлений'}).fill('https://unsaved.fixture');
     await button.click();
     await settingsPage.waitForFunction(()=>[...document.querySelectorAll('button')].some(b=>/Проверить (сохранённую запись|отзыв)/.test(b.textContent)&&!b.disabled));

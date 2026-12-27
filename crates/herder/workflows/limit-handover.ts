@@ -29,9 +29,10 @@ export function nextMove(item: Item | null, reading: Reading, time: number) {
   if (item.phase !== "asking" && item.phase !== "answered") return "wait";
   const left = item.reset - time;
   if (left <= -15 * minute || reading?.status === "ok" && left > 0) return "return";
-  if (!item.report) return "wait";
+  if (!item.report && item.phase === "asking") return "wait";
   if (left <= 0 || reading?.status === "ok") return "return";
-  return item.phase === "answered" && time >= (item.retryAt ?? 0) && item.rounds < 6 && left > 10 * minute
+  return item.phase === "answered" && item.report.trim().split("\n").pop()?.trim() !== "NO_WORK_LEFT"
+    && time >= (item.retryAt ?? 0) && left > 10 * minute
     && reading?.status === "limited" && reading.resets_at_ms === item.reset ? "continue" : "wait";
 }
 
@@ -112,9 +113,14 @@ export default async function main() {
   if (!claim) return "already claimed";
   const route = c.route.map(place => ({ instance: place.instance_ref, model: place.model, cwd: c.folder, retries: 0 }));
   try {
-    const answer = await ask(prompt + (child ? "\nContinue. Last report:\n" + active.report : ""),
+    const answer = await ask(prompt + (child ? "\nContinue. Last report:\n" + active.report : "")
+      + "\nOnly when no work remains, finish your report with NO_WORK_LEFT on its own line.",
       { route, session: child, onlyUnsent: true, questions: false, maxMs: left + 15 * minute });
-    if (answer?.trim()) await save(key, { ...active, phase: "answered", report: answer }, claim.revision);
+    if (typeof answer === "string") {
+      const report = answer.trim() || active.report;
+      const retryAt = report === active.report ? await now() + 5 * minute : 0;
+      await save(key, { ...active, phase: "answered", report, retryAt }, claim.revision);
+    }
   } catch (error) {
     const retry = afterFailure(active, item?.failures ?? 0, error, await now());
     if (retry) await save(key, retry, claim.revision);

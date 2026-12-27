@@ -172,6 +172,98 @@ fn first_send_into_a_new_draft_and_a_queue_send_into_another_directory_reach_nat
     );
 }
 
+/// A definitive first-input refusal leaves the new session empty. A separate input should
+/// reach the same native draft, rather than being refused as a loaded session without history.
+#[test]
+fn a_refused_first_input_does_not_block_the_next_input_into_the_owned_draft() {
+    let (fixture, _) = projects();
+    let fake = Fake::spawn(
+        &fixture.server_root(),
+        Scenario { refuse_first_send: true, ..Scenario::default() },
+    );
+    let requests = [
+        create(10, &fixture.cwd, "draft"),
+        send(11, FIRST, json!({"queue": true, "inputId": "d1", "message": "first"})),
+        send(12, FIRST, json!({"queue": true, "inputId": "d2", "message": "second"})),
+    ];
+    let (_, replies) = run_writer(&fixture, &requests);
+    assert_eq!(replies[0]["result"]["id"], FIRST, "{}", replies[0]);
+    assert_eq!(replies[1]["error"]["code"], -32000, "{}", replies[1]);
+    assert!(replies[1]["error"]["data"]["reason"].as_str().unwrap().contains("modelUnavailable"));
+    assert_eq!(fake.creates(), 1);
+    assert_eq!(replies[2]["result"]["ok"], true, "{}", replies[2]);
+    let sent = fake.sent();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0]["sessionId"], FIRST);
+    assert_eq!(sent[1]["sessionId"], FIRST);
+    assert_ne!(sent[0]["commandId"], sent[1]["commandId"]);
+    assert!(fixture.journal().pending.is_none());
+}
+
+#[test]
+fn a_refused_first_input_is_not_sent_again() {
+    let (fixture, _) = projects();
+    let fake = Fake::spawn(&fixture.server_root(), Scenario { refuse_first_send: true, ..Scenario::default() });
+    let first = json!({"queue":true,"inputId":"d1","message":"first"});
+    let (_, replies) = run_writer(&fixture, &[
+        create(10, &fixture.cwd, "draft"), send(11, FIRST, first.clone()), send(12, FIRST, first),
+    ]);
+    assert_eq!(replies[0]["result"]["id"], FIRST);
+    assert_eq!(replies[1]["error"]["code"], -32000);
+    assert_eq!(replies[2]["error"]["code"], -32000, "{}", replies[2]);
+    assert_eq!(fake.sends(), 1);
+    assert!(fixture.journal().pending.is_none());
+}
+
+#[test]
+fn an_uncertain_refusal_or_failed_detach_or_changed_proof_never_restores_the_draft() {
+    let refused = |ack, missing| Scenario {
+        refuse_first_send: true,
+        refusal_ack: Some(ack),
+        omit_refused_input: missing,
+        ..Scenario::default()
+    };
+    for (scenario, first_code, pending) in [
+        (refused(r#"{"status":"rejected"}"#, true), -32000, false),
+        (refused(r#"{"status":"rejected","sessionId":"other"}"#, false), -32000, false),
+        (refused(r#"{"inputId":"other"}"#, false), -32000, false),
+        (refused(r#"{"commandId":"other"}"#, false), -32001, true),
+        (Scenario { refuse_first_send: true, omit_refused_input: true, ..Scenario::default() }, -32001, true),
+        (Scenario { drop_on_send: true, ..Scenario::default() }, -32001, true),
+        (Scenario { refuse_first_send: true, refuse_unsubscribe: true, ..Scenario::default() }, -32000, false),
+        (Scenario { refuse_first_send: true, changed_draft_trace: true, ..Scenario::default() }, -32000, false),
+    ] {
+        let (fixture, _) = projects();
+        let fake = Fake::spawn(&fixture.server_root(), scenario);
+        let (_, replies) = run_writer(&fixture, &[
+            create(10, &fixture.cwd, "draft"),
+            send(11, FIRST, json!({"queue":true,"inputId":"d1","message":"first"})),
+            send(12, FIRST, json!({"queue":true,"inputId":"d2","message":"second"})),
+        ]);
+        assert_eq!(replies[0]["result"]["id"], FIRST, "{}", replies[0]);
+        assert_eq!(replies[1]["error"]["code"], first_code, "{}", replies[1]);
+        assert!(replies[2].get("error").is_some(), "{}", replies[2]);
+        assert_eq!(fake.sends(), 1, "no second native command");
+        assert_eq!(fixture.journal().pending.is_some(), pending);
+    }
+}
+
+#[test]
+fn an_accepted_first_input_consumes_the_draft_and_the_next_uses_loaded_history() {
+    let (fixture, _) = projects();
+    let fake = Fake::spawn(&fixture.server_root(), Scenario::default());
+    let (_, replies) = run_writer(&fixture, &[
+        create(10, &fixture.cwd, "draft"),
+        send(11, FIRST, json!({"queue":true,"inputId":"d1","message":"first"})),
+        send(12, FIRST, json!({"queue":true,"inputId":"d2","message":"second"})),
+    ]);
+    assert_eq!(replies[0]["result"]["id"], FIRST);
+    assert_eq!(replies[1]["result"]["ok"], true, "{}", replies[1]);
+    assert_eq!(replies[2]["result"]["ok"], true, "{}", replies[2]);
+    assert_eq!(fake.sends(), 2);
+    assert!(fixture.journal().pending.is_none());
+}
+
 /// The owner reads this state before the first send and refuses an unobserved session.
 #[test]
 fn a_new_draft_without_a_native_row_is_observed_as_loaded_and_idle() {
