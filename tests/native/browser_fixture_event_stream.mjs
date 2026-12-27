@@ -14,3 +14,10 @@ export function eventStream(response, send, receiptUnavailable) {
   line("[DONE]");
   return response.end();
 }
+
+
+// The fake page's request body is part of the network observer's receipt.
+export function conversationRequestBody(chatId, result) {
+  return { action: "next", conversation_id: chatId || null, fixture_chat: result.id,
+    messages: result.withholdVisibleReceipt ? [] : [{ id: result.rows[0].id, author: { role: "user" }, content: { content_type: "text", parts: [result.rows[0].text] } }] };
+}
