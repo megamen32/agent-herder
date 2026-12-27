@@ -96,6 +96,9 @@ impl DependencyRegistry {
     /// Replaces the source of the same instance. The whole resulting list gets the same
     /// validation as `configure`; on error the previous list stays in place.
     pub fn replace(&self, source: Arc<DependencySource>) -> std::result::Result<(), &'static str> {
+        self.replace_after(source, || Ok(()))
+    }
+    pub(crate) fn replace_after(&self, source: Arc<DependencySource>, admit: impl FnOnce() -> std::result::Result<(), &'static str>) -> std::result::Result<(), &'static str> {
         let mut guard = self.write();
         let current = guard.as_ref().ok_or("dependency_registry_unavailable")?;
         let same = |other: &DependencySource| {
@@ -109,6 +112,7 @@ impl DependencyRegistry {
         let mut next: Vec<Arc<DependencySource>> = current.iter().cloned().collect();
         next[index] = source;
         validate_source_set(&source_facts(&next)?)?;
+        admit()?;
         *guard = Some(Arc::new(next));
         Ok(())
     }

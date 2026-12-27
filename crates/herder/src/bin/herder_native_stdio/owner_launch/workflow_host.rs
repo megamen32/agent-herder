@@ -29,15 +29,19 @@ pub(crate) fn open_workflow_host(
             cwd: workspace.to_string_lossy().into_owned(),
             reads: std::sync::OnceLock::new(),
         });
+    Ok(Arc::new(match native_exec {
+        Some(native) => application.with_native_exec(native),
+        None => application,
+    }))
+}
+
+pub(crate) fn activate_workflows(application: &Arc<WorkflowApplication>) {
     // Registers the minute autopilot cron only when its flag is on; otherwise nothing is written.
     // A broken settings document is reported here and never stops the owner from starting.
     for line in application.register_autopilot_discovery_at_startup() {
         herder::qlog!("{line}");
     }
-    Ok(Arc::new(match native_exec {
-        Some(native) => application.with_native_exec(native),
-        None => application,
-    }))
+    application.start_tick();
 }
 
 pub(crate) struct CodexWorkflowReader {

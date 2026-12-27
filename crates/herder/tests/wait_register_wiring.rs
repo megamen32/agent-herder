@@ -25,7 +25,13 @@ fn native_opencode_serves_workflows_and_starts_the_engine() {
         include_str!("../src/bin/herder_native_stdio/owner_native_opencode/port.rs"),
     );
     assert!(owner.contains("open_workflow_host("));
-    assert!(owner.contains("workflows.start_tick()"));
-    assert!(owner.contains("workflows.attach_reads(app.clone())"));
+    let host = include_str!("../src/bin/herder_native_stdio/owner_launch/workflow_host.rs");
+    let publication = include_str!("../src/bin/herder_native_stdio/owner_multi/publication.rs");
+    let (prepare, activation) = owner.split_once("let activate = move ||").unwrap();
+    assert!(!prepare.contains("start_tick()"));
+    assert!(activation.contains("workflows.attach_reads(reads)"));
+    assert!(activation.contains("activate_workflows(&workflows)"));
+    assert!(host.split_once("fn activate_workflows").unwrap().1.contains("application.start_tick()"));
+    assert!(publication.find("self.replace(").unwrap() < publication.find("activate();").unwrap());
     assert!(owner.contains("self.workflows.call(identity, request).await"));
 }

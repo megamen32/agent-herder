@@ -100,6 +100,15 @@ pub async fn build(
     opened: OpenedOwner,
     registry: Arc<DependencyRegistry>,
 ) -> Result<BoundOwner, Box<dyn std::error::Error>> {
+    let (binding, activate) = prepare(opened, registry).await?;
+    activate();
+    Ok(binding)
+}
+
+pub(super) async fn prepare(
+    opened: OpenedOwner,
+    registry: Arc<DependencyRegistry>,
+) -> Result<(BoundOwner, impl FnOnce() + Send), Box<dyn std::error::Error>> {
     let instance = InstanceRef {
         node: NodeRef(opened.owner.node.clone()),
         instance_id: opened.owner.instance.clone(),
@@ -274,7 +283,6 @@ pub async fn build(
         &opened.owner.cwd,
         native_exec,
     )?;
-    workflows.start_tick();
     let app = Arc::new(OwnerApp {
         models: super::owner_policy::models::Reader::new(
             super::owner_policy::models::Source::OpenCode(control.control.connection().clone()),
@@ -294,14 +302,18 @@ pub async fn build(
     });
     let app = super::owner_coordination::mount(app, &instance.node.0, authority.caller_session());
     // After the mount, so that `herder()` in a workflow reaches mail and goals too.
-    let _ = workflows.attach_reads(app.clone());
+    let reads = app.clone();
+    let activate = move || {
+        let _ = workflows.attach_reads(reads);
+        super::owner_launch::activate_workflows(&workflows);
+    };
     let server = ScopedTaskServer::new(identity.clone(), grants, authority, app)
         .with_request_limit(opened.owner.request_limit)
         .with_owner_label(instance.instance_id.clone())
         .with_saturated_stop_hold()
         .with_create_policy(policy.clone())
         .with_reconciler(reconciler);
-    Ok(BoundOwner {
+    Ok((BoundOwner {
         seat: Default::default(),
         canonical_chat_owner: false,
         callback_mode: Some(catalog::DeliveryMode::Queue),
@@ -322,7 +334,7 @@ pub async fn build(
         instance,
         caller_session: opened.owner.caller_session.clone(),
         startup_reason: None,
-    })
+    }, activate))
 }
 pub async fn serve(opened: OpenedOwner) -> Result<(), Box<dyn std::error::Error>> {
     let registry = Arc::new(DependencyRegistry::new());

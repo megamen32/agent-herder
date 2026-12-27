@@ -83,7 +83,7 @@ fn down_native_claim_seat_reports_restart_hint_without_changing_action_or_reason
         let actions = plan::plan(std::slice::from_ref(&seat), std::slice::from_ref(&want));
         assert_eq!(actions, vec![("i".into(), expected_action)]);
         let entries = vec![("i".into(), want, std::path::PathBuf::from("/fixture.json"))];
-        let table = status_table(&actions, &[seat], &entries, &memory, 7);
+        let table = status_table(&actions, &[seat], &entries, &memory, 7, &Default::default());
         let document = status::document(&table.rows, &[]);
         let row = &document["instances"][0];
         assert_eq!(row["state"], expected_state);
@@ -94,6 +94,26 @@ fn down_native_claim_seat_reports_restart_hint_without_changing_action_or_reason
         } else {
             assert!(row.get("reason").is_none());
         }
+    }
+}
+
+#[test]
+fn only_an_active_retry_for_the_same_profile_suppresses_restart() {
+    let profile = owner(json!({"kind":"opencode","ahap_base_url":"http://127.0.0.1:1"}));
+    let down = Seat { available:false, reason:Some("offline".into()), ..native_seat(&profile) };
+    let memory = Memory { failures:Default::default(), outcomes:Default::default(), busy:Default::default(), shown:Default::default(), last_document:None };
+    for (active, desired, reason) in [
+        (Some("f"), "f", "offline"),
+        (None, "f", "offline; restart required to retry native startup"),
+        (Some("other"), "f", "offline; restart required to retry native startup"),
+        (Some("f"), "changed", "profile settings changed"),
+    ] {
+        let want = Wanted { fingerprint:desired.into(), ..wanted(&profile) };
+        let seats = std::slice::from_ref(&down);
+        let actions = plan::plan(seats, std::slice::from_ref(&want));
+        let retries = active.into_iter().map(|f| ("i".into(), f.into())).collect();
+        let table = status_table(&actions, seats, &[("i".into(), want, Default::default())], &memory, 7, &retries);
+        assert_eq!(table.shown["i"].1.as_deref(), Some(reason));
     }
 }
 

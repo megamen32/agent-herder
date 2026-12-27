@@ -237,6 +237,7 @@ impl Ownership {
         primary: &Peer,
         readers: &[Reader],
         live: Option<&LiveOwners>,
+        retry: bool,
     ) -> Result<Option<Value>> {
         let Some(launcher) = &self.launcher else {
             return Ok(None);
@@ -247,9 +248,20 @@ impl Ownership {
                 adapters.push(b.report());
                 continue;
             }
-            if live.is_some_and(|owners| {
-                b.waiting(owners) || b.startup.as_ref().is_some_and(|p| !owners.still_wanted(p))
-            }) {
+            if let Some(profile) = &b.startup {
+                let owners = live.ok_or("missing embedded owner roster")?;
+                let bound = owners.bind_startup(profile, &b.store, &b.journal, retry,
+                    |v| verified(v, &b.node, &b.instance, &b.kind)).await;
+                match bound {
+                    Ok(Some(journal)) => {
+                        b.journal = journal;
+                        b.startup = None;
+                        adapters.push(b.report());
+                    }
+                    Ok(None) => (),
+                    Err(error) if retry => herder::qlog!("herder-http: OpenCode still unavailable: {error}"),
+                    Err(error) => return Err(error.into()),
+                }
                 continue;
             }
             let args = json!({"node_ref":b.node});
@@ -294,17 +306,7 @@ impl Ownership {
         let Some(live) = live else { return };
         while self.embedded_opencode() {
             tokio::time::sleep(Duration::from_secs(2)).await;
-            for b in &self.bindings {
-                let Some(profile) = &b.startup else { continue };
-                if b.waiting(&live)
-                    && live.still_wanted(profile)
-                    && b.store.load().is_ok_and(|current| current == b.journal)
-                    && let Err(error) = live.reconnect(profile.clone()).await
-                {
-                    herder::qlog!("herder-http: OpenCode still unavailable: {error}");
-                }
-            }
-            match self.bind(primary, &readers(), Some(&live)).await {
+            match self.bind(primary, &readers(), Some(&live), true).await {
                 Ok(value) => {
                     report.send_replace(value);
                 }
@@ -341,17 +343,6 @@ impl Ownership {
 }
 
 impl Binding {
-    fn waiting(&self, live: &LiveOwners) -> bool {
-        self.startup.as_ref().is_some_and(|profile| {
-            live.seats().iter().any(|seat| {
-                seat.instance == self.instance
-                    && !seat.available
-                    && seat.principal == profile.owner.principal
-                    && seat.fingerprint == profile.fingerprint
-            })
-        })
-    }
-
     fn report(&self) -> Value {
         json!({"node":self.node,"instance":self.instance,"harness":self.kind,"owner":"rust","generation":self.journal.generation})
     }

@@ -11,6 +11,9 @@ use herder::adapters::ahap::{ReplaceError, RunnerLaunch};
 use herder::workflows::{InstanceSource, publish_running_source};
 use std::time::Duration;
 
+#[path = "publication.rs"]
+mod publication;
+
 /// Why a runner swap did not happen.
 #[derive(Debug)]
 pub enum SwapError {
@@ -237,6 +240,7 @@ async fn assemble(
 /// process serves; each request reads the owners as they are at that moment.
 #[derive(Clone)]
 pub struct LiveOwners {
+    retries: Arc<std::sync::RwLock<HashMap<String, String>>>,
     desired_profiles: Arc<std::sync::RwLock<Option<std::collections::HashMap<String, String>>>>,
     roster: Arc<Roster<BoundOwner>>,
     caller_instances: Arc<std::sync::RwLock<Option<std::collections::HashSet<String>>>>,
@@ -260,15 +264,6 @@ fn caller_owner_counts(
 impl LiveOwners {
     pub(crate) fn set_desired_profiles(&self, profiles: std::collections::HashMap<String, String>) {
         *self.desired_profiles.write().unwrap_or_else(|e| e.into_inner()) = Some(profiles);
-    }
-
-    pub fn still_wanted(&self, profile: &OpenedOwner) -> bool {
-        let desired = self.desired_profiles.read().unwrap_or_else(|e| e.into_inner());
-        desired.as_ref().is_none_or(|profiles| {
-            profiles.get(&profile.owner.instance).is_some_and(|fingerprint| {
-                Some(fingerprint) == profile.fingerprint.as_ref()
-            })
-        })
     }
 
     // Removed runners stay alive until restart, but cannot vouch for new callers.
@@ -317,34 +312,40 @@ impl LiveOwners {
     /// Starts one more owner. Nothing is left half added on error: the owner is
     /// pushed to the roster last, after every registration has succeeded.
     pub async fn add(&self, profile: OpenedOwner) -> Result<(), String> {
-        // One admission at a time, so the duplicate check and the push cannot interleave.
+        self.check_add(&profile.owner.principal, &profile.owner.instance)?;
+        let list_config = list_configs(std::slice::from_ref(&profile));
+        let source = launched_source(&profile);
+        let registry = self.registry.clone();
+        let runtime = self.runtime.clone();
+        let mut binding = tokio::task::spawn_blocking(move || build_one(profile, registry, &runtime))
+            .await
+            .map_err(|error| error.to_string())??;
+        if !binding.adapter_available {
+            return Err(unavailable_reason(&binding));
+        }
         let _admission = self.admission.lock().await;
+        self.check_add(&binding.policy.principal.0, &binding.instance.instance_id)?;
+        self.admit_new(&mut binding, &list_config)?;
+        self.roster.push(binding);
+        publish_running_source(source);
+        super::port::FleetPort::attach(&self.roster);
+        Ok(())
+    }
+
+    fn check_add(&self, principal: &str, instance: &str) -> Result<(), String> {
         let current = self.roster.owners();
         let existing: Vec<(&str, &str)> = current
             .iter()
             .map(|b| (b.policy.principal.0.as_str(), b.instance.instance_id.as_str()))
             .collect();
-        admissible(
-            &existing,
-            (profile.owner.principal.as_str(), profile.owner.instance.as_str()),
-        )
-        .map_err(str::to_owned)?;
-        let list_config = list_configs(std::slice::from_ref(&profile));
-        let source = launched_source(&profile);
-        let registry = self.registry.clone();
-        let runtime = self.runtime.clone();
-        let built = tokio::task::spawn_blocking(move || build_one(profile, registry, &runtime))
-            .await
-            .map_err(|error| error.to_string())?;
-        let mut binding = built?;
-        // A dead adapter is not seated: the watcher retries the profile later.
-        if !binding.adapter_available {
-            return Err(unavailable_reason(&binding));
-        }
+        admissible(&existing, (principal, instance)).map_err(str::to_owned)
+    }
+
+    fn admit_new(&self, binding: &mut BoundOwner, list_config: &HashMap<String, serde_json::Value>) -> Result<(), String> {
         self.limits
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
-            .apply(&mut binding, &list_config);
+            .apply(binding, list_config);
         // The registry is the first registration: it can still refuse the owner.
         self.registry
             .add(binding.source.clone())
@@ -353,12 +354,9 @@ impl LiveOwners {
             .add(binding.driver_owner())
             .map_err(str::to_owned)?;
         herder::application::completion::extend_callback_delivery(
-            crate::local_owner::callback_routes(std::iter::once(&binding)),
+            crate::local_owner::callback_routes(std::iter::once(&*binding)),
         );
-        self.waker.admit(&binding);
-        self.roster.push(binding);
-        publish_running_source(source);
-        super::port::FleetPort::attach(&self.roster);
+        self.waker.admit(binding);
         Ok(())
     }
 
@@ -397,14 +395,9 @@ impl LiveOwners {
     /// Rebuilds one owner from its profile. Nothing changes unless the new owner is available;
     /// otherwise the old seat stays and the reason comes back.
     pub async fn reconnect(&self, profile: OpenedOwner) -> Result<(), String> {
-        let _admission = self.admission.lock().await;
-        let claimed = owner_launch::has_native_opencode_binding(&profile.owner)
-            && profile.owner.opencode_recovery.is_some();
-        let original = claimed.then(|| profile.clone());
         let instance = profile.owner.instance.clone();
-        let index = self
-            .roster
-            .owners()
+        let snapshot = self.roster.owners();
+        let index = snapshot
             .iter()
             .position(|binding| binding.instance.instance_id == instance)
             .ok_or_else(|| "no such owner".to_owned())?;
@@ -415,22 +408,24 @@ impl LiveOwners {
         let built = tokio::task::spawn_blocking(move || build_one(profile, registry, &runtime))
             .await
             .map_err(|error| error.to_string())?;
-        let mut binding = built?;
+        let binding = built?;
         if !binding.adapter_available {
             return Err(unavailable_reason(&binding));
         }
-        if original.as_ref().is_some_and(|opened| !self.still_wanted(opened)) {
-            return Err("OpenCode profile changed during startup".into());
+        let _admission = self.admission.lock().await;
+        if !Arc::ptr_eq(&snapshot[index], &self.roster.owners()[index]) {
+            return Err("owner changed during reconnect".into());
         }
+        self.replace(index, binding, list_config, source)
+    }
+
+    fn replace(&self, index: usize, mut binding: BoundOwner, list_config: HashMap<String, serde_json::Value>, source: InstanceSource) -> Result<(), String> {
         self.limits
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .apply(&mut binding, &list_config);
         self.registry
-            .replace(binding.source.clone())
-            .map_err(str::to_owned)?;
-        self.driver
-            .replace(binding.driver_owner())
+            .replace_after(binding.source.clone(), || self.driver.replace(binding.driver_owner()))
             .map_err(str::to_owned)?;
         herder::application::completion::extend_callback_delivery(
             crate::local_owner::callback_routes(std::iter::once(&binding)),
@@ -475,6 +470,7 @@ pub async fn build_http(
     let waker = super::super::owner_callbacks::start(Arc::downgrade(&roster));
     super::port::FleetPort::attach(&roster);
     Ok(LiveOwners {
+        retries: Default::default(),
         desired_profiles: Default::default(),
         roster,
         caller_instances: Arc::new(std::sync::RwLock::new(None)),

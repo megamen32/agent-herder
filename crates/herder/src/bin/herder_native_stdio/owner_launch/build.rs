@@ -233,7 +233,7 @@ pub(crate) fn build_owner(
         &workspace,
         native_exec,
     )?;
-    workflows.start_tick();
+    activate_workflows(&workflows);
     let app = Arc::new(OwnerApp {
         models: super::super::owner_policy::models::Reader::new(
             super::super::owner_policy::models::Source::codex(catalog_process, timeout),

@@ -428,7 +428,7 @@ async fn serve_http<S: ServerHandler + 'static>(
         panel::Source::new(&fleet.profile, &node, &harness, server.now()),
     );
     let primary = fleet.peers[0].clone();
-    let initial = ownership.bind(&primary, &readers(), live.as_ref()).await?;
+    let initial = ownership.bind(&primary, &readers(), live.as_ref(), false).await?;
     let (report, production) = tokio::sync::watch::channel(initial);
     let refresh_live = live.clone();
     let refresh_readers = readers.clone();
