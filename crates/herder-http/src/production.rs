@@ -21,6 +21,7 @@ fn rust_owner(enabled: bool, kind: &str, url: bool, native_codex: bool) -> bool 
 }
 
 struct Binding {
+    _http_writer: Option<fs::File>,
     startup: Option<OpenedOwner>,
     node: String,
     instance: String,
@@ -131,12 +132,14 @@ impl Ownership {
             let journal = store.load()?;
             if journal.pending.is_some()
                 || !(journal.phase == Phase::Stopped
+                    || p.kind == "opencode" && journal.http_starting()
                     || journal.phase == Phase::Draining && journal.generation == 0
                     || orphaned_panel(journal.phase, journal.owner, journal.pending.is_some()))
             {
                 return Err("adapter generation requires reconciliation".into());
             }
             candidates.push(Binding {
+                _http_writer: None,
                 startup: None,
                 node: p.node.clone(),
                 instance: p.instance.clone(),
@@ -203,7 +206,7 @@ impl Ownership {
                 binding.startup = Some(opened.clone());
             }
         }
-        self.launcher = Some(launcher);
+        let launcher = self.launcher.insert(launcher);
         for mut b in candidates {
             // Only this HTTP owner writes PanelBound. The directory lock held
             // through runtime drop proves the former panel has exited; lifecycle
@@ -222,7 +225,13 @@ impl Ownership {
             if b.journal.phase == Phase::Draining {
                 b.journal = b.store.lifecycle(&b.journal, || Ok(Step::FreshReader))?;
             }
-            b.journal = b.store.start(&b.journal, Backend::Rust, |_| Ok(()))?;
+            if b.startup.is_some() {
+                let (journal, writer) = b.store.start_http(&b.journal, launcher)?;
+                b.journal = journal;
+                b._http_writer = Some(writer);
+            } else {
+                b.journal = b.store.start(&b.journal, Backend::Rust, |_| Ok(()))?;
+            }
             self.bindings.push(b);
         }
         Ok(())

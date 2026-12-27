@@ -51,20 +51,25 @@ async fn watch_tools(addr: &str) -> reqwest::Response {
 
 #[tokio::test]
 async fn mounted_chats_returns_query_projection() {
-    panel(false, false).await;
+    panel(false, false, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn production_preserves_panel_mcp_and_preflight() {
-    panel(true, false).await;
+    panel(true, false, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restored_embedded_opencode_binds_the_original_generation() {
-    panel(true, true).await;
+    panel(true, true, false).await;
 }
 
-async fn panel(production: bool, delayed: bool) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn crashed_delayed_http_claim_recovers_on_restart() {
+    panel(true, true, true).await;
+}
+
+async fn panel(production: bool, delayed: bool, crash: bool) {
     use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
     let ready = Arc::new(AtomicBool::new(!delayed));
     let root = tempfile::Builder::new()
@@ -195,6 +200,27 @@ async fn panel(production: bool, delayed: bool) {
         let report: Value = reqwest::get(format!("http://{addr}/api/preflight"))
             .await.unwrap().json().await.unwrap();
         assert_eq!(report["production"]["adapters"], json!([]));
+        if crash {
+            assert!(herder::cli::launcher::claim_panel(&state, None).is_err());
+            server.0.kill().unwrap();
+            server.0.wait().unwrap();
+            assert_eq!(store.load().unwrap(), before);
+            ready.store(true, Ordering::SeqCst);
+            server = Server(cmd.spawn().unwrap());
+            let logs = BufReader::new(server.0.stderr.take().unwrap()).lines();
+            for line in logs {
+                let line = line.unwrap();
+                eprintln!("{line}");
+                if line.starts_with("herder-http: listening on ") {
+                    break;
+                }
+            }
+            let next = store.load().unwrap();
+            assert_eq!(next.phase, Phase::PanelActive);
+            assert_eq!(next.generation, before.generation + 1);
+            native.unwrap().0.abort();
+            return;
+        }
         ready.store(true, Ordering::SeqCst);
         tokio::time::timeout(std::time::Duration::from_secs(15), async {
             while store.load().unwrap().phase != Phase::PanelActive {
