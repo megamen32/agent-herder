@@ -20,7 +20,15 @@ pub(super) fn preview(line: &str) -> Option<String> {
         regex::Regex::new(r"\b(?:credential|apikey)\s*[:=]\s*[^\s,;]|[?&](?:key|signature)=[^&\s]")
             .expect("valid Hermes preview pattern")
     });
-    let s = line.trim();
+    // Only complete SGR sequences are safe to remove without interpreting a terminal.
+    static SGR: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"\x1b\[[0-9;:]*m").expect("valid Hermes color pattern")
+    });
+    let plain = SGR.replace_all(line, "");
+    if plain.chars().any(|c| c.is_control() && c != '\t') {
+        return Some("[redacted]".into());
+    }
+    let s = plain.trim();
     let lower = s.to_ascii_lowercase();
     if s.is_empty()
         || matches!(
@@ -304,6 +312,25 @@ fn line_event(line: std::io::Result<Option<String>>) -> (Event, Option<String>) 
         Err(_) => (Event::ReadError, None),
     }
 }
+#[test]
+fn preview_filters_ansi_before_matching_and_truncation() {
+    for line in [
+        "creden\x1b[31mtial=sentinel",
+        "Be\x1b[0marer sentinel",
+        "https://example.invalid/?k\x1b[1;32mey=sentinel",
+        "https://example.invalid/?page=1&sig\x1b[mnature=sentinel",
+        "cred\x1b[31ential=sentinel",
+        "progress\x1b]sentinel",
+        "Be\u{009b}31marer sentinel",
+    ] {
+        assert_eq!(preview(line).as_deref(), Some("[redacted]"));
+    }
+    let long = format!("{} cre\x1b[31mdential=sentinel", "é".repeat(501));
+    assert_eq!(preview(&long).as_deref(), Some("[redacted]"));
+    assert_eq!(preview("\x1b[32mworking\x1b[0m").as_deref(), Some("working"));
+    assert_eq!(preview("ses\x1b[0msion_id=sentinel"), None);
+}
+
 #[test]
 fn preview_filters_assignments_and_query_values() {
     for line in [
