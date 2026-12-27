@@ -2,15 +2,20 @@ use super::*;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ask_waits_for_opencode_background_result_without_sending_a_correction() {
-    check_opencode_reader(false).await;
+    check_opencode_reader(false, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ask_observes_an_empty_final_opencode_answer_once() {
-    check_opencode_reader(true).await;
+    check_opencode_reader(true, false).await;
 }
 
-async fn check_opencode_reader(empty: bool) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn observes_a_native_question_without_answering_a_form() {
+    check_opencode_reader(false, true).await;
+}
+
+async fn check_opencode_reader(empty: bool, question_fixture: bool) {
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -33,7 +38,16 @@ async fn check_opencode_reader(empty: bool) {
             let mut status = "200 OK";
             let body = match request.split_whitespace().nth(1).unwrap() {
                 "/openapi.json" => json!({"openapi":"3.1.0","paths":{"/api/session":{"get":{},"post":{}},"/api/event":{"get":{}}}}),
-                "/api/experimental/job?sessionID=ses_fixture" if step == 1 => json!({"data":[]}),
+                "/api/session/ses_fixture/form" => {
+                    // Synthetic shape from OpenCode v2.6.7 question tool form.
+                    let form = json!({"id":"form_fixture","sessionID":if step == 7 {"ses_other"} else {"ses_fixture"},
+                        "title":"Questions","metadata":{"kind":if step == 6 {"signin"} else {"question"},
+                        "tool":{"messageID":"msg_question","id":"tool_question"}},
+                        "fields":[{"key":"q0","title":"Fixture","description":"Choose a display color",
+                        "type":"string","options":[{"value":"blue","label":"blue","description":"Blue"}],"custom":true}]});
+                    json!({"data":if step >= 5 {vec![form]} else {vec![]}})
+                }
+                "/api/experimental/job?sessionID=ses_fixture" if step == 1 || step >= 5 => json!({"data":[]}),
                 "/api/experimental/job?sessionID=ses_fixture" if step != 4 => {
                     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
                     let started = if step == 3 { now - 61 * 60_000 } else { now };
@@ -45,6 +59,10 @@ async fn check_opencode_reader(empty: bool) {
                         "time":{"created":time,"completed":time+1},"finish":"stop","content":[{"type":"text","text":text}]});
                     let mut rows = vec![answer("msg_plain", 2, "Waiting"),
                         json!({"id":"msg_user","type":"user","text":"Work","time":{"created":1}})];
+                    if step >= 5 {
+                        rows[0] = json!({"id":"msg_question","type":"assistant","parentID":"msg_user","time":{"created":2},
+                            "content":[{"type":"tool","id":"tool_question","name":"question","state":{"status":"running"}}]});
+                    }
                     if step == 1 {
                         rows.insert(0, json!({"id":"msg_result","type":"synthetic","text":"<background-result />","time":{"created":4}}));
                         rows.insert(0, answer("msg_final", 5, r#"{"ok":true}"#));
@@ -72,6 +90,19 @@ async fn check_opencode_reader(empty: bool) {
         stage.store(step, SeqCst);
         WorkflowCompletionReader::observe(&reader, "ses_fixture", Some("msg_user"), None)
     };
+    if question_fixture {
+        let question = observe(5);
+        assert!(!question.terminal_turn, "native form waits inside the original turn");
+        let observed = serde_json::to_value(question).unwrap();
+        assert_eq!(observed["native_question"]["form_id"], "form_fixture");
+        for step in [6, 7] {
+            let other = serde_json::to_value(observe(step)).unwrap();
+            assert!(other["native_question"].is_null(), "unmarked or other-session forms are not delegated");
+        }
+        assert_eq!(writes.load(SeqCst), 0, "observation must not reply or send");
+        server.abort();
+        return;
+    }
     let pending = observe(0);
     assert!(!pending.terminal_turn, "a background job still owns the turn");
     assert!(pending.last_assistant.is_none() && pending.outcome.unwrap().is_none());
