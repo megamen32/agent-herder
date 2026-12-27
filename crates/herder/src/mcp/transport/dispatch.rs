@@ -303,3 +303,37 @@ impl NativeServer {
         }
     }
 }
+
+#[cfg(test)]
+mod admission_label_tests {
+    use super::*;
+
+    struct LabelProbe;
+    impl ApplicationPort for LabelProbe {
+        fn call<'a>(&'a self, _: &'a ConnectionIdentity, _: catalog::Request) -> ApplicationFuture<'a> {
+            Box::pin(async {
+                let method = ACTIVE_REQUEST.with(|request| request.label.method.clone());
+                Some(CallToolResult::structured(json!({"method":method})))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn internal_owner_admission_names_the_operation_without_payloads() {
+        let app: Arc<dyn ApplicationPort> = Arc::new(LabelProbe);
+        let server = NativeServer::with_application(Caller::Unknown, app.clone()).with_owner_isolation();
+        for (tool, args, observation, explicit, expected) in [
+            ("session_messages", json!({"session_ref":"synthetic-private"}), false, None, "session_messages"),
+            ("session_list", json!({}), false, None, "session_list"),
+            ("session_status", json!({"session_ref":"synthetic-private","include_limit":true}), false, None, "session_status"),
+            ("session_status", json!({"session_ref":"synthetic-private"}), true, None, "session_observation"),
+            ("discover_projects", json!({}), false, None, "discover_projects"),
+            ("session_messages", json!({"session_ref":"synthetic-private"}), false, Some("explicit_method"), "explicit_method"),
+        ] {
+            let mut request = catalog::dispatch(tool, args).unwrap();
+            if observation { request.request = request.request.into_owner_read(); }
+            let reply = server.call_application_with_method(&app, request, explicit).await.unwrap();
+            assert_eq!(reply.structured_content.unwrap()["method"], expected, "{tool}");
+        }
+    }
+}
