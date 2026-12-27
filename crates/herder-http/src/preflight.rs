@@ -251,7 +251,7 @@ pub fn live_sources(readers: Readers, own: crate::panel::Source) -> crate::panel
     })
 }
 
-pub fn routes(fleet: Arc<Fleet>, readers: Readers, production: Option<Value>) -> Router {
+pub fn routes(fleet: Arc<Fleet>, readers: Readers, production: tokio::sync::watch::Receiver<Option<Value>>) -> Router {
     Router::new().route(
         "/api/preflight",
         get(move || async move {
@@ -263,7 +263,7 @@ pub fn routes(fleet: Arc<Fleet>, readers: Readers, production: Option<Value>) ->
             let inventory = results.iter().all(|r| r.0);
             let lists = results.into_iter().flat_map(|r| r.1).collect::<Vec<_>>();
             let mut report = decide(inventory, &lists, processes());
-            if let Some(value) = production {
+            if let Some(value) = production.borrow().clone() {
                 report["production"] = value;
             }
             ([("cache-control", "no-store")], Json(report))

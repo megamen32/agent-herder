@@ -1,5 +1,7 @@
 # Roadmap
 
+- [ ] Embedded OpenCode: reproduce a process crash while an unavailable HTTP owner is still `Starting`, then recover only with proof of the prior HTTP claim and exclusive launcher ownership. Other writers share this phase.
+
 [Сверка 27.12 после #1430: основания и следующий шаг по каждому пункту](docs/roadmap-20261227.md)
 
 ## Очередь оставшихся задач (аудит 25.12.2026)

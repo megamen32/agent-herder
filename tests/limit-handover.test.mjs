@@ -9,11 +9,11 @@ const limited = { status:'limited', window:'five_hour', resets_at_ms:reset };
 const config = { enabled:true, channel, project:'project', brief:'Keep releases paused.', folder:'/repo',
   route:[{ instance_ref:'worker', model:'model' }] };
 
-test('time boundaries, clearance and continuation cap', () => {
+test('time boundaries and clearance', () => {
   const item = { reset, report:'last', rounds:0, phase:'answered' };
   for (const [prior, reading, remaining, expected] of [
     [null, limited, 10, 'start'], [null, limited, 9, 'wait'], [null, {status:'unknown'}, 12, 'wait'],
-    [item, limited, 11, 'continue'], [item, limited, 10, 'wait'], [{...item, rounds:6}, limited, 11, 'wait'],
+    [item, limited, 11, 'continue'], [item, limited, 10, 'wait'], [{...item, rounds:6}, limited, 11, 'continue'],
     [item, {status:'ok'}, 11, 'return'], [item, {status:'unknown'}, 11, 'wait'],
     [item, null, 0, 'return'], [{...item, phase:'asking',report:''}, null, -15, 'return'],
   ]) assert.equal(nextMove(prior, reading, reset - remaining * minute), expected);
@@ -130,16 +130,22 @@ test('early clearance, ambiguous delivery and mailbox failure never repeat the c
   }
 });
 
-test('busy reads are retried, no work starts on missing evidence, six follow-ups share the session', async () => {
+test('three days: continue past six, pause on empty, stop on explicit completion and return once', async () => {
   const f=setup();
+  f.time=reset-3*24*60*minute;
   const call=globalThis.herder;
   globalThis.herder=async ()=>{throw Error('busy')};
   await main(); assert.equal(f.asks.length,0);
   globalThis.herder=call;
-  for(let i=0;i<10;i++) await main();
-  assert.equal(f.asks.length,7);
+  for(let i=0;i<8;i++) { f.answer=`progress ${i}`; await main(); }
+  assert.equal(f.asks.length,8);
+  f.answer=' '; await main();
+  f.time+=5*minute-1; await main(); assert.equal(f.asks.length,9);
+  f.time++; f.answer='finished\nNO_WORK_LEFT'; await main();
+  f.time+=60*minute; await main(); assert.equal(f.asks.length,10);
+  assert.match(f.asks.at(-1).prompt,/progress 7/);
   assert.ok(f.asks.slice(1).every(a=>a.options.session==='session:deputy'));
-  f.time=reset; f.reading=null; await main();
+  f.time=reset; f.reading=null; await main(); await main();
   assert.equal(f.deliveries.length,1);
 });
 

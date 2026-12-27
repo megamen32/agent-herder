@@ -56,7 +56,7 @@ fn endless(method: &Method, content_type: Option<&HeaderValue>) -> bool {
 enum Watch {
     Wait(&'static str, Duration),
     Warn(&'static str),
-    Exit,
+    Exit(i32),
     Done,
 }
 
@@ -73,7 +73,7 @@ fn watch(
     };
     let left = remaining(elapsed).1;
     if left.is_zero() {
-        Watch::Exit
+        Watch::Exit(124)
     } else if warned {
         Watch::Wait(phase, left)
     } else if left <= Duration::from_secs(1) {
@@ -141,13 +141,66 @@ impl Counts {
     }
 }
 
+// Cleanup is serial in binding order. Never acquire a lease lock on the watchdog.
+#[derive(Default)]
+struct Panels {
+    names: Vec<String>,
+    exited: AtomicUsize,
+}
+
+// Journald uses a socket. For pipes open a separate description so O_NONBLOCK
+// never changes the flags of a parent or sibling sharing stderr.
+#[cfg(target_os = "linux")]
+fn deadline_report(line: &str) {
+    use rustix::{fs::{Mode, OFlags, open}, net::{SendFlags, send}};
+    let stderr = io::stderr();
+    if let Err(rustix::io::Errno::NOTSOCK) = send(
+        &stderr, line.as_bytes(), SendFlags::DONTWAIT | SendFlags::NOSIGNAL,
+    ) {
+        use std::os::unix::fs::FileTypeExt;
+        let path = "/proc/self/fd/2";
+        if std::fs::metadata(path).is_ok_and(|m| m.file_type().is_fifo() || m.file_type().is_char_device()) {
+            if let Ok(fd) = open(path, OFlags::WRONLY | OFlags::NONBLOCK | OFlags::NOCTTY, Mode::empty()) {
+                let _ = rustix::io::write(fd, line.as_bytes());
+            }
+        }
+    }
+}
+
+impl Panels {
+    fn expire(&self, code: i32) -> ! {
+        let line = format!("herder-http: shutdown deadline expired; PanelActive={:?}\n", self.unfinished());
+        #[cfg(target_os = "linux")]
+        deadline_report(&line);
+        #[cfg(not(target_os = "linux"))]
+        herder::qlog!("{}", line.trim_end());
+        std::process::exit(code);
+    }
+
+    fn unfinished(&self) -> &[String] {
+        self.names.get(self.exited.load(Ordering::Acquire)..).unwrap_or_default()
+    }
+}
+
 #[derive(Default)]
 pub struct Drain {
+    panels: Arc<Panels>,
     // Dropped after Ownership::finish, not when the HTTP future returns.
     phase: Option<mpsc::Sender<&'static str>>,
 }
 
 impl Drain {
+    pub fn track_panels<'a>(&mut self, names: impl IntoIterator<Item = &'a str>) {
+        self.panels = Arc::new(Panels {
+            names: names.into_iter().map(str::to_owned).collect(),
+            exited: AtomicUsize::new(0),
+        });
+    }
+
+    pub fn panel_exited(&self) {
+        self.panels.exited.fetch_add(1, Ordering::Release);
+    }
+
     pub fn phase(&self, phase: &'static str) {
         if let Some(tx) = &self.phase {
             let _ = tx.send(phase);
@@ -158,7 +211,7 @@ impl Drain {
         &mut self,
         listener: TcpListener,
         app: Router,
-        signal: impl Future<Output = ()>,
+        signal: impl Future<Output = Vec<String>>,
         dismiss: impl FnOnce(Duration) + Send + 'static,
     ) -> io::Result<()> {
         let counts = Arc::new(Counts::default());
@@ -190,10 +243,11 @@ impl Drain {
         })
         .into_future();
         tokio::pin!(server);
-        tokio::select! {
+        let active = tokio::select! {
             result = &mut server => return result,
-            _ = signal => {}
-        }
+            active = signal => active,
+        };
+        self.track_panels(active.iter().map(String::as_str));
         let started = Instant::now();
         let _ = stop.send(());
         end_subscriptions.send_replace(true);
@@ -201,6 +255,7 @@ impl Drain {
         let (tx, rx) = mpsc::channel();
         self.phase = Some(tx);
         let pending = counts.clone();
+        let panels = self.panels.clone();
         // Runtime drop cannot cancel an already running spawn_blocking call. Never
         // release the owner's leases while that call can still perform effects.
         std::thread::Builder::new()
@@ -216,17 +271,18 @@ impl Drain {
                             event = rx.recv_timeout(wait);
                         }
                         Watch::Done => return,
-                        Watch::Exit => std::process::exit(0),
+                        Watch::Exit(code) => panels.expire(code),
                         Watch::Warn(next) => {
                             warned = true;
                             phase = next;
                             event = Ok(phase);
                             let pending = pending.clone();
                             let metrics = metrics.clone();
+                            let panels = panels.clone();
                             // The deadline must not wait for a full stderr pipe.
                             let _ = std::thread::Builder::new().spawn(move || {
                                 pending.report(
-                                    &format!("hard deadline approaching during {phase}"),
+                                    &format!("hard deadline approaching during {phase}; PanelActive={:?}", panels.unfinished()),
                                     metrics.num_alive_tasks(),
                                 );
                             });
@@ -267,6 +323,49 @@ impl Drain {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn interrupted_cleanup_subprocess() {
+        use std::process::{Command, Stdio};
+        const CHILD: &str = "HERDER_TEST_DRAIN_CHILD";
+        if let Ok(mode) = std::env::var(CHILD) {
+            let mut drain = Drain::default();
+            drain.track_panels(["done", "stalled", "untouched"]);
+            // Hold the logger behind the earlier snapshot until process exit.
+            let _guard = io::stderr().lock();
+            herder::qlog!("warning {:?}", drain.panels.unfinished());
+            drain.panel_exited();
+            if mode == "blocked" {
+                use std::io::Write;
+                use rustix::fs::{Mode, OFlags, open};
+                let mut pipe = std::fs::File::from(open("/proc/self/fd/2",
+                    OFlags::WRONLY | OFlags::NONBLOCK, Mode::empty()).unwrap());
+                while pipe.write_all(&[0; 4096]).is_ok() {}
+                assert_eq!(pipe.write_all(b"x").unwrap_err().kind(), io::ErrorKind::WouldBlock);
+                std::thread::spawn(|| {
+                    std::thread::sleep(Duration::from_secs(2));
+                    std::process::exit(99);
+                });
+            }
+            let Watch::Exit(code) = watch(Duration::from_secs(25), "owner cleanup", true,
+                Err(mpsc::RecvTimeoutError::Timeout)) else { panic!("expected timeout") };
+            drain.panels.expire(code);
+        }
+        for mode in ["open", "blocked"] {
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args(["interrupted_cleanup_subprocess", "--nocapture"])
+                .env(CHILD, mode).stderr(Stdio::piped()).spawn().unwrap();
+            if mode == "blocked" {
+                assert_eq!(child.wait().unwrap().code(), Some(124));
+            } else {
+                let output = child.wait_with_output().unwrap();
+                assert_eq!(output.status.code(), Some(124));
+                assert!(String::from_utf8_lossy(&output.stderr).contains(
+                    "shutdown deadline expired; PanelActive=[\"stalled\", \"untouched\"]"));
+            }
+        }
+    }
+
     #[test]
     fn phase_changes_do_not_extend_the_hard_limit() {
         use Watch::*;
@@ -287,8 +386,8 @@ mod tests {
                 Ok("cleanup"),
                 Wait("cleanup", Duration::from_secs(1)),
             ),
-            (25, true, Err(Timeout), Exit),
-            (26, false, Ok("runtime"), Exit),
+            (25, true, Err(Timeout), Exit(124)),
+            (26, false, Ok("runtime"), Exit(124)),
             (25, true, Err(Disconnected), Done),
         ] {
             assert_eq!(
@@ -296,6 +395,20 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn stalled_second_cleanup_leaves_it_and_the_untouched_tail() {
+        let mut drain = Drain::default();
+        drain.track_panels(["adapter-a", "adapter-b", "adapter-c"]);
+        let observer = drain.panels.clone();
+        drain.panel_exited();
+        assert_eq!(observer.unfinished(), ["adapter-b", "adapter-c"]);
+        assert_eq!(watch(Duration::from_secs(25), "owner cleanup", true,
+            Err(mpsc::RecvTimeoutError::Timeout)), Watch::Exit(124));
+        drain.panel_exited();
+        drain.panel_exited();
+        assert!(observer.unfinished().is_empty());
     }
 
     #[test]

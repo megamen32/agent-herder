@@ -289,6 +289,11 @@ pub struct Store {
 }
 
 impl Store {
+    /// Opaque adapter hash, without the private directory or profile names.
+    pub fn journal_name(&self) -> &str {
+        &self.resource
+    }
+
     /// Use a pre-provisioned, durable lease directory and canonical native account.
     pub fn new(dir: &Path, host: &str, profile: &str) -> io::Result<Self> {
         let dir = dir.canonicalize()?;
@@ -342,6 +347,36 @@ impl Store {
 
     pub fn load(&self) -> io::Result<Journal> {
         self.locked(Ok)
+    }
+
+    /// Publish under the journal lock only after saving PanelActive. An error must mean no publication.
+    pub fn bind_panel(&self, expected: &Journal, publish: impl FnOnce() -> io::Result<()>) -> io::Result<Journal> {
+        self.bind_panel_with(expected, |next| self.save(next), publish)
+    }
+
+    fn bind_panel_with(
+        &self,
+        expected: &Journal,
+        save: impl FnOnce(&Journal) -> io::Result<()>,
+        publish: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<Journal> {
+        self.locked(|old| {
+            let next = decide(&old, expected, Action::Observe(Step::PanelBound))?;
+            if let Err(error) = save(&next) {
+                // A directory sync failure can leave the rename visible under this lock.
+                let current: Journal = serde_json::from_reader(fs::File::open(self.dir.join(&self.resource))?)?;
+                if current == next {
+                    self.save(&old)?;
+                }
+                return Err(error);
+            }
+            // The admission callback returns an error only before publishing any owner.
+            if let Err(error) = publish() {
+                self.save(&old)?;
+                return Err(error);
+            }
+            Ok(next)
+        })
     }
 
     /// Observe native state inside the fence. Pending sends block lifecycle effects.
