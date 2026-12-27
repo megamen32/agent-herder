@@ -147,11 +147,11 @@ fn failed_initialize_does_not_receive_initialized_notification() {
 fn response_notifications_do_not_extend_the_call_deadline() {
     let (send, receive) = mpsc::channel();
     for id in 0..100_000 {
-        send.send(json!({"id": id})).unwrap();
+        send.send(ReceivedFrame { value: json!({"id": id}), bytes: 12 }).unwrap();
     }
     let started = Instant::now();
     let error =
-        receive_response(&receive, u64::MAX, started + Duration::from_millis(20)).unwrap_err();
+        receive_response(&receive, u64::MAX, started + Duration::from_millis(20), &mut None).unwrap_err();
     assert_eq!(error.code, "browser_chat_transport_unknown");
     assert!(started.elapsed() < Duration::from_secs(1));
 }
@@ -299,4 +299,17 @@ for line in sys.stdin:
     assert_eq!(listing["tool"], "browser_tabs");
     assert!(started.elapsed() < Duration::from_millis(900), "the listing waited {:?}", started.elapsed());
     assert_eq!(slow.join().unwrap()["tool"], "browser_evaluate");
+}
+
+#[test]
+fn raw_stdio_byte_peak_includes_ignored_frames_and_exact_utf8_bytes() {
+    let (send, receive) = mpsc::channel();
+    let larger = r#"{ "id": 1, "result": { "text": "данные" } }"#;
+    let answer = r#"{"id":2,"result":{"ok":true}}"#;
+    send.send(ReceivedFrame::decode(larger).unwrap()).unwrap();
+    send.send(ReceivedFrame::decode(answer).unwrap()).unwrap();
+    let mut peak = None;
+    let received = receive_response(&receive, 2, Instant::now() + Duration::from_secs(1), &mut peak).unwrap();
+    assert_eq!(received["result"]["ok"], true);
+    assert_eq!(peak, Some(larger.len()));
 }

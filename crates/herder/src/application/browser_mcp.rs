@@ -7,6 +7,7 @@
 
 mod config;
 mod stdio;
+mod stdio_diag;
 #[cfg(test)]
 mod tests;
 
