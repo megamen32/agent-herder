@@ -24,54 +24,61 @@ class Pure(unittest.TestCase):
     def test_serving_mismatch_names_the_bundle_that_is_not_served(self):
         self.assertEqual(u.verify_serving(HTML_NEW, HTML_OLD), ("mismatch", ["index-NEW11111.js"]))
 
-    def test_plan_skips_the_current_release_and_a_source_at_another_sha(self):
-        self.assertEqual(u.plan(current_sha=NEW, target_sha=NEW, source_sha=NEW)["action"], "skip")
-        self.assertEqual(u.plan(current_sha=OLD, target_sha=NEW, source_sha=OLD)["action"], "skip")
-        self.assertIn("warning", u.plan(current_sha=OLD, target_sha=NEW, source_sha=OLD))
-        self.assertEqual(u.plan(current_sha=OLD, target_sha=NEW, source_sha=NEW)["action"], "publish")
-        self.assertEqual(u.plan(current_sha=None, target_sha=NEW, source_sha=NEW)["action"], "publish")
+    def test_plan_skips_the_current_release_and_one_without_files(self):
+        self.assertEqual(u.plan(current_sha=NEW, target_sha=NEW, available=True)["action"], "skip")
+        self.assertIn("warning", u.plan(current_sha=OLD, target_sha=NEW, available=False))
+        self.assertEqual(u.plan(current_sha=OLD, target_sha=NEW, available=True)["action"], "publish")
+        self.assertEqual(u.plan(current_sha=None, target_sha=NEW, available=True)["action"], "publish")
 
 
 class Edges(unittest.TestCase):
-    def args(self):
-        return Namespace(rollback=False, same_revision_config=False, sha=NEW)
+    def args(self, **changed):
+        return Namespace(**{"rollback": False, "same_revision_config": False, "sha": NEW, "ui_dist": Path("/ci"), **changed})
 
-    def run_publish(self, served_html, *, build_ok=True, switch_ok=True):
-        log = []
-        fx = u.Effects(
+    def effects(self, log, served_html=HTML_NEW, index_html=HTML_NEW, stage_ok=True):
+        return u.Effects(
             current_sha=lambda: OLD,
-            source_sha=lambda: NEW,
-            build=lambda: log.append("build") or (HTML_NEW if build_ok else (_ for _ in ()).throw(OSError("vite failed"))),
-            stage=lambda html: log.append("stage"),
-            switch=lambda sha, expect: log.append(f"switch {sha[:1]}<-{expect[:1]}") or switch_ok or (_ for _ in ()).throw(OSError("switch")),
+            index_html=lambda: index_html,
+            stage=lambda: log.append("stage") if stage_ok else (_ for _ in ()).throw(OSError("disk full")),
+            switch=lambda sha, expect: log.append(f"switch {sha[:1]}<-{expect[:1]}"),
             served_html=lambda: served_html,
         )
-        return u.publish(NEW, fx), log
+
+    def run_publish(self, **changed):
+        log = []
+        return u.publish(NEW, self.effects(log, **changed)), log
 
     def test_matching_bundle_publishes_and_keeps_the_new_release(self):
-        result, log = self.run_publish(HTML_NEW)
+        result, log = self.run_publish()
         self.assertEqual(result["state"], "published")
-        self.assertEqual(log, ["build", "stage", "switch a<-b"])
+        self.assertEqual(log, ["stage", "switch a<-b"])
 
     def test_served_bundle_mismatch_switches_back_and_warns_loudly_but_does_not_raise(self):
-        result, log = self.run_publish(HTML_OLD)
+        result, log = self.run_publish(served_html=HTML_OLD)
         self.assertEqual(result["state"], "reverted")
         self.assertIn("index-NEW11111.js", result["warning"])
-        self.assertEqual(log, ["build", "stage", "switch a<-b", "switch b<-a"])
+        self.assertEqual(log, ["stage", "switch a<-b", "switch b<-a"])
 
-    def test_a_failed_build_warns_and_leaves_the_current_ui(self):
-        result, log = self.run_publish(HTML_NEW, build_ok=False)
-        self.assertEqual(result["state"], "warning")
-        self.assertEqual(log, ["build"])
+    def test_files_that_cannot_be_installed_warn_and_leave_the_current_ui(self):
+        result, log = self.run_publish(stage_ok=False)
+        self.assertEqual((result["state"], log), ("warning", []))
 
-    def test_skip_when_already_current(self):
-        fx = u.Effects(current_sha=lambda: NEW, source_sha=lambda: NEW, build=None, stage=None, switch=None, served_html=None)
-        self.assertEqual(u.publish(NEW, fx)["state"], "skipped")
+    def test_no_files_leave_the_current_ui_with_a_warning(self):
+        result, log = self.run_publish(index_html=None)
+        self.assertEqual((result["state"], log), ("skipped", []))
+        self.assertIn("--ui-dist", result["warning"])
 
-    def test_attach_ignores_rollbacks_and_non_completed_results(self):
-        rollback = Namespace(rollback=True, same_revision_config=False, sha=NEW)
-        self.assertEqual(u.attach({"state": "completed"}, rollback, None), {"state": "completed"})
-        self.assertEqual(u.attach({"state": "failed"}, self.args(), None), {"state": "failed"})
+    def test_a_promote_takes_the_ci_files_and_a_rollback_the_release_on_disk(self):
+        seen = []
+        effects = lambda dist, sha: seen.append(dist) or self.effects([])
+        done = {"state": "completed"}
+        self.assertEqual(u.attach(done, self.args(), effects=effects)["ui"]["state"], "published")
+        self.assertEqual(u.attach(done, self.args(rollback=True), effects=effects)["ui"]["state"], "published")
+        self.assertEqual(seen, [Path("/ci"), None])
+
+    def test_attach_ignores_config_only_and_unfinished_runs(self):
+        self.assertEqual(u.attach({"state": "completed"}, self.args(same_revision_config=True)), {"state": "completed"})
+        self.assertEqual(u.attach({"state": "failed"}, self.args()), {"state": "failed"})
 
 
 if __name__ == "__main__":

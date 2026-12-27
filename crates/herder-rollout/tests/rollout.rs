@@ -1,0 +1,236 @@
+//! The command as a person starts it, on a made-up machine: its own home folder, its own `gh`,
+//! `git`, `systemctl` and rollout scripts, which write down how they were called.
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::os::unix::fs::{symlink, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const OLD: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const NEW: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+/// One program under many names. A `python3 -I` call is real work (unzipping) and goes to the real one.
+const TOOL: &str = r##"#!/bin/bash
+name=$(basename "$0"); M=@M@
+[ "$name" = python3 ] && [ "$1" = -I ] && exec @PYTHON@ "$@"
+[ "$name" = nice ] && { shift; exec "$@"; }
+echo "$name $*" >> "$M/calls"
+case "$name $*" in
+  *"runs?"*) cat "$M/runs.json";;
+  *"/artifacts?"*) cat "$M/artifacts.json";;
+  *"artifacts/1/zip"*) cat "$M/ui.zip";;
+  *"artifacts/2/zip"*)
+    if [ -e "$M/torn" ]; then rm "$M/torn"; head -c 20 "$M/bin.zip"; exit 1; fi; cat "$M/bin.zip";;
+  "git "*"worktree add"*) mkdir -p "$M/agents-projects/agent-herder/.worktrees/rollout";;
+  "systemctl "*MainPID*) echo 100;;
+  "systemd-run "*)
+    while [ $# -gt 0 ] && [ "${1#--}" != "$1" ]; do
+      case "$1" in *StandardOutput=append:*) log=${1#*append:};; esac; shift; done
+    "$@" >> "$log" 2>&1;;
+  "python3 "*dev-release.py*rollback*)
+    echo '{"sourceSha":"@OLD@"}' > "$M/agents-projects/.fleet-candidate/node-config.json"; echo '{"state":"green"}';;
+  "python3 "*dev-release.py*) echo '{"state":"green"}';;
+  "python3 "*rollout-rust-http.py*--apply)
+    if [ -e "$M/refuse" ]; then echo '{"state":"failed","error":"post_rollout_check_rolled_back"}'; exit 1; fi
+    echo '{"sourceSha":"@NEW@"}' > "$M/agents-projects/.fleet-candidate/node-config.json"
+    rm -rf "$M/proc"; mv "$M/proc-new" "$M/proc"
+    echo 'noise'; echo '{"state":"completed","ui":{"state":"published"}}';;
+  "python3 "*rollout-rust-http.py*) echo '{"state":"planned"}';;
+esac
+"##;
+
+struct Machine {
+    home: tempfile::TempDir,
+}
+
+fn file(path: &Path, bytes: &[u8]) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, bytes).unwrap();
+}
+
+fn hex(path: &Path) -> String {
+    Sha256::digest(fs::read(path).unwrap()).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn real(program: &str, args: &[&str], folder: &Path) {
+    assert!(Command::new(program).args(args).current_dir(folder).status().unwrap().success(), "{program}");
+}
+
+fn python() -> String {
+    let found = Command::new("sh").args(["-c", "command -v python3"]).output().unwrap();
+    String::from_utf8(found.stdout).unwrap().trim().to_owned()
+}
+
+impl Machine {
+    fn new() -> Self {
+        // /tmp itself is writable by everybody, which the command rightly refuses.
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/machines");
+        fs::create_dir_all(&base).unwrap();
+        let me = Self { home: tempfile::Builder::new().prefix("m-").tempdir_in(base).unwrap() };
+        me.build();
+        me
+    }
+
+    fn at(&self, path: &str) -> PathBuf {
+        self.home.path().join(path)
+    }
+
+    fn profile(&self, name: &str, program: &Path) -> String {
+        let path = self.at(&format!("authority/{name}.json"));
+        let owner = json!({"owner": {"instance": name, "executable": program, "cwd": "/w"}});
+        file(&path, owner.to_string().as_bytes());
+        path.to_string_lossy().into_owned()
+    }
+
+    fn build(&self) {
+        let runner = self.at(&format!("herder-artifacts/browser-runners/{OLD}/runner"));
+        let (copy, own) = (self.at("elsewhere/runner"), self.at("elsewhere/own"));
+        file(&runner, b"old runner");
+        file(&copy, b"old runner");
+        file(&own, b"a program of its own");
+        let profiles = [("chat", &runner), ("cloud", &copy), ("own", &own)].map(|(n, p)| self.profile(n, p));
+        let config = self.at("release/process-config.json");
+        file(&config, b"{\"node_ref\":\"n\",\"worker\":\"/old/worker\"}");
+        let named: String = profiles.iter().map(|p| format!("--trusted-owner-profile {p} ")).collect();
+        let dropin = format!("[Service]\nExecStartPre=\nExecStart=\nExecStart=/usr/bin/env HERDER_PROCESS_CONFIG={} /r/herder-http --listen 127.0.0.1:18787 {named}--web-root /w --public-origin https://h\n", config.display());
+        file(&self.at(".config/systemd/user/agent-herder.service.d/zzzz-rust-runtime.conf"), dropin.as_bytes());
+        file(&self.at("agents-projects/.fleet-candidate/node-config.json"), json!({"sourceSha": OLD}).to_string().as_bytes());
+        fs::create_dir_all(self.at("agents-projects/agent-herder")).unwrap();
+        self.artifacts();
+        self.children("proc", OLD, &["runner", "elsewhere"]);
+        self.children("proc-new", NEW, &["runner", "runner"]);
+        for name in ["gh", "git", "nice", "python3", "systemctl", "systemd-run", "journalctl"] {
+            let path = self.at(&format!("tools/{name}"));
+            let home = self.home.path().to_string_lossy().into_owned();
+            let code = TOOL.replace("@M@", &home).replace("@OLD@", OLD).replace("@NEW@", NEW).replace("@PYTHON@", &python());
+            file(&path, code.as_bytes());
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    fn artifacts(&self) {
+        let pack = self.at("pack");
+        for (name, bytes) in [("herder-http", "http"), ("herder_process_worker", "worker"), ("runner", "new runner"), ("herder-rollout", "me")] {
+            file(&pack.join(name), bytes.as_bytes());
+        }
+        file(&pack.join("SOURCE_SHA"), format!("{NEW}\n").as_bytes());
+        real("sh", &["-c", "sha256sum herder* runner > SHA256SUMS && tar --zstd -cf ../release-binaries.tar.zst *"], &pack);
+        file(&self.at("index.html"), b"<html>");
+        let zip = |to: &str, from: &str| real(&python(), &["-I", "-m", "zipfile", "-c", to, from], self.home.path());
+        zip("bin.zip", "release-binaries.tar.zst");
+        zip("ui.zip", "index.html");
+        let digest = |name: &str| format!("sha256:{}", hex(&self.at(name)));
+        let list = json!({"artifacts": [
+            {"id": 1, "name": "web-static", "digest": digest("ui.zip"), "expired": false},
+            {"id": 2, "name": "release-binaries", "digest": digest("bin.zip"), "expired": false}]});
+        file(&self.at("artifacts.json"), list.to_string().as_bytes());
+        self.ci("success");
+    }
+
+    fn ci(&self, conclusion: &str) {
+        let run = json!({"workflow_runs": [{"id": 9, "head_sha": NEW, "event": "push", "status": "completed", "conclusion": conclusion}]});
+        file(&self.at("runs.json"), run.to_string().as_bytes());
+    }
+
+    /// What the service's child processes run, before (`proc`) and after (`proc-new`) the restart.
+    fn children(&self, proc: &str, sha: &str, programs: &[&str]) {
+        let _ = fs::remove_dir_all(self.at(proc));
+        let pids: Vec<String> = (200..).take(programs.len()).map(|p: u32| p.to_string()).collect();
+        file(&self.at(&format!("{proc}/100/task/100/children")), pids.join(" ").as_bytes());
+        for (pid, name) in pids.iter().zip(programs) {
+            fs::create_dir_all(self.at(&format!("{proc}/{pid}"))).unwrap();
+            let program = match *name {
+                "elsewhere" => self.at("elsewhere/runner"),
+                name => self.at(&format!("herder-artifacts/browser-runners/{sha}/{name}")),
+            };
+            symlink(program, self.at(&format!("{proc}/{pid}/exe"))).unwrap();
+        }
+    }
+
+    fn run(&self, args: &[&str]) -> (i32, String) {
+        let path = format!("{}:{}", self.at("tools").display(), std::env::var("PATH").unwrap());
+        let done = Command::new(env!("CARGO_BIN_EXE_herder-rollout"))
+            .args(args).env("HOME", self.home.path()).env("PATH", path)
+            .env("HERDER_ROLLOUT_PROC", self.at("proc")).env("HERDER_ROLLOUT_PAUSE_MS", "1").output().unwrap();
+        (done.status.code().unwrap(), String::from_utf8(done.stdout).unwrap())
+    }
+
+    fn calls(&self) -> String {
+        fs::read_to_string(self.at("calls")).unwrap_or_default()
+    }
+
+    fn json(&self, path: &str) -> Value {
+        serde_json::from_slice(&fs::read(self.at(path)).unwrap()).unwrap()
+    }
+}
+
+#[test]
+fn one_command_installs_the_newest_green_main_and_moves_the_adapters_that_run_its_programs() {
+    let m = Machine::new();
+    file(&m.at("torn"), b""); // the first download breaks off
+    let (code, said) = m.run(&["apply"]);
+    assert_eq!(code, 0, "{said}\n{}", m.calls());
+    assert!(said.contains("2 of 3 adapters move"), "{said}");
+    assert!(said.contains(&format!("now running: {NEW}")), "{said}");
+
+    let calls = m.calls();
+    let applied: Vec<&str> = calls.lines().filter(|l| l.ends_with("--apply") && l.contains("rollout-rust-http")).collect();
+    assert_eq!(applied.len(), 1, "one restart: {calls}");
+    let words: Vec<&str> = applied[0].split(' ').collect();
+    let profiles: Vec<&str> = words.windows(2).filter(|w| w[0] == "--trusted-owner-profile").map(|w| w[1]).collect();
+    let program = |path: &str| serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap()["owner"]["executable"].clone();
+    let new = m.at(&format!("herder-artifacts/browser-runners/{NEW}/runner"));
+    assert_eq!(program(profiles[0]), json!(new));
+    assert_eq!(program(profiles[1]), json!(new), "a copy of the old program moves too");
+    assert_eq!(profiles[2], m.at("authority/own.json").to_str().unwrap(), "an adapter with its own program stays");
+    assert_eq!(fs::read(&new).unwrap(), b"new runner");
+    let input = m.json(&format!("herder-artifacts/rollouts/{NEW}/process-input.json"));
+    assert_eq!(input["node_ref"], "n");
+    assert!(input["worker"].as_str().unwrap().ends_with("/bin/herder_process_worker"));
+    assert_eq!(fs::read(m.at(".local/bin/herder-rollout")).unwrap(), b"me", "the next rollout uses the new command");
+
+    let (code, said) = m.run(&["apply"]);
+    assert_eq!((code, said.trim()), (0, format!("already running: {NEW}").as_str()));
+}
+
+#[test]
+fn a_plan_or_a_red_build_never_restarts_and_a_failed_restart_is_reported() {
+    let m = Machine::new();
+    let (code, said) = m.run(&["plan"]);
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains(&format!("ready: {OLD} -> {NEW}")));
+    assert!(!m.calls().lines().any(|l| l.ends_with("--apply")));
+
+    m.ci("failure");
+    let (code, said) = m.run(&["apply", NEW]);
+    assert_eq!(code, 2);
+    assert!(said.contains("is failure, not green"), "{said}");
+    assert!(!m.calls().contains("systemd-run"));
+
+    m.ci("success");
+    file(&m.at("refuse"), b"");
+    let (code, said) = m.run(&["apply"]);
+    assert_ne!(code, 0);
+    assert!(said.contains("post_rollout_check_rolled_back") && said.contains(&format!("now running: {OLD}")), "{said}");
+    assert!(!m.at(".local/bin/herder-rollout").exists());
+}
+
+#[test]
+fn back_returns_to_the_version_before() {
+    let m = Machine::new();
+    assert_eq!(m.run(&["apply"]).0, 0);
+    let (code, said) = m.run(&["back"]);
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains(&format!("now running: {OLD}")), "{said}");
+}
+
+#[test]
+fn an_adapter_that_ran_before_and_does_not_come_up_brings_the_old_version_back() {
+    let m = Machine::new();
+    m.children("proc-new", NEW, &["runner"]);
+    let (code, said) = m.run(&["apply"]);
+    assert_eq!(code, 1, "{said}");
+    assert!(said.contains("attention: not running:") && said.contains(&format!("now running: {OLD}")), "{said}");
+    assert!(!m.at(".local/bin/herder-rollout").exists());
+}

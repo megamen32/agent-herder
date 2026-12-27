@@ -682,6 +682,7 @@ def main() -> int:
     parser.add_argument("--owner-profile-list", dest="owner_profile_list", help="introduce the owner list (absolute path)")
     profile_swap.add_arguments(parser)
     parser.add_argument("--web-root", type=Path)
+    parser.add_argument("--ui-dist", type=Path, help="web UI of this revision as CI built it; published after the restart")
     parser.add_argument("--rollback", action="store_true")
     parser.add_argument("--same-revision-config", action="store_true")
     parser.add_argument("--restore-config", action="store_true")
@@ -727,7 +728,7 @@ def main() -> int:
                                         fetch=False)
         config_sha, link_sha, _ = observe_live_revision(catalog, args.unit, running_sha=running_sha)
         main_guard.reconcile_live(config_sha, link_sha, running_sha)
-        result = ui_publish.attach(same_revision(args) if args.same_revision_config else post_rollout_check.guard(apply(args, lock), args, lambda a: apply(a, lock), mcp_ready, active_generation), args, ROOT)
+        result = ui_publish.attach(same_revision(args) if args.same_revision_config else post_rollout_check.guard(apply(args, lock), args, lambda a: apply(a, lock), mcp_ready, active_generation), args)
         print(json.dumps(result, sort_keys=True))
     return 0
 

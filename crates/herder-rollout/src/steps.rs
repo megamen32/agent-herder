@@ -1,0 +1,285 @@
+//! The order of a rollout. Everything up to `apply` leaves the running service alone.
+use crate::edge::{self, Place, Res};
+use crate::plan::{self, Launch, Release};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// A release that is ready to start: checked, built into the catalog, not running yet.
+pub struct Ready {
+    pub sha: String,
+    pub previous: String,
+    pub args: Vec<String>,
+    pub moves: Vec<Move>,
+    /// The runs of workflows, as herder keeps them.
+    pub jobs: PathBuf,
+}
+
+/// An adapter that gets the new version of its program.
+pub struct Move {
+    pub from: String,
+    pub to: String,
+    pub log: PathBuf,
+}
+
+pub fn say(line: &str) {
+    use std::io::Write;
+    // Whoever started us may be gone by now; that must not stop the rollout.
+    let _ = writeln!(std::io::stdout(), "{line}");
+}
+
+pub fn running(place: &Place) -> Res<String> {
+    let config = edge::json(&place.catalog().join("node-config.json"))?;
+    let sha = config["sourceSha"].as_str().unwrap_or_default();
+    plan::is_sha(sha).then(|| sha.to_owned()).ok_or("the running version is unknown".to_owned())
+}
+
+pub fn target(sha: Option<&str>) -> Res<plan::Build> {
+    let filter = sha.map_or("branch=main&status=success".to_owned(), |s| format!("head_sha={s}"));
+    let path = format!("actions/workflows/fleet-session.yml/runs?per_page=30&{filter}");
+    plan::green_build(&edge::github(&path)?, sha)
+}
+
+pub fn prepare(place: &Place, build: &plan::Build, previous: &str) -> Res<Ready> {
+    let work = place.work(&build.sha);
+    edge::private_dir(&work)?;
+    download(&work, build)?;
+    let bin = work.join("bin");
+    let launch = plan::launch(&edge::read(&place.dropin())?)?;
+    sources(place, &build.sha)?;
+    if let Some(list) = &launch.owner_list {
+        let listed = edge::json(Path::new(list)).map_or(0, |l| l["profiles"].as_array().map_or(0, Vec::len));
+        if listed > 0 {
+            say(&format!("warning: {list} names {listed} adapters of its own; the rollout does not change them"));
+        }
+    }
+    let (selected, moves) = move_owners(place, &launch, &build.sha, previous, &bin)?;
+    let config = work.join("process-input.json");
+    let mut input = edge::json(Path::new(&launch.process_config))?;
+    input["worker"] = Value::from(edge::text(&bin.join("herder_process_worker")));
+    edge::write(&config, input.to_string().as_bytes(), 0o600)?;
+    let (catalog, ui) = (edge::text(&place.catalog()), edge::text(&work.join("ui")));
+    let release = Release {
+        sha: &build.sha, previous, unit: edge::UNIT, catalog: &catalog, ui: &ui,
+        launch: &launch, selected: &selected,
+    };
+    let common = plan::build_args(&release, &edge::text(&bin), &edge::text(&config));
+    for action in ["build", "green"] {
+        let extra = ["--apply", action, "--sha", &build.sha].map(str::to_owned);
+        let said = script(place, "dev-release.py", &[common.clone(), extra.to_vec()].concat())?;
+        if said["state"] != "green" {
+            return Err(format!("the release did not pass \"{action}\": {said}"));
+        }
+        say(&format!("{action}: ok"));
+    }
+    let args = plan::rollout_args(&release);
+    let said = script(place, "rollout-rust-http.py", &args)?;
+    if said["state"] != "planned" {
+        return Err(format!("the rollout refuses this plan: {said}"));
+    }
+    if let Some(taken) = said["occupied"].as_str() {
+        say(&format!("warning: {taken}"));
+    }
+    let beside = launch.profiles.iter().map(|p| Path::new(p).with_file_name("state.workflow-jobs.json"));
+    let jobs = beside.into_iter().find(|p| p.exists()).unwrap_or_default();
+    Ok(Ready { sha: build.sha.clone(), previous: previous.to_owned(), args, moves, jobs })
+}
+
+fn download(work: &Path, build: &plan::Build) -> Res<()> {
+    let (bin, ui) = (work.join("bin"), work.join("ui"));
+    let done = work.join("downloaded");
+    if done.exists() {
+        say("the build is already here");
+        return Ok(());
+    }
+    let list = edge::github(&format!("actions/runs/{}/artifacts?per_page=100", build.run))?;
+    edge::fetch(&plan::artifact(&list, plan::UI)?, &ui)?;
+    edge::fetch(&plan::artifact(&list, plan::BINARIES)?, &bin)?;
+    let packed = bin.join("release-binaries.tar.zst");
+    edge::run("tar", &["--zstd", "-C", &edge::text(&bin), "-xf", &edge::text(&packed)])?;
+    let _ = std::fs::remove_file(&packed);
+    let source = edge::read(&bin.join("SOURCE_SHA"))?;
+    if source.trim() != build.sha {
+        return Err(format!("the programs were built from {}, not from {}", source.trim(), build.sha));
+    }
+    for (name, sum) in plan::sums(&edge::read(&bin.join("SHA256SUMS"))?) {
+        let path = bin.join(&name);
+        if edge::sha256(&path)? != sum {
+            return Err(format!("{name} differs from its checksum"));
+        }
+        edge::install(&path, &path)?;
+    }
+    edge::write(&done, b"", 0o600)?;
+    say(&format!("downloaded CI run {} of {}", build.run, build.sha));
+    Ok(())
+}
+
+/// The rollout scripts come from the version that is being installed.
+fn sources(place: &Place, sha: &str) -> Res<()> {
+    let (repo, tree) = (edge::text(&place.repo()), edge::text(&place.sources()));
+    edge::run("git", &["-C", &repo, "fetch", "--quiet", "origin", "main"])?;
+    if place.sources().exists() {
+        edge::run("git", &["-C", &tree, "checkout", "--quiet", "--detach", sha])?;
+    } else {
+        edge::run("git", &["-C", &repo, "worktree", "add", "--quiet", "--detach", &tree, sha])?;
+    }
+    Ok(())
+}
+
+/// Gives every owner that runs a program of the previous release the same program of the new one.
+fn move_owners(place: &Place, launch: &Launch, sha: &str, previous: &str, bin: &Path) -> Res<(Vec<String>, Vec<Move>)> {
+    let me = edge::chain(bin)?.first().map_or(0, |a| a.uid);
+    let old = programs_of(&place.runners(previous))?;
+    let runners = place.runners(sha);
+    edge::private_dir(&runners)?;
+    let (mut selected, mut moves) = (Vec::new(), Vec::new());
+    for path in &launch.profiles {
+        let profile = edge::json(Path::new(path))?;
+        let program = plan::program(&profile).map(Path::new);
+        let name = match program {
+            Some(p) => plan::from_release(&edge::text(p), &edge::sha256(p)?, &old),
+            None => None,
+        };
+        let Some(name) = name else {
+            selected.push(path.clone());
+            continue;
+        };
+        let next = runners.join(&name);
+        edge::install(&bin.join(&name), &next)?;
+        let others = plan::untrusted(&edge::chain(&next)?, me);
+        if !others.is_empty() {
+            return Err(format!("others can replace {}: {}", next.display(), others.join(", ")));
+        }
+        let (file, bytes) = plan::moved_profile(&profile, &edge::text(&next))?;
+        let target = Path::new(path).with_file_name(file);
+        edge::write(&target, &bytes, 0o600)?;
+        selected.push(edge::text(&target));
+        let home = profile["owner"]["code_home"].as_str().unwrap_or_default();
+        moves.push(Move {
+            from: program.map(edge::text).unwrap_or_default(),
+            to: edge::text(&next),
+            log: Path::new(home).join("native-diag.log"),
+        });
+    }
+    say(&format!("{} of {} adapters move to the new programs", moves.len(), selected.len()));
+    Ok((selected, moves))
+}
+
+fn programs_of(folder: &Path) -> Res<BTreeMap<String, String>> {
+    let mut out = BTreeMap::new();
+    for entry in edge::at(folder, std::fs::read_dir(folder))?.flatten() {
+        out.insert(entry.file_name().to_string_lossy().into_owned(), edge::sha256(&entry.path())?);
+    }
+    Ok(out)
+}
+
+fn script(place: &Place, name: &str, args: &[String]) -> Res<Value> {
+    let file = place.sources().join("deploy/fleet").join(name);
+    let args = [&[edge::text(&file)], args].concat();
+    let (_, out, err) = edge::output(edge::command("python3", &args).current_dir(place.sources()))?;
+    match plan::answer(&out) {
+        Value::Null => Err(format!("{name} gave no answer: {}", err.trim())),
+        said => Ok(said),
+    }
+}
+
+/// The one restart. The script itself returns to the previous version if the new one does not settle;
+/// an adapter that ran before and does not come up again is a reason to return as well.
+pub fn apply(place: &Place, ready: &Ready) -> Res<bool> {
+    let before = calm(ready)?;
+    let ran = children(place);
+    say(&format!("restarting: {} -> {}", ready.previous, ready.sha));
+    let since = now()?;
+    let args = [ready.args.clone(), vec!["--apply".to_owned()]].concat();
+    let result = script(place, "rollout-rust-http.py", &args)?;
+    let done = result["state"] == "completed";
+    let expected: Vec<String> = ready.moves.iter().filter(|m| ran.contains(&m.from)).map(|m| m.to.clone()).collect();
+    let missing = if done { missing(place, &expected) } else { vec![] };
+    let log = journal(since);
+    plan::last_words(&log).iter().for_each(|l| say(&format!("the old version: {l}")));
+    let mut notes = plan::attention(&result, &missing, log.matches("panicked at").count());
+    notes.extend(plan::harmed(&before, &jobs(&ready.jobs)));
+    notes.iter().for_each(|n| say(&format!("attention: {n}")));
+    if !missing.is_empty() {
+        say("an adapter did not come up: returning to the version before");
+        back(place)?;
+        return Ok(false);
+    }
+    say(&format!("now running: {}", running(place)?));
+    if done {
+        own_copy(place, &ready.sha);
+    }
+    Ok(notes.is_empty())
+}
+
+fn now() -> Res<u64> {
+    let clock = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    clock.map(|t| t.as_secs()).map_err(|e| e.to_string())
+}
+
+fn jobs(file: &Path) -> plan::Jobs {
+    edge::json(file).map(|f| plan::jobs(&f)).unwrap_or_default()
+}
+
+/// Waits for a moment in which the restart cuts nothing, within bounds, and says which runs are open.
+fn calm(ready: &Ready) -> Res<plan::Jobs> {
+    let start = now()?;
+    let mut told = String::new();
+    loop {
+        let (time, jobs) = (now()?, jobs(&ready.jobs));
+        let sending = ready.moves.iter().any(|m| edge::read(&m.log).is_ok_and(|log| plan::sending(&log, time)));
+        let Some(why) = plan::not_yet(sending, &jobs, time.saturating_sub(start)) else { return Ok(jobs) };
+        if why != told {
+            say(&format!("waiting: {why}"));
+            told = why;
+        }
+        std::thread::sleep(Duration::from_secs(3));
+    }
+}
+
+fn children(place: &Place) -> Vec<String> {
+    edge::main_pid().map(|pid| edge::child_programs(place, &pid)).unwrap_or_default()
+}
+
+/// Adapters start one after another, so an absent one is looked for again for three minutes.
+fn missing(place: &Place, expected: &[String]) -> Vec<String> {
+    let mut left = plan::not_running(expected, &children(place));
+    for _ in 0..18 {
+        if left.is_empty() {
+            break;
+        }
+        std::thread::sleep(place.pause);
+        left = plan::not_running(expected, &children(place));
+    }
+    left
+}
+
+fn journal(since: u64) -> String {
+    let since = format!("@{since}");
+    edge::run("journalctl", &["--user", "-u", edge::UNIT, "--since", &since, "-o", "cat"]).unwrap_or_default()
+}
+
+/// The next rollout is made by the command of the version that now runs.
+fn own_copy(place: &Place, sha: &str) {
+    let new = place.work(sha).join("bin/herder-rollout");
+    let own = place.home.join(".local/bin/herder-rollout");
+    if new.exists() {
+        let folder = own.parent().map_or(Ok(()), std::fs::create_dir_all);
+        if let Err(error) = edge::at(&own, folder).and_then(|()| edge::install(&new, &own)) {
+            say(&format!("warning: this command was not updated: {error}"));
+        }
+    }
+}
+
+pub fn back(place: &Place) -> Res<bool> {
+    let launch = plan::launch(&edge::read(&place.dropin())?)?;
+    let args = ["--catalog", &edge::text(&place.catalog()), "--port", &launch.port, "rollback", "--apply"];
+    let result = script(place, "dev-release.py", &args.map(str::to_owned))?;
+    let good = result["state"] == "green";
+    if !good {
+        say(&format!("attention: the return failed: {result}"));
+    }
+    say(&format!("now running: {}", running(place)?));
+    Ok(good)
+}

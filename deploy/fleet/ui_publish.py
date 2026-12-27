@@ -2,20 +2,20 @@
 
 nginx (the public site) and herder-http (`--web-root`, a symlink to the same place) serve
 `/var/www/agent-herder-ui/current`, an immutable per-sha release switched by a reviewed root
-script. Decisions are pure (`plan`, `asset_names`, `verify_serving`); `publish` sequences the
-effects behind `Effects`, so it is tested without a filesystem, sudo or a build. After the
-switch the page that is actually served must reference the bundle that was just built;
-otherwise the switch is reverted and the warning is loud. Every failure leaves the release
-itself valid: the rollout is never failed by its UI step (fail open).
+script. The UI comes ready from CI (`--ui-dist`), nothing is built on the server; a rollback
+returns to the release that already lies there. Decisions are pure (`plan`, `asset_names`,
+`verify_serving`); `publish` sequences the effects behind `Effects`, so it is tested without a
+filesystem or sudo. After the switch the page that is actually served must reference the bundle
+that was published; otherwise the switch is reverted and the warning is loud. Every failure leaves
+the release itself valid: the rollout is never failed by its UI step (fail open).
 """
 
 from __future__ import annotations
 
 import os
 import re
-import shutil
 import subprocess
-import tempfile
+import sys
 from collections.abc import Callable
 from pathlib import Path
 
@@ -35,37 +35,35 @@ def verify_serving(built_html: str, served_html: str) -> tuple[str, list[str]]:
     return ("ok", []) if not missing else ("mismatch", [n for n in missing if n.endswith(".js")] or missing)
 
 
-def plan(*, current_sha: str | None, target_sha: str, source_sha: str | None) -> dict:
-    """Pure: publish only a new release whose sources are checked out at that sha."""
+def plan(*, current_sha: str | None, target_sha: str, available: bool) -> dict:
+    """Pure: publish a new release when its files are at hand."""
     if current_sha == target_sha:
         return {"action": "skip", "reason": "ui_already_current"}
-    if source_sha != target_sha:
-        return {"action": "skip", "reason": "ui_source_not_at_target_sha",
-                "warning": f"ui source is at {source_sha}, rollout is {target_sha}; ui not published"}
+    if not available:
+        return {"action": "skip", "reason": "ui_files_missing",
+                "warning": f"the web UI stays at {current_sha}: no files of {target_sha} (--ui-dist)"}
     return {"action": "publish", "reason": "ui_stale"}
 
 
 class Effects:
     """The edge operations `publish` needs, injected so the sequence is testable."""
 
-    def __init__(self, current_sha, source_sha, build, stage, switch, served_html, cleanup=lambda: None):
+    def __init__(self, current_sha, index_html, stage, switch, served_html):
         self.current_sha = current_sha      # () -> str | None
-        self.source_sha = source_sha        # () -> str | None
-        self.build = build                  # () -> index.html text of the fresh build
-        self.stage = stage                  # (index_html) -> installs the build as release <sha>
+        self.index_html = index_html        # () -> index.html text to publish | None when there is none
+        self.stage = stage                  # () -> installs the files as release <sha>
         self.switch = switch                # (sha, expected current | None) -> atomic pointer move
         self.served_html = served_html      # () -> the page `current` serves
-        self.cleanup = cleanup              # () -> drop temporary build output
 
 
 def publish(sha: str, fx: Effects) -> dict:
     previous = fx.current_sha()
-    decision = plan(current_sha=previous, target_sha=sha, source_sha=fx.source_sha())
+    built = fx.index_html()
+    decision = plan(current_sha=previous, target_sha=sha, available=built is not None)
     if decision["action"] == "skip":
         return {"state": "skipped", **decision}
     try:
-        built = fx.build()
-        fx.stage(built)
+        fx.stage()
         fx.switch(sha, previous)
         verdict, missing = verify_serving(built, fx.served_html())
     except (OSError, RuntimeError, subprocess.SubprocessError) as error:
@@ -81,9 +79,8 @@ def publish(sha: str, fx: Effects) -> dict:
     return {"state": "reverted", "sha": sha, "previous": previous, "warning": warning}
 
 
-def real_effects(root: Path, sha: str, *, run: Callable = subprocess.run) -> Effects:
-    """Edge: the production effects. `root` is the checkout the UI is built from."""
-    out = Path(tempfile.mkdtemp(prefix=f"ui-{sha[:8]}-", dir=root / ".tmp" if (root / ".tmp").is_dir() else None))
+def real_effects(dist: Path | None, sha: str, *, run: Callable = subprocess.run) -> Effects:
+    """Edge: the production effects. `dist` is the UI as CI built it; without one, the release on disk."""
     release = BASE / sha
 
     def current_sha() -> str | None:
@@ -92,53 +89,38 @@ def real_effects(root: Path, sha: str, *, run: Callable = subprocess.run) -> Eff
         except OSError:
             return None
 
-    def source_sha() -> str | None:
-        done = run(["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, text=True, timeout=30)
-        return done.stdout.strip() if done.returncode == 0 else None
+    def index_html() -> str | None:
+        try:
+            return ((dist or release) / "index.html").read_text()
+        except OSError:
+            return None
 
-    def build() -> str:
-        modules = root / "node_modules" / ".package-lock.json"
-        stale = (not (root / "node_modules").is_dir() or not modules.exists()
-                 or (root / "package-lock.json").stat().st_mtime > modules.stat().st_mtime)
-        if stale:
-            run(["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"], cwd=root, check=True, timeout=1800)
-        run(["npx", "--no-install", "vite", "build", "--config", "vite.config.ts",
-             "--outDir", str(out / "dist"), "--emptyOutDir"], cwd=root, check=True, timeout=1800)
-        index = out / "dist" / "index.html"
-        if not index.is_file():
-            raise RuntimeError("ui_index_missing")
-        return index.read_text()
-
-    def stage(_html: str) -> None:
+    def stage() -> None:
         if release.exists():
             return  # immutable: an existing release of this sha is reused as is
         sudo = ["sudo", "-n"]
         run([*sudo, "install", "-d", "-o", "root", "-g", "root", "-m", "755", str(release), str(release / "assets")], check=True)
-        run([*sudo, "install", "-o", "root", "-g", "root", "-m", "644", str(out / "dist" / "index.html"), str(release / "index.html")], check=True)
-        for file in sorted((out / "dist" / "assets").iterdir()):
+        run([*sudo, "install", "-o", "root", "-g", "root", "-m", "644", str(dist / "index.html"), str(release / "index.html")], check=True)
+        for file in sorted((dist / "assets").iterdir()):
             run([*sudo, "install", "-o", "root", "-g", "root", "-m", "644", str(file), str(release / "assets" / file.name)], check=True)
 
     def switch(target: str, expect: str | None) -> None:
         guard = ["--expect", expect] if expect else ["--initialize"]
-        run(["sudo", "-n", SWITCH, "--sha", target, *guard], check=True, timeout=120)
+        # stdout of a rollout ends with its JSON answer; the switch reports to stderr.
+        run(["sudo", "-n", SWITCH, "--sha", target, *guard], check=True, timeout=120, stdout=2)
 
     def served_html() -> str:
         return (BASE / "current" / "index.html").read_text()
 
-    return Effects(current_sha, source_sha, build, stage, switch, served_html,
-                   cleanup=lambda: shutil.rmtree(out, ignore_errors=True))
+    return Effects(current_sha, index_html, stage, switch, served_html)
 
 
-def attach(result: dict, args, root: Path | None) -> dict:
-    """Add the UI outcome to a completed promote; rollbacks and config-only runs are left alone."""
-    if getattr(args, "rollback", False) or getattr(args, "same_revision_config", False) or result.get("state") != "completed":
+def attach(result: dict, args, *, effects: Callable = real_effects) -> dict:
+    """Add the UI outcome to a completed promote or rollback; config-only runs are left alone."""
+    if getattr(args, "same_revision_config", False) or result.get("state") != "completed":
         return result
-    fx = real_effects(root, args.sha)
-    try:
-        outcome = publish(args.sha, fx)
-    finally:
-        fx.cleanup()
+    dist = None if getattr(args, "rollback", False) else getattr(args, "ui_dist", None)
+    outcome = publish(args.sha, effects(dist, args.sha))
     if outcome.get("warning"):
-        import sys
         print(outcome["warning"], file=sys.stderr)
     return {**result, "ui": outcome}
