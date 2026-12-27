@@ -20,7 +20,15 @@ pub(super) fn preview(line: &str) -> Option<String> {
         regex::Regex::new(r"\b(?:credential|apikey)\s*[:=]\s*[^\s,;]|[?&](?:key|signature)=[^&\s]")
             .expect("valid Hermes preview pattern")
     });
-    let s = line.trim();
+    // Only complete SGR sequences are safe to remove without interpreting a terminal.
+    static SGR: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"\x1b\[[0-9;:]*m").expect("valid Hermes color pattern")
+    });
+    let plain = SGR.replace_all(line, "");
+    if plain.chars().any(|c| c.is_control() && c != '\t') {
+        return Some("[redacted]".into());
+    }
+    let s = plain.trim();
     let lower = s.to_ascii_lowercase();
     if s.is_empty()
         || matches!(
