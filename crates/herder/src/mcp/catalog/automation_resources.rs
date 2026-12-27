@@ -96,7 +96,7 @@ pub enum Declaration {
     },
 }
 actions!(Resource {
-    Acquire { resource_ref: ResourceRef, holder: String, ttl: Option<u64>, info: Option<crate::domain::lease_holder::HolderInfo> },
+    Acquire { resource_ref: ResourceRef, holder: String, ttl: Option<u64>, info: Option<crate::domain::lease_holder::HolderInfo>, until: Option<String> },
     Heartbeat { resource_ref: ResourceRef, holder: String },
     LeaseRelease { resource_ref: ResourceRef, holder: String, queue_id: Option<String> },
     Status { resource_ref: ResourceRef },

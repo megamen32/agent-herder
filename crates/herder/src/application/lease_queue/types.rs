@@ -27,6 +27,9 @@ pub struct Entry {
     pub(super) offered: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub info: Option<HolderInfo>,
+    /// What ends it before its time (`hold`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<String>,
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -41,6 +44,8 @@ pub enum Operation {
     Renew(String, u64),
     Release(String),
     ReleaseExact(String, String),
+    /// The reason of a hold has ended: holder, queue id and the condition that was looked at.
+    Lift(String, String, String),
     Cancel(String),
     Status,
     TakeNotification(String),

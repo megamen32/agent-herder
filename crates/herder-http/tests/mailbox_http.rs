@@ -482,7 +482,7 @@ async fn every_waiter_is_woken_when_its_turn_comes_whatever_it_calls_itself() {
     let acquire = |resource: &str, holder: &str, id: u64, session: Option<&str>| {
         // The harness is only a remark: it must not replace what is known.
         let info = lease_queue::HolderInfo { harness: Some("opencode".into()), ..Default::default() };
-        let op = lease_queue::acquire_op(holder, Some(600), Some(&info), std::time::Duration::new(100, id as u32));
+        let op = lease_queue::acquire_op(holder, Some(600), Some(&info), None, std::time::Duration::new(100, id as u32));
         let answer = lease_queue::apply(&leases, resource, op, 100);
         let caller = lease_announce::Caller { session: session.map(Into::into), mark: None };
         lease_announce::promise(Some(store.clone()), answer, caller)
