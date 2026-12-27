@@ -138,7 +138,13 @@ function installDot(initial, draft, mountMs, ackMs, tbo, room, twin, locale) {
     dialog.append(log, words, post);
     document.body.append(close, dialog);
     close.textContent = "x";
-    close.onclick = () => { close.remove(); dialog.remove(); document.body.append(editor, slot, input, send); };
+    let closing = false;
+    close.onclick = () => {
+      if (closing) return;
+      closing = true;
+      const finish = () => { close.remove(); dialog.remove(); document.body.append(editor, slot, input, send); };
+      if (task.id === twin.id) finish(); else setTimeout(finish, 1200);
+    };
     const load = async () => {
       const answer = await (await fetch("/backend-api/messaging/rooms/" + room + "/activity/topics/" + task.id + "/messages")).json();
       log.replaceChildren(...drawn(answer.messages.toReversed().map(m => ({ id: m.id, own: m.speaker === "owner", text: m.text }))));
@@ -152,13 +158,20 @@ function installDot(initial, draft, mountMs, ackMs, tbo, room, twin, locale) {
     };
     await load();
   };
+  let cachedTasks = null, panelClosing = false, panelGeneration = 0;
   summary.onclick = async () => {
     const open = summary.getAttribute("aria-expanded") !== "true";
-    summary.setAttribute("aria-expanded", String(open));
+    if (!open) {
+      if (panelClosing) return;
+      panelClosing = true;
+      ++panelGeneration;
+      setTimeout(() => { summary.setAttribute("aria-expanded", "false"); panel.replaceChildren(); panelClosing = false; }, 1200);
+      return;
+    }
+    const generation = ++panelGeneration;
+    summary.setAttribute("aria-expanded", "true");
     panel.replaceChildren();
-    if (!open) return;
     openTask(twin);
-    const { data } = await (await fetch("/backend-api/tbo/" + tbo + "/activity/topics?limit=25&include_attachments=true")).json();
     const drawnRow = task => {
       const row = document.createElement("button");
       row.type = "button";
@@ -168,7 +181,13 @@ function installDot(initial, draft, mountMs, ackMs, tbo, room, twin, locale) {
       row.onclick = () => openTask(task);
       return row;
     };
-    // The panel shows the first tasks; the others only after its "show more" (33 of 50 on maha).
+    // A warm panel draws its cached rows before the slow list response arrives.
+    const warm = cachedTasks !== null;
+    if (warm) panel.replaceChildren(...cachedTasks.map(drawnRow));
+    const { data } = await (await fetch("/backend-api/tbo/" + tbo + "/activity/topics?limit=25&include_attachments=true")).json();
+    cachedTasks = data;
+    if (generation !== panelGeneration || warm) return;
+    // The first panel still exercises the "show more" path.
     const more = document.createElement("button");
     more.type = "button";
     more.textContent = "Показать ещё";
@@ -184,7 +203,7 @@ export function createDots(enabled, getAccount, locale = "en") {
   const sends = [], taskSends = [], historyReads = [], sentFiles = [];
   const message = (n, speaker, text) => ({ id: DOT_ROOM + "~t" + String(n).padStart(4, "0"), at: Date.UTC(2026, 11, 24, 10, n) / 1000, speaker, text });
   let task = [message(1, "owner", "Please fix it"), message(2, "dot", "On it")];
-  let draft = "", editor = null, attachmentCount = 0, omitNext = null, delayedHistoryReads = 0;
+  let draft = "", editor = null, attachmentCount = 0, omitNext = null, delayedHistoryReads = 0, taskListReads = 0;
   const doc = { id: DOT_TBO, is_primary: true, status: "active", messaging_room_id: DOT_ROOM, owner_account_user_id: DOT_OWNER };
   const rows = () => messages.map(m => ({ id: m.id, own: m.account_user_id === DOT_OWNER, text: m.content.text }));
   const page = () => `<!doctype html><html data-theme-account-id="${getAccount()}" data-theme-user-id="fixture-user">
@@ -206,7 +225,10 @@ export function createDots(enabled, getAccount, locale = "en") {
       if (before === null && omitNext) { items = items.filter(m => m.id !== omitNext); omitNext = null; delayedHistoryReads++; }
       return json({ items,prev_cursor:null,next_cursor:null }), true;
     }
-    if (method === "GET" && path === "/backend-api/tbo/" + DOT_TBO + "/activity/topics") return json({ data: [DOT_TWIN, DOT_TASK], next_cursor: null }), true;
+    if (method === "GET" && path === "/backend-api/tbo/" + DOT_TBO + "/activity/topics") {
+      if (++taskListReads > 1) await new Promise(done => setTimeout(done, 3000));
+      return json({ data: [DOT_TWIN, DOT_TASK], next_cursor: null }), true;
+    }
     if (method === "GET" && path === "/backend-api/messaging/rooms/" + DOT_ROOM + "/activity/topics/" + DOT_TOPIC + "/messages") {
       return json({ before: null, messages: task.toReversed() }), true;
     }

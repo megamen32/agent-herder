@@ -130,6 +130,22 @@ def run(bins, output, locale="en"):
             record["phase"] = "read the task"
             exact(texts(rpc.call("getSessionMessages", {"id": TASK_SESSION, "limit": 20})),
                   [("user", "Please fix it"), ("assistant", "On it")], "transcript of the task")
+            record["phase"] = "read cached task and immediately send into the room"
+            diag = home / "native-diag.log"
+            old_steps = [line for line in diag.read_text().splitlines() if "Dot task read steps ms:" in line]
+            started = time.monotonic()
+            exact(texts(rpc.call("getSessionMessages", {"id": TASK_SESSION, "limit": 20})),
+                  [("user", "Please fix it"), ("assistant", "On it")], "cached task transcript")
+            read_seconds = time.monotonic() - started
+            steps = [line for line in diag.read_text().splitlines() if "Dot task read steps ms:" in line][len(old_steps):]
+            record["cached_task_read"] = {"seconds": read_seconds, "steps": steps}
+            immediate = rpc.call("sendMessage", {"id": session, "options": {"queue": True, "activeTurnOnly": False,
+                "message": "Dot fixture after read", "inputId": "dot-smoke-after-read"}})
+            check(immediate.get("ok") is True, f"room send after read was not confirmed: {immediate}")
+            snapshot = fixture.call("snapshot")["dots"]
+            exact(snapshot["taskSends"], [], "no send into any task after a read")
+            exact(snapshot["sends"], [TEXT, "Dot fixture after read"], "the room alone received the message once")
+            check(read_seconds < 4, f"cached task read waited for the list or close: {record['cached_task_read']}")
             record["phase"] = "send into the task"
             sent = rpc.call("sendMessage", {"id": TASK_SESSION, "options": {"queue": True, "activeTurnOnly": False,
                                                                             "message": TASK_TEXT, "inputId": "dot-smoke-2"}})
@@ -148,7 +164,7 @@ def run(bins, output, locale="en"):
             exact(open_tabs(), before_send, "tabs after a send into a room that a tab already shows")
             snapshot = fixture.call("snapshot")
             exact(snapshot["dots"]["taskSends"], [TASK_TEXT], "messages the task received")
-            exact(snapshot["dots"]["sends"], [TEXT, TEXT + " 2"], "messages the room received")
+            exact(snapshot["dots"]["sends"], [TEXT, "Dot fixture after read", TEXT + " 2"], "messages the room received")
             record["phase"] = "send a synthetic file into the Dot room"
             def attachment_send(name, caption, key):
                 attachment = {"name": name, "mime_type": "text/plain", "data_base64": "aGVsbG8="}
@@ -157,7 +173,7 @@ def run(bins, output, locale="en"):
             delivered = attachment_send("fixture.txt", "Dot fixture attachment", "dot-smoke-file")
             check(delivered.get("ok") is True and delivered.get("nativeInputMessageId"), f"the Dot attachment was not confirmed: {delivered}")
             snapshot = fixture.call("snapshot")
-            exact(snapshot["dots"]["sends"], [TEXT, TEXT + " 2", "Dot fixture attachment"], "one additional message")
+            exact(snapshot["dots"]["sends"], [TEXT, "Dot fixture after read", TEXT + " 2", "Dot fixture attachment"], "one additional message")
             exact(snapshot["dots"]["sentFiles"][-1], [{"name": "fixture.txt", "ready": True, "text": "hello"}],
                   "the file arrived once, after its upload completed")
             exact(snapshot["dots"]["savedAttachmentCounts"][-1], 1, "one persisted attachment")
