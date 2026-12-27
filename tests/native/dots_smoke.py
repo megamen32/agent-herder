@@ -132,20 +132,25 @@ def run(bins, output, locale="en"):
                   [("user", "Please fix it"), ("assistant", "On it")], "transcript of the task")
             record["phase"] = "read cached task and immediately send into the room"
             diag = home / "native-diag.log"
-            old_steps = [line for line in diag.read_text().splitlines() if "Dot task read steps ms:" in line]
-            started = time.monotonic()
-            exact(texts(rpc.call("getSessionMessages", {"id": TASK_SESSION, "limit": 20})),
-                  [("user", "Please fix it"), ("assistant", "On it")], "cached task transcript")
-            read_seconds = time.monotonic() - started
-            steps = [line for line in diag.read_text().splitlines() if "Dot task read steps ms:" in line][len(old_steps):]
-            record["cached_task_read"] = {"seconds": read_seconds, "steps": steps}
+            measurements = []
+            burst_started = time.monotonic()
+            for _ in range(2):
+                old_steps = [line for line in diag.read_text().splitlines() if "Dot task read steps ms:" in line]
+                started = time.monotonic()
+                exact(texts(rpc.call("getSessionMessages", {"id": TASK_SESSION, "limit": 20})),
+                      [("user", "Please fix it"), ("assistant", "On it")], "cached task transcript")
+                read_seconds = time.monotonic() - started
+                steps = [line for line in diag.read_text().splitlines() if "Dot task read steps ms:" in line][len(old_steps):]
+                measurements.append({"seconds": read_seconds, "steps": steps})
+            record["cached_task_reads"] = {"reads": measurements, "burst_seconds": time.monotonic() - burst_started}
             immediate = rpc.call("sendMessage", {"id": session, "options": {"queue": True, "activeTurnOnly": False,
                 "message": "Dot fixture after read", "inputId": "dot-smoke-after-read"}})
             check(immediate.get("ok") is True, f"room send after read was not confirmed: {immediate}")
             snapshot = fixture.call("snapshot")["dots"]
             exact(snapshot["taskSends"], [], "no send into any task after a read")
             exact(snapshot["sends"], [TEXT, "Dot fixture after read"], "the room alone received the message once")
-            check(read_seconds < 4, f"cached task read waited for the list or close: {record['cached_task_read']}")
+            check(all(read["seconds"] < 4 for read in measurements),
+                  f"cached task read waited for the list or close: {record['cached_task_reads']}")
             record["phase"] = "send into the task"
             sent = rpc.call("sendMessage", {"id": TASK_SESSION, "options": {"queue": True, "activeTurnOnly": False,
                                                                             "message": TASK_TEXT, "inputId": "dot-smoke-2"}})
