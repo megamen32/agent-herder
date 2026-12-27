@@ -65,6 +65,7 @@ pub(super) fn needs_overdue_notice(record: &Record, now: u64, timeout: u64) -> b
     let failed = record.receipt.as_ref().is_some_and(|receipt| receipt["outcome"] == "unsupported");
     let created = record.created_at.or_else(|| record.attempt_log.first().map(|attempt| attempt.started_at));
     !only_busy
+        && !record.bundle_missing
         && (!record.finished || failed)
         && record.item.payload["kind"] != "callback_delivery_failure"
         && created.is_some_and(|created| now.saturating_sub(created) >= timeout)

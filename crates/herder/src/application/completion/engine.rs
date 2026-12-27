@@ -88,6 +88,8 @@ impl<F: Fn() -> u64> CompletionCore<F> {
             ready_at: 0,
             finished: false,
             parent_busy: false,
+            bundle_key: None,
+            bundle_missing: false,
             cloud_dispatch_unsettled: None,
             receipt: None,
             attempt_log: Vec::new(),
