@@ -149,6 +149,11 @@ struct Panels {
 }
 
 impl Panels {
+    fn expire(&self, code: i32) -> ! {
+        herder::qlog!("herder-http: shutdown deadline expired; PanelActive={:?}", self.unfinished());
+        std::process::exit(code);
+    }
+
     fn unfinished(&self) -> &[String] {
         self.names.get(self.exited.load(Ordering::Acquire)..).unwrap_or_default()
     }
@@ -242,10 +247,7 @@ impl Drain {
                             event = rx.recv_timeout(wait);
                         }
                         Watch::Done => return,
-                        Watch::Exit(code) => {
-                            herder::qlog!("herder-http: shutdown deadline expired; PanelActive={:?}", panels.unfinished());
-                            std::process::exit(code);
-                        }
+                        Watch::Exit(code) => panels.expire(code),
                         Watch::Warn(next) => {
                             warned = true;
                             phase = next;
@@ -296,6 +298,50 @@ impl Drain {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn interrupted_cleanup_subprocess() {
+        use std::process::{Command, Stdio};
+        const CHILD: &str = "HERDER_TEST_DRAIN_CHILD";
+        if let Ok(mode) = std::env::var(CHILD) {
+            let mut drain = Drain::default();
+            drain.track_panels(["done", "stalled", "untouched"]);
+            // Hold the logger behind the earlier snapshot until process exit.
+            let _guard = io::stderr().lock();
+            herder::qlog!("warning {:?}", drain.panels.unfinished());
+            drain.panel_exited();
+            if mode == "blocked" {
+                use std::io::Write;
+                use std::os::unix::fs::OpenOptionsExt;
+                let mut pipe = std::fs::OpenOptions::new().write(true)
+                    .custom_flags(0o4000) // Linux O_NONBLOCK on a separate pipe handle
+                    .open("/proc/self/fd/2").unwrap();
+                while pipe.write_all(&[0; 4096]).is_ok() {}
+                assert_eq!(pipe.write_all(b"x").unwrap_err().kind(), io::ErrorKind::WouldBlock);
+                std::thread::spawn(|| {
+                    std::thread::sleep(Duration::from_secs(2));
+                    std::process::exit(99);
+                });
+            }
+            let Watch::Exit(code) = watch(Duration::from_secs(25), "owner cleanup", true,
+                Err(mpsc::RecvTimeoutError::Timeout)) else { panic!("expected timeout") };
+            drain.panels.expire(code);
+        }
+        for mode in ["open", "blocked"] {
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args(["interrupted_cleanup_subprocess", "--nocapture"])
+                .env(CHILD, mode).stderr(Stdio::piped()).spawn().unwrap();
+            if mode == "blocked" {
+                assert_eq!(child.wait().unwrap().code(), Some(124));
+            } else {
+                let output = child.wait_with_output().unwrap();
+                assert_eq!(output.status.code(), Some(124));
+                assert!(String::from_utf8_lossy(&output.stderr).contains(
+                    "shutdown deadline expired; PanelActive=[\"stalled\", \"untouched\"]"));
+            }
+        }
+    }
 
     #[test]
     fn phase_changes_do_not_extend_the_hard_limit() {
