@@ -75,7 +75,7 @@ async fn lost_renewal_never_releases_or_closes_without_current_ownership() {
     if let PageConnection::Bezbrowser { lease, .. } = &mut page {
         lease.expires_at = Instant::now();
     }
-    page.close().await;
+    assert!(page.close_checked().await.is_err(), "unknown renewal must not confirm release");
     assert!(
         !fake
             .calls
@@ -116,9 +116,9 @@ async fn a_shared_lease_is_released_only_by_the_last_operation_that_uses_it() {
     let claim = || PageConnection::claim_bezbrowser(fake.clone(), "browser-shared".into(), identity(), Some("bezbrowser-tab-41"), "https://chatgpt.com", None, None);
     let (send, read) = (claim().await.unwrap(), claim().await.unwrap());
     let releases = || fake.calls.lock().unwrap().iter().filter(|(tool, _)| tool == "browser_tab_release").count();
-    read.close().await;
+    read.close_checked().await.unwrap();
     assert_eq!(releases(), 0, "the read finished first and released the lease the send still uses");
-    send.close().await;
+    send.close_checked().await.unwrap();
     assert_eq!(releases(), 1, "the last one releases");
 }
 

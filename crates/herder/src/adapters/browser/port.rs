@@ -329,6 +329,14 @@ impl Page {
         }
     }
 
+    pub(super) async fn release_checked(self) -> Result<(), RpcError> {
+        match self {
+            Self::ChatGpt(page) => page.close_checked().await,
+            Self::DeepSeek(page) => page.close_checked().await,
+            Self::Zai(page) => page.close_checked().await,
+        }.map_err(|_| RpcError::Unavailable)
+    }
+
     pub(super) async fn release(self) {
         match self {
             Self::ChatGpt(page) => page.close().await,

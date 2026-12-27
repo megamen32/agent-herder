@@ -2,6 +2,11 @@ use super::*;
 
 impl PageConnection {
     pub(crate) async fn close(self) {
+        let _ = self.close_checked().await;
+    }
+
+    /// Only explicit cleanup needs a release receipt; ordinary reads keep their result.
+    pub(crate) async fn close_checked(self) -> Result<(), CdpError> {
         match self {
             Self::Direct(connection) => connection.close().await,
             Self::Bezbrowser {
@@ -14,25 +19,23 @@ impl PageConnection {
             } => {
                 // A turn is running in this tab: its lease is kept (events of the page script need it), the hold ends it.
                 if hold::is_held(&browser_id, tab) {
-                    return;
+                    return Ok(());
                 }
                 // Another operation of the runner uses the same lease (a claim by the same holder extends it): the last
                 // user releases it.
                 if lease.user.shared() {
-                    return;
+                    return Ok(());
                 }
                 // The last use of the tab: it stays out of the way of the eviction for a while.
                 crate::adapters::browser::idle_tabs::touch(&browser_id, tab);
-                if renew_lease(&mcp, &browser_id, &session_id, tab, &mut lease)
-                    .await
-                    .is_ok()
-                {
-                    release_tab(mcp, &browser_id, tab, &lease.id, ||
+                if renew_lease_for_release(&mcp, &browser_id, &session_id, tab, &mut lease).await? {
+                    return release_tab(mcp, &browser_id, tab, &lease.id, ||
                         !hold::is_held(&browser_id, tab) && !lease.user.shared()).await;
                 }
             }
             Self::Extension { .. } => {}
         }
+        Ok(())
     }
 
     pub(crate) async fn close_created_target(self) {

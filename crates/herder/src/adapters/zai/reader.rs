@@ -314,6 +314,10 @@ impl ZaiReader {
         self.cdp.close().await;
     }
 
+    pub(crate) async fn close_checked(self) -> Result<(), CdpError> {
+        self.cdp.close_checked().await
+    }
+
     pub async fn close_created_chat(self) {
         self.cdp.close_created_target().await;
     }
