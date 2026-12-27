@@ -309,12 +309,13 @@ jobs:
               # Calls between machines over a real pair of sockets.
               cargo test --locked --manifest-path "$m" --test meshd_fleet
               # Runs unprivileged (GitHub runner user): root skips default native exec.
-              cargo test --locked --manifest-path "$m" --test launcher_scoped_profile -- owner_exec_cwd trusted_owner_other_ahap_types
+              cargo test --locked --manifest-path "$m" --test launcher_scoped_profile -- owner_exec_cwd trusted_owner_other_ahap_types codex_links::native_codex_owner_ codex_links::native_codex_workspace_handoff_
               # Parity with the removed TS ZCode runner (zcode_ts_parity).
               cargo test --locked --manifest-path "$m" --test zcode_ts_parity
               cargo test --locked --manifest-path "$m" --test zcode_create_stdio
               # Scoped durable owner + synthetic AHAP peer, loaded busy ZCode queue.
               cargo test --locked --manifest-path "$m" --test scoped_stop_gate restricted_create::loaded_busy_zcode_queues_once_without_inventing_a_native_turn -- --exact
+              cargo test --locked --manifest-path "$m" --test scoped_stop_gate -- create_application::
             elif [ "${{ matrix.part }}" = others ]; then
               echo "::group::$c"
               cargo check --locked --manifest-path "$m" --all-targets
