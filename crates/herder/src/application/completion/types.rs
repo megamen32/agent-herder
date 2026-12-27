@@ -50,6 +50,10 @@ pub(super) struct Record {
     /// Last parent-occupancy observation; not a delivery receipt or attempt.
     #[serde(default, skip_serializing_if = "is_false")]
     pub(super) parent_busy: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) bundle_key: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(super) bundle_missing: bool,
     #[serde(default)]
     pub(super) cloud_dispatch_unsettled: Option<bool>,
     pub(super) receipt: Option<Value>,

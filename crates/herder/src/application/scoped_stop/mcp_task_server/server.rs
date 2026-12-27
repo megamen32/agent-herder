@@ -21,6 +21,7 @@ fn callback_refusal(content: Option<&Value>) -> &'static str {
         Some("delivery_refused") if content.is_some_and(|v| {
             v["effect"] == "none" && v["reason"] == "mode_requires_idle"
         }) => "parent_busy",
+        Some("delivery_refused") if content.is_some_and(|v| v["effect"] == "none") => "delivery_refused_not_sent",
         Some("idempotency_conflict") => "idempotency_conflict",
         Some("delivery_blocked") => "delivery_blocked",
         Some("legacy_migration_quarantined") => "legacy_migration_quarantined",
@@ -419,7 +420,7 @@ mod callback_refusal_tests {
             (json!({"code":"delivery_refused","effect":"none","reason":"mode_requires_idle"}), "parent_busy"),
             (json!({"code":"delivery_refused","effect":"unknown","reason":"mode_requires_idle"}), "delivery_refused"),
             (json!({"code":"delivery_refused","reason":"mode_requires_idle"}), "delivery_refused"),
-            (json!({"code":"delivery_refused","effect":"none","reason":"other"}), "delivery_refused"),
+            (json!({"code":"delivery_refused","effect":"none","reason":"other"}), "delivery_refused_not_sent"),
             (json!({"code":"idempotency_conflict","effect":"none","reason":"mode_requires_idle"}), "idempotency_conflict"),
             (json!({"code":"delivery_blocked"}), "delivery_blocked"),
             (json!({"code":"legacy_migration_quarantined"}), "legacy_migration_quarantined"),

@@ -167,10 +167,14 @@ pub fn callback_descriptor(
 }
 
 /// Unfinished rows whose back-off has elapsed, in storage order.
-pub fn pending(
+pub fn pending(connection: &rusqlite::Connection, now: u64) -> Result<Vec<OutboxItem>, OutboxError> {
+    Ok(ready_records(connection,now)?.into_iter().map(|record| record.item).collect())
+}
+
+pub(super) fn ready_records(
     connection: &rusqlite::Connection,
     now: u64,
-) -> Result<Vec<OutboxItem>, OutboxError> {
+) -> Result<Vec<Record>, OutboxError> {
     let mut statement = connection
         .prepare("SELECT setting_key,value_json FROM settings WHERE scope=?1")
         .map_err(|_| OutboxError::StoreUnavailable)?;
@@ -184,7 +188,7 @@ pub fn pending(
         // and never block unrelated valid pending rows behind it.
         let Ok(record)=decode_record(&key,&raw) else { continue; };
         if !record.finished && now >= record.ready_at {
-            pending.push(record.item);
+            pending.push(record);
         }
     }
     Ok(pending)

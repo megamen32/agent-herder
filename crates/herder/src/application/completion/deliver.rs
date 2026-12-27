@@ -1,5 +1,6 @@
 use super::*;
 use std::collections::HashSet;
+use super::bundle::{Claim, plans};
 
 /// Errors no retry can cure in this process: there is nothing to send with.
 pub(super) const FINAL_CALLBACK_ERRORS: [&str; 1] = ["callback_parent_unknown"];
@@ -47,12 +48,13 @@ pub fn deliver_due_if<S: OutboxStore>(
         .filter(|value| *value > 0)
         .unwrap_or(5)
         .saturating_mul(60_000);
-    let Ok(Ok(pending)) = store.read(|writer| pending(writer.connection(), now())) else {
+    let Ok(Ok(ready)) = store.read(|writer| super::routes::ready_records(writer.connection(), now())) else {
         return 0;
     };
     let mut sent = 0;
     let mut busy_parents = HashSet::new();
-    for item in &pending {
+    for plan in plans(&ready) {
+        let item = &plan.items[0];
         if busy_parents.contains(&item.parent) {
             continue;
         }
@@ -61,25 +63,18 @@ pub fn deliver_due_if<S: OutboxStore>(
         } else {
             120_000
         };
-        let event = ChildCompletion {
-            event_id: item.event_id.clone(),
-            child: item.child.clone(),
-            parent: Some(item.parent.clone()),
-            confirmed: true,
-            parent_stopped: false,
-        };
-        let lease = store.read(|writer| {
-            if !allowed(item, writer.connection()) {
-                return None;
+        let dispatch = match store.read(|writer| {
+            CompletionCore::new(writer, &now).claim(&plan, lease_ms, &mut allowed)
+        }) {
+            Ok(Ok(Claim::Ready(dispatch))) => dispatch,
+            Ok(Ok(Claim::Missing(true))) => {
+                note("parent completion callback bundle manifest missing; outcome unknown".into());
+                continue;
             }
-            CompletionCore::new(writer, &now)
-                .acquire_lease(&event, lease_ms)
-                .ok()
-        });
-        let Ok(Some(lease)) = lease else {
-            continue;
+            _ => continue,
         };
-        let mut attempted = send(&lease.item);
+        let count = dispatch.leases.len();
+        let mut attempted = send(&dispatch.item);
         let busy = match &mut attempted {
             Err(error) if error.code == PARENT_BUSY => {
                 let observed_at = now();
@@ -107,20 +102,10 @@ pub fn deliver_due_if<S: OutboxStore>(
         let mut defer_failed = false;
         let settled = store.settle(|writer| {
             let mut core = CompletionCore::new(writer, &now);
-            let result = match &attempted {
-                Ok(receipt) => core.complete(&event, lease, receipt.clone()),
-                Err(error) if FINAL_CALLBACK_ERRORS.contains(&error.code) => core.complete(
-                    &event,
-                    lease,
-                    Some(
-                        json!({"outcome":"unsupported","code":error.code,"message":error.message}),
-                    ),
-                ),
-                Err(error) => core.release(&event, lease, error),
-            };
+            let result = core.settle_dispatch(dispatch, &attempted);
             if matches!(&result, Ok(true)) && let Some((observed_at, retry_at)) = busy {
-                for sibling in pending.iter().filter(|sibling| {
-                    sibling.parent == item.parent && sibling.request_key != item.request_key
+                for sibling in ready.iter().map(|record| &record.item).filter(|sibling| {
+                    sibling.parent == item.parent
                 }) {
                     if allowed(sibling, core.writer.connection())
                         && core.defer_busy(sibling, observed_at, retry_at).is_err()
@@ -137,7 +122,7 @@ pub fn deliver_due_if<S: OutboxStore>(
         if !matches!(settled, Ok(Ok(true))) {
             note("parent completion callback outcome remains unsettled".into());
         } else if attempted.is_ok() {
-            sent += 1;
+            sent += count;
         }
     }
     // A due row may have just learned that its parent is busy. Judge the
@@ -230,7 +215,7 @@ pub fn outbox_status(connection: &rusqlite::Connection, key: &str) -> Option<Val
         Err(reason)=>return Some(json!({"state":"unknown","finished":false,"last_error":reason,"reason":reason})),
     };
     let last = record.attempt_log.last();
-    let state = callback_state(
+    let state = if !record.finished && record.bundle_missing { "unknown" } else { callback_state(
         record.finished,
         record.cloud_dispatch_unsettled == Some(true),
         last.is_some_and(|attempt| attempt.finished_at.is_none()),
@@ -238,7 +223,7 @@ pub fn outbox_status(connection: &rusqlite::Connection, key: &str) -> Option<Val
             .receipt
             .as_ref()
             .and_then(|receipt| receipt["outcome"].as_str()),
-    );
+    ) };
     let mut value = json!({
         "child": record.item.child,
         "parent": record.item.parent,
@@ -251,6 +236,9 @@ pub fn outbox_status(connection: &rusqlite::Connection, key: &str) -> Option<Val
             record.receipt.as_ref().filter(|_| state == "failed").and_then(|receipt| receipt["message"].as_str())
         }),
     });
+    if !record.finished && record.bundle_missing {
+        value["last_error"] = json!("bundle_manifest_missing");
+    }
     if let Some(receipt) = record.receipt {
         value["receipt"] = receipt;
     }

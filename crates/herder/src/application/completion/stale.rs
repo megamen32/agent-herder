@@ -317,6 +317,8 @@ mod tests {
                 .into_iter()
                 .collect(),
             parent_busy: false,
+            bundle_key: None,
+            bundle_missing: false,
             attempt_log_truncated: 0,
         }
     }
