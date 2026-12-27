@@ -1,12 +1,6 @@
-import importlib.util
-from pathlib import Path
 import unittest
 
-spec = importlib.util.spec_from_file_location(
-    "codex_recovery_stand", Path(__file__).with_name("codex_recovery_stand.py")
-)
-stand = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(stand)
+from codex_goal_timing import goal_blocked_by_failed_turn
 
 
 class GoalTimingTest(unittest.TestCase):
@@ -22,7 +16,7 @@ class GoalTimingTest(unittest.TestCase):
         }
 
     def matches(self, active=None, blocked=None, failed=None):
-        return stand.goal_blocked_by_failed_turn(
+        return goal_blocked_by_failed_turn(
             "fixture-thread", "fixture-turn",
             self.active if active is None else active,
             self.blocked if blocked is None else blocked,
