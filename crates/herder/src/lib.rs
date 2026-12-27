@@ -21,6 +21,7 @@ mod version_tests {
     }
 }
 
+pub(crate) mod child_env;
 pub mod owner_profile_list;
 pub mod owner_profile_merge;
 #[cfg(unix)]

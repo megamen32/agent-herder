@@ -326,6 +326,7 @@ impl ClaudeCliCloudSessionSender {
         timeout: Duration,
     ) -> Result<Value, ParentSinkError> {
         let mut command = Command::new(&self.executable);
+        crate::child_env::strip_owner_credentials(&mut command);
         command
             .args(["-p", "--cloud", session, "--output-format", "json", message])
             .current_dir(std::env::temp_dir())

@@ -59,7 +59,9 @@ pub(crate) async fn renew(cli: &Path, dir: &Path) {
     }
     *attempt = Some(now);
     // `mcp list` contacts claude.ai without a model turn, so it costs no quota.
-    let child = Command::new(cli)
+    let mut command = Command::new(cli);
+    crate::child_env::strip_owner_credentials(command.as_std_mut());
+    let child = command
         .args(["mcp", "list"])
         .current_dir(std::env::temp_dir())
         .env("CLAUDE_CONFIG_DIR", dir)

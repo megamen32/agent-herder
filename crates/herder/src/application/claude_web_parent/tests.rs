@@ -364,7 +364,7 @@ fn child_harness_does_not_inherit_herder_credentials() {
     if std::env::var_os(MARKER).is_none() {
         // Keep the test runner's process environment untouched and never obtain
         // a real credential: only the isolated test subprocess gets dummy values.
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "application::claude_web_parent::tests::child_harness_does_not_inherit_herder_credentials"])
             .env_clear()
             .env(MARKER, "1")
@@ -373,8 +373,9 @@ fn child_harness_does_not_inherit_herder_credentials() {
             .env("AGENT_HERDER_EMBEDDING_TOKEN", "synthetic-only")
             .env("HTTPS_PROXY", "http://fixture.invalid")
             .env("OPENAI_API_KEY", "synthetic-provider")
-            .status().unwrap();
-        assert!(status.success(), "fake harness must not inherit Herder credentials");
+            .output().unwrap();
+        assert!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "fake harness must execute its credential boundary test successfully");
         return;
     }
     let home = tempfile::tempdir().unwrap();
