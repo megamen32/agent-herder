@@ -152,7 +152,10 @@ enum ReceiptAction {
     Resend,
 }
 
-fn receipt_action(age_ms: i64, checks: u8, _errors: u8) -> ReceiptAction {
+fn receipt_action(age_ms: i64, checks: u8, errors: u8) -> ReceiptAction {
+    if errors >= 3 {
+        return ReceiptAction::Wait;
+    }
     match checks {
         0 if age_ms >= 120_000 => ReceiptAction::Check,
         1 if age_ms >= 900_000 => ReceiptAction::Check,
@@ -283,7 +286,9 @@ impl Waker {
                             self.reconcile.insert(ident, state);
                         }
                         Err(_) => {
-                            self.reconcile.remove(&ident);
+                            state.errors = 3;
+                            state.next_at_ms = i64::MAX;
+                            self.reconcile.insert(ident, state);
                         }
                     },
                     ReceiptAction::Resend => {
