@@ -96,7 +96,7 @@ impl ApplicationPort for ProcessResourceApplication {
                     resource_ref,
                     lease_queue::acquire_op(holder, *ttl, info.as_ref(), until.as_deref(), now),
                 )),
-                Resource::Status { resource_ref } => Some((resource_ref, Operation::Status)),
+                Resource::Status { resource_ref: Some(resource_ref) } => Some((resource_ref, Operation::Status)),
                 Resource::Cancel {
                     resource_ref,
                     queue_id,
@@ -147,6 +147,8 @@ impl ApplicationPort for ProcessResourceApplication {
                 Err(e) => return Some(error_result(e)),
             };
             let result = match request {
+                // Reached without a name only: one resource is answered above.
+                Resource::Status { .. } => Ok(self.overview(&lease_queue::directory(), now.as_secs())),
                 Resource::List {
                     scope,
                     kind,

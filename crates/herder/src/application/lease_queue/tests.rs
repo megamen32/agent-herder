@@ -110,7 +110,7 @@ fn a_patient_waiter_keeps_its_place_and_then_has_time_to_take_its_turn() {
     // Busy with other work for ten minutes; its TTL starts when it takes the turn.
     let taken = q.run(patient("b", 120, 7800), 7800);
     assert_eq!((&taken["status"], &taken["queue_id"], &taken["expires_at"]), (&json!("granted"), &json!("q-b"), &json!(7920)));
-    assert_eq!(q.run(patient("b", 999, 7810), 7810)["expires_at"], 7920, "asking again changes nothing");
+    assert_eq!(q.run(acquire("b", 999, 7810), 7810)["expires_at"], 7920, "a tool that asks again only finds its place");
     q.run(Operation::Release("b".into()), 7900);
     assert_eq!(holder(&mut q, 7900 + OFFER - 1)["session_id"], "gone");
     assert_eq!(holder(&mut q, 7900 + OFFER)["session_id"], "c", "the tool gave up long ago");
@@ -406,6 +406,7 @@ fn release_decision_matches_both_fields_only_when_queue_id_is_provided() {
         ("a", Some("old"), "absent", "q-a"),
         ("b", Some("q-a"), "absent", "q-a"),
         ("a", Some("q-a"), "released", "q-b"),
+        ("b", Some("old"), "absent", "q-a"),
         ("b", None, "released", "q-a"),
         ("a", None, "released", "q-b"),
     ] {

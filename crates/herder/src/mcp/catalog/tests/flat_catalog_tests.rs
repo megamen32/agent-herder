@@ -5,7 +5,8 @@ use super::*;
         let names: std::collections::HashSet<_> = TOOL_NAMES.iter().collect();
         assert_eq!(names.len(), TOOL_NAMES.len());
         assert_eq!(names.len(), discovery().len());
-        assert!(names.contains(&"resource_list"));
+        let resources: Vec<_> = TOOL_NAMES.iter().filter(|name| name.starts_with("resource_")).collect();
+        assert_eq!(resources, [&"resource_status", &"resource_acquire", &"resource_lease_release"]);
         assert!(!names.contains(&"workspace"));
     }
 
@@ -182,6 +183,7 @@ use super::*;
                 Access::Read,
             ),
             ("resource_status", json!({"resource_ref":"r"}), Access::Read),
+            ("resource_status", json!({}), Access::Read),
             (
                 "config_get",
                 json!({"target":{"type":"node","node_ref":"n"},"key":"k"}),

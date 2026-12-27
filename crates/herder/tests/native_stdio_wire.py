@@ -26,7 +26,7 @@ with subprocess.Popen([binary], stdin=subprocess.PIPE, stdout=subprocess.PIPE, s
     assert not any(name.startswith("cadence") for name in tools)
     assert '"slot"' in json.dumps(tools["wait_register"]["inputSchema"])
     assert "coordination_note_list" in [tool["name"] for tool in r["result"]["tools"]], r
-    assert "resource_list" in [x["name"] for x in r["result"]["tools"]]
+    assert "resource_status" in [x["name"] for x in r["result"]["tools"]]
     assert "workspace" not in [x["name"] for x in r["result"]["tools"]]
     assert "error" in request(3, "tools/call", {"name": "discover_nodes", "arguments": {}})
     old = dict(meta, **{"io.modelcontextprotocol/protocolVersion": "2025-06-18"})

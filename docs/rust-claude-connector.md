@@ -34,7 +34,7 @@ must use the advertised flat name, such as session_list.
    extra fields; the legacy multiplexed names are not listed. Typical native
    names are discover_nodes, session_list, session_status, session_create,
    deliver_message, session_resume, session_stop, search_sessions,
-   session_export, watch_list, automation_list, resource_list, config_get,
+   session_export, watch_list, automation_list, resource_status, config_get,
    permission_get and human_request_get. The last page adds compat_task for
    Tasks, compat_skill for Skills and compat_changes for Resources according to
    upstream capabilities.

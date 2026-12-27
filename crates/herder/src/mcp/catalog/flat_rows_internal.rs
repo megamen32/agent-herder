@@ -1,6 +1,7 @@
 use super::*;
 
-/// Calls of herder's own machinery (web panel, hooks, peers, rollout). They work
+/// Calls of herder's own machinery (web panel, hooks, peers, rollout, exclusive
+/// claims of release tooling and supervised processes). They work
 /// by name but are not in `tools/list`: an agent has no use for them.
 pub(super) const FLAT_ROWS_INTERNAL: &[Flat] = &[
     Flat {
@@ -72,5 +73,54 @@ pub(super) const FLAT_ROWS_INTERNAL: &[Flat] = &[
         action: Some("graph"),
         description: "Read a derived inspection graph for a definition or execution.",
         read_only: true,
+    },
+    Flat {
+        name: "resource_get",
+        tool: "resource",
+        action: Some("get"),
+        description: "Read one registered resource.",
+        read_only: true,
+    },
+    Flat {
+        name: "resource_register",
+        tool: "resource",
+        action: Some("register"),
+        description: "Register a resource identity and authority.",
+        read_only: false,
+    },
+    Flat {
+        name: "resource_update",
+        tool: "resource",
+        action: Some("update"),
+        description: "Update a resource at its expected revision.",
+        read_only: false,
+    },
+    Flat {
+        name: "resource_claim",
+        tool: "resource",
+        action: Some("claim"),
+        description: "Exclusive claim of a resource for release tooling. To tell others that you are using something, call resource_acquire.",
+        read_only: false,
+    },
+    Flat {
+        name: "resource_renew",
+        tool: "resource",
+        action: Some("renew"),
+        description: "Renew an owned resource claim.",
+        read_only: false,
+    },
+    Flat {
+        name: "resource_release",
+        tool: "resource",
+        action: Some("release"),
+        description: "Release an owned resource claim.",
+        read_only: false,
+    },
+    Flat {
+        name: "resource_bind",
+        tool: "resource",
+        action: Some("bind"),
+        description: "Bind a resource claim to a supervised execution.",
+        read_only: false,
     },
 ];

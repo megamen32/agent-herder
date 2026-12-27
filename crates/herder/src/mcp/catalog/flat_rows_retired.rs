@@ -157,6 +157,34 @@ pub(super) const FLAT_ROWS_RETIRED: &[Flat] = &[
         description: "Read project worktree inventory for a target.",
         read_only: true,
     },
+    Flat {
+        name: "resource_list",
+        tool: "resource",
+        action: Some("list"),
+        description: "List registered resources in a scope.",
+        read_only: true,
+    },
+    Flat {
+        name: "resource_declare",
+        tool: "resource",
+        action: Some("declare"),
+        description: "Set or remove an advisory resource declaration.",
+        read_only: false,
+    },
+    Flat {
+        name: "resource_heartbeat",
+        tool: "resource",
+        action: Some("heartbeat"),
+        description: "Renew a FIFO resource lease heartbeat.",
+        read_only: false,
+    },
+    Flat {
+        name: "resource_cancel",
+        tool: "resource",
+        action: Some("cancel"),
+        description: "Cancel a queued FIFO resource request.",
+        read_only: false,
+    },
 ];
 
 pub struct Retired {
@@ -218,6 +246,21 @@ pub const RETIRED: &[Retired] = &[
         names: &["project_integration_status", "project_integration_inventory"],
         replaced_by: "git and GitHub in the project checkout",
         remove_after: "2027-03-24",
+    },
+    Retired {
+        names: &["resource_list"],
+        replaced_by: "resource_status without resource_ref",
+        remove_after: "2027-03-27",
+    },
+    Retired {
+        names: &["resource_declare", "resource_heartbeat"],
+        replaced_by: "resource_acquire (asking again prolongs)",
+        remove_after: "2027-03-27",
+    },
+    Retired {
+        names: &["resource_cancel"],
+        replaced_by: "resource_lease_release",
+        remove_after: "2027-03-27",
     },
 ];
 

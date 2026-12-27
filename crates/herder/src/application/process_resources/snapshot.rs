@@ -1,6 +1,6 @@
 use super::declarations::*;
 use super::*;
-use crate::application::lease_queue;
+use crate::{application::lease_queue, domain::resource::ResourceKind};
 
 impl ProcessResourceApplication {
     pub(super) fn snapshot(
@@ -71,5 +71,35 @@ impl ProcessResourceApplication {
             }
         }
         Ok(snapshot)
+    }
+
+    /// What agents share: registered resources but for release records, and all
+    /// that is held now. What cannot be read is named; the rest is still shown.
+    pub(super) fn overview(&self, leases: &Path, now: u64) -> Value {
+        let registered = registry::list(&self.config.resources, Authorization::Authorized);
+        let held = lease_queue::resources(leases).or_else(|error| match error.kind() {
+            io::ErrorKind::NotFound => Ok(Vec::new()),
+            _ => Err(error),
+        });
+        let warnings: Vec<_> = [("registered resources", registered.as_ref().err()), ("who holds what", held.as_ref().err())]
+            .into_iter()
+            .filter_map(|(what, error)| error.map(|error| format!("{what}: unreadable, {error}")))
+            .collect();
+        let known = registered
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|resource| resource.kind != ResourceKind::Deployment)
+            .map(|resource| (resource.resource_ref().0.clone(), resource.external_ref))
+            .collect();
+        let live = held
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|resource| lease_queue::peek(leases, &resource, now).map(|lease| (resource, lease)))
+            .collect();
+        let mut answer = json!({"resources": lease_queue::overview(known, live)});
+        if !warnings.is_empty() {
+            answer["warnings"] = json!(warnings);
+        }
+        answer
     }
 }

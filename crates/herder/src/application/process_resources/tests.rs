@@ -553,3 +553,49 @@ async fn failed_advisory_storage_is_reported_without_overwriting_metadata() {
         assert!(format!("{invalid:?}").contains("absolute worktree"));
     }
 }
+
+#[tokio::test]
+async fn status_without_a_name_lists_what_agents_share_and_who_has_it() {
+    let f = Fixture::new();
+    f.initialize();
+    f.register().await;
+    let release = Resource::Register {
+        resource_ref: ResourceRef("release-0".into()),
+        scope: ResourceScope::Global,
+        kind: ResourceKind::Deployment,
+        external_ref: "fixture/.git".into(),
+        authority_ref: f.config.resources.storage_id.0.clone(),
+        attachment: None,
+    };
+    value(f.call("alice", release).await);
+    let taken = format!("overview-{}", f._temp_dir.path().file_name().unwrap().to_string_lossy());
+    let acquire = Resource::Acquire {
+        resource_ref: ResourceRef(taken.clone()),
+        holder: "worker".into(),
+        ttl: Some(600),
+        info: None,
+        until: None,
+    };
+    value(f.call("alice", acquire).await);
+    let listed = value(f.call("alice", Resource::Status { resource_ref: None }).await);
+    let row = |name: &str| listed["resources"].as_array().unwrap().iter().find(|row| row["resource_ref"] == name).cloned();
+    assert_eq!(row("build-slot"), Some(json!({"resource_ref":"build-slot","what":"fixture-build-slot"})));
+    assert_eq!(row(&taken).unwrap()["holder"], "worker", "{listed}");
+    assert_eq!(row("release-0"), None, "release records are not for agents");
+    let one = value(f.call("alice", Resource::Status { resource_ref: Some(ResourceRef(taken)) }).await);
+    assert_eq!(one["holder"]["session_id"], "worker");
+}
+
+#[tokio::test]
+async fn an_unreadable_lease_directory_is_not_shown_as_free_resources() {
+    let f = Fixture::new();
+    f.initialize();
+    f.register().await;
+    let missing = f.app().overview(&f.root.join("none"), 1);
+    assert!(missing.get("warnings").is_none(), "nothing was ever taken: {missing}");
+    let file = f.root.join("leases");
+    fs::write(&file, "not a directory").unwrap();
+    let answer = f.app().overview(&file, 1);
+    assert_eq!(answer["resources"][0]["resource_ref"], "build-slot");
+    assert!(answer["warnings"][0].as_str().unwrap().starts_with("who holds what: unreadable"), "{answer}");
+}
