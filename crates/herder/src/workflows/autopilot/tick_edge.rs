@@ -378,7 +378,8 @@ pub(super) async fn settle(
         .map_err(|error| error.to_string())?;
     let candidate = account.chat_reservation(chat);
     let callback = account.callback.as_deref();
-    let settled = live_run::run_once_with(true, &edge, &production, &account.profile, chat, now_ms, true, account.voice(), |record| {
+    let voice = chat_voice(account, &record, reading.as_ref().ok().and_then(Option::as_ref));
+    let settled = live_run::run_once_with(true, &edge, &production, &account.profile, chat, now_ms, true, voice, |record| {
         tick_loop::observe(record, reading, &candidate, &others, callback, runs, 0, entry.clone(), None, now_ms)
     })
     .await
@@ -397,6 +398,41 @@ pub(super) async fn settle(
     }
     warnings.extend(visibility::step_warnings(chat, &settled));
     Ok((settled, warnings))
+}
+
+pub(super) fn chat_voice<'a>(account: &'a Account, record: &ChatRecord, page: Option<&ConversationSnapshot>) -> live::Voice<'a> {
+    let voice = account.voice();
+    live::Voice { model: voice.model.or_else(|| human_model(record, page?)), ..voice }
+}
+
+fn human_model(record: &ChatRecord, page: &ConversationSnapshot) -> Option<&'static str> {
+    use crate::adapters::chatgpt::{Role, autopilot_commands::turn_model, passive::snapshot_complete};
+
+    let command = &record.active.as_ref()?.start.command_id;
+    let run = record.runtime.run.as_ref()?;
+    let messages = &page.messages;
+    if command.is_empty() || !snapshot_complete(page.omitted, page.contiguous_tail_start.as_deref(), Some(command), messages) {
+        return None;
+    }
+    let start = messages.iter().position(|m| &m.id == command)?;
+    // Only trust the suffix when every non-herder user turn is accounted for by
+    // the run. An unconfirmed send, a queued command or a gap leaves it ambiguous.
+    let mut people = messages.iter().enumerate().skip(start)
+        .filter(|(_, m)| m.role == Role::User && !record.runtime.own_ids.contains(&m.id));
+    let first = people.next()?;
+    if first.0 != start {
+        return None;
+    }
+    let (index, user) = match run.human.len() {
+        0 => first,
+        count => people.nth(count - 1)?,
+    };
+    if people.next().is_some() {
+        return None;
+    }
+    let rest = &messages[index + 1..];
+    let end = rest.iter().position(|m| m.role == Role::User).unwrap_or(rest.len());
+    turn_model(user, &rest[..end])
 }
 
 #[cfg(test)]
