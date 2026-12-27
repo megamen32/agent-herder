@@ -265,7 +265,7 @@ impl Waker {
         let outcome = outcome.as_ref().copied().map_err(|reason| reason.as_str());
         let step = after_delivery(pending, outcome, now_ms);
         if let Err(reason) = &outcome {
-            let what = if reason == OUTCOME_UNKNOWN { "unconfirmed" } else { "failed" };
+            let what = if *reason == OUTCOME_UNKNOWN { "unconfirmed" } else { "failed" };
             herder::qlog!(
                 "mailbox wake {what} topic={} member={} reason={reason} will_retry={}",
                 id.0,
