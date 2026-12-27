@@ -51,15 +51,22 @@ async fn watch_tools(addr: &str) -> reqwest::Response {
 
 #[tokio::test]
 async fn mounted_chats_returns_query_projection() {
-    panel(false).await;
+    panel(false, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn production_preserves_panel_mcp_and_preflight() {
-    panel(true).await;
+    panel(true, false).await;
 }
 
-async fn panel(production: bool) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restored_embedded_opencode_binds_the_original_generation() {
+    panel(true, true).await;
+}
+
+async fn panel(production: bool, delayed: bool) {
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+    let ready = Arc::new(AtomicBool::new(!delayed));
     let root = tempfile::Builder::new()
         .prefix("herder-http-")
         .tempdir_in(std::env::var_os("HOME").unwrap())
@@ -116,7 +123,14 @@ async fn panel(production: bool) {
         use axum::{Json, Router, routing::get};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        let app=Router::new().route("/openapi.json",get(||async{Json(json!({"openapi":"3.1.0","paths":{"/api/session":{"get":{},"post":{}},"/api/event":{"get":{}}}}))}))
+        let endpoint = ready.clone();
+        let app=Router::new().route("/openapi.json",get(move || {
+            let up = endpoint.load(Ordering::SeqCst);
+            async move {
+                if !up { return Err(axum::http::StatusCode::SERVICE_UNAVAILABLE); }
+                Ok(Json(json!({"openapi":"3.1.0","paths":{"/api/session":{"get":{},"post":{}},"/api/event":{"get":{}}}})))
+            }
+        }))
             .route("/check",get(|headers:axum::http::HeaderMap|async move{
                 let who=if headers["cookie"]=="reader=test" {"test-reader"} else if headers["cookie"]=="other=test" {"test-other"} else {"test-owner"};
                 (axum::http::StatusCode::NO_CONTENT,[("X-GPTAdmin-User",who)])}))
@@ -173,6 +187,23 @@ async fn panel(production: bool) {
         .trim()
         .strip_prefix("herder-http: listening on ")
         .unwrap_or_else(|| panic!("fixture startup: {line}"));
+    if delayed {
+        use herder::application::adapter_lease::{Phase, Store};
+        let store = Store::new(&state, "http-node", "native").unwrap();
+        let before = store.load().unwrap();
+        assert_eq!(before.phase, Phase::Starting);
+        let report: Value = reqwest::get(format!("http://{addr}/api/preflight"))
+            .await.unwrap().json().await.unwrap();
+        assert_eq!(report["production"]["adapters"], json!([]));
+        ready.store(true, Ordering::SeqCst);
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            while store.load().unwrap().phase != Phase::PanelActive {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        }).await.expect("original process did not bind restored OpenCode");
+        assert_eq!(store.load().unwrap().generation, before.generation);
+        assert!(server.0.try_wait().unwrap().is_none());
+    }
     let response = reqwest::Client::new()
         .get(format!(
             "http://{addr}/api/fleet/chats?search=target&limit=1"
