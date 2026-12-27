@@ -25,6 +25,8 @@ case "$name $*" in
   "git "*"worktree add"*) mkdir -p "$M/agents-projects/agent-herder/.worktrees/rollout";;
   "sudo "*) exit 1;;
   "systemctl "*MainPID*) echo 100;;
+  "systemctl "*InvocationID*) echo run-old;;
+  "journalctl "*) cat "$M/journal" 2>/dev/null;;
   "systemd-run "*)
     while [ $# -gt 0 ] && [ "${1#--}" != "$1" ]; do
       case "$1" in *StandardOutput=append:*) log=${1#*append:};; esac; shift; done
@@ -295,4 +297,20 @@ fn an_adapter_that_ran_before_and_does_not_come_up_brings_the_old_version_back()
     assert_eq!(code, 1, "{said}");
     assert!(said.contains("attention: not running:") && said.contains(&format!("now running: {OLD}")), "{said}");
     assert!(!m.at(".local/bin/herder-rollout").exists());
+}
+
+/// The old version may still panic while it stops: that says nothing about the new one.
+#[test]
+fn only_a_panic_of_the_new_version_makes_a_rollout_bad() {
+    let m = Machine::new();
+    let line = |run: &str| json!({"_SYSTEMD_INVOCATION_ID": run, "MESSAGE": "thread 'x' (7) panicked at a.rs:1:2:\nbeing shutdown"}).to_string() + "\n";
+    file(&m.at("journal"), line("run-old").as_bytes());
+    let (code, said) = m.run(&["apply"]);
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains("the old version: thread 'x' (7) panicked at a.rs:1:2:") && !said.contains("attention"), "{said}");
+
+    let m = Machine::new();
+    file(&m.at("journal"), (line("run-old") + &line("run-new")).as_bytes());
+    let (code, said) = m.run(&["apply"]);
+    assert!(code == 1 && said.contains("attention: 1 panics in the log since the restart"), "{said}");
 }
