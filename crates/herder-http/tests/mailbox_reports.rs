@@ -102,6 +102,27 @@ async fn a_report_that_answers_what_its_reader_wrote_wakes_the_reader() {
     assert_eq!(mail.delivered().await, [], "a report about a report");
 }
 
+/// k3s #154, #157 and #161, 27.12: a letter that came in a notice, then a read
+/// after its number, and the letter just read woke its reader once more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_letter_read_by_cursor_does_not_wake_its_reader_again() {
+    let mut mail = Mail::new();
+    let first = mail.letter("a", "warm", "important", "first", None);
+    assert_eq!(mail.delivered().await.len(), 1);
+    mail.letter("a", "busy", "important", "for another one", None);
+    let next = mail.letter("a", "warm", "important", "next", None);
+    let read = mail.call("mailbox_read", json!({"topic":"t","me":"warm","cursor":next - 1}));
+    assert_eq!(read["posts"][0]["text"], "next", "{read}");
+    let sent = mail.delivered().await;
+    let sessions: Vec<&str> = sent.iter().map(|(session, _)| session.as_str()).collect();
+    assert_eq!(sessions, ["session:busy"], "warm was told of #{first} and has read #{next}");
+    let missed = mail.letter("a", "warm", "important", "missed", None);
+    let last = mail.letter("a", "warm", "important", "last", None);
+    mail.call("mailbox_read", json!({"topic":"t","me":"warm","cursor":last - 1}));
+    let sent = mail.delivered().await;
+    assert!(sent.len() == 1 && sent[0].1.contains("missed"), "#{missed} was jumped over: {sent:?}");
+}
+
 /// Whoever waits in a queue for a resource was told to stop polling.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_turn_in_a_queue_wakes() {

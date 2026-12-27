@@ -357,7 +357,7 @@ fn topic(
             let view = store
                 .transact(&path, |channel| {
                     let view = read_view(channel, ask, ctx.now_ms);
-                    let line = read_line(channel, ask, &view, &ctx.at);
+                    let line = read_line(channel, ask, &view, ctx.now_ms, &ctx.at);
                     Outcome { line, result: view }
                 })
                 .map_err(io)?;
