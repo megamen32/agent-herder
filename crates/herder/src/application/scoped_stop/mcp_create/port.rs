@@ -19,31 +19,7 @@ use rmcp::model::CallToolResult;
 use serde_json::json;
 use std::sync::Arc;
 
-use super::super::create_recovery::RecoveredCreate;
-
-fn enrollment_warning(result: Result<Result<(), ()>, &'static str>) -> Option<serde_json::Value> {
-    let code = match result {
-        Ok(Ok(())) => return None,
-        Ok(Err(())) => "callback_enrollment_failed",
-        Err(code) => code,
-    };
-    Some(json!({
-        "code": code,
-        "message": "Session created, but the sender could not be enrolled for completion callbacks.",
-    }))
-}
-
-#[test]
-fn enrollment_failures_preserve_the_store_diagnostic() {
-    for (result, expected) in [
-        (Ok(Ok(())), None),
-        (Ok(Err(())), Some("callback_enrollment_failed")),
-        (Err("callback_store_busy"), Some("callback_store_busy")),
-    ] {
-        let warning = enrollment_warning(result);
-        assert_eq!(warning.as_ref().and_then(|w| w["code"].as_str()), expected);
-    }
-}
+use super::super::{callback_warning::{enrollment_warning, EnrollmentOperation}, create_recovery::RecoveredCreate};
 
 /// Pure named-create recovery classification (no I/O): the decision is kept
 /// out of ApplicationPort::call per the functional-core rule.
@@ -568,7 +544,7 @@ where
                         let enrollment = authority.enroll_store(|mut writer| {
                             callback.enroll(&mut writer, session, &now)
                         });
-                        task_warnings.extend(enrollment_warning(enrollment));
+                        task_warnings.extend(enrollment_warning(enrollment, EnrollmentOperation::Create));
                     }
                 }
                 record(outcome, task_warnings)

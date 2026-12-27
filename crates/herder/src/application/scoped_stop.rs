@@ -7,6 +7,7 @@ pub mod archive;
 pub mod permission_reply;
 pub mod session_rename;
 pub mod attribution;
+mod callback_warning;
 pub mod automation;
 pub mod automation_driver;
 mod codex_cloud;

@@ -1,4 +1,8 @@
 use super::*;
+use super::super::{
+    callback_warning::{EnrollmentOperation, enrollment_warning},
+    mcp_create::model_fallback::with_warnings,
+};
 
 impl<R, C> ApplicationPort for ScopedDeliverApplication<R, C>
 where
@@ -224,6 +228,7 @@ where
             let lookup_inside = task_lookup.clone();
             let run = tokio::task::spawn_blocking(move || {
                 use rusqlite::OptionalExtension;
+                let without_warning = |status| Ok((status, None));
                 let (address, _) = authority.resolve_session(&identity, &grants, &session, &instance)?;
                 let payload = SendPayload::new(&message, &attachments)
                     .map_err(GateError::InvalidAttachments)?.with_settings(settings.as_ref());
@@ -252,26 +257,26 @@ where
                 };
                 let recorded = lookup()?;
                 if DeliveryKeyRegistry::applies(&request_key) {
-                    let Some(registry)=delivery_keys.as_ref() else {return Ok("registry_unavailable")};
+                    let Some(registry)=delivery_keys.as_ref() else {return without_warning("registry_unavailable")};
                     let binding = if attachment_check.is_ok() {
                         registry.reserve(&principal_id, &session.0, &address, &request_key, &expected)
                     } else {
                         // Read an old reservation after a capability change. A fresh
                         // unsupported request must never consume the key.
                         match registry.lookup(&principal_id, &session.0, &address, &request_key) {
-                            Ok(Some(binding)) if conflicts(&binding.payload_hash) => return Ok("conflict"),
-                            Ok(None) if recorded.is_some() => return Ok("registry_unavailable"),
+                            Ok(Some(binding)) if conflicts(&binding.payload_hash) => return without_warning("conflict"),
+                            Ok(None) if recorded.is_some() => return without_warning("registry_unavailable"),
                             Ok(_) => Ok(()),
                             Err(error) => Err(error),
                         }
                     };
                     if let Err(error)=binding {
-                        return Ok(if error.kind()==std::io::ErrorKind::AlreadyExists {"conflict"}else{"registry_unavailable"});
+                        return without_warning(if error.kind()==std::io::ErrorKind::AlreadyExists {"conflict"}else{"registry_unavailable"});
                     }
                 }
                 match recorded {
-                    Some(hash) if conflicts(&hash) => return Ok("conflict"),
-                    Some(_) => return Ok(if authority.get_delivery_task(&identity,&grants,&lookup_inside)?.is_some(){"task"}else{"unknown"}),
+                    Some(hash) if conflicts(&hash) => return without_warning("conflict"),
+                    Some(_) => return without_warning(if authority.get_delivery_task(&identity,&grants,&lookup_inside)?.is_some(){"task"}else{"unknown"}),
                     None=>(),
                 }
                 attachment_check?;
@@ -279,9 +284,9 @@ where
                 // handoff is machine-originated, regardless of caller metadata.
                 let migration = match authority.migration_decision(&instance,Some(&address.native_session_id),Some(&request_key)) {
                     Ok(value) => value,
-                    Err(_) => return Ok("migration_unavailable"),
+                    Err(_) => return without_warning("migration_unavailable"),
                 };
-                if migration.blocked { return Ok("migration_quarantined"); }
+                if migration.blocked { return without_warning("migration_quarantined"); }
                 let runtime=tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_|GateError::Unavailable)?;
                 let fenced = KeyBoundHandoff {
                     inner: control.as_ref(), registry: delivery_keys.as_deref(), principal: &principal_id,
@@ -296,13 +301,15 @@ where
                     &authority, &instance, &identity, &grants, reader.as_ref(), &fenced,
                     expected_turn.as_deref(), request,
                 ));
+                let mut warning = None;
                 if let Ok(crate::application::reconcile::DurableDispatch::Admitted(receipt)) = &result {
                     let _ = authority.record_first_delivery(&session.0, delivery_caller.as_ref());
                     if let Some(parent) = sender.as_ref().filter(|peer| crate::application::claude_web_parent::is_claude_web(peer)) {
                         let callback = crate::application::claude_web_parent::CloudCompletion {
                             sender: parent.clone(), turn_id: receipt.native_id.clone(), name: None,
                         };
-                        let _ = authority.enroll_store(|mut writer| callback.enroll(&mut writer, &session, &now));
+                        let enrollment = authority.enroll_store(|mut writer| callback.enroll(&mut writer, &session, &now));
+                        warning = enrollment_warning(enrollment, EnrollmentOperation::Deliver);
                     }
                 }
                 // Native admission is authoritative even when resolution or mode
@@ -311,12 +318,12 @@ where
                     result,
                     Ok(crate::application::reconcile::DurableDispatch::Admitted(_) | crate::application::reconcile::DurableDispatch::TurnFailed {..})
                 ) {
-                    return Ok("task");
+                    return Ok(("task", warning));
                 }
                 // Otherwise the durable intent is the reconciliation surface.
                 match lookup()? {
-                    Some(hash) if conflicts(&hash) => Ok("conflict"),
-                    Some(_) => Ok(if authority
+                    Some(hash) if conflicts(&hash) => without_warning("conflict"),
+                    Some(_) => without_warning(if authority
                         .get_delivery_task(&identity, &grants, &lookup_inside)?
                         .is_some()
                     {
@@ -324,7 +331,7 @@ where
                     } else {
                         "unknown"
                     }),
-                    None => Ok(match result {
+                    None => without_warning(match result {
                         Err(crate::application::target::TargetError::Busy) => "busy",
                         Err(crate::application::target::TargetError::Store) => "unknown",
                         Ok(crate::application::reconcile::DurableDispatch::DefinitelyNotSent(_)) => {
@@ -339,34 +346,34 @@ where
                 }
             }).await;
             match run {
-                Ok(Ok("task")) => Some(CallToolResult::structured(
-                    json!({"_herder_delivery_task":task_lookup}),
+                Ok(Ok(("task", warning))) => Some(CallToolResult::structured(
+                    with_warnings(json!({"_herder_delivery_task":task_lookup}), warning.as_slice()),
                 )),
-                Ok(Ok("conflict")) => Some(CallToolResult::structured_error(
+                Ok(Ok(("conflict", _))) => Some(CallToolResult::structured_error(
                     json!({"code":"idempotency_conflict","effect":"unknown","retry":"forbidden"}),
                 )),
-                Ok(Ok("blocked")) => Some(CallToolResult::structured_error(
+                Ok(Ok(("blocked", _))) => Some(CallToolResult::structured_error(
                     json!({"code":"delivery_blocked","effect":"none"}),
                 )),
-                Ok(Ok(refused)) if refused.starts_with("refused:") => {
+                Ok(Ok((refused, _))) if refused.starts_with("refused:") => {
                     Some(CallToolResult::structured_error(json!({
                         "code": "delivery_refused",
                         "effect": "none",
                         "reason": &refused["refused:".len()..],
                     })))
                 }
-                Ok(Ok("migration_quarantined")) => Some(CallToolResult::structured_error(
+                Ok(Ok(("migration_quarantined", _))) => Some(CallToolResult::structured_error(
                     json!({"code":"legacy_migration_quarantined","effect":"none"}),
                 )),
-                Ok(Ok("migration_unavailable")) => Some(CallToolResult::structured_error(
+                Ok(Ok(("migration_unavailable", _))) => Some(CallToolResult::structured_error(
                     json!({"code":"legacy_migration_unavailable","effect":"none"}),
                 )),
-                Ok(Ok("registry_unavailable")) => Some(CallToolResult::structured_error(
+                Ok(Ok(("registry_unavailable", _))) => Some(CallToolResult::structured_error(
                     json!({"code":"canonical_key_registry_unavailable","effect":"none"}),
                 )),
                 // The canonical gate was held by another operation. Nothing was
                 // submitted, so the same request key stays safe to retry.
-                Ok(Ok("busy")) | Ok(Err(GateError::Busy)) => Some(
+                Ok(Ok(("busy", _))) | Ok(Err(GateError::Busy)) => Some(
                     CallToolResult::structured_error(json!(Diagnostic::scope_busy())),
                 ),
                 Ok(Err(GateError::InvalidAttachments(reason))) => {
