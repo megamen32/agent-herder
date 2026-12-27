@@ -165,7 +165,15 @@ async fn resolve(config: &Config, intent: Intent<'_>, allow_create: bool, wait: 
     }
     Ok(())
     }.await;
-    if let Err(error) = label_result { if created { page.close_created().await; } else { page.release().await; } return Err(error); }
+    if let Err(error) = label_result {
+        if created && intent == Intent::Read {
+            // A verified fresh read tab must still work if the optional label lookup races the listing.
+            crate::adapters::chatgpt::diag_emit("chatgpt read tab label unavailable; using the verified tab without it");
+        } else {
+            if created { page.close_created().await; } else { page.release().await; }
+            return Err(error);
+        }
+    }
     page.connection().mark_reusable();
     if !matches!(intent, Intent::Fresh | Intent::Read) {
         let id = page.target().strip_prefix("bezbrowser-tab-").and_then(|v| v.parse().ok()).ok_or(RpcError::Unavailable)?;
