@@ -355,3 +355,42 @@ fn config_dirs_keep_the_legacy_profile_when_the_new_env_is_unset() {
         vec![PathBuf::from("/tmp/one"), PathBuf::from("/tmp/two")]
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn child_harness_does_not_inherit_herder_credentials() {
+    use std::os::unix::fs::PermissionsExt;
+    const MARKER: &str = "HERDER_SYNTHETIC_CHILD_ENV_CASE";
+    if std::env::var_os(MARKER).is_none() {
+        // Keep the test runner's process environment untouched and never obtain
+        // a real credential: only the isolated test subprocess gets dummy values.
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "application::claude_web_parent::tests::child_harness_does_not_inherit_herder_credentials"])
+            .env_clear()
+            .env(MARKER, "1")
+            .env("PATH", "/usr/bin:/bin")
+            .env("AGENT_HERDER_DISARM_TOKEN", "synthetic-only")
+            .env("AGENT_HERDER_EMBEDDING_TOKEN", "synthetic-only")
+            .env("HTTPS_PROXY", "http://fixture.invalid")
+            .env("OPENAI_API_KEY", "synthetic-provider")
+            .status().unwrap();
+        assert!(status.success(), "fake harness must not inherit Herder credentials");
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let script = home.path().join("harness");
+    std::fs::write(&script, r#"#!/bin/sh
+test -z "${AGENT_HERDER_DISARM_TOKEN+x}" || exit 21
+test -z "${AGENT_HERDER_EMBEDDING_TOKEN+x}" || exit 22
+test "$HTTPS_PROXY" = "http://fixture.invalid" || exit 23
+test "$OPENAI_API_KEY" = "synthetic-provider" || exit 24
+test -n "$PATH" || exit 25
+printf '%s' '{"ok":true,"session_id":"session_test"}'
+"#).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let result = ClaudeCliCloudSessionSender {
+        executable: script.to_string_lossy().into_owned(),
+        config_dir: home.path().into(),
+    }.send_with_timeout("session_test", "synthetic", Duration::from_secs(2));
+    assert!(result.is_ok(), "fake harness credential boundary failed");
+}
