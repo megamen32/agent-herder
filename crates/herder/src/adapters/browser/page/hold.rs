@@ -156,7 +156,8 @@ impl PageConnection {
                         return;
                     }
                     if renew_lease(&mcp, &browser, &session, tab, &mut lease).await.is_ok() {
-                        let _ = call_mcp_blocking(mcp.clone(), "browser_tab_release", json!({"browserId": browser, "tabId": tab, "leaseId": lease.id})).await;
+                        release_tab(mcp.clone(), &browser, tab, &lease.id, ||
+                            !is_held(&browser, tab) && !super::lease_users::active(&browser, tab)).await;
                     }
                     return;
                 }

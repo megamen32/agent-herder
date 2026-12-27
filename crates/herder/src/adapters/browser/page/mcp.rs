@@ -41,6 +41,49 @@ pub(super) async fn call_mcp_raw(
         .map_err(|_| ParentSinkError::unknown("browser_chat_transport_unknown"))?
 }
 
+fn release_gone(error: &ParentSinkError) -> bool {
+    super::super::refusal::is_lease_lost(error)
+        || (error.code == "browser_chat_tool_error" && error.message == "TAB_NOT_FOUND")
+}
+
+fn release_failure_line(tab: u64, error: &ParentSinkError) -> String {
+    let code = if error.code == "browser_chat_tool_error"
+        && !error.message.is_empty() && error.message.len() <= 64
+        && error.message.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+    { error.message.as_str() } else { error.code };
+    format!("chatgpt tab release failed tab={tab} error={code}")
+}
+
+/// A close is best effort. Retry the exact lease once only while it remains
+/// unused; never reclaim it (the completed answer belongs to the caller).
+pub(super) async fn release_tab(
+    mcp: Arc<dyn BrowserMcp + Send + Sync>,
+    browser: &str,
+    tab: u64,
+    lease_id: &str,
+    may_release: impl Fn() -> bool,
+) {
+    let args = json!({"browserId":browser,"tabId":tab,"leaseId":lease_id});
+    for attempt in 0..2 {
+        if !may_release() { return; }
+        match call_mcp_raw(mcp.clone(), "browser_tab_release", args.clone()).await {
+            Ok(_) => return,
+            Err(error) if release_gone(&error) => return,
+            Err(error) if attempt == 1 => crate::adapters::chatgpt::diag_emit(&release_failure_line(tab, &error)),
+            Err(_) => {}
+        }
+    }
+}
+
+#[test]
+fn tab_release_failure_diagnostic_only_contains_a_machine_code() {
+    let error = |message: &str| ParentSinkError { code: "browser_chat_tool_error", retry_at: None, retry_after_ms: None, message: message.into() };
+    assert_eq!(release_failure_line(41,&error("FIXTURE_TEMPORARY")), "chatgpt tab release failed tab=41 error=FIXTURE_TEMPORARY");
+    assert_eq!(release_failure_line(41,&error("private text")), "chatgpt tab release failed tab=41 error=browser_chat_tool_error");
+    for code in ["LEASE_REQUIRED","LEASE_EXPIRED","LEASE_INVALID","LEASE_LOST","TAB_NOT_FOUND"] { assert!(release_gone(&error(code))); }
+    assert!(!release_gone(&error("FIXTURE_TEMPORARY")));
+}
+
 /// Takes the tab again under the same owner after the lease was lost; the lease of this connection becomes the new one.
 pub(super) async fn reclaim_lease(
     mcp: &Arc<dyn BrowserMcp + Send + Sync>,

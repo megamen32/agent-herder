@@ -27,14 +27,8 @@ impl PageConnection {
                     .await
                     .is_ok()
                 {
-                    let _ = call_mcp_blocking(
-                        mcp,
-                        "browser_tab_release",
-                        json!({
-                            "browserId": browser_id, "tabId": tab, "leaseId": lease.id,
-                        }),
-                    )
-                    .await;
+                    release_tab(mcp, &browser_id, tab, &lease.id, ||
+                        !hold::is_held(&browser_id, tab) && !lease.user.shared()).await;
                 }
             }
             Self::Extension { .. } => {}
