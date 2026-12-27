@@ -34,9 +34,16 @@ done
         self.assertEqual(result.returncode, 0, result.stderr)
         calls = [tuple(line.split("\t")[:-1]) for line in result.stdout.splitlines()]
         kinds = collections.defaultdict(list)
+        smokes_by_lane = collections.defaultdict(list)
+        lane = None
         for kind, *args in calls:
             kinds[kind].append(tuple(args))
-        self.assertEqual(kinds["lane"], [(x,) for x in ("delivery", "recovery", "dots", "sends", "pages", "pages_late")])
+            if kind == "lane":
+                lane = args[0]
+            elif kind == "smoke":
+                smokes_by_lane[lane].append(tuple(args))
+        self.assertEqual(kinds["lane"], [(x,) for x in ("delivery", "recovery", "dots", "sends", "pages", "closed_read", "pages_late")])
+        self.assertEqual(smokes_by_lane["closed_read"], [("chatgpt_closed_tab_read_smoke.py", "browser-tabs-closed-tab-read")])
         expected_smokes = [
             ("browser_adapter_smoke.py", "browser-delivery-zai", "--extension", "--harness", "zai", "--surface", "mcp", "--content", "text", "--iterations", "1"),
             ("browser_adapter_smoke.py", "browser-stop-chatgpt", "--bezbrowser", "--harness", "chatgpt", "--surface", "mcp", "--content", "attachments", "--iterations", "1"),
