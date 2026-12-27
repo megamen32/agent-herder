@@ -61,6 +61,7 @@ pub(super) fn opencode_observation(
         None => Ok(None),
     };
     AskObservation {
+        native_question: None,
         activity,
         last_assistant,
         terminal_turn,

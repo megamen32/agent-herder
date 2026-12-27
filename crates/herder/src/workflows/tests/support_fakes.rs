@@ -488,6 +488,7 @@ impl WorkflowCompletionReader for RetryObservation {
         let first = !events.iter().any(|event| event["op"] == "observe");
         events.push(json!({"op":"observe","native":native,"turn":turn}));
         AskObservation {
+            native_question: None,
             activity: Some(if first { "failed" } else { "completed" }.into()),
             last_assistant: Some("left a commit".into()),
             terminal_turn: !first || self.terminal,
