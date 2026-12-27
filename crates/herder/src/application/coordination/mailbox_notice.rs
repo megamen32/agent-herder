@@ -57,6 +57,8 @@ pub fn notice(topic: &str, wake: &Wake, link: &str, code: &str) -> Notice {
     let given = fitting(&wake.letters);
     let (full, named): (Vec<&Post>, Vec<&Post>) =
         wake.letters.iter().partition(|post| given.contains(&post.seq));
+    let (news, named): (Vec<&Post>, Vec<&Post>) =
+        named.into_iter().partition(|post| post.tag.is_some_and(Tag::folds));
     let mut parts = vec![format!("Mail in herder (пастух), topic {topic}, for {}:", wake.member)];
     parts.extend(wake.roles.iter().map(|role| format!("You get this as the {role} of {topic}.")));
     parts.extend(wake.lapsed.iter().map(|role| format!(
@@ -69,6 +71,10 @@ just answer here and the place is yours again; if not, leave the letter, it wait
         let names: Vec<String> = named.iter().map(|post| heading(post)).collect();
         let read = json!({"topic": topic, "me": me});
         parts.push(format!("Too long to show here: {}. Read: mailbox_read {read} or {page}", names.join("; ")));
+    }
+    if !news.is_empty() {
+        let names: Vec<String> = news.iter().map(|post| heading(post)).collect();
+        parts.push(format!("Reports that did not fit, no need to read them unless your work depends on one: {}. {page}", names.join("; ")));
     }
     let mut answer = json!({"topic": topic, "me": me, "text": "…"});
     if let Some(last) = full.last() {
@@ -102,13 +108,13 @@ mod tests {
 
     fn shown(letters: Vec<Post>) -> Notice {
         let up_to = letters.last().unwrap().seq;
-        let wake = Wake { member: "b+1".into(), session: "s".into(), up_to, letters, lapsed: vec![], roles: vec![], waits_since: None, asks: vec![] };
+        let wake = Wake { member: "b+1".into(), session: "s".into(), up_to, letters, lapsed: vec![], roles: vec![], waits: None, asks: vec![] };
         notice("k3s", &wake, "https://h/t", "c0de")
     }
 
     #[test]
     fn a_role_says_whose_place_the_letter_is_and_a_lapsed_one_says_so() {
-        let mut wake = Wake { member: "b".into(), session: "s".into(), up_to: 1, letters: vec![letter(1, None, "hi".into())], lapsed: vec![], roles: vec![], waits_since: None, asks: vec![] };
+        let mut wake = Wake { member: "b".into(), session: "s".into(), up_to: 1, letters: vec![letter(1, None, "hi".into())], lapsed: vec![], roles: vec![], waits: None, asks: vec![] };
         let plain = notice("bezhands", &wake, "https://h/t", "c0de").text;
         assert!(!plain.contains("You get this as"));
         wake.roles = vec!["coordinator".into()];
@@ -143,6 +149,7 @@ mod tests {
         let few = vec![big(1, Some(Tag::Log)), big(2, None), big(3, Some(Tag::Important)), letter(4, None, "y".into())];
         let Notice { text, given } = shown(few);
         assert_eq!(given, [3, 4], "the weightiest first, then what still fits");
-        assert!(text.contains("#1 from a1 [log]; #2 from a2. Read"), "{text}");
+        assert!(text.contains("Too long to show here: #2 from a2. Read"), "{text}");
+        assert!(text.contains("no need to read them unless your work depends on one: #1 from a1 [log]."), "{text}");
     }
 }

@@ -42,7 +42,7 @@ pub use plan::{Gain, Size, chains, gains, plan_hint};
 pub use task::{Clock, Task, TaskLine, decide_task};
 pub use parse::{Parsed, fold, line_id, parse_line, render_entry};
 pub use wake::{
-    FULL_CHARS, OUTCOME_UNKNOWN, Pending, Step, Wake, after_delivery, calls_for, can_wait, due_wakes, may_try,
+    FULL_CHARS, OUTCOME_UNKNOWN, Pending, Step, Waits, Wake, after_delivery, calls_for, can_wait, due_wakes, may_try,
 };
 
 #[cfg(test)]

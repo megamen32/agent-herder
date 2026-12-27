@@ -143,7 +143,7 @@ fn a_retry_waits_for_its_time() {
 
 #[test]
 fn only_letters_nobody_waits_for_can_wait() {
-    let since = |lines: &[&str]| due_wakes(&fold(&lines.join("\n")), 0)[0].waits_since;
+    let since = |lines: &[&str]| due_wakes(&fold(&lines.join("\n")), 0)[0].waits.map(|waits| waits.since_ms);
     let letter = |tag: &str, at: &str| {
         format!(r#"{{"from":"a","text":"x","to":["b"],"tag":"{tag}","at":"1970-01-01T00:00:0{at}Z"}}"#)
     };
@@ -155,6 +155,24 @@ fn only_letters_nobody_waits_for_can_wait() {
     assert_eq!(since(&[JOIN, &letter("report", "2").replace("at", "when")]), None, "of unknown age");
     let asked = |tag: &str| format!(r#"{{"from":"b","text":"?","to":["a"],"tag":"{tag}"}}"#);
     let answer = letter("report", "2").replace("\"text\"", "\"replyTo\":1,\"text\"");
-    assert_eq!(since(&[JOIN, &asked("question"), &answer]), None, "b waits for the answer");
-    assert_eq!(since(&[JOIN, &asked("report"), &answer]), Some(2000));
+    for tag in ["question", "important", "plan", ""] {
+        assert_eq!(since(&[JOIN, &asked(tag), &answer]), None, "b may wait for the answer to its {tag}");
+    }
+    for tag in ["report", "log"] {
+        assert_eq!(since(&[JOIN, &asked(tag), &answer]), Some(2000), "nobody waits after a {tag}");
+    }
+}
+
+#[test]
+fn only_reports_and_logs_are_news() {
+    let news = |tags: &[&str]| {
+        let letters = tags.iter().map(|tag| {
+            format!(r#"{{"from":"a","text":"x","to":["b"],"tag":"{tag}","at":"1970-01-01T00:00:01Z"}}"#)
+        });
+        let lines: Vec<String> = [JOIN.to_owned()].into_iter().chain(letters).collect();
+        due_wakes(&fold(&lines.join("\n")), 0)[0].waits.map(|waits| waits.news)
+    };
+    assert_eq!(news(&["report", "log"]), Some(true));
+    assert_eq!(news(&["report", "plan"]), Some(false), "a plan may need an objection");
+    assert_eq!(news(&["report", "important"]), None);
 }

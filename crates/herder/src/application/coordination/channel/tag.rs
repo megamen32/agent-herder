@@ -19,9 +19,9 @@ pub enum Tag {
 }
 
 /// For tool descriptions, guides and answers alike.
-pub const TAGS: &str = "important (broken or concerns everyone), question (you wait for an answer), \
-plan (you are about to restart, deploy or do something risky, and until when), report (what you did and how to undo it), \
-log (progress nobody has to read)";
+pub const TAGS: &str = "important (broken, concerns everyone, or somebody waits for it), question (you wait for an answer), \
+plan (you are about to restart, deploy or do something risky, and until when), report (what you did and how to undo it; wakes nobody unless it answers a letter of its reader by replyTo), \
+log (progress nobody has to read; wakes nobody)";
 
 impl Tag {
     /// Accepts the English and the Russian name in any case.
@@ -46,7 +46,8 @@ impl Tag {
         }
     }
 
-    /// Nobody waits for these, so they need not wake a chat that has gone cold.
+    /// These need not wake a chat that has gone cold; a report or a log (`folds`)
+    /// wakes none.
     pub fn can_wait(self) -> bool {
         matches!(self, Self::Plan | Self::Report | Self::Log)
     }

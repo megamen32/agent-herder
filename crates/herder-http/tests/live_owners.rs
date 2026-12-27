@@ -2,7 +2,7 @@
 //! without a restart: the readers see it, a duplicate is refused and changes nothing.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 use herder::{
-    application::{coordination::{mailbox::Context, mailbox_cold}, target_gate::acquire_pinned},
+    application::{coordination::{channel::Waits, mailbox::Context, mailbox_cold}, target_gate::acquire_pinned},
     store::Writer,
 };
 use herder_http::mailbox::Owners;
@@ -129,7 +129,8 @@ async fn a_claude_web_address_of_a_mail_member_can_be_read() {
     let status = owners.clone().read("session_status", address, json!({})).await.expect("a state");
     assert_eq!((&status["status"], &status["model"]), (&json!("idle"), &json!("claude-opus-5-6")), "{status}");
     let now = Context::now("test".into()).unwrap().now_ms;
-    assert!(mailbox_cold::parse(&json!({})).0.holds(&status, now, now), "a report waits for this chat: {status}");
+    let plan = Waits { since_ms: now, news: false };
+    assert!(mailbox_cold::parse(&json!({})).0.holds(Some(&status), plan, now), "a plan waits for this chat: {status}");
     let page = owners.read("session_messages", address, json!({})).await.expect("texts");
     assert_eq!(page["page"]["messages"][0]["text"], "Answer t#1: yes", "{page}");
 }

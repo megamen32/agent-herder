@@ -30,7 +30,8 @@ use super::writer::{Failure, Order, Writer};
 pub(super) struct Side {
     // Cleared by `close`: the runner then sees EOF once the connection's own writer is gone too.
     writer: Mutex<Option<Writer>>,
-    waiters: Mutex<HashMap<u64, mpsc::SyncSender<Value>>>,
+    // None once the runner has closed its output: no answer can come any more.
+    waiters: Mutex<Option<HashMap<u64, mpsc::SyncSender<Value>>>>,
     next: AtomicU64,
     // Keep the exact outstanding public list ID until its reply or the runner deadline.
     list_pending: Mutex<Option<(u64, Instant)>>,
@@ -55,7 +56,7 @@ impl Side {
     pub(super) fn new(writer: Writer, instance: &str) -> Arc<Self> {
         Arc::new(Self {
             writer: Mutex::new(Some(writer)),
-            waiters: Mutex::new(HashMap::new()),
+            waiters: Mutex::new(Some(HashMap::new())),
             next: AtomicU64::new(BASE),
             list_pending: Mutex::new(None),
             list_available: Condvar::new(),
@@ -117,10 +118,21 @@ impl Side {
     pub(super) fn routes(&self, frame: &Value) -> bool {
         let Some(id) = frame.get("id").and_then(Value::as_u64).filter(|id| *id >= BASE) else { return false };
         self.release_list(id);
-        if let Some(waiter) = self.waiters.lock().ok().and_then(|mut waiters| waiters.remove(&id)) {
+        if let Some(waiter) = self.waiters.lock().ok().and_then(|mut waiters| waiters.as_mut()?.remove(&id)) {
             let _ = waiter.try_send(frame.clone());
         }
         true
+    }
+
+    /// Called when the frame pump ends: every read still waiting ends now, not at its own deadline.
+    pub(super) fn output_ended(&self) {
+        if let Ok(mut waiters) = self.waiters.lock() {
+            *waiters = None;
+        }
+        if let Ok(mut pending) = self.list_pending.lock() {
+            *pending = None;
+            self.list_available.notify_all();
+        }
     }
 
     fn release_list(&self, id: u64) {
@@ -161,17 +173,16 @@ impl Side {
             self.claim_list(id, deadline, ttl)?;
         }
         let (answer, answered) = mpsc::sync_channel(1);
-        let Ok(mut waiters) = self.waiters.lock() else {
+        let waits = self.waiters.lock().is_ok_and(|mut waiters| waiters.as_mut().map(|w| w.insert(id, answer)).is_some());
+        if !waits {
             self.release_list(id);
             return Err(AhapError::Read(ReadFailure::Unavailable));
-        };
-        waiters.insert(id, answer);
-        drop(waiters);
+        }
         let who = super::read_failure::subject(&self.instance, &params);
         let mut enqueued = false;
         let result = self.exchange(data, &answered, deadline, method, &who, &mut enqueued);
         if !enqueued { self.release_list(id); }
-        if let Ok(mut waiters) = self.waiters.lock() {
+        if let Ok(mut waiters) = self.waiters.lock() && let Some(waiters) = waiters.as_mut() {
             waiters.remove(&id);
         }
         result
@@ -190,7 +201,10 @@ impl Side {
         }
         let frame = answered
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .map_err(|_| AhapError::Read(ReadFailure::RpcTimeout))?;
+            .map_err(|error| AhapError::Read(match error {
+                mpsc::RecvTimeoutError::Timeout => ReadFailure::RpcTimeout,
+                mpsc::RecvTimeoutError::Disconnected => ReadFailure::Unavailable,
+            }))?;
         match (frame.get("result"), frame.get("error")) {
             (Some(result), None) => Ok(result.clone()),
             (None, Some(error)) if error.get("code").and_then(Value::as_i64).is_some() => {
