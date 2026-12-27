@@ -91,7 +91,7 @@ impl Cooling {
 }
 
 /// Surely in no turn now; an unknown state is not that.
-pub(super) fn is_quiet(status: &Value) -> bool {
+pub(crate) fn is_quiet(status: &Value) -> bool {
     let quiet = ["idle", "stopped", "completed", "done", "failed", "error", "interrupted", "cancelled"];
     status["status_authoritative"] != false && status["status"].as_str().is_some_and(|state| quiet.contains(&state))
 }

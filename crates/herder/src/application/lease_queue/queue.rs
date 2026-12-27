@@ -45,7 +45,12 @@ impl Entry {
             patient: false,
             offered: false,
             info: None,
+            until: None,
         }
+    }
+    pub fn until(mut self, until: Option<String>) -> Self {
+        self.until = until;
+        self
     }
     pub fn patient(mut self) -> Self {
         self.patient = true;
@@ -83,7 +88,7 @@ impl Entry {
         json!({"session_id": self.session_id, "queue_id": self.queue_id, "position": position,
             "ahead": position, "ttl": self.ttl, "expires_at": self.expiry(), "heartbeat_at": self.heartbeat_at, "offered": self.offered,
             "notification_pending": self.retry_at.is_some(), "notification_attempts":self.attempts, "age_seconds": now.saturating_sub(self.granted_at.unwrap_or(self.enqueued_at)),
-            "queue_wait_seconds": self.queue_wait_seconds(position, now), "holder_info": self.info})
+            "queue_wait_seconds": self.queue_wait_seconds(position, now), "holder_info": self.info, "until": self.until})
     }
 }
 
@@ -150,16 +155,18 @@ impl Queue {
                     && e.session_id == entry.session_id
                 {
                     (e.ttl, e.info) = (entry.ttl, entry.info.or(e.info.take()));
+                    e.until = entry.until.or(e.until.take());
                     e.seen(now);
                     return disposition(e, 0, now);
                 }
                 if let Some((pos, e)) = self
                     .holder
-                    .iter()
-                    .chain(&self.waiting)
+                    .iter_mut()
+                    .chain(&mut self.waiting)
                     .enumerate()
                     .find(|(_, e)| e.session_id == entry.session_id)
                 {
+                    e.until = entry.until.or(e.until.take());
                     let mut result = disposition(e, pos, now);
                     if pos > 0 {
                         result["held_by"] = json!(self.holder.as_ref().map(|h| h.view(0, now)));
@@ -182,6 +189,14 @@ impl Queue {
             Operation::Release(session) => self.release(&session, None, now),
             Operation::ReleaseExact(session, queue_id) => {
                 self.release(&session, Some(&queue_id), now)
+            }
+            Operation::Lift(session, queue_id, until) => {
+                // Its holder may have named another condition since the look.
+                if self.holder.as_ref().is_some_and(|holder| holder.until.as_deref() == Some(until.as_str())) {
+                    self.release(&session, Some(&queue_id), now)
+                } else {
+                    json!({"status":"absent"})
+                }
             }
             Operation::Renew(session, ttl) => {
                 if let Some(e) = &mut self.holder
@@ -248,9 +263,12 @@ pub fn acquire_op(
     holder: &str,
     ttl: Option<u64>,
     info: Option<&HolderInfo>,
+    until: Option<&str>,
     now: std::time::Duration,
 ) -> Operation {
     let id = format!("q-{}-{}", std::process::id(), now.as_nanos());
-    let entry = Entry::new(holder.to_owned(), id, ttl.unwrap_or(300), now.as_secs()).patient();
+    let until = until.and_then(super::hold::Until::parse).map(|until| until.to_string());
+    let ttl = ttl.unwrap_or(if until.is_some() { super::hold::TTL } else { 300 });
+    let entry = Entry::new(holder.to_owned(), id, ttl, now.as_secs()).patient().until(until);
     Operation::Acquire(info.cloned().map_or(entry.clone(), |i| entry.with_info(i)))
 }

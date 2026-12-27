@@ -20,7 +20,12 @@ pub(super) fn until(view: &Value) -> String {
     view["expires_at"].as_u64().map_or_else(|| "?".into(), moscow)
 }
 
-fn purpose(view: &Value) -> Option<&str> {
+/// The condition that ends it earlier, as an addition to the time.
+fn sooner(view: &Value, words: &str) -> String {
+    view["until"].as_str().map(|until| format!(", {words} {until}")).unwrap_or_default()
+}
+
+pub(super) fn purpose(view: &Value) -> Option<&str> {
     view["holder_info"]["purpose"].as_str().map(str::trim).filter(|p| !p.is_empty())
 }
 
@@ -30,10 +35,11 @@ pub fn advice(resource: &str, answer: &Value) -> Option<String> {
     let holder = [&answer["held_by"], &answer["holder"]].into_iter().find(|h| h.is_object())?;
     let reason = purpose(holder).map(|p| format!(" ({p})")).unwrap_or_default();
     Some(format!(
-        "{resource} is taken by {} until {}{reason}. This is a warning, not a lock: \
+        "{resource} is taken by {} until {}{}{reason}. This is a warning, not a lock: \
 write to them in the mailbox, or go ahead if your work cannot wait.",
         holder["session_id"].as_str().unwrap_or("?"),
         until(holder),
+        sooner(holder, "or as soon as this ends:"),
     ))
 }
 
@@ -51,7 +57,8 @@ pub fn letter(resource: &str, answer: &Value) -> Option<Value> {
         "tag": "plan",
         "me": super::turn::member(holder),
         "nonce": format!("lease:{queue_id}"),
-        "text": format!("Занял {resource} до {}: {reason}. Это предупреждение, не запрет.", until(answer)),
+        "text": format!("Занял {resource} до {}{}: {reason}. Это предупреждение, не запрет.",
+            until(answer), sooner(answer, "или раньше, когда закончится")),
     }))
 }
 

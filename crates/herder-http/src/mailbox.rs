@@ -420,6 +420,21 @@ impl Owners {
         tokio::time::timeout(OBSERVE, self.read("session_status", &address, args)).await.ok().flatten()
     }
 
+    /// What `tool` says about a session or a workflow run, whoever knows it.
+    pub async fn ask(self: Arc<Self>, tool: &'static str, about: String) -> Option<Value> {
+        if tool != "workflow_status" {
+            return tokio::time::timeout(OBSERVE, self.read(tool, &about, json!({}))).await.ok().flatten();
+        }
+        for owner in self.all() {
+            let args = crate::lease_hold::run_args(&owner.instance.instance_id, &about);
+            let answer = owner.server.panel_call(catalog::dispatch(tool, args).ok()?).await;
+            if let Some(answer) = answer.filter(|answer| answer.is_error != Some(true)) {
+                return answer.structured_content;
+            }
+        }
+        None
+    }
+
     /// What a reading tool says about one session.
     pub async fn read(self: Arc<Self>, tool: &str, address: &str, mut args: Value) -> Option<Value> {
         let (server, session) = self.owner(&canonical(address), Use::Read).await.ok()?;
@@ -433,6 +448,7 @@ impl Owners {
 /// Starts waking through `deliver_message` of each session's owner.
 pub fn spawn_waker(store: ChannelStore, owners: Owners) {
     let owners = Arc::new(owners);
+    crate::lease_hold::spawn(store.clone(), owners.clone());
     crate::mailbox_said::spawn(store.clone(), owners.clone());
     let observed = owners.clone();
     let holds: Holds = Arc::new(move |session, since_ms| {
