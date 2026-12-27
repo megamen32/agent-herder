@@ -137,7 +137,7 @@ mod tests {
 
     #[test]
     fn a_status_names_the_condition_and_the_letter_names_it_too() {
-        let status = json!({"holder": {"session_id": "session:a", "queue_id": "q", "until": "run:2", "info": {"purpose": "proof"}}});
+        let status = json!({"holder": {"session_id": "session:a", "queue_id": "q", "until": "run:2", "holder_info": {"purpose": "proof"}}});
         assert_eq!(Until::of(&status), Some(Until::Run("2".into())));
         assert_eq!(Until::of(&json!({"holder": null})), None);
         let told = lifted_letter("herder-restart", &status["holder"]).unwrap();
