@@ -71,6 +71,12 @@ pub struct Scenario {
     /// The first `sendConversationCommandV4` is answered `failed` (the model is unavailable):
     /// the real server keeps the input as cancelled and starts nothing.
     pub refuse_first_send: bool,
+    /// The failed acknowledgement is not corroborated by a cancelled native input.
+    pub omit_refused_input: bool,
+    /// A native refusal to detach the queue subscription.
+    pub refuse_unsubscribe: bool,
+    /// The still-empty created session now reports another trace after the first refusal.
+    pub changed_draft_trace: bool,
 }
 
 #[derive(Default)]
@@ -312,7 +318,9 @@ fn answer(shared: &Shared, method: &str, args: &Value) -> Answer {
             }
             let mut payload = session_payload(&session, &root, draft);
             if let Some(trace) = trace {
-                payload["session"]["traceId"] = trace;
+                payload["session"]["traceId"] = if shared.scenario.changed_draft_trace && counters.sends.load(Ordering::SeqCst) != 0 {
+                    json!("changed-trace")
+                } else { trace };
             }
             if shared.scenario.failed_turns && !draft {
                 payload["session"]["status"] = json!("error");
@@ -345,7 +353,9 @@ fn answer(shared: &Shared, method: &str, args: &Value) -> Answer {
             counters.sent.lock().unwrap().push(envelope.clone());
             if shared.scenario.refuse_first_send && nth == 1 {
                 let native = shared.root.parent().unwrap().join("cli/db/db.sqlite");
-                store_refused_input(&native, &session, &home, &envelope);
+                if !shared.scenario.omit_refused_input {
+                    store_refused_input(&native, &session, &home, &envelope);
+                }
                 return ok(json!({"commandId": envelope["commandId"], "status": "failed",
                     "reasonCode": "modelUnavailable", "message": "no such model", "revisionAtDecision": 21}));
             }
@@ -370,6 +380,7 @@ fn answer(shared: &Shared, method: &str, args: &Value) -> Answer {
             }
             accepted_input(&envelope, &envelope["payload"]["requestedDelivery"])
         }
+        "unsubscribeConversationV4" if shared.scenario.refuse_unsubscribe => fail("fixture unsubscribe refused"),
         "sendPrompt" => {
             counters.prompts.fetch_add(1, Ordering::SeqCst);
             *shared.last_input.lock().unwrap() =
