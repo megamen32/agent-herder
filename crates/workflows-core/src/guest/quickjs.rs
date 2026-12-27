@@ -2,7 +2,7 @@ use super::{PRELUDE, ReplayControls, ReplayInput};
 use crate::digest::digest;
 use crate::model::StepResult;
 use crate::reducer::{Call, ReplayState, finish};
-use rquickjs::{Context, Runtime, Value as JsValue, function::Func};
+use rquickjs::{CatchResultExt, Context, Runtime, Value as JsValue, function::Func};
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -110,6 +110,7 @@ if (typeof limits !== "undefined" && limits && Number.isSafeInteger(limits.cpuMs
 })();
 "#
         ))
+        .catch(&ctx)
         .map_err(|error| error.to_string())?;
         // `drain_jobs` executes every currently queued promise job. An
         // unresolved facade promise contributes no job, which is exactly the

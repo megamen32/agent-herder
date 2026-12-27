@@ -111,7 +111,7 @@ const instrumented = limitsDeclaration
   : source;
 const runnable = instrumented
   .replace(/export\s+default\s+/g, 'globalThis.main = ')
-  .replace(/export\s+(?=(const|let|var|function|class)\b)/g, '');
+  .replace(/export\s+(?=(const|let|var|function|async|class|type|interface|enum)\b)/g, '');
 process.stdout.write(ts.transpileModule(runnable, {
   compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.None },
 }).outputText);

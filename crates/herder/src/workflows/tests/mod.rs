@@ -15,6 +15,7 @@ mod admission_and_cron;
 mod cron_state_receipts;
 mod immediate_effects;
 mod handover;
+mod nightly_live_path;
 mod http_repository_blocks;
 mod resource_waits;
 mod native_capacity;

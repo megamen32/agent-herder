@@ -53,7 +53,7 @@ jobs:
       - name: Exercise the limit handover across cron ticks
         if: steps.ts.outputs.run == 'true'
         run: node --experimental-strip-types --test tests/limit-handover.test.mjs
-      - name: Exercise trigger-free nightly-path classification with synthetic receipts
+      - name: Exercise the nightly live path against a fake herder
         if: steps.ts.outputs.run == 'true'
         run: node --experimental-strip-types --test tests/nightly-live-path.test.mjs
       - name: Verify web UI controls, loading states, and message activity
