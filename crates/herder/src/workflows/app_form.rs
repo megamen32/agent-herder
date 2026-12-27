@@ -59,7 +59,8 @@ impl WorkflowApplication {
                 true
             }
             Step::Forget => {
-                self.close_form(id, call, now, &now["question"]);
+                // Should the form be open after all, the next poll parks it again.
+                self.close_form(id, call, now, &now["question"], Value::Null);
                 false
             }
         }
@@ -87,12 +88,12 @@ impl WorkflowApplication {
         let reply = tokio::task::spawn_blocking(move || reader.answer_form(&native, &form_id, &field, &answer)).await;
         let reply = reply.unwrap_or(FormReply::Unknown);
         if reply != FormReply::Unknown {
-            self.close_form(id, call, dispatch, question);
+            self.close_form(id, call, dispatch, question, form["id"].clone());
         }
         reply == FormReply::Answered
     }
 
-    fn close_form(&self, id: &str, call: &PendingCall, dispatch: &Value, question: &Value) {
+    fn close_form(&self, id: &str, call: &PendingCall, dispatch: &Value, question: &Value, handled: Value) {
         let _ = self.jobs.update(id, |job| {
             if !questions::current(job, &call.key, dispatch) {
                 return;
@@ -104,7 +105,7 @@ impl WorkflowApplication {
             }
             if let Some(result) = job.result.as_mut().filter(|result| result.is_object()) {
                 let dispatch = &mut result["dispatch"][&call.key];
-                dispatch["form_seen"] = question["form"]["id"].clone();
+                dispatch["form_seen"] = handled;
                 dispatch["question"] = Value::Null;
                 dispatch["last_activity_at"] = json!(unix_ms());
             }

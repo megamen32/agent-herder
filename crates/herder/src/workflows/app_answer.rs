@@ -4,6 +4,22 @@ fn empty_plain_answer(dispatch: &Value, text: &str) -> bool {
     !dispatch["schema"].is_object() && text.trim().is_empty()
 }
 
+/// Every poll reads the turn that asked again: one question, once.
+fn already_parked(question: &Value, message_id: &str) -> bool {
+    question["message_id"] == message_id
+}
+
+#[test]
+fn a_question_is_new_unless_the_same_message_asked_it() {
+    for (question, parked) in [
+        (json!({"id": "q1", "message_id": "m1"}), true),
+        (json!({"id": "q1", "message_id": "m0"}), false),
+        (Value::Null, false),
+    ] {
+        assert_eq!(already_parked(&question, "m1"), parked, "{question}");
+    }
+}
+
 #[test]
 fn only_empty_plain_answers_fail_before_schema_validation() {
     for (dispatch, text, expected) in [
@@ -247,9 +263,8 @@ impl WorkflowApplication {
     ) {
         let mut routed_human = false;
         let saved = self.jobs.update(id, |job| {
-            // Every poll reads the turn that asked again: one question, once.
-            let parked = job.result.as_ref().map(|result| &result["dispatch"][&call.key]["question"]["message_id"]);
-            if !poll_matches(job, &call.key, dispatch) || parked.is_some_and(|parked| *parked == json!(message_id)) {
+            let parked = job.result.as_ref().map(|result| &result["dispatch"][&call.key]["question"]);
+            if !poll_matches(job, &call.key, dispatch) || parked.is_some_and(|parked| already_parked(parked, message_id)) {
                 return;
             }
             let to_leader = leader_config(job.metadata.as_ref().unwrap_or(&Value::Null)).is_some();
