@@ -19,66 +19,10 @@ use rmcp::model::CallToolResult;
 use serde_json::json;
 use std::sync::Arc;
 
-use super::super::create_recovery::RecoveredCreate;
+use super::super::callback_warning::{EnrollmentOperation, enrollment_warning};
 
-fn enrollment_warning(result: Result<Result<(), ()>, &'static str>) -> Option<serde_json::Value> {
-    let code = match result {
-        Ok(Ok(())) => return None,
-        Ok(Err(())) => "callback_enrollment_failed",
-        Err(code) => code,
-    };
-    Some(json!({
-        "code": code,
-        "message": "Session created, but the sender could not be enrolled for completion callbacks.",
-    }))
-}
-
-#[test]
-fn enrollment_failures_preserve_the_store_diagnostic() {
-    for (result, expected) in [
-        (Ok(Ok(())), None),
-        (Ok(Err(())), Some("callback_enrollment_failed")),
-        (Err("callback_store_busy"), Some("callback_store_busy")),
-    ] {
-        let warning = enrollment_warning(result);
-        assert_eq!(warning.as_ref().and_then(|w| w["code"].as_str()), expected);
-    }
-}
-
-/// Pure named-create recovery classification (no I/O): the decision is kept
-/// out of ApplicationPort::call per the functional-core rule.
-fn named_create_recovery_response(
-    result: Result<Result<RecoveredCreate, GateError>, ()>,
-    receipt_ref: &str,
-    cwd: &str,
-    warnings: &[serde_json::Value],
-) -> CallToolResult {
-    match result {
-        Ok(Ok(RecoveredCreate::Created { session, address, .. })) => CallToolResult::structured(
-            with_warnings(
-                json!({"state":"created","session_ref":session,"address":address,"launchCwd":cwd}),
-                warnings,
-            ),
-        ),
-        Ok(Ok(RecoveredCreate::DefinitelyNotSent { .. })) => CallToolResult::structured_error(
-            json!({"code":"create_not_sent","effect":"none"}),
-        ),
-        Ok(Err(GateError::IdempotencyConflict)) => CallToolResult::structured_error(
-            json!({"code":"idempotency_conflict","effect":"none"}),
-        ),
-        // The canonical gate was held by another operation. Nothing was
-        // created, so the same request stays safe to repeat.
-        Ok(Err(GateError::Busy)) => {
-            CallToolResult::structured_error(json!(Diagnostic::scope_busy()))
-        }
-        // Missing is only a read snapshot. A delayed original named request
-        // can still reach admission after recover_only returns; only a durable
-        // DefinitelyNotSent above proves absence.
-        Ok(Ok(_)) | Ok(Err(_)) | Err(()) => CallToolResult::structured_error(json!(
-            Diagnostic::create_unknown(Some(receipt_ref.to_string()))
-        )),
-    }
-}
+mod named_recovery;
+use named_recovery::named_create_recovery_response;
 
 impl<C, I, G, R, D, P> ApplicationPort for ScopedCreateApplication<C, I, G, R, D, P>
 where
@@ -568,7 +512,7 @@ where
                         let enrollment = authority.enroll_store(|mut writer| {
                             callback.enroll(&mut writer, session, &now)
                         });
-                        task_warnings.extend(enrollment_warning(enrollment));
+                        task_warnings.extend(enrollment_warning(enrollment, EnrollmentOperation::Create));
                     }
                 }
                 record(outcome, task_warnings)
@@ -635,59 +579,4 @@ where
 }
 
 #[cfg(test)]
-mod named_recovery_tests {
-    use super::super::super::create_recovery::RecoveredCreate;
-    use super::{GateError, named_create_recovery_response};
-    use crate::domain::address::{InstanceRef, NodeRef, SessionAddress, SessionRef};
-
-    #[test]
-    fn named_recovery_table_classifies_outcomes_without_io() {
-        let cases: Vec<(Result<Result<RecoveredCreate, GateError>, ()>, &str, &str)> = vec![
-            (Ok(Ok(RecoveredCreate::Missing)), "create_outcome_unknown", ""),
-            (
-                Ok(Ok(RecoveredCreate::Created {
-                    task_id: "task".to_string(),
-                    session: SessionRef("session-ref".to_string()),
-                    address: SessionAddress {
-                        instance: InstanceRef {
-                            node: NodeRef("node".to_string()),
-                            instance_id: "instance".to_string(),
-                        },
-                        native_session_id: "native".to_string(),
-                    },
-                })),
-                "",
-                "created",
-            ),
-            (
-                Ok(Ok(RecoveredCreate::DefinitelyNotSent {
-                    task_id: "task".to_string(),
-                    diagnostic: None,
-                })),
-                "create_not_sent",
-                "",
-            ),
-            (
-                Ok(Err(GateError::IdempotencyConflict)),
-                "idempotency_conflict",
-                "",
-            ),
-            (Ok(Err(GateError::Busy)), "scope_busy", ""),
-            (Ok(Err(GateError::Store)), "create_outcome_unknown", ""),
-            (Err(()), "create_outcome_unknown", ""),
-        ];
-        for (input, code, state) in cases {
-            let observed = named_create_recovery_response(input, "named-intent:abc", "/tmp/cwd", &[])
-                .structured_content
-                .expect("structured body");
-            assert_eq!(
-                observed.get("code").and_then(|v| v.as_str()).unwrap_or(""),
-                code
-            );
-            assert_eq!(
-                observed.get("state").and_then(|v| v.as_str()).unwrap_or(""),
-                state
-            );
-        }
-    }
-}
+mod named_recovery_tests;
