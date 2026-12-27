@@ -4,6 +4,7 @@
 //! author or a dead holder cannot keep it.
 
 use super::decide::{PostDecision, PostInput, decide_post};
+use super::follow;
 use super::goal::GoalState;
 use super::model::{Channel, Kind};
 use super::plan::{chains, closed_before, gains, unmet};
@@ -135,11 +136,11 @@ fn due_letter(topic: &str, task: &Task, to: &str, free: bool) -> String {
     )
 }
 
-/// The letters to write about due items: one to the member who put the item
+/// The letters to write now though nobody calls: about due items, one to the member who put the item
 /// off, and one to the member of its area when that one did not answer. The
 /// nonce names the item and its time, so each is written once.
 pub fn due_lines(channel: &Channel, topic: &str, clock: &Clock<'_>) -> Vec<String> {
-    let mut lines = Vec::new();
+    let mut letters = follow::silent(channel, topic, clock);
     for (key, task) in &channel.tasks {
         let Some(due) = task.due.as_deref() else { continue };
         let free = match standing(channel, task, clock.now_ms) {
@@ -154,16 +155,20 @@ pub fn due_lines(channel: &Channel, topic: &str, clock: &Clock<'_>) -> Vec<Strin
             task.assignee.clone()
         };
         let Some(to) = to else { continue };
+        letters.push((vec![to.clone()], due_letter(topic, task, &to, free), nonce(key, due, free)));
+    }
+    let mut lines = Vec::new();
+    for (to, text, nonce) in letters {
         let input = PostInput {
             from: HERDER,
-            text: &due_letter(topic, task, &to, free),
+            text: &text,
             kind: Kind::Message,
             tag: Some(Tag::Important),
-            to: vec![to.clone()],
+            to,
             reply_to: None,
             paths: vec![],
             ttl_ms: None,
-            nonce: Some(&nonce(key, due, free)),
+            nonce: Some(&nonce),
             via: Some("due"),
             verified: false,
         };

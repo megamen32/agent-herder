@@ -285,7 +285,7 @@ fn unknown_tags<'a>(given: impl IntoIterator<Item = &'a str>) -> Option<Value> {
 
 /// Writes down the caller's session for `me`, when that changes anything.
 #[cfg(unix)]
-fn bind_caller(
+pub(super) fn bind_caller(
     store: &ChannelStore,
     path: &std::path::Path,
     me: &str,

@@ -9,13 +9,15 @@ use super::harness_lists::lists_text;
 use crate::domain::unfinished::Listing;
 #[cfg(unix)]
 use super::channel::{
-    Clock, Code, Gain, GoalLine, Outcome, Size, TaskLine, Todo, decide_goal, decide_task, topic_for_workspace,
+    Clock, Code, Gain, GoalLine, Outcome, Size, TaskLine, Todo, decide_goal, decide_task, follow_hint, topic_for_workspace,
     validate_topic,
 };
 #[cfg(unix)]
 use super::channel_store::ChannelStore;
 #[cfg(unix)]
 use super::mailbox::Context;
+#[cfg(unix)]
+use super::mailbox_session::wake_json;
 #[cfg(unix)]
 use super::offers::missing_context;
 #[cfg(unix)]
@@ -49,6 +51,7 @@ struct SetArgs {
     after: Option<Vec<String>>,
     size: Option<Size>,
     gain: Option<Gain>,
+    follow: Option<bool>,
     answer: Option<hand_out::Answer>,
 }
 
@@ -281,7 +284,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
                 .ok_or("topic_or_cwd_required")?;
             let path = store.topic_path(&topic).ok_or("invalid_topic")?;
             // An id, or a state nobody's own goal has, means a shared item.
-            let shared = args.id.is_some() || args.state == Some(GoalState::Open);
+            let shared = args.id.is_some() || args.follow.is_some() || args.state == Some(GoalState::Open);
             let line = GoalLine {
                 from: args.me.trim().into(),
                 text: args.text,
@@ -298,6 +301,12 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
                 let named = [Some(args.me.clone()), args.assignee.clone()];
                 let named: Vec<String> = named.into_iter().flatten().collect();
                 let _ = super::newcomers::introduce(store, &path, &named, &ctx.at);
+                let me = args.me.trim().to_owned();
+                let follows = args.follow == Some(true);
+                if follows {
+                    // News is worth nothing to a session that herder cannot find.
+                    let _ = super::mailbox::bind_caller(store, &path, &me, ctx, true);
+                }
                 let line = TaskLine {
                     id: args.id.unwrap_or_default(),
                     area: args.area,
@@ -307,6 +316,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
                     after: args.after,
                     size: args.size,
                     gain: args.gain,
+                    follow: args.follow,
                     goal: line,
                 };
                 let clock = Clock {
@@ -329,9 +339,13 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
                         }
                     })
                     .map_err(io)??;
+                let hint = follow_hint(&decided.task).filter(|_| follows);
+                let wake = follows.then(|| store.read(&path).ok()).flatten().map(|channel| wake_json(&channel, &topic, &me));
                 return Ok(json!({
                     "task": task,
-                    "hint": plan.or_else(|| missing_context(&decided.task).map(Into::into)),
+                    "told": decided.told,
+                    "wake": wake,
+                    "hint": hint.or(plan).or_else(|| missing_context(&decided.task).map(Into::into)),
                     "changed": decided.line.is_some(),
                     "heldBy": decided.held_by,
                     "asked": decided.asked,

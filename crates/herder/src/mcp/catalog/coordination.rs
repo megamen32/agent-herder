@@ -349,6 +349,7 @@ pub(super) struct GoalSet {
     check: Option<String>,
     state: Option<GoalStateArg>,
     /// For blocked: the reason and what you already tried. For done: the proof.
+    /// A new note wakes everyone who follows the item.
     note: Option<String>,
     /// The whole list, not only the changes.
     todos: Option<Vec<GoalTodo>>,
@@ -379,6 +380,10 @@ pub(super) struct GoalSet {
     /// owner notices the result. upkeep (the default): herder keeps working.
     /// tidy: only the code or its tests and texts look better, e.g. a file split.
     gain: Option<GoalGain>,
+    /// Shared item as an event: true, and you are woken with the news of it;
+    /// false ends that. No item yet: pass a clear id, text (what will be true),
+    /// and in assignee whoever is doing it; that one is told how to tell you.
+    follow: Option<bool>,
     /// Shared item started from `goal_list {start}`: what the worker answered.
     /// herder closes it, gives it to stronger models or returns it to its author.
     answer: Option<GoalAnswer>,

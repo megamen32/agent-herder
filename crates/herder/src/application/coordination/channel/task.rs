@@ -5,6 +5,7 @@
 
 use super::deferred::{ANSWER_MS, Standing, parse_due, quiet_for, standing};
 use super::decide::{Code, PostDecision, PostInput, decide_post, validate_member};
+use super::follow;
 use super::goal::{Goal, GoalLine, GoalState, check_goal_line, next_goal};
 use super::model::{Channel, Entry, Kind};
 use super::parse::{line_id, render_entry};
@@ -43,6 +44,9 @@ pub struct TaskLine {
     pub size: Option<Size>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gain: Option<Gain>,
+    /// `from` wants the news of it, or no more of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow: Option<bool>,
     #[serde(flatten)]
     pub goal: GoalLine,
 }
@@ -66,6 +70,9 @@ pub struct Task {
     pub size: Option<Size>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gain: Option<Gain>,
+    /// Who gets the news of it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub followers: Vec<String>,
     #[serde(flatten)]
     pub goal: Goal,
 }
@@ -117,6 +124,10 @@ fn given(value: &Option<String>) -> Option<&str> {
 pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
     let from = line.goal.from.clone();
     let asked = line.goal.state;
+    let followers = follow::followers(current, &line);
+    if let Some(task) = current.filter(|_| follow::only_follows(&line)) {
+        return Some(Task { followers, ..task.clone() });
+    }
     let goal = match current {
         None => next_goal(
             None,
@@ -161,6 +172,7 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
         after: line.after.unwrap_or_else(|| current.map_or(vec![], |task| task.after.clone())),
         size: line.size.or(current.and_then(|task| task.size)),
         gain: line.gain.or(current.and_then(|task| task.gain)),
+        followers,
         needs_owner: goal.state.open()
             && line
                 .needs_owner
@@ -204,6 +216,8 @@ pub struct TaskDecision {
     pub asked: Option<String>,
     /// The items that waited only for this one and may start now.
     pub released: Vec<String>,
+    /// Who gets the news, of those that follow it.
+    pub told: Vec<String>,
     /// The lines to append.
     pub line: Option<String>,
 }
@@ -237,7 +251,8 @@ fn letter(topic: &str, task: &Task, to: &str) -> String {
         .as_ref()
         .map_or(String::new(), |check| format!("\nDone when: {}", start_of(check)));
     format!(
-        "Shared list \"{topic}\", item {id} is for you:\n{text}{check}\n\nTake it: goal_set {{\"topic\":\"{topic}\",\"me\":\"{to}\",\"id\":\"{id}\",\"state\":\"active\"}}. Then keep todos up to date there, and close it with state done and the proof in note. Cannot take it: state open, and the reason in note.",
+        "Shared list \"{topic}\", item {id} is for you:\n{text}{check}\n\nTake it: goal_set {{\"topic\":\"{topic}\",\"me\":\"{to}\",\"id\":\"{id}\",\"state\":\"active\"}}. Then keep todos up to date there, and close it with state done and the proof in note. Cannot take it: state open, and the reason in note.{how}",
+        how = follow::how_to_tell(topic, task, to),
         id = task.id,
         text = start_of(&task.goal.text),
     )
@@ -274,18 +289,20 @@ pub fn decide_task(
     line.id = line.id.trim().into();
     check_task_line(&line)?;
     let current = channel.tasks.get(&task_key(&line.id));
+    let mut line = follow::as_follower(current, line);
     let unchanged = |held_by: Option<&str>| {
         current.map(|task| TaskDecision {
             task: task.clone(),
             held_by: held_by.map(Into::into),
             asked: None,
             released: vec![],
+            told: vec![],
             line: None,
         })
     };
-    let refiled = filed && current.is_some_and(|task| task.goal.state.open());
+    let refiled = filed && line.follow.is_none() && current.is_some_and(|task| task.goal.state.open());
     let holder = held_by(channel, current, &line, clock.now_ms);
-    if (refiled || holder.is_some())
+    if (refiled || holder.is_some() || follow::missed(current, &line))
         && let Some(answer) = unchanged(holder)
     {
         return Ok(answer);
@@ -328,7 +345,14 @@ pub fn decide_task(
     // Whoever builds on it will see whether it holds; the author hears of the
     // end of the chain, not of every step.
     let closed = closed && !waited_for(channel, &next.id);
+    let news = current.and_then(|task| follow::news(topic, task, &next, &from));
+    let told = news.as_ref().map_or(vec![], |(to, _)| to.clone());
+    // An author who follows gets the proof with the news.
+    let closed = closed && !told.contains(&next.goal.from);
+    // Somebody else said that it is being done; it was not handed over.
+    let doing = next.goal.state == GoalState::Active && known.is_none_or(|task| task.assignee.is_none());
     let mail = match &asked {
+        Some(to) if doing => Some((to.clone(), follow::worker_letter(topic, &next, &from, to))),
         Some(to) => Some((to.clone(), letter(topic, &next, to))),
         None => closed.then(|| (next.goal.from.clone(), check_letter(topic, &next, &from))),
     };
@@ -336,13 +360,13 @@ pub fn decide_task(
         Some(task) => released(channel, &task.id, clock.now_ms),
         None => vec![],
     };
-    let write = |to: String, text: &str, new_id: &str| {
+    let write = |to: Vec<String>, tag: Tag, text: &str, new_id: &str| {
         let input = PostInput {
             from: &from,
             text,
             kind: Kind::Message,
-            tag: Some(Tag::Important),
-            to: vec![to],
+            tag: Some(tag),
+            to,
             reply_to: None,
             paths: vec![],
             ttl_ms: None,
@@ -356,14 +380,18 @@ pub fn decide_task(
             _ => None,
         }
     };
-    let post = mail.and_then(|(to, text)| write(to, &text, clock.new_id));
+    let post = mail.and_then(|(to, text)| write(vec![to], Tag::Important, &text, clock.new_id));
     // Whoever closed the item reads in the answer what it released.
     let starts = free.iter().enumerate().filter_map(|(n, task)| {
         let to = starter(channel, task).filter(|to| *to != from)?;
         let text = format!("{}{}", letter(topic, task, &to), results(channel, task, &next));
-        write(to, &text, &format!("{}-{n}", clock.new_id))
+        write(vec![to], Tag::Important, &text, &format!("{}-{n}", clock.new_id))
     });
     let starts: Vec<String> = starts.collect();
+    let news = news.and_then(|(to, text)| write(to, Tag::Important, &text, &format!("{}-news", clock.new_id)));
+    // The worker is at it already; this can wait until its chat is awake.
+    let first = follow::first_follower(topic, current, &next).filter(|(to, _)| post.is_none() && *to != from);
+    let first = first.and_then(|(to, text)| write(vec![to], Tag::Report, &text, &format!("{}-first", clock.new_id)));
     let asked = asked.filter(|_| post.is_some());
     let written = render_entry(&Entry::Task(line.clone()));
     let released = free.iter().map(|task| task.id.clone()).collect();
@@ -372,7 +400,8 @@ pub fn decide_task(
         held_by: None,
         asked,
         released,
-        line: Some([written].into_iter().chain(post).chain(starts).collect::<Vec<_>>().join("\n")),
+        told: if news.is_some() { told } else { vec![] },
+        line: Some([written].into_iter().chain(post).chain(starts).chain(news).chain(first).collect::<Vec<_>>().join("\n")),
     })
 }
 
