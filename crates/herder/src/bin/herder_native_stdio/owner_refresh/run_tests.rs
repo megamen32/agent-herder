@@ -64,6 +64,37 @@ fn a_native_owner_that_failed_at_start_is_not_rebuilt_from_its_file() {
 }
 
 #[test]
+fn down_native_claim_seat_reports_restart_hint_without_changing_action_or_reason() {
+    let owner = owner(json!({"kind":"codex","ahap_script":"/old/adapter.js",
+        "ahap_env":{"AHAP_CODEX_BIN":"/c","CODEX_HOME":"/h","AHAP_CODEX_CWD":"/h"}}));
+    let native = native_seat(&owner);
+    let down = Seat { available: false, reason: Some("no socket".into()), ..native.clone() };
+    let claim = wanted(&owner);
+    let memory = Memory {
+        failures: Default::default(), outcomes: Default::default(), busy: Default::default(),
+        shown: Default::default(), last_document: None,
+    };
+    for (seat, want, expected_action, expected_state, restart_required) in [
+        (down.clone(), claim.clone(), Action::Keep, "failed", true),
+        (native, claim.clone(), Action::Keep, "current", false),
+        (down.clone(), Wanted { needs_claim: false, ..claim.clone() }, Action::Keep, "failed", false),
+        (Seat { runner: plan::Runner::Swappable, ..down }, claim, Action::Reconnect, "updating", false),
+    ] {
+        let actions = plan::plan(std::slice::from_ref(&seat), std::slice::from_ref(&want));
+        assert_eq!(actions, vec![("i".into(), expected_action)]);
+        let entries = vec![("i".into(), want, std::path::PathBuf::from("/fixture.json"))];
+        let table = status_table(&actions, &[seat], &entries, &memory, 7);
+        let document = status::document(&table.rows, &[]);
+        let row = &document["instances"][0];
+        assert_eq!(row["state"], expected_state);
+        if expected_state == "failed" {
+            assert_eq!(row["reason"], "no socket");
+        }
+        assert_eq!(row["restart_required"].as_bool().unwrap_or(false), restart_required);
+    }
+}
+
+#[test]
 fn runner_profiles_still_name_a_runner() {
     for extra in [
         json!({"kind":"chatgpt"}),
