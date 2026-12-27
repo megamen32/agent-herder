@@ -87,10 +87,13 @@ fn down_native_claim_seat_reports_restart_hint_without_changing_action_or_reason
         let document = status::document(&table.rows, &[]);
         let row = &document["instances"][0];
         assert_eq!(row["state"], expected_state);
-        if expected_state == "failed" {
+        if restart_required {
+            assert_eq!(row["reason"], "no socket; restart required to retry native startup");
+        } else if expected_state == "failed" {
             assert_eq!(row["reason"], "no socket");
+        } else {
+            assert!(row.get("reason").is_none());
         }
-        assert_eq!(row["restart_required"].as_bool().unwrap_or(false), restart_required);
     }
 }
 
