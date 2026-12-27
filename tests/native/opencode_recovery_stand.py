@@ -2,6 +2,7 @@
 """Verify crash, throttling, and quota recovery against a native OpenCode v2 in launch.py."""
 
 import argparse
+from collections import deque
 from contextlib import closing, contextmanager
 import json
 import os
@@ -109,13 +110,18 @@ def provider(endpoint, key, models):
 @contextmanager
 def opencode(binary, project, endpoint, env, log):
     with log.open("ab") as stderr:
+        log_start = stderr.tell()
         child = subprocess.Popen([str(binary), "serve", "--hostname", "127.0.0.1",
                                   "--port", endpoint.rsplit(":", 1)[1]], cwd=project,
                                  env=env, stdout=stderr, stderr=stderr)
         try:
             def ready():
-                if child.poll() is not None:
-                    raise RuntimeError("isolated OpenCode exited during startup")
+                exit_code = child.poll()
+                if exit_code is not None:
+                    with log.open("rb") as output:
+                        output.seek(log_start)
+                        tail = b"".join(deque(output, maxlen=40)).decode("utf-8", errors="replace")
+                    raise RuntimeError(f"isolated OpenCode exited during startup (exit code {exit_code})\n{tail}")
                 try:
                     status, schema = api(endpoint, "/openapi.json", timeout=2)
                     return status == 200 and "/api/session/{sessionID}/synthetic" in schema.get("paths", {})
