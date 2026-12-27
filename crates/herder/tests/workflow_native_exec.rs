@@ -288,7 +288,11 @@ async fn workflow_native_exec_journal_omits_inputs_and_keeps_only_result_referen
         !serialized.contains("private-stdin"),
         "runtime inputs/output must not be copied into workflow snapshots"
     );
-    let journal = &run["metadata"]["journal"]["0:exec"]["settlement"]["result"]["native_exec"];
+    // Public status omits replay data. Check the durable receipt in the same snapshot.
+    assert!(run["metadata"].get("journal").is_none());
+    let store: Value = serde_json::from_str(&serialized).unwrap();
+    let job = store["jobs"].as_array().unwrap().iter().find(|job| job["id"] == id).unwrap();
+    let journal = &job["metadata"]["journal"]["0:exec"]["settlement"]["result"]["native_exec"];
     assert!(journal["optionsHash"].is_string());
     assert!(journal["prepared"]["executionId"].is_string());
     assert!(journal.get("value").is_none());
