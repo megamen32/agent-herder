@@ -72,9 +72,9 @@ pub fn session_ended(status: &Value, now_ms: i64) -> bool {
     is_quiet(status) && last.is_some_and(|last| now_ms.saturating_sub(last) >= REST_MS)
 }
 
-/// By the answer of `workflow_status`.
+/// By the answer of `workflow_status`. An interrupted run is not over: herder resumes it.
 pub fn run_ended(status: &Value) -> bool {
-    let ended = ["completed", "failed", "cancelled", "interrupted"];
+    let ended = ["completed", "failed", "cancelled"];
     let run = &status["run"];
     [&run["status"], &run["state"]].iter().any(|state| state.as_str().is_some_and(|state| ended.contains(&state)))
 }
@@ -126,13 +126,34 @@ mod tests {
         for other in [session("idle", REST_MS - 1), session("running", REST_MS), json!({"status":"idle"}), Value::Null] {
             assert!(!session_ended(&other, now), "{other}");
         }
-        for (state, ended) in [("completed", true), ("failed", true), ("running", false), ("waiting", false)] {
+        for (state, ended) in [("completed", true), ("failed", true), ("running", false), ("waiting", false), ("interrupted", false)] {
             assert_eq!(run_ended(&json!({"run":{"state":state}})), ended, "{state}");
         }
         assert!(!run_ended(&json!({"code":"workflow_run_not_found"})));
         let list = |state: &str| fold(&format!("{}\n", json!({"type":"task","from":"a","id":"Ship","text":"t","state":state})));
         assert!(item_closed(&list("done"), "ship") && item_closed(&list("cancelled"), "Ship"));
         assert!(!item_closed(&list("active"), "ship") && !item_closed(&list("done"), "other"));
+    }
+
+    #[test]
+    fn a_status_names_the_condition_and_the_letter_names_it_too() {
+        let status = json!({"holder": {"session_id": "session:a", "queue_id": "q", "until": "run:2", "info": {"purpose": "proof"}}});
+        assert_eq!(Until::of(&status), Some(Until::Run("2".into())));
+        assert_eq!(Until::of(&json!({"holder": null})), None);
+        let told = lifted_letter("herder-restart", &status["holder"]).unwrap();
+        assert_eq!((&told["topic"], &told["nonce"]), (&json!(TOPIC), &json!("lifted:q")));
+        let text = told["text"].as_str().unwrap();
+        assert!(["herder-restart", "proof", "run:2"].iter().all(|word| text.contains(word)), "{text}");
+        assert_eq!(lifted_letter("r", &json!({"session_id": "a", "queue_id": "q"})), None, "no condition, nothing to lift");
+    }
+
+    #[test]
+    fn a_look_at_an_older_condition_lifts_nothing() {
+        let entry = json!({"queue_id": "q", "session_id": "a", "enqueued_at": 1, "ttl": 60, "until": "run:2"});
+        let mut queue = super::super::types::Queue { holder: serde_json::from_value(entry).ok(), waiting: Default::default() };
+        let mut lift = |until: &str| queue.run(Operation::Lift("a".into(), "q".into(), until.into()), 2)["status"].clone();
+        assert_eq!(lift("run:1"), "absent");
+        assert_eq!(lift("run:2"), "released");
     }
 
     #[test]
@@ -150,10 +171,5 @@ mod tests {
         // Asked again, it may name another condition but does not lose the old one.
         assert_eq!(ask("a", None, None)["until"], "session:1");
         assert_eq!(ask("a", None, Some("run:2"))["until"], "run:2");
-        let status = apply(dir.path(), "herder-restart", Operation::Status, 100);
-        assert_eq!(Until::of(&status), Some(Until::Run("2".into())));
-        let told = lifted_letter("herder-restart", &status["holder"]).unwrap();
-        assert!(told["text"].as_str().unwrap().contains("run:2"));
-        assert_eq!(lifted_letter("herder-restart", &next), None, "no condition, nothing to lift");
     }
 }

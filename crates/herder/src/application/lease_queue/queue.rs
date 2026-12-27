@@ -190,6 +190,14 @@ impl Queue {
             Operation::ReleaseExact(session, queue_id) => {
                 self.release(&session, Some(&queue_id), now)
             }
+            Operation::Lift(session, queue_id, until) => {
+                // Its holder may have named another condition since the look.
+                if self.holder.as_ref().is_some_and(|holder| holder.until.as_deref() == Some(until.as_str())) {
+                    self.release(&session, Some(&queue_id), now)
+                } else {
+                    json!({"status":"absent"})
+                }
+            }
             Operation::Renew(session, ttl) => {
                 if let Some(e) = &mut self.holder
                     && e.session_id == session

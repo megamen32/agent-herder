@@ -44,6 +44,8 @@ pub enum Operation {
     Renew(String, u64),
     Release(String),
     ReleaseExact(String, String),
+    /// The reason of a hold has ended: holder, queue id and the condition that was looked at.
+    Lift(String, String, String),
     Cancel(String),
     Status,
     TakeNotification(String),

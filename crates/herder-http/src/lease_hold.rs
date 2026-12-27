@@ -40,10 +40,10 @@ where
     }
 }
 
-/// Only the very lease that was looked at: another one may have come since.
+/// Only the very lease and condition that were looked at: others may have come since.
 fn lift(store: &ChannelStore, dir: &Path, resource: &str, holder: &Value, now: u64) {
     let text = |name: &str| holder[name].as_str().unwrap_or_default().to_owned();
-    let answer = lease_queue::apply(dir, resource, Operation::ReleaseExact(text("session_id"), text("queue_id")), now);
+    let answer = lease_queue::apply(dir, resource, Operation::Lift(text("session_id"), text("queue_id"), text("until")), now);
     herder::qlog!("lease hold lifted resource={resource} until={} status={}", text("until"), answer["status"]);
     if answer["status"] != "released" {
         return;
@@ -72,4 +72,14 @@ pub fn spawn(store: ChannelStore, owners: Arc<Owners>) {
 /// The arguments with which one owner is asked for a workflow run.
 pub(crate) fn run_args(instance: &str, run: &str) -> Value {
     json!({"instance_ref": instance, "run_id": run})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_run_is_asked_for_at_one_owner() {
+        assert_eq!(run_args("codex-local", "wf-1"), json!({"instance_ref": "codex-local", "run_id": "wf-1"}));
+    }
 }
