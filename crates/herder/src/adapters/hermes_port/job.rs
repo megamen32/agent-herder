@@ -16,6 +16,10 @@ use tokio::{
 };
 
 pub(super) fn preview(line: &str) -> Option<String> {
+    static SENSITIVE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"\b(?:credential|apikey)\s*[:=]\s*[^\s,;]|[?&](?:key|signature)=[^&\s]")
+            .expect("valid Hermes preview pattern")
+    });
     let s = line.trim();
     let lower = s.to_ascii_lowercase();
     if s.is_empty()
@@ -42,6 +46,7 @@ pub(super) fn preview(line: &str) -> Option<String> {
     ]
     .iter()
     .any(|k| lower.contains(k))
+        || SENSITIVE.is_match(&lower)
     {
         return Some("[redacted]".into());
     }
@@ -299,6 +304,28 @@ fn line_event(line: std::io::Result<Option<String>>) -> (Event, Option<String>) 
         Err(_) => (Event::ReadError, None),
     }
 }
+#[test]
+fn preview_filters_assignments_and_query_values() {
+    for line in [
+        "credential=sample-one",
+        "CrEdEnTiAl : sample-two",
+        "apikey=sample-three",
+        "APIKey : sample-four",
+        "https://example.invalid/?key=sample-five",
+        "https://example.invalid/?page=1&KeY=sample-six",
+        "https://example.invalid/?signature=sample-seven",
+        "https://example.invalid/?page=1&SiGnAtUrE=sample-eight",
+        "Bearer sample-nine",
+    ] {
+        assert_eq!(preview(line).as_deref(), Some("[redacted]"), "{line}");
+    }
+    let text = "credential and apikey help; key=value; signature verified";
+    assert_eq!(preview(text).as_deref(), Some(text));
+    assert_eq!(preview("Initializing agent..."), None);
+    assert_eq!(preview("session_id=sample"), None);
+    assert_eq!(preview(&"é".repeat(501)), Some("é".repeat(500)));
+}
+
 #[test]
 fn line_events_preserve_data_and_errors() {
     for (input, expected, text) in [
