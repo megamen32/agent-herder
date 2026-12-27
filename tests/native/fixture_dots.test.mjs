@@ -233,19 +233,26 @@ test("a cached task opens from its rendered rows without spending the network wa
   const drawTask = () => { shownMessages = [article]; threadCached = true; };
   const row = {
     getAttribute: key => key === "aria-label" ? DOT_TASK.title : DOT_TOPIC,
+    scrollIntoView() {},
     click() {
       taskOpen = true; shownMessages = [];
       if (threadCached) drawTask();
       else window.fetch(transcript).then(drawTask);
     },
   };
+  // On a cached re-open the panel restores the first section, and the
+  // requested task is already available behind Show more, not a pending GET.
+  const more = {innerText: "Show more", click() { shownRows = [other, row]; }};
+  const panel = {querySelectorAll: () => [more]};
+  const other = {parentElement:panel, getAttribute: key => key === "aria-label" ? DOT_TASK.title : "other-topic",
+    scrollIntoView() {}, click() { assert.fail("the other task must never be opened"); }};
   const summary = {
     getAttribute: key => key === "aria-label" ? "Summary" : String(summaryOpen),
     hasAttribute: () => true,
     click() {
       summaryOpen = !summaryOpen; shownRows = [];
       if (!summaryOpen) return;
-      if (listCached) shownRows = [row];
+      if (listCached) shownRows = [other];
       else window.fetch(path).then(() => { shownRows = [row]; listCached = true; });
     },
   };
@@ -274,6 +281,11 @@ test("a cached task opens from its rendered rows without spending the network wa
   assert.equal(second.tasksComplete,false);
   assert.deepEqual(calls,[path,transcript],"the cached site made no second request");
   assert.ok(tick-began<1000, `cached task spent ${tick-began} ms waiting for absent requests`);
+  const steps = ["summary","panelCloseBefore","list","row","oldTaskClose","taskOpen","rows","drain","panelClose","taskClose"];
+  for (const result of [first,second]) {
+    assert.deepEqual(Object.keys(result.timingMs),steps);
+    assert.ok(Object.values(result.timingMs).every(ms=>Number.isInteger(ms)&&ms>=0&&ms<=14000));
+  }
   assert.equal(summaryOpen,false);
   assert.equal(taskOpen,false);
 });
