@@ -45,4 +45,4 @@ mod catalog_tests;
 mod tests;
 
 pub use errors::{CodexControlOpenError, RequestLookupError};
-pub use types::{CodexControl, InterruptOutcome, RequestReceiptLookup};
+pub use types::{CodexControl, InterruptOutcome, RequestDeliveryState, RequestReceiptLookup};
