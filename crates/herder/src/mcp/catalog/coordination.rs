@@ -375,6 +375,10 @@ pub(super) struct GoalSet {
     /// Shared item: S routine, M clear but real work, L hard or unclear.
     /// Join jobs of a few minutes into one item: every worker pays for its start.
     size: Option<GoalSize>,
+    /// Shared item: what it is good for; decides who goes first. owner: the
+    /// owner notices the result. upkeep (the default): herder keeps working.
+    /// tidy: only the code or its tests and texts look better, e.g. a file split.
+    gain: Option<GoalGain>,
     /// Shared item started from `goal_list {start}`: what the worker answered.
     /// herder closes it, gives it to stronger models or returns it to its author.
     answer: Option<GoalAnswer>,
@@ -394,6 +398,14 @@ pub(super) enum GoalOutcome {
     NotDone,
     /// No answer came.
     Lost,
+}
+#[derive(JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[allow(dead_code)]
+pub(super) enum GoalGain {
+    Owner,
+    Upkeep,
+    Tidy,
 }
 #[derive(JsonSchema)]
 #[allow(dead_code)]

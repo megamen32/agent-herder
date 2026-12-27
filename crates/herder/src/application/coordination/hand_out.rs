@@ -3,7 +3,7 @@
 //! answer means for the item. The workflow `example.hand-out` only carries
 //! them to the models and back.
 
-use super::channel::{Channel, GoalState, Size, Standing, Task, chains, standing};
+use super::channel::{Channel, GoalState, Size, Standing, Task, chains, gain, standing};
 use super::worker_models::{self, Place, WorkerModels};
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
@@ -20,7 +20,7 @@ pub struct Start {
     pub folder: String,
 }
 
-/// Items to start now, at most `parallel` in work, the longest chain first.
+/// Items to start now, at most `parallel` in work: what is good for the owner first, then the longest chain.
 /// An item without a size, a folder or a place to run is left alone.
 pub fn startable(channel: &Channel, topic: &str, models: &WorkerModels, parallel: usize, now_ms: i64, run: &str, follows_checks: bool) -> Vec<Start> {
     let folder = models.projects.get(topic).and_then(|project| project.folder.clone());
@@ -30,7 +30,7 @@ pub fn startable(channel: &Channel, topic: &str, models: &WorkerModels, parallel
     let busy = channel.tasks.values().filter(of(Standing::Held)).filter(ours).count();
     let chains = chains(channel);
     let mut free: Vec<(&String, &Task)> = channel.tasks.iter().filter(|(_, task)| of(Standing::Free)(task)).collect();
-    free.sort_by_key(|(key, _)| Reverse(chains.get(*key).copied()));
+    free.sort_by_key(|(key, task)| (gain(channel, task), Reverse(chains.get(*key).copied())));
     let start = |(_, task): (&String, &Task)| {
         let names = worker_models::for_item(models, topic, task.size?);
         let route: Vec<Place> = worker_models::route(models, &names).into_iter().cloned().collect();
@@ -153,6 +153,9 @@ mod tests {
         assert_eq!(ids(&file, "p", 9), ["first", "alone"]);
         assert_eq!(ids(&file, "p", 1), ["first"]);
         assert!(ids(&file, "no-folder", 9).is_empty());
+        let tidy = item("split", r#","size":"S","gain":"tidy""#) + &item("after-split", r#","size":"S","gain":"tidy","after":["split"]"#);
+        let useful = item("page", r#","size":"S","gain":"owner""#);
+        assert_eq!(ids(&(file.clone() + &tidy + &useful), "p", 9), ["page", "first", "alone", "split"], "gain outweighs a chain");
         let busy = file + &item("run", r#","size":"S","state":"active","assignee":"herder-hands-r0""#);
         assert_eq!(ids(&busy, "p", 2), ["first"]);
         assert!(ids(&busy, "p", 1).is_empty());

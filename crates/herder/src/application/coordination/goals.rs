@@ -2,14 +2,14 @@
 //! is left. Goals live in the topic file next to the letters but are read
 //! separately.
 
-use super::channel::{Channel, Goal, GoalState, Task, TodoState, plan_hint, standing};
+use super::channel::{Channel, Goal, GoalState, Task, TodoState, gain, plan_hint, standing};
 #[cfg(unix)]
 use super::harness_lists::lists_json;
 use super::harness_lists::lists_text;
 use crate::domain::unfinished::Listing;
 #[cfg(unix)]
 use super::channel::{
-    Clock, Code, GoalLine, Outcome, Size, TaskLine, Todo, decide_goal, decide_task, topic_for_workspace,
+    Clock, Code, Gain, GoalLine, Outcome, Size, TaskLine, Todo, decide_goal, decide_task, topic_for_workspace,
     validate_topic,
 };
 #[cfg(unix)]
@@ -48,6 +48,7 @@ struct SetArgs {
     due: Option<String>,
     after: Option<Vec<String>>,
     size: Option<Size>,
+    gain: Option<Gain>,
     answer: Option<hand_out::Answer>,
 }
 
@@ -124,7 +125,7 @@ fn answered(channel: &Channel, line: TaskLine, answer: Option<&hand_out::Answer>
 }
 
 /// Shared items: what waits for the owner, then what nobody works on, then the
-/// rest; the oldest first, so nothing sinks. Closed ones only with `all`.
+/// rest; what is good for the owner first, then the oldest. Closed ones only with `all`.
 fn shown_tasks(channel: &Channel, all: bool) -> Vec<&Task> {
     let mut tasks: Vec<&Task> = channel
         .tasks
@@ -138,7 +139,7 @@ fn shown_tasks(channel: &Channel, all: bool) -> Vec<&Task> {
         GoalState::Active => 3,
         GoalState::Done | GoalState::Cancelled => 4,
     };
-    tasks.sort_by(|a, b| (rank(a), &a.goal.since).cmp(&(rank(b), &b.goal.since)));
+    tasks.sort_by(|a, b| (rank(a), gain(channel, a), &a.goal.since).cmp(&(rank(b), gain(channel, b), &b.goal.since)));
     tasks
 }
 
@@ -303,6 +304,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
                     due: args.due,
                     after: args.after,
                     size: args.size,
+                    gain: args.gain,
                     goal: line,
                 };
                 let clock = Clock {
@@ -335,7 +337,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
                     "file": path,
                 }));
             }
-            if args.answer.is_some() || args.area.is_some() || args.assignee.is_some() || args.needs_owner.is_some() || args.due.is_some() || args.after.is_some() || args.size.is_some() {
+            if args.answer.is_some() || args.area.is_some() || args.assignee.is_some() || args.needs_owner.is_some() || args.due.is_some() || args.after.is_some() || args.size.is_some() || args.gain.is_some() {
                 return Err("id_required");
             }
             let (goal, changed) = store

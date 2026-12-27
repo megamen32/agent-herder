@@ -51,6 +51,24 @@ fn only_work_that_can_start_is_offered_and_the_longest_chain_goes_first() {
 }
 
 #[test]
+fn what_the_owner_notices_goes_first_and_tidying_last() {
+    let gains = [
+        item("split", r#","gain":"tidy","due":"1970-01-01""#),
+        item("plain", ""),
+        item("button", r#","gain":"owner""#),
+        item("api", r#","gain":"tidy""#),
+        item("page", r#","gain":"owner","after":["API"]"#),
+    ]
+    .concat();
+    // The page needs the api, so the api is worth as much; an overdue split still waits.
+    assert_eq!(offered(&gains), ["api", "button", "plain", "split"]);
+    let line = |gain| TaskLine { id: "split".into(), gain, goal: GoalLine { from: "me".into(), note: Some("n".into()), ..GoalLine::default() }, ..TaskLine::default() };
+    let clock = Clock { now_ms: 5, at: "t5", new_id: "m" };
+    let after = |gain| decide_task(&fold(&gains), "t", line(gain), &clock).unwrap().task.gain;
+    assert_eq!((after(None), after(Some(Gain::Owner))), (Some(Gain::Tidy), Some(Gain::Owner)));
+}
+
+#[test]
 fn closing_an_item_releases_what_waited_only_for_it() {
     let (file, released) = close(&plan(), "schema", GoalState::Done, "me");
     assert_eq!(released, ["api", "ui"]);
