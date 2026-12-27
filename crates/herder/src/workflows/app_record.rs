@@ -1,5 +1,21 @@
 use super::*;
 
+/// The rerun numbers of a run: a resume writes them to the result first, a finished run has them in the metadata only.
+fn kept_generations(result: Option<&Value>, metadata: Option<&Value>) -> Option<Value> {
+    [result, metadata]
+        .into_iter()
+        .flatten()
+        .find_map(|saved| saved.get("generations").filter(|numbers| numbers.is_object()).cloned())
+}
+
+#[test]
+fn rerun_numbers_come_from_the_result_and_then_from_the_metadata() {
+    let (new, old) = (json!({"generations":{"ask":4}}), json!({"generations":{"ask":3}}));
+    assert_eq!(kept_generations(Some(&new), Some(&old)), Some(json!({"ask":4})));
+    assert_eq!(kept_generations(Some(&json!("the answer")), Some(&old)), Some(json!({"ask":3})));
+    assert_eq!(kept_generations(Some(&json!({"generations":null})), Some(&json!({}))), None);
+}
+
 impl WorkflowApplication {
     /// What a resume needs (`result`) and what a reader needs (`metadata`) for a run.
     pub(super) fn snapshot(
@@ -32,6 +48,13 @@ impl WorkflowApplication {
         if let Some((call_key, message_id)) = completion_cursor {
             dispatch[call_key]["last_message_id"] = json!(message_id);
         }
+        // How often each ask was rerun: it is part of the delivery key, so a step must not lose it.
+        let generations = self
+            .jobs
+            .get(id)
+            .ok()
+            .flatten()
+            .and_then(|job| kept_generations(job.result.as_ref(), job.metadata.as_ref()));
         let cpu_ms = self
             .jobs
             .get(id)
@@ -48,6 +71,9 @@ impl WorkflowApplication {
             "args": args,
             "artifacts": artifacts,
         });
+        if let Some(generations) = &generations {
+            metadata["generations"] = generations.clone();
+        }
         let stable_exec_order = self
             .jobs
             .get(id)
@@ -116,7 +142,7 @@ impl WorkflowApplication {
                 metadata["armed_waits"] = json!(pending.iter().filter(|call| call.kind == "wait" && call.args["kind"] == "mcpResource").map(|call| json!({
                     "position": call.key, "mode": "push", "status": "subscribing", "deadline_ms": call.args["deadlineMs"],
                 })).collect::<Vec<_>>());
-                json!({
+                let mut result = json!({
                     "source": source,
                     "journal": journal,
                     "pending": pending,
@@ -126,7 +152,11 @@ impl WorkflowApplication {
                     "cpu_ms": cpu_ms,
                     "stable_exec_order": stable_exec_order,
                     "artifacts": artifacts,
-                })
+                });
+                if let Some(generations) = generations {
+                    result["generations"] = generations;
+                }
+                result
             }
             None => Value::Null,
         };
