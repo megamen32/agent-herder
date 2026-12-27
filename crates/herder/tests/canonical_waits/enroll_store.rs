@@ -95,3 +95,14 @@ async fn admitted_delivery_reports_callback_conflict_without_resubmission() {
         }
     }
 }
+
+#[test]
+fn enrollment_times_out_when_the_write_gate_stays_busy() {
+    let o = Owner::new("enroll-busy");
+    let authority = o.store.authority();
+    let _held = authority.lock_bounded(Duration::ZERO).unwrap();
+    assert_eq!(
+        authority.enroll_store(|_| -> () { panic!("busy gate must not enter enrollment") }),
+        Err("callback_store_busy"),
+    );
+}
