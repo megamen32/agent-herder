@@ -1,6 +1,7 @@
 // Table-driven unit tests for the pure fake bezbrowser core. No I/O.
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { conversationRequestBody } from "./browser_fixture_event_stream.mjs";
 import {
   admitCreate, auditRecord, claimTab, clearScript, commandGate, focusScript, initialState,
   keyEventParams, liveLease, openTabCount, parseCall, releaseTab, syncTargets, tabIdFor,
@@ -401,4 +402,14 @@ describe("saved script read projection", () => {
   it("refuses an unknown script with the real error code", () => {
     assert.equal(read("browser_script_get", { name: "missing" }).structuredContent.error.code, "SCRIPT_NOT_FOUND");
   });
+});
+
+it("a deliberately lost receipt does not leak the accepted prompt through the stream request", () => {
+  const result = {id:"fixture-chat", rows:[{id:"fixture-input",text:"synthetic prompt"}]};
+  const ordinary=conversationRequestBody("fixture-chat",result);
+  assert.deepEqual(ordinary.messages,[{id:"fixture-input",author:{role:"user"},content:{content_type:"text",parts:["synthetic prompt"]}}]);
+  const hidden=conversationRequestBody("fixture-chat",{...result,withholdVisibleReceipt:true});
+  assert.equal(hidden.conversation_id,"fixture-chat");
+  assert.equal(hidden.fixture_chat,"fixture-chat");
+  assert.deepEqual(hidden.messages,[],"the lost-receipt mode must not supply a valid prompt id to the observer");
 });

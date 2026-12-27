@@ -9,7 +9,7 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
-import { buffer as readBytes, json as readJson } from "node:stream/consumers"; import { eventStream } from "./browser_fixture_event_stream.mjs";
+import { buffer as readBytes, json as readJson } from "node:stream/consumers"; import { eventStream, conversationRequestBody } from "./browser_fixture_event_stream.mjs";
 import { build as buildExtension } from "../../integrations/chrome/agent-herder/build.mjs"; import { initialPickerState, modelPickerHtml } from "./fixture_model_picker.mjs"; import { createDots } from "./fixture_dots.mjs";
 
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright-core");
@@ -133,7 +133,7 @@ function zaiMessages(id, rows) {
 
 // Runs in Chrome. Only actual File objects from the picker's change event
 // reach the upload endpoint, and only form submission links them to a message.
-function installPage(harness, initialRows, activeInput, supersede, pageData) {
+function installPage(harness, initialRows, activeInput, supersede, pageData, conversationRequestBody) {
   if (pageData) {
     window.__reactRouterDataRouter={state:{loaderData:{root:{sidebarHistory:pageData.sidebar}}}};
     if (pageData.conversation) {
@@ -236,7 +236,7 @@ function installPage(harness, initialRows, activeInput, supersede, pageData) {
     event.preventDefault();
     if (submit.disabled || activeInput) return;
     const result = await post("/__fixture/send", { id: chatId(), text: composer.value ?? composer.innerText, files: uploaded.slice(), model: document.querySelector("[data-model-slug]")?.dataset.modelSlug ?? null });
-    if (harness === "chatgpt") { await (await fetch("/backend-api/f/conversation", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ action: "next", conversation_id: chatId() || null, fixture_chat: result.id, messages: [{ id: result.rows[0].id, author: { role: "user" }, content: { content_type: "text", parts: [result.rows[0].text] } }] }) })).text(); const data = await fetch("/backend-api/conversation/" + result.id).then(r => r.ok ? r.json() : null, () => null); if (data) document.querySelector("main")["__reactFiber$fixture"] = { return: null, memoizedProps: { client: { getQueryCache: () => ({ getAll: () => [{ queryKey: ["chatgpt-conversation", result.id], isActive: () => true, state: { status: "success", isInvalidated: false, fetchStatus: "idle", data, dataUpdatedAt: Date.now() } }] }) } } }; } // the page then holds the chat it made, as the site does in its query cache
+    if (harness === "chatgpt") { await (await fetch("/backend-api/f/conversation", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(conversationRequestBody(chatId(), result)) })).text(); const data = await fetch("/backend-api/conversation/" + result.id).then(r => r.ok ? r.json() : null, () => null); if (data) document.querySelector("main")["__reactFiber$fixture"] = { return: null, memoizedProps: { client: { getQueryCache: () => ({ getAll: () => [{ queryKey: ["chatgpt-conversation", result.id], isActive: () => true, state: { status: "success", isInvalidated: false, fetchStatus: "idle", data, dataUpdatedAt: Date.now() } }] }) } } }; } // the page then holds the chat it made, as the site does in its query cache
     history.replaceState({}, "", "/c/" + result.id);
     if ("value" in composer) composer.value = ""; else composer.textContent = "";
     uploaded.length = 0;
@@ -281,7 +281,7 @@ function renderPage(id) {
     ${harness === "zai" ? picker : ""}<form>${composer}${harness === "chatgpt" ? picker : ""}
     <div class="attachments${harness === "zai" ? " _upload-files-scope" : ""}"></div>
     <button id="send-message-button" data-testid="send-button" aria-label="Send message" type="submit">Send</button>${stop}</form>
-    <script>(${installPage})(...${state});</script>`;
+    <script>(${installPage})(...${state}, (${conversationRequestBody}));</script>`;
 }
 
 async function serve(request, response) {
