@@ -327,7 +327,9 @@ fn claim(
     if !dir.is_absolute() || guard.metadata()?.mode() & 0o077 != 0 {
         return Err("private absolute launcher directory required".into());
     }
-    guard.try_lock()?;
+    // An inherited descriptor can briefly retain the lock after its owner drops it.
+    // The existing bounded helper still refuses a holder that keeps the lock.
+    crate::application::lock_blip::try_lock(&guard)?;
     let name = ".launcher-owner.json";
     let previous = match fs::read(dir.join(name)) {
         Ok(bytes) => Some(serde_json::from_slice::<Value>(&bytes)?),
