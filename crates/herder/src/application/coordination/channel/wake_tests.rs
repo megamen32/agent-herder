@@ -176,3 +176,13 @@ fn only_reports_and_logs_are_news() {
     assert_eq!(news(&["report", "plan"]), Some(false), "a plan may need an objection");
     assert_eq!(news(&["report", "important"]), None);
 }
+
+#[test]
+fn unconfirmed_reconciliation_requires_proof_before_resend() {
+    use super::super::mailbox_wake::{reconcile_unconfirmed, ReconcileDecision::*, ReconcileLookup::*};
+    assert_eq!(reconcile_unconfirmed(Delivered, 1, 900_000), Confirm);
+    assert_eq!(reconcile_unconfirmed(MissingAfterTurn, 899_999, 900_000), KeepUnknown);
+    assert_eq!(reconcile_unconfirmed(MissingAfterTurn, 900_000, 900_000), Resend);
+    assert_eq!(reconcile_unconfirmed(Running, 900_000, 900_000), KeepUnknown);
+    assert_eq!(reconcile_unconfirmed(ReadFailed, 900_000, 900_000), KeepUnknown);
+}

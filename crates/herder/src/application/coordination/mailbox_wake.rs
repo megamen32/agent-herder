@@ -111,6 +111,21 @@ fn remind_due(
 /// The same letters give the same key, so a repeated delivery is one delivery.
 /// After a refusal nothing was sent and the used key would only repeat that
 /// refusal, so every further attempt has its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReconcileLookup { Delivered, MissingAfterTurn, Running, ReadFailed }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReconcileDecision { Confirm, Resend, KeepUnknown }
+
+/// Never resend while either the transcript or the turn state is uncertain.
+pub fn reconcile_unconfirmed(lookup: ReconcileLookup, age_ms: i64, max_age_ms: i64) -> ReconcileDecision {
+    match lookup {
+        ReconcileLookup::Delivered => ReconcileDecision::Confirm,
+        ReconcileLookup::MissingAfterTurn if age_ms >= max_age_ms => ReconcileDecision::Resend,
+        ReconcileLookup::MissingAfterTurn | ReconcileLookup::Running | ReconcileLookup::ReadFailed => ReconcileDecision::KeepUnknown,
+    }
+}
+
 pub fn request_key(due: &TopicWake, refusals: usize) -> String {
     let hash = key_hash(&format!(
         "{}|{}|{}",
@@ -221,7 +236,7 @@ mod tests {
     fn the_longest_waiting_letter_goes_first_and_busy_sessions_wait() {
         let due = |topic: &str, session: &str, at: &str| {
             let letter = Post { at: Some(at.into()), ..Post::default() };
-            let wake = Wake { member: "m".into(), session: session.into(), up_to: 1, letters: vec![letter], lapsed: vec![], roles: vec![], waits: None, asks: vec![] };
+            let wake = Wake { member: "m".into(), session: session.into(), up_to: 1, given: vec![], unconfirmed_at_ms: None, letters: vec![letter], lapsed: vec![], roles: vec![], waits: None, asks: vec![] };
             TopicWake { topic: topic.into(), wake }
         };
         let all = vec![due("a", "1", "T3"), due("b", "1", "T1"), due("c", "2", "T0"), due("later", "3", "T0")];
@@ -261,7 +276,7 @@ mod tests {
     fn the_key_depends_only_on_the_letters() {
         let due = TopicWake {
             topic: "k3s".into(),
-            wake: Wake { member: "b".into(), session: "s".into(), up_to: 4, letters: vec![], lapsed: vec![], roles: vec![], waits: None, asks: vec![] },
+            wake: Wake { member: "b".into(), session: "s".into(), up_to: 4, given: vec![], unconfirmed_at_ms: None, letters: vec![], lapsed: vec![], roles: vec![], waits: None, asks: vec![] },
         };
         let mut other = due.clone();
         assert_eq!(request_key(&due, 0), request_key(&other, 0));
