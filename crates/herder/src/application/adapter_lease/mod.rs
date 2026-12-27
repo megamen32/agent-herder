@@ -11,6 +11,7 @@ use std::{
 };
 
 pub mod claim;
+mod http;
 #[cfg(test)]
 mod tests;
 
@@ -28,6 +29,8 @@ pub enum Phase {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Journal {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    http_start: Option<(u64, String)>,
     resource: String,
     pub generation: u64,
     revision: u64,
@@ -177,9 +180,11 @@ fn decide(current: &Journal, expected: &Journal, action: Action) -> io::Result<J
     }
     match (current.phase, action) {
         (Phase::Starting, Observe(PanelBound)) if current.owner == Backend::Rust => {
+            next.http_start = None;
             next.phase = Phase::PanelActive;
         }
         (Phase::Starting | Phase::PanelActive, Observe(PanelExited)) if current.owner == Backend::Rust => {
+            next.http_start = None;
             next.phase = Phase::Stopped;
         }
         (Phase::Active, Observe(Delivered { native, message }))
@@ -242,6 +247,7 @@ fn decide(current: &Journal, expected: &Journal, action: Action) -> io::Result<J
             }),
         ) => next.phase = Phase::Stopped,
         (Phase::Stopped, Start(owner)) => {
+            next.http_start = None;
             next.generation = current.generation.checked_add(1).ok_or_else(denied)?;
             next.owner = owner;
             next.phase = Phase::Starting;
@@ -313,6 +319,7 @@ impl Store {
         let journal: Journal = match fs::File::open(path) {
             Ok(file) => serde_json::from_reader(file)?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => Journal {
+                http_start: None,
                 resource: self.resource.clone(),
                 generation: 0,
                 revision: 0,
