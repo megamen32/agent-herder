@@ -542,3 +542,43 @@ async fn exact_session_attachment_metadata_read_does_not_open_a_browser() {
     assert_eq!(serde_json::to_value(typed).unwrap(), metadata);
     assert!(runner.sessions.is_none());
 }
+
+#[tokio::test]
+async fn old_empty_and_missing_chatgpt_draft_history_needs_no_browser() {
+    use crate::application::{browser_chat_parent::BrowserMcp, completion::ParentSinkError};
+    use std::{sync::{Arc, atomic::{AtomicUsize, Ordering}}, time::{Duration, SystemTime}};
+    struct Offline(AtomicUsize);
+    impl BrowserMcp for Offline {
+        fn call(&self, _: &str, _: Value) -> Result<Value, ParentSinkError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(ParentSinkError::unknown("fixture_offline"))
+        }
+    }
+    let home = tempfile::tempdir().unwrap();
+    let browser = Arc::new(Offline(AtomicUsize::new(0)));
+    let mut cfg = config(Provider::ChatGpt);
+    cfg.endpoint = "https://chatgpt.com".into();
+    cfg.home = home.path().into();
+    cfg.browser_id = Some("unknown-drafts".into());
+    cfg.bezbrowser_namespace = Some("unknown-drafts".into());
+    cfg.bezbrowser = Some(browser.clone());
+    let store = Sessions::store(&cfg);
+    let old = store.create("old empty draft").unwrap();
+    let file = store.root.join("chatgpt").join(&cfg.scope)
+        .join(format!("{}.json", old.id.strip_prefix("draft:").unwrap()));
+    std::fs::File::open(file).unwrap().set_times(std::fs::FileTimes::new()
+        .set_modified(SystemTime::now() - Duration::from_secs(25 * 3600))).unwrap();
+    let mut runner = Runner {config:cfg, initialized:true, ready:true, sessions:None, closing:Default::default()};
+    let missing = "draft:00000000-0000-4000-8000-000000000001";
+    let mut answers = Vec::new();
+    for id in [old.id.as_str(), missing] {
+        answers.push(serve::Dispatcher::dispatch(&mut runner, "getSessionMessages",
+            &json!({"id":id,"includeIndexObservation":true})).await);
+    }
+    for answer in answers {
+        let answer = answer.expect("an unconfirmed local draft has an honest empty history");
+        assert_eq!(answer["messages"], json!([]));
+        assert_eq!(answer["draft_history_unknown"], true);
+    }
+    assert_eq!(browser.0.load(Ordering::SeqCst), 0, "no browser read or retry for either local case");
+}
