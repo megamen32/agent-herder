@@ -10,6 +10,9 @@ use super::model::Channel;
 use super::parse::line_id;
 use super::task::{Clock, Task, TaskLine, start_of, task_key};
 
+/// How many of those who wait a letter names.
+const NAMED: usize = 10;
+
 /// Whether the line asks for news without taking the work on.
 fn listens(line: &TaskLine) -> bool {
     let hands_over = line.assignee.as_deref().is_some_and(|who| who.trim() != line.goal.from);
@@ -50,7 +53,7 @@ pub(super) fn as_follower(current: Option<&Task>, line: TaskLine) -> TaskLine {
         Some(task) if task.goal.state.open() || line.goal.state.is_none() => TaskLine {
             id: line.id,
             follow: line.follow,
-            assignee: line.assignee.filter(|_| task.goal.state.open() && task.assignee.is_none()),
+            assignee: line.assignee.filter(|who| !who.trim().is_empty() && task.goal.state.open() && task.assignee.is_none()),
             goal: GoalLine {
                 from: line.goal.from,
                 session: line.goal.session,
@@ -97,8 +100,9 @@ fn happened(before: &Task, after: &Task) -> Option<&'static str> {
         GoalState::Cancelled if was != is => "it was cancelled, so what you wait for may not have happened",
         _ if is.open() && !was.open() => "it is open again, so the last news no longer holds",
         GoalState::Blocked if was != is => "it is stuck",
-        _ if before.goal.note != after.goal.note && after.goal.note.is_some() => "news, it is not over yet",
-        _ => return None,
+        _ if before.goal.note == after.goal.note || after.goal.note.is_none() => return None,
+        _ if is.open() => "news, it is not over yet",
+        _ => "it stays closed, but the result is told anew",
     })
 }
 
@@ -108,10 +112,10 @@ pub(super) fn news(topic: &str, before: &Task, after: &Task, by: &str) -> Option
     let what = happened(before, after).filter(|_| !to.is_empty())?;
     let note = after.goal.note.as_ref().map_or(String::new(), |note| format!("\n{by} says: {}", start_of(note)));
     let check = after.goal.check.as_ref().map_or(String::new(), |check| format!("\nDone when: {}", start_of(check)));
-    let next = if after.goal.state.open() {
-        "The next news comes by itself, do not poll."
-    } else {
-        "Go on with what waited for it. This is a claim: when it does not hold, set state open with the reason in note, and everyone who follows is told."
+    let next = match after.goal.state {
+        GoalState::Done => "This is a claim: check what you build on, then go on with what waited for it. When it does not hold, set state open with the reason in note, and everyone who follows is told.",
+        GoalState::Cancelled => "Do not count on it. Nothing more will come: look for another way, or file it again if it is still needed.",
+        _ => "The next news comes by itself, do not poll.",
     };
     let text = format!(
         "You follow \"{id}\" in the shared list \"{topic}\": {what}.\n{text}{note}{check}\n\n{next} No more news of it: goal_set {{\"topic\":\"{topic}\",\"me\":\"<your id>\",\"id\":\"{id}\",\"follow\":false}}.",
@@ -127,9 +131,12 @@ pub(super) fn how_to_tell(topic: &str, task: &Task, to: &str) -> String {
     if others.is_empty() {
         return String::new();
     }
+    // Any number may follow, but a letter has a limit.
+    let more = others.len().saturating_sub(NAMED);
+    let more = if more > 0 { format!(" and {more} more") } else { String::new() };
     format!(
-        "\n\nWaiting for it: {}. Herder tells them, you need not write to anyone. It is over: goal_set {{\"topic\":\"{topic}\",\"me\":\"{to}\",\"id\":\"{id}\",\"state\":\"done\",\"note\":\"what is true now\"}} wakes them all, once. A part can be used already: the same call with only note, saying who may start what. Progress that changes nothing for them goes into todos and wakes nobody.",
-        others.join(", "),
+        "\n\nWaiting for it: {}{more}. Herder tells them, you need not write to anyone. It is over: goal_set {{\"topic\":\"{topic}\",\"me\":\"{to}\",\"id\":\"{id}\",\"state\":\"done\",\"note\":\"what is true now\"}} wakes them all, once. A part can be used already: the same call with only note, saying who may start what. Progress that changes nothing for them goes into todos and wakes nobody.",
+        others[..others.len().min(NAMED)].join(", "),
         id = task.id,
     )
 }
@@ -146,8 +153,8 @@ pub(super) fn worker_letter(topic: &str, task: &Task, by: &str, to: &str) -> Str
 
 /// To a worker whose item somebody began to follow.
 pub(super) fn first_follower(topic: &str, before: Option<&Task>, after: &Task) -> Option<(String, String)> {
-    let alone = before.is_some_and(|task| task.goal.state.open() && task.followers.is_empty());
-    let to = after.assignee.clone().filter(|_| alone && after.goal.state.open())?;
+    let to = after.assignee.clone().filter(|_| after.goal.state.open())?;
+    before.filter(|task| task.goal.state.open() && task.followers.iter().all(|id| *id == to))?;
     let how = Some(how_to_tell(topic, after, &to)).filter(|how| !how.is_empty())?;
     Some((to, format!("Your item {} in the shared list \"{topic}\" matters to others.{how}", after.id)))
 }

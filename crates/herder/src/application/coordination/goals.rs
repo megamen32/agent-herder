@@ -303,10 +303,6 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
                 let _ = super::newcomers::introduce(store, &path, &named, &ctx.at);
                 let me = args.me.trim().to_owned();
                 let follows = args.follow == Some(true);
-                if follows {
-                    // News is worth nothing to a session that herder cannot find.
-                    let _ = super::mailbox::bind_caller(store, &path, &me, ctx, true);
-                }
                 let line = TaskLine {
                     id: args.id.unwrap_or_default(),
                     area: args.area,
@@ -339,6 +335,12 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
                         }
                     })
                     .map_err(io)??;
+                let unbound = |channel: Channel| channel.members.get(&me).is_none_or(|member| member.session.is_none());
+                if follows && store.read(&path).is_ok_and(unbound) {
+                    // News is worth nothing to a session that herder cannot
+                    // find. An address that is known already stays.
+                    let _ = super::mailbox::bind_caller(store, &path, &me, ctx, true);
+                }
                 let hint = follow_hint(&decided.task).filter(|_| follows);
                 let wake = follows.then(|| store.read(&path).ok()).flatten().map(|channel| wake_json(&channel, &topic, &me));
                 return Ok(json!({

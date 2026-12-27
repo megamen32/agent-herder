@@ -80,3 +80,20 @@ async fn one_close_wakes_everyone_who_follows_the_work() {
     assert_eq!(late["task"]["note"], "all volumes healthy");
     assert!(late["hint"].as_str().unwrap().contains("already over"), "{late}");
 }
+
+/// Whoever follows is bound to the session it calls from, but an address that
+/// is known already does not move, and a refused call binds nobody.
+#[test]
+fn a_follower_that_never_joined_can_be_woken() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ChannelStore::new(dir.path());
+    let from = |session: &str| Context { session: Some(session.into()), ..Context::now("mcp:test".into()).unwrap() };
+    let follow = |session: &str, id: &str, text: Option<&str>| {
+        let call = json!({"topic": "agents", "me": "new", "id": id, "text": text, "follow": true});
+        mailbox::call(&store, "goal_set", call, &from(session))
+    };
+    assert_eq!(follow("session:other", "e", None), Err("task_not_found"));
+    let made = follow("session:new", "e", Some("44 is up")).unwrap();
+    assert_eq!(made["wake"], json!({"on": true, "session": "session:new"}), "{made}");
+    assert_eq!(follow("session:other", "e", None).unwrap()["wake"]["session"], "session:new");
+}

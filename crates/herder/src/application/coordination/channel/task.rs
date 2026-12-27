@@ -401,7 +401,9 @@ pub fn decide_task(
         asked,
         released,
         told: if news.is_some() { told } else { vec![] },
-        line: Some([written].into_iter().chain(post).chain(starts).chain(news).chain(first).collect::<Vec<_>>().join("\n")),
+        // The change comes last: if the write breaks off, the call is repeated
+        // and a letter comes twice, but none is lost.
+        line: Some(post.into_iter().chain(starts).chain(news).chain(first).chain([written]).collect::<Vec<_>>().join("\n")),
     })
 }
 

@@ -54,6 +54,7 @@ fn following_changes_nothing_else_and_does_not_look_like_work() {
     let later = NOW + 1000;
     for call in [
         json!({"from":"b","id":"E","follow":true}),
+        json!({"from":"b","id":"e","follow":true,"assignee":""}),
         json!({"from":"b","id":"e","follow":true,"text":"other words","assignee":"c","state":"active"}),
         json!({"from":"b","id":"e","follow":true,"text":"other words","state":"open"}),
     ] {
@@ -92,6 +93,35 @@ fn the_worker_of_an_ordinary_item_hears_once_that_others_wait() {
 }
 
 #[test]
+fn a_worker_that_follows_its_own_item_still_hears_of_the_first_other() {
+    let own = json!({"from":"w","id":"e","text":"mine","state":"active","follow":true});
+    let file = after(&after("", own, NOW).0, json!({"from":"a","id":"e","follow":true}), NOW).0;
+    assert_eq!(letters(&fold(&file)).pop().unwrap().0, ["w"]);
+    let nobody = after(&made(Value::Null), json!({"from":"b","id":"e","follow":true,"assignee":""}), NOW + 1).1;
+    assert_eq!(nobody.task.goal.at, Some(at(NOW)), "still nobody named, still silent");
+}
+
+#[test]
+fn however_many_wait_the_worker_is_told() {
+    let ids = (0..200).map(|n| format!("{n:0>128}"));
+    let file = ids.fold(made(Value::Null), |file, id| {
+        file + &json!({"type":"task","from":id,"id":"e","follow":true}).to_string() + "\n"
+    });
+    let (file, named) = after(&file, json!({"from":"lead","id":"e","assignee":"fixer"}), NOW);
+    assert_eq!(named.asked.as_deref(), Some("fixer"));
+    assert!(letters(&fold(&file)).pop().unwrap().1.contains("and 191 more"));
+}
+
+#[test]
+fn the_letters_stand_before_the_change_they_tell_of() {
+    // A write that breaks off then repeats a letter and never loses one.
+    let (_, over) = after(&made(json!("fixer")), json!({"from":"fixer","id":"e","state":"done","note":"ok"}), NOW);
+    let line = over.line.unwrap();
+    let kinds: Vec<bool> = line.lines().map(|line| line.contains(r#""type":"task""#)).collect();
+    assert_eq!(kinds, [false, true], "{line}");
+}
+
+#[test]
 fn only_news_is_told() {
     let file = after(&made(json!("fixer")), json!({"from":"b","id":"e","follow":true}), NOW).0;
     let both = || vec!["waits".to_owned(), "b".to_owned()];
@@ -125,6 +155,9 @@ fn false_news_is_taken_back_but_a_new_event_starts_without_the_old_followers() {
     assert_eq!((anew.task.followers, anew.told), (vec!["b".to_owned()], vec![]));
     let (_, late) = after(&closed, json!({"from":"b","id":"e","follow":true}), NOW);
     assert_eq!((late.line, late.task.followers), (None, vec!["waits".to_owned()]));
+    let (file, more) = after(&closed, json!({"from":"fixer","id":"e","note":"and faster"}), NOW);
+    assert_eq!(more.told, ["waits"]);
+    assert!(!letters(&fold(&file)).pop().unwrap().1.contains("not over yet"));
     // Whoever has had enough is not woken when it opens again.
     let (_, gone) = after(&closed, json!({"from":"waits","id":"e","follow":false}), NOW);
     assert!(gone.line.is_some() && gone.task.followers.is_empty() && gone.task.goal.state == GoalState::Done);
