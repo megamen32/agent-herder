@@ -71,6 +71,14 @@ pub fn sha256(path: &Path) -> Res<String> {
     Ok(plan::hex(&at(path, fs::read(path))?))
 }
 
+/// Keeps other rollout commands out until it is dropped: they share the folder of the sources.
+pub fn alone(place: &Place) -> Res<fs::File> {
+    let folder = place.home.join("herder-artifacts/rollouts");
+    private_dir(&folder)?;
+    let lock = at(&folder, fs::File::create(folder.join("lock")))?;
+    lock.try_lock().map(|()| lock).map_err(|_| "another rollout command is at work here".to_owned())
+}
+
 /// A folder for this user only.
 pub fn private_dir(path: &Path) -> Res<()> {
     at(path, fs::create_dir_all(path))?;

@@ -67,7 +67,10 @@ fn owners_move_by_the_bytes_of_their_program() {
     let previous = sums("11  runner\n22 *zcode\n");
     assert_eq!(from_release("/any/where/runner", "11", &previous).as_deref(), Some("runner"));
     assert_eq!(from_release("/r/runner", "99", &previous), None, "a program of its own");
-    assert_eq!(from_release("/usr/bin/node", "11", &previous), None);
+    assert_eq!(from_release("/usr/bin/node", "33", &previous), None);
+    assert_eq!(from_release("/any/renamed", "22", &previous).as_deref(), Some("zcode"), "a copy under another name");
+    let twins = sums("11 a\n11 b\n");
+    assert_eq!(from_release("/r/b", "11", &twins).as_deref(), Some("b"), "its own name comes first");
 }
 
 #[test]
@@ -164,4 +167,7 @@ fn an_absent_adapter_brings_the_old_version_back_and_a_failed_rollout_is_only_re
     assert_eq!(next(&Value::Null, &[]), Next::Report);
     let moves = [("/old/a", "/new/a"), ("/old/b", "/new/b")];
     assert_eq!(expected(moves.into_iter(), &["/old/b".to_owned(), "/other".to_owned()]), ["/new/b"], "what did not run is not missed");
+    let twice = [("/old/a", "/new/a"), ("/old/a", "/new/a")];
+    assert_eq!(expected(twice.into_iter(), &["/old/a".to_owned()]), ["/new/a"], "one of two ran");
+    assert_eq!(expected(twice.into_iter(), &["/old/a".to_owned(), "/old/a".to_owned()]).len(), 2);
 }

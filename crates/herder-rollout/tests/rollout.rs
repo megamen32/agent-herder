@@ -235,6 +235,19 @@ fn back_returns_to_the_version_before() {
 }
 
 #[test]
+fn a_command_that_changes_something_does_not_start_beside_another() {
+    let m = Machine::new();
+    let folder = m.at("herder-artifacts/rollouts");
+    fs::create_dir_all(&folder).unwrap();
+    let lock = fs::File::create(folder.join("lock")).unwrap();
+    lock.lock().unwrap();
+    let (code, said) = m.run(&["plan"]);
+    assert!(code == 2 && said.contains("another rollout command"), "{said}");
+    drop(lock);
+    assert_eq!(m.run(&["plan"]).0, 0);
+}
+
+#[test]
 fn an_adapter_that_ran_before_and_does_not_come_up_brings_the_old_version_back() {
     let m = Machine::new();
     m.children("proc-new", NEW, &["runner"]);

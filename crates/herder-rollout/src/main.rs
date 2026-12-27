@@ -34,6 +34,8 @@ fn run(words: &[&str]) -> Res<bool> {
         [action, sha] if plan::is_sha(sha) => (*action, Some(*sha)),
         _ => return Err(format!("unknown arguments\n{HELP}")),
     };
+    let changes = ["plan", "apply-here", "back-here"].contains(&action);
+    let _alone = changes.then(|| edge::alone(&place)).transpose()?;
     match action {
         "status" => status(&place),
         "plan" => prepared(&place, sha).map(|_| true),

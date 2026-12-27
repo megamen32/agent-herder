@@ -120,10 +120,11 @@ pub fn program(profile: &Value) -> Option<&str> {
 }
 
 /// Does this owner run a program of the previous release? Its bytes decide, not the owner's name,
-/// so a copy that lies elsewhere moves too and an owner with a program of its own stays.
+/// so a copy that lies elsewhere, under any name, moves too and an owner with a program of its own stays.
 pub fn from_release(path: &str, sha256: &str, previous: &BTreeMap<String, String>) -> Option<String> {
-    let name = path.rsplit('/').next()?;
-    (previous.get(name)? == sha256).then(|| name.to_owned())
+    let own = path.rsplit('/').next()?;
+    let same: Vec<&String> = previous.iter().filter(|(_, sum)| *sum == sha256).map(|(name, _)| name).collect();
+    same.iter().find(|name| **name == own).or(same.first()).map(|name| (*name).clone())
 }
 
 /// The same owner with another program: file name (it carries the sha256 of the bytes) and content.
@@ -286,9 +287,12 @@ pub fn next(result: &Value, missing: &[String]) -> Next {
     }
 }
 
-/// The adapters that ran before the restart, by the program each must run after it.
+/// The adapters that ran before the restart, by the program each must run after it. Two owners of one
+/// program of which one ran are one adapter to wait for.
 pub fn expected<'a>(moves: impl Iterator<Item = (&'a str, &'a str)>, ran: &[String]) -> Vec<String> {
-    moves.filter(|(from, _)| ran.iter().any(|r| r == from)).map(|(_, to)| to.to_owned()).collect()
+    let mut left = ran.to_vec();
+    let mut runs = |from: &str| left.iter().position(|r| r == from).map(|at| left.swap_remove(at)).is_some();
+    moves.filter(|(from, _)| runs(from)).map(|(_, to)| to.to_owned()).collect()
 }
 
 /// What a person should look at after the restart; nothing when all is well.
