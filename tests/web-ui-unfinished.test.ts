@@ -42,8 +42,17 @@ describe("unfinished work decisions", () => {
 });
 
 describe("unfinished work screen", () => {
+  it("shows OpenChamber project todos without linking the project to a session", () => {
+    const html = render({ items: [item({
+      harness: "openchamber", id: "git_1", title: "shop: project to-do list", goal: null,
+      state: "open_items", remaining: ["Оплата"], openCount: 1, doneCount: 2,
+    })] });
+    for (const text of ["shop: project to-do list", "Оплата", "Осталось 1, сделано 2"]) expect(html).toContain(text);
+    expect(html).not.toContain('href="/#/session/');
+  });
   it("shows the goal, the harness, the project and what is left", () => {
     const html = render({ items: [item({ remaining: ["Оплата"], openCount: 3, doneCount: 1 })] });
+    expect(html).toContain('href="/#/session/codex%3At1"');
     for (const text of ["Запустить магазин", "Codex", "shop", "Заблокирована", "Осталось 3, сделано 1", "Оплата", "и ещё 2"]) expect(html).toContain(text);
   });
   it("keeps the other harnesses on the screen when one cannot be read", () => {

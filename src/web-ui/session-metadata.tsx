@@ -399,7 +399,7 @@ function Row({ item }: { item: UnfinishedItem }) {
   const hidden = item.openCount - item.remaining.length;
   return <li className="unfinished-row">
     <div className="unfinished-row-head">
-      <a href={sessionHref(item)}>{item.goal ?? item.title}</a>
+      {item.harness === "openchamber" ? <span>{item.title}</span> : <a href={sessionHref(item)}>{item.goal ?? item.title}</a>}
       <time dateTime={moved.toISOString()} title={moved.toLocaleString("ru-RU")}>{relativeTimeRu(moved.toISOString())}</time>
     </div>
     <p className="unfinished-row-meta">
