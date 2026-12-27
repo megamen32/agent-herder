@@ -34,7 +34,7 @@ fn started() -> Instant {
 pub(in crate::adapters::browser) fn touch(browser: &str, tab: u64) {
     // The process-wide clock would make every test that takes a tab protect it for the next ones.
     if cfg!(test) && !browser.starts_with("browser-idle-") { return; }
-    if super::sessions::read_gap::asker() == super::sessions::read_gap::Asker::Background { return; }
+    if !super::sessions::read_gap::asker().uses_the_tab() { return; }
     let _ = started();
     if let Ok(mut map) = used().lock() {
         map.insert((browser.to_owned(), tab), Instant::now());
