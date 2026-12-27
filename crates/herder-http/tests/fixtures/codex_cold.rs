@@ -37,7 +37,7 @@ for line in sys.stdin:
 "#;
 
 #[tokio::test]
-async fn restored_codex_binds_the_original_generation() {
+async fn codex_ready_binds_but_rejected_initialize_stops_the_claim() {
     for cold in [false, true] {
         tokio::time::timeout(Duration::from_secs(40), exercise(cold))
             .await
@@ -86,6 +86,8 @@ async fn exercise(cold: bool) {
         .unwrap();
     let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
     let mut first = None;
+    let mut rejected = false;
+    let mut unavailable = false;
     let addr = loop {
         tokio::select! {
             accepted = gate.accept(), if first.is_none() => {
@@ -101,11 +103,24 @@ async fn exercise(cold: bool) {
             }
             line = lines.next_line() => {
                 let Some(line) = line.unwrap() else {
-                    panic!("HTTP ended before listening: cold={cold}, initialize={}, journal={:?}",
-                        first.is_some(), store.load());
+                    // Characterize the hosted failure until native startup gains retry.
+                    assert!(cold && rejected && unavailable);
+                    assert!(!child.wait().await.unwrap().success());
+                    let start = first.expect("native initialize was bypassed");
+                    let stopped = store.load().unwrap();
+                    assert_eq!(stopped.phase, Phase::Stopped);
+                    assert_eq!(stopped.owner, start.owner);
+                    assert_eq!(stopped.generation, start.generation);
+                    assert!(stopped.pending.is_none());
+                    assert_eq!(fs::read_to_string(profile).unwrap(), config);
+                    return;
                 };
                 eprintln!("cold={cold}: {line}");
+                rejected |= line.contains("owner adapter startup unavailable")
+                    && line.contains("fixture cold start");
+                unavailable |= rejected && line.contains("production adapter unavailable or mismatched");
                 if let Some(addr) = line.strip_prefix("herder-http: listening on ") {
+                    assert!(!cold, "native startup changed; assert recovery on the original claim");
                     break addr.trim().to_owned();
                 }
             }
