@@ -531,4 +531,23 @@ mod tests {
         assert_eq!(pick_topic(None, None), Ok(None));
         assert_eq!(pick_topic(Some("A"), None), Err("invalid_topic"));
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn follow_is_read_as_a_value_or_as_its_word() {
+        for (follow, expected) in [
+            (json!(true), Ok(Some(true))),
+            (json!(false), Ok(Some(false))),
+            (json!("true"), Ok(Some(true))),
+            (json!("false"), Ok(Some(false))),
+            (Value::Null, Ok(None)),
+            (json!("yes"), Err("invalid_arguments")),
+            (json!(""), Err("invalid_arguments")),
+            (json!(1), Err("invalid_arguments")),
+        ] {
+            let read = decode::<SetArgs>(json!({"me": "a", "follow": follow}));
+            assert_eq!(read.map(|args| args.follow), expected, "{follow}");
+        }
+        assert_eq!(decode::<SetArgs>(json!({"me": "a"})).unwrap().follow, None);
+    }
 }
