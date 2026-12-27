@@ -343,6 +343,41 @@ mod tests {
         assert_eq!(config_path("maha", &read()), Ok(PathBuf::from("/launch.json")));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn running_owner_and_autopilot_keep_the_same_browser_binding_until_restart() {
+        use std::{io::Write, os::unix::fs::PermissionsExt, process::{Command, Stdio}};
+        let dir = tempfile::tempdir_in(std::env::var_os("HOME").unwrap()).unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let profile = dir.path().join("owner.json");
+        let write = |config: &str, home: &str| {
+            std::fs::write(&profile, serde_json::json!({"owner": {
+                "instance": "chatgpt-probe-srv", "code_home": home, "ahap_env": {(CONFIG_KEY): config}
+            }}).to_string()).unwrap();
+            std::fs::set_permissions(&profile, std::fs::Permissions::from_mode(0o600)).unwrap();
+        };
+        let args = vec!["herder-http".into(), PROFILE_FLAG.into(), profile.to_str().unwrap().into()];
+        write("/fixture/old.json", "/fixture/old-home");
+        let before = sources_from_args(&args);
+        let startup = &before[0];
+        // A fake seat reports the values it acquired on launch, only after the profile is changed.
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "read signal; printf '%s\n%s\n' \"$AHAP_BEZBROWSER_CONFIG\" \"$HOME\""])
+            .env_clear().envs(&startup.ahap_env).env("HOME", startup.home.as_ref().unwrap())
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        write("/fixture/new.json", "/fixture/new-home");
+        child.stdin.take().unwrap().write_all(b"read\n").unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        let running = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(running, "/fixture/old.json\n/fixture/old-home\n");
+        let current = sources_from_args(&args);
+        let picked = config_path("probe", &current).unwrap();
+        let home = current[0].home.as_ref().unwrap();
+        assert_eq!(format!("{}\n{}\n", picked.display(), home.display()), running,
+            "autopilot must not act with a different browser or home than the running owner");
+    }
+
     #[test]
     fn instance_source_table() {
         let with_env = r#"{"owner":{"kind":"chatgpt","instance":"chatgpt-maha-srv","ahap_env":{"AHAP_BEZBROWSER_CONFIG":"/c/maha.json","N":3}}}"#;
