@@ -147,6 +147,20 @@ fn observe(thread: &Value, receipt: &NativeReceipt) -> Observation {
         return unknown();
     }
     match turn.get("status").and_then(Value::as_str) {
+        Some("inProgress")
+            if turn
+                .get("items")
+                .and_then(Value::as_array)
+                .is_some_and(|items| {
+                    items
+                        .iter()
+                        .any(|item| item.get("type").and_then(Value::as_str) == Some("userMessage"))
+                }) =>
+        {
+            Observation::Confirmed {
+                receipt: receipt.clone(),
+            }
+        }
         Some("inProgress") => Observation::Pending {
             receipt: receipt.clone(),
         },
