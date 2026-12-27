@@ -313,6 +313,16 @@ fn line_event(line: std::io::Result<Option<String>>) -> (Event, Option<String>) 
     }
 }
 #[test]
+fn preview_masks_one_continuation() {
+    let lines = ["credential=", "sample-one", "working"];
+    let previews = lines.map(preview);
+    assert_eq!(
+        previews.each_ref().map(|p| p.as_deref()),
+        [Some("[redacted]"), Some("[redacted]"), Some("working")]
+    );
+}
+
+#[test]
 fn preview_filters_ansi_before_matching_and_truncation() {
     for line in [
         "creden\x1b[31mtial=sentinel",
