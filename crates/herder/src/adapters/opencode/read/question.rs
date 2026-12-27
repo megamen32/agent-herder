@@ -43,14 +43,10 @@ impl OpenCodeSessionReader {
         self.validate_address(address).ok()?;
         let path = format!("/api/session/{}/form", address.native_session_id);
         let read = async {
-            let mut response = self.connection.request("herder-workflow-question", Method::GET, &path)
+            let response = self.connection.request("herder-workflow-question", Method::GET, &path)
                 .ok()?.send().await.ok()?;
             if !response.status().is_success() { return None; }
-            let mut bytes = Vec::new();
-            while let Some(chunk) = response.chunk().await.ok()? {
-                if bytes.len() + chunk.len() > 64 * 1024 { return None; }
-                bytes.extend_from_slice(&chunk);
-            }
+            let bytes = response.bounded_bytes(64 * 1024).await?;
             let body: Value = serde_json::from_slice(&bytes).ok()?;
             question(&body, &address.native_session_id, message)
         };
