@@ -576,3 +576,6 @@ impl PageConnection {
         let _ = call_mcp(mcp.clone(), "browser_script_delete", json!({"name": script_name(*tab)})).await;
     }
 }
+
+#[cfg(test)]
+mod ring_tests;
