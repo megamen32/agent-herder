@@ -64,7 +64,7 @@ pub(in crate::adapters::browser) async fn asked_by<T>(asker: Asker, work: impl F
 }
 
 /// The asker of the current call.
-pub(super) fn asker() -> Asker {
+pub(in crate::adapters::browser) fn asker() -> Asker {
     ASKER.try_with(|asker| *asker).unwrap_or(Asker::Requested)
 }
 

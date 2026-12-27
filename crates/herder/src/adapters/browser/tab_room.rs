@@ -35,6 +35,12 @@ async fn snapshot(config: &Config) -> Result<Vec<Slot>, RpcError> {
     classify(config, &tab_open::memory(config)?, &listing).await
 }
 
+/// The page probe of a close. A tab it keeps is not used by that: it may go as soon as what keeps it is over.
+async fn look(config: &Config, memory: &TabMemory, slot: &Slot) -> Result<bool, RpcError> {
+    use super::sessions::read_gap::{Asker, asked_by};
+    asked_by(Asker::Background, super::sessions::completed::evict::one(config, memory, slot)).await
+}
+
 /// What the owner needs to decide when herder cannot free a slot itself.
 pub(in crate::adapters::browser) async fn ask_details(config: &Config) -> Value {
     snapshot(config).await.map(|slots| tab_capacity::ask_details(&slots)).unwrap_or(Value::Null)
@@ -63,7 +69,7 @@ pub(in crate::adapters::browser) async fn make_room(
             Plan::Evict(id) => {
                 let slot = slots.iter().find(|slot| slot.id == id).ok_or(RpcError::Unavailable)?;
                 // A page that cannot be attached or changed since the listing is left alone.
-                match timeout_at(hard, super::sessions::completed::evict::one(config, memory, slot)).await {
+                match timeout_at(hard, look(config, memory, slot)).await {
                     Ok(Ok(true)) => return Ok(()),
                     Ok(Ok(false)) => (),
                     Ok(Err(error)) => return Err(error),
@@ -98,7 +104,7 @@ pub(in crate::adapters::browser) async fn sweep_idle_if_due(config: &Config) {
     let mut closed = 0;
     for id in ids {
         let Some(slot) = slots.iter().find(|slot| slot.id == id) else { continue };
-        if matches!(timeout_at(Instant::now() + Duration::from_secs(8), super::sessions::completed::evict::one(config, &memory, slot)).await, Ok(Ok(true))) { closed += 1; }
+        if matches!(timeout_at(Instant::now() + Duration::from_secs(8), look(config, &memory, slot)).await, Ok(Ok(true))) { closed += 1; }
     }
     if closed > 0 { crate::adapters::chatgpt::diag_emit(&format!("chatgpt idle tabs closed: {closed} (unused for {} min)", super::idle_tabs::IDLE.as_secs() / 60)); }
 }
