@@ -15,6 +15,19 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
+fn callback_refusal(content: Option<&Value>) -> &'static str {
+    let code = content.and_then(|v| v["code"].as_str());
+    match code {
+        Some("delivery_refused") if content.is_some_and(|v| {
+            v["effect"] == "none" && v["reason"] == "mode_requires_idle"
+        }) => "parent_busy",
+        Some("idempotency_conflict") => "idempotency_conflict",
+        Some("delivery_blocked") => "delivery_blocked",
+        Some("legacy_migration_quarantined") => "legacy_migration_quarantined",
+        _ => "delivery_refused",
+    }
+}
+
 impl ScopedTaskServer {
     /// Cheap identity: true when both servers were built from the same owner application.
     pub fn same_as(&self, other: &Self) -> bool {
@@ -171,14 +184,12 @@ impl ScopedTaskServer {
                 .and_then(|v| v.get("code"))
                 .and_then(Value::as_str)
                 .unwrap_or("delivery_refused");
-            // The outbox keeps a short class; the owner's log keeps the exact code.
-            crate::application::log_queue::line(format!("parent callback delivery refused: {code}"));
-            return Err(match code {
-                "idempotency_conflict" => "idempotency_conflict",
-                "delivery_blocked" => "delivery_blocked",
-                "legacy_migration_quarantined" => "legacy_migration_quarantined",
-                _ => "delivery_refused",
-            });
+            let class = callback_refusal(result.structured_content.as_ref());
+            // Occupancy is a definite, retryable pre-send observation, not an error.
+            if class != "parent_busy" {
+                crate::application::log_queue::line(format!("parent callback delivery refused: {code}"));
+            }
+            return Err(class);
         }
         let handle = result
             .structured_content
@@ -395,5 +406,26 @@ impl ScopedTaskServer {
             "durable mutation was admitted but its native receipt is not yet confirmed; inspect the stored task before retrying"
         );
         CallToolResult::structured_error(diagnostic)
+    }
+}
+
+#[cfg(test)]
+mod callback_refusal_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_definite_idle_mode_refusal_is_parent_busy() {
+        for (content, expected) in [
+            (json!({"code":"delivery_refused","effect":"none","reason":"mode_requires_idle"}), "parent_busy"),
+            (json!({"code":"delivery_refused","effect":"unknown","reason":"mode_requires_idle"}), "delivery_refused"),
+            (json!({"code":"delivery_refused","reason":"mode_requires_idle"}), "delivery_refused"),
+            (json!({"code":"delivery_refused","effect":"none","reason":"other"}), "delivery_refused"),
+            (json!({"code":"idempotency_conflict","effect":"none","reason":"mode_requires_idle"}), "idempotency_conflict"),
+            (json!({"code":"delivery_blocked"}), "delivery_blocked"),
+            (json!({"code":"legacy_migration_quarantined"}), "legacy_migration_quarantined"),
+        ] {
+            assert_eq!(callback_refusal(Some(&content)), expected);
+        }
+        assert_eq!(callback_refusal(None), "delivery_refused");
     }
 }

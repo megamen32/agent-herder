@@ -24,6 +24,7 @@ impl<F: Fn() -> u64> CompletionCore<F> {
             }
             record.cloud_dispatch_unsettled = Some(true);
         }
+        record.parent_busy = false;
         record.ready_at = now.saturating_add(ttl_ms);
         record.attempts = record.attempts.saturating_add(1);
         record.attempt_log.push(AttemptRecord {
@@ -100,6 +101,23 @@ impl<F: Fn() -> u64> CompletionCore<F> {
         }
         self.update(&key(event), lease.revision, &record)
     }
+    pub(super) fn defer_busy(
+        &mut self,
+        item: &OutboxItem,
+        observed_at: u64,
+        retry_at: u64,
+    ) -> Result<bool, OutboxError> {
+        let Some((revision, mut record)) = self.load(&item.request_key)? else {
+            return Ok(false);
+        };
+        if !can_defer_busy(&record, &item.parent, observed_at) {
+            return Ok(false);
+        }
+        record.parent_busy = true;
+        record.ready_at = retry_at;
+        self.update(&item.request_key, revision, &record)
+    }
+
     pub fn release(
         &mut self,
         event: &ChildCompletion,
@@ -121,9 +139,10 @@ impl<F: Fn() -> u64> CompletionCore<F> {
                 format!("{}: {}", error.code, error.message)
             });
         }
-        record.ready_at = error
-            .retry_at
-            .unwrap_or_else(|| (self.clock)().saturating_add(delay));
+        record.parent_busy = error.code == PARENT_BUSY;
+        record.ready_at = error.retry_at.unwrap_or_else(|| {
+            (self.clock)().saturating_add(if record.parent_busy { PARENT_BUSY_RETRY_MS } else { delay })
+        });
         self.update(&key(event), lease.revision, &record)
     }
 }

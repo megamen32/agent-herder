@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::HashSet;
 
 /// Errors no retry can cure in this process: there is nothing to send with.
 pub(super) const FINAL_CALLBACK_ERRORS: [&str; 1] = ["callback_parent_unknown"];
@@ -46,16 +47,15 @@ pub fn deliver_due_if<S: OutboxStore>(
         .filter(|value| *value > 0)
         .unwrap_or(5)
         .saturating_mul(60_000);
-    if let Some(line) =
-        overdue_notice_failure(store.read(|writer| enqueue_overdue_notices(writer, &now, timeout)))
-    {
-        note(line);
-    }
     let Ok(Ok(pending)) = store.read(|writer| pending(writer.connection(), now())) else {
         return 0;
     };
     let mut sent = 0;
-    for item in pending {
+    let mut busy_parents = HashSet::new();
+    for item in &pending {
+        if busy_parents.contains(&item.parent) {
+            continue;
+        }
         let lease_ms = if item.parent.0.starts_with("claude-web:") {
             600_000
         } else {
@@ -69,7 +69,7 @@ pub fn deliver_due_if<S: OutboxStore>(
             parent_stopped: false,
         };
         let lease = store.read(|writer| {
-            if !allowed(&item, writer.connection()) {
+            if !allowed(item, writer.connection()) {
                 return None;
             }
             CompletionCore::new(writer, &now)
@@ -79,9 +79,20 @@ pub fn deliver_due_if<S: OutboxStore>(
         let Ok(Some(lease)) = lease else {
             continue;
         };
-        let attempted = send(&lease.item);
+        let mut attempted = send(&lease.item);
+        let busy = match &mut attempted {
+            Err(error) if error.code == PARENT_BUSY => {
+                let observed_at = now();
+                let retry_at = observed_at.saturating_add(PARENT_BUSY_RETRY_MS);
+                error.retry_at = Some(retry_at);
+                busy_parents.insert(item.parent.clone());
+                Some((observed_at, retry_at))
+            }
+            _ => None,
+        };
         match &attempted {
             Ok(_) => {}
+            Err(error) if error.code == PARENT_BUSY => {}
             Err(error) if FINAL_CALLBACK_ERRORS.contains(&error.code) => {
                 note(format!(
                     "parent completion callback unsupported: {}",
@@ -93,9 +104,10 @@ pub fn deliver_due_if<S: OutboxStore>(
                 error.code, error.message
             )),
         }
+        let mut defer_failed = false;
         let settled = store.settle(|writer| {
             let mut core = CompletionCore::new(writer, &now);
-            match &attempted {
+            let result = match &attempted {
                 Ok(receipt) => core.complete(&event, lease, receipt.clone()),
                 Err(error) if FINAL_CALLBACK_ERRORS.contains(&error.code) => core.complete(
                     &event,
@@ -105,13 +117,35 @@ pub fn deliver_due_if<S: OutboxStore>(
                     ),
                 ),
                 Err(error) => core.release(&event, lease, error),
+            };
+            if matches!(&result, Ok(true)) && let Some((observed_at, retry_at)) = busy {
+                for sibling in pending.iter().filter(|sibling| {
+                    sibling.parent == item.parent && sibling.request_key != item.request_key
+                }) {
+                    if allowed(sibling, core.writer.connection())
+                        && core.defer_busy(sibling, observed_at, retry_at).is_err()
+                    {
+                        defer_failed = true;
+                    }
+                }
             }
+            result
         });
+        if defer_failed {
+            note("parent completion callback busy deferral remains unsettled".into());
+        }
         if !matches!(settled, Ok(Ok(true))) {
             note("parent completion callback outcome remains unsettled".into());
         } else if attempted.is_ok() {
             sent += 1;
         }
+    }
+    // A due row may have just learned that its parent is busy. Judge the
+    // stored observation before making a failure notice, not before the probe.
+    if let Some(line) =
+        overdue_notice_failure(store.read(|writer| enqueue_overdue_notices(writer, &now, timeout)))
+    {
+        note(line);
     }
     sent
 }
@@ -151,17 +185,7 @@ pub(super) fn enqueue_overdue_notices<F: Fn() -> u64>(
             // An inconsistent item also cannot authorize an overdue notice
             // to the wrong child or parent.
             let Ok(record)=decode_record(&key,&raw) else { continue; };
-            let failed = record
-                .receipt
-                .as_ref()
-                .is_some_and(|receipt| receipt["outcome"] == "unsupported");
-            let created = record
-                .created_at
-                .or_else(|| record.attempt_log.first().map(|attempt| attempt.started_at));
-            if (!record.finished || failed)
-                && record.item.payload["kind"] != "callback_delivery_failure"
-                && created.is_some_and(|created| now().saturating_sub(created) >= timeout)
-            {
+            if needs_overdue_notice(&record, now(), timeout) {
                 records.push(record.item);
             }
         }

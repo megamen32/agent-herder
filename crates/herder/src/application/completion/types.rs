@@ -47,6 +47,9 @@ pub(super) struct Record {
     pub(super) attempts: u64,
     pub(super) ready_at: u64,
     pub(super) finished: bool,
+    /// Last parent-occupancy observation; not a delivery receipt or attempt.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(super) parent_busy: bool,
     #[serde(default)]
     pub(super) cloud_dispatch_unsettled: Option<bool>,
     pub(super) receipt: Option<Value>,
@@ -55,6 +58,9 @@ pub(super) struct Record {
     /// Attempts dropped from `attempt_log` by a stale close. Absent when zero.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub(super) attempt_log_truncated: u64,
+}
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 fn is_zero(value: &u64) -> bool {
     *value == 0
@@ -84,6 +90,8 @@ pub enum OutboxError {
 }
 
 pub(super) const SCOPE: &str = "completion-outbox-v1";
+pub(super) const PARENT_BUSY: &str = "parent_busy";
+pub(super) const PARENT_BUSY_RETRY_MS: u64 = 30_000;
 pub(super) const LEGACY_CLOUD_LEASE_MS: u64 = 600_000;
 /// The newest attempts kept on a row; older ones are dropped.
 pub(super) const ATTEMPT_LOG_LIMIT: usize = 16;

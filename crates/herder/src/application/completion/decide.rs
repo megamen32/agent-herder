@@ -35,6 +35,9 @@ pub(super) fn callback_state(
 }
 
 pub(super) fn release_decision(cloud: bool, error: &ParentSinkError) -> (bool, &'static str) {
+    if error.code == PARENT_BUSY {
+        return (false, "retrying");
+    }
     (
         cloud && error.retry_at.is_none() && error.code != "cloud_sender_unreachable",
         if error.retry_at.is_some() {
@@ -43,6 +46,28 @@ pub(super) fn release_decision(cloud: bool, error: &ParentSinkError) -> (bool, &
             "failed"
         },
     )
+}
+
+/// A sibling can be deferred only if it is still due and no live or ambiguous
+/// lease must be reconciled. Its recorded attempts remain authoritative.
+pub(super) fn can_defer_busy(record: &Record, parent: &SessionRef, now: u64) -> bool {
+    !record.finished
+        && &record.item.parent == parent
+        && now >= record.ready_at
+        && record.cloud_dispatch_unsettled != Some(true)
+        && !record.attempt_log.last().is_some_and(|attempt| attempt.finished_at.is_none())
+}
+
+pub(super) fn needs_overdue_notice(record: &Record, now: u64, timeout: u64) -> bool {
+    let last = record.attempt_log.last();
+    let only_busy = record.parent_busy
+        && last.is_none_or(|attempt| attempt.error.as_deref() == Some(PARENT_BUSY));
+    let failed = record.receipt.as_ref().is_some_and(|receipt| receipt["outcome"] == "unsupported");
+    let created = record.created_at.or_else(|| record.attempt_log.first().map(|attempt| attempt.started_at));
+    !only_busy
+        && (!record.finished || failed)
+        && record.item.payload["kind"] != "callback_delivery_failure"
+        && created.is_some_and(|created| now.saturating_sub(created) >= timeout)
 }
 
 pub(super) fn key(event: &ChildCompletion) -> String {
