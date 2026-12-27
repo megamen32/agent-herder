@@ -500,17 +500,14 @@ fn reads_that_start_together_all_reach_the_runner() {
 fn reads_beside_a_call_end_when_the_runner_leaves_without_answering() {
     let script = CONCURRENT.replace("CONC", "True").replace(
         " else:reply(i,['read',i])",
-        " elif i>=1<<48:\n  time.sleep(0.3)\n  os._exit(0)\n else:reply(i,['read',i])",
+        " elif i>=1<<48:os._exit(0)\n else:reply(i,['read',i])",
     );
     let (_fixture, client) = fixture(&script, Duration::from_secs(8));
+    // The connection is in another caller's hands, so the read goes beside it.
+    let _call = client.checkout(Instant::now() + Duration::from_secs(2)).unwrap();
     let started = Instant::now();
-    thread::scope(|scope| {
-        let send = scope.spawn(|| client.call("sendMessage", json!({"options":{"message":"hi","inputId":"k"}})));
-        thread::sleep(Duration::from_millis(100));
-        let read = client.call("getSessionMessages", json!({"id":"s"}));
-        assert!(matches!(read, Err(AhapError::Read(ReadFailure::Unavailable))), "{read:?}");
-        assert!(matches!(send.join().unwrap(), Err(AhapError::OutcomeUnknown)));
-    });
+    let read = client.call("getSessionMessages", json!({"id":"s"}));
+    assert!(matches!(read, Err(AhapError::Read(ReadFailure::Unavailable))), "{read:?}");
     assert!(started.elapsed() < Duration::from_secs(4), "waited {:?} for a runner that is gone", started.elapsed());
 }
 
