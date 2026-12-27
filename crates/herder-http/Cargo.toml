@@ -8,6 +8,7 @@ default-run = "herder-http"
 [workspace]
 
 [dependencies]
+rustix = { version = "1", features = ["fs", "net"] }
 regex = "1"
 herder = { path = "../herder" }
 rmcp = { version = "=3.9.0", default-features = false, features = ["server", "transport-streamable-http-server"] }

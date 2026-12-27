@@ -289,6 +289,11 @@ pub struct Store {
 }
 
 impl Store {
+    /// Opaque adapter hash, without the private directory or profile names.
+    pub fn journal_name(&self) -> &str {
+        &self.resource
+    }
+
     /// Use a pre-provisioned, durable lease directory and canonical native account.
     pub fn new(dir: &Path, host: &str, profile: &str) -> io::Result<Self> {
         let dir = dir.canonicalize()?;
