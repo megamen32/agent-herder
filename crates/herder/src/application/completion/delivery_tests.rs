@@ -463,3 +463,140 @@ fn actual_failure_still_queues_an_overdue_notice() {
     assert_eq!(status["state"], "queued");
     assert_eq!(status["attempts"], 0);
 }
+
+fn bundle_event(child: &str) -> ChildCompletion {
+    ChildCompletion {
+        event_id: "turn".into(),
+        child: SessionRef(child.into()),
+        parent: Some(SessionRef("callback-parent:fixture:parent".into())),
+        confirmed: true,
+        parent_stopped: false,
+    }
+}
+
+fn bundle_payload(message: &str) -> Value {
+    json!({
+        "message": message,
+        "parent_peer": {"hostId":"fixture","harness":"fixture","nativeSessionId":"parent"}
+    })
+}
+
+#[test]
+fn ready_native_completions_share_one_message_and_notice_receipt() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let path = temp.path().join("bundle.sqlite");
+    drop(Writer::create_file(&path).unwrap());
+    let now = Cell::new(100);
+    let open = || CompletionCore::new(Writer::open_file(&path).unwrap(), || now.get());
+    let events = [bundle_event("first"), bundle_event("second"), bundle_event("third")];
+    for (index, event) in events.iter().enumerate() {
+        now.set(100 + index as u64);
+        open().accept_payload(event, bundle_payload(&event.child.0)).unwrap();
+    }
+    let notice = ChildCompletion {
+        event_id: format!("delivery-failure:{}", key(&events[0])),
+        ..events[0].clone()
+    };
+    let mut payload = bundle_payload("failure notice for first");
+    payload["kind"] = json!("callback_delivery_failure");
+    now.set(103);
+    open().accept_payload(&notice, payload).unwrap();
+    let store = Store(path.clone());
+    let mut calls = Vec::new();
+    deliver_due(&store, || now.get(), |item| {
+        calls.push((item.request_key.clone(), item.payload["message"].as_str().unwrap().to_owned()));
+        Ok(Some(json!({"outcome":"confirmed","native_receipt_id":"one"})))
+    }, |_| {});
+    assert_eq!(calls.len(), 1, "one wake for three completions and the redundant notice");
+    assert_eq!(calls[0].1, "first\n\nsecond\n\nthird");
+    for event in events.iter().chain(std::iter::once(&notice)) {
+        let status = outbox_status(open().writer.connection(), &key(event)).unwrap();
+        assert_eq!(status["state"], "acked");
+        assert_eq!(status["receipt"]["native_receipt_id"], "one");
+    }
+}
+
+struct LostBundleSettle {
+    store: Store,
+    lose: Cell<bool>,
+}
+
+impl OutboxStore for LostBundleSettle {
+    fn read<T>(&self, f: impl FnOnce(Writer) -> T) -> Result<T, &'static str> {
+        self.store.read(f)
+    }
+    fn settle<T>(&self, f: impl FnOnce(Writer) -> T) -> Result<T, &'static str> {
+        if self.lose.get() {
+            Err("fixture lost settle")
+        } else {
+            self.store.settle(f)
+        }
+    }
+}
+
+fn crash_bundle_fixture(close_member: bool) {
+    let temp = tempfile::TempDir::new().unwrap();
+    let path = temp.path().join("bundle-crash.sqlite");
+    drop(Writer::create_file(&path).unwrap());
+    let now = Cell::new(100);
+    let open = || CompletionCore::new(Writer::open_file(&path).unwrap(), || now.get());
+    let events = [bundle_event("first"), bundle_event("second"), bundle_event("third")];
+    for (index, event) in events.iter().enumerate() {
+        now.set(100 + index as u64);
+        open().accept_payload(event, bundle_payload(&event.child.0)).unwrap();
+    }
+    now.set(200);
+    let store = LostBundleSettle { store: Store(path.clone()), lose: Cell::new(true) };
+    let calls = std::cell::RefCell::new(Vec::new());
+    let accepted = std::cell::RefCell::new(std::collections::BTreeSet::new());
+    let mut send = |item: &OutboxItem| {
+        calls.borrow_mut().push((item.request_key.clone(), item.payload["message"].as_str().unwrap().to_owned()));
+        // Native idempotency: a repeated request key returns its original receipt.
+        accepted.borrow_mut().insert(item.request_key.clone());
+        Ok(Some(json!({"outcome":"confirmed","native_receipt_id":item.request_key})))
+    };
+    assert_eq!(deliver_due(&store, || now.get(), &mut send, |_| {}), 0);
+    assert_eq!(calls.borrow().len(), 1, "one initial bundle before the lost settlement");
+    let original = calls.borrow()[0].clone();
+    assert_eq!(original.1, "first\n\nsecond\n\nthird");
+    if close_member {
+        // Simulate an independently closed member while the original receipt is unknown.
+        let mut core = open();
+        let k = key(&events[0]);
+        let (revision, mut record) = core.load(&k).unwrap().unwrap();
+        record.finished = true;
+        record.receipt = Some(json!({"outcome":"closed"}));
+        assert!(core.update(&k, revision, &record).unwrap());
+    }
+    now.set(300);
+    let late = bundle_event("fourth");
+    open().accept_payload(&late, bundle_payload("fourth")).unwrap();
+    store.lose.set(false);
+    now.set(200_000);
+    deliver_due(&store, || now.get(), &mut send, |_| {});
+    let calls = calls.borrow();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[1], original, "replay the exact old key and bytes");
+    assert_eq!(calls[2], (key(&late), "fourth".into()), "late child stays a separate send");
+    assert_eq!(accepted.borrow().len(), 2, "two distinct accepted native delivery keys");
+    for (i, event) in events.iter().enumerate() {
+        let status = outbox_status(open().writer.connection(), &key(event)).unwrap();
+        if close_member && i == 0 {
+            assert_eq!(status["receipt"]["outcome"], "closed");
+        } else {
+            assert_eq!(status["state"], "acked");
+            assert_eq!(status["receipt"]["native_receipt_id"], original.0);
+        }
+    }
+    assert_eq!(outbox_status(open().writer.connection(), &key(&late)).unwrap()["state"], "acked");
+}
+
+#[test]
+fn lost_bundle_settlement_reuses_original_key_despite_new_ready_child() {
+    crash_bundle_fixture(false);
+}
+
+#[test]
+fn closed_member_does_not_change_the_replayed_bundle() {
+    crash_bundle_fixture(true);
+}
