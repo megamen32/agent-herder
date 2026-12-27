@@ -200,7 +200,7 @@ pub fn apply(place: &Place, ready: &Ready) -> Res<bool> {
     plan::last_words(&log).iter().for_each(|l| say(&format!("the old version: {l}")));
     let mut notes = plan::attention(&result, &missing, log.matches("panicked at").count());
     notes.extend(plan::harmed(&before, &jobs(&ready.jobs)));
-    let next = plan::next(&result, &missing);
+    let next = plan::next(&result, &missing, running(place)? == ready.sha);
     if next == plan::Next::Finish {
         notes.extend(web_ui(place, &ready.sha));
         own_copy(place, &ready.sha);

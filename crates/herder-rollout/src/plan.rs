@@ -278,9 +278,10 @@ pub enum Next {
     Report,
 }
 
-/// What to do after the restart.
-pub fn next(result: &Value, missing: &[String]) -> Next {
-    match (result["state"] == "completed", missing.is_empty()) {
+/// What to do after the restart. `ours`: the version of this rollout still runs; one that somebody installed
+/// by hand meanwhile is never taken back.
+pub fn next(result: &Value, missing: &[String], ours: bool) -> Next {
+    match (result["state"] == "completed" && ours, missing.is_empty()) {
         (true, true) => Next::Finish,
         (true, false) => Next::Return,
         (false, _) => Next::Report,

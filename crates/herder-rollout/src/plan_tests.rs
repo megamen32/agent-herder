@@ -161,10 +161,11 @@ fn the_old_version_tells_how_it_stopped() {
 fn an_absent_adapter_brings_the_old_version_back_and_a_failed_rollout_is_only_reported() {
     let (done, failed) = (json!({"state": "completed"}), json!({"state": "failed"}));
     let absent = ["/r".to_owned()];
-    assert_eq!(next(&done, &[]), Next::Finish);
-    assert_eq!(next(&done, &absent), Next::Return);
-    assert_eq!(next(&failed, &absent), Next::Report);
-    assert_eq!(next(&Value::Null, &[]), Next::Report);
+    assert_eq!(next(&done, &[], true), Next::Finish);
+    assert_eq!(next(&done, &absent, true), Next::Return);
+    assert_eq!(next(&done, &absent, false), Next::Report, "another version was installed meanwhile");
+    assert_eq!(next(&failed, &absent, true), Next::Report);
+    assert_eq!(next(&Value::Null, &[], true), Next::Report);
     let moves = [("/old/a", "/new/a"), ("/old/b", "/new/b")];
     assert_eq!(expected(moves.into_iter(), &["/old/b".to_owned(), "/other".to_owned()]), ["/new/b"], "what did not run is not missed");
     let twice = [("/old/a", "/new/a"), ("/old/a", "/new/a")];
