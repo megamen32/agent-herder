@@ -5,7 +5,7 @@
 
 use super::channel::{
     Channel, Code, Entry, JoinDecision, Kind, Member, Outcome, Post, PostDecision, PostInput,
-    TAGS, Tag, calls_for, decide_join, decide_post, key_hash, render_entry, unread_for,
+    TAGS, Tag, calls_for, can_wait, decide_join, decide_post, key_hash, render_entry, unread_for,
     validate_member, validate_topic,
 };
 #[cfg(unix)]
@@ -110,8 +110,9 @@ pub fn topic_link(base: &str, topic: &str, key: &str) -> String {
     format!("{}/mailbox/t/{topic}~{key}", base.trim_end_matches('/'))
 }
 
-/// Told to the writer of a letter that does not wake a chat gone cold.
-const MAY_WAIT: &str = "a chat quiet for long gets this with its next letter, or in a few hours; if you need an answer now, tag it question";
+/// Told to the writer of a letter that may not wake its reader.
+const MAY_WAIT: &str = "a plan does not wake a chat quiet for long, a report or log wakes none: they come with its next letter, or in a few hours. \
+If you need an answer, tag it question; if somebody waits for this, answer their letter with replyTo or tag it important";
 
 /// How to use the mailbox, for tool results and link pages alike.
 pub fn guide(topic: &str, link: Option<&str>, file: &str) -> String {
@@ -131,7 +132,7 @@ pub fn guide(topic: &str, link: Option<&str>, file: &str) -> String {
         ));
     }
     text.push_str(&format!(
-        ".\n- Tag every letter: {TAGS}. Reports and logs are folded into one line for readers they do not name. Plans, reports and logs do not wake a chat that has been quiet for long: they come with its next letter, or in a few hours"
+        ".\n- Tag every letter: {TAGS}. Reports and logs are folded into one line for readers they do not name. Reports and logs wake nobody, a plan does not wake a chat that has been quiet for long: they come with its next letter, or in a few hours. A report that answers your question, plan or important letter by replyTo wakes you"
     ));
     text.push_str(
         ".\n- Short reading: `mine:true` shows only important letters and those for you, and counts the rest",
@@ -250,8 +251,10 @@ pub fn post_outcome(
             result: Ok(json!({"post": post_json(&post), "duplicate": true})),
         },
         Ok(PostDecision::Append { post, line }) => {
+            let wakes = woken_by(channel, &post);
+            let may_wait = wakes.iter().any(|id| can_wait(channel, id, &post));
             let mut sent = json!({
-                "wakes": woken_by(channel, &post),
+                "wakes": wakes,
                 "post": post_json(&post),
                 "duplicate": false,
             });
@@ -259,7 +262,7 @@ pub fn post_outcome(
             if !sleepers.is_empty() {
                 sent["asleep"] = json!(sleepers);
             }
-            if post.tag.is_some_and(Tag::can_wait) && sent["wakes"].as_array().is_some_and(|ids| !ids.is_empty()) {
+            if may_wait {
                 sent["mayWait"] = json!(MAY_WAIT);
             }
             Outcome {

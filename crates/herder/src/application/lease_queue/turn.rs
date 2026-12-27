@@ -60,7 +60,8 @@ pub fn turn_letter(resource: &str, holder: &Value) -> Option<Value> {
     Some(json!({
         "topic": TURNS,
         "me": HERDER,
-        "tag": "log",
+        // It must wake: whoever is in the queue was told not to poll.
+        "tag": "important",
         "to": [member(name)],
         "nonce": key_hash(&format!("turn|{resource}|{queue_id}")),
         "text": format!(
