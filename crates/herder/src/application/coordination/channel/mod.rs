@@ -13,6 +13,7 @@
 pub mod address;
 mod decide;
 mod deferred;
+mod follow;
 mod goal;
 mod memory;
 mod model;
@@ -29,6 +30,7 @@ pub use decide::{
     key_matches, topic_for_workspace, unread_for, validate_member, validate_topic, visible,
 };
 pub use deferred::{Standing, busy, due_lines, offers, standing};
+pub use follow::follow_hint;
 pub use goal::{Goal, GoalLine, GoalState, Todo, TodoState, decide_goal};
 pub use memory::{Anchor, Bound, Memory, MemoryKind, MemoryLine, decide_memory};
 pub use model::{
