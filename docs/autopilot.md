@@ -163,27 +163,26 @@ choice consumer; the hook does not hold the native turn open.
 
 ## Browser chats (Z.ai and ChatGPT)
 
-Browser harnesses publish no native Stop hook and no turn events, so their
-sessions reach Autopilot through the herder's own browser turn bridge instead
-(`src/autopilot/browser-turn-observer.ts`). The bridge watches the adapters'
-inventory: a session observed running and then idle has finished exactly one
-remote turn, and the fingerprint of its newest messages becomes the immutable
-turn identity of the durable Stop submission. The consumer then re-verifies
-status, human stops, policy and staleness exactly as for hook-driven
-harnesses, and a selected continuation is delivered through the same
-supervisor send path with a stable idempotency key.
+**Account tick.** When enabled, `autopilot.tick` processes configured accounts.
+An account with `instance` reads Herder sessions through `session_tick::run_account`.
+An account without `instance` uses its bezbrowser binding to sweep ChatGPT tabs
+through `browser_tick::run_account`. This sweep does not cover Z.ai tabs.
+See `workflows/app_immediate.rs` and `workflows/autopilot/tick_edge.rs::run_native`
+(all paths below `crates/herder/src/`).
 
-The same bridge owns the browser autocontinue watchdog. A running turn whose
-remote update timestamp has not advanced for
-`AGENT_HERDER_BROWSER_AUTOCONTINUE_STALL_MS` (default 20 minutes) counts as
-stalled: one bounded continuation nudge per stalled burst goes through the
-normal automation send path, so human stops and the automation admission
-apply unchanged. Sessions without a real remote update timestamp carry no
-honest stall evidence and are never nudged.
+**Session recovery.** The native owner builds `SessionRecovery` separately when
+`browser_recovery` is configured (`bin/herder_native_stdio/owner_opencode/build.rs`).
+Both providers can read a recovery boundary (`adapters/browser/port.rs::recovery_boundary`).
+Only ChatGPT advertises guarded submission (`adapters/browser/mod.rs::supports_guarded_recovery`).
+The owner rejects a recovery profile if `guarded_recovery_supported` fails
+(`adapters/ahap_opencode/recovery_control.rs`), including for Z.ai.
 
-`AGENT_HERDER_BROWSER_AUTOCONTINUE=0` turns the watchdog off while turn
-judging stays on. The bridged harness list defaults to `zai,chatgpt` and is
-overridden with `AGENT_HERDER_BROWSER_AUTOPILOT_HARNESSES`.
+**Stall watchdog.** `with_owner_watchdog` reads `AGENT_HERDER_STALL_WATCHDOG`
+for targets and checks harness and transport support
+(`application/scoped_stop/wait_automation/watchdog.rs`). The ChatGPT path requires
+browser interrupt support and `watchdogObserve` (`adapters/ahap_opencode/browser_interrupt.rs`).
+The browser adapter exposes that observation only for ChatGPT over bezbrowser
+(`adapters/browser/protocol/methods.rs`), so this watchdog does not monitor Z.ai.
 
 ## Crash recovery (Autocontinue)
 
