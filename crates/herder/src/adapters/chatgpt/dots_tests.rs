@@ -217,6 +217,19 @@ fn a_new_own_row_confirms_a_rendered_uri_autolink_but_not_other_text() {
 }
 
 #[test]
+fn a_new_own_row_confirms_an_autolink_beside_inline_code() {
+    let source = "> Fixture <demo:sample> beside `word`.";
+    let rows = json!([
+        {"id":"old","own":true,"text":"Fixture demo:sample beside word."},
+        {"id":"foreign","own":false,"text":"Fixture demo:sample beside word."},
+        {"id":"different","own":true,"text":"Fixture demo:other beside word."},
+        {"id":"new","own":true,"text":"Fixture demo:sample beside word."},
+    ]);
+    assert_eq!(receipt(&json!(["old"]), &rows, source).as_deref(), Some("new"));
+    assert_eq!(receipt(&json!(["old","new"]), &rows, source), None);
+}
+
+#[test]
 fn the_room_id_comes_from_the_tbo_document_only() {
     assert_eq!(room_id(&json!({"messaging_room_id": TAIL})), Some(TAIL));
     assert_eq!(room_id(&json!({"messaging_room_id": "nope"})), None);
