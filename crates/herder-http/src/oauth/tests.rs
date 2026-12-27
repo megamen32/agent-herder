@@ -128,6 +128,10 @@ async fn pkce_exchange_persists_and_refresh_replay_revokes_grant() {
         .await
         .unwrap();
     assert_ne!(rotated["refresh_token"], refresh);
+    // claude.ai may renew half an hour late: a night must not consist of such gaps.
+    for issued in [&tokens, &rotated] {
+        assert!(issued["expires_in"].as_u64().unwrap() >= 8 * 60 * 60, "{}", issued["expires_in"]);
+    }
     assert!(
         service
             .refresh(TokenForm {
