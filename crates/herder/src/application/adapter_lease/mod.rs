@@ -349,7 +349,7 @@ impl Store {
         self.locked(Ok)
     }
 
-    /// Observe native state inside the fence. Pending sends block lifecycle effects.
+    /// Publish under the journal lock only after saving PanelActive. An error must mean no publication.
     pub fn bind_panel(&self, expected: &Journal, publish: impl FnOnce() -> io::Result<()>) -> io::Result<Journal> {
         self.bind_panel_with(expected, |next| self.save(next), publish)
     }
@@ -362,12 +362,17 @@ impl Store {
     ) -> io::Result<Journal> {
         self.locked(|old| {
             let next = decide(&old, expected, Action::Observe(Step::PanelBound))?;
-            publish()?;
             save(&next)?;
+            // The admission callback returns an error only before publishing any owner.
+            if let Err(error) = publish() {
+                save(&old)?;
+                return Err(error);
+            }
             Ok(next)
         })
     }
 
+    /// Observe native state inside the fence. Pending sends block lifecycle effects.
     pub fn lifecycle(
         &self,
         expected: &Journal,

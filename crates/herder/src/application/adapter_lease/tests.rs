@@ -17,6 +17,8 @@ fn panel_publication_observes_the_saved_claim_and_failed_save_publishes_nothing(
         Ok(())
     });
     assert!(failed.is_err() && !called);
+    assert!(store.bind_panel(&starting, || Err(io::Error::other("driver stopped"))).is_err());
+    assert_eq!(store.load().unwrap(), starting);
     store.bind_panel(&starting, || {
         let saved: Journal = serde_json::from_reader(fs::File::open(&path)?)?;
         assert_eq!(saved.phase, Phase::PanelActive);

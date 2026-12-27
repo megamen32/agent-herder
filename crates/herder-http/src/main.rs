@@ -576,6 +576,7 @@ async fn serve_http<S: ServerHandler + 'static>(
             _ = ownership.refresh(refresh_live, &primary, refresh_readers, report) => shutdown.await,
         }
         let _ = close.send(true);
+        ownership.active_panels()
     };
     #[cfg(unix)]
     if let Some(store) = mailbox {

@@ -291,7 +291,6 @@ impl Ownership {
             b.startup = None;
             adapters.push(b.report());
         }
-        self.drain.track_panels(self.bindings.iter().map(|b| b.store.journal_name()));
         Ok(Some(
             json!({"launcher":"rust","generation":launcher.generation,"adapters":adapters}),
         ))
@@ -330,6 +329,11 @@ impl Ownership {
         Ok(())
     }
 
+    pub fn active_panels(&self) -> Vec<String> {
+        self.bindings.iter().filter(|b| b.journal.phase == Phase::PanelActive)
+            .map(|b| b.store.journal_name().to_owned()).collect()
+    }
+
     pub fn finish(self) -> Result<()> {
         if let Some(path) = self.activation
             && path.try_exists()?
@@ -338,7 +342,9 @@ impl Ownership {
         }
         for b in self.bindings {
             b.store.lifecycle(&b.journal, || Ok(Step::PanelExited))?;
-            self.drain.panel_exited();
+            if b.journal.phase == Phase::PanelActive {
+                self.drain.panel_exited();
+            }
         }
         Ok(())
     }
