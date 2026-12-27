@@ -34,7 +34,9 @@ use uuid::Uuid;
 
 pub const OWNER_SCOPE: &str = "agent-herder:owner";
 pub const OFFLINE_SCOPE: &str = "offline_access";
-const ACCESS_TTL: u64 = 15 * 60;
+// Opaque and checked in the store on every call, so revoking a grant ends its tokens at once whatever
+// their life. Connectors renew late: claude.ai left herder unreachable for 20 to 30 minutes after a token ended.
+const ACCESS_TTL: u64 = 8 * 60 * 60;
 const REFRESH_TTL: u64 = 30 * 24 * 60 * 60;
 const CODE_TTL: u64 = 120;
 const TRANSACTION_TTL: u64 = 600;
