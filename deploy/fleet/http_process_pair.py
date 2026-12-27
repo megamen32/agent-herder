@@ -120,13 +120,14 @@ def profile_binding(binding: dict) -> None:
 
 
 def lasting(binding: dict) -> dict:
-    """What makes a profile the same one: its path, where the links lead, owner, mode and content.
+    """What makes a profile the same one: its path, where the links lead, mode and content.
 
-    Inodes and times change with a chown, a copy or a restored backup that changes nothing, and must not
-    stand between a running release and its next rollout or its way back.
+    Owners, inodes and times change with a chown, a copy or a restored backup that changes nothing else, and must
+    not stand between a running release and its next rollout or its way back. Who may own them now is asked by
+    validate_profile.
     """
-    return {**{key: binding[key] for key in ("path", "resolved_path", "uid", "mode", "size", "sha256")},
-            "links": [{key: link[key] for key in ("path", "target", "uid")} for link in binding["links"]]}
+    return {**{key: binding[key] for key in ("path", "resolved_path", "mode", "size", "sha256")},
+            "links": [{key: link[key] for key in ("path", "target")} for link in binding["links"]]}
 
 
 def same_manifest(left: dict, right: dict) -> bool:

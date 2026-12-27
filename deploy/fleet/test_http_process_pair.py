@@ -66,14 +66,14 @@ class PairRules(unittest.TestCase):
         self.assertEqual(pair.validate_pair(manifest, RELEASE, config, profiles, observed, 1000), config)
         self.assertEqual((manifest, config, profiles, observed), saved)
 
-    def test_a_binding_lasts_through_new_inodes_and_times_only(self):
+    def test_a_binding_lasts_through_new_owners_inodes_and_times_only(self):
         link = {"path": "/a", "target": "/b", "device": 1, "inode": 2, "uid": 1000, "ctime_ns": "3"}
         binding = {**fixture()[2][0]["binding"], "links": [link]}
-        moved = {**binding, "device": 8, "inode": 99, "mtime_ns": "9", "ctime_ns": "9",
-                 "links": [{**link, "device": 8, "inode": 9, "ctime_ns": "9"}]}
+        moved = {**binding, "uid": 0, "device": 8, "inode": 99, "mtime_ns": "9", "ctime_ns": "9",
+                 "links": [{**link, "device": 8, "inode": 9, "uid": 0, "ctime_ns": "9"}]}
         self.assertEqual(pair.lasting(binding), pair.lasting(moved))
-        for change in ({"path": "/x"}, {"resolved_path": "/x"}, {"uid": 0}, {"mode": 0o666}, {"size": 11}, {"sha256": "0" * 64},
-                       {"links": []}, {"links": [{**link, "target": "/x"}]}, {"links": [{**link, "uid": 0}]}):
+        for change in ({"path": "/x"}, {"resolved_path": "/x"}, {"mode": 0o666}, {"size": 11}, {"sha256": "0" * 64},
+                       {"links": []}, {"links": [{**link, "target": "/x"}]}):
             with self.subTest(change=change):
                 self.assertNotEqual(pair.lasting(binding), pair.lasting({**binding, **change}))
         one = {"source_sha": SHA, "process_runtime": {"worker": "/w", "owner_profiles": [binding]}}
