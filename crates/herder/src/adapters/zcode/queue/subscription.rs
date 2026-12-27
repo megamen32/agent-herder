@@ -227,6 +227,30 @@ impl Subscription {
         .await
         .map_err(|_| Error::TimedOut)?
     }
+    /// Unsubscribe an explicitly refused draft without closing its original create connection.
+    /// A failed teardown leaves no reusable connection.
+    pub(super) async fn detach(mut self) -> Result<ZcodeConnection, Error> {
+        let result = async {
+            self.listener_frame(false).await?;
+            let sub = self.sub.take().ok_or(Error::ProtocolError)?;
+            let ack = self
+                .rpc("unsubscribeConversationV4", json!({"subscriptionId":sub}))
+                .await?;
+            if ack != json!({}) {
+                return Err(Error::ProtocolError);
+            }
+            Ok(())
+        }
+        .await;
+        match result {
+            Ok(()) => Ok(self.conn),
+            Err(error) => {
+                let _ = self.conn.close().await;
+                Err(error)
+            }
+        }
+    }
+
     pub(super) async fn close(mut self) {
         let _ = self.listener_frame(false).await;
         if let Some(sub) = self.sub.take() {
