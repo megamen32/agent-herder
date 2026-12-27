@@ -30,9 +30,11 @@ open project goals and unread important mail for the coordinator, when available
 
 `workflow_state_list` shows `handover:<channel>:<reset-ms>`. The revision check
 claims `asking` before dispatch. The writer's `workflow_status` supplies the
-child reference. `answered` holds the report; up to six continuations use that
-same session while more than ten minutes remain. A clear reading hands back
-early. With no answer at reset, the recipe waits fifteen more minutes and then
+child reference. `answered` holds the report. The same deputy continues while
+more than ten minutes remain. A blank or unchanged answer pauses work for five
+minutes and preserves the last report. A final line of `NO_WORK_LEFT` stops
+continuations until handback. A clear reading hands back early. With no answer
+at reset, the recipe waits fifteen more minutes and then
 names the silent session if known.
 
 The recipe asks with `onlyUnsent: true`. A route can advance only when the
@@ -43,7 +45,7 @@ refusal stops the route. An ambiguous outcome keeps `asking` claimed.
 After a proven refusal, `pending` retries the same reset after 1, 2, 5, then
 10 minutes per attempt while at least ten minutes remain. Clearance or expiry
 closes an unstarted handover without a report. A refused continuation restores
-`answered`, its report and round budget, with the same backoff.
+`answered`, its report and round count, with the same backoff.
 
 `returning` claims the channel send. The delivery key is scoped to the owner,
 instance and saved workflow. Only an explicit no-effect refusal enters `retry`;
