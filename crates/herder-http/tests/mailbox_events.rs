@@ -97,3 +97,21 @@ fn a_follower_that_never_joined_can_be_woken() {
     assert_eq!(made["wake"], json!({"on": true, "session": "session:new"}), "{made}");
     assert_eq!(follow("session:other", "e", None).unwrap()["wake"]["session"], "session:new");
 }
+
+/// A chat that was connected before `follow` existed does not know its type and
+/// sends the word; the session it names in the call is the one to wake.
+#[test]
+fn a_first_call_from_a_chat_with_an_old_tool_list_is_enough() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ChannelStore::new(dir.path());
+    let context = Context::now("mcp:test".into()).unwrap();
+    let follow = |session: &str, follow: &str| {
+        let call = json!({"topic": "agents", "me": "new", "id": "e", "text": "44 is up", "session": session, "follow": follow});
+        mailbox::call(&store, "goal_set", call, &context)
+    };
+    let made = follow("session:new", "true").unwrap();
+    assert_eq!(made["wake"], json!({"on": true, "session": "session:new"}), "{made}");
+    assert_eq!(follow("session:other", "true").unwrap()["wake"]["session"], "session:new", "a known address stays");
+    assert_eq!(follow("session:new", "false").unwrap()["task"]["followers"], Value::Null);
+    assert_eq!(follow("session:new", "perhaps"), Err("invalid_arguments"));
+}
