@@ -46,3 +46,14 @@ fn letting_go_also_leaves_the_queue() {
         assert_eq!((&state["holder"]["session_id"], &state["queue"]), (&json!("a"), &json!([])), "exact: {exact}");
     }
 }
+
+#[test]
+fn an_agent_has_one_place_with_or_without_the_code_of_its_mail_id() {
+    let mut q = Queue::default();
+    ask(&mut q, "a", 600, 1);
+    ask(&mut q, "b", 600, 1);
+    assert_eq!(ask(&mut q, "b~18bbb8ba71b2a2ee", 600, 2)["queue_id"], "q-b-1");
+    assert_eq!(ask(&mut q, "b~other", 600, 2)["position"], 2, "not a code, so another id");
+    assert_eq!(q.run(Operation::Release("a~18bbb8ba71b2a2ee".into()), 3)["status"], "released");
+    assert_eq!(q.run(Operation::Status, 4)["holder"]["session_id"], "b");
+}
