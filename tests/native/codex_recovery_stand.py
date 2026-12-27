@@ -30,7 +30,7 @@ import threading
 import time
 import urllib.request
 from http.server import ThreadingHTTPServer
-
+from codex_goal_timing import goal_blocked_by_failed_turn
 
 INSTANCE = "shared-codex-fixture"
 SOURCE_PROVIDER = "opencodex"
@@ -973,8 +973,8 @@ experimental_bearer_token = "{cold_token}"
                 try:
                     require(warm_requested.wait(10), "composer turn did not reach the fake model")
                     for _ in range(2):  # Codex answers before the turn takes the goal; the second set waits for the first.
-                        goal = call("thread/goal/set", {"threadId": thread, "status": "active", "objective": "Finish the existing fixture response."})["goal"]
-                        require(goal["status"] == "active", "the composer turn did not acquire an active goal")
+                        active_goal = call("thread/goal/set", {"threadId": thread, "status": "active", "objective": "Finish the existing fixture response."})["goal"]
+                        require(active_goal["status"] == "active", "the composer turn did not acquire an active goal")
                 finally:
                     warm_may_fail.set()
             failed = wait(thread, turn)
@@ -984,7 +984,7 @@ experimental_bearer_token = "{cold_token}"
                     f"unexpected native failure: {failed['error']}")
             if model == warm:
                 goal = call("thread/goal/get", {"threadId": thread})["goal"]
-                require(goal["status"] == "blocked" and goal["updatedAt"] == failed["completedAt"],
+                require(goal_blocked_by_failed_turn(thread, turn, active_goal, goal, failed),
                         f"the fake 429 did not block the goal during the composer turn: goal={goal!r}, completedAt={failed['completedAt']!r}")
             if model == blocked:
                 goal = call("thread/goal/get", {"threadId": thread})["goal"]
