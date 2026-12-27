@@ -8,7 +8,7 @@ use super::decide::{Code, PostDecision, PostInput, decide_post, validate_member}
 use super::goal::{Goal, GoalLine, GoalState, check_goal_line, next_goal};
 use super::model::{Channel, Entry, Kind};
 use super::parse::{line_id, render_entry};
-use super::plan::{Size, released, results, starter, waited_for};
+use super::plan::{Gain, Size, released, results, starter, waited_for};
 use super::tag::Tag;
 use serde::{Deserialize, Serialize};
 
@@ -41,6 +41,8 @@ pub struct TaskLine {
     pub after: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<Size>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gain: Option<Gain>,
     #[serde(flatten)]
     pub goal: GoalLine,
 }
@@ -62,6 +64,8 @@ pub struct Task {
     pub after: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub size: Option<Size>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gain: Option<Gain>,
     #[serde(flatten)]
     pub goal: Goal,
 }
@@ -156,6 +160,7 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
         due: kept(&line.due, current.and_then(|task| task.due.clone())),
         after: line.after.unwrap_or_else(|| current.map_or(vec![], |task| task.after.clone())),
         size: line.size.or(current.and_then(|task| task.size)),
+        gain: line.gain.or(current.and_then(|task| task.gain)),
         needs_owner: goal.state.open()
             && line
                 .needs_owner

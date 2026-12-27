@@ -20,6 +20,19 @@ pub enum Size {
     L,
 }
 
+/// What it is good for, the best first. An item without it stands in the middle.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Gain {
+    /// The owner notices the result.
+    Owner,
+    /// Herder keeps working: speed, faults nobody has met yet.
+    #[default]
+    Upkeep,
+    /// Only the code looks better: splits, renames, tests and texts about what already works.
+    Tidy,
+}
+
 fn weight(task: &Task) -> u32 {
     match task.size {
         Some(Size::S) => 1,
@@ -116,6 +129,24 @@ pub fn chains(channel: &Channel) -> BTreeMap<String, u32> {
             return chains;
         }
     }
+}
+
+/// The best gain each open item leads to: its own or that of an item waiting for it.
+pub fn gains(channel: &Channel) -> BTreeMap<String, Gain> {
+    let mut gains = BTreeMap::new();
+    // The best first, so every item is settled the first time it is met.
+    for gain in [Gain::Owner, Gain::Upkeep, Gain::Tidy] {
+        let own = channel.tasks.values().filter(|task| task.goal.state.open() && task.gain.unwrap_or_default() == gain);
+        let mut next: Vec<&Task> = own.collect();
+        while let Some(task) = next.pop() {
+            let key = task_key(&task.id);
+            if !gains.contains_key(&key) {
+                gains.insert(key, gain);
+                next.extend(task.after.iter().filter_map(|id| open(channel, id)));
+            }
+        }
+    }
+    gains
 }
 
 /// The items that may start once `closed` is closed.
