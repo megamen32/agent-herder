@@ -57,6 +57,29 @@ async fn warm_readers_see_grants_from_independent_writers() {
 }
 
 #[tokio::test]
+async fn a_revocation_that_was_not_saved_is_not_confirmed() {
+    let root = tempfile::tempdir().unwrap();
+    let blocked = root.path().join("file");
+    std::fs::write(&blocked, "").unwrap();
+    let service = Arc::new(OAuthService::new(
+        blocked.join("oauth.json"),
+        "https://agent.example".into(),
+        "https://agent.example/mcp".into(),
+    ));
+    let base = serve(service.routes()).await;
+    let answer = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .post(format!("{base}/oauth/revoke"))
+        .form(&[("token", "any"), ("client_id", "client")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), 503);
+}
+
+#[tokio::test]
 async fn pkce_exchange_persists_and_refresh_replay_revokes_grant() {
     let root = tempfile::tempdir().unwrap();
     let open = || {

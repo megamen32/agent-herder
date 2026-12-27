@@ -276,7 +276,7 @@ pub(super) async fn revoke(
         }
     };
     let _operation = service.operation.lock().await;
-    let reason = match service.begin_write().await {
+    let outcome = match service.begin_write().await {
         Ok((lock, mut state)) => {
             let digest = hash(&form.token);
             let grant_id = state
@@ -313,20 +313,25 @@ pub(super) async fn revoke(
                     }
                 }
                 match service.save(lock, state).await {
-                    Ok(()) => "token_revoked",
-                    Err(error) => Denied::from(error).reason,
+                    Ok(()) => Ok("token_revoked"),
+                    Err(error) => Err(Denied::from(error).reason),
                 }
             } else {
-                "no_matching_grant"
+                Ok("no_matching_grant")
             }
         }
-        Err(error) => Denied::from(error).reason,
+        Err(error) => Err(Denied::from(error).reason),
+    };
+    // RFC 7009: 503 tells the client that the token still exists and to ask again.
+    let (reason, status) = match outcome {
+        Ok(reason) => (reason, StatusCode::OK),
+        Err(reason) => (reason, StatusCode::SERVICE_UNAVAILABLE),
     };
     request_id.respond(
         "oauth",
         REVOKE,
         reason,
         Some(&form.client_id),
-        StatusCode::OK.into_response(),
+        status.into_response(),
     )
 }
