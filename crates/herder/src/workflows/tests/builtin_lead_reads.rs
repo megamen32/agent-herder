@@ -347,6 +347,10 @@ async fn herder_reads_only_what_the_catalog_marks_as_read() {
     assert!(read(letter.clone()).await.unwrap_err().contains("only reads"));
     letter["args"]["nonce"] = json!("once");
     assert_eq!(read(letter).await.unwrap()["seq"], 1);
+    let mut seat = json!({"tool":"mailbox_join","args":{"topic":"project","me":"limit-deputy","session":"session:deputy","role":"deputy","about":"a"}});
+    read(seat.clone()).await.expect("the deputy of limit-handover takes its place");
+    seat["args"]["ownerSaid"] = json!("take it");
+    assert!(read(seat).await.unwrap_err().contains("only reads"));
     for (args, expected) in [
         (
             json!({"tool": "workflow_run", "args": { "name": "x", "args": {}}}),

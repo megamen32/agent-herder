@@ -1,6 +1,7 @@
 //! A letter to a chat whose usage limit is used up is not answered before the
 //! limit resets, which may take days. The letter still goes there and waits;
-//! beside it whoever holds the topic's role `deputy` gets the letter at once.
+//! beside it whoever holds the topic's role `deputy` gets the letter at once, in
+//! the name of its writer, so that an answer goes there like any other.
 //! Without a deputy its writer hears that, and until when, so that nobody
 //! stands still for an answer that cannot come. Only `send` touches the disk.
 
@@ -58,9 +59,9 @@ fn deputy(channel: &Channel, wake: &Wake, writer: &str) -> Option<String> {
 
 fn for_deputy(wake: &Wake, post: &Post, until: &str) -> String {
     let head = format!(
-        "{} has used up its limit until {until}, so you, the deputy, answer {} in its place: reply to letter #{} with \
-to:[\"{}\"]. Decide what the project's rules allow and what can be undone; leave the rest to {} and say so. The letter:\n",
-        wake.member, post.from, post.seq, post.from, wake.member,
+        "{} has used up its limit until {until}, so you, the deputy, answer in its place. Decide what the project's rules allow \
+and what can be undone; leave the rest to {} and say so. Letter #{}:\n",
+        wake.member, wake.member, post.seq,
     );
     let cut = format!("\n(cut here; mailbox_read shows letter #{} whole)", post.seq);
     if head.len() + post.text.len() <= MAX_TEXT_BYTES {
@@ -88,12 +89,12 @@ pub fn relay_lines(channel: &Channel, wake: &Wake, until_ms: i64, ctx: &Context)
         let text = if deputy.is_some() { for_deputy(wake, post, &until) } else { for_writer(wake, post, &until) };
         let nonce = format!("limit-{}-{}", post.seq, wake.member);
         let input = PostInput {
-            from: HERDER,
+            from: if deputy.is_some() { &post.from } else { HERDER },
             text: &text,
             kind: Kind::Message,
-            tag: deputy.and(post.tag),
+            tag: deputy.as_ref().and(post.tag),
             to: vec![to],
-            reply_to: Some(post.seq),
+            reply_to: deputy.is_none().then_some(post.seq),
             paths: vec![],
             ttl_ms: None,
             nonce: Some(&nonce),
@@ -142,11 +143,18 @@ mod tests {
 
     /// (to, text, tag) of what is written for the letters to `boss`.
     fn relayed(channel: &Channel) -> Vec<(String, String, Option<Tag>)> {
+        written(channel).into_iter().map(|post| (post.to[0].clone(), post.text, post.tag)).collect()
+    }
+
+    fn written(channel: &Channel) -> Vec<Post> {
         let letters = channel.posts.iter().filter(|post| post.to == ["boss"]).cloned().collect();
         let wake = Wake { member: "boss".into(), session: "session:boss".into(), up_to: 9, letters, lapsed: vec![], roles: vec![], waits_since: None, asks: vec![] };
-        let ctx = Context { now_ms: NOW, ..Context::now("t".into()).unwrap() };
+        let ctx = Context {
+            now_ms: NOW, at: "T".into(), new_id: "id".into(), new_key: String::new(), via: "t".into(),
+            session: None, mark: None, public_base: String::new(), harnesses: Default::default,
+        };
         let lines = relay_lines(channel, &wake, NOW + 60_000, &ctx).join("\n");
-        fold(&format!("{lines}\n")).posts.into_iter().map(|post| (post.to[0].clone(), post.text, post.tag)).collect()
+        fold(&format!("{lines}\n")).posts
     }
 
     #[test]
@@ -161,11 +169,12 @@ mod tests {
     }
 
     #[test]
-    fn the_deputy_gets_the_question_whole_and_says_the_answer_to_its_writer() {
+    fn the_deputy_gets_the_question_whole_as_a_letter_of_its_writer() {
         let channel = topic(&[deputy_is("stand-in"), letter("question", "may I restart?")]);
         let [(to, text, tag)] = &relayed(&channel)[..] else { panic!() };
         assert_eq!((to.as_str(), *tag), ("stand-in", Some(Tag::Question)));
-        assert!(text.contains("may I restart?") && text.contains("to:[\"worker\"]"), "{text}");
+        assert!(text.contains("may I restart?") && text.contains("leave the rest to boss"), "{text}");
+        assert_eq!(written(&channel)[0].from, "worker", "so an answer goes there");
         assert!(text.contains(&timestamp(NOW + 60_000)), "{text}");
     }
 

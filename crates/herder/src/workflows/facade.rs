@@ -139,7 +139,7 @@ interface GitBranch {
   /** Directory of the worktree holding the local branch, when there is one. */
   worktree_path: string | null;
 }
-/** Local reads under the caller's rights, plus goal_set and mailbox_post with a nonce. One call is limited to 20 s. */
+/** Local reads under the caller's rights, plus goal_set, mailbox_join and mailbox_post with a nonce. One call is limited to 20 s. */
 declare function herder(tool: string, args: { [key: string]: unknown }): Promise<any>;
 type WorkflowSecretValue = string | { secretRef: string };
 interface WorkflowHttpRequest {

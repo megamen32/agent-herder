@@ -155,9 +155,11 @@ impl WorkflowApplication {
                 };
                 let letter = tool == "mailbox_post" && arguments.get("nonce")
                     .and_then(Value::as_str).is_some_and(|nonce| !nonce.trim().is_empty() && nonce.len() <= 128);
-                if dispatched.access != catalog::Access::Read && tool != "goal_set" && !letter {
+                // Joining twice changes nothing, so a repeated step is safe. The owner's words are not a script's to give.
+                let join = tool == "mailbox_join" && !arguments.contains_key("ownerSaid");
+                if dispatched.access != catalog::Access::Read && tool != "goal_set" && !letter && !join {
                     return Err(format!(
-                        "herder() only reads except goal_set and mailbox_post with a nonce: refused {tool}"
+                        "herder() only reads except goal_set, mailbox_join and mailbox_post with a nonce: refused {tool}"
                     ));
                 }
                 let fleet_limit = matches!(&dispatched.request, catalog::Request::Session(
