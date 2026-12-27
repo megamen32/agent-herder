@@ -57,3 +57,25 @@ impl OpenCodeSessionReader {
         tokio::time::timeout(std::time::Duration::from_secs(2), read).await.ok().flatten()
     }
 }
+
+#[test]
+fn rejects_forms_that_are_not_one_exact_working_question() {
+    let form = serde_json::json!({"id":"form_a","sessionID":"ses_a","metadata":{"kind":"question","tool":{"messageID":"msg_a","id":"tool_a"}},
+        "fields":[{"key":"q0","description":"Choose a color","type":"string","custom":true,"options":[{"label":"blue","value":"blue"}]}]});
+    let parse = |form: Value| question(&serde_json::json!({"data":[form]}), "ses_a", "msg_a");
+    assert_eq!(parse(form.clone()).unwrap().question.options, ["blue"]);
+    for (path, value) in [
+        ("/sessionID", serde_json::json!("ses_b")),
+        ("/metadata/kind", serde_json::json!("permission")),
+        ("/metadata/tool/messageID", serde_json::json!("msg_b")),
+        ("/metadata/tool/id", serde_json::json!("")),
+        ("/fields/0/type", serde_json::json!("multiselect")),
+        ("/fields/0/custom", serde_json::json!(false)),
+        ("/fields", serde_json::json!([{},{}])),
+    ] {
+        let mut other = form.clone();
+        *other.pointer_mut(path).unwrap() = value;
+        assert!(parse(other).is_none(), "{path}");
+    }
+    assert!(question(&serde_json::json!({"data":[form.clone(),form]}), "ses_a", "msg_a").is_none());
+}
