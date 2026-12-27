@@ -1,5 +1,5 @@
 use super::*;
-use herder::application::adapter_lease::{Journal, Step, Store};
+use herder::application::adapter_lease::{Journal, Store};
 use std::{io, sync::RwLock};
 
 #[cfg(test)]
@@ -161,7 +161,7 @@ impl LiveOwners {
             || Arc::ptr_eq(original, &self.roster.owners()[index]),
             || {
                 let mut activation = None;
-                let next = store.lifecycle(journal, || {
+                let next = store.bind_panel(journal, || {
                     if let Some((binding, activate)) = candidate {
                         self.replace(
                             index,
@@ -172,7 +172,7 @@ impl LiveOwners {
                         .map_err(io::Error::other)?;
                         activation = Some(activate);
                     }
-                    Ok(Step::PanelBound)
+                    Ok(())
                 })?;
                 if let Some(activate) = activation {
                     activate();

@@ -350,6 +350,24 @@ impl Store {
     }
 
     /// Observe native state inside the fence. Pending sends block lifecycle effects.
+    pub fn bind_panel(&self, expected: &Journal, publish: impl FnOnce() -> io::Result<()>) -> io::Result<Journal> {
+        self.bind_panel_with(expected, |next| self.save(next), publish)
+    }
+
+    fn bind_panel_with(
+        &self,
+        expected: &Journal,
+        save: impl FnOnce(&Journal) -> io::Result<()>,
+        publish: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<Journal> {
+        self.locked(|old| {
+            let next = decide(&old, expected, Action::Observe(Step::PanelBound))?;
+            publish()?;
+            save(&next)?;
+            Ok(next)
+        })
+    }
+
     pub fn lifecycle(
         &self,
         expected: &Journal,
