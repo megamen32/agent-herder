@@ -417,7 +417,10 @@ impl AhapClient {
         let eof = Arc::new(AtomicBool::new(false));
         let pump_eof = eof.clone();
         farewell::remember(&config.instance_id, &side, &eof);
-        thread::spawn(move || frames(out, tx, pump_side, pump_eof));
+        thread::spawn(move || {
+            frames(out, tx, pump_side.clone(), pump_eof);
+            pump_side.output_ended();
+        });
         thread::spawn(move || writer::writes(input, write_rx));
         let mut state = State {
             #[cfg(unix)]
