@@ -152,10 +152,7 @@ impl ScopedAuthority {
                 "confirmed" => {
                     match load_native_receipt(&tx, &binding).map_err(|_| GateError::Store)? {
                         StoredReceipt::Found(receipt) => {
-                            let mut body = json!({"outcome":"confirmed","native_receipt_id":receipt.native_id});
-                            if let Some(warning) = native_warning(stored.as_deref()) {
-                                body["warning"] = warning;
-                            }
+                            let body = json!({"outcome":"confirmed","native_receipt_id":receipt.native_id});
                             Some(CallToolResult::structured(body))
                         }
                         StoredReceipt::Unknown => Some(CallToolResult::structured_error(
@@ -173,10 +170,12 @@ impl ScopedAuthority {
                     // receipt projection before persisting a transition.
                     return Err(GateError::Busy);
                 }
-                if let (Some(decision), Some(mut body)) =
-                    (&decision, result.structured_content.clone())
+                let warning = native_warning(stored.as_deref());
+                if (decision.is_some() || warning.is_some())
+                    && let Some(mut body) = result.structured_content.clone()
                 {
-                    body["settingsDecision"] = decision.clone();
+                    if let Some(decision) = &decision { body["settingsDecision"] = decision.clone(); }
+                    if let Some(warning) = warning { body["warning"] = warning; }
                     result = if result.is_error == Some(true) {
                         CallToolResult::structured_error(body)
                     } else {

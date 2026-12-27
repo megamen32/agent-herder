@@ -346,7 +346,44 @@ pub enum SubmitError {
     TurnFailed { receipt: Option<NativeReceipt>, reason: String },
     /// A trusted browser runner supplied a reviewed diagnostic, not an admission receipt.
     BrowserOutcomeUnknown(BrowserSendDiagnostic),
+    /// The same submission failure with a correlated ancillary warning.
+    WithWarning { source: Box<SubmitError>, warning: SubmitWarning },
 }
+
+/// Warning contents may include a rescued draft. Never print them in diagnostics.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SubmitWarning(serde_json::Value);
+impl std::fmt::Debug for SubmitWarning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SubmitWarning(..)")
+    }
+}
+impl SubmitError {
+    pub(crate) fn with_warning(self, warning: Option<serde_json::Value>) -> Self {
+        match warning {
+            Some(warning) => Self::WithWarning { source: Box::new(self), warning: SubmitWarning(warning) },
+            None => self,
+        }
+    }
+
+    pub(crate) fn into_warning(self) -> (Self, Option<serde_json::Value>) {
+        match self {
+            Self::WithWarning { source, warning } => (*source, Some(warning.0)),
+            error => (error, None),
+        }
+    }
+}
+
+#[test]
+fn submit_warning_keeps_the_error_and_never_appears_in_debug() {
+    let source = SubmitError::DefinitelyNotSent { reason: "fixture denial".into() };
+    let warning = serde_json::json!({"code":"chatgpt_foreign_draft_restore_failed","text":"synthetic private draft"});
+    let wrapped = source.clone().with_warning(Some(warning.clone()));
+    assert!(!format!("{wrapped:?}").contains("synthetic private draft"));
+    assert_eq!(wrapped.into_warning(), (source.clone(), Some(warning)));
+    assert_eq!(source.clone().with_warning(None).into_warning(), (source, None));
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Observation {
     Confirmed { receipt: NativeReceipt },

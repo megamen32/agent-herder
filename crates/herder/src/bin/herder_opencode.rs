@@ -262,6 +262,7 @@ fn format_submit_error(error: &herder::domain::adapter::SubmitError) -> &'static
         herder::domain::adapter::SubmitError::OutcomeUnknown { .. } => "unknown",
         herder::domain::adapter::SubmitError::BrowserOutcomeUnknown(_) => "unknown",
         herder::domain::adapter::SubmitError::TurnFailed { .. } => "turn_failed",
+        herder::domain::adapter::SubmitError::WithWarning { source, .. } => format_submit_error(source),
     }
 }
 

@@ -291,6 +291,24 @@ impl BoundedNativeHandoff for AhapOpenCode {
         })
     }
 }
+/// A rejected or unknown send cannot claim that its attachments were delivered.
+fn failed_draft_warning(mut warning: Value) -> Option<Value> {
+    let previous = warning.as_object_mut()?.remove("previous_warning").and_then(failed_draft_warning);
+    if warning["code"] == "chatgpt_dot_attachment_count_mismatch" { return previous; }
+    if let Some(previous) = previous { warning["previous_warning"] = previous; }
+    Some(warning)
+}
+
+#[test]
+fn failed_draft_warning_keeps_drafts_without_claiming_attachment_delivery() {
+    let draft = json!({"code":"chatgpt_foreign_draft_restore_failed","text":"synthetic"});
+    let attachment = json!({"code":"chatgpt_dot_attachment_count_mismatch","expected":1,"observed":0});
+    assert_eq!(failed_draft_warning(attachment.clone()), None);
+    let mut mixed = attachment;
+    mixed["previous_warning"] = draft.clone();
+    assert_eq!(failed_draft_warning(mixed), Some(draft));
+}
+
 impl AhapOpenCode {
     pub(super) fn send_message(
         &self,
@@ -307,6 +325,7 @@ impl AhapOpenCode {
             .client
             .call("sendMessage", params)
             .map_err(|error| turn_failure(error, &target, key, &self.policy.harness, recovery))?;
+        let warning = crate::domain::adapter::foreign_draft_warning(self.capabilities()["foreignDraftWarnings"] == true, &self.policy.harness, &key.0, &target.native_session_id, &result);
         let admitted = result.get("admitted").and_then(Value::as_bool) == Some(true)
             || matches!(
                 result.get("admission").and_then(Value::as_str),
@@ -335,7 +354,7 @@ impl AhapOpenCode {
         {
             return Err(SubmitError::DefinitelyNotSent {
                 reason: result["reason"].as_str().and_then(crate::error::safe_refusal_reason).unwrap_or("native_not_submitted").into(),
-            });
+            }.with_warning(warning.and_then(failed_draft_warning)));
         }
         let id = result
             .get("nativeInputMessageId")
@@ -372,9 +391,9 @@ impl AhapOpenCode {
                     native_id,
                 }),
                 reason: "native input receipt unavailable or invalid".into(),
-            });
+            }.with_warning(warning.and_then(failed_draft_warning)));
         }
-        Ok(Admission { warning: crate::domain::adapter::foreign_draft_warning(self.capabilities()["foreignDraftWarnings"] == true, &self.policy.harness, &key.0, &target.native_session_id, &result),
+        Ok(Admission { warning,
             receipt: NativeReceipt {
                 target,
                 native_id: id.unwrap(),
