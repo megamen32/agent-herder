@@ -3,7 +3,7 @@
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::os::unix::fs::{symlink, PermissionsExt};
+use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -23,8 +23,7 @@ case "$name $*" in
   *"artifacts/2/zip"*)
     if [ -e "$M/torn" ]; then rm "$M/torn"; head -c 20 "$M/bin.zip"; exit 1; fi; cat "$M/bin.zip";;
   "git "*"worktree add"*) mkdir -p "$M/agents-projects/agent-herder/.worktrees/rollout";;
-  "sudo -n install "*) shift; exec "$@";;
-  "sudo -n "*ui-switch*) [ "$(readlink "$M/web/current")" = "$6" ] && ln -sfn "$4" "$M/web/current";;
+  "sudo "*) exit 1;;
   "systemctl "*MainPID*) echo 100;;
   "systemd-run "*)
     while [ $# -gt 0 ] && [ "${1#--}" != "$1" ]; do
@@ -99,7 +98,9 @@ impl Machine {
         file(&self.at(".config/systemd/user/agent-herder.service.d/zzzz-rust-runtime.conf"), dropin.as_bytes());
         file(&self.at("agents-projects/.fleet-candidate/node-config.json"), json!({"sourceSha": OLD}).to_string().as_bytes());
         fs::create_dir_all(self.at("agents-projects/agent-herder")).unwrap();
-        self.artifacts();
+        self.artifacts("new-1.js");
+        file(&self.at(&format!("web/{OLD}/index.html")), br#"<script src="/assets/old-1.js">"#);
+        symlink(OLD, self.at("web/current")).unwrap();
         self.children("proc", OLD, &["runner", "elsewhere"]);
         self.children("proc-new", NEW, &["runner", "runner"]);
         for name in ["gh", "git", "nice", "python3", "systemctl", "systemd-run", "journalctl", "sudo"] {
@@ -111,17 +112,16 @@ impl Machine {
         }
     }
 
-    fn artifacts(&self) {
+    /// What CI built; the page loads `script`.
+    fn artifacts(&self, script: &str) {
         let pack = self.at("pack");
         for (name, bytes) in [("herder-http", "http"), ("herder_process_worker", "worker"), ("runner", "new runner"), ("herder-rollout", "me")] {
             file(&pack.join(name), bytes.as_bytes());
         }
         file(&pack.join("SOURCE_SHA"), format!("{NEW}\n").as_bytes());
         real("sh", &["-c", "sha256sum herder* runner > SHA256SUMS && tar --zstd -cf ../release-binaries.tar.zst *"], &pack);
-        file(&self.at("index.html"), br#"<script src="/assets/new-1.js">"#);
+        file(&self.at("index.html"), format!(r#"<script src="/assets/{script}">"#).as_bytes());
         file(&self.at("assets/new-1.js"), b"new page");
-        file(&self.at(&format!("web/{OLD}/index.html")), br#"<script src="/assets/old-1.js">"#);
-        symlink(OLD, self.at("web/current")).unwrap();
         let zip = |to: &str, from: &str| real(&python(), &["-I", "-m", "zipfile", "-c", to, from], self.home.path());
         zip("bin.zip", "release-binaries.tar.zst");
         real(&python(), &["-I", "-m", "zipfile", "-c", "ui.zip", "index.html", "assets"], self.home.path());
@@ -196,6 +196,11 @@ fn one_command_installs_the_newest_green_main_and_moves_the_adapters_that_run_it
     assert_eq!(fs::read(m.at(".local/bin/herder-rollout")).unwrap(), b"me", "the next rollout uses the new command");
 
     assert_eq!(fs::read(m.at("web/current/assets/new-1.js")).unwrap(), b"new page");
+    assert_eq!(fs::read(m.at("web/retained/assets/new-1.js")).unwrap(), b"new page", "an open page finds its files after the next rollout");
+    let mode = |path: &str| fs::metadata(m.at(path)).unwrap().permissions().mode() & 0o777;
+    let modes = ["web/current/", "web/current/assets", "web/current/index.html", "web/current/assets/new-1.js"].map(mode);
+    assert_eq!(modes, [0o755, 0o755, 0o644, 0o644], "nginx runs as another user");
+    assert!(!m.calls().contains("sudo"), "{}", m.calls());
 
     let (code, said) = m.run(&["apply"]);
     assert_eq!((code, said.trim()), (0, format!("already running: {NEW}").as_str()));
@@ -221,6 +226,41 @@ fn a_plan_or_a_red_build_never_restarts_and_a_failed_restart_is_reported() {
     assert_ne!(code, 0);
     assert!(said.contains("post_rollout_check_rolled_back") && said.contains(&format!("now running: {OLD}")), "{said}");
     assert!(!m.at(".local/bin/herder-rollout").exists());
+}
+
+#[test]
+fn a_page_built_without_one_of_its_files_is_never_served() {
+    let m = Machine::new();
+    m.artifacts("lost-1.js");
+    let (code, said) = m.run(&["apply"]);
+    assert!(code == 1 && said.contains("attention: the web UI: the page needs lost-1.js"), "{said}");
+    assert!(said.contains(&format!("now running: {NEW}")), "{said}");
+    assert_eq!(fs::read_link(m.at("web/current")).unwrap(), Path::new(OLD));
+}
+
+#[test]
+fn a_release_that_was_installed_by_half_is_never_served() {
+    let m = Machine::new();
+    file(&m.at(&format!("web/{NEW}/assets/new-1.js")), b"new page");
+    let (code, said) = m.run(&["apply"]);
+    assert!(code == 1 && said.contains("attention: the web UI:"), "{said}");
+    assert_eq!(fs::read_link(m.at("web/current")).unwrap(), Path::new(OLD));
+}
+
+/// The release is bound to the very files it was built with, down to their inode.
+#[test]
+fn a_rollout_after_its_plan_leaves_the_files_of_the_plan_untouched() {
+    let m = Machine::new();
+    assert_eq!(m.run(&["plan"]).0, 0);
+    let runners = format!("herder-artifacts/browser-runners/{NEW}");
+    let mut files = vec![m.at(&runners), m.at(&format!("{runners}/runner")), m.at(&format!("herder-artifacts/rollouts/{NEW}/process-input.json"))];
+    files.extend(fs::read_dir(m.at("authority")).unwrap().map(|f| f.unwrap().path()));
+    assert_eq!(files.len(), 3 + 3 + 2, "two profiles moved: {files:?}");
+    let identity = || -> Vec<_> { files.iter().map(|f| fs::metadata(f).unwrap()).map(|m| (m.ino(), m.ctime(), m.ctime_nsec())).collect() };
+    let planned = identity();
+    let (code, said) = m.run(&["apply"]);
+    assert_eq!(code, 0, "{said}");
+    assert_eq!(identity(), planned);
 }
 
 #[test]

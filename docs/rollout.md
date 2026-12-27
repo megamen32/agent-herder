@@ -33,8 +33,8 @@ What `apply` does, in order:
 herder started, and an agent that asked for the rollout may be one of them. The output is also in
 `~/herder-artifacts/rollouts/<sha>/apply-here.log`. While that unit runs, a second one cannot start.
 
-Administrator rights are used only for the files of the web UI, through `sudo` (`ui.rs`): that folder
-belongs to root and its switch script accepts no other owner.
+No step needs administrator rights. The folder of the web UI, `/var/www/agent-herder-ui`, belongs to the user who
+rolls out (`ui.rs`; on a new machine give it to that user once).
 
 The command renews itself: after a clean rollout `~/.local/bin/herder-rollout` is the one of the version that runs.
 The first time, take it from the `release-binaries` of any green main.
