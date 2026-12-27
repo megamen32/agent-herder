@@ -56,7 +56,7 @@ impl OpenCodeSessionReader {
 
 impl OpenCodeSessionReader {
     /// Puts one answer into an open form. OpenCode takes only the first one, so
-    /// a refusal means that somebody else settled it.
+    /// trying again after an unknown outcome cannot answer twice.
     pub async fn answer_question(&self, address: &SessionAddress, form: &str, field: &str, text: &str) -> FormReply {
         if self.validate_address(address).is_err() { return FormReply::Closed; }
         let path = format!("/api/session/{}/form/{form}/reply", address.native_session_id);
@@ -75,14 +75,16 @@ impl OpenCodeSessionReader {
 fn reply_of(status: u16) -> FormReply {
     match status {
         200..=299 => FormReply::Answered,
-        400..=499 => FormReply::Closed,
+        // Bad answer, no such form, already settled. Any other refusal is about the caller, not the form.
+        400 | 404 | 409 | 422 => FormReply::Closed,
         _ => FormReply::Unknown,
     }
 }
 
 #[test]
 fn a_refused_answer_is_final_and_a_server_error_is_not() {
-    for (status, reply) in [(204, FormReply::Answered), (404, FormReply::Closed), (409, FormReply::Closed), (503, FormReply::Unknown)] {
+    for (status, reply) in [(204, FormReply::Answered), (404, FormReply::Closed), (409, FormReply::Closed), (401, FormReply::Unknown),
+        (429, FormReply::Unknown), (503, FormReply::Unknown)] {
         assert_eq!(reply_of(status), reply, "{status}");
     }
 }
