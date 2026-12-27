@@ -1,10 +1,10 @@
 //! Bezbrowser binding of each autopilot account. The binding is not read from the service
-//! environment: it comes from the `ahap_env` of the account's `chatgpt-<profile>-srv` instance
-//! profile, one of the trusted owner profiles the process was started with. Every decision is
+//! environment: it comes from the admitted `chatgpt-<profile>-srv` seat, or the trusted owner
+//! profile when no seat has started. Every decision is
 //! pure (`config_path`, `plan`, `owner_profile_paths`, `instance_source`); the effects are only
 //! the argv and profile-file reads at the end of the file.
 use super::tick_loop::Account;
-use std::{collections::BTreeMap, path::{Path, PathBuf}};
+use std::{collections::BTreeMap, path::{Path, PathBuf}, sync::{OnceLock, RwLock}};
 
 /// Key of the bezbrowser config path inside an instance profile's `ahap_env`.
 pub const CONFIG_KEY: &str = "AHAP_BEZBROWSER_CONFIG";
@@ -19,6 +19,30 @@ pub struct InstanceSource {
     /// The instance's `code_home` (absolute): the HOME its runner process starts with. None when the
     /// profile has no absolute `code_home`.
     pub home: Option<PathBuf>,
+}
+
+/// The settings of an admitted seat, not a copy of the desired profile file.
+static RUNNING_SOURCES: OnceLock<RwLock<BTreeMap<String, InstanceSource>>> = OnceLock::new();
+
+impl InstanceSource {
+    /// Pure: keep only the paths and scope consumed by the autopilot, never other env values.
+    pub fn launched(instance: &str, env: &BTreeMap<String, String>, home: &Path) -> Self {
+        let keys = [CONFIG_KEY, "AHAP_BROWSER_ACCOUNT_SCOPE", "AGENT_HERDER_BROWSER_DRAFT_ROOT"];
+        Self { instance: instance.to_owned(), ahap_env: keys.into_iter()
+            .filter_map(|key| env.get(key).map(|value| (key.to_owned(), value.clone()))).collect(),
+            home: home.is_absolute().then(|| home.to_path_buf()) }
+    }
+}
+
+/// Edge: publish only after the owner has actually started or been admitted.
+pub fn publish_running_source(source: InstanceSource) {
+    RUNNING_SOURCES.get_or_init(Default::default).write().unwrap_or_else(|e| e.into_inner())
+        .insert(source.instance.clone(), source);
+}
+
+/// Pure: a seat's settings win over its changed file. Do not add a removed desired owner.
+fn running_sources(desired: Vec<InstanceSource>, running: &BTreeMap<String, InstanceSource>) -> Vec<InstanceSource> {
+    desired.into_iter().map(|source| running.get(&source.instance).cloned().unwrap_or(source)).collect()
 }
 
 /// Pure: the instance that serves the ChatGPT account of `profile`.
@@ -108,7 +132,7 @@ fn owner_list_path(args: &[String]) -> Option<PathBuf> {
         .map(|pair| PathBuf::from(&pair[1]))
 }
 
-/// Edge: reread the list and its profiles on each tick, keeping launch sources on failure.
+/// Edge: reread the desired profiles on each tick; use launched settings for their running seats.
 fn sources_from_args(args: &[String]) -> Vec<InstanceSource> {
     let base = read_instance_sources(&owner_profile_paths(args));
     #[cfg(unix)]
@@ -121,8 +145,10 @@ fn sources_from_args(args: &[String]) -> Vec<InstanceSource> {
     let listed = Vec::new();
     let keyed = |sources: Vec<InstanceSource>| sources.into_iter()
         .map(|source| (source.instance.clone(), source)).collect();
-    crate::owner_profile_merge::effective(keyed(base), keyed(listed))
-        .into_iter().map(|(_, source)| source).collect()
+    let desired = crate::owner_profile_merge::effective(keyed(base), keyed(listed))
+        .into_iter().map(|(_, source)| source).collect();
+    let running = RUNNING_SOURCES.get_or_init(Default::default).read().unwrap_or_else(|e| e.into_inner());
+    running_sources(desired, &running)
 }
 
 /// Edge: instance sources of the given owner profile files. A file that is missing, not a
@@ -341,6 +367,62 @@ mod tests {
         assert_eq!(config_path("maha", &read()), Ok(PathBuf::from("/launch.json")));
         std::fs::create_dir(&list).unwrap();
         assert_eq!(config_path("maha", &read()), Ok(PathBuf::from("/launch.json")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn running_owner_and_autopilot_keep_the_same_browser_binding_until_restart() {
+        use std::{io::Write, os::unix::fs::PermissionsExt, process::{Command, Stdio}};
+        let dir = tempfile::tempdir_in(std::env::var_os("HOME").unwrap()).unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let profile = dir.path().join("owner.json");
+        let write = |config: &str, home: &str| {
+            std::fs::write(&profile, serde_json::json!({"owner": {
+                "instance": "chatgpt-probe-srv", "code_home": home, "ahap_env": {(CONFIG_KEY): config}
+            }}).to_string()).unwrap();
+            std::fs::set_permissions(&profile, std::fs::Permissions::from_mode(0o600)).unwrap();
+        };
+        let args = vec!["herder-http".into(), PROFILE_FLAG.into(), profile.to_str().unwrap().into()];
+        write("/fixture/old.json", "/fixture/old-home");
+        let before = sources_from_args(&args);
+        let startup = &before[0];
+        publish_running_source(InstanceSource::launched(&startup.instance, &startup.ahap_env, startup.home.as_ref().unwrap()));
+        // A fake seat reports the values it acquired on launch, only after the profile is changed.
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "read signal; printf '%s\n%s\n' \"$AHAP_BEZBROWSER_CONFIG\" \"$HOME\""])
+            .env_clear().envs(&startup.ahap_env).env("HOME", startup.home.as_ref().unwrap())
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        write("/fixture/new.json", "/fixture/new-home");
+        child.stdin.take().unwrap().write_all(b"read\n").unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        let running = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(running, "/fixture/old.json\n/fixture/old-home\n");
+        let current = sources_from_args(&args);
+        let picked = config_path("probe", &current).unwrap();
+        let home = current[0].home.as_ref().unwrap();
+        assert_eq!(format!("{}\n{}\n", picked.display(), home.display()), running,
+            "autopilot must not act with a different browser or home than the running owner");
+        // Reconnect has now accepted the new profile; publish the settings the new seat uses.
+        let reconnected = read_instance_sources(&[profile]).remove(0);
+        publish_running_source(InstanceSource::launched(&reconnected.instance, &reconnected.ahap_env, reconnected.home.as_ref().unwrap()));
+        let current = sources_from_args(&args);
+        assert_eq!(config_path("probe", &current).unwrap(), PathBuf::from("/fixture/new.json"));
+        assert_eq!(current[0].home, Some(PathBuf::from("/fixture/new-home")));
+    }
+
+    #[test]
+    fn running_source_overlay_keeps_only_configured_instances_and_launched_settings() {
+        let old = source("chatgpt-a-srv", &[(CONFIG_KEY, "/old.json"), ("PRIVATE", "synthetic"), ("AHAP_BROWSER_ACCOUNT_SCOPE", "old-scope"), ("AGENT_HERDER_BROWSER_DRAFT_ROOT", "/old-drafts")]);
+        let running = InstanceSource::launched(&old.instance, &old.ahap_env, Path::new("/old-home"));
+        assert_eq!(running.ahap_env.len(), 3);
+        let desired = source("chatgpt-a-srv", &[(CONFIG_KEY, "/new.json")]);
+        let fallback = source("chatgpt-b-srv", &[(CONFIG_KEY, "/b.json")]);
+        let map = BTreeMap::from([(running.instance.clone(), running.clone())]);
+        for (input, expected) in [(vec![], vec![]), (vec![desired.clone()], vec![running.clone()]),
+            (vec![fallback.clone(), desired], vec![fallback, running])] {
+            assert_eq!(running_sources(input, &map), expected);
+        }
     }
 
     #[test]

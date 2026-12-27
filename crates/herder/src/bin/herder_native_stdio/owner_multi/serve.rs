@@ -8,6 +8,7 @@ use herder::application::scoped_stop::{
 use std::collections::HashMap;
 use crate::local_owner::owner_refresh::{plan::Seat, runner::Launch};
 use herder::adapters::ahap::{ReplaceError, RunnerLaunch};
+use herder::workflows::{InstanceSource, publish_running_source};
 use std::time::Duration;
 
 /// Why a runner swap did not happen.
@@ -143,6 +144,11 @@ fn build_one(
     }
 }
 
+/// Capture the actual launch profile, before it is consumed by the owner builder.
+fn launched_source(profile: &OpenedOwner) -> InstanceSource {
+    InstanceSource::launched(&profile.owner.instance, &profile.owner.ahap_env, &profile.owner.code_home)
+}
+
 /// What a multi-owner start produces before anything serves.
 struct Assembled {
     bindings: Vec<BoundOwner>,
@@ -190,6 +196,7 @@ async fn assemble(
         .iter()
         .find_map(|profile| profile.owner.callback_message_prefix.clone());
     let list_config = list_configs(&profiles);
+    let sources: Vec<_> = profiles.iter().map(launched_source).collect();
     // Independent owner handshakes share wall-clock startup time. Keep the
     // MCP runtime free to drive async native owners while AHAP waits on pipes.
     let runtime = tokio::runtime::Handle::current();
@@ -212,6 +219,9 @@ async fn assemble(
     }
     registry.configure(bindings.iter().map(|b| b.source.clone()).collect())?;
     crate::local_owner::configure_callback_delivery(bindings.iter(), message_prefix);
+    for (binding, source) in bindings.iter().zip(sources) {
+        if binding.adapter_available { publish_running_source(source); }
+    }
     let driver = automation_driver::start_growable(
         bindings.iter().map(BoundOwner::driver_owner).collect(),
     )?;
@@ -306,6 +316,7 @@ impl LiveOwners {
         )
         .map_err(str::to_owned)?;
         let list_config = list_configs(std::slice::from_ref(&profile));
+        let source = launched_source(&profile);
         let registry = self.registry.clone();
         let runtime = self.runtime.clone();
         let built = tokio::task::spawn_blocking(move || build_one(profile, registry, &runtime))
@@ -332,6 +343,7 @@ impl LiveOwners {
         );
         self.waker.admit(&binding);
         self.roster.push(binding);
+        publish_running_source(source);
         super::port::FleetPort::attach(&self.roster);
         Ok(())
     }
@@ -380,6 +392,7 @@ impl LiveOwners {
             .position(|binding| binding.instance.instance_id == instance)
             .ok_or_else(|| "no such owner".to_owned())?;
         let list_config = list_configs(std::slice::from_ref(&profile));
+        let source = launched_source(&profile);
         let registry = self.registry.clone();
         let runtime = self.runtime.clone();
         let built = tokio::task::spawn_blocking(move || build_one(profile, registry, &runtime))
@@ -404,6 +417,7 @@ impl LiveOwners {
         );
         self.waker.admit(&binding);
         self.roster.replace_at(index, binding);
+        publish_running_source(source);
         super::port::FleetPort::attach(&self.roster);
         Ok(())
     }

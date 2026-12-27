@@ -49,6 +49,7 @@ const WRITER_LEASE_DIR: &str = "adapter-lease";
 pub async fn serve(opened: OpenedOwner) -> Result<(), Box<dyn std::error::Error>> {
     let registry = Arc::new(DependencyRegistry::new());
     let fallback = opened.clone();
+    let source = herder::workflows::InstanceSource::launched(&opened.owner.instance, &opened.owner.ahap_env, &opened.owner.code_home);
     let binding = match build_with_registry(opened, registry.clone()) {
         Ok(binding) => binding,
         Err(error) => {
@@ -58,6 +59,7 @@ pub async fn serve(opened: OpenedOwner) -> Result<(), Box<dyn std::error::Error>
         }
     };
     registry.configure(vec![binding.source.clone()])?;
+    if binding.adapter_available { herder::workflows::publish_running_source(source); }
     automation_driver::start(vec![binding.driver_owner()])?;
     super::super::owner_multi::serve_bindings(vec![binding]).await
 }
