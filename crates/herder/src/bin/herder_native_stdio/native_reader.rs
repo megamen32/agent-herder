@@ -275,6 +275,20 @@ mod tests {
         ));
         assert!(matches!(
             observe(
+                &json!({"turns":[{"id":"t","status":"inProgress","items":[{"type":"userMessage"}]}]}),
+                &r
+            ),
+            Observation::Confirmed { .. }
+        ));
+        assert!(matches!(
+            observe(
+                &json!({"turns":[{"id":"t","status":"inProgress","items":[]}]}),
+                &r
+            ),
+            Observation::Pending { .. }
+        ));
+        assert!(matches!(
+            observe(
                 &json!({"turns":[{"id":"other","status":"completed","items":[{"type":"userMessage"}]}]}),
                 &r
             ),
