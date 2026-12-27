@@ -27,7 +27,7 @@ fn draft(id: &str, remote: Option<&str>) -> Draft {
 }
 fn slot(id: u64, route: &str, used: Use, lease: Lease, herder: bool, read_at: u64) -> Slot {
     let lease_id = (lease == Lease::Herder).then(|| format!("lease-{id}"));
-    Slot { id, title: format!("tab {id}"), route: route.into(), used, lease, herder, read_at, lease_id }
+    Slot { id, title: format!("tab {id}"), route: route.into(), used, lease, herder, read_at, lease_id, used_ago: None }
 }
 fn none() -> HashSet<u64> {
     HashSet::new()

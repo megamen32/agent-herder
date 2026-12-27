@@ -7,13 +7,13 @@ use super::{
     valid_route,
 };
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashSet};
+use std::{cmp::Reverse, collections::{BTreeMap, HashSet}, time::Duration};
 
 pub(super) const LIMIT: usize = 12;
 /// How long a full profile is polled for a lease to clear before the owner is asked. With the page probes of
 /// `tab_room` on top it must stay far below the owner's 60 s create deadline, or the answer is lost.
-pub(super) const WAIT: std::time::Duration = std::time::Duration::from_secs(15);
-pub(super) const POLL: std::time::Duration = std::time::Duration::from_millis(500);
+pub(super) const WAIT: Duration = Duration::from_secs(15);
+pub(super) const POLL: Duration = Duration::from_millis(500);
 const HERDER_OWNER: &str = "herder-chatgpt";
 const TITLE_CHARS: usize = 120;
 
@@ -60,6 +60,8 @@ pub(super) struct Slot {
     pub read_at: u64,
     /// The lease herder itself holds on the tab, when `lease` is `Herder`.
     pub lease_id: Option<String>,
+    /// How long ago this process used the tab, when that was a moment ago (see `idle_tabs::mark_recent`).
+    pub used_ago: Option<Duration>,
 }
 
 impl Slot {
@@ -79,6 +81,13 @@ fn rank(used: Use) -> u8 {
         Use::Foreign => 3,
         Use::Anchor | Use::Reserved | Use::Pinned => 4,
     }
+}
+
+/// Tabs used a moment ago come after all others, the longest unused first. They are not banned: herder's own reads look at
+/// every chat of a busy profile within two minutes, and a ban then refused every create (live 27.12, 20 tabs of 20).
+/// A page that is answering or holds typed text is kept by the probe of `evict::one`, not by its age.
+fn order(slot: &Slot) -> (Option<Reverse<Duration>>, u8, u64, u64) {
+    (slot.used_ago.map(Reverse), rank(slot.used), slot.read_at, slot.id)
 }
 
 /// Anchors and reserved drafts never go. A live lease blocks a tab unless it is
@@ -111,7 +120,7 @@ pub(super) fn eviction_plan(
     match slots
         .iter()
         .filter(|slot| free(slot) && evictable(slot))
-        .min_by_key(|slot| (rank(slot.used), slot.read_at, slot.id))
+        .min_by_key(|slot| order(slot))
     {
         Some(slot) => Plan::Evict(slot.id),
         // A leased or answering herder tab frees itself, even when its probe just
@@ -215,6 +224,7 @@ pub(super) fn slots(
                 herder: clean && (marked || tracks(memory, drafts, id)),
                 read_at: 0,
                 lease_id: own_lease,
+                used_ago: None,
             };
             let remote = slot.remote();
             let remote = remote.as_deref();

@@ -114,6 +114,7 @@ pub(in crate::adapters::browser) async fn one(
         return Ok(false);
     }
     let Ok(mut page) = Page::attach(config, &target).await else {
+        note(config, &format!("kept {} (the page could not be attached)", slot.id));
         return Ok(false);
     };
     let remote = slot.remote();

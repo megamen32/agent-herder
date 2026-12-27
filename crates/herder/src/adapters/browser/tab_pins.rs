@@ -90,7 +90,7 @@ mod tests {
     const OLD: &str = "6b2a4716-b778-83ed-88c8-f215ad6af4d0";
 
     fn slot(id: u64, remote: &str, used: Use, read_at: u64) -> Slot {
-        Slot { id, title: String::new(), route: format!("/c/{remote}"), used, lease: Lease::Free, herder: true, read_at, lease_id: None }
+        Slot { id, title: String::new(), route: format!("/c/{remote}"), used, lease: Lease::Free, herder: true, read_at, lease_id: None, used_ago: None }
     }
 
     #[test]

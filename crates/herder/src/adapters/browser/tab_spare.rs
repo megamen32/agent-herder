@@ -30,7 +30,7 @@ mod tests {
     use serde_json::json;
 
     fn slot(id: u64, route: &str, used: Use, lease: Lease, herder: bool) -> Slot {
-        Slot { id, title: String::new(), route: route.into(), used, lease, herder, read_at: 0, lease_id: None }
+        Slot { id, title: String::new(), route: route.into(), used, lease, herder, read_at: 0, lease_id: None, used_ago: None }
     }
 
     #[test]
