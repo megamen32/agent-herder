@@ -3,6 +3,68 @@ use Backend::*;
 use Step::*;
 
 #[test]
+fn only_another_http_launcher_can_replace_an_exact_start() {
+    let old = Journal {
+        resource: "p".into(), generation: 7, revision: 8, owner: Rust,
+        phase: Phase::Starting, cursor: 0, delivered: BTreeMap::new(),
+        aliases: BTreeMap::new(), sessions: BTreeMap::new(), receipts: BTreeMap::new(),
+        pending: None, http_start: Some((7, "previous".into())),
+    };
+    let next = http::replacement(&old, &old, "new").unwrap();
+    assert_eq!(next.generation, 8);
+    assert_eq!(next.http_start, Some((8, "new".into())));
+    assert!(http::replacement(&old, &old, "previous").is_err());
+    assert!(http::replacement(&next, &old, "third").is_err());
+    assert!(matches!(claim::plan(&old, claim::Lock::Acquired), claim::Plan::Refuse(_)));
+    let mut legacy = serde_json::to_value(&old).unwrap();
+    legacy.as_object_mut().unwrap().remove("http_start");
+    let native: Journal = serde_json::from_value(legacy).unwrap();
+    assert!(!native.http_starting());
+    assert!(matches!(claim::plan(&native, claim::Lock::Acquired), claim::Plan::Moves(_)));
+    for invalid in [
+        Journal { http_start: None, ..old.clone() },
+        Journal { generation: 8, ..old.clone() },
+        Journal { owner: Ts, ..old.clone() },
+        Journal { pending: Some("send".into()), ..old.clone() },
+        Journal { phase: Phase::Active, ..old.clone() },
+    ] {
+        assert!(!invalid.http_starting());
+        assert!(http::replacement(&invalid, &invalid, "new").is_err());
+    }
+}
+
+#[test]
+fn http_recovery_requires_the_same_directory_and_free_writer_lock() {
+    use crate::cli::launcher::claim_panel;
+    let private = || {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        fs::set_permissions(d.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(d.path().join("unfinished-sessions.json"), r#"{"version":1,"sessions":[]}"#).unwrap();
+        d
+    };
+    let dir = private();
+    let other = private();
+    let store = Store::new(dir.path(), "host", "panel").unwrap();
+    let stopped = store.lifecycle(&store.load().unwrap(), || Ok(FreshReader)).unwrap();
+    let first = claim_panel(dir.path(), Some("rust")).unwrap();
+    let (start, guard) = store.start_http(&stopped, &first).unwrap();
+    assert!(claim_panel(dir.path(), Some("rust")).is_err());
+    drop(first);
+    let second = claim_panel(dir.path(), Some("rust")).unwrap();
+    assert!(store.start_http(&start, &second).is_err());
+    drop(guard);
+    let wrong = claim_panel(other.path(), Some("rust")).unwrap();
+    assert!(store.start_http(&start, &wrong).is_err());
+    assert_eq!(store.load().unwrap(), start);
+    let mut pending = start.clone();
+    pending.pending = Some("send".into());
+    store.save(&pending).unwrap();
+    assert!(store.start_http(&start, &second).is_err());
+    assert_eq!(store.load().unwrap(), pending);
+}
+
+#[test]
 fn panel_publication_observes_the_saved_claim_and_failed_save_publishes_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::new(dir.path(), "host", "panel").unwrap();
@@ -150,6 +212,7 @@ fn identities_are_unambiguous() {
 fn transition_guards_and_recovery() {
     use Action::*;
     let mut j = Journal {
+        http_start: None,
         resource: "p".into(),
         generation: 7,
         revision: 0,
@@ -398,6 +461,7 @@ fn writer_exit_is_proven_only_for_a_rust_writer_that_is_not_pending() {
 fn an_unknown_create_closes_its_own_key_and_never_a_send() {
     use Action::*;
     let mut j = Journal {
+        http_start: None,
         resource: "p".into(),
         generation: 7,
         revision: 0,

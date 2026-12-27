@@ -278,8 +278,21 @@ fn next_generation(previous: Option<&Value>, owner: &str) -> Result<u64, &'stati
 /// generation, the cross-process lock and the persistent TS exclusion fence.
 pub struct PanelLauncher {
     _guard: File,
+    acquisition: Option<String>,
     pub generation: u64,
     pub registry: std::path::PathBuf,
+}
+
+impl PanelLauncher {
+    pub(crate) fn acquisition_for(&self, dir: &Path) -> std::io::Result<&str> {
+        use std::os::unix::fs::MetadataExt;
+        let held = self._guard.metadata()?;
+        let target = dir.metadata()?;
+        if (held.dev(), held.ino()) != (target.dev(), target.ino()) {
+            return Err(std::io::Error::other("wrong launcher directory"));
+        }
+        self.acquisition.as_deref().ok_or_else(|| std::io::Error::other("panel launcher required"))
+    }
 }
 
 pub fn claim_panel(
@@ -298,7 +311,10 @@ pub fn claim_panel(
     if expected != path || !path.symlink_metadata()?.is_file() {
         return Err("launcher registry does not match configured TS store".into());
     }
-    claim(dir, "run", owner)
+    let acquisition = crate::process::remote::random_id()?;
+    let mut panel = claim(dir, "run", owner)?;
+    panel.acquisition = Some(acquisition);
+    Ok(panel)
 }
 
 fn claim(
@@ -353,6 +369,7 @@ fn claim(
     }
     Ok(PanelLauncher {
         _guard: guard,
+        acquisition: None,
         generation,
         registry: dir.join(registry),
     })

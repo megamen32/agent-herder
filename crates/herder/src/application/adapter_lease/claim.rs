@@ -55,6 +55,9 @@ pub fn plan(journal: &Journal, lock: Lock) -> Plan {
     if lock == Lock::Held {
         return Plan::Refuse(WRITER_HELD);
     }
+    if journal.phase == Phase::Starting && journal.http_start.is_some() {
+        return Plan::Refuse(OWNED_ELSEWHERE);
+    }
     match (&journal.pending, journal.owner) {
         (Some(_), Backend::Rust) => {
             let Some(closed) = abandoned_create(journal, journal.generation) else {
@@ -195,6 +198,7 @@ mod tests {
         pending: Option<&str>,
     ) -> Journal {
         Journal {
+            http_start: None,
             resource: "adapter-table".into(),
             generation,
             revision,
