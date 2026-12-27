@@ -119,6 +119,25 @@ def profile_binding(binding: dict) -> None:
                 "invalid_profile_timestamp")
 
 
+def lasting(binding: dict) -> dict:
+    """What makes a profile the same one: its path, where the links lead, owner, mode and content.
+
+    Inodes and times change with a chown, a copy or a restored backup that changes nothing, and must not
+    stand between a running release and its next rollout or its way back.
+    """
+    return {**{key: binding[key] for key in ("path", "resolved_path", "uid", "mode", "size", "sha256")},
+            "links": [{key: link[key] for key in ("path", "target", "uid")} for link in binding["links"]]}
+
+
+def same_manifest(left: dict, right: dict) -> bool:
+    def comparable(manifest):
+        runtime = manifest.get("process_runtime")
+        if runtime is None:
+            return manifest
+        return {**manifest, "process_runtime": {**runtime, "owner_profiles": [lasting(b) for b in runtime["owner_profiles"]]}}
+    return comparable(left) == comparable(right)
+
+
 def validate_profile(profile: dict, observations: dict, uid: int) -> None:
     binding = profile.get("binding")
     profile_binding(binding)
@@ -275,7 +294,8 @@ def validate_pair(manifest: dict, release: str, config: dict | None, profiles: l
         require(config is None, "undeclared_configuration")
         return None
     require(isinstance(config, dict) and config.get("worker") == runtime["worker"], "config_worker_mismatch")
-    require(runtime["owner_profiles"] == [p["binding"] for p in profiles], "profile_binding_changed")
+    require([lasting(b) for b in runtime["owner_profiles"]] == [lasting(p["binding"]) for p in profiles],
+            "profile_binding_changed")
     pinned_file(runtime["worker"], runtime["worker_sha256"], observations, uid, executable=True)
     pinned_file(runtime["config"], runtime["config_sha256"], observations, uid)
     validate_config(config, profiles, observations, uid, release)

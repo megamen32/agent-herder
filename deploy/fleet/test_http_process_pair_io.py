@@ -365,27 +365,26 @@ class Staging(unittest.TestCase):
         self.assertIn(str(self.profile).encode(), command)
         with self.assertRaises(ValueError): checker.observe_path(str(self.profile), document=True)
 
-    def test_profile_alias_retarget_replacement_and_same_bytes_target_drift(self):
+    def test_a_release_outlives_a_new_link_or_file_that_says_the_same_and_no_other_change(self):
+        # 27.12.2026: a chown touched a link above two profiles, and neither a rollout nor the way back started.
         alias, target = self.profile_alias()
-        self.build(); release = self.catalog / "releases" / self.sha
+        manifest = self.build(); release = self.catalog / "releases" / self.sha
         saved = self.root / "saved-alias"; alias.rename(saved)
         alias.symlink_to(target.parent, target_is_directory=True)
-        with self.assertRaises(ValueError): checker.check_candidate(release)
-        alias.unlink(); saved.rename(alias)
-        self.sha = "b" * 40
-        self.build(); release = self.catalog / "releases" / self.sha
-        checker.check_candidate(release)
-        other = self.root / "other-profile-target"; other.mkdir(mode=0o700)
-        (other / target.name).write_bytes(target.read_bytes()); (other / target.name).chmod(0o400)
-        alias.rename(saved); alias.symlink_to(other, target_is_directory=True)
-        with self.assertRaises(ValueError): rollout.candidate(self.catalog, self.sha)
-        alias.unlink(); saved.rename(alias)
-        self.sha = "c" * 40
-        self.build(); release = self.catalog / "releases" / self.sha
-        checker.check_candidate(release)
+        self.assertEqual(checker.check_candidate(release), manifest)
         content = target.read_bytes(); target.rename(target.with_name("saved-target"))
         target.write_bytes(content); target.chmod(0o400)
+        self.assertEqual(rollout.candidate(self.catalog, self.sha), (release, manifest))
+        self.assertEqual(self.build(), manifest, "a build after its plan finds its own release")
+        target.chmod(0o600)
         with self.assertRaises(ValueError): checker.check_candidate(release)
+        target.write_bytes(content + b" "); target.chmod(0o400)
+        with self.assertRaises(ValueError): checker.check_candidate(release)
+        target.unlink(); target.with_name("saved-target").rename(target)
+        other = self.root / "other-profile-target"; other.mkdir(mode=0o700)
+        (other / target.name).write_bytes(target.read_bytes()); (other / target.name).chmod(0o400)
+        alias.unlink(); alias.symlink_to(other, target_is_directory=True)
+        with self.assertRaises(ValueError): rollout.candidate(self.catalog, self.sha)
 
     def test_profile_leaf_alias_is_not_adopted(self):
         leaf = self.root / "leaf-profile.json"; leaf.symlink_to(self.profile)
