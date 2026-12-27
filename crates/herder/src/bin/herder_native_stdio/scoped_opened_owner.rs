@@ -10,6 +10,7 @@ pub struct OpenedOwner {
     pub gate: PathBuf,
     pub generation: String,
     pub(crate) owner_host_exec: bool,
+    pub codex_http_start: Option<herder::application::adapter_lease::Journal>,
     /// Fingerprint of the profile file as it was read (see owner_refresh::fingerprint).
     pub fingerprint: Option<String>,
 }
@@ -31,6 +32,7 @@ impl OpenedOwner {
             gate,
             generation,
             owner_host_exec: false,
+            codex_http_start: None,
             fingerprint: None,
         }
     }
