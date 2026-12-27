@@ -43,6 +43,7 @@ impl Dispatcher for Runner {
         self.config.clone()
     }
     async fn answer_while_busy(config: &Config, method: &str, params: &Value) -> Option<Result<Value, RpcError>> {
+        if let Some(answer) = super::methods::local_draft_history(config, method, params) { return Some(Ok(answer)); }
         // A chat that a tab of this profile already shows is read from that tab at once (no claim of the anchor, no write
         // lock): only a chat nobody shows waits for the call in flight, and is refused after the grace.
         if method == "getSessionMessages" && let Some(rows) = super::busy_read::passive(config, params).await {
@@ -53,6 +54,9 @@ impl Dispatcher for Runner {
     async fn dispatch(&mut self, method: &str, params: &Value) -> Result<Value, RpcError> {
         if self.closing.active() && method != "shutdown" {
             return Err(RpcError::Unavailable);
+        }
+        if self.initialized && self.ready && let Some(answer) = super::methods::local_draft_history(&self.config, method, params) {
+            return Ok(answer);
         }
         let started = Instant::now();
         // A chat refused a moment ago is refused again at once (see `read_refusals`): the poll that repeats it every ~2 s costs nothing.

@@ -1487,8 +1487,8 @@ function App() {
         ? "Показываем сохранённую переписку; новые сообщения синхронизируются в фоне."
         : "Подождите, загружаем историю этого чата и сохраняем её локально. Остальные чаты доступны."}</p>}
       {!detailsLoading && !cachedDetails && ["chatgpt", "zai"].includes(activeSession?.harness || "")
-        && details?.history?.source === "unavailable"
-        && <p className="cached-view-notice" role="status">История этого чата ещё не сохранена или сайт недоступен. <button type="button" onClick={()=>activeKey&&void loadDetails(activeKey)}>Обновить</button></p>}
+        && ["unavailable","unknown-draft"].includes(details?.history?.source||"")
+        && <p className="cached-view-notice" role="status">{details?.history?.source==="unknown-draft"?"Сообщения этого чата неизвестны. Неизвестно, было ли отправлено первое сообщение.":<>История этого чата ещё не сохранена или сайт недоступен. <button type="button" onClick={()=>activeKey&&void loadDetails(activeKey)}>Обновить</button></>}</p>}
       <ChatHeader data={{showCreateSession, showWorkflows, showJobs, showStatistics, showQuota, activeSession, showSessionList, loading, detailsLoading, detailsHydrating, setListSettings, setMobileView, setLayoutField, SHOW_DEBUG_TIMINGS, sessionsTimingMs, activeKey, latestTimingMs, hydrateTimingMs, remoteSelection, workTargetHosts, directory, layout, chatMenuContent, loadSessions, loadDetails, dedicatedSection, showInspector, setSessionSettingsReturn, setShowInspector}} />
       {activeSession?.needsPermission && !remoteSelection && !showCreateSession && !showWorkflows && !showJobs && !showStatistics && !showQuota && <NativePermissionStrip key={JSON.stringify([activeSession.hostId,activeSession.harness,activeSession.id,activeSession.permissionDetails?.id])} session={activeSession} onRefresh={()=>{void loadSessions();if(activeKey)void loadDetails(activeKey,false);}}/>}
 

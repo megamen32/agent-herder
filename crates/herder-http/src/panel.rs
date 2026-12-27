@@ -324,8 +324,9 @@ async fn details(
         .ok_or_else(|| error(StatusCode::BAD_GATEWAY, "invalid messages"))?;
     let start = messages.len().saturating_sub(query.limit.unwrap_or(200));
     let messages: Vec<_> = messages[start..].iter().map(herder_http::history::displayed).collect();
+    let source = if result.pointer("/page/draft_history_unknown")==Some(&Value::Bool(true)) && messages.is_empty() { "unknown-draft" } else { "native" };
     Ok(Json(
-        json!({"session":session,"messages":messages,"attachmentDelivery":attachment_delivery,"history":{"source":"native","complete":start==0 && result.pointer("/page/complete")==Some(&Value::Bool(true))}}),
+        json!({"session":session,"messages":messages,"attachmentDelivery":attachment_delivery,"history":{"source":source,"complete":source!="unknown-draft" && start==0 && result.pointer("/page/complete")==Some(&Value::Bool(true))}}),
     ))
 }
 #[derive(Deserialize)]
