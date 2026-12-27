@@ -390,3 +390,5 @@ async fn send_without_a_reserved_tab_never_creates() {
 mod no_tab;
 mod receipt_hold;
 mod recent_tabs;
+
+mod read_labels;

@@ -3,6 +3,7 @@ pub(super) enum Intent<'a> {
     Anchor,
     Conversation(&'a str),
     Fresh,
+    Read,
 }
 
 pub(super) struct Scope<'a> {
@@ -43,7 +44,7 @@ pub(super) fn resolve_tab(
     remembered: Option<u64>,
     tabs: &[TabFact<'_>],
 ) -> TabChoice {
-    if *intent == Intent::Fresh {
+    if matches!(intent, Intent::Fresh | Intent::Read) {
         return TabChoice::Create;
     }
     let matches_scope = |tab: &&TabFact<'_>| tab.browser == scope.browser && tab.origin == scope.origin;
