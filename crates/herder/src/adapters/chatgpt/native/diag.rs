@@ -76,6 +76,35 @@ pub(super) fn dot_steps(ends: &[(&str, u128)], outcome: &Result<String, BrowserS
     format!("chatgpt Dot send steps ms:{} outcome={outcome}", steps.collect::<String>())
 }
 
+/// Slow task reads report only fixed step names and bounded elapsed milliseconds.
+pub(super) fn dot_task_steps(value: &serde_json::Value) -> Option<String> {
+    const STEPS: &[&str] = &["summary", "panelCloseBefore", "list", "row", "oldTaskClose",
+        "taskOpen", "rows", "drain", "panelClose", "taskClose"];
+    let timings = value.as_object()?;
+    let mut total = 0u64;
+    let mut fields = String::new();
+    for name in STEPS {
+        if let Some(value) = timings.get(*name) {
+            let ms = value.as_u64().filter(|ms| *ms <= 14_000)?;
+            total += ms;
+            fields.push_str(&format!(" {name}={ms}"));
+        }
+    }
+    (2_000..=20_000).contains(&total)
+        .then(|| format!("chatgpt Dot task read steps ms:{fields} total={total}"))
+}
+
+#[test]
+fn only_bounded_steps_of_a_slow_task_read_reach_the_log() {
+    use serde_json::json;
+    assert_eq!(dot_task_steps(&json!({"summary":10,"row":2000,"private":"not a diagnostic"})).as_deref(),
+        Some("chatgpt Dot task read steps ms: summary=10 row=2000 total=2010"));
+    for value in [json!({"row":10}), json!({"row":"2000"}), json!({"row":14001}),
+        json!({"row":14000,"rows":14000}), json!({"unknown":3000}), json!(null)] {
+        assert_eq!(dot_task_steps(&value), None);
+    }
+}
+
 /// A read of a Dot room that had to ask for older pages; the newest page alone says nothing.
 pub(super) fn dot_pages(pages: usize, older_ms: u128) -> Option<String> {
     (pages > 1).then(|| format!("chatgpt Dot room read: pages={pages} older_ms={older_ms}"))
