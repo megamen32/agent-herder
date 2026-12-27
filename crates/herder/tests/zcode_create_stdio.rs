@@ -217,7 +217,17 @@ fn a_refused_first_input_is_not_sent_again() {
 
 #[test]
 fn an_uncertain_refusal_or_failed_detach_or_changed_proof_never_restores_the_draft() {
+    let refused = |ack, missing| Scenario {
+        refuse_first_send: true,
+        refusal_ack: Some(ack),
+        omit_refused_input: missing,
+        ..Scenario::default()
+    };
     for (scenario, first_code, pending) in [
+        (refused(r#"{"status":"rejected"}"#, true), -32000, false),
+        (refused(r#"{"status":"rejected","sessionId":"other"}"#, false), -32000, false),
+        (refused(r#"{"inputId":"other"}"#, false), -32000, false),
+        (refused(r#"{"commandId":"other"}"#, false), -32001, true),
         (Scenario { refuse_first_send: true, omit_refused_input: true, ..Scenario::default() }, -32001, true),
         (Scenario { drop_on_send: true, ..Scenario::default() }, -32001, true),
         (Scenario { refuse_first_send: true, refuse_unsubscribe: true, ..Scenario::default() }, -32000, false),

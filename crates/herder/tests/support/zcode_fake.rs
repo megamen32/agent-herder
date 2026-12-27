@@ -73,6 +73,7 @@ pub struct Scenario {
     pub refuse_first_send: bool,
     /// The failed acknowledgement is not corroborated by a cancelled native input.
     pub omit_refused_input: bool,
+    pub refusal_ack: Option<&'static str>,
     /// A native refusal to detach the queue subscription.
     pub refuse_unsubscribe: bool,
     /// The still-empty created session now reports another trace after the first refusal.
@@ -356,8 +357,13 @@ fn answer(shared: &Shared, method: &str, args: &Value) -> Answer {
                 if !shared.scenario.omit_refused_input {
                     store_refused_input(&native, &session, &home, &envelope);
                 }
-                return ok(json!({"commandId": envelope["commandId"], "status": "failed",
-                    "reasonCode": "modelUnavailable", "message": "no such model", "revisionAtDecision": 21}));
+                let mut ack = json!({"commandId": envelope["commandId"], "status": "failed",
+                    "reasonCode": "modelUnavailable", "message": "no such model", "revisionAtDecision": 21});
+                if let Some(fields) = shared.scenario.refusal_ack {
+                    let fields: serde_json::Value = serde_json::from_str(fields).unwrap();
+                    ack.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+                }
+                return ok(ack);
             }
             counters.accepted.lock().unwrap().push(session.clone());
             if let Some(delay) = shared.scenario.store_inputs_after {
