@@ -16,6 +16,10 @@ use tokio::{
 };
 
 pub(super) fn preview(line: &str) -> Option<String> {
+    static SENSITIVE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"\b(?:credential|apikey)\s*[:=]\s*[^\s,;]|[?&](?:key|signature)=[^&\s]")
+            .expect("valid Hermes preview pattern")
+    });
     let s = line.trim();
     let lower = s.to_ascii_lowercase();
     if s.is_empty()
@@ -42,6 +46,7 @@ pub(super) fn preview(line: &str) -> Option<String> {
     ]
     .iter()
     .any(|k| lower.contains(k))
+        || SENSITIVE.is_match(&lower)
     {
         return Some("[redacted]".into());
     }
