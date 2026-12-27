@@ -148,9 +148,32 @@ struct Panels {
     exited: AtomicUsize,
 }
 
+// Journald uses a socket. For pipes open a separate description so O_NONBLOCK
+// never changes the flags of a parent or sibling sharing stderr.
+#[cfg(target_os = "linux")]
+fn deadline_report(line: &str) {
+    use rustix::{fs::{Mode, OFlags, open}, net::{SendFlags, send}};
+    let stderr = io::stderr();
+    if let Err(rustix::io::Errno::NOTSOCK) = send(
+        &stderr, line.as_bytes(), SendFlags::DONTWAIT | SendFlags::NOSIGNAL,
+    ) {
+        use std::os::unix::fs::FileTypeExt;
+        let path = "/proc/self/fd/2";
+        if std::fs::metadata(path).is_ok_and(|m| m.file_type().is_fifo() || m.file_type().is_char_device()) {
+            if let Ok(fd) = open(path, OFlags::WRONLY | OFlags::NONBLOCK | OFlags::NOCTTY, Mode::empty()) {
+                let _ = rustix::io::write(fd, line.as_bytes());
+            }
+        }
+    }
+}
+
 impl Panels {
     fn expire(&self, code: i32) -> ! {
-        herder::qlog!("herder-http: shutdown deadline expired; PanelActive={:?}", self.unfinished());
+        let line = format!("herder-http: shutdown deadline expired; PanelActive={:?}\n", self.unfinished());
+        #[cfg(target_os = "linux")]
+        deadline_report(&line);
+        #[cfg(not(target_os = "linux"))]
+        herder::qlog!("{}", line.trim_end());
         std::process::exit(code);
     }
 
@@ -313,10 +336,9 @@ mod tests {
             drain.panel_exited();
             if mode == "blocked" {
                 use std::io::Write;
-                use std::os::unix::fs::OpenOptionsExt;
-                let mut pipe = std::fs::OpenOptions::new().write(true)
-                    .custom_flags(0o4000) // Linux O_NONBLOCK on a separate pipe handle
-                    .open("/proc/self/fd/2").unwrap();
+                use rustix::fs::{Mode, OFlags, open};
+                let mut pipe = std::fs::File::from(open("/proc/self/fd/2",
+                    OFlags::WRONLY | OFlags::NONBLOCK, Mode::empty()).unwrap());
                 while pipe.write_all(&[0; 4096]).is_ok() {}
                 assert_eq!(pipe.write_all(b"x").unwrap_err().kind(), io::ErrorKind::WouldBlock);
                 std::thread::spawn(|| {
