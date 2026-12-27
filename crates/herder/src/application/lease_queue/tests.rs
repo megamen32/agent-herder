@@ -399,3 +399,27 @@ async fn lease_release_json_checks_the_current_lease_and_preserves_legacy_caller
     assert_eq!(legacy["status"], "released");
     assert!(run(Operation::Status, now)["holder"].is_null());
 }
+
+#[test]
+fn release_decision_matches_both_fields_only_when_queue_id_is_provided() {
+    for (holder, id, expected, next) in [
+        ("a", Some("old"), "absent", "q-a"),
+        ("b", Some("q-a"), "absent", "q-a"),
+        ("a", Some("q-a"), "released", "q-b"),
+        ("b", None, "released", "q-a"),
+        ("a", None, "released", "q-b"),
+    ] {
+        let mut q = Queue::default();
+        q.run(acquire("a", 60, 1), 1);
+        q.run(acquire("b", 60, 1), 1);
+        let op = match id {
+            Some(id) => Operation::ReleaseExact(holder.into(), id.into()),
+            None => Operation::Release(holder.into()),
+        };
+        assert_eq!(q.run(op, 2)["status"], expected, "{holder}/{id:?}");
+        assert_eq!(q.run(Operation::Status, 2)["holder"]["queue_id"], next);
+    }
+    let mut empty = Queue::default();
+    assert_eq!(empty.run(Operation::ReleaseExact("a".into(), "q-a".into()), 1)["status"], "absent");
+    assert_eq!(empty.run(Operation::Release("a".into()), 1)["status"], "released");
+}
