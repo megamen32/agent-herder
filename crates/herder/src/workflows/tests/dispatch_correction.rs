@@ -106,10 +106,10 @@ async fn empty_final_answer_needs_a_schema_to_get_a_correction() {
         let directory = tempfile::tempdir().unwrap();
         let requests = Arc::new(Mutex::new(Vec::new()));
         let child = Arc::new(RecordingChild(Arc::clone(&requests)));
-        let answers = Arc::new(Mutex::new(std::collections::VecDeque::from([
+        let answers = vec![
             String::new(),
             r#"{"ok":true}"#.to_owned(),
-        ])));
+        ];
         let application = Arc::new(
             WorkflowApplication::open(&directory.path().join("owner.db"))
                 .unwrap()
@@ -120,7 +120,7 @@ async fn empty_final_answer_needs_a_schema_to_get_a_correction() {
                     deliver: child,
                     mcp: RelayLink::off(RelayOffReason::NoPin),
                     callback: None,
-                    reader: Arc::new(SequenceCompletion(answers)),
+                    reader: Arc::new(super::delivery_sequence::DeliveryBoundCompletion { requests: requests.clone(), answers, refuses_correction: false }),
                     instance_ref: "test-instance".into(),
                     cwd: directory.path().to_string_lossy().into_owned(),
                     reads: OnceLock::new(),
@@ -200,10 +200,10 @@ async fn schema_mismatch_after_two_corrections_falls_back_to_the_next_route() {
 async fn refused_schema_correction_falls_back_to_the_next_route() {
     let directory = tempfile::tempdir().unwrap();
     let requests = Arc::new(Mutex::new(Vec::new()));
-    let answers = Arc::new(Mutex::new(std::collections::VecDeque::from([
+    let answers = vec![
         r#"{"wrong":true}"#.to_owned(),
         r#"{"ok":true}"#.to_owned(),
-    ])));
+    ];
     let application = Arc::new(
         WorkflowApplication::open(&directory.path().join("owner.db"))
             .unwrap()
@@ -214,7 +214,7 @@ async fn refused_schema_correction_falls_back_to_the_next_route() {
                 deliver: Arc::new(RefusingSchemaCorrectionChild(Arc::clone(&requests))),
                 mcp: RelayLink::off(RelayOffReason::NoPin),
                 callback: None,
-                reader: Arc::new(SequenceCompletion(answers)),
+                reader: Arc::new(super::delivery_sequence::DeliveryBoundCompletion { requests: requests.clone(), answers, refuses_correction: true }),
                 instance_ref: "test-instance".into(),
                 cwd: directory.path().to_string_lossy().into_owned(),
                 reads: OnceLock::new(),
