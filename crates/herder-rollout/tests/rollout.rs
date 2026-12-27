@@ -3,7 +3,7 @@
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::os::unix::fs::{symlink, PermissionsExt};
+use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -236,6 +236,22 @@ fn a_page_built_without_one_of_its_files_is_never_served() {
     assert!(code == 1 && said.contains("attention: the web UI: the page needs lost-1.js"), "{said}");
     assert!(said.contains(&format!("now running: {NEW}")), "{said}");
     assert_eq!(fs::read_link(m.at("web/current")).unwrap(), Path::new(OLD));
+}
+
+/// The release is bound to the very files it was built with, down to their inode.
+#[test]
+fn a_rollout_after_its_plan_leaves_the_files_of_the_plan_untouched() {
+    let m = Machine::new();
+    assert_eq!(m.run(&["plan"]).0, 0);
+    let runners = format!("herder-artifacts/browser-runners/{NEW}");
+    let mut files = vec![m.at(&runners), m.at(&format!("{runners}/runner")), m.at(&format!("herder-artifacts/rollouts/{NEW}/process-input.json"))];
+    files.extend(fs::read_dir(m.at("authority")).unwrap().map(|f| f.unwrap().path()));
+    assert_eq!(files.len(), 3 + 3 + 2, "two profiles moved: {files:?}");
+    let identity = || -> Vec<_> { files.iter().map(|f| fs::metadata(f).unwrap()).map(|m| (m.ino(), m.ctime(), m.ctime_nsec())).collect() };
+    let planned = identity();
+    let (code, said) = m.run(&["apply"]);
+    assert_eq!(code, 0, "{said}");
+    assert_eq!(identity(), planned);
 }
 
 #[test]
