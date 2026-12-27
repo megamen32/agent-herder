@@ -74,6 +74,16 @@ fn inline_create_not_sent_is_its_own_code() {
     assert_eq!(unwrap(inline_with_child_json(&child)), Err("gptadmin_create_not_sent"));
 }
 
+/// Live 27.12, letter agent-herder #257: a full ChatGPT profile was reported as a bare `gptadmin_tool_failed`.
+#[test]
+fn a_full_chatgpt_profile_is_named_and_not_a_plain_tool_failure() {
+    let child = json!({"code": "chatgpt_tab_limit", "create": {"effect": "none"}, "prompt": {"effect": "none"},
+        "human_request": {"request_id": "chatgpt-tab-limit:7", "status": "pending", "blockers": []}});
+    assert_eq!(unwrap(inline_with_child_json(&child)), Err("gptadmin_chatgpt_tab_limit"));
+    let plain = json!({"isError": true, "content": [{"type": "text", "text": child.to_string()}]});
+    assert_eq!(unwrap(plain), Err("gptadmin_chatgpt_tab_limit"));
+}
+
 #[test]
 fn inline_child_json_in_receipt_detail_alone_is_read() {
     let pending = json!({"code": "create_pending", "effect": "unknown", "retry": "safe_same_key"});
