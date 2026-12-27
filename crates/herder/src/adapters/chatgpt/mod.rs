@@ -804,6 +804,17 @@ mod tests {
     }
 
     #[test]
+    fn rejects_a_fork_without_a_selected_tip() {
+        let input = r#"{"conversation_id":"chat","mapping":{
+            "root":{},"left":{"parent":"root"},"right":{"parent":"root"}
+        }}"#;
+        assert_eq!(
+            normalize_conversation("chat", input),
+            Err(NormalizeError::MissingMapping)
+        );
+    }
+
+    #[test]
     fn rejects_a_payload_for_another_conversation() {
         assert_eq!(
             normalize_conversation("different-chat", OBSERVED_SHAPE),
