@@ -71,7 +71,7 @@ pub(super) fn as_follower(current: Option<&Task>, line: TaskLine) -> TaskLine {
 
 /// Too late to be woken: the item is closed, and its answer has the news.
 pub(super) fn missed(current: Option<&Task>, line: &TaskLine) -> bool {
-    current.is_some_and(|task| !task.goal.state.open()) && only_follows(line)
+    current.is_some_and(|task| !task.goal.state.open()) && line.follow == Some(true) && only_follows(line)
 }
 
 /// Who follows after a line. Filed anew under the same id, it is another event.

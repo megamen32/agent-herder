@@ -125,6 +125,9 @@ fn false_news_is_taken_back_but_a_new_event_starts_without_the_old_followers() {
     assert_eq!((anew.task.followers, anew.told), (vec!["b".to_owned()], vec![]));
     let (_, late) = after(&closed, json!({"from":"b","id":"e","follow":true}), NOW);
     assert_eq!((late.line, late.task.followers), (None, vec!["waits".to_owned()]));
+    // Whoever has had enough is not woken when it opens again.
+    let (_, gone) = after(&closed, json!({"from":"waits","id":"e","follow":false}), NOW);
+    assert!(gone.line.is_some() && gone.task.followers.is_empty() && gone.task.goal.state == GoalState::Done);
 }
 
 #[test]
