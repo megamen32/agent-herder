@@ -30,6 +30,22 @@ fn known_elsewhere(channels: &[Channel], id: &str) -> Option<Member> {
         .cloned()
 }
 
+/// Whether `session` speaks here for another agent: it is known under a
+/// different id, and `me` is an agent of its own that was never seen in it.
+/// Such a caller may enter `me` somewhere, but must not take over its mail.
+pub fn speaks_for_another(channels: &[Channel], me: &str, session: &str) -> bool {
+    let bound = |id: &str| channels.iter().any(|channel| channel.members.get(id).is_some_and(|m| m.session.as_deref() == Some(session)));
+    let known = channels.iter().any(|channel| channel.members.contains_key(me));
+    let mut others = channels.iter().flat_map(|channel| channel.members.keys()).filter(|id| *id != me);
+    known && !bound(me) && others.any(|id| bound(id))
+}
+
+/// Every topic, for a question about an agent rather than about one topic.
+pub fn everywhere(store: &ChannelStore) -> Vec<Channel> {
+    let paths = store.topics().unwrap_or_default().into_iter().filter_map(|topic| store.topic_path(&topic));
+    paths.filter_map(|path| store.read(&path).ok()).collect()
+}
+
 /// The newest word of the other topics on the alias `id`; without a holder it was given up.
 fn alias_elsewhere(others: &[Channel], id: &str) -> Option<Address> {
     let key = normal_name(id);
@@ -111,6 +127,23 @@ mod tests {
         let here = fold(&format!("{}{}{{\"from\":\"plain\",\"text\":\"x\"}}\n", join("on", "s:1", "1"), join("off", "", "1")));
         let ids: Vec<String> = ["on", "off", "plain", " far ", ""].map(Into::into).into();
         assert_eq!(unknown_here(&here, &ids), ["plain", "far"]);
+    }
+
+    #[test]
+    fn a_session_known_under_another_id_does_not_become_a_known_agent() {
+        let topics = [
+            fold(&format!("{}{}", join("lead", "s:1", "1"), join("peer", "s:2", "1"))),
+            fold("{\"from\":\"quiet\",\"text\":\"x\"}\n"),
+        ];
+        for (me, session, other) in [
+            ("peer", "s:1", true),
+            ("quiet", "s:1", true),
+            ("lead", "s:1", false),
+            ("peer", "s:new", false), // the same agent in a new chat
+            ("lead deploy", "s:1", false), // a second name of the caller itself
+        ] {
+            assert_eq!(speaks_for_another(&topics, me, session), other, "{me} {session}");
+        }
     }
 
     #[test]

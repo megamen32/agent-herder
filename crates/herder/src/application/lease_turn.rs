@@ -3,7 +3,7 @@
 //! letter is written, so neither a restart nor a broken mailbox loses it.
 
 use super::{
-    coordination::{channel::Channel, channel_store::ChannelStore, mailbox, mailbox_session, newcomers},
+    coordination::{channel::Channel, channel_store::ChannelStore, mailbox, mailbox_marks, mailbox_session, newcomers},
     lease_queue::{self, LiveScan, Operation, TURNS},
 };
 use serde_json::{Value, json};
@@ -17,9 +17,20 @@ pub fn enlist(store: &ChannelStore, holder: &str, ctx: &mailbox::Context) -> Res
     let path = store.topic_path(TURNS).ok_or("invalid_topic")?;
     // What another topic knows about this agent is better than nothing.
     let _ = newcomers::introduce(store, &path, std::slice::from_ref(&me), &ctx.at);
-    join(store, &me, lease_queue::address(holder), ctx)?;
+    join(store, &me, lease_queue::address(holder), &as_itself(store, &me, ctx))?;
     let channel = store.read(&path).map_err(|error| error.to_string())?;
     Ok(mailbox_session::wake_json(&channel, TURNS, &me))
+}
+
+/// The caller as `me` may be entered: one agent may queue another, whose
+/// letters must then not start coming to the caller.
+fn as_itself(store: &ChannelStore, me: &str, ctx: &mailbox::Context) -> mailbox::Context {
+    let caller = mailbox_marks::recognise(store, &mut json!({"topic": TURNS, "me": me}), ctx);
+    let other = |session: &str| newcomers::speaks_for_another(&newcomers::everywhere(store), me, session);
+    if caller.session.as_deref().is_some_and(other) {
+        return mailbox::Context { session: None, mark: None, ..caller };
+    }
+    ctx.clone()
 }
 
 fn join(store: &ChannelStore, me: &str, session: Option<String>, ctx: &mailbox::Context) -> Result<(), String> {
@@ -81,4 +92,38 @@ pub fn spawn(store: ChannelStore) {
             live = round.await.unwrap_or_default();
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn enter(store: &ChannelStore, topic: &str, me: &str, session: &str) {
+        let ctx = mailbox::Context { session: Some(session.into()), ..mailbox::Context::now("test".into()).unwrap() };
+        mailbox::call(store, "mailbox_join", json!({"topic": topic, "me": me}), &ctx).unwrap();
+    }
+
+    fn session_in(store: &ChannelStore, me: &str) -> Option<String> {
+        store.read(&store.topic_path(TURNS).unwrap()).unwrap().members[me].session.clone()
+    }
+
+    #[test]
+    fn queueing_others_leaves_their_mail_with_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChannelStore::new(dir.path().join("mail"));
+        enter(&store, "k3s", "lead", "codex:lead");
+        enter(&store, "k3s", "peer", "codex:peer");
+        let ctx = mailbox::Context::now("test".into()).unwrap();
+        mailbox::call(&store, "mailbox_post", json!({"topic": "k3s", "me": "quiet", "text": "x"}), &ctx).unwrap();
+        let lead = mailbox::Context { session: Some("codex:lead".into()), ..ctx };
+
+        assert_eq!(enlist(&store, "peer", &lead).unwrap()["session"], "codex:peer");
+        assert_eq!(enlist(&store, "quiet", &lead).unwrap()["on"], false);
+        assert_eq!(enlist(&store, "lead", &lead).unwrap()["session"], "codex:lead");
+        assert_eq!(session_in(&store, "peer").as_deref(), Some("codex:peer"));
+        assert_eq!(session_in(&store, "quiet"), None);
+
+        let moved = mailbox::Context { session: Some("codex:peer-new".into()), ..lead };
+        assert_eq!(enlist(&store, "peer", &moved).unwrap()["session"], "codex:peer-new");
+    }
 }

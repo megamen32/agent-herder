@@ -1,7 +1,7 @@
 //! Pure FIFO queue decisions over lease entries (no I/O).
 
 use super::types::*;
-use crate::domain::lease_holder::HolderInfo;
+use crate::{application::coordination::mailbox_marks::without_code, domain::lease_holder::HolderInfo};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
@@ -104,6 +104,12 @@ impl Entry {
     }
 }
 
+/// One holder under two spellings: a mail notice tells its reader an id with a
+/// code (`id~code`), and both stand for the same agent.
+fn same(a: &str, b: &str) -> bool {
+    without_code(a) == without_code(b)
+}
+
 impl Queue {
     /// Fail open for dead holders: drop entries whose process is gone instead
     /// of waiting out the TTL. Returns what was dropped, for the response.
@@ -127,12 +133,12 @@ impl Queue {
         let mut sessions = HashSet::new();
         if let Some(e) = &self.holder {
             ids.insert(e.queue_id.clone());
-            sessions.insert(e.session_id.clone());
+            sessions.insert(without_code(&e.session_id).to_owned());
         }
         self.waiting.retain(|e| {
             e.expiry() > now
                 && ids.insert(e.queue_id.clone())
-                && sessions.insert(e.session_id.clone())
+                && sessions.insert(without_code(&e.session_id).to_owned())
         });
         if self.holder.is_none()
             && let Some(mut e) = self.waiting.pop_front()
@@ -146,14 +152,14 @@ impl Queue {
     }
     fn release(&mut self, session: &str, queue_id: Option<&str>, now: u64) -> Value {
         if self.holder.as_ref().is_some_and(|e| {
-            e.session_id == session && queue_id.is_none_or(|id| e.queue_id == id)
+            same(&e.session_id, session) && queue_id.is_none_or(|id| e.queue_id == id)
         }) {
             self.holder = None;
             self.advance(now);
             return json!({"status":"released"});
         }
         let before = self.waiting.len();
-        self.waiting.retain(|e| e.session_id != session || queue_id.is_some_and(|id| e.queue_id != id));
+        self.waiting.retain(|e| !same(&e.session_id, session) || queue_id.is_some_and(|id| e.queue_id != id));
         if queue_id.is_some() && self.waiting.len() == before {
             return json!({"status":"absent"});
         }
@@ -171,7 +177,7 @@ impl Queue {
                     .iter_mut()
                     .chain(&mut self.waiting)
                     .enumerate()
-                    .find(|(_, e)| e.session_id == entry.session_id)
+                    .find(|(_, e)| same(&e.session_id, &entry.session_id))
                 {
                     e.asked_again(entry, now);
                     let mut result = disposition(e, pos, now);
@@ -207,7 +213,7 @@ impl Queue {
             }
             Operation::Renew(session, ttl) => {
                 if let Some(e) = &mut self.holder
-                    && e.session_id == session
+                    && same(&e.session_id, &session)
                 {
                     e.ttl = ttl;
                     e.seen(now);
@@ -222,7 +228,7 @@ impl Queue {
                     .iter_mut()
                     .chain(&mut self.waiting)
                     .enumerate()
-                    .find(|(_, e)| e.session_id == session)
+                    .find(|(_, e)| same(&e.session_id, &session))
                 {
                     e.seen(now);
                     disposition(e, pos, now)
