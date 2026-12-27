@@ -1,5 +1,6 @@
 //! Ownership belongs to the normal HTTP process; no second listener or runner.
 use crate::{fleet_api::Peer, preflight::Reader};
+use herder::local_owner::owner_multi::LiveOwners;
 use herder::{
     adapters::external_registry::Backend,
     application::adapter_lease::{Journal, Phase, Step, Store},
@@ -20,6 +21,7 @@ fn rust_owner(enabled: bool, kind: &str, url: bool, native_codex: bool) -> bool 
 }
 
 struct Binding {
+    startup: Option<OpenedOwner>,
     node: String,
     instance: String,
     kind: String,
@@ -65,7 +67,10 @@ impl Ownership {
     /// existing owner. An explicit `AGENT_HERDER_PRODUCTION_OWNER=rust` still fails loudly.
     pub fn claim(&mut self, profiles: &mut [OpenedOwner]) -> Result<()> {
         let explicit = env::var_os("AGENT_HERDER_PRODUCTION_OWNER").is_some();
-        let scripts: Vec<_> = profiles.iter().map(|o| o.owner.ahap_script.clone()).collect();
+        let scripts: Vec<_> = profiles
+            .iter()
+            .map(|o| o.owner.ahap_script.clone())
+            .collect();
         let outcome = self.claim_owner(profiles);
         if let Err(e) = &outcome
             && fail_open_claim(explicit)
@@ -132,6 +137,7 @@ impl Ownership {
                 return Err("adapter generation requires reconciliation".into());
             }
             candidates.push(Binding {
+                startup: None,
                 node: p.node.clone(),
                 instance: p.instance.clone(),
                 kind: p.kind.clone(),
@@ -168,12 +174,12 @@ impl Ownership {
         );
         for opened in profiles {
             let p = &mut opened.owner;
-            if !candidates
-                .iter()
-                .any(|b| b.node == p.node && b.instance == p.instance && b.kind == p.kind)
-            {
+            let Some(binding) = candidates
+                .iter_mut()
+                .find(|b| b.node == p.node && b.instance == p.instance && b.kind == p.kind)
+            else {
                 continue;
-            }
+            };
             let recovery = if p.kind == "opencode" {
                 &mut p.opencode_recovery
             } else {
@@ -191,6 +197,10 @@ impl Ownership {
                 }
                 *recovery = Some(profile);
                 self.activation = Some(activation.clone());
+            }
+            if binding.kind == "opencode" {
+                // Only the already claimed profile carries the exact recovery scope.
+                binding.startup = Some(opened.clone());
             }
         }
         self.launcher = Some(launcher);
@@ -218,12 +228,30 @@ impl Ownership {
         Ok(())
     }
 
-    pub async fn bind(&mut self, primary: &Peer, readers: &[Reader]) -> Result<Option<Value>> {
+    pub fn embedded_opencode(&self) -> bool {
+        self.bindings.iter().any(|b| b.startup.is_some())
+    }
+
+    pub async fn bind(
+        &mut self,
+        primary: &Peer,
+        readers: &[Reader],
+        live: Option<&LiveOwners>,
+    ) -> Result<Option<Value>> {
         let Some(launcher) = &self.launcher else {
             return Ok(None);
         };
         let mut adapters = vec![];
         for b in &mut self.bindings {
+            if b.journal.phase == Phase::PanelActive {
+                adapters.push(b.report());
+                continue;
+            }
+            if live.is_some_and(|owners| {
+                b.waiting(owners) || b.startup.as_ref().is_some_and(|p| !owners.still_wanted(p))
+            }) {
+                continue;
+            }
             let args = json!({"node_ref":b.node});
             let discovery = async {
                 if readers.is_empty() {
@@ -248,11 +276,41 @@ impl Ownership {
                 return Err("production adapter unavailable or mismatched".into());
             }
             b.journal = b.store.lifecycle(&b.journal, || Ok(Step::PanelBound))?;
-            adapters.push(json!({"node":b.node,"instance":b.instance,"harness":b.kind,"owner":"rust","generation":b.journal.generation}));
+            b.startup = None;
+            adapters.push(b.report());
         }
         Ok(Some(
             json!({"launcher":"rust","generation":launcher.generation,"adapters":adapters}),
         ))
+    }
+
+    pub async fn refresh(
+        &mut self,
+        live: Option<LiveOwners>,
+        primary: &Peer,
+        readers: crate::preflight::Readers,
+        report: tokio::sync::watch::Sender<Option<Value>>,
+    ) {
+        let Some(live) = live else { return };
+        while self.embedded_opencode() {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            for b in &self.bindings {
+                let Some(profile) = &b.startup else { continue };
+                if b.waiting(&live)
+                    && live.still_wanted(profile)
+                    && b.store.load().is_ok_and(|current| current == b.journal)
+                    && let Err(error) = live.reconnect(profile.clone()).await
+                {
+                    herder::qlog!("herder-http: OpenCode still unavailable: {error}");
+                }
+            }
+            match self.bind(primary, &readers(), Some(&live)).await {
+                Ok(value) => {
+                    report.send_replace(value);
+                }
+                Err(error) => herder::qlog!("herder-http: owner refresh failed: {error}"),
+            }
+        }
     }
 
     pub fn activate(&self) -> io::Result<()> {
@@ -282,6 +340,23 @@ impl Ownership {
     }
 }
 
+impl Binding {
+    fn waiting(&self, live: &LiveOwners) -> bool {
+        self.startup.as_ref().is_some_and(|profile| {
+            live.seats().iter().any(|seat| {
+                seat.instance == self.instance
+                    && !seat.available
+                    && seat.principal == profile.owner.principal
+                    && seat.fingerprint == profile.fingerprint
+            })
+        })
+    }
+
+    fn report(&self) -> Value {
+        json!({"node":self.node,"instance":self.instance,"harness":self.kind,"owner":"rust","generation":self.journal.generation})
+    }
+}
+
 fn verified(v: &Value, node: &str, id: &str, kind: &str) -> bool {
     let Some([row]) = v["instances"].as_array().map(Vec::as_slice) else {
         return false;
@@ -298,7 +373,10 @@ pub fn dismiss_runners(left: std::time::Duration) {
     use herder::adapters::ahap;
     let started = std::time::Instant::now();
     let stuck = ahap::dismiss_all(ahap::patience(left));
-    herder::qlog!("herder-http: runners dismissed in {} ms, still there: {stuck:?}", started.elapsed().as_millis());
+    herder::qlog!(
+        "herder-http: runners dismissed in {} ms, still there: {stuck:?}",
+        started.elapsed().as_millis()
+    );
 }
 
 pub fn shutdown(enabled: bool) -> io::Result<impl Future<Output = ()>> {
