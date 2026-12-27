@@ -362,10 +362,17 @@ impl Store {
     ) -> io::Result<Journal> {
         self.locked(|old| {
             let next = decide(&old, expected, Action::Observe(Step::PanelBound))?;
-            save(&next)?;
+            if let Err(error) = save(&next) {
+                // A directory sync failure can leave the rename visible under this lock.
+                let current: Journal = serde_json::from_reader(fs::File::open(self.dir.join(&self.resource))?)?;
+                if current == next {
+                    self.save(&old)?;
+                }
+                return Err(error);
+            }
             // The admission callback returns an error only before publishing any owner.
             if let Err(error) = publish() {
-                save(&old)?;
+                self.save(&old)?;
                 return Err(error);
             }
             Ok(next)
