@@ -51,6 +51,16 @@ impl Sessions {
                 if draft.state == DraftState::Pending {
                     return Ok(json!([]));
                 }
+                // Old unbound ChatGPT drafts without a saved attempt have no local
+                // message history. Keep their uncertain state and do not infer a chat.
+                if config.provider == Provider::ChatGpt
+                    && draft.state == DraftState::Uncertain
+                    && draft.chatgpt_attempt.is_none()
+                    && draft.zai_attempt.is_none()
+                    && draft.first_message.is_none()
+                {
+                    return Ok(json!([]));
+                }
                 // An uncertain send may have been bound by the page since; read it from there.
                 if draft.state == DraftState::Uncertain && self.retry_binding(config, &key).await {
                     let bound = self.drafts.get(&key).map_err(stored_error)?;
