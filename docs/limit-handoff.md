@@ -47,6 +47,11 @@ After a proven refusal, `pending` retries the same reset after 1, 2, 5, then
 closes an unstarted handover without a report. A refused continuation restores
 `answered`, its report and round count, with the same backoff.
 
+While the deputy works it holds the role `deputy` of the project topic, taken by
+the first tick that knows its session and given back with the report. Herder
+gives it the letters that reach a member of that topic whose limit is used up
+([coordination](system/coordination.md)).
+
 `returning` claims the channel send. The delivery key is scoped to the owner,
 instance and saved workflow. Only an explicit no-effect refusal enters `retry`;
 the next tick resolves the channel again. `unknown` and interrupted `returning`

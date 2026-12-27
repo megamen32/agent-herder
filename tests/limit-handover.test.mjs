@@ -48,7 +48,7 @@ test('unsent continuation restores report, original session and round budget', a
 });
 
 function setup() {
-  const f = { time:reset-30*minute, reading:limited, asks:[], deliveries:[], letters:[], rows:[], warnings:[] };
+  const f = { time:reset-30*minute, reading:limited, asks:[], deliveries:[], letters:[], joins:[], rows:[], warnings:[] };
   globalThis.now = async () => f.time;
   globalThis.log = async value => f.warnings.push(value);
   globalThis.state = {
@@ -67,6 +67,7 @@ function setup() {
     if(tool==='goal_list') return {goals:[{title:'finish this'}]};
     if(tool==='mailbox_read') return {posts:[{tag:'important',text:'urgent'}]};
     if(tool==='workflow_status') return {run:{child_session_ref:'session:deputy'}};
+    if(tool==='mailbox_join') { f.joins.push(args); return {joined:true}; }
     if(tool==='mailbox_post') { f.letters.push(args); if(f.mailError) throw Error('busy'); return {seq:1}; }
     throw Error(tool);
   };
@@ -195,4 +196,23 @@ test('a silent deputy is named after grace, late answers cannot reopen the retur
   f.time+=minute; await main(); finish('late'); await active; await main();
   assert.equal(f.deliveries.length,1);
   assert.match(f.deliveries[0].message,/session:deputy/);
+});
+
+test('the working deputy holds the role once and gives it back with the work', async () => {
+  const f=setup(); let answer;
+  const ask=globalThis.ask;
+  globalThis.ask=async (...args) => { await new Promise(done=>{answer=done}); return ask(...args); };
+  const first=main();
+  while(!answer) await new Promise(setImmediate);
+  await main(); await main();
+  assert.equal(f.joins.length,1);
+  assert.equal(f.joins[0].role,'deputy');
+  assert.equal(f.joins[0].topic,'project');
+  assert.equal(f.joins[0].session,'session:deputy');
+  answer(); await first;
+  assert.equal(f.rows[0].value.phase,'answered');
+  f.time=reset; await main(); await main();
+  assert.equal(f.joins.length,2);
+  assert.equal(f.joins[1].release,true);
+  assert.equal(f.deliveries.length,1);
 });
