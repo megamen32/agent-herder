@@ -196,6 +196,48 @@ fn table_the_receipt_is_the_new_own_row_with_the_sent_text() {
 }
 
 #[test]
+fn a_new_own_row_confirms_a_rendered_uri_autolink_but_not_other_text() {
+    let source = "> Fixture <demo:sample> arrived.";
+    let rows = json!([
+        {"id":"old","own":true,"text":"Fixture demo:sample arrived."},
+        {"id":"other","own":false,"text":"Fixture demo:sample arrived."},
+        {"id":"different","own":true,"text":"Fixture demo:other arrived."},
+        {"id":"new","own":true,"text":"Fixture demo:sample arrived."},
+    ]);
+    assert_eq!(receipt(&json!(["old"]), &rows, source).as_deref(), Some("new"));
+    assert_eq!(receipt(&json!(["old","new"]), &rows, source), None);
+    // The secondary rendered-Markdown comparison ignores both angle brackets,
+    // symmetrically with its existing punctuation rule.
+    for (source, drawn) in [
+        ("Compare 2 < 3", "Compare 2 3"),
+        ("Compare 2 > 3", "Compare 2 3"),
+        ("Fixture `<demo:sample>` arrived.", "Fixture demo:sample arrived."),
+        (r"Fixture \<demo:sample> arrived.", "Fixture demo:sample arrived."),
+    ] {
+        assert_eq!(receipt(&json!([]), &json!([{"id":"new","own":true,"text":drawn}]), source).as_deref(), Some("new"), "{source}");
+    }
+    for (source, drawn) in [
+        ("Fixture <demo:sample> arrived.", "Fixture demo:other arrived."),
+        ("Compare 2 < 3", "Compare 2 4"),
+    ] {
+        assert_eq!(receipt(&json!([]), &json!([{"id":"wrong","own":true,"text":drawn}]), source), None, "{source}");
+    }
+}
+
+#[test]
+fn a_new_own_row_confirms_an_autolink_beside_inline_code() {
+    let source = "> Fixture <demo:sample> beside `word`.";
+    let rows = json!([
+        {"id":"old","own":true,"text":"Fixture demo:sample beside word."},
+        {"id":"foreign","own":false,"text":"Fixture demo:sample beside word."},
+        {"id":"different","own":true,"text":"Fixture demo:other beside word."},
+        {"id":"new","own":true,"text":"Fixture demo:sample beside word."},
+    ]);
+    assert_eq!(receipt(&json!(["old"]), &rows, source).as_deref(), Some("new"));
+    assert_eq!(receipt(&json!(["old","new"]), &rows, source), None);
+}
+
+#[test]
 fn the_room_id_comes_from_the_tbo_document_only() {
     assert_eq!(room_id(&json!({"messaging_room_id": TAIL})), Some(TAIL));
     assert_eq!(room_id(&json!({"messaging_room_id": "nope"})), None);

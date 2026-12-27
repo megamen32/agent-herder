@@ -271,7 +271,7 @@ fn seen(text: &str) -> String {
             parts.fold(first, |shown, part| shown + part.split_once(')').map_or(part, |(_, after)| after))
         })
         .flat_map(|line| line.chars().collect::<Vec<_>>())
-        .filter(|c| !c.is_whitespace() && !"*_`#>-+~|[]()\\•".contains(*c))
+        .filter(|c| !c.is_whitespace() && !"*_`#<>-+~|[]()\\•".contains(*c))
         .collect()
 }
 
@@ -292,7 +292,10 @@ pub fn receipt(before: &Value, rows: &Value, text: &str) -> Option<String> {
         .collect();
     new.iter()
         .find(|(_, said)| squash(said) == wanted)
-        .or_else(|| new.iter().find(|(_, said)| !seen(said).is_empty() && seen(said) == seen(text)))
+        .or_else(|| {
+            let wanted = seen(text);
+            new.iter().find(|(_, said)| !wanted.is_empty() && seen(said) == wanted)
+        })
         .map(|(id, _)| (*id).to_owned())
 }
 
