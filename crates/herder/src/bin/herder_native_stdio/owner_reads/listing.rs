@@ -200,6 +200,7 @@ fn registry_list_fallback(failure: ReadFailure, project: Option<&str>, scope: Op
     project.is_none() && parent.is_none() && matches!(scope, None | Some("mine" | "all"))
         && matches!(failure, ReadFailure::QueueTimeout | ReadFailure::RpcTimeout | ReadFailure::Closed
             | ReadFailure::Unavailable | ReadFailure::Remote | ReadFailure::RateLimited(_) | ReadFailure::Paused(_, _)
+            | ReadFailure::BusyReadingHistory
             | ReadFailure::Why("runner_busy_with_a_write" | "browser_tabs_unreadable" | "tab_claim_failed"
                 | "tab_create_queue_timeout" | "anchor_open_paused" | "chat_not_on_the_anchor"))
 }
@@ -209,7 +210,7 @@ fn registry_list_fallback_is_only_for_transient_unfiltered_observations() {
     use ReadFailure::*;
     for (failure, allowed) in [(QueueTimeout,true), (RpcTimeout,true), (Closed,true),
         (Unavailable,true), (Remote,true), (Paused("local_read_pause",Some(1000)),true),
-        (Why("runner_busy_with_a_write"),true), (RateLimited(Some(1000)),true),
+        (Why("runner_busy_with_a_write"),true), (BusyReadingHistory,true), (RateLimited(Some(1000)),true),
         (Identity,false), (Protocol,false), (Missing,false), (Unsupported,false),
         (Why("tab_identity_failed"),false)] {
         assert_eq!(registry_list_fallback(failure,None,None,None),allowed);
