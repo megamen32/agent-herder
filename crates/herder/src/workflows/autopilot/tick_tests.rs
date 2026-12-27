@@ -10,7 +10,10 @@ fn autopilot_leader_expiry_at_progress_boundary() {
     let deadline = c.runtime.run.as_ref().unwrap().state.last_progress_at + PROGRESS_TIMEOUT_S;
     assert!(expiry(&mut c, deadline - 1).is_none());
     let effects = expiry(&mut c, deadline).unwrap();
-    assert!(matches!(effects.as_slice(), [Effect::StopRun { reason, .. }] if reason == "leader timed out"));
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::StopRun { reason, .. }, Effect::CallbackFinish { .. }] if reason == "leader timed out"
+    ));
 }
 
 #[test]
