@@ -116,11 +116,12 @@ async fn workflow_native_exec_cancel_waits_for_child_tree_and_preserves_foreign_
     let f = Fixture::new();
     let app = f.application();
     app.start_tick();
-    let mut foreign = std::process::Command::new("/bin/sleep")
+    let mut foreign = tokio::process::Command::new("/bin/sleep")
+        .kill_on_drop(true)
         .arg("30")
         .spawn()
         .unwrap();
-    let id=f.save_run(&app,"native-cancel",r#"export default async function main() { return await exec({argv:["/bin/sh","-c","sleep 30 & echo $! > child.pid; wait"],timeoutMs:60000}); }"#,json!({})).await;
+    let id=f.save_run(&app,"native-cancel",r#"export default async function main() { return await exec({argv:["/bin/sh","-c","sleep 30 & echo $! > child.tmp && mv child.tmp child.pid; wait"],timeoutMs:60000}); }"#,json!({})).await;
     tokio::time::timeout(Duration::from_secs(10), async {
         while !f.workspace.join("child.pid").exists() {
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -152,8 +153,7 @@ async fn workflow_native_exec_cancel_waits_for_child_tree_and_preserves_foreign_
         foreign.try_wait().unwrap().is_none(),
         "foreign process must not be signalled"
     );
-    foreign.kill().unwrap();
-    foreign.wait().unwrap();
+    foreign.kill().await.unwrap();
 }
 
 #[tokio::test]
