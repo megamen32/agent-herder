@@ -1,5 +1,74 @@
 use super::*;
 
+    fn hermes_trace() -> (String, Value) {
+        let trace = json!({
+            "schema": "agent-herder.hermes-cli-trace.v1",
+            "session_id": "native-owned", "native_session_id": "cli-session",
+            "status": "running", "timeout_ms": 60000, "timed_out": false,
+            "termination_reason": null,
+            "execution": {"provider":"fixture", "reasoning":"high", "toolsets":"terminal"},
+            "stdout": "Привет stdoutneedle\n", "stderr": "stderrneedle [REDACTED]\n"
+        });
+        let text = format!("{trace}\n");
+        let mut raw = raw_text(&text, false);
+        raw["source"] = json!({
+            "kind":"observed-cli-output", "location":"hermes:cli:cli-session", "format":"json"
+        });
+        raw["limitations"] = json!(["Bounded CLI streams only; no native Hermes events."]);
+        (text, raw)
+    }
+
+    #[test]
+    fn hermes_cli_trace_v1_is_archived_and_searchable_as_opaque_output() {
+        let mut f = Fixture::new();
+        f.policy.harness = "hermes".into();
+        let address = f.own();
+        f.index_v5();
+        let (text, raw) = hermes_trace();
+        let denied = payload(f.invoke(export("native-owned", catalog::ExportFormat::Native), never));
+        assert_eq!(denied["code"], "unauthorized");
+        let exported = payload(f.invoke(
+            export("owned", catalog::ExportFormat::Native),
+            |method, params| {
+                assert_eq!(method, "getRawTranscript");
+                assert_eq!(params, json!({"id":"native-owned"}));
+                Ok(raw.clone())
+            },
+        ));
+        let inline = STANDARD.decode(exported["bytes_base64"].as_str().unwrap()).unwrap();
+        assert_eq!(inline, text.as_bytes());
+        let handle = &exported["handle"];
+        assert_eq!(fs::read(handle["path"].as_str().unwrap()).unwrap(), inline);
+        let manifest: Value = serde_json::from_slice(
+            &fs::read(handle["manifestPath"].as_str().unwrap()).unwrap(),
+        ).unwrap();
+        assert_eq!(manifest["target"]["sessionId"], "native-owned");
+        assert_eq!(manifest["target"]["harness"], "hermes");
+        for field in ["source", "complete", "timestampCoverage", "limitations"] {
+            assert_eq!(exported[field], raw[field]);
+            assert_eq!(manifest["target"][field], raw[field]);
+        }
+        assert_eq!(exported["digest"]["counts"]["messages"], 0);
+        assert_eq!(exported["digest"]["recent"], json!([]));
+        assert_eq!(exported["indexing"], json!({"status":"indexed","content_truncated":true}));
+        for marker in ["stdoutneedle", "stderrneedle"] {
+            let found = payload(f.invoke(search(marker), |method, _| match method {
+                "listSessions" => Ok(json!([])),
+                _ => Err(ReadError("offline".into())),
+            }));
+            assert_eq!(found["refresh"]["failures"][0]["code"], "source_unavailable");
+            assert_eq!(found["coverage"], "partial");
+            assert_eq!(found["total_hits"], 1);
+            assert_eq!(found["hits"][0]["session_ref"], "owned");
+        }
+        let db = read_store(&f.policy).unwrap();
+        let roles: String = db.query_row(
+            "SELECT group_concat(role) FROM session_search_messages WHERE session_ref=?1",
+            [index::canonical_session_ref(&address).unwrap()], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(roles, "legacy");
+    }
+
     #[test]
     fn qoder_complete_observation_removes_rows_missing_from_the_new_file() {
         use herder::application::scoped_stop::registration::{BoundedSessionProbe, RegistrationRequest};
@@ -125,7 +194,8 @@ use super::*;
 
     #[test]
     fn skipped_opaque_export_is_not_reported_or_counted_as_indexed() {
-        let f = Fixture::new();
+        let mut f = Fixture::new();
+        f.policy.harness = "hermes".into();
         let address = f.own();
         f.index(&[]);
         let authority = ScopedAuthority::new(
@@ -156,11 +226,10 @@ use super::*;
             )
             .unwrap();
         }
-        let exported = payload(
-            f.invoke(export("owned", catalog::ExportFormat::Native), |_, _| {
-                Ok(raw_text("opaque new text", true))
-            }),
-        );
+        let (_, trace) = hermes_trace();
+        let exported = payload(f.invoke(
+            export("owned", catalog::ExportFormat::Native), |_, _| Ok(trace.clone()),
+        ));
         assert_eq!(exported["indexing"]["status"], "not_indexed");
         assert_eq!(exported["indexing"]["code"], "normalized_index_preserved");
         let refreshed = payload(f.invoke(search("normalizedneedle"), |method, _| {
@@ -170,6 +239,8 @@ use super::*;
                 Ok(raw_text("opaque new text", true))
             }
         }));
+        assert_eq!(refreshed["total_hits"], 1);
+        assert_eq!(refreshed["hits"][0]["session_ref"], "owned");
         assert_eq!(refreshed["refresh"]["indexed"], 0);
         assert_eq!(
             refreshed["refresh"]["failures"][0]["code"],
