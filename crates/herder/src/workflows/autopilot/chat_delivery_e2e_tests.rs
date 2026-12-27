@@ -455,7 +455,7 @@ fn a_correction_names_the_app_and_the_model_of_the_account_settings() {
         let sent: Vec<String> = owner.calls.lock().unwrap().iter().map(|(_, _, text)| text.clone()).collect();
         let expected = format!("{start}{}", prompts::correction_text(true, "Выполни шаг 2"));
         assert_eq!(sent, vec![expected.clone(), expected], "{mention}");
-        assert_eq!(*owner.models.lock().unwrap(), vec![model.map(str::to_owned); 2], "{mention}");
+        assert_eq!(*owner.models.lock().unwrap(), vec![Some(model.unwrap_or("6.2 Sol Instant").to_owned()); 2], "{mention}");
         // The leader's list of sent corrections keeps its own words.
         assert_eq!(record(&app).runtime.run.unwrap().state.corrections[0].text, "Выполни шаг 2");
     }

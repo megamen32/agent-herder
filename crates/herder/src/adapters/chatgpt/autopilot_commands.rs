@@ -135,6 +135,25 @@ pub fn first_result(messages: &[NormalizedMessage]) -> Option<NormalizedMessage>
     messages.iter().find(|message| is_result(message)).cloned()
 }
 
+/// Only observed picker equivalents. A missing user slug can be supplied by the
+/// single finished reply in this turn. Ambiguous or unfamiliar evidence stays unset.
+pub(crate) fn turn_model(user: &NormalizedMessage, replies: &[NormalizedMessage]) -> Option<&'static str> {
+    let reply = match replies {
+        [] => None,
+        [answer] if is_result(answer) => answer.model.as_deref(),
+        _ => return None,
+    };
+    let slug = match (user.model.as_deref(), reply) {
+        (Some(a), Some(b)) if a != b => return None,
+        (selected, answered) => selected.or(answered)?,
+    };
+    match slug {
+        "gpt-6-2" => Some("6.2 Sol Instant"),
+        "gpt-6-2-thinking-wm" => Some("6.2 Sol Medium"),
+        _ => None,
+    }
+}
+
 /// Pure: the task body of a command message, the text after the command word, trimmed. A body on the
 /// command line and one on the lines below it are both the task.
 pub fn task_body(text: &str) -> Option<&str> {
