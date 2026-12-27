@@ -1,9 +1,11 @@
-//! The web UI: one folder that nginx and herder read, a release per version, and the pointer `current` that a
-//! reviewed root script moves. A failure leaves the UI that is there; it never undoes the rollout.
+//! The web UI: one folder that nginx and herder read, a release per version, the link `current` to the served one, and
+//! `retained/assets`, where a page opened before a rollout still finds its files. The folder belongs to the user who
+//! rolls out. A failure leaves the UI that is there; it never undoes the rollout.
 use crate::edge::{self, Place, Res};
-use std::path::Path;
-
-const SWITCH: &str = "/usr/local/sbin/bezharness-dev-ui-switch";
+use std::fs::{self, Permissions};
+use std::io::ErrorKind;
+use std::os::unix::fs::{symlink, PermissionsExt};
+use std::path::{Path, PathBuf};
 
 /// The scripts and styles a page loads from `/assets/`.
 fn assets(html: &str) -> Vec<&str> {
@@ -36,42 +38,69 @@ fn step(current: &str, sha: &str, installed: bool) -> Step {
 /// Makes the UI of `sha` the served one; `files` is the UI as CI built it. A mismatch is switched back.
 pub fn publish(place: &Place, sha: &str, files: &Path) -> Res<()> {
     let release = place.ui.join(sha);
-    let current = edge::at(&place.ui, std::fs::read_link(place.ui.join("current")))?;
+    let current = edge::at(&place.ui, fs::read_link(place.ui.join("current")))?;
     let current = edge::text(&current);
     match step(&current, sha, release.exists()) {
         Step::Nothing => return Ok(()),
         Step::Switch => {}
-        Step::Install => install(files, &release)?,
+        Step::Install => install(files, &place.ui, sha)?,
     }
-    switch(sha, &current)?;
+    switch(&place.ui, sha)?;
     let served = edge::read(&place.ui.join("current/index.html"))?;
     let missing = unserved(&edge::read(&release.join("index.html"))?, &served).join(", ");
     if missing.is_empty() {
         return Ok(());
     }
-    switch(&current, sha)?;
+    switch(&place.ui, &current)?;
     Err(format!("the served page does not load {missing}; switched back to {current}"))
 }
 
-fn install(files: &Path, release: &Path) -> Res<()> {
-    let folder = edge::text(&release.join("assets"));
-    // The page first: without it nothing is installed that a later try would take for complete.
-    let index = files.join("index.html");
-    edge::read(&index)?;
-    sudo(&["install", "-d", "-m", "755", &edge::text(release), &folder])?;
-    let list = edge::at(files, std::fs::read_dir(files.join("assets")))?;
-    let list: Vec<String> = list.flatten().map(|f| edge::text(&f.path())).collect();
-    let words = ["install", "-m", "644"].into_iter().chain(list.iter().map(String::as_str)).chain([folder.as_str()]);
-    sudo(&words.collect::<Vec<_>>())?;
-    sudo(&["install", "-m", "644", &edge::text(&index), &edge::text(&release.join("index.html"))])
+/// Laid out beside the releases and renamed, so a release that exists is a whole one.
+fn install(files: &Path, ui: &Path, sha: &str) -> Res<()> {
+    let part = ui.join(format!(".part-{sha}"));
+    let _ = fs::remove_dir_all(&part);
+    folder(&part.join("assets"))?;
+    folder(&part)?;
+    for file in listed(&files.join("assets"))?.into_iter().chain([files.join("index.html")]) {
+        let to = part.join(edge::at(&file, file.strip_prefix(files).map_err(std::io::Error::other))?);
+        edge::at(&file, fs::copy(&file, &to))?;
+        edge::at(&to, fs::set_permissions(&to, Permissions::from_mode(0o644)))?;
+    }
+    retain(ui, &part)?;
+    edge::at(&part, fs::rename(&part, ui.join(sha)))
 }
 
-fn switch(sha: &str, from: &str) -> Res<()> {
-    sudo(&[SWITCH, "--sha", sha, "--expect", from])
+/// A folder that nginx, another user, can read.
+fn folder(path: &Path) -> Res<()> {
+    edge::at(path, fs::create_dir_all(path))?;
+    edge::at(path, fs::set_permissions(path, Permissions::from_mode(0o755)))
 }
 
-fn sudo(words: &[&str]) -> Res<()> {
-    edge::run("sudo", &[&["-n"], words].concat()).map(drop)
+fn listed(path: &Path) -> Res<Vec<PathBuf>> {
+    Ok(edge::at(path, fs::read_dir(path))?.flatten().map(|file| file.path()).collect())
+}
+
+/// File names carry a hash of the content, so one that lies there already is the same file.
+fn retain(ui: &Path, release: &Path) -> Res<()> {
+    let kept = ui.join("retained/assets");
+    folder(&kept)?;
+    folder(&ui.join("retained"))?;
+    for file in listed(&release.join("assets"))? {
+        let to = kept.join(file.file_name().unwrap_or_default());
+        match fs::hard_link(&file, &to) {
+            Err(e) if e.kind() != ErrorKind::AlreadyExists => return edge::at(&to, Err(e)),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// The new link replaces the old one in one step.
+fn switch(ui: &Path, sha: &str) -> Res<()> {
+    let part = ui.join(".part-current");
+    let _ = fs::remove_file(&part);
+    edge::at(&part, symlink(sha, &part))?;
+    edge::at(&part, fs::rename(&part, ui.join("current")))
 }
 
 #[cfg(test)]

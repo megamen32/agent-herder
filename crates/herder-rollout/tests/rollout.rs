@@ -23,8 +23,7 @@ case "$name $*" in
   *"artifacts/2/zip"*)
     if [ -e "$M/torn" ]; then rm "$M/torn"; head -c 20 "$M/bin.zip"; exit 1; fi; cat "$M/bin.zip";;
   "git "*"worktree add"*) mkdir -p "$M/agents-projects/agent-herder/.worktrees/rollout";;
-  "sudo -n install "*) shift; exec "$@";;
-  "sudo -n "*ui-switch*) [ "$(readlink "$M/web/current")" = "$6" ] && ln -sfn "$4" "$M/web/current";;
+  "sudo "*) exit 1;;
   "systemctl "*MainPID*) echo 100;;
   "systemd-run "*)
     while [ $# -gt 0 ] && [ "${1#--}" != "$1" ]; do
@@ -196,6 +195,11 @@ fn one_command_installs_the_newest_green_main_and_moves_the_adapters_that_run_it
     assert_eq!(fs::read(m.at(".local/bin/herder-rollout")).unwrap(), b"me", "the next rollout uses the new command");
 
     assert_eq!(fs::read(m.at("web/current/assets/new-1.js")).unwrap(), b"new page");
+    assert_eq!(fs::read(m.at("web/retained/assets/new-1.js")).unwrap(), b"new page", "an open page finds its files after the next rollout");
+    let mode = |path: &str| fs::metadata(m.at(path)).unwrap().permissions().mode() & 0o777;
+    let modes = ["web/current/", "web/current/assets", "web/current/index.html", "web/current/assets/new-1.js"].map(mode);
+    assert_eq!(modes, [0o755, 0o755, 0o644, 0o644], "nginx runs as another user");
+    assert!(!m.calls().contains("sudo"), "{}", m.calls());
 
     let (code, said) = m.run(&["apply"]);
     assert_eq!((code, said.trim()), (0, format!("already running: {NEW}").as_str()));

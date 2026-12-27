@@ -185,14 +185,14 @@ node/store/authority/administrators/remote settings. Откат восстана
 ## Веб-UI: один каталог для nginx и herder-http
 
 Публичный сайт (nginx) и herder-http читают один и тот же каталог
-`/var/www/agent-herder-ui/current`: неизменяемый релиз `<sha>` под root, указатель
-переключает проверенный root-скрипт `bezharness-dev-ui-switch`. `dist/web-static` в
+`/var/www/agent-herder-ui/current`: неизменяемый релиз `<sha>` и указатель
+на него. Каталог принадлежит пользователю, который выкатывает (`roomhacker`), root не нужен. `dist/web-static` в
 checkout, это символическая ссылка на `current` (herder-http по-прежнему стартует с
 `--web-root .../dist/web-static`), отдельной копии статики больше нет.
 
 UI ставит команда [`herder-rollout`](rollout.md) после рестарта (`crates/herder-rollout/src/ui.rs`): готовые файлы из CI
-(артефакт `web-static`) ложатся релизом `/var/www/agent-herder-ui/<sha>` (`sudo install`, root:root 0755/0644), `current`
-переключается (`--expect` прежний sha), и страница, которую реально отдаёт `current/index.html`, сверяется с поставленной.
+(артефакт `web-static`) ложатся релизом `/var/www/agent-herder-ui/<sha>` (0755/0644), его файлы остаются и в
+`retained/assets` для уже открытых страниц, `current` переключается, и страница, которую реально отдаёт `current/index.html`, сверяется с поставленной.
 При несовпадении указатель возвращается на прежний sha. Ошибка этого шага видна строкой `attention:`, но выкат не
 отменяет. На сервере UI не собирается. `herder-rollout back` возвращает и UI. Сам `rollout-rust-http.py` UI не трогает.
-Вручную: `sudo bezharness-dev-ui-switch --sha <прежний> --expect <текущий>`.
+Вручную: `cd /var/www/agent-herder-ui && ln -s <прежний> .next && mv -T .next current`.
