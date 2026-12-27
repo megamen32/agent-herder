@@ -144,6 +144,10 @@ impl ServerHandler for ScopedTaskServer {
             };
             let mut handle = CreateTaskResult::new(task.task.task);
             handle.meta = task.meta;
+            if !is_create && let Some(warnings) = content.get("warnings") {
+                handle.meta.get_or_insert_with(rmcp::model::MetaObject::new)
+                    .0.insert("warnings".into(), warnings.clone());
+            }
             return Ok(handle.into());
         }
 
@@ -160,7 +164,7 @@ impl ServerHandler for ScopedTaskServer {
             let pending = super::working::pending_create_result(id, session.as_deref());
             return Ok(carry_warnings(pending, content).into());
         }
-        Ok(self.completed_tool_result(id, is_create).await.into())
+        Ok(carry_warnings(self.completed_tool_result(id, is_create).await, content).into())
     }
     async fn get_task(
         &self,
