@@ -35,7 +35,7 @@
 
 - [x] ChatGPT model choice: the adapter selects any picker model before each send (decisions in `native/model_step.rs`, `model-picker.js` is DOM I/O only). Source: a session or workflow `settings.model` (forwarded only to adapters that declare `browserFeatures.modelSwitch`; other settings stay Codex-only), then the owner setting `AGENT_HERDER_CHATGPT_MODEL`, then `6.2 Sol Instant`. Empty or `current` keeps the page choice.
 
-- [ ] ChatGPT foreign draft follow-up (#454): migrate the remaining browser draft decision/parser policy and JS tests to Rust; keep the existing browser DOM bridge limited to observation/mutation. Carry correlated recovery warnings through rejected/unknown AHAP results and receipt readback, not only successful admission. Separate confirmation of attachment loss from formatting loss; support the canonical events-only producer configuration. Make the reservation replacement retryable only with a durable pre-click refusal proof; do not silently allocate for an arbitrary missing reservation. Do not send live ChatGPT messages in acceptance tests unless separately authorized.
+- [ ] ChatGPT foreign draft follow-up (#454): migrate the remaining browser draft decision/parser policy and JS tests to Rust; keep the existing browser DOM bridge limited to observation/mutation. Separate confirmation of attachment loss from formatting loss; support the canonical events-only producer configuration. Make the reservation replacement retryable only with a durable pre-click refusal proof; do not silently allocate for an arbitrary missing reservation. Do not send live ChatGPT messages in acceptance tests unless separately authorized.
 - [x] ChatGPT Maha: guard against new adapter JavaScript files in CI; keep rendered receipt policy in Rust and browser expressions limited to DOM I/O (#416). (PR #748)
 
 - [x] Panel listing: moved cache replacement, retention and invalidation out of the async worker into a pure, table-tested policy (#353).
@@ -91,8 +91,6 @@
 # Browser tab ownership follow-up
 
 - ChatGPT's bezbrowser transport uses the shared `crates/herder/src/adapters/browser/page.rs` connection, not the browser-chat parent sender. Apply the same remembered-tab/owner-label resolver there, including restart recovery, deterministic handling of duplicate owned tabs, and lease renewal without closing the owned tab. Preserve its existing session and target identity guarantees and add focused pure decision tests before changing the shared transport.
-- After a confirmed pre-input failure, retry another eligible tab / create a new one instead of re-picking the broken one.
-- Rolling back the herder binary with the same tabs.json: old version reads the new memory format as empty (back-compat: keep numeric id alongside).
 
 # Workflow step/resume/leader follow-ups (PRs #273, #274; 2026-12-11)
 
@@ -194,10 +192,6 @@
 - [ ] Источники незавершённой работы (`crates/herder/src/adapters/unfinished/`) читают файлы харнессов напрямую. Внешний адаптер отдать свои цели и дела пока не может: нужен метод в AHAP.
 - [ ] Цели Claude Code снаружи не видны, Hermes, Qoder и MiniMax не подключены. Дела проекта из OpenChamber (`context.json`) видны на экране незаконченной работы.
 - [ ] Экран видит хранилища только той машины, где работает herder-http.
-
-### Вкладки раннера и отказ до отправки (23.12)
-- Tab labels and the lanes of a runner (found 2026-12-23 on pro100): read tabs (`with_opened_tab`) and tabs opened to send into a chat nobody has open (`open_chat_tab`) are created without a route label, so a runner that dies between "open" and "close" leaves them for good; they count only toward the ceiling now. Give them a label (kind read) at creation, make the label principal the same for the main and the `-quick` lane of one profile, and let a restarted runner close its own unleased orphans. Nothing unlabeled is closed automatically.
-- A create that fails before the message is sent must answer `not_submitted` with a reason, never `outcome_unknown` (pro100 at the tab limit answered `outcome_unknown` in 4-6 s). The `chatgpt rpc method=… error=…` line in native-diag shows which step it is; add a stand test at that step.
 
 ### Удаление TS-адаптеров Hermes и Qoder (23.12)
 - [ ] Канарейка Hermes переведена на AHAP (`scripts/native-hermes-herder.mjs` говорит с `herder_hermes_ahap` по JSON-RPC, `native-hermes-canary.py` считает хеш бинаря). Живой прогон на сервере-44 не делался. Проверить на стенде. Отличия от TS-версии: терминальное событие `nativeType` теперь `cli-completed` (TS давал `cli-exit`), проверка транскрипта идёт через `JSON.stringify`, потому что Rust отдаёт массив строк, а не строку.
