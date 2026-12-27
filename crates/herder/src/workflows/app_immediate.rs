@@ -18,6 +18,10 @@ impl WorkflowApplication {
             effect();
             return Ok(Value::Null);
         }
+        #[cfg(test)]
+        if call.kind == "autopilot.run" && let Some(effect) = &self.immediate_test_effect {
+            effect();
+        }
         let Some(host) = &self.host else {
             if !call.kind.starts_with("state.") {
                 return Err("workflow host is unavailable".into());

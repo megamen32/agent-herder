@@ -154,8 +154,8 @@ pub(super) fn application_owing(directory: &std::path::Path, owner: &Arc<Owner>,
     application_with(directory, owner, record, claude)
 }
 
-/// The application with one stored chat record.
-fn application_with(directory: &std::path::Path, owner: &Arc<Owner>, mut record: ChatRecord, claude: &Arc<Claude>) -> WorkflowApplication {
+/// The application over what `directory` already stores, as after a restart of herder.
+pub(super) fn reopened(directory: &std::path::Path, owner: &Arc<Owner>, claude: &Arc<Claude>) -> WorkflowApplication {
     let host = WorkflowHost {
         identity: ConnectionIdentity::new(Caller::Principal(VerifiedPrincipal { id: PrincipalId("owner".into()) }), None),
         create: owner.clone(),
@@ -170,6 +170,12 @@ fn application_with(directory: &std::path::Path, owner: &Arc<Owner>, mut record:
     };
     let app = WorkflowApplication::open(&directory.join("owner.db")).unwrap().with_host(host);
     tick_edge::register(&app.workflows, true).unwrap();
+    app
+}
+
+/// The application with one stored chat record.
+fn application_with(directory: &std::path::Path, owner: &Arc<Owner>, mut record: ChatRecord, claude: &Arc<Claude>) -> WorkflowApplication {
+    let app = reopened(directory, owner, claude);
     record.version = 1;
     let store = edge::WorkflowEdge { application: &app, selected: tick_edge::selected(&app.workflows).unwrap(), profile: "maha", chat: &record.chat };
     let (_, token) = store.load("maha", &record.chat).unwrap();
