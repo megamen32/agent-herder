@@ -250,6 +250,7 @@ impl Ownership {
             b.journal = b.store.lifecycle(&b.journal, || Ok(Step::PanelBound))?;
             adapters.push(json!({"node":b.node,"instance":b.instance,"harness":b.kind,"owner":"rust","generation":b.journal.generation}));
         }
+        self.drain.track_panels(self.bindings.iter().map(|b| b.store.journal_name()));
         Ok(Some(
             json!({"launcher":"rust","generation":launcher.generation,"adapters":adapters}),
         ))
@@ -277,6 +278,7 @@ impl Ownership {
         }
         for b in self.bindings {
             b.store.lifecycle(&b.journal, || Ok(Step::PanelExited))?;
+            self.drain.panel_exited();
         }
         Ok(())
     }
