@@ -2,7 +2,7 @@
 //! is left. Goals live in the topic file next to the letters but are read
 //! separately.
 
-use super::channel::{Channel, Goal, GoalState, Task, TodoState, gain, plan_hint, standing};
+use super::channel::{Channel, Goal, GoalState, Task, TodoState, gains, plan_hint, standing};
 #[cfg(unix)]
 use super::harness_lists::lists_json;
 use super::harness_lists::lists_text;
@@ -139,7 +139,9 @@ fn shown_tasks(channel: &Channel, all: bool) -> Vec<&Task> {
         GoalState::Active => 3,
         GoalState::Done | GoalState::Cancelled => 4,
     };
-    tasks.sort_by(|a, b| (rank(a), gain(channel, a), &a.goal.since).cmp(&(rank(b), gain(channel, b), &b.goal.since)));
+    let gains = gains(channel);
+    let key = |task: &Task| (rank(task), gains.get(&task.id.trim().to_lowercase()).copied(), task.goal.since.clone());
+    tasks.sort_by_cached_key(|task| key(task));
     tasks
 }
 

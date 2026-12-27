@@ -131,11 +131,22 @@ pub fn chains(channel: &Channel) -> BTreeMap<String, u32> {
     }
 }
 
-/// The best gain an open item leads to: its own or that of an item waiting for it.
-pub fn gain(channel: &Channel, task: &Task) -> Gain {
-    let key = task_key(&task.id);
-    let waiting = channel.tasks.values().filter(|other| other.goal.state.open() && waits_for(channel, &other.id, &key));
-    waiting.chain([task]).map(|task| task.gain.unwrap_or_default()).min().unwrap_or_default()
+/// The best gain each open item leads to: its own or that of an item waiting for it.
+pub fn gains(channel: &Channel) -> BTreeMap<String, Gain> {
+    let mut gains = BTreeMap::new();
+    // The best first, so every item is settled the first time it is met.
+    for gain in [Gain::Owner, Gain::Upkeep, Gain::Tidy] {
+        let own = channel.tasks.values().filter(|task| task.goal.state.open() && task.gain.unwrap_or_default() == gain);
+        let mut next: Vec<&Task> = own.collect();
+        while let Some(task) = next.pop() {
+            let key = task_key(&task.id);
+            if !gains.contains_key(&key) {
+                gains.insert(key, gain);
+                next.extend(task.after.iter().filter_map(|id| open(channel, id)));
+            }
+        }
+    }
+    gains
 }
 
 /// The items that may start once `closed` is closed.

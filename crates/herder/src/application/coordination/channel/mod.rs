@@ -36,7 +36,7 @@ pub use model::{
 };
 pub use address::{AddressKind, AddressLine, RoleStatus, TERM_MS, decide_aliases, decide_role, find_project, renewal};
 pub use tag::{TAGS, Tag};
-pub use plan::{Gain, Size, chains, gain, plan_hint};
+pub use plan::{Gain, Size, chains, gains, plan_hint};
 pub use task::{Clock, Task, TaskLine, decide_task};
 pub use parse::{Parsed, fold, line_id, parse_line, render_entry};
 pub use wake::{

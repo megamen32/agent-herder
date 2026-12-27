@@ -3,7 +3,7 @@
 //! answer means for the item. The workflow `example.hand-out` only carries
 //! them to the models and back.
 
-use super::channel::{Channel, GoalState, Size, Standing, Task, chains, gain, standing};
+use super::channel::{Channel, GoalState, Size, Standing, Task, chains, gains, standing};
 use super::worker_models::{self, Place, WorkerModels};
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
@@ -28,9 +28,9 @@ pub fn startable(channel: &Channel, topic: &str, models: &WorkerModels, parallel
     let of = |wanted| move |task: &&Task| standing(channel, task, now_ms) == wanted;
     let ours = |task: &&Task| task.assignee.as_deref().is_some_and(|who| who.starts_with(HANDS));
     let busy = channel.tasks.values().filter(of(Standing::Held)).filter(ours).count();
-    let chains = chains(channel);
+    let (chains, gains) = (chains(channel), gains(channel));
     let mut free: Vec<(&String, &Task)> = channel.tasks.iter().filter(|(_, task)| of(Standing::Free)(task)).collect();
-    free.sort_by_key(|(key, task)| (gain(channel, task), Reverse(chains.get(*key).copied())));
+    free.sort_by_key(|(key, _)| (gains.get(*key).copied(), Reverse(chains.get(*key).copied())));
     let start = |(_, task): (&String, &Task)| {
         let names = worker_models::for_item(models, topic, task.size?);
         let route: Vec<Place> = worker_models::route(models, &names).into_iter().cloned().collect();

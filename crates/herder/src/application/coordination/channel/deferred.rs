@@ -6,7 +6,7 @@
 use super::decide::{PostDecision, PostInput, decide_post};
 use super::goal::GoalState;
 use super::model::{Channel, Kind};
-use super::plan::{chains, closed_before, gain, unmet};
+use super::plan::{chains, closed_before, gains, unmet};
 use super::tag::Tag;
 use super::task::{Clock, Task, member_for, start_of, task_key};
 use chrono::{DateTime, NaiveDate};
@@ -98,11 +98,11 @@ pub fn offers<'a>(channel: &'a Channel, me: &str, now_ms: i64) -> Vec<&'a Task> 
             _ => false,
         })
         .collect();
-    let chains = chains(channel);
+    let (chains, gains) = (chains(channel), gains(channel));
     offers.sort_by_key(|task| {
         let due = due_ms(task).unwrap_or(i64::MAX);
         let chain = chains.get(&task_key(&task.id)).copied().unwrap_or_default();
-        (!mine(task), gain(channel, task), due, std::cmp::Reverse(chain), task.goal.since.clone())
+        (!mine(task), gains.get(&task_key(&task.id)).copied(), due, std::cmp::Reverse(chain), task.goal.since.clone())
     });
     offers
 }

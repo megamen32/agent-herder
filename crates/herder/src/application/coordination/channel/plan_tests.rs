@@ -52,7 +52,7 @@ fn only_work_that_can_start_is_offered_and_the_longest_chain_goes_first() {
 
 #[test]
 fn what_the_owner_notices_goes_first_and_tidying_last() {
-    let gains = [
+    let items = [
         item("split", r#","gain":"tidy","due":"1970-01-01""#),
         item("plain", ""),
         item("button", r#","gain":"owner""#),
@@ -61,10 +61,12 @@ fn what_the_owner_notices_goes_first_and_tidying_last() {
     ]
     .concat();
     // The page needs the api, so the api is worth as much; an overdue split still waits.
-    assert_eq!(offered(&gains), ["api", "button", "plain", "split"]);
+    assert_eq!(offered(&items), ["api", "button", "plain", "split"]);
+    let long: String = (0..2000).map(|n| item(&format!("n{n}"), &format!(r#","after":["n{}"]"#, n + 1))).collect();
+    assert_eq!(gains(&fold(&(long + &item("n2000", r#","gain":"tidy""#))))["n2000"], Gain::Upkeep, "a long chain, in one pass");
     let line = |gain| TaskLine { id: "split".into(), gain, goal: GoalLine { from: "me".into(), note: Some("n".into()), ..GoalLine::default() }, ..TaskLine::default() };
     let clock = Clock { now_ms: 5, at: "t5", new_id: "m" };
-    let after = |gain| decide_task(&fold(&gains), "t", line(gain), &clock).unwrap().task.gain;
+    let after = |gain| decide_task(&fold(&items), "t", line(gain), &clock).unwrap().task.gain;
     assert_eq!((after(None), after(Some(Gain::Owner))), (Some(Gain::Tidy), Some(Gain::Owner)));
 }
 
