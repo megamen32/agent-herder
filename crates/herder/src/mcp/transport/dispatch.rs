@@ -1,5 +1,34 @@
 use super::*;
 
+/// Only diagnostic labels: explicit wire names and admission policy are unchanged.
+fn internal_operation(request: &catalog::Request) -> &'static str {
+    use catalog::{Deliver, Discover, Export, Request, Session, Sessions};
+    match request {
+        Request::Session(Session::Messages { .. }) => "session_messages",
+        Request::Session(Session::Recent { .. }) => "session_recent",
+        Request::Session(Session::Context { .. }) => "session_context",
+        Request::Session(Session::Search { .. }) => "session_search",
+        Request::Session(Session::LastAssistant { .. }) => "session_last_assistant",
+        Request::Session(Session::Attachment { .. }) => "session_attachment",
+        Request::Session(Session::Resolve { .. }) => "session_resolve",
+        Request::Session(Session::Status { .. }) => "session_status",
+        Request::Session(Session::WatchSnapshot { .. }) => "session_watch_snapshot",
+        Request::Sessions(Sessions::List { .. }) => "session_list",
+        Request::Sessions(Sessions::Inventory { .. }) => "session_inventory",
+        Request::Export(Export::Export { options, .. }) if options.observation_only => "session_observation",
+        Request::Export(_) => "session_export",
+        Request::Discover(Discover::Projects { .. }) => "discover_projects",
+        Request::Discover(Discover::Models { .. }) => "discover_models",
+        Request::Discover(Discover::ModelQuotas {}) => "discover_model_quotas",
+        Request::Discover(Discover::Nodes {}) => "discover_nodes",
+        Request::Discover(Discover::Instances { .. }) => "discover_instances",
+        Request::Discover(Discover::Extensions { .. }) => "discover_extensions",
+        Request::Deliver(Deliver::Session { .. }) => "deliver_message",
+        Request::Deliver(Deliver::Receipt { .. }) => "deliver_receipt",
+        _ => request.diagnostic_group(),
+    }
+}
+
 impl NativeServer {
     pub(super) async fn call_application_with_method(
         &self,
@@ -148,7 +177,7 @@ impl NativeServer {
                     Caller::Principal(p) => Some(p.id.0.clone()),
                     _ => None,
                 },
-                method: method.unwrap_or("internal").to_owned(),
+                method: method.unwrap_or_else(|| internal_operation(&request.request)).to_owned(),
             },
         };
         let fresh_create = matches!(
@@ -300,6 +329,40 @@ impl NativeServer {
             Err(_) => Some(CallToolResult::structured_error(
                 json!({"code":"owner_execution_unavailable","effect":if read {"none"} else {"unknown"},"retryable":false}),
             )),
+        }
+    }
+}
+
+#[cfg(test)]
+mod admission_label_tests {
+    use super::*;
+
+    struct LabelProbe;
+    impl ApplicationPort for LabelProbe {
+        fn call<'a>(&'a self, _: &'a ConnectionIdentity, _: catalog::Request) -> ApplicationFuture<'a> {
+            Box::pin(async {
+                let method = ACTIVE_REQUEST.with(|request| request.label.method.clone());
+                Some(CallToolResult::structured(json!({"method":method})))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn internal_owner_admission_names_the_operation_without_payloads() {
+        let app: Arc<dyn ApplicationPort> = Arc::new(LabelProbe);
+        let server = NativeServer::with_application(Caller::Unknown, app.clone()).with_owner_isolation();
+        for (tool, args, observation, explicit, expected) in [
+            ("session_messages", json!({"session_ref":"synthetic-private"}), false, None, "session_messages"),
+            ("session_list", json!({}), false, None, "session_list"),
+            ("session_status", json!({"session_ref":"synthetic-private","include_limit":true}), false, None, "session_status"),
+            ("session_status", json!({"session_ref":"synthetic-private"}), true, None, "session_observation"),
+            ("discover_projects", json!({}), false, None, "discover_projects"),
+            ("session_messages", json!({"session_ref":"synthetic-private"}), false, Some("explicit_method"), "explicit_method"),
+        ] {
+            let mut request = catalog::dispatch(tool, args).unwrap();
+            if observation { request.request = request.request.into_owner_read(); }
+            let reply = server.call_application_with_method(&app, request, explicit).await.unwrap();
+            assert_eq!(reply.structured_content.unwrap()["method"], expected, "{tool}");
         }
     }
 }
