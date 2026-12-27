@@ -455,9 +455,8 @@ pub fn spawn_waker(store: ChannelStore, owners: Owners) {
         Box::pin(async move {
             let status = owners.status(session, json!({})).await;
             let Ok(now) = Context::now("wake".into()) else { return false };
-            // Without readable settings only news stays, by the default longest wait.
             let cooling = tokio::task::spawn_blocking(mailbox_cold::load).await.ok().flatten();
-            (waits.news || cooling.is_some()) && cooling.unwrap_or_default().holds(status.as_ref(), waits, now.now_ms)
+            mailbox_cold::stays(cooling, status.as_ref(), waits, now.now_ms)
         })
     });
     let (asked, mail) = (owners.clone(), store.clone());

@@ -99,6 +99,12 @@ impl Cooling {
     }
 }
 
+/// `Cooling::holds` when the settings may be unreadable (`None`): then news
+/// stays by the defaults and every other letter goes.
+pub fn stays(cooling: Option<Cooling>, status: Option<&Value>, waits: Waits, now_ms: i64) -> bool {
+    (waits.news || cooling.is_some()) && cooling.unwrap_or_default().holds(status, waits, now_ms)
+}
+
 /// Surely in a turn now.
 fn is_running(status: &Value) -> bool {
     status["status_authoritative"] != false && status["status"] == "running"
@@ -159,6 +165,21 @@ mod tests {
             assert!(!cooling.holds(status.as_ref(), news(NOW - 360 * MINUTE_MS), NOW), "no letter waits forever");
         }
         assert!(!cooling.holds(Some(&of("running")), news(NOW), NOW));
+    }
+
+    #[test]
+    fn unreadable_settings_hold_only_news() {
+        let cold = status(json!("m"), 600);
+        // (settings, news, stays)
+        for (cooling, news, held) in [
+            (None, true, true),
+            (None, false, false),
+            (Some(Cooling::default()), true, true),
+            (Some(Cooling::default()), false, true),
+        ] {
+            assert_eq!(stays(cooling.clone(), Some(&cold), Waits { since_ms: NOW, news }, NOW), held, "{cooling:?} {news}");
+        }
+        assert!(!stays(None, Some(&cold), Waits { since_ms: NOW - 360 * MINUTE_MS, news: true }, NOW));
     }
 
     #[test]
