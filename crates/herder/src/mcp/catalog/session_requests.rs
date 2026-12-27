@@ -244,7 +244,7 @@ pub struct ExportOptions {
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Export {
     Export {
-        #[serde(alias = "sessionId")]
+        #[serde(alias = "sessionId", alias = "link")]
         session_ref: String,
         #[serde(default = "native_format")]
         format: ExportFormat,

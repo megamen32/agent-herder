@@ -64,6 +64,11 @@ impl Web {
     }
 
     pub(super) async fn fetch(&self, path: &str, query: &[(&str, &str)], interrupt: bool) -> Result<Value, Fault> {
+        self.fetch_checked(path, query, interrupt).await.map_err(|_| ERROR)
+    }
+
+    pub(super) async fn fetch_checked(&self, path: &str, query: &[(&str, &str)], interrupt: bool) -> Result<Value, super::link::Failure> {
+        use super::link::Failure;
         let url = format!("{}{path}", self.api);
         let req = if interrupt {
             self.client.post(url).json(&json!({}))
@@ -76,21 +81,28 @@ impl Web {
             .header("anthropic-beta", "ccr-byoc-2025-07-29")
             .send()
             .await
-            .map_err(|_| ERROR)?;
+            .map_err(|_| Failure::Unavailable)?;
         if !response.status().is_success() {
-            return Err(ERROR);
+            return Err(match response.status().as_u16() {
+                401 => Failure::Expired,
+                402 | 403 => Failure::Refused,
+                404 => Failure::Missing,
+                429 => Failure::Wait(response.headers().get("retry-after")
+                    .and_then(|v| v.to_str().ok()?.parse().ok()).unwrap_or(30)),
+                _ => Failure::Unavailable,
+            });
         }
         if interrupt {
             return Ok(json!({"ok":true}));
         }
         let mut buf = vec![];
-        while let Some(bytes) = response.chunk().await.map_err(|_| ERROR)? {
+        while let Some(bytes) = response.chunk().await.map_err(|_| Failure::Invalid)? {
             if buf.len() + bytes.len() > 4 * 1024 * 1024 {
-                return Err(ERROR);
+                return Err(Failure::Invalid);
             }
             buf.extend_from_slice(&bytes);
         }
-        serde_json::from_slice(&buf).map_err(|_| ERROR)
+        serde_json::from_slice(&buf).map_err(|_| Failure::Invalid)
     }
 
     async fn get(&self, id: &str) -> Result<Value, Fault> {
@@ -309,7 +321,7 @@ const ACCOUNT: Duration = Duration::from_secs(15);
 /// Leaves room within that for the login and the last page.
 const PATIENCE: Duration = Duration::from_secs(8);
 
-async fn web(api: &str, dir: &Path) -> Result<Web, Fault> {
+pub(super) async fn web(api: &str, dir: &Path) -> Result<Web, Fault> {
     let cli = PathBuf::from(std::env::var_os("CLAUDE_BIN").unwrap_or_else(|| "claude".into()));
     super::login::renew(&cli, dir).await;
     let bytes = tokio::fs::read(dir.join(".credentials.json")).await.map_err(|_| ERROR)?;
@@ -334,6 +346,11 @@ pub(in crate::adapters) async fn request(
     call: Call,
     local: Vec<Value>,
 ) -> (Value, Call, Result<Value, Fault>) {
+    if call.method() == "getSession" && call.params.options.as_ref().is_some_and(|o| o["exportLink"] == true) {
+        let id = call.params.id.clone().unwrap_or_default();
+        let receipt = super::link::run(API, dirs, &id).await;
+        return (rpc, call, Ok(json!({"id":id,"export":receipt})));
+    }
     let result = across(API, &dirs, &call).await;
     let result = if call.method() == "listSessions" {
         Ok(merge(local, result, call.params.options.as_ref().and_then(|o| o["cwd"].as_str())))

@@ -100,3 +100,17 @@ use refresh_turn::RefreshTurn;
 #[cfg(test)]
 #[path = "owner_reads/tests.rs"]
 mod tests;
+
+fn export_link<E>(policy:&OwnerPolicy,instance:&InstanceRef,session_ref:&str,
+    native:&impl Fn(&str,Value)->Result<Value,E>)->Result<Value,&'static str>{
+    if instance.instance_id != "claude-web"
+        || !herder::application::claude_web_parent::owns_cloud_host(&policy.harness, "claude-web")
+    {
+        return Err("owner_profile_mismatch");
+    }
+    let id = herder::adapters::claude::link::parse(session_ref).ok_or("invalid_claude_link")?;
+    let row = native("getSession", json!({"id":id,"options":{"exportLink":true}}))
+        .map_err(|_| "source_unavailable")?;
+    if row["id"] != id || !row["export"].is_object() { return Err("invalid_source_response"); }
+    Ok(row["export"].clone())
+}

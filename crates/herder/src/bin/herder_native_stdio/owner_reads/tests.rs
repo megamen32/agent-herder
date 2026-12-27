@@ -268,3 +268,18 @@ mod registry_archive_tests;
     pub(super) fn never(_: &str, _: Value) -> Result<Value, ReadError> {
         panic!("native read before authorization")
     }
+
+#[test]
+fn link_export_reads_only_the_connected_web_instance() {
+    let mut f = Fixture::new();
+    let request = || catalog::dispatch("session_export", json!({"link":"https://claude.ai/code/cse_01Example"})).unwrap().request;
+    assert_eq!(f.invoke(request(), |_,_| panic!()).is_error,Some(true));
+    f.policy.harness = "claude".into();
+    f.policy.instance.instance_id = "claude-web".into();
+    let receipt = payload(f.invoke(request(), |method,p| {
+        assert_eq!(method,"getSession");
+        assert_eq!(p,json!({"id":"session_01Example","options":{"exportLink":true}}));
+        Ok(json!({"id":p["id"],"export":{"messages":2}}))
+    }));
+    assert_eq!(receipt["messages"],2);
+}

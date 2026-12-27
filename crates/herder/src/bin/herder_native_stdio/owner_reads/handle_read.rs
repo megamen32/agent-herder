@@ -62,6 +62,8 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
             {
                 return Err("owner_profile_mismatch");
             }
+            if session_ref.starts_with("https://claude.ai/") && !options.observation_only
+            { return export_link(policy, instance, session_ref, native); }
             let (canonical, address, _) =
                 authorize_reference(identity, policy, instance, session_ref)?;
             if *format == ExportFormat::Common {
