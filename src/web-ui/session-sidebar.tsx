@@ -101,8 +101,8 @@ export function useSessionPins(scope: string) {
   }};
 }
 
-export function SessionSidebarRow({session, title, selected, pinned, canPin, canMoveToProject, statusClass, statusOverride, autopilotOn, activityRows = [], activityNowMs = Number.NaN, onSelect, onPin, onMoveToProject}: {
-  session:SidebarSession; title:string; selected:boolean; pinned:boolean; canPin:boolean; canMoveToProject?:boolean; statusClass:string; statusOverride?:string; autopilotOn?:boolean; activityRows?:readonly ActiveActivityRow[]; activityNowMs?:number; onSelect:()=>void; onPin:()=>void; onMoveToProject?:()=>void;
+export function SessionSidebarRow({session, title, selected, pinned, canPin, statusClass, statusOverride, autopilotOn, activityRows = [], activityNowMs = Number.NaN, onSelect, onPin}: {
+  session:SidebarSession; title:string; selected:boolean; pinned:boolean; canPin:boolean; statusClass:string; statusOverride?:string; autopilotOn?:boolean; activityRows?:readonly ActiveActivityRow[]; activityNowMs?:number; onSelect:()=>void; onPin:()=>void;
 }) {
   const root = React.useRef<HTMLDivElement>(null), tooltip = React.useRef<HTMLDivElement>(null);
   const [anchor, setAnchor] = React.useState<{left:number; top:number; right:number} | null>(null);
@@ -148,7 +148,6 @@ export function SessionSidebarRow({session, title, selected, pinned, canPin, can
     </button>
     <button type="button" className="session-pin" aria-pressed={pinned} aria-label={`${pinned ? 'Открепить' : 'Закрепить'} сессию: ${title}`}
       disabled={!canPin} title={!canPin ? 'Данные машины и кабинета ещё загружаются' : pinned ? 'Открепить сессию' : 'Закрепить сессию'} onClick={onPin}>
-    {canMoveToProject && <button type="button" className="session-move-project" aria-label={`Переместить в проект: ${title}`} title="Переместить в проект" onClick={onMoveToProject}>В проект</button>}
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true"><path d="M8 3h8M9 3v5l-3 3v3h12v-3l-3-3V3M12 14v7" /></svg>
     </button>
     {anchor && createPortal(<div ref={tooltip} id={id} role="tooltip" className="session-context-tooltip" style={position}>
@@ -239,7 +238,7 @@ export function SessionList({ scope,onScope,onClearFilters,onCreate,error,pendin
           {hasChildren ? <button className="session-fold" aria-label={`Дочерние сессии: ${title}`} onClick={() => onToggleChildren(key)}>{collapsedChildren.has(key) ? "›" : "⌄"}</button> : <span className="session-fold-placeholder" />}
           <div className="session-card">
             <SessionSidebarRow activityRows={activityRows} activityNowMs={Date.now()} session={session} title={title} selected={key === activeKey && session.hostId === activeHost} pinned={pins.includes(sessionPinKey(session) ?? '')}
-              canPin={!!pinScope && !!sessionPinKey(session)} canMoveToProject={session.harness === "chatgpt" || session.harness === "zai"} onMoveToProject={() => { /* move-to-project: выбор проекта + ChatGPT API — готовится */ }} statusClass={statusClassValue} statusOverride={awaitingPermission || dotDisplayActivity(session) !== undefined ? label : undefined}
+              canPin={!!pinScope && !!sessionPinKey(session)} statusClass={statusClassValue} statusOverride={awaitingPermission || dotDisplayActivity(session) !== undefined ? label : undefined}
               autopilotOn={isSessionOnAutopilot ? isSessionOnAutopilot(session.harness, session.id) : false}
               onSelect={() => onSelect(key, session)} onPin={() => {const pin = sessionPinKey(session); if (pin) onPin(pin);}} />
 
