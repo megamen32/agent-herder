@@ -261,9 +261,7 @@ export function ConnectionsSection(): React.ReactElement {
         Проверка соединения подтверждает авторизацию и совместимость и не запускает исполнителя.
       </p>
       <p className="herder-settings-hint">
-        Запуск с центра доходит до herder запросом POST /api/automation/project-launch: токен
-        service-учётной записи идёт в заголовке Authorization и не в теле, запрос несёт purpose,
-        operation_id и модель запуска. Проверка соединения этот запрос не делает.
+        Запуск проекта из центра уведомлений недоступен. Проверка соединения не запускает проект.
       </p>
 
       {connection?.permissions?.length ? (
