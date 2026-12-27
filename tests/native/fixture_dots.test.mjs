@@ -202,3 +202,78 @@ test("refused Dot upload removes only a uniquely identified own chip in any loca
     } finally {Object.assign(globalThis,old);}
   }
 });
+
+test("a cached task opens from its rendered rows without spending the network wait", async () => {
+  const rust = await readFile(new URL("../../crates/herder/src/adapters/chatgpt/native/dots_page.rs", import.meta.url), "utf8");
+  const source = rust.slice(rust.indexOf('r#"') + 3, rust.lastIndexOf('"#'));
+  const path = "/backend-api/tbo/" + DOT_TBO + "/activity/topics";
+  const transcript = "/backend-api/messaging/rooms/" + DOT_ROOM + "/activity/topics/" + DOT_TOPIC + "/messages";
+  const messages = [{id: DOT_ROOM+"~fixture-task-row", at: 10, speaker: "owner", text: "Read me"}];
+  const calls = [];
+  let tick = 0, summaryOpen = false, taskOpen = false, listCached = false, threadCached = false;
+  let shownRows = [], shownMessages = [];
+  const body = {innerText: messages[0].text};
+  const article = {
+    getAttribute: () => messages[0].id,
+    classList: { contains: name => name === "self" },
+    querySelector: () => body,
+  };
+  const dialog = {
+    getAttribute: () => DOT_TASK.title,
+    querySelector: selector => selector.includes("article.message-row") ? shownMessages[0] : null,
+    contains: element => shownMessages.includes(element),
+  };
+  const response = value => ({ok:true, clone: () => ({json: async () => value})});
+  const window = {fetch: async url => {
+    calls.push(url);
+    if (url === path) return response({data:[DOT_TASK],next_cursor:null});
+    assert.equal(url, transcript);
+    return response({messages,before:null});
+  }};
+  const drawTask = () => { shownMessages = [article]; threadCached = true; };
+  const row = {
+    getAttribute: key => key === "aria-label" ? DOT_TASK.title : DOT_TOPIC,
+    click() {
+      taskOpen = true; shownMessages = [];
+      if (threadCached) drawTask();
+      else window.fetch(transcript).then(drawTask);
+    },
+  };
+  const summary = {
+    getAttribute: key => key === "aria-label" ? "Summary" : String(summaryOpen),
+    hasAttribute: () => true,
+    click() {
+      summaryOpen = !summaryOpen; shownRows = [];
+      if (!summaryOpen) return;
+      if (listCached) shownRows = [row];
+      else window.fetch(path).then(() => { shownRows = [row]; listCached = true; });
+    },
+  };
+  const close = {getAttribute: () => "Close replies", click() { taskOpen = false; }};
+  const document = {
+    querySelectorAll(selector) {
+      if (selector === "button[aria-label]") return taskOpen ? [summary, close] : [summary];
+      if (selector === '[role="dialog"][aria-label]') return taskOpen ? [dialog] : [];
+      if (selector === "[data-activity-topic-id]") return shownRows;
+      if (selector === "article.message-row[data-message-id]") return taskOpen ? shownMessages : [];
+      return [];
+    },
+  };
+  const location = {pathname: "/dots/" + DOT_TBO, href: "https://chatgpt.com/dots/" + DOT_TBO, search:"", hash:""};
+  const operation = new Function("window","document","location","performance","setTimeout","return "+source)(
+    window, document, location, {now:()=>tick}, (fn,ms)=>{tick+=ms; queueMicrotask(fn);});
+  const read = () => operation({op:"dotTasks", tbo:DOT_TBO, scope:"cached-topic", topic:DOT_TOPIC}, {fail:reason=>{throw Error(reason)}, visible:()=>true});
+  const first = await read();
+  assert.deepEqual(first.task.messages, messages);
+  assert.equal(first.tasksComplete,true);
+  assert.deepEqual(calls,[path,transcript]);
+  const began = tick;
+  const second = await read();
+  assert.deepEqual(second.task.rows,[{id:messages[0].id,own:true,text:messages[0].text}]);
+  assert.equal(second.tasks,null,"rendered rows do not prove a full task inventory");
+  assert.equal(second.tasksComplete,false);
+  assert.deepEqual(calls,[path,transcript],"the cached site made no second request");
+  assert.ok(tick-began<1000, `cached task spent ${tick-began} ms waiting for absent requests`);
+  assert.equal(summaryOpen,false);
+  assert.equal(taskOpen,false);
+});
