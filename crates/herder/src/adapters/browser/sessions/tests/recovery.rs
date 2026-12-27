@@ -404,3 +404,74 @@ async fn eof_preserves_observer_owner_until_cleanup_finishes() {
     let calls = browser.calls.lock().unwrap();
     assert_eq!(calls.iter().filter(|(tool, args)| tool == "browser_tab_release" && args["tabId"] == 2).count(), 1);
 }
+
+
+/// The ordinary ActivityBrowser records all calls. Inject a refusal only for the
+/// synthetic writer lease, never the anchor or any unrelated operation.
+struct ShutdownReleaseBrowser {
+    inner: Arc<ActivityBrowser>,
+    refusal: Option<&'static str>,
+}
+
+impl BrowserMcp for ShutdownReleaseBrowser {
+    fn supports_parallel_calls(&self) -> bool {
+        self.inner.supports_parallel_calls()
+    }
+
+    fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
+        if tool == "browser_tab_release" && args["tabId"] == 2
+            && let Some(message) = self.refusal
+        {
+            crate::adapters::browser::schema_check::assert_valid(tool, &args);
+            self.inner.calls.lock().unwrap().push((tool.into(), args));
+            return Err(ParentSinkError {
+                code: "browser_chat_tool_error",
+                message: message.into(),
+                retry_at: None,
+                retry_after_ms: None,
+            });
+        }
+        self.inner.call(tool, args)
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn shutdown_requires_confirmed_release_of_the_owned_writer() {
+    for (refusal, attempts, confirmed) in [
+        (None, 1, true),
+        (Some("LEASE_REQUIRED"), 1, true),
+        (Some("TAB_NOT_FOUND"), 1, true),
+        (Some("FIXTURE_TEMPORARY"), 2, false),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let browser = writer_activity_browser(&[], false, false, None);
+        let mut config = activity_config(home.path(), browser.clone());
+        config.bezbrowser = Some(Arc::new(ShutdownReleaseBrowser {
+            inner: browser.clone(),
+            refusal,
+        }));
+        let mut current = Sessions::open(&config).await.unwrap();
+        let writer = crate::adapters::browser::tab_open::open(
+            &config,
+            crate::adapters::browser::tab_choice::Intent::Fresh,
+        ).await.unwrap();
+        current.writer = Some((TEST_REMOTE.into(), writer));
+        let mut sessions = Some(current);
+        let mut closing = CloseProgress::default();
+        let result = closing.shutdown(&mut sessions).await;
+        let calls = browser.calls.lock().unwrap();
+        let releases: Vec<_> = calls.iter()
+            .filter(|(tool, args)| tool == "browser_tab_release" && args["tabId"] == 2)
+            .map(|(_, args)| args).collect();
+        assert_eq!(releases.len(), attempts, "{refusal:?}");
+        assert!(releases.iter().all(|args| *args == releases[0]), "{refusal:?}: retry changed lease");
+        assert_eq!(releases[0]["leaseId"], "lease-2", "{refusal:?}");
+        if confirmed {
+            assert!(result.is_ok(), "{refusal:?}: {result:?}");
+            assert!(!closing.active() && sessions.is_none(), "{refusal:?}");
+        } else {
+            assert!(matches!(result, Err(RpcError::Unavailable)), "release remains unconfirmed: {result:?}");
+            assert!(closing.active(), "unconfirmed shutdown must not be reported finished");
+        }
+    }
+}
