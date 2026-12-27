@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# The browser fixture of CI: six lanes at once on one machine. The scenarios mostly wait for timers, each has its
+# The browser fixture of CI: seven lanes at once on one machine. The scenarios mostly wait for timers, each has its
 # own home, browser and random ports; the only shared place, herder's tab lock in /run/user/<uid>, is private per lane.
 # Usage: BIN_DIR=<cargo debug dir> OUT=<receipts dir> browser_fixture_lanes.sh            all lanes
-#        BIN_DIR=... OUT=... browser_fixture_lanes.sh delivery|recovery|dots|sends|pages|pages_late  one lane, in this namespace
+#        BIN_DIR=... OUT=... browser_fixture_lanes.sh delivery|recovery|dots|sends|pages|closed_read|pages_late  one lane, in this namespace
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 : "${BIN_DIR:?}" "${OUT:?}"
 native=tests/native
-lane_names=(delivery recovery dots sends pages pages_late)
+lane_names=(delivery recovery dots sends pages closed_read pages_late)
 
 run() { "$@"; }
 
@@ -53,9 +53,14 @@ lane_sends() {
 lane_pages() {
   (cd "$native" && run /usr/bin/python3 -uB test_chatgpt_chain_stand.py)
   local name
-  for name in draft hydrate gone_tabs closed_tab_read receipt; do
+  for name in draft hydrate gone_tabs receipt; do
     smoke "chatgpt_${name}_smoke.py" "browser-tabs-${name//_/-}"
   done
+}
+
+# This fixture waits for several independent read deadlines (202 s in run 52027309613).
+lane_closed_read() {
+  smoke chatgpt_closed_tab_read_smoke.py browser-tabs-closed-tab-read
 }
 
 lane_pages_late() {
