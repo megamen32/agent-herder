@@ -1,5 +1,5 @@
 use super::*;
-use crate::workflows::{ChildQuestion, NativeQuestion};
+use crate::workflows::{ChildQuestion, FormReply, NativeQuestion};
 use serde_json::Value;
 
 fn identifier(value: &Value) -> Option<String> {
@@ -51,6 +51,41 @@ impl OpenCodeSessionReader {
             question(&body, &address.native_session_id, message)
         };
         tokio::time::timeout(std::time::Duration::from_secs(2), read).await.ok().flatten()
+    }
+}
+
+impl OpenCodeSessionReader {
+    /// Puts one answer into an open form. OpenCode takes only the first one, so
+    /// trying again after an unknown outcome cannot answer twice.
+    pub async fn answer_question(&self, address: &SessionAddress, form: &str, field: &str, text: &str) -> FormReply {
+        if self.validate_address(address).is_err() { return FormReply::Closed; }
+        let path = format!("/api/session/{}/form/{form}/reply", address.native_session_id);
+        let mut answer = serde_json::Map::new();
+        answer.insert(field.into(), Value::from(text));
+        let Ok(request) = self.connection.request("herder-workflow-answer", Method::POST, &path) else {
+            return FormReply::Closed;
+        };
+        match request.json(&serde_json::json!({"answer": answer})).send().await {
+            Ok(response) => reply_of(response.status().as_u16()),
+            Err(_) => FormReply::Unknown,
+        }
+    }
+}
+
+fn reply_of(status: u16) -> FormReply {
+    match status {
+        200..=299 => FormReply::Answered,
+        // Bad answer, no such form, already settled. Any other refusal is about the caller, not the form.
+        400 | 404 | 409 | 422 => FormReply::Closed,
+        _ => FormReply::Unknown,
+    }
+}
+
+#[test]
+fn a_refused_answer_is_final_and_a_server_error_is_not() {
+    for (status, reply) in [(204, FormReply::Answered), (404, FormReply::Closed), (409, FormReply::Closed), (401, FormReply::Unknown),
+        (429, FormReply::Unknown), (503, FormReply::Unknown)] {
+        assert_eq!(reply_of(status), reply, "{status}");
     }
 }
 

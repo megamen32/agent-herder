@@ -25,6 +25,12 @@ pub trait WorkflowCompletionReader: Send + Sync {
     fn mutation_finished(&self, native_session_id: &str, _request_key: &str) -> bool {
         matches!(self.completion(native_session_id, None), Ok(Some(_)))
     }
+
+    /// Answers a question that the child asked inside its running turn. Only a
+    /// reader that reports a `native_question` needs it.
+    fn answer_form(&self, _native_session_id: &str, _form_id: &str, _field: &str, _text: &str) -> FormReply {
+        FormReply::Closed
+    }
 }
 
 pub trait WorkflowCallback: Send + Sync {

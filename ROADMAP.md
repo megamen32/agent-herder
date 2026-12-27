@@ -98,8 +98,8 @@
 
 Из плана [`docs/plans/workflow-step-resume-leader.md`](docs/plans/workflow-step-resume-leader.md):
 
-- [x] Основной PR C (leader): #288 реализовал JSON-вопросы дочерней сессии, ответ лидера в ту же сессию, эскалацию человеку и очередь вопросов; #342 исправил зависание параллельных вопросов. Тесты `leader_answers_child_question_in_the_same_session`, `escalated_question_resolves_through_workflow_answer`, `question_without_leader_waits_for_the_human`, `two_questions_to_one_leader_are_serialized` сохранены в `workflows/tests/question_leader.rs`. Нативные question items и перенаправление собственного `human_request` ребёнка из C1 остаются без подтверждения этой реализацией.
-- [ ] PR D / E: вывод JSON Schema из `ask<T>`, named agents, `run()`, example, deploy остаются открытыми.
+- [x] Основной PR C (leader): #288 реализовал JSON-вопросы дочерней сессии, ответ лидера в ту же сессию, эскалацию человеку и очередь вопросов; #342 исправил зависание параллельных вопросов. Тесты `leader_answers_child_question_in_the_same_session`, `escalated_question_resolves_through_workflow_answer`, `question_without_leader_waits_for_the_human`, `two_questions_to_one_leader_are_serialized` сохранены в `workflows/tests/question_leader.rs`. Вопрос дочерней сессии OpenCode через её собственный инструмент ведущий отвечает в том же ходе (`workflows/tests/question_form.rs`). Перенаправление собственного `human_request` ребёнка из C1 не сделано.
+- [ ] Вывод JSON Schema из `ask<T>` (остальное из PR D / E сделано или больше не нужно).
 
 # ChatGPT answer-ready follow-ups (PR #284; 2026-12-12)
 

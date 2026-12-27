@@ -323,8 +323,9 @@ impl WorkflowCompletionReader for QuestionFixture {
             .reads
             .entry(fixture_key(native))
             .or_insert((false, false));
-        if !read.0 {
-            read.0 = true;
+        // A finished turn is seen again by every poll until a newer one ends.
+        read.0 = true;
+        if !read.1 {
             return Ok(Some(WorkflowCompletion {
                 message_id: "child-question".into(),
                 text: state.child_question.clone(),
