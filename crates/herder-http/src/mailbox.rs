@@ -13,7 +13,7 @@ use crate::primary::Primary;
 use herder::{
     application::{
         coordination::{
-            channel::{OUTCOME_UNKNOWN, Pending, Step, after_delivery, may_try},
+            channel::{OUTCOME_UNKNOWN, Pending, Step, Waits, after_delivery, may_try},
             channel_store::ChannelStore,
             mailbox::Context,
             mailbox_cold,
@@ -130,9 +130,8 @@ struct Sending {
     pending: Option<Pending>,
 }
 
-/// Whether letters to a session that can wait, the oldest written at that time,
-/// stay for now.
-pub type Holds = Arc<dyn Fn(String, i64) -> BoxFuture<'static, bool> + Send + Sync>;
+/// Whether letters to a session that can wait stay for now.
+pub type Holds = Arc<dyn Fn(String, Waits) -> BoxFuture<'static, bool> + Send + Sync>;
 
 /// Whether the questions of a wake got an answer without waking anyone.
 pub type Tries = Arc<dyn Fn(TopicWake) -> BoxFuture<'static, bool> + Send + Sync>;
@@ -142,8 +141,8 @@ pub type Follows = Arc<dyn Fn(TopicWake) -> BoxFuture<'static, ()> + Send + Sync
 
 enum Ended {
     Tried(Result<(), String>),
-    /// Nothing was sent: the chat has gone cold, and the letters can wait or
-    /// their questions are answered.
+    /// Nothing was sent: this is no moment to wake the chat, and the letters
+    /// can wait or their questions are answered.
     Held,
 }
 
@@ -207,7 +206,7 @@ impl Waker {
         let mut busy: HashSet<String> =
             self.sending.values().map(|sending| sending.due.wake.session.clone()).collect();
         let pending = |due: &TopicWake| self.pending.get(&id(due)).copied();
-        let may_go = |due: &TopicWake| due.wake.waits_since.is_none() || !self.held.contains_key(&id(due));
+        let may_go = |due: &TopicWake| due.wake.waits.is_none() || !self.held.contains_key(&id(due));
         for due in mailbox_wake::startable(due, &busy, |due| may_try(pending(due), now_ms) && may_go(due)) {
             let pending = pending(&due);
             let refusals = pending.map_or(0, |pending| pending.failures);
@@ -221,8 +220,8 @@ impl Waker {
             let session = args["session_ref"].as_str().unwrap_or_default().to_owned();
             // A question has just come up, whenever it was written.
             let tries = self.tries.clone().filter(|_| !due.wake.asks.is_empty() && refusals == 0);
-            let since = due.wake.waits_since.or(tries.as_ref().map(|_| now_ms));
-            let held = self.holds.as_ref().zip(since).map(|(holds, since)| holds(session, since));
+            let waits = due.wake.waits.or(tries.as_ref().map(|_| Waits { since_ms: now_ms, news: false }));
+            let held = self.holds.as_ref().zip(waits).map(|(holds, waits)| holds(session, waits));
             let tried = tries.map(|tries| tries(due.clone()));
             let sent = deliver(args);
             let task = self.tasks.spawn(async move {
@@ -451,13 +450,14 @@ pub fn spawn_waker(store: ChannelStore, owners: Owners) {
     crate::lease_hold::spawn(store.clone(), owners.clone());
     crate::mailbox_said::spawn(store.clone(), owners.clone());
     let observed = owners.clone();
-    let holds: Holds = Arc::new(move |session, since_ms| {
+    let holds: Holds = Arc::new(move |session, waits| {
         let owners = observed.clone();
         Box::pin(async move {
-            let Some(status) = owners.status(session, json!({})).await else { return false };
+            let status = owners.status(session, json!({})).await;
             let Ok(now) = Context::now("wake".into()) else { return false };
+            // Without readable settings only news stays, by the default longest wait.
             let cooling = tokio::task::spawn_blocking(mailbox_cold::load).await.ok().flatten();
-            cooling.is_some_and(|cooling| cooling.holds(&status, since_ms, now.now_ms))
+            (waits.news || cooling.is_some()) && cooling.unwrap_or_default().holds(status.as_ref(), waits, now.now_ms)
         })
     });
     let (asked, mail) = (owners.clone(), store.clone());

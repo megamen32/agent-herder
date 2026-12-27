@@ -1,11 +1,13 @@
-//! Letters that can wait do not wake a chat whose prompt cache has gone cold:
-//! such a wake makes the model read its whole context again at full price. They
-//! go with the next letter that cannot wait, when the chat is active again, or
-//! at the latest after `max_wait_minutes`, so no letter waits forever.
+//! Every wake makes a model read its context again, at full price once its
+//! prompt cache has gone cold. So a report or a log starts no turn at all, and
+//! a plan none in a cold chat. They go with the next letter that cannot wait,
+//! into a turn that runs anyway, or at the latest after `max_wait_minutes`, so
+//! no letter waits forever.
 //!
 //! How long a cache lives differs by model, so it is a setting: the `mail`
 //! section of the runtime settings document. Only `load` touches the disk.
 
+use super::channel::Waits;
 use crate::{application::session_children::activity_ms, workflows::autopilot::settings as document};
 use serde_json::Value;
 
@@ -77,17 +79,29 @@ impl Cooling {
         (*minutes > 0).then(|| minutes.saturating_mul(MINUTE_MS))
     }
 
-    /// Whether letters that can wait, the oldest written at `since_ms`, stay
-    /// for now. `status` is the answer of `session_status`; without a clear
-    /// state and last activity in it the letters go.
-    pub fn holds(&self, status: &Value, since_ms: i64, now_ms: i64) -> bool {
-        if now_ms.saturating_sub(since_ms) >= self.max_wait_ms || !is_quiet(status) {
+    /// Whether letters that can wait stay for now. `status` is the answer of
+    /// `session_status`. News goes only into a turn that runs anyway; other
+    /// letters go unless the chat has surely gone cold.
+    pub fn holds(&self, status: Option<&Value>, waits: Waits, now_ms: i64) -> bool {
+        if now_ms.saturating_sub(waits.since_ms) >= self.max_wait_ms {
             return false;
         }
+        if waits.news {
+            return !status.is_some_and(is_running);
+        }
+        status.is_some_and(|status| self.is_cold(status, now_ms))
+    }
+
+    fn is_cold(&self, status: &Value, now_ms: i64) -> bool {
         let last = activity_ms(&status["lastActivityAt"]).and_then(|at| i64::try_from(at).ok());
         let cools = self.after_ms(status["model"].as_str().unwrap_or_default());
-        last.zip(cools).is_some_and(|(last, cools)| now_ms.saturating_sub(last) >= cools)
+        is_quiet(status) && last.zip(cools).is_some_and(|(last, cools)| now_ms.saturating_sub(last) >= cools)
     }
+}
+
+/// Surely in a turn now.
+fn is_running(status: &Value) -> bool {
+    status["status_authoritative"] != false && status["status"] == "running"
 }
 
 /// Surely in no turn now; an unknown state is not that.
@@ -97,7 +111,7 @@ pub(crate) fn is_quiet(status: &Value) -> bool {
 }
 
 /// The settings as they are now, so a change needs no restart. Without a
-/// document the defaults; an unreadable one says nothing, so nothing is held.
+/// document the defaults; `None`: it cannot be read.
 pub fn load() -> Option<Cooling> {
     document::document_path().map_or_else(|| Some(Cooling::default()), |path| read(&path))
 }
@@ -129,6 +143,24 @@ mod tests {
         json!({"status": "idle", "model": model, "lastActivityAt": NOW - idle_minutes * MINUTE_MS})
     }
 
+    fn plans(since_ms: i64) -> Waits {
+        Waits { since_ms, news: false }
+    }
+
+    /// The owner, 27.12: a report wakes nobody.
+    #[test]
+    fn news_goes_only_into_a_running_turn() {
+        let cooling = Cooling::default();
+        let news = |since_ms| Waits { since_ms, news: true };
+        let of = |state: &str| json!({"status": state, "lastActivityAt": NOW});
+        let doubtful = json!({"status": "running", "status_authoritative": false});
+        for status in [Some(of("idle")), Some(of("unknown")), Some(doubtful), None] {
+            assert!(cooling.holds(status.as_ref(), news(NOW), NOW), "{status:?}");
+            assert!(!cooling.holds(status.as_ref(), news(NOW - 360 * MINUTE_MS), NOW), "no letter waits forever");
+        }
+        assert!(!cooling.holds(Some(&of("running")), news(NOW), NOW));
+    }
+
     #[test]
     fn each_model_cools_in_its_own_time() {
         let (cooling, _) = parse(&json!({"cooling_minutes": {"small": 30, "Small-Fast": 180}}));
@@ -142,7 +174,7 @@ mod tests {
             (json!("small-fast-2"), 179, false),
             (json!("small-fast-2"), 180, true),
         ] {
-            assert_eq!(cooling.holds(&status(model.clone(), idle), NOW, NOW), held, "{model} {idle}");
+            assert_eq!(cooling.holds(Some(&status(model.clone(), idle)), plans(NOW), NOW), held, "{model} {idle}");
         }
     }
 
@@ -151,17 +183,17 @@ mod tests {
         let cooling = Cooling::default();
         let cold = status(json!("m"), 600);
         let written = |minutes| NOW - minutes * MINUTE_MS;
-        assert!(cooling.holds(&cold, written(359), NOW));
-        assert!(!cooling.holds(&cold, written(360), NOW), "the longest wait is over");
+        assert!(cooling.holds(Some(&cold), plans(written(359)), NOW));
+        assert!(!cooling.holds(Some(&cold), plans(written(360)), NOW), "the longest wait is over");
         let mut running = cold.clone();
         running["status"] = json!("running");
-        assert!(!cooling.holds(&running, NOW, NOW), "it works, so its cache is warm");
+        assert!(!cooling.holds(Some(&running), plans(NOW), NOW), "it works, so its cache is warm");
         let mut unsure = cold.clone();
         unsure["status_authoritative"] = json!(false);
         let mut strange = cold.clone();
         strange["status"] = json!("unknown");
         for unknown in [unsure, strange, Value::Null, json!({"status":"idle"}), json!({"status":"idle","lastActivityAt":"?"})] {
-            assert!(!cooling.holds(&unknown, NOW, NOW), "{unknown}");
+            assert!(!cooling.holds(Some(&unknown), plans(NOW), NOW), "{unknown}");
         }
     }
 
@@ -184,7 +216,7 @@ mod tests {
         }));
         assert_eq!(warnings, ["mail.cooling_minutes.large must be a number of minutes; the default stays"]);
         let holds = |model: &str, idle, waited: i64| {
-            cooling.holds(&status(json!(model), idle), NOW - waited * MINUTE_MS, NOW)
+            cooling.holds(Some(&status(json!(model), idle)), plans(NOW - waited * MINUTE_MS), NOW)
         };
         assert!(holds("large", 5, 0) && !holds("large", 4, 0));
         assert!(!holds("free-2", 100_000, 0), "0 never cools");

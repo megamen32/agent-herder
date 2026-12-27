@@ -275,10 +275,12 @@ pub(super) struct MailboxPost {
     /// now. A named member with a session is woken.
     to: Option<Vec<String>>,
     reply_to: Option<u64>,
-    /// Tag every letter. important: broken or concerns everyone. question: you
+    /// Tag every letter. important: broken, concerns everyone, or somebody waits
+    /// for it. question: you
     /// wait for an answer. plan: you are about to restart, deploy or do something
     /// risky, and until when. report: what you did and how to undo it. log:
-    /// progress nobody has to read. Reports and logs are folded for readers.
+    /// progress nobody has to read. Reports and logs are folded for readers and
+    /// wake nobody, except a report that answers its reader's letter (replyTo).
     tag: Option<String>,
     /// Any random string; the same nonce from the same id writes once.
     nonce: Option<String>,

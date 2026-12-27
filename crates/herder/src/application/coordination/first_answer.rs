@@ -235,12 +235,12 @@ mod tests {
     fn an_answered_question_waits_and_asking_again_goes_to_the_addressee() {
         let answered = format!("{TOPIC}\n{}", r#"{"from":"cheap","text":"18787","to":["a"],"replyTo":1,"via":"first-answer"}"#);
         let held = wake(&answered);
-        assert_eq!((held.asks.len(), held.waits_since), (0, Some(2000)), "it comes with the next letter");
+        assert_eq!((held.asks.len(), held.waits.map(|waits| (waits.since_ms, waits.news))), (0, Some((2000, true))), "it comes with the next letter");
         let by_agent = answered.replace("first-answer", "mcp:x");
         assert_eq!(wake(&by_agent).asks, [1], "only herder's mark counts");
         let again = format!("{answered}\n{}", r#"{"from":"a","text":"no","to":["b"],"tag":"question","replyTo":2}"#);
         let again = wake(&again);
-        assert_eq!((again.asks.len(), again.waits_since), (0, None));
+        assert_eq!((again.asks.len(), again.waits), (0, None));
     }
 
     #[test]

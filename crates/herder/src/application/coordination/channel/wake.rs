@@ -24,6 +24,16 @@ const RETRY_MS: [i64; 5] = [60_000, 300_000, 900_000, 1_800_000, 3_600_000];
 /// The delivery code for "it may have been sent".
 pub const OUTCOME_UNKNOWN: &str = "outcome_unknown";
 
+/// Letters that need not wake their reader now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Waits {
+    /// When the oldest of them was written.
+    pub since_ms: i64,
+    /// Nobody waits for any of them, so they do not start a turn even in a
+    /// chat that is still warm.
+    pub news: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Wake {
     pub member: String,
@@ -36,9 +46,8 @@ pub struct Wake {
     pub lapsed: Vec<String>,
     /// Every role a letter in this wake addresses.
     pub roles: Vec<String>,
-    /// When the oldest letter was written, if all of them can wait for a
-    /// better moment (`mailbox_cold`).
-    pub waits_since: Option<i64>,
+    /// Set if all letters can wait for a better moment (`mailbox_cold`).
+    pub waits: Option<Waits>,
     /// Questions that a cheap model may try first (`first_answer`).
     pub asks: Vec<u64>,
 }
@@ -102,7 +111,7 @@ pub fn due_wakes(channel: &Channel, now_ms: i64) -> Vec<Wake> {
                 })
                 .cloned()
                 .collect();
-            let waits_since = waits_since(channel, me, &letters);
+            let waits = waits(channel, me, &letters);
             let asks = askable(channel, &letters, |post| can_wait(channel, me, post));
             Some(Wake {
                 member: me.into(),
@@ -111,31 +120,41 @@ pub fn due_wakes(channel: &Channel, now_ms: i64) -> Vec<Wake> {
                 letters: letters.into_iter().cloned().collect(),
                 lapsed,
                 roles: addressed,
-                waits_since,
+                waits,
                 asks,
             })
         })
         .collect()
 }
 
-/// The answer to a question of `me` cannot wait, whatever its tag: `me` does.
+/// Whether `post` answers a letter of `me` that was more than news. Then `me`
+/// may be waiting for it, whatever its tag: "I start after your report".
+fn awaited(channel: &Channel, me: &str, post: &Post) -> bool {
+    let mut answered = channel.posts.iter().filter(|known| Some(known.seq) == post.reply_to && known.from == me);
+    answered.any(|known| !known.tag.is_some_and(Tag::folds))
+}
+
 pub fn can_wait(channel: &Channel, me: &str, post: &Post) -> bool {
-    let answers = |seq| {
-        let mut asked = channel.posts.iter().filter(|known| known.seq == seq && known.from == me);
-        asked.any(|known| known.tag == Some(Tag::Question))
-    };
+    is_news(channel, me, post) || (post.tag.is_some_and(Tag::can_wait) && !awaited(channel, me, post))
+}
+
+/// A report or a log nobody waits for, or a question that is answered already.
+fn is_news(channel: &Channel, me: &str, post: &Post) -> bool {
     let settled = post.tag == Some(Tag::Question) && is_answered(channel, post.seq);
-    settled || (post.tag.is_some_and(Tag::can_wait) && !post.reply_to.is_some_and(answers))
+    settled || (post.tag.is_some_and(Tag::folds) && !awaited(channel, me, post))
 }
 
 /// `None` when a letter cannot wait or nobody knows how long it already does.
-fn waits_since(channel: &Channel, me: &str, letters: &[&Post]) -> Option<i64> {
+fn waits(channel: &Channel, me: &str, letters: &[&Post]) -> Option<Waits> {
     let written = |post: &&Post| chrono::DateTime::parse_from_rfc3339(post.at.as_deref()?).ok();
     if !letters.iter().all(|post| can_wait(channel, me, post)) {
         return None;
     }
     let times: Option<Vec<i64>> = letters.iter().map(|post| Some(written(post)?.timestamp_millis())).collect();
-    times?.into_iter().min()
+    Some(Waits {
+        since_ms: times?.into_iter().min()?,
+        news: letters.iter().all(|post| is_news(channel, me, post)),
+    })
 }
 
 /// Roles that the letters address, sorted and without repeats.
