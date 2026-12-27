@@ -140,7 +140,8 @@ async function chatGptDots(request, {get, fail, sameAccount, visible}) {
       return panel ? found() : null;
     };
     const list = '/backend-api/tbo/' + request.tbo + '/activity/topics', tasks = new Map(), transcripts = new Map();
-    let pending = 0, listed = false, listReads = 0, tasksComplete = false, watching = true, refused = null;
+    const fastRead = !!request.topic && !request.keep;
+    let pending = 0, topicPending = 0, listed = false, listReads = 0, tasksComplete = false, watching = true, refused = null;
     const take = (path, body, unfiltered) => {
       if (path === list) {
         listed = true;
@@ -162,11 +163,13 @@ async function chatGptDots(request, {get, fail, sameAccount, visible}) {
         const url = new URL(typeof input === 'string' ? input : input?.url ?? String(input), location.href), {pathname} = url;
         if (watching && (pathname === list || /^\/backend-api\/messaging\/rooms\/[^/]+\/activity\/topics\/[^/]+\/messages$/.test(pathname))) {
           pending++;
+          const ownTranscript = pathname !== list && pathname.split('/').at(-2) === request.topic;
+          if (ownTranscript) topicPending++;
           if (pathname === list) listReads++;
           answer.then(async response => {
             if (response.ok) return take(pathname, await response.clone().json(), Array.from(url.searchParams.keys()).every(key => key === 'limit' || key === 'include_attachments'));
             if (refused?.status !== 429) refused = {status: response.status, retryAfter: response.headers.get('Retry-After')?.slice(0, 128)};
-          }).catch(() => {}).finally(() => pending--);
+          }).catch(() => {}).finally(() => { pending--; if (ownTranscript) topicPending--; });
         }
       } catch {}
       return answer;
@@ -181,11 +184,12 @@ async function chatGptDots(request, {get, fail, sameAccount, visible}) {
       const shownRows = () => Array.from(document.querySelectorAll('[data-activity-topic-id]'));
       // An individual task can open from cached rows. A list read still needs
       // the site's answer: the rendered rows never prove a complete inventory.
-      await until(() => (listed || refused || (request.topic && shown() && shownRows().length)) && !pending, 6000);
+      const wantedRow = () => shownRows().find(row => row.getAttribute('data-activity-topic-id') === request.topic);
+      await until(() => (fastRead && shown() && wantedRow())
+        || ((listed || refused || (request.topic && shown() && shownRows().length)) && !pending), 6000);
       mark('list');
       if (request.topic) {
         // The panel shows the first tasks of a section; the others come by its "show more" and by scrolling to the end.
-        const wantedRow = () => shownRows().find(row => row.getAttribute('data-activity-topic-id') === request.topic);
         // If cached rows and Show more already exist, waiting for a hidden
         // row cannot reveal it. Keep the original wait for a fresh list.
         let row = wantedRow();
@@ -211,7 +215,9 @@ async function chatGptDots(request, {get, fail, sameAccount, visible}) {
           // The page may still have the transcript from the last time and not load it again: then it is what it shows.
           await until(() => transcripts.has(request.topic) || opened()?.querySelector('article.message-row'), 5000);
           mark('rows');
-          await until(() => !pending, 2000);
+          await until(() => fastRead
+            ? transcripts.has(request.topic) || (!topicPending && opened()?.querySelector('article.message-row'))
+            : !pending, 2000);
           mark('drain');
           request.task = true;
           task = transcripts.get(request.topic) ?? {rows: rows()};
@@ -220,9 +226,14 @@ async function chatGptDots(request, {get, fail, sameAccount, visible}) {
     } finally {
       watching = false;
       if (window.fetch === observed) window.fetch = native;
-      if (shown()) { summary().click(); await until(() => !shown(), 2000); }
+      // Only a completed topic read can leave its asynchronous close to the page;
+      // the next send still explicitly waits for the task to be closed before typing.
+      const closeWithoutWaiting = fastRead && !!task;
+      if (shown()) { summary().click(); if (!closeWithoutWaiting) await until(() => !shown(), 2000); }
       mark('panelClose');
-      if ((request.topic || !wasOpen) && !(request.keep && task)) await closeTask();
+      if ((request.topic || !wasOpen) && !(request.keep && task)) {
+        if (closeWithoutWaiting) closer()?.click(); else await closeTask();
+      }
       mark('taskClose');
     }
     // What the site refused the page is told like a refusal of our own request: the profile cools down after a 429.

@@ -1,0 +1,21 @@
+[package]
+name = "herder-rollout"
+version = "0.1.0"
+edition = "2021"
+description = "Installs a green main on this machine with one command, checks it and can take it back"
+
+[[bin]]
+name = "herder-rollout"
+path = "src/main.rs"
+
+[dependencies]
+serde_json = "1"
+sha2 = "0.10"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true

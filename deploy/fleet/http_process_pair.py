@@ -384,9 +384,9 @@ def swapped_profiles_only(previous: list[str], selected: list[str], swaps: list[
     named = {(swap.old, swap.new): swap for swap in swaps}
     used = set()
     for old, new in zip(previous, selected):
-        if old == new or only_runner_profile_swap([old], [new]):
-            continue
         swap = named.get((old, new))
+        if swap is None and only_runner_profile_swap([old], [new]):
+            continue
         if swap is None or not (swap.name_matches_content and swap.same_instance):
             return False
         used.add((old, new))
