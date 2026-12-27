@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { answerAfter, classify, letter, receiptId, runRecorded, walk } from '../crates/herder/workflows/nightly-live-path.ts';
+import { afterRead, answerAfter, classify, letter, receiptId, runRecorded, walk } from '../crates/herder/workflows/nightly-live-path.ts';
 
 const good = [
   { step: 'create', atMs: 1, status: 'ok', messageId: 'prompt-1' },
@@ -118,4 +118,13 @@ test('receipts and answers are read by id', () => {
   const read = { page: { messages: [row('a0', 'assistant'), row('p1', 'user'), row('a1', 'assistant')], ended_message_ids: ['a0', 'a1'] } };
   assert.equal(answerAfter(read, 'p1'), 'a1');
   assert.equal(answerAfter(read, 'other'), undefined);
+});
+test('an awaited answer: accept it, read again, or name the last fault', () => {
+  for (const [left, read, expected] of [
+    [3, { answer: 'a1' }, { move: 'done', seen: { status: 'ok', messageId: 'a1' } }],
+    [3, { answer: undefined }, { move: 'again', next: { left: 2 } }],
+    [3, { error: 'x' }, { move: 'again', next: { left: 2 } }],
+    [1, { answer: undefined }, { move: 'done', seen: { status: 'missing' } }],
+    [1, { error: 'x' }, { move: 'done', seen: { status: 'refused', code: 'x' } }],
+  ]) assert.deepEqual(afterRead({ left }, read), expected);
 });

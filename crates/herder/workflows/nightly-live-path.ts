@@ -38,7 +38,7 @@ function assess(steps: readonly Observation[]): Prefix {
   for (let i = 0; i < order.length; i++) {
     const expected = order[i];
     const record = steps[i];
-    if (!record) return { kind: "pending", step: expected, atMs: steps.at(-1)?.atMs ?? 0 };
+    if (!record) return { kind: "pending", step: expected, atMs: steps[steps.length - 1]?.atMs ?? 0 };
     if (record.step !== expected) return fault(expected, "record_order_wrong", record.atMs);
     if (record.status === "missing") return fault(expected, missingCode(expected), record.atMs);
     if (record.status !== "ok") {
@@ -73,7 +73,7 @@ export async function runRecorded(mcp: (step: Step) => Promise<Observation>): Pr
     try {
       observations.push(await mcp(step));
     } catch {
-      observations.push({ step, atMs: observations.at(-1)?.atMs ?? 0, status: "unknown" });
+      observations.push({ step, atMs: observations[observations.length - 1]?.atMs ?? 0, status: "unknown" });
     }
     const result = assess(observations);
     if (result.kind === "fault") return result;
@@ -109,6 +109,17 @@ export function answerAfter(read: any, promptId: string | undefined): string | u
   return rows.slice(at + 1).find(row => row.role === "assistant" && row.text?.trim() && ended.includes(row.id))?.id;
 }
 
+type Seen = Omit<Observation, "step" | "atMs">;
+type Poll = { left: number };
+type PollRead = { answer: string | undefined } | { error: string };
+
+// Pure: what one read of the chat means while an answer is awaited. A failed read is only a fault when it was the last one.
+export function afterRead(state: Poll, read: PollRead): { move: "done"; seen: Seen } | { move: "again"; next: Poll } {
+  if ("answer" in read && read.answer) return { move: "done", seen: { status: "ok", messageId: read.answer } };
+  if (state.left > 1) return { move: "again", next: { left: state.left - 1 } };
+  return { move: "done", seen: "error" in read ? { status: "refused", code: read.error } : { status: "missing" } };
+}
+
 const codeOf = (error: unknown): string => String(error instanceof Error ? error.message : error).slice(0, 300);
 
 export async function walk(world: World, account: string, night: string): Promise<{ check: Check; session?: string }> {
@@ -116,25 +127,26 @@ export async function walk(world: World, account: string, night: string): Promis
   let lastPrompt: string | undefined;
   const key = (step: Step) => `nightly-live-path:${night}:${step}`;
   const read = () => world.call("session_messages", { session_ref: session, last: 10 });
-  const sent = (receipt: any): Omit<Observation, "step" | "atMs"> => {
+  const sent = (receipt: any): Seen => {
     lastPrompt = receiptId(receipt);
     return lastPrompt ? { status: "ok", messageId: lastPrompt } : { status: "unknown", code: "send_outcome_unknown" };
   };
-  const answer = async (): Promise<Omit<Observation, "step" | "atMs">> => {
-    let failure: string | undefined;
-    for (let i = 0; i < POLLS; i++) {
+  const answer = async () => {
+    let state: Poll = { left: POLLS };
+    for (;;) {
       await world.sleep(POLL_MS);
+      let seen: PollRead;
       try {
-        const messageId = answerAfter(await read(), lastPrompt);
-        if (messageId) return { status: "ok", messageId };
-        failure = undefined;
+        seen = { answer: answerAfter(await read(), lastPrompt) };
       } catch (error) {
-        failure = codeOf(error);
+        seen = { error: codeOf(error) };
       }
+      const move = afterRead(state, seen);
+      if (move.move === "done") return move.seen;
+      state = move.next;
     }
-    return failure ? { status: "refused", code: failure } : { status: "missing" };
   };
-  const steps: Record<Step, () => Promise<Omit<Observation, "step" | "atMs">>> = {
+  const steps: Record<Step, () => Promise<Seen>> = {
     create: async () => {
       const made = await world.call("session_create", {
         instance_ref: account, prompt: prompt("NIGHT-ONE"), request_key: key("create"), on_complete: "none",
@@ -154,7 +166,7 @@ export async function walk(world: World, account: string, night: string): Promis
     },
   };
   const check = await runRecorded(async step => {
-    let seen: Omit<Observation, "step" | "atMs">;
+    let seen: Seen;
     try {
       seen = await steps[step]();
     } catch (error) {
