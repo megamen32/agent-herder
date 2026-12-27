@@ -14,6 +14,7 @@ pub enum ReadFailure {
     Remote,
     /// The runner of the owner named why the call was unavailable (`browser::cause`).
     Why(&'static str),
+    BusyReadingHistory,
     Identity,
     Missing,
     RateLimited(Option<u64>),
@@ -107,6 +108,7 @@ impl ReadFailure {
     pub(super) fn remote_of(error: &Value, method: &str, subject: &str) -> Self {
         crate::application::log_queue::line(format!("ahap: remote read error {}", remote_line(error, method, subject)));
         match error["data"]["error"].as_str() {
+            Some("runner_busy_with_a_write") if error["data"]["busyMethod"] == "getSessionMessages" => Self::BusyReadingHistory,
             Some("rate_limited") => Self::RateLimited(error["data"]["retry_after_ms"].as_u64()),
             Some(code @ ("draft_stale" | "no_mounted_tab" | "local_read_pause")) => Self::Paused(
                 match code { "draft_stale" => "draft_stale", "no_mounted_tab" => "no_mounted_tab", _ => "local_read_pause" },
@@ -130,14 +132,20 @@ impl ReadFailure {
             Self::Initialization => ("adapter", "initialization_failed", None),
             Self::Remote => ("adapter", "remote_error", None),
             Self::Why(cause) => ("adapter", cause, None),
+            Self::BusyReadingHistory => ("adapter", "runner_busy_with_a_write", None),
             Self::Identity => ("provider", "identity_mismatch", None),
             Self::Missing => ("provider", "not_found", None),
             Self::RateLimited(ms) => ("provider", "rate_limited", ms),
             Self::Paused(code, ms) => ("owner", code, ms),
         };
+        let message = if self == Self::BusyReadingHistory {
+            format!("Не удалось прочитать данные {owner}: исполнитель занят чтением истории.")
+        } else {
+            format!("Не удалось прочитать данные {owner}: {stage} / {error}.")
+        };
         json!({"code":"source_unavailable","effect":"none","owner":owner,"stage":stage,
             "error":error,"retry_after_ms":delay,"complete":false,
-            "message":format!("Не удалось прочитать данные {owner}: {stage} / {error}."),
+            "message":message,
             "expected":"Проверяемый ответ указанного владельца.",
             "correction":"Продолжайте с доступными источниками. Повторяйте только чтение."})
     }
