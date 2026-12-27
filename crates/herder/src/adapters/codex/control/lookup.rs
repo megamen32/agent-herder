@@ -248,3 +248,25 @@ pub(super) fn is_transient_lookup_error(error: &RpcError) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod delivery_state_tests {
+    use super::*;
+
+    #[test]
+    fn classifies_exact_request_and_terminal_turn_state() {
+        assert_eq!(
+            classify_delivery(true, Some("completed"), false).unwrap(),
+            RequestDeliveryState::Delivered
+        );
+        assert_eq!(
+            classify_delivery(true, Some("inProgress"), true).unwrap(),
+            RequestDeliveryState::Running
+        );
+        assert_eq!(
+            classify_delivery(false, None, false).unwrap(),
+            RequestDeliveryState::MissingAfterTurn
+        );
+        assert!(classify_delivery(true, None, false).is_err());
+    }
+}
