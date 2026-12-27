@@ -15,6 +15,7 @@ use std::{
 };
 
 use crate::application::browser_chat_parent::BrowserMcp;
+use super::stdio_diag::Trace;
 
 pub(super) const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -60,9 +61,21 @@ fn only_an_unreachable_bridge_is_retried_with_a_growing_pause() {
     }
 }
 
+/// Keep the wire length before parsing, without serializing the payload again.
+pub(super) struct ReceivedFrame {
+    pub value: Value,
+    pub bytes: usize,
+}
+
+impl ReceivedFrame {
+    pub(super) fn decode(line: &str) -> Option<Self> {
+        Some(Self { value: serde_json::from_str(line).ok()?, bytes: line.len() })
+    }
+}
+
 pub(super) struct StdioSession {
     stdin: ChildStdin,
-    responses: mpsc::Receiver<Value>,
+    responses: mpsc::Receiver<ReceivedFrame>,
     child: Child,
     next_id: u64,
     eof: Arc<AtomicBool>,
@@ -156,10 +169,10 @@ impl PersistentStdioBrowserMcp {
         let reader_eof = eof.clone();
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                let Ok(value) = serde_json::from_str::<Value>(&line) else {
+                let Some(frame) = ReceivedFrame::decode(&line) else {
                     continue;
                 };
-                if send.send(value).is_err() {
+                if send.send(frame).is_err() {
                     break;
                 }
             }
@@ -187,7 +200,7 @@ impl PersistentStdioBrowserMcp {
             }),
             deadline,
         )?;
-        let response = receive_response(&session.responses, 1, deadline)?;
+        let response = receive_response(&session.responses, 1, deadline, &mut None)?;
         if response.get("error").is_some() || response.get("result").is_none() {
             return Err(ParentSinkError::unknown("browser_chat_unreachable"));
         }
@@ -209,10 +222,13 @@ impl BrowserMcp for PersistentStdioBrowserMcp {
 
     fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
         let lane = lane(tool, &args);
+        let started = Instant::now();
+        let mut trace = Trace::new(tool, if lane == Lane::Quick { "quick" } else { "main" });
         let slot = if lane == Lane::Quick { &self.quick } else { &self.session };
-        let mut guard = slot
-            .lock()
-            .map_err(|_| ParentSinkError::unknown("browser_chat_unreachable"))?;
+        let locked = slot.lock();
+        trace.timing.queue_ms = started.elapsed().as_millis();
+        let mut guard = locked.map_err(|_| ParentSinkError::unknown("browser_chat_unreachable"))?;
+        let startup = Instant::now();
         if guard
             .as_ref()
             .is_some_and(|session| session.eof.load(Ordering::Acquire))
@@ -220,8 +236,12 @@ impl BrowserMcp for PersistentStdioBrowserMcp {
             guard.take();
         }
         if guard.is_none() {
-            *guard = Some(start_with_retry(|| self.start(lane), |ms| std::thread::sleep(Duration::from_millis(ms)))?);
+            let opened = start_with_retry(|| self.start(lane), |ms| std::thread::sleep(Duration::from_millis(ms)));
+            trace.timing.startup_ms = startup.elapsed().as_millis();
+            *guard = Some(opened?);
         }
+        trace.timing.startup_ms = startup.elapsed().as_millis();
+        trace.wire_started = Some(Instant::now());
         let session = guard.as_mut().expect("session initialized");
         let id = session.next_id;
         session.next_id = session
@@ -239,17 +259,18 @@ impl BrowserMcp for PersistentStdioBrowserMcp {
             guard.take();
             return Err(ParentSinkError::unknown("browser_chat_transport_unknown"));
         }
-        let response = match receive_response(&session.responses, id, deadline) {
+        let response = match receive_response(&session.responses, id, deadline, &mut trace.timing.max_reply_bytes) {
             Ok(response) => response,
             Err(error) => {
                 guard.take();
                 return Err(error);
             }
         };
-        let result = resolve_stdio_task(session, response, deadline);
+        let result = resolve_stdio_task(session, response, deadline, &mut trace.timing.max_reply_bytes);
         if result.as_ref().is_err_and(should_drop_stdio_session) {
             guard.take();
         }
+        trace.timing.ok = result.is_ok();
         result
     }
 }
@@ -262,6 +283,7 @@ pub(super) fn resolve_stdio_task(
     session: &mut StdioSession,
     response: Value,
     deadline: Instant,
+    max_reply_bytes: &mut Option<usize>,
 ) -> Result<Value, ParentSinkError> {
     let Some(task_id) = response["result"]["taskId"].as_str() else {
         return parse_tool_response(&response.to_string());
@@ -281,7 +303,7 @@ pub(super) fn resolve_stdio_task(
             &json!({"jsonrpc":"2.0","id":id,"method":"tasks/get","params":{"taskId":task_id}}),
             deadline,
         )?;
-        let poll = receive_response(&session.responses, id, deadline)?;
+        let poll = receive_response(&session.responses, id, deadline, max_reply_bytes)?;
         if poll.get("error").is_some() {
             return parse_tool_response(&poll.to_string());
         }
@@ -371,20 +393,22 @@ pub(super) fn write_json(
 }
 
 pub(super) fn receive_response(
-    responses: &mpsc::Receiver<Value>,
+    responses: &mpsc::Receiver<ReceivedFrame>,
     expected_id: u64,
     deadline: Instant,
+    max_reply_bytes: &mut Option<usize>,
 ) -> Result<Value, ParentSinkError> {
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(ParentSinkError::unknown("browser_chat_transport_unknown"));
         }
-        let value = responses
+        let frame = responses
             .recv_timeout(remaining)
             .map_err(|_| ParentSinkError::unknown("browser_chat_transport_unknown"))?;
-        if value["id"].as_u64() == Some(expected_id) {
-            return Ok(value);
+        *max_reply_bytes = Some(max_reply_bytes.map_or(frame.bytes, |n| n.max(frame.bytes)));
+        if frame.value["id"].as_u64() == Some(expected_id) {
+            return Ok(frame.value);
         }
     }
 }
