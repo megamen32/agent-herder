@@ -36,7 +36,7 @@ use herder::{
     domain::{
         adapter::{
             Admission, DispatchPlan, NativeReceipt, NativeSessionReader, Observation, ReadError,
-            RequestDeliveryState, RequestKey, SendMode, SessionSnapshot, SubmitError,
+            RequestKey, SendMode, SessionSnapshot, SubmitError,
         },
         address::{InstanceRef, NodeRef, SessionAddress, SessionRef},
     },

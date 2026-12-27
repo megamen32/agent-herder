@@ -44,6 +44,8 @@ pub struct Wake {
     pub given: Vec<u64>,
     /// When an unconfirmed wake was written.
     pub unconfirmed_at_ms: Option<i64>,
+    /// The exact request key used by that unconfirmed wake.
+    pub request_key: Option<String>,
     /// The letters themselves, oldest first.
     pub letters: Vec<Post>,
     /// Roles whose term is over and that a letter in this wake addresses.
@@ -119,12 +121,14 @@ pub fn due_wakes(channel: &Channel, now_ms: i64) -> Vec<Wake> {
             let asks = askable(channel, &letters, |post| can_wait(channel, me, post));
             let given = channel.given.get(me).map(|given| given.iter().filter_map(|(seq, sure)| (!*sure).then_some(*seq)).collect()).unwrap_or_default();
             let unconfirmed_at_ms = (!given.is_empty()).then(|| channel.woken.get(me).map(|(_, at)| *at)).flatten();
+            let request_key = channel.wake_keys.get(me).map(|(key, _)| key.clone());
             Some(Wake {
                 member: me.into(),
                 session: session.into(),
                 up_to,
                 given,
                 unconfirmed_at_ms,
+                request_key,
                 letters: letters.into_iter().cloned().collect(),
                 lapsed,
                 roles: addressed,

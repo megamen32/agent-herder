@@ -243,7 +243,7 @@ fn apply(channel: &mut Channel, entry: Entry) -> bool {
             *seen = (*seen).max(up_to.min(channel.last_seq));
         }
         Entry::Wake {
-            from, up_to, at_ms, given, unconfirmed, failed,
+            from, up_to, at_ms, given, unconfirmed, failed, request_key,
         } => {
             let up_to = up_to.min(channel.last_seq);
             fold_wake(channel, &from, up_to, at_ms, &given, failed.is_none() && !unconfirmed);
@@ -257,8 +257,15 @@ fn apply(channel: &mut Channel, entry: Entry) -> bool {
             };
             let sure = given.into_iter().map(|seq| (seq, !unconfirmed));
             channel.given.entry(from.clone()).or_default().extend(sure);
-            let woken = channel.woken.entry(from).or_default();
+            let woken = channel.woken.entry(from.clone()).or_default();
             *woken = (*woken).max((up_to, at_ms));
+            if unconfirmed {
+                if let Some(key) = request_key {
+                    channel.wake_keys.insert(from, (key, at_ms));
+                }
+            } else {
+                channel.wake_keys.remove(&from);
+            }
         }
         Entry::Share {
             key_hash, revoked, ..

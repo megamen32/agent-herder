@@ -25,14 +25,6 @@ pub enum RequestReceiptLookup {
     Ambiguous,
 }
 
-/// Read-only state for a request-key reconciliation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RequestDeliveryState {
-    Delivered,
-    Running,
-    MissingAfterTurn,
-}
-
 /// Result of one exact native Codex turn interrupt attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InterruptOutcome {

@@ -234,6 +234,9 @@ pub fn record(
             failed: failed.filter(|why| *why != OUTCOME_UNKNOWN).map(Into::into),
             unconfirmed: failed == Some(OUTCOME_UNKNOWN),
             given: if refused { Vec::new() } else { given.to_vec() },
+            request_key: failed
+                .filter(|why| *why == OUTCOME_UNKNOWN)
+                .map(|_| due.wake.request_key.clone().unwrap_or_else(|| request_key(due, 0))),
         })),
         result: (),
     })
@@ -248,7 +251,7 @@ mod tests {
     fn the_longest_waiting_letter_goes_first_and_busy_sessions_wait() {
         let due = |topic: &str, session: &str, at: &str| {
             let letter = Post { at: Some(at.into()), ..Post::default() };
-            let wake = Wake { member: "m".into(), session: session.into(), up_to: 1, given: vec![], unconfirmed_at_ms: None, letters: vec![letter], lapsed: vec![], roles: vec![], waits: None, asks: vec![] };
+            let wake = Wake { member: "m".into(), session: session.into(), up_to: 1, given: vec![], unconfirmed_at_ms: None, request_key: None, letters: vec![letter], lapsed: vec![], roles: vec![], waits: None, asks: vec![] };
             TopicWake { topic: topic.into(), wake }
         };
         let all = vec![due("a", "1", "T3"), due("b", "1", "T1"), due("c", "2", "T0"), due("later", "3", "T0")];
@@ -288,7 +291,7 @@ mod tests {
     fn the_key_depends_only_on_the_letters() {
         let due = TopicWake {
             topic: "k3s".into(),
-            wake: Wake { member: "b".into(), session: "s".into(), up_to: 4, given: vec![], unconfirmed_at_ms: None, letters: vec![], lapsed: vec![], roles: vec![], waits: None, asks: vec![] },
+            wake: Wake { member: "b".into(), session: "s".into(), up_to: 4, given: vec![], unconfirmed_at_ms: None, request_key: None, letters: vec![], lapsed: vec![], roles: vec![], waits: None, asks: vec![] },
         };
         let mut other = due.clone();
         assert_eq!(request_key(&due, 0), request_key(&other, 0));

@@ -62,6 +62,9 @@ pub enum Entry {
         /// Letters the notice carried in full.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         given: Vec<u64>,
+        /// The exact native request key used for this wake.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_key: Option<String>,
     },
     Share {
         #[serde(rename = "keyHash", default, skip_serializing_if = "Option::is_none")]
@@ -222,6 +225,9 @@ pub struct Channel {
     /// notice surely arrived.
     #[serde(skip)]
     pub given: BTreeMap<String, BTreeMap<u64, bool>>,
+    /// The exact key of the latest unconfirmed wake, when it can be reconciled.
+    #[serde(skip)]
+    pub wake_keys: BTreeMap<String, (String, i64)>,
     pub questions: BTreeMap<String, Question>,
     /// The current goal of each member that set one.
     pub goals: BTreeMap<String, Goal>,

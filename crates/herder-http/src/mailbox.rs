@@ -135,6 +135,39 @@ pub type Holds = Arc<dyn Fn(String, Waits) -> BoxFuture<'static, bool> + Send + 
 
 /// Whether the questions of a wake got an answer without waking anyone.
 pub type Tries = Arc<dyn Fn(TopicWake) -> BoxFuture<'static, bool> + Send + Sync>;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Receipt {
+    Confirmed,
+    Missing,
+}
+
+pub type Receipts = Arc<
+    dyn Fn(String, String) -> BoxFuture<'static, Result<Receipt, String>> + Send + Sync,
+>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReceiptAction {
+    Wait,
+    Check,
+    Resend,
+}
+
+fn receipt_action(age_ms: i64, checks: u8, _errors: u8) -> ReceiptAction {
+    match checks {
+        0 if age_ms >= 120_000 => ReceiptAction::Check,
+        1 if age_ms >= 900_000 => ReceiptAction::Check,
+        2 if age_ms >= 960_000 => ReceiptAction::Resend,
+        _ => ReceiptAction::Wait,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ReconcileState {
+    checks: u8,
+    errors: u8,
+    next_at_ms: i64,
+}
+
 
 /// What follows a letter that has gone to its addressee.
 pub type Follows = Arc<dyn Fn(TopicWake) -> BoxFuture<'static, ()> + Send + Sync>;
@@ -157,6 +190,7 @@ pub struct Waker {
     holds: Option<Holds>,
     /// Without it every question goes to its addressee.
     tries: Option<Tries>,
+    receipts: Option<Receipts>,
     follows: Option<Follows>,
     /// (topic, member) of letters that stay, and when to ask about them again.
     held: BTreeMap<(String, String), i64>,
@@ -164,6 +198,7 @@ pub struct Waker {
     sending: HashMap<task::Id, Sending>,
     /// Something ended, so letters held back by it may go.
     rescan: bool,
+    reconcile: BTreeMap<(String, String), ReconcileState>,
 }
 
 impl Waker {
@@ -174,6 +209,10 @@ impl Waker {
     /// `tries` is asked only about chats that `holds` finds cold.
     pub fn trying(self, tries: Tries) -> Self {
         Self { tries: Some(tries), ..self }
+    }
+
+    pub fn receipting(self, receipts: Receipts) -> Self {
+        Self { receipts: Some(receipts), ..self }
     }
 
     /// `follows` runs beside the waker, which does not wait for it.
@@ -196,8 +235,66 @@ impl Waker {
         let context = Context::now("wake".into())?;
         let now_ms = context.now_ms;
         let full = full || self.rescan || !self.pending.is_empty();
-        let due = tokio::task::block_in_place(|| self.scan.due(store, now_ms, full))?;
+        let mut due = tokio::task::block_in_place(|| self.scan.due(store, now_ms, full))?;
         self.rescan = false;
+        if let Some(receipts) = &self.receipts {
+            let mut normal = Vec::with_capacity(due.len());
+            for item in due {
+                let Some(started) = item.wake.unconfirmed_at_ms else {
+                    normal.push(item);
+                    continue;
+                };
+                let Some(key) = item.wake.request_key.clone() else {
+                    normal.push(item);
+                    continue;
+                };
+                let ident = id(&item);
+                let mut state = self.reconcile.get(&ident).copied().unwrap_or(ReconcileState {
+                    next_at_ms: started.saturating_add(120_000),
+                    ..ReconcileState::default()
+                });
+                if now_ms < state.next_at_ms {
+                    self.reconcile.insert(ident, state);
+                    continue;
+                }
+                match receipt_action(now_ms.saturating_sub(started), state.checks, state.errors) {
+                    ReceiptAction::Wait => {
+                        state.next_at_ms = started.saturating_add(120_000);
+                        self.reconcile.insert(ident, state);
+                    }
+                    ReceiptAction::Check => match receipts(item.wake.session.clone(), key).await {
+                        Ok(Receipt::Confirmed) => {
+                            self.reconcile.remove(&ident);
+                            mailbox_wake::record(store, &item, &item.wake.given, None, now_ms)?;
+                            self.rescan = true;
+                        }
+                        Ok(Receipt::Missing) => {
+                            state.checks = state.checks.saturating_add(1);
+                            state.next_at_ms = if state.checks == 1 {
+                                started.saturating_add(900_000)
+                            } else {
+                                started.saturating_add(960_000)
+                            };
+                            self.reconcile.insert(ident, state);
+                        }
+                        Err(_) if state.errors < 2 => {
+                            state.errors += 1;
+                            state.next_at_ms = now_ms.saturating_add(30_000);
+                            self.reconcile.insert(ident, state);
+                        }
+                        Err(_) => {
+                            self.reconcile.remove(&ident);
+                        }
+                    },
+                    ReceiptAction::Resend => {
+                        self.reconcile.remove(&ident);
+                        mailbox_wake::record(store, &item, &item.wake.given, Some("missing_after_turn"), now_ms)?;
+                        self.rescan = true;
+                    }
+                }
+            }
+            due = normal;
+        }
         self.pending.retain(|(topic, member), _| {
             due.iter()
                 .any(|d| d.topic == *topic && d.wake.member == *member)
@@ -488,10 +585,35 @@ pub fn spawn_waker(store: ChannelStore, owners: Owners) {
             Err(if unknown { OUTCOME_UNKNOWN.to_owned() } else { format!("{code}{why}") })
         }
     };
+    let receipt_owners = owners.clone();
+    let receipts: Receipts = Arc::new(move |address, key| {
+        let owners = receipt_owners.clone();
+        Box::pin(async move {
+            let (server, session) = owners.owner(&address, Use::Deliver).await?;
+            let request = catalog::dispatch(
+                "deliver_receipt",
+                json!({"session_ref": session, "request_key": key}),
+            )
+            .map_err(|_| "invalid_arguments".to_owned())?;
+            let result = server
+                .panel_call(request)
+                .await
+                .ok_or_else(|| "unsupported".to_owned())?;
+            if result.is_error == Some(true) {
+                return Err("receipt_lookup_failed".to_owned());
+            }
+            let value = result.structured_content.unwrap_or(Value::Null);
+            match value["state"].as_str() {
+                Some("confirmed") => Ok(Receipt::Confirmed),
+                Some("not_found" | "absent") => Ok(Receipt::Missing),
+                _ => Err("receipt_unclear".to_owned()),
+            }
+        })
+    });
     let mail = store.clone();
     let tries: Tries = Arc::new(move |due| Box::pin(crate::mailbox_first::answered(mail.clone(), due)));
     tokio::spawn(async move {
-        let mut waker = Waker::holding(holds).trying(tries).following(follows);
+        let mut waker = Waker::holding(holds).trying(tries).receipting(receipts).following(follows);
         for round in 0u64.. {
             let full = round.is_multiple_of(FULL_SCAN_TICKS);
             let mut outcome = waker.round(&store, full, &deliver).await;
@@ -514,6 +636,16 @@ pub fn spawn_waker(store: ChannelStore, owners: Owners) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_receipt_schedule_never_resends_on_one_missing_read() {
+        use ReceiptAction::*;
+        assert_eq!(receipt_action(119_999, 0, 0), Wait);
+        assert_eq!(receipt_action(120_000, 0, 0), Check);
+        assert_eq!(receipt_action(900_000, 1, 0), Check);
+        assert_eq!(receipt_action(960_000, 2, 0), Resend);
+        assert_eq!(receipt_action(960_000, 1, 0), Wait);
+    }
 
     #[test]
     fn body_forms_mean_the_same() {

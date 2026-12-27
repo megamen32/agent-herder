@@ -41,29 +41,6 @@ impl NativeSessionReader for OwnerNativeReader {
             Err(_) => Err(ReadError("Codex request correlation unavailable".into())),
         }
     }
-    async fn mailbox_delivery_state(
-        &self,
-        target: &SessionAddress,
-        key: &RequestKey,
-    ) -> Result<RequestDeliveryState, ReadError> {
-        match self
-            .control
-            .create
-            .native_control()
-            .request_delivery_state(target, key)
-        {
-            Ok(herder::adapters::codex::control::RequestDeliveryState::Delivered) => {
-                Ok(RequestDeliveryState::Delivered)
-            }
-            Ok(herder::adapters::codex::control::RequestDeliveryState::Running) => {
-                Ok(RequestDeliveryState::Running)
-            }
-            Ok(herder::adapters::codex::control::RequestDeliveryState::MissingAfterTurn) => {
-                Ok(RequestDeliveryState::MissingAfterTurn)
-            }
-            Err(_) => Err(ReadError("Codex request delivery lookup unavailable".into())),
-        }
-    }
 }
 pub(crate) struct SharedRead(pub(crate) Arc<Mutex<CodexReader>>);
 impl ScopedMessageReader for SharedRead {

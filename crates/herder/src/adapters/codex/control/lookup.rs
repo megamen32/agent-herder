@@ -162,42 +162,6 @@ impl CodexControl {
             Some("completed" | "interrupted" | "failed")
         )
     }
-
-    /// Classify one exact request-key read for a mailbox waker.
-    pub fn request_delivery_state(&self, target: &SessionAddress, key: &RequestKey) -> Result<RequestDeliveryState, RequestLookupError> {
-        match self.lookup_request(target, key)? {
-            RequestReceiptLookup::Found(receipt) => {
-                let mut state = self.state.lock().map_err(|_| RequestLookupError::InvalidResponse("connection lock is poisoned".into()))?;
-                let status = read_turn_status(&mut state.connection, &target.native_session_id, &receipt.native_id, Instant::now() + self.timeout)
-                    .map_err(RequestLookupError::Rpc)?
-                    .ok_or_else(|| RequestLookupError::InvalidResponse("matched turn omitted status".into()))?;
-                classify_delivery(true, Some(status.as_str()), false).map_err(RequestLookupError::InvalidResponse)
-            }
-            RequestReceiptLookup::NotFound => {
-                let mut state = self.state.lock().map_err(|_| RequestLookupError::InvalidResponse("connection lock is poisoned".into()))?;
-                let busy = thread_is_busy(&mut state.connection, &target.native_session_id, self.timeout).map_err(RequestLookupError::Rpc)?;
-                classify_delivery(false, None, busy).map_err(RequestLookupError::InvalidResponse)
-            }
-            RequestReceiptLookup::Ambiguous => Err(RequestLookupError::InvalidResponse("request key matched multiple turns".into())),
-        }
-    }
-}
-
-fn thread_is_busy(connection: &mut super::connection::CodexConnection, thread_id: &str, timeout: std::time::Duration) -> Result<bool, RpcError> {
-    let response = connection.request("thread/turns/list", json!({"threadId": thread_id, "cursor": null, "limit": LOOKUP_PAGE_LIMIT, "sortDirection": "desc", "itemsView": "notLoaded"}), timeout)?;
-    let turns = response.get("data").and_then(Value::as_array).ok_or_else(|| RpcError::MalformedResponse { request_id: 0, reason: "thread/turns/list response omitted data array".into() })?;
-    Ok(turns.iter().any(|turn| matches!(turn.get("status").and_then(Value::as_str), Some("inProgress" | "running" | "active"))))
-}
-
-fn classify_delivery(found: bool, turn_status: Option<&str>, busy: bool) -> Result<RequestDeliveryState, String> {
-    if found {
-        return match turn_status {
-            Some("completed" | "interrupted" | "failed") => Ok(RequestDeliveryState::Delivered),
-            Some(_) => Ok(RequestDeliveryState::Running),
-            None => Err("matched turn omitted status".into()),
-        };
-    }
-    Ok(if busy { RequestDeliveryState::Running } else { RequestDeliveryState::MissingAfterTurn })
 }
 
 /// Decision taken from one page of `thread/items/list` rows.
@@ -284,25 +248,3 @@ pub(super) fn is_transient_lookup_error(error: &RpcError) -> bool {
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-mod delivery_state_tests {
-    use super::*;
-
-    #[test]
-    fn classifies_exact_request_and_terminal_turn_state() {
-        assert_eq!(
-            classify_delivery(true, Some("completed"), false).unwrap(),
-            RequestDeliveryState::Delivered
-        );
-        assert_eq!(
-            classify_delivery(true, Some("inProgress"), true).unwrap(),
-            RequestDeliveryState::Running
-        );
-        assert_eq!(
-            classify_delivery(false, None, false).unwrap(),
-            RequestDeliveryState::MissingAfterTurn
-        );
-        assert!(classify_delivery(true, None, false).is_err());
-    }
-}

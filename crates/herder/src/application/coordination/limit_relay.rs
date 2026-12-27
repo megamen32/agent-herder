@@ -148,7 +148,7 @@ mod tests {
 
     fn written(channel: &Channel) -> Vec<Post> {
         let letters = channel.posts.iter().filter(|post| post.to == ["boss"]).cloned().collect();
-        let wake = Wake { member: "boss".into(), session: "session:boss".into(), up_to: 9, given: vec![], unconfirmed_at_ms: None, letters, lapsed: vec![], roles: vec![], waits: None, asks: vec![] };
+        let wake = Wake { member: "boss".into(), session: "session:boss".into(), up_to: 9, given: vec![], unconfirmed_at_ms: None, request_key: None, letters, lapsed: vec![], roles: vec![], waits: None, asks: vec![] };
         let ctx = Context {
             now_ms: NOW, at: "T".into(), new_id: "id".into(), new_key: String::new(), via: "t".into(),
             session: None, mark: None, public_base: String::new(), harnesses: Default::default,

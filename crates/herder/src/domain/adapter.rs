@@ -395,13 +395,6 @@ pub enum Observation {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReadError(pub String);
 /// Read-only adapters need not implement control operations.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RequestDeliveryState {
-    Delivered,
-    Running,
-    MissingAfterTurn,
-}
-
 #[allow(async_fn_in_trait)]
 pub trait NativeSessionReader {
     async fn snapshot(&self, target: &SessionAddress) -> Result<SessionSnapshot, ReadError>;
@@ -424,16 +417,6 @@ pub trait NativeSessionReader {
         _key: &RequestKey,
     ) -> Result<Option<NativeReceipt>, ReadError> {
         Ok(None)
-    }
-    /// Read the native receipt state for a mailbox request key. Adapters that
-    /// cannot provide an authoritative key lookup keep the historical behavior
-    /// by returning a read error; the caller must not resend on that result.
-    async fn mailbox_delivery_state(
-        &self,
-        _target: &SessionAddress,
-        _key: &RequestKey,
-    ) -> Result<RequestDeliveryState, ReadError> {
-        Err(ReadError("request-key delivery lookup unavailable".into()))
     }
 }
 
