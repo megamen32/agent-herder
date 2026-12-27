@@ -77,7 +77,7 @@ pub(super) fn dot_steps(ends: &[(&str, u128)], outcome: &Result<String, BrowserS
 }
 
 /// Slow task reads report only fixed step names and bounded elapsed milliseconds.
-pub(super) fn dot_task_steps(value: &serde_json::Value) -> Option<String> {
+pub(super) fn dot_task_steps(value: &serde_json::Value, elapsed: u128) -> Option<String> {
     const STEPS: &[&str] = &["summary", "panelCloseBefore", "list", "row", "oldTaskClose",
         "taskOpen", "rows", "drain", "panelClose", "taskClose"];
     let timings = value.as_object()?;
@@ -90,18 +90,20 @@ pub(super) fn dot_task_steps(value: &serde_json::Value) -> Option<String> {
             fields.push_str(&format!(" {name}={ms}"));
         }
     }
-    (2_000..=20_000).contains(&total)
-        .then(|| format!("chatgpt Dot task read steps ms:{fields} total={total}"))
+    (!fields.is_empty() && total <= 20_000 && (total >= 2_000 || elapsed >= 2_000))
+        .then(|| format!("chatgpt Dot task read steps ms:{fields} page_total={total} elapsed={elapsed}"))
 }
 
 #[test]
 fn only_bounded_steps_of_a_slow_task_read_reach_the_log() {
     use serde_json::json;
-    assert_eq!(dot_task_steps(&json!({"summary":10,"row":2000,"private":"not a diagnostic"})).as_deref(),
-        Some("chatgpt Dot task read steps ms: summary=10 row=2000 total=2010"));
+    assert_eq!(dot_task_steps(&json!({"summary":10,"row":2000,"private":"not a diagnostic"}), 2010).as_deref(),
+        Some("chatgpt Dot task read steps ms: summary=10 row=2000 page_total=2010 elapsed=2010"));
+    assert_eq!(dot_task_steps(&json!({"summary":10,"row":20}),3500).as_deref(),
+        Some("chatgpt Dot task read steps ms: summary=10 row=20 page_total=30 elapsed=3500"));
     for value in [json!({"row":10}), json!({"row":"2000"}), json!({"row":14001}),
         json!({"row":14000,"rows":14000}), json!({"unknown":3000}), json!(null)] {
-        assert_eq!(dot_task_steps(&value), None);
+        assert_eq!(dot_task_steps(&value, 10), None);
     }
 }
 
