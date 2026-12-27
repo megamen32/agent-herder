@@ -218,7 +218,9 @@ try {
    });
    await page.goto(origin+'/?page=workflows');await page.getByRole('textbox',{name:'Код workflow на TypeScript'}).waitFor();
    await page.getByRole('button',{name:/Активные запуски/}).click();const active=page.getByRole('region',{name:'Активные запуски',exact:true}),aRow=active.locator('.workflow-run-row').filter({hasText:'Selected A'}),bRow=active.locator('.workflow-run-row').filter({hasText:'Other B'});
-   await aRow.click();await page.waitForFunction(()=>!document.body.textContent.includes('Загружаю инспекцию…'));assert.equal(await aRow.getAttribute('aria-pressed'),'true');
+   // The click may paint late: wait for the read it starts, or the inspector is compared before its inspection began.
+   const inspected=page.waitForResponse(response=>new URL(response.url()).pathname==='/api/workflow-runs/selected-a/graph');
+   await aRow.click();await (await inspected).finished();await page.waitForFunction(()=>!document.body.textContent.includes('Загружаю инспекцию…'));assert.equal(await aRow.getAttribute('aria-pressed'),'true');
    const inspector=page.getByRole('complementary',{name:'Инспекция workflow'}),before=await inspector.innerText(),readCount=reads;
    const refreshed=page.waitForResponse(response=>response.request().method()==='GET'&&new URL(response.url()).pathname==='/api/workflow-runs');
    await active.getByRole('button',{name:'Остановить запуск Other B (other-b)',exact:true}).click();
