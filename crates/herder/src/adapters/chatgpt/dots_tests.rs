@@ -206,11 +206,19 @@ fn a_new_own_row_confirms_a_rendered_uri_autolink_but_not_other_text() {
     ]);
     assert_eq!(receipt(&json!(["old"]), &rows, source).as_deref(), Some("new"));
     assert_eq!(receipt(&json!(["old","new"]), &rows, source), None);
+    // The secondary rendered-Markdown comparison ignores both angle brackets,
+    // symmetrically with its existing punctuation rule.
     for (source, drawn) in [
         ("Compare 2 < 3", "Compare 2 3"),
+        ("Compare 2 > 3", "Compare 2 3"),
         ("Fixture `<demo:sample>` arrived.", "Fixture demo:sample arrived."),
         (r"Fixture \<demo:sample> arrived.", "Fixture demo:sample arrived."),
+    ] {
+        assert_eq!(receipt(&json!([]), &json!([{"id":"new","own":true,"text":drawn}]), source).as_deref(), Some("new"), "{source}");
+    }
+    for (source, drawn) in [
         ("Fixture <demo:sample> arrived.", "Fixture demo:other arrived."),
+        ("Compare 2 < 3", "Compare 2 4"),
     ] {
         assert_eq!(receipt(&json!([]), &json!([{"id":"wrong","own":true,"text":drawn}]), source), None, "{source}");
     }
