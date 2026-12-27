@@ -25,18 +25,31 @@ use super::*;
         let f = Fixture::new();
         let address = f.own();
         f.index_v5();
+        check_trace(&f, "owned", &address, true);
+    }
+
+    #[test]
+    fn registered_hermes_exports_cli_trace_and_searches_without_native_refresh() {
+        let (f, session, address) = registered_fixture("hermes", "hermes-cli-trace");
+        check_trace(&f, &session.0, &address, false);
+    }
+
+    fn check_trace(f: &Fixture, alias: &str, address: &SessionAddress, refresh: bool) {
         let (text, raw) = hermes_trace();
         let denied = payload(f.invoke(export("unregistered-cli", catalog::ExportFormat::Native), never));
         assert_eq!(denied["code"], "unauthorized");
+        let called = std::cell::Cell::new(false);
         let exported = payload(f.invoke(
-            export("owned", catalog::ExportFormat::Native),
+            export(alias, catalog::ExportFormat::Native),
             |method, params| {
+                assert!(!called.replace(true));
                 assert_eq!(method, "getRawTranscript");
                 assert_eq!(params, json!({"id":"native-owned"}));
                 Ok(raw.clone())
             },
         ));
-        let inline = STANDARD.decode(exported["bytes_base64"].as_str().unwrap()).unwrap();
+        assert!(called.get(), "export skipped native callback: {exported}");
+        let inline = STANDARD.decode(exported["bytes_base64"].as_str().expect("inline native export")).unwrap();
         assert_eq!(inline, text.as_bytes());
         let handle = &exported["handle"];
         assert_eq!(fs::read(handle["path"].as_str().unwrap()).unwrap(), inline);
@@ -55,29 +68,34 @@ use super::*;
         for marker in ["stdoutneedle", "stderrneedle"] {
             let found = payload(f.invoke(search(marker), |method, _| match method {
                 "listSessions" => Ok(json!([])),
-                _ => Err(ReadError("offline".into())),
+                "getRawTranscript" if refresh => Err(ReadError("offline".into())),
+                _ => panic!("unexpected search callback: {method}"),
             }));
-            assert_eq!(found["refresh"]["failures"][0]["code"], "source_unavailable");
+            if refresh {
+                assert_eq!(found["refresh"]["failures"][0]["code"], "source_unavailable");
+            } else {
+                assert_eq!(found["refresh"]["indexed"], 0, "{found}");
+                assert_eq!(found["refresh"]["failures"], json!([]));
+            }
             assert_eq!(found["coverage"], "partial");
             assert_eq!(found["total_hits"], 1);
-            assert_eq!(found["hits"][0]["session_ref"], "owned");
+            assert_eq!(found["hits"][0]["session_ref"], alias);
         }
         let db = read_store(&f.policy).unwrap();
         let roles: String = db.query_row(
             "SELECT group_concat(role) FROM session_search_messages WHERE session_ref=?1",
-            [index::canonical_session_ref(&address).unwrap()], |row| row.get(0),
+            [index::canonical_session_ref(address).unwrap()], |row| row.get(0),
         ).unwrap();
         assert_eq!(roles, "legacy");
     }
 
-    #[test]
-    fn qoder_complete_observation_removes_rows_missing_from_the_new_file() {
+    fn registered_fixture(harness: &'static str, request_key: &str) -> (Fixture, SessionRef, SessionAddress) {
         use herder::application::scoped_stop::registration::{BoundedSessionProbe, RegistrationRequest};
         use herder::domain::adapter::{SessionActivity, SessionSnapshot};
-        struct QoderProbe(InstanceRef);
-        impl BoundedSessionProbe for QoderProbe {
+        struct Probe(InstanceRef, &'static str);
+        impl BoundedSessionProbe for Probe {
             fn instance(&self) -> &InstanceRef { &self.0 }
-            fn harness(&self) -> &str { "qoder" }
+            fn harness(&self) -> &str { self.1 }
             fn probe_session(&self, native: &str) -> Result<SessionSnapshot, ()> {
                 Ok(SessionSnapshot {
                     address: SessionAddress { instance: self.0.clone(), native_session_id: native.into() },
@@ -86,22 +104,29 @@ use super::*;
             }
         }
         let mut f = Fixture::new();
-        f.policy.harness = "qoder".into();
+        f.policy.harness = harness.into();
         let authority = f.index_v5();
         let who = identity("alice");
-        // Qoder membership requires its native-registration provenance. A
+        // These profiles require native-registration provenance. A
         // generic fresh-create receipt is intentionally not an owner grant.
         let registered = authority.register_existing(&who, &[Grant {
             principal: PrincipalId("alice".into()), action: Action::Write,
             resource: PrivateResource::Resource(format!("instance:{}", serde_json::to_string(&f.policy.instance).unwrap())),
-        }], &QoderProbe(f.policy.instance.clone()), RegistrationRequest {
+        }], &Probe(f.policy.instance.clone(), harness), RegistrationRequest {
             native_session_id: "native-owned", workspace: None,
-            request_key: "qoder-complete-observation", now: "now",
-        }).expect("isolated Qoder native registration");
+            request_key, now: "now",
+        }).expect("isolated native registration");
         let address = registered.address;
         let session = SessionRef(registered.session_ref);
         assert_eq!(f.policy.membership_source(&read_store(&f.policy).unwrap(), &session).unwrap(),
             Some("verified_native_registration"));
+        (f, session, address)
+    }
+
+    #[test]
+    fn qoder_complete_observation_removes_rows_missing_from_the_new_file() {
+        let (f, session, address) = registered_fixture("qoder", "qoder-complete-observation");
+        let who = identity("alice");
         for page in [
             json!({"messages":[{"id":"keep","role":"user","text":"kept"},{"id":"removed","role":"user","text":"gone"}],"partial":false,"next_cursor":null,"backwards_cursor":null}),
             json!({"messages":[{"id":"keep","role":"user","text":"kept"}],"partial":false,"next_cursor":null,"backwards_cursor":null}),
