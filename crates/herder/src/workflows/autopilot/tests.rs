@@ -214,7 +214,7 @@ fn msg(id: &str, role: Role, text: &str) -> NormalizedMessage {
         model: None,
         phase: None,
         completion_status: None,
-        end_turn: None, tools: None,
+        end_turn: None, tools: None, effort: None,
     }
 }
 fn user(id: &str, text: &str) -> NormalizedMessage {

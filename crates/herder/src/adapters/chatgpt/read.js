@@ -98,6 +98,7 @@ async function readChatGpt(request, {list, activity, conversation, newestFirst, 
     if (!text && !attachments.length) continue;
     const message = {id: m.id, role, text, attachments, create_time: Number.isFinite(m.create_time) ? m.create_time : null,
       model: typeof m.metadata?.model_slug === 'string' ? m.metadata.model_slug : null};
+    if (typeof m.metadata?.thinking_effort === 'string') message.effort = m.metadata.thinking_effort;
     if (typeof m.channel === 'string') message.phase = m.channel;
     if (typeof m.status === 'string') message.completionStatus = m.status;
     if (typeof m.end_turn === 'boolean') message.endTurn = m.end_turn && !(toolsAfter && role === 'assistant');

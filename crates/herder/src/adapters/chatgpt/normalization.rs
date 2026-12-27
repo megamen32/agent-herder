@@ -38,6 +38,7 @@ struct Author {
 #[derive(Debug, Deserialize)]
 struct Metadata {
     model_slug: Option<String>,
+    thinking_effort: Option<String>,
     is_visually_hidden_from_conversation: Option<bool>,
     attachments: Option<Value>,
 }
@@ -290,6 +291,7 @@ fn project_message(message: &Message) -> Option<NormalizedMessage> {
         phase: message.channel.clone(),
         completion_status: message.status.clone(),
         end_turn: message.end_turn, tools: None,
+        effort: message.metadata.as_ref().and_then(|metadata| metadata.thinking_effort.clone()),
         model: message
             .metadata
             .as_ref()

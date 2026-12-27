@@ -17,7 +17,7 @@ fn row(id: &str, role: Role, tools: Option<bool>) -> NormalizedMessage {
     let answer = role == Role::Assistant;
     NormalizedMessage {
         id: id.into(), role, text: NOTHING_DONE.into(), attachments: vec![], create_time: None, model: None, phase: None,
-        completion_status: answer.then(|| "finished_successfully".into()), end_turn: answer.then_some(true), tools,
+        completion_status: answer.then(|| "finished_successfully".into()), end_turn: answer.then_some(true), tools, effort: None,
     }
 }
 

@@ -74,6 +74,8 @@ The goal is kept: its run begins with the first answer in that session. A turn a
   `6.2 Sol Instant`. Every message of the autopilot to a work chat names it, a pause notice and the first message of a chat the
   task moves to as well. Without it they go out on herder's default, the free Instant, whatever the first message used. The
   questions to the summarizer and the leader do not take it. A level above Instant spends the account's paid limits.
+  Without this setting the corrections stay on the level the person's own turn ran on (Instant, Medium or High, read from
+  the model and thinking effort of its answer); any other level continues on Instant.
 - Every chat with an open run is read every minute, up to 5 chats a tick; of the other chats one is read a minute.
 - A work chat whose tab is closed is opened again, one chat a minute. Until then its run is
   kept by the stored record: a correction that is already decided is sent, and the time limit still counts. An answer of
