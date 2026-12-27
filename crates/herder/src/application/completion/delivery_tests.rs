@@ -315,3 +315,73 @@ fn busy_gate_is_not_logged_as_a_failed_notice_but_real_errors_are() {
     assert!(line.contains("could not be queued") && line.contains("StoreUnavailable"));
     assert!(overdue_notice_failure(Err("other")).unwrap().ends_with("other"));
 }
+
+#[test]
+fn busy_parent_is_probed_once_without_failure_notices_or_lost_rows() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let path = temp.path().join("busy-parent.sqlite");
+    drop(Writer::create_file(&path).unwrap());
+    let now = Cell::new(100);
+    let open = || CompletionCore::new(Writer::open_file(&path).unwrap(), || now.get());
+    let make = |child: &str, parent: &str| ChildCompletion {
+        event_id: "turn".into(),
+        child: SessionRef(child.into()),
+        parent: Some(SessionRef(parent.into())),
+        confirmed: true,
+        parent_stopped: false,
+    };
+    let events = [
+        make("busy-child-1", "busy-parent"),
+        make("busy-child-2", "busy-parent"),
+        make("busy-child-3", "busy-parent"),
+        make("idle-child", "idle-parent"),
+    ];
+    for event in &events {
+        assert_eq!(
+            open().accept_payload(event, json!({"message":"fixture"})).unwrap(),
+            Admission::Accepted
+        );
+    }
+    let store = Store(path.clone());
+    let busy = Cell::new(true);
+    let calls = Cell::new(0);
+    let delivered = std::cell::RefCell::new(std::collections::BTreeSet::new());
+    let mut send = |item: &OutboxItem| {
+        calls.set(calls.get() + 1);
+        assert_ne!(item.payload["kind"], "callback_delivery_failure");
+        if item.parent.0 == "busy-parent" && busy.get() {
+            Err(ParentSinkError::unknown("parent_busy"))
+        } else {
+            assert!(delivered.borrow_mut().insert(item.request_key.clone()));
+            Ok(Some(json!({"outcome":"confirmed"})))
+        }
+    };
+    let mut notes = Vec::new();
+    assert_eq!(deliver_due(&store, || now.get(), &mut send, |line| notes.push(line)), 1);
+    assert_eq!(calls.get(), 2, "one probe per parent in a pass");
+    let status = |event: &ChildCompletion| {
+        outbox_status(open().writer.connection(), &key(event)).unwrap()
+    };
+    let mut attempts: Vec<_> = events[..3].iter().map(|event| status(event)["attempts"].as_u64().unwrap()).collect();
+    attempts.sort_unstable();
+    assert_eq!(attempts, vec![0, 0, 1], "the skipped rows have no attempt");
+    assert_eq!(status(&events[3])["state"], "acked");
+
+    now.set(360_100);
+    assert_eq!(deliver_due(&store, || now.get(), &mut send, |line| notes.push(line)), 0);
+    assert_eq!(calls.get(), 3);
+    for event in &events[..3] {
+        let failure = outbox_key(&event.child.0, &format!("delivery-failure:{}", key(event)));
+        assert!(outbox_status(open().writer.connection(), &failure).is_none());
+    }
+    assert!(notes.iter().all(|line| !line.contains("unconfirmed")));
+
+    busy.set(false);
+    now.set(430_100);
+    assert_eq!(deliver_due(&store, || now.get(), &mut send, |line| notes.push(line)), 3);
+    assert_eq!(delivered.borrow().len(), 4);
+    assert!(events.iter().all(|event| status(event)["state"] == "acked"));
+    now.set(500_100);
+    assert_eq!(deliver_due(&store, || now.get(), &mut send, |_| {}), 0);
+    assert_eq!(calls.get(), 6);
+}
