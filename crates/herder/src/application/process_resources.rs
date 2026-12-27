@@ -148,7 +148,7 @@ impl ApplicationPort for ProcessResourceApplication {
             };
             let result = match request {
                 // Reached without a name only: one resource is answered above.
-                Resource::Status { .. } => Ok(self.overview(now.as_secs())),
+                Resource::Status { .. } => Ok(self.overview(&lease_queue::directory(), now.as_secs())),
                 Resource::List {
                     scope,
                     kind,

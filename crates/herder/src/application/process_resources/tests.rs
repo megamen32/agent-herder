@@ -585,3 +585,17 @@ async fn status_without_a_name_lists_what_agents_share_and_who_has_it() {
     let one = value(f.call("alice", Resource::Status { resource_ref: Some(ResourceRef(taken)) }).await);
     assert_eq!(one["holder"]["session_id"], "worker");
 }
+
+#[tokio::test]
+async fn an_unreadable_lease_directory_is_not_shown_as_free_resources() {
+    let f = Fixture::new();
+    f.initialize();
+    f.register().await;
+    let missing = f.app().overview(&f.root.join("none"), 1);
+    assert!(missing.get("warnings").is_none(), "nothing was ever taken: {missing}");
+    let file = f.root.join("leases");
+    fs::write(&file, "not a directory").unwrap();
+    let answer = f.app().overview(&file, 1);
+    assert_eq!(answer["resources"][0]["resource_ref"], "build-slot");
+    assert!(answer["warnings"][0].as_str().unwrap().starts_with("who holds what: unreadable"), "{answer}");
+}
