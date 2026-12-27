@@ -494,6 +494,26 @@ fn reads_that_start_together_all_reach_the_runner() {
     assert!(failures.is_empty(), "{} of 400 reads refused, first: {:?}", failures.len(), failures.first());
 }
 
+/// Live 27.12.2026 22:18:55: a read was waiting beside another call when herder stopped. Its runner left in 15 ms, yet the read
+/// kept its thread until its own deadline, and herder left after 25 s with code 124.
+#[test]
+fn reads_beside_a_call_end_when_the_runner_leaves_without_answering() {
+    let script = CONCURRENT.replace("CONC", "True").replace(
+        " else:reply(i,['read',i])",
+        " elif i>=1<<48:\n  time.sleep(0.3)\n  os._exit(0)\n else:reply(i,['read',i])",
+    );
+    let (_fixture, client) = fixture(&script, Duration::from_secs(8));
+    let started = Instant::now();
+    thread::scope(|scope| {
+        let send = scope.spawn(|| client.call("sendMessage", json!({"options":{"message":"hi","inputId":"k"}})));
+        thread::sleep(Duration::from_millis(100));
+        let read = client.call("getSessionMessages", json!({"id":"s"}));
+        assert!(matches!(read, Err(AhapError::Read(ReadFailure::Unavailable))), "{read:?}");
+        assert!(matches!(send.join().unwrap(), Err(AhapError::OutcomeUnknown)));
+    });
+    assert!(started.elapsed() < Duration::from_secs(4), "waited {:?} for a runner that is gone", started.elapsed());
+}
+
 #[test]
 fn idle_runner_exit_recovers_on_first_write_without_read() {
     let script = format!("{SCRIPT} if m=='init' and not os.path.exists('exited'):\n  open('exited','w').close(); sys.exit(0)\n");
