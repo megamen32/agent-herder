@@ -32,7 +32,7 @@ fn exact(binding: &BoundOwner, profile: &OpenedOwner) -> bool {
     binding.instance.instance_id == profile.owner.instance
         && binding.instance.node.0 == profile.owner.node
         && binding.policy.principal.0 == profile.owner.principal
-        && binding.harness == "opencode"
+        && binding.harness == herder::adapters::profiles::HTTP_OWNER
         && binding.seat.fingerprint == profile.fingerprint
         && !binding.seat.ahap_runner
         && binding.seat.ahap.is_none()
