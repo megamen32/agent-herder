@@ -196,6 +196,27 @@ fn table_the_receipt_is_the_new_own_row_with_the_sent_text() {
 }
 
 #[test]
+fn a_new_own_row_confirms_a_rendered_uri_autolink_but_not_other_text() {
+    let source = "> Fixture <demo:sample> arrived.";
+    let rows = json!([
+        {"id":"old","own":true,"text":"Fixture demo:sample arrived."},
+        {"id":"other","own":false,"text":"Fixture demo:sample arrived."},
+        {"id":"different","own":true,"text":"Fixture demo:other arrived."},
+        {"id":"new","own":true,"text":"Fixture demo:sample arrived."},
+    ]);
+    assert_eq!(receipt(&json!(["old"]), &rows, source).as_deref(), Some("new"));
+    assert_eq!(receipt(&json!(["old","new"]), &rows, source), None);
+    for (source, drawn) in [
+        ("Compare 2 < 3", "Compare 2 3"),
+        ("Fixture `<demo:sample>` arrived.", "Fixture demo:sample arrived."),
+        (r"Fixture \<demo:sample> arrived.", "Fixture demo:sample arrived."),
+        ("Fixture <demo:sample> arrived.", "Fixture demo:other arrived."),
+    ] {
+        assert_eq!(receipt(&json!([]), &json!([{"id":"wrong","own":true,"text":drawn}]), source), None, "{source}");
+    }
+}
+
+#[test]
 fn the_room_id_comes_from_the_tbo_document_only() {
     assert_eq!(room_id(&json!({"messaging_room_id": TAIL})), Some(TAIL));
     assert_eq!(room_id(&json!({"messaging_room_id": "nope"})), None);
