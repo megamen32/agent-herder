@@ -177,7 +177,16 @@ pub fn chain(path: &Path) -> Res<Vec<Access>> {
 
 /// The service's main process and the programs its children run.
 pub fn main_pid() -> Res<String> {
-    Ok(run("systemctl", &["--user", "show", UNIT, "-p", "MainPID", "--value"])?.trim().to_owned())
+    shown("MainPID")
+}
+
+/// The name systemd gives to one start of the service; its log lines carry it.
+pub fn invocation() -> Res<String> {
+    shown("InvocationID")
+}
+
+fn shown(property: &str) -> Res<String> {
+    Ok(run("systemctl", &["--user", "show", UNIT, "-p", property, "--value"])?.trim().to_owned())
 }
 
 pub fn child_programs(place: &Place, pid: &str) -> Vec<String> {

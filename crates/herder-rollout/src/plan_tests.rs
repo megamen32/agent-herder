@@ -153,8 +153,23 @@ fn only_runs_that_were_open_can_be_harmed() {
 
 #[test]
 fn the_old_version_tells_how_it_stopped() {
-    let log = "x\nherder-http: runners dismissed in 40 ms, still there: []\nMain process exited, code=exited, status=124/n/a\n";
-    assert_eq!(last_words(log).len(), 2);
+    let said = [
+        json!({"_SYSTEMD_INVOCATION_ID": "old", "MESSAGE": "x"}),
+        json!({"_SYSTEMD_INVOCATION_ID": "old", "MESSAGE": "herder-http: runners dismissed in 40 ms, still there: []"}),
+        json!({"MESSAGE": "Main process exited, code=exited, status=124/n/a"}),
+    ];
+    let journal = said.map(|l| l.to_string()).join("\n");
+    assert_eq!(log(&journal, "old").last_words.len(), 2);
+}
+
+#[test]
+fn a_panic_belongs_to_the_version_that_wrote_it() {
+    let line = |run: &str, message: Value| json!({"_SYSTEMD_INVOCATION_ID": run, "MESSAGE": message}).to_string();
+    let coloured: Vec<u8> = b"\x1b[31mthread 'x' panicked at b.rs".to_vec();
+    let journal = [line("old", json!("thread 'x' panicked at a.rs\nnote")), line("new", json!(coloured)), "torn {".to_owned()].join("\n");
+    assert_eq!(log(&journal, "old"), Log { last_words: vec!["thread 'x' panicked at a.rs".to_owned()], panics: 1 });
+    assert_eq!(log(&journal, "").panics, 2, "without a name for the old start none is excused");
+    assert_eq!(log("", "old"), Log::default());
 }
 
 #[test]

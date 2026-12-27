@@ -262,10 +262,36 @@ pub fn harmed(before: &Jobs, after: &Jobs) -> Vec<String> {
     .collect()
 }
 
-/// What the old version said about its own end.
-pub fn last_words(log: &str) -> Vec<&str> {
+#[derive(Debug, Default, PartialEq)]
+pub struct Log {
+    /// What the old version said about its own end, its panics on the way out included.
+    pub last_words: Vec<String>,
+    /// Panics of anything that was started since.
+    pub panics: usize,
+}
+
+/// Reads journal lines written as JSON. `old`: the start of the service that ended with this restart;
+/// a panic that nobody can place counts as one of the new version.
+pub fn log(journal: &str, old: &str) -> Log {
     let told = ["runners dismissed", "status=124", "stop-sigterm"];
-    log.lines().filter(|l| told.iter().any(|t| l.contains(t))).map(str::trim).collect()
+    let entries = journal.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok());
+    entries.fold(Log::default(), |mut log, entry| {
+        let panic = |l: &&str| l.contains("panicked at");
+        let by_old = !old.is_empty() && entry["_SYSTEMD_INVOCATION_ID"] == old;
+        let message = message(&entry["MESSAGE"]);
+        let lines: Vec<&str> = message.lines().map(str::trim).collect();
+        let last = lines.iter().filter(|l| told.iter().any(|t| l.contains(t)) || (by_old && panic(l)));
+        log.last_words.extend(last.map(|l| l.to_string()));
+        log.panics += if by_old { 0 } else { lines.iter().filter(|l| panic(l)).count() };
+        log
+    })
+}
+
+/// journalctl writes a message with unprintable bytes, such as colours, as a list of numbers.
+fn message(value: &Value) -> String {
+    let byte = |b: &Value| b.as_u64().and_then(|b| u8::try_from(b).ok());
+    let bytes = || value.as_array().into_iter().flatten().filter_map(byte).collect::<Vec<u8>>();
+    value.as_str().map_or_else(|| String::from_utf8_lossy(&bytes()).into_owned(), str::to_owned)
 }
 
 #[derive(Debug, PartialEq)]

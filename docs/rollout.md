@@ -26,8 +26,8 @@ What `apply` does, in order:
    on in any case. A holder of `herder-restart` is named, never waited for.
 6. Restarts, once. The script watches the new version and returns to the old one by itself when it does not settle.
    The command returns as well when an adapter that ran before is still absent after three minutes.
-7. Publishes the web UI, and prints how the old version stopped, workflow runs that failed or vanished with the
-   restart, and panics in the log. Whatever is not as it should be is an `attention:` line and a non-zero code.
+7. Publishes the web UI, and prints how the old version stopped (a panic on its way out is only told), workflow runs
+   that failed or vanished with the restart, and panics of the new version. Whatever is not as it should be is an `attention:` line and a non-zero code.
 
 `apply` and `back` run in a systemd unit of their own, `herder-rollout`, because the restart ends every process that
 herder started, and an agent that asked for the rollout may be one of them. The output is also in

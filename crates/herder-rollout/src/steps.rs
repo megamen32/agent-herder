@@ -191,14 +191,14 @@ pub fn apply(place: &Place, ready: &Ready) -> Res<bool> {
     let before = calm(ready)?;
     let ran = children(place);
     say(&format!("restarting: {} -> {}", ready.previous, ready.sha));
-    let since = now()?;
+    let (since, old) = (now()?, edge::invocation().unwrap_or_default());
     let args = [ready.args.clone(), vec!["--apply".to_owned()]].concat();
     let result = script(place, "rollout-rust-http.py", &args)?;
     let expected = plan::expected(ready.moves.iter().map(|m| (m.from.as_str(), m.to.as_str())), &ran);
     let missing = if result["state"] == "completed" { missing(place, &expected) } else { vec![] };
-    let log = journal(since);
-    plan::last_words(&log).iter().for_each(|l| say(&format!("the old version: {l}")));
-    let mut notes = plan::attention(&result, &missing, log.matches("panicked at").count());
+    let log = plan::log(&journal(since), &old);
+    log.last_words.iter().for_each(|l| say(&format!("the old version: {l}")));
+    let mut notes = plan::attention(&result, &missing, log.panics);
     notes.extend(plan::harmed(&before, &jobs(&ready.jobs)));
     let next = plan::next(&result, &missing, running(place)? == ready.sha);
     if next == plan::Next::Finish {
@@ -259,7 +259,7 @@ fn missing(place: &Place, expected: &[String]) -> Vec<String> {
 
 fn journal(since: u64) -> String {
     let since = format!("@{since}");
-    edge::run("journalctl", &["--user", "-u", edge::UNIT, "--since", &since, "-o", "cat"]).unwrap_or_default()
+    edge::run("journalctl", &["--user", "-u", edge::UNIT, "--since", &since, "-o", "json"]).unwrap_or_default()
 }
 
 fn web_ui(place: &Place, sha: &str) -> Option<String> {
