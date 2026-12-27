@@ -14,7 +14,7 @@ impl CodexControl {
         if target.instance != self.instance {
             return Err(refuse());
         }
-        let mut state = self.state.try_lock().map_err(|_| refuse())?;
+        let mut state = self.next_turn().ok_or_else(refuse)?;
         if let Some(initial) = state.initial_settings.get(&target.native_session_id) {
             return Ok(initial.clone());
         }
