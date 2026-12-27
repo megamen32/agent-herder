@@ -9,6 +9,7 @@ struct NoTab {
     clicks: AtomicUsize,
     last_click: AtomicUsize,
     broken_tab: AtomicUsize,
+    broken_baselines: AtomicUsize,
     all_editors_unavailable: AtomicBool,
     anchor_key: String,
     /// How many readiness probes of a new tab say "still loading" (the home page has no composer yet).
@@ -87,6 +88,7 @@ impl BrowserMcp for NoTab {
                 if expr.contains("herder.open-again press") {
                     return Ok(json!({"result":{"value":self.not_opened.swap(false, Ordering::SeqCst)}}));
                 }
+                if expr.contains("herder.chatgpt.baseline") && broken != 0 && tab == broken { self.broken_baselines.fetch_add(1, Ordering::SeqCst); }
                 if expr.contains("herder.chatgpt.baseline") && (self.not_opened.load(Ordering::SeqCst) || (broken != 0 && tab == broken) || self.all_editors_unavailable.load(Ordering::SeqCst)) {
                     return Ok(json!({"result":{"value":{"origin":"https://chatgpt.com","scope":"a".repeat(64),"error":"preflight","blocker":"editor_unavailable"}}}));
                 }
@@ -138,7 +140,7 @@ fn no_tab_config(home: &std::path::Path, name: &str) -> (Config, Arc<NoTab>) {
     let mut config = config(home, Arc::new(Browser::default()));
     config.browser_id = Some(name.into());
     let route = DraftStore::target_binding("chatgpt", &config.scope, "fixture", "node", "instance", "anchor");
-    let browser = Arc::new(NoTab { created: AtomicUsize::new(0), navigated: Default::default(), clicks: AtomicUsize::new(0), last_click: Default::default(), broken_tab: Default::default(), all_editors_unavailable: Default::default(), anchor_key: format!("chatgpt:{route}"), loading_probes: AtomicUsize::new(0), probes: AtomicUsize::new(0), chat_tab_says: Default::default(), needs_reload: Default::default(), limited: Default::default(), not_opened: Default::default(), reload_fails: Default::default(), keep_broken: Default::default(), unreadable: Default::default(), reloads: AtomicUsize::new(0), anchor_closed: AtomicUsize::new(0), asked_777: Default::default(), released_777:Default::default() });
+    let browser = Arc::new(NoTab { created: AtomicUsize::new(0), navigated: Default::default(), clicks: AtomicUsize::new(0), last_click: Default::default(), broken_tab: Default::default(), broken_baselines: Default::default(), all_editors_unavailable: Default::default(), anchor_key: format!("chatgpt:{route}"), loading_probes: AtomicUsize::new(0), probes: AtomicUsize::new(0), chat_tab_says: Default::default(), needs_reload: Default::default(), limited: Default::default(), not_opened: Default::default(), reload_fails: Default::default(), keep_broken: Default::default(), unreadable: Default::default(), reloads: AtomicUsize::new(0), anchor_closed: AtomicUsize::new(0), asked_777: Default::default(), released_777:Default::default() });
     config.bezbrowser = Some(browser.clone());
     (config, browser)
 }
@@ -587,5 +589,15 @@ async fn definite_editor_refusal_uses_another_tab_before_any_input() {
         assert_eq!(browser.last_click.load(Ordering::SeqCst), clicked);
         assert_eq!(browser.created.load(Ordering::SeqCst), created);
         sessions.close().await;
+        if !all_broken {
+            let previous_wait = browser.broken_baselines.load(Ordering::SeqCst);
+            let mut restarted = Sessions::for_request(&config, &id, true).await.unwrap();
+            assert_eq!(restarted.send(&config, &id, "second-followup", "second synthetic message", &[], None, None).await, Ok("receipt".into()));
+            assert_eq!(browser.broken_baselines.load(Ordering::SeqCst), previous_wait, "second send must not wait for the broken editor after restart");
+            assert_eq!(browser.clicks.load(Ordering::SeqCst), 2);
+            assert_eq!(browser.last_click.load(Ordering::SeqCst), clicked);
+            assert_eq!(browser.created.load(Ordering::SeqCst), created);
+            restarted.close().await;
+        }
     }
 }
