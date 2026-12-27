@@ -218,7 +218,7 @@ async fn panel(production: bool, delayed: bool, crash: bool) {
             let next = store.load().unwrap();
             assert_eq!(next.phase, Phase::PanelActive);
             assert_eq!(next.generation, before.generation + 1);
-            task.abort();
+            native.unwrap().0.abort();
             return;
         }
         ready.store(true, Ordering::SeqCst);
