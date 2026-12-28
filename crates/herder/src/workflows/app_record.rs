@@ -1,5 +1,16 @@
 use super::*;
 
+#[tokio::test]
+async fn suspended_snapshot_reads_the_registry_once() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let dir = tempfile::tempdir().unwrap();
+    let app = WorkflowApplication::open(&dir.path().join("owner.db")).unwrap();
+    let job = app.jobs.start("workflow", "snapshot", None).unwrap();
+    let before = app.jobs.loads.load(Relaxed);
+    let _ = app.snapshot(&job.id, "", &Journal::new(), &[], &Value::Null, Some((&[], None)), None);
+    assert_eq!(app.jobs.loads.load(Relaxed) - before, 1);
+}
+
 /// The rerun numbers of a run: a resume writes them to the result first, a finished run has them in the metadata only.
 fn kept_generations(result: Option<&Value>, metadata: Option<&Value>) -> Option<Value> {
     [result, metadata]
