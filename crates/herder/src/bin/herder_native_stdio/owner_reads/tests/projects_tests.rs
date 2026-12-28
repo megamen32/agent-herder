@@ -185,7 +185,7 @@ for line in sys.stdin:
                 // The existing TS adapter maps OpenCode location.directory to
                 // AgentSession.cwd before returning this AHAP response.
                 "listSessions" => {
-                    assert_eq!(params, json!({"options":{"limit":CORPUS_LIMIT}}));
+                    assert_eq!(params, json!({"options":{"limit":NATIVE_PAGE}}));
                     Ok(json!([
                         {"id":"native-owned","harness":"opencode","cwd":"/allowed"},
                         {"id":"native-bob","cwd":"/secret-principal"},
@@ -306,7 +306,7 @@ fn session_list_keeps_a_recently_active_old_registration() {
         sessions(),
         |method, params| {
             assert_eq!(method, "listSessions");
-            assert_eq!(params, json!({"options":{"limit": CORPUS_LIMIT}}));
+            assert_eq!(params, json!({"options":{"limit": NATIVE_PAGE}}));
             Ok(Value::Array(
                 (0..257)
                     .map(|i| json!({"id":format!("native-{i}"),"cwd":"/repo"}))

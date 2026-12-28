@@ -244,7 +244,7 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
             None,
             scope.as_deref(),
             parent.as_deref(),
-            listing_limit(super::super::owner_enroll::profiles::profile(&policy.harness).self_registering),
+            REGISTRY_LIMIT,
             |corpus| observe_list(corpus, native),
         )
         .and_then(|mut value| {
@@ -284,7 +284,7 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
                 return Err("invalid_query");
             }
             let harness = super::super::owner_enroll::profiles::profile(&policy.harness);
-            let limit = listing_limit(harness.self_registering);
+            let limit = REGISTRY_LIMIT;
             let corpus = registered_corpus_with_limit(identity, policy, instance, limit, None)?;
             let version: i64 = read_store(policy)?
                 .pragma_query_value(None, "user_version", |r| r.get(0))
@@ -413,7 +413,7 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
                 NonZeroUsize::new(rag.and_then(|r| r.limit).unwrap_or(if rag.is_some() {
                     12
                 } else {
-                    CORPUS_LIMIT
+                    NATIVE_PAGE
                 }))
                 .unwrap(),
             )
@@ -428,7 +428,7 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
                     &allowed,
                     fresh_complete,
                     0,
-                    NonZeroUsize::new(CORPUS_LIMIT).unwrap(),
+                    NonZeroUsize::new(NATIVE_PAGE).unwrap(),
                 )
             })
             .map_err(|error| search_failure_policy(rag.is_some(), &error).code)?;

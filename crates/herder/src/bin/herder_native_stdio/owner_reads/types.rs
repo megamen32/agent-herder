@@ -1,6 +1,7 @@
 use super::*;
 
-pub(in super::super) const CORPUS_LIMIT: usize = 2048;
+pub(in super::super) const REGISTRY_LIMIT: usize = 2048;
+pub(in super::super) const NATIVE_PAGE: usize = 256;
 pub(in super::super) const PAGE_SIZE: usize = 50;
 pub(in super::super) const REFRESH_LIMIT: usize = 4;
 /// A search answers within 20 s, and one long remote transcript takes 7 of them.
@@ -33,13 +34,6 @@ pub(in super::super) struct Corpus {
     pub(in super::super) sessions: Vec<(SessionRef, SessionAddress)>,
     pub(in super::super) truncated: bool,
 }
-/// The native Codex list answers every registered row: a thread read costs a
-
-/// All harnesses share one registry bound so older active registrations remain visible.
-pub(in super::super) const fn listing_limit(_self_registering: bool) -> usize {
-    CORPUS_LIMIT
-}
-
 pub(in super::super) struct SearchSnapshot {
     pub(in super::super) id: String,
     pub(in super::super) content: String,
@@ -48,7 +42,7 @@ pub(in super::super) struct SearchSnapshot {
 }
 
 #[test]
-fn whole_accounts_get_the_long_listing() {
-    assert_eq!(listing_limit(true), CORPUS_LIMIT);
-    assert_eq!(listing_limit(false), CORPUS_LIMIT);
+fn shared_registry_and_native_page_limits_are_distinct() {
+    assert_eq!(REGISTRY_LIMIT, 2048);
+    assert_eq!(NATIVE_PAGE, 256);
 }
