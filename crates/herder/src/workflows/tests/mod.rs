@@ -17,6 +17,7 @@ mod immediate_effects;
 mod handover;
 mod daily_check;
 mod release_sync;
+mod remote_poll_writes;
 mod nightly_live_path;
 mod http_repository_blocks;
 mod resource_waits;
