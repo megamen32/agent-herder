@@ -1,4 +1,6 @@
 """Small offline regression tests for public-only product navigation."""
+import hashlib
+import json
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -44,20 +46,29 @@ if (events[1][1].source!=='car-vs-taxi') process.exit(3);
     def test_only_public_external_destinations(self):
         allowed = {'github.com', 'bezrabotnyi.com', 'agentherder.bezrabotnyi.com',
                    'shtatno.bezrabotnyi.com', 'notify.bezrabotnyi.com',
-                   'became.bezrabotnyi.com', 'msg.bezrabotnyi.com', 'airlockrun.ru',
-                   'notice.bezrabotnyi.com'}
+                   'became.bezrabotnyi.com', 'msg.bezrabotnyi.com', 'airlockrun.ru'}
         for link in self.links:
             host = urlsplit(link.get('href', '')).hostname
             if host:
                 self.assertIn(host, allowed)
-    def test_operator_console_button_points_to_notice_place(self):
-        console = [a for a in self.links if 'header-console' in a.get('class', '').split()]
-        self.assertEqual(len(console), 1)
-        button = console[0]
-        self.assertEqual(button['href'], 'https://notice.bezrabotnyi.com/admin/')
-        self.assertEqual(button.get('target'), '_blank')
-        self.assertIn('noopener', button.get('rel', ''))
-        self.assertIn('Кабинет', button.get('aria-label', ''))
+    def test_no_link_leads_strangers_to_a_sign_in_page(self):
+        hosts = {urlsplit(a.get('href', '')).hostname for a in self.links}
+        self.assertFalse(hosts & {'notice.bezrabotnyi.com', 'agent.bezrabotnyi.com'})
+        self.assertNotIn('header-console', self.html)
+    def test_published_pictures_are_listed_unchanged_and_used(self):
+        listed = {row['file']: row for row in json.loads((ROOT / 'assets/captures.json').read_text())}
+        self.assertEqual(set(listed), {path.name for path in (ROOT / 'assets').glob('*.png')})
+        script = (ROOT / 'landing.js').read_text()
+        used = set(re.findall(r'assets/([\w-]+\.png)', self.html + script))
+        self.assertEqual(used, set(listed))
+        for name, row in listed.items():
+            data = (ROOT / 'assets' / name).read_bytes()
+            self.assertEqual(hashlib.sha256(data).hexdigest(), row['sha256'])
+            self.assertIn('width="%d" height="%d"' % tuple(row['size']), self.html)
+    def test_each_tab_has_its_screen(self):
+        script = (ROOT / 'landing.js').read_text()
+        for shot in re.findall(r'data-shot="(\w+)"', self.html):
+            self.assertIn("  %s: {src: 'assets/screen-%s.png'" % (shot, shot), script)
 
     def test_hero_and_closing_start_self_hosted_install(self):
         primary = [a for a in self.links if 'primary' in a.get('class', '').split()]
