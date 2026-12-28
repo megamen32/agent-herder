@@ -11,6 +11,25 @@ use super::*;
         assert_eq!(result["title"], "After");
     }
 
+    /// Codex answered the live archive of 28.12 with this error; herder called it unknown.
+    #[test]
+    fn a_failed_archive_carries_the_words_of_codex() {
+        let _fixture = fixture_lock();
+        let refusal = "failed to archive thread: Cross-device link (os error 18)";
+        let answer = format!("if m == 'thread/archive': print(json.dumps({{'id':r['id'],'error':{{'code':-32600 if p['threadId']=='bad' else -32603,'message':'{refusal}'}}}}), flush=True); continue");
+        let fixture = fake_control(&fixture_server(&answer), Duration::from_secs(2));
+        for (id, effect) in [("thread-1", "unknown"), ("bad", "none")] {
+            assert_eq!(
+                fixture.control.set_thread_archived(id, true),
+                Ok(json!({"ok":false,"sessionId":id,"effect":effect,"reason":refusal}))
+            );
+        }
+        assert_eq!(
+            fixture.control.set_thread_archived("thread-1", false),
+            Ok(json!({"ok":true,"sessionId":"thread-1"}))
+        );
+    }
+
     #[test]
     fn delivery_snapshot_reads_exact_turns_on_the_control_connection() {
         let _fixture = fixture_lock();
