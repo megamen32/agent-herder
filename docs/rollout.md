@@ -37,6 +37,18 @@ What `apply` does, in order:
    `adapter_refresh.py update`, without another restart. One that does not come up keeps its old program, which goes
    on working, and is an `attention:` line. `back` leaves them on the newer program.
 
+9. Saved workflow copies follow the release. The command itself does not touch them: it has no local way to reach
+   `workflow_save` without a secret. Instead the new herder does it when it starts after the restart, from the
+   `crates/herder/workflows/*.ts` texts compiled into its binary. A saved workflow with the same name as a file is
+   replaced only when its saved text is one herder shipped: a Git version of that file
+   (`crates/herder/workflows/history.sha256`) or a release text an earlier start recorded in
+   `<store>.release-sources.json`. The save is the ordinary one with the copy's current revision; triggers, schedule,
+   state and budgets stay. A copy somebody changed by hand stays and is named in one `attention:` line in herder's log;
+   a revision conflict or another failed save is an `attention:` line too, is not retried, and never stops herder or
+   the release. `back` gets the same for free: the older herder starts and finds the newer text in the record, so the
+   copy returns to the older text. A workflow that is not saved is not created. A changed workflow file needs its new
+   hash in `history.sha256` (a test names the line to add).
+
 `apply` and `back` run in a systemd unit of their own, `herder-rollout`, because the restart ends every process that
 herder started, and an agent that asked for the rollout may be one of them. The output is also in
 `~/herder-artifacts/rollouts/<sha>/apply-here.log`. While that unit runs, a second one cannot start.
