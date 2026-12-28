@@ -2,6 +2,18 @@ use super::*;
 use std::fs;
 
 #[test]
+fn unchanged_observation_shares_the_record() {
+    let directory = tempfile::tempdir().unwrap();
+    let jobs = JobRegistry::open(directory.path().join("jobs.json")).unwrap();
+    let job = jobs.start("workflow", "pending", None).unwrap();
+    let live = jobs.live().unwrap();
+    let observed = jobs.update_shared(&job.id, |record| {
+        assert!(std::sync::Arc::ptr_eq(record, &live[0]));
+    }).unwrap().unwrap();
+    assert!(std::sync::Arc::ptr_eq(&observed, &live[0]));
+}
+
+#[test]
 fn second_client_observes_running_job() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("jobs.json");

@@ -236,12 +236,12 @@ impl super::super::WorkflowApplication {
         let mut answered = false;
         let mut queued = false;
         for call in calls.iter().filter(|call| call.kind == "exec") {
-            let _ = self.jobs.update(id, |job| {
+            let _ = self.jobs.update_shared(id, |job| {
                 if job.state != super::super::JobState::Waiting {
                     return;
                 }
                 let authority = self.exec_owner_for(job);
-                let Some(result) = job.result.as_mut() else {
+                let Some(result) = job.result.as_ref() else {
                     return;
                 };
                 if result["journal"].get(&call.key).is_some() {
@@ -262,6 +262,13 @@ impl super::super::WorkflowApplication {
                         .expect("authorized executor")
                         .observe_or_start(&owner, id, &descriptor)
                 });
+                if let Ok(ExecProgress::Pending(status)) = &observed
+                    && result["dispatch"][&call.key]["status"] == *status
+                {
+                    return;
+                }
+                let job = std::sync::Arc::make_mut(job);
+                let result = job.result.as_mut().expect("checked above");
                 match observed {
                     Ok(ExecProgress::Pending(status)) => {
                         result["dispatch"][&call.key]["status"] = status
