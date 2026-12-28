@@ -150,7 +150,7 @@ impl Machine {
             file(&path, code.as_bytes());
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         }
-        file(&me.at("mcp_stub.py"), MCP_STUB.as_bytes());
+        file(&self.at("mcp_stub.py"), MCP_STUB.as_bytes());
     }
 
     /// What CI built; the page loads `script`.
