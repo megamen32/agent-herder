@@ -2,7 +2,7 @@
 // almost for free: a rerun first, then ChatGPT Instant reads the log, then the cheap models of the
 // topic `ci-repair` (worker-models.json) make a PR through hand-out. Looking costs no model at all.
 // Save as ci-repair on opencode-noticeplace-local. Needs trusted exec with a signed-in gh.
-export const on = { cron: "*/15 * * * *" };
+export const on = { cron: "*/30 * * * *" };
 
 const topic = "ci-repair", me = "ci-repair";
 const minute = 60000, day = 1440 * minute;

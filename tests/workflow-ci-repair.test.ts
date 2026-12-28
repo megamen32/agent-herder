@@ -73,7 +73,7 @@ function world(runs: Run[], { answer, tasks = [] as any[] }: { answer: () => any
 }
 
 test("a first failure costs no model and files nothing", async () => {
-  expect(on.cron).toBe("*/15 * * * *");
+  expect(on.cron).toBe("*/30 * * * *");
   const { sets, ask, commands } = world([{ ...run, attempt: 1 }], { answer: () => null });
   expect((await main()).told).toEqual({ "ci-app-7-55": "rerun" });
   expect(commands[0]).toContain("gh run rerun");
