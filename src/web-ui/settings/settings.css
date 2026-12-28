@@ -397,7 +397,7 @@
 .worker-options summary { list-style: none; text-align: center; width: 44px; font-size: 20px; }
 .worker-models li .worker-options[open] { grid-column: 1 / -1; }
 .worker-options[open] summary { float: right; }
-.worker-models li .worker-options button { font-size: var(--text-md); color: var(--text); }
+.worker-models li .worker-options button { font-size: var(--text-sm); color: var(--muted); background: none; }
 .worker-models li .worker-options label { white-space: normal; font-size: var(--text-md); }
 .worker-models li .worker-options input { min-width: 20px; }
 .worker-models .worker-grip { width: 36px; }
