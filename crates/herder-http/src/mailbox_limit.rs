@@ -20,15 +20,26 @@ pub async fn relay<R>(store: ChannelStore, due: TopicWake, status: impl Fn(Strin
 where
     R: Future<Output = Option<Value>>,
 {
+    observed(store, due, status, again, |_| {}).await
+}
+
+pub(crate) async fn observed<R>(store: ChannelStore, due: TopicWake, status: impl Fn(String) -> R,
+    again: Duration, first: impl FnOnce(Option<&Value>))
+where
+    R: Future<Output = Option<Value>>,
+{
     let read = store.topic_path(&due.topic).map(|path| store.read(&path));
     if !matches!(read, Some(Ok(channel)) if concerns(&channel, &due.wake)) {
+        first(None);
         return;
     }
+    let mut first = Some(first);
     for pause in [None, Some(again)] {
         if let Some(pause) = pause {
             tokio::time::sleep(pause).await;
         }
         let seen = status(due.wake.session.clone()).await;
+        if let Some(first) = first.take() { first(seen.as_ref()); }
         let Ok(ctx) = Context::now("limit".into()) else { return };
         if let Some(until_ms) = seen.as_ref().and_then(|seen| used_up(seen, ctx.now_ms)) {
             let sent = send(&store, &due.topic, &due.wake, until_ms, &ctx);

@@ -88,7 +88,10 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
             let id = address.native_session_id;
             let row = native("getSession", json!({"id":id,"options":{"includeLimit":true}})).map_err(|_| "source_unavailable")?;
             if row["id"] != id { return Err("owner_profile_mismatch"); }
-            Ok(json!({"session_ref":session_ref,"status":row["status"],"limit":row["meta"]["limit"]}))
+            Ok(json!({"session_ref":session_ref,"status":row["status"],"limit":row["meta"]["limit"],
+                "model":row["model"],"lastActivityAt":row["lastActivity"],"status_authoritative":row["status_authoritative"],
+                "meta":{"contextTokens":row["meta"]["contextTokens"],"cutChars":row["meta"]["cutChars"],
+                    "lastTurnEnd":row["meta"]["lastTurnEnd"]}}))
         }
         Request::Export(Export::Export {
             session_ref,

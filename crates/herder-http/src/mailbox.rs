@@ -16,7 +16,7 @@ use herder::{
             channel::{OUTCOME_UNKNOWN, Pending, Step, Waits, after_delivery, may_try},
             channel_store::ChannelStore,
             mailbox::Context,
-            mailbox_cold,
+            mailbox_cold, mailbox_choice,
             mailbox_page::{Page, Params, handle},
             mailbox_session::canonical,
             mailbox_wake::{self, Lookup, TopicWake, Use, next_lookup},
@@ -125,6 +125,7 @@ const FULL_SCAN_TICKS: u64 = 40;
 /// A running delivery: what it carries, the letters it gives in full, and the
 /// refusals before it.
 struct Sending {
+    started_ms: i64,
     due: TopicWake,
     given: Vec<u64>,
     pending: Option<Pending>,
@@ -138,6 +139,8 @@ pub type Tries = Arc<dyn Fn(TopicWake) -> BoxFuture<'static, bool> + Send + Sync
 
 /// What follows a letter that has gone to its addressee.
 pub type Follows = Arc<dyn Fn(TopicWake) -> BoxFuture<'static, ()> + Send + Sync>;
+pub type LimitRead = Arc<dyn Fn(String) -> BoxFuture<'static, Option<Value>> + Send + Sync>;
+pub type Journal = Arc<dyn Fn(String) + Send + Sync>;
 
 enum Ended {
     Tried(Result<(), String>),
@@ -158,6 +161,7 @@ pub struct Waker {
     /// Without it every question goes to its addressee.
     tries: Option<Tries>,
     follows: Option<Follows>,
+    observer: Option<(LimitRead, Journal)>,
     /// (topic, member) of letters that stay, and when to ask about them again.
     held: BTreeMap<(String, String), i64>,
     tasks: JoinSet<Ended>,
@@ -179,6 +183,10 @@ impl Waker {
     /// `follows` runs beside the waker, which does not wait for it.
     pub fn following(self, follows: Follows) -> Self {
         Self { follows: Some(follows), ..self }
+    }
+
+    pub fn observing(self, read: LimitRead, log: Journal) -> Self {
+        Self { observer: Some((read, log)), ..self }
     }
 
     /// One pass: starts the deliveries that are due; `settle` records them.
@@ -242,7 +250,7 @@ impl Waker {
                 }
                 Ended::Tried(sent.await)
             });
-            self.sending.insert(task.id(), Sending { due, given, pending });
+            self.sending.insert(task.id(), Sending { started_ms: now_ms, due, given, pending });
         }
         Ok(())
     }
@@ -257,7 +265,7 @@ impl Waker {
             Some(Err(error)) => (error.id(), Ended::Tried(Err(OUTCOME_UNKNOWN.to_owned()))),
         };
         self.rescan = true;
-        let Some(Sending { due, given, pending }) = self.sending.remove(&task) else {
+        let Some(Sending { started_ms, due, given, pending }) = self.sending.remove(&task) else {
             return Ok(true);
         };
         let id = id(&due);
@@ -286,6 +294,16 @@ impl Waker {
             Step::Record(failed) => {
                 self.pending.remove(&id);
                 mailbox_wake::record(store, &due, &given, failed.as_deref(), now_ms)?;
+                if let Some((read, log)) = self.observer.clone() {
+                    let first = move |seen: Option<&Value>| {
+                        let status = seen.cloned().unwrap_or_default();
+                        tokio::task::spawn_blocking(move || {
+                            log(mailbox_choice::journal(&id.0, &id.1, &status, started_ms));
+                        });
+                    };
+                    tokio::spawn(crate::mailbox_limit::observed(store.clone(), due.clone(),
+                        move |session| read(session), crate::mailbox_limit::AGAIN, first));
+                }
                 if let Some(follows) = &self.follows {
                     tokio::spawn(follows(due));
                 }
@@ -483,12 +501,8 @@ pub fn spawn_waker(store: ChannelStore, owners: Owners) {
             mailbox_cold::stays(cooling, status.as_ref(), waits, now.now_ms)
         })
     });
-    let (asked, mail) = (owners.clone(), store.clone());
-    let follows: Follows = Arc::new(move |due| {
-        let owners = asked.clone();
-        let status = move |session: String| owners.clone().status(session, json!({"include_limit": true}));
-        Box::pin(crate::mailbox_limit::relay(mail.clone(), due, status, crate::mailbox_limit::AGAIN))
-    });
+    let asked = owners.clone();
+    let read: LimitRead = Arc::new(move |session| Box::pin(asked.clone().status(session, json!({"include_limit": true}))));
     let edges = crate::mailbox_first::edges(owners.clone());
     let deliver = move |mut args: Value| {
         let owners = owners.clone();
@@ -516,7 +530,7 @@ pub fn spawn_waker(store: ChannelStore, owners: Owners) {
     let mail = store.clone();
     let tries: Tries = Arc::new(move |due| Box::pin(crate::mailbox_first::answered(mail.clone(), due, edges.clone())));
     tokio::spawn(async move {
-        let mut waker = Waker::holding(holds).trying(tries).following(follows);
+        let mut waker = Waker::holding(holds).trying(tries).observing(read, Arc::new(herder::application::log_queue::line));
         for round in 0u64.. {
             let full = round.is_multiple_of(FULL_SCAN_TICKS);
             let mut outcome = waker.round(&store, full, &deliver).await;
