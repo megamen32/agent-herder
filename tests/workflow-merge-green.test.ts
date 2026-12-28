@@ -81,9 +81,13 @@ test("the worker learns the reason and the limits", () => {
 });
 
 function world(pulls: Pull[], { threads = [] as Thread[], body = "Requested: item app/page", update = "Updating pull request branch.", tasks = [] as any[], refuse = "" } = {}) {
+  let hiccups = 1; // GitHub answers a heavy list with an error page now and then
   const saved = new Map<string, any>(), calls: string[][] = [], sets: any[] = [];
   vi.stubGlobal("now", async () => time);
   vi.stubGlobal("state", { get: async (k: string) => saved.get(k) ?? null, set: async (k: string, v: any) => saved.set(k, v) });
+  vi.stubGlobal("retry", async (times: number, act: () => Promise<any>) => {
+    for (let n = 1; ; n++) try { return await act(); } catch (error) { if (n === times) throw error; }
+  });
   vi.stubGlobal("ask", () => { throw Error("no model is asked"); });
   vi.stubGlobal("herder", async (tool: string, args: any) => { if (tool === "goal_list") return { tasks }; sets.push(args); return {}; });
   vi.stubGlobal("exec", async ({ argv, maxOutputBytes = 0 }: any) => {
@@ -91,6 +95,7 @@ function world(pulls: Pull[], { threads = [] as Thread[], body = "Requested: ite
     const script: string = argv[2], done = (stdout: string, exitCode = 0) => ({ exitCode, stdout, stderr: "HTTP 405", timedOut: false, truncated: false });
     expect(script).toMatch(/^export HOME=~\n/);
     if (script.includes("search(")) { // two PRs a page
+      if (hiccups-- > 0) return done("", 1);
       const from = Number(argv[4] || 0), next = from + 2 < pulls.length ? String(from + 2) : null;
       return done([{ next }, ...pulls.slice(from, from + 2)].map(line => JSON.stringify(line)).join("\n"));
     }

@@ -105,8 +105,8 @@ Work in a worktree of ./${p.repo.split("/")[1]}. Never push to ${p.base}, never 
 // Pure: whether the description tells by whose request the PR was made. It never holds a merge.
 export const requested = (body: string) => /requested|по чьей просьбе\s+(?!<!--|##)\S|claude\.ai\/code|session_|goal_set|item [\w-]+\/[\w-]+/i.test(body);
 
-// One page at a time: herder cuts the output of a process at 64 KiB. The first line names the next page.
-const scan = `gh api graphql \${1:+-f after="$1"} -f query='query($after:String){search(query:"is:pr is:open user:${owner} archived:false",type:ISSUE,first:50,after:$after){pageInfo{hasNextPage endCursor} nodes{... on PullRequest{
+// One page at a time: herder cuts the output of a process at 64 KiB, and GitHub gives up after 10 seconds. The first line names the next page.
+const scan = `gh api graphql \${1:+-f after="$1"} -f query='query($after:String){search(query:"is:pr is:open user:${owner} archived:false",type:ISSUE,first:25,after:$after){pageInfo{hasNextPage endCursor} nodes{... on PullRequest{
 number title isDraft mergeable mergeStateStatus isCrossRepository updatedAt headRefName headRefOid baseRefName author{login} repository{nameWithOwner} labels(first:20){nodes{name}}
 commits(last:1){nodes{commit{committedDate statusCheckRollup{state contexts(first:100){nodes{__typename ... on CheckRun{name status conclusion completedAt checkSuite{app{slug} workflowRun{databaseId}}} ... on StatusContext{context state createdAt}}}}}}}}}}}' --jq 'def ms: if . then fromdate*1000 else 0 end; {next:(.data.search.pageInfo|if .hasNextPage then .endCursor else null end)},(.data.search.nodes[]|.commits.nodes[0].commit as $c|($c.statusCheckRollup.contexts.nodes//[]) as $k|{repo:.repository.nameWithOwner,number,title,labels:[.labels.nodes[].name],author:(.author.login//""),fork:.isCrossRepository,draft:.isDraft,head:.headRefOid,branch:.headRefName,base:.baseRefName,mergeable,merge:.mergeStateStatus,rollup:$c.statusCheckRollup.state,committedMs:($c.committedDate|ms),updatedMs:(.updatedAt|ms),checkedMs:([$k[]|(.completedAt//.createdAt)|ms]|max//0),checks:[$k[]|{name:(.name//.context),app:(.checkSuite.app.slug//"status"),state:(if .conclusion then .conclusion elif .status then .status else .state end),run:.checkSuite.workflowRun.databaseId}|select(.state|IN("SKIPPED","NEUTRAL")|not)|if .state=="SUCCESS" then {name:"",app,state,run:null} else . end]|unique})'`;
 
@@ -133,7 +133,7 @@ export default async function main() {
   const time = await now();
   const pulls: Pull[] = [];
   for (let next: string | null = ""; next !== null;) {
-    const [page, ...rows]: any[] = (await shell(scan, next)).split("\n").filter(Boolean).map(line => JSON.parse(line));
+    const [page, ...rows]: any[] = (await retry(3, () => shell(scan, next!))).split("\n").filter(Boolean).map(line => JSON.parse(line));
     pulls.push(...rows);
     next = page.next;
   }
