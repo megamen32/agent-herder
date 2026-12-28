@@ -342,3 +342,13 @@ async fn display_keeps_cached_activity_without_relaxing_watchdog_evidence() {
         assert!(missed.get("retry_after_ms").is_none());
     }
 }
+
+#[test]
+fn dot_and_task_status_misses_never_become_browser_routes() {
+    let dot = "dot_12345678-1234-1234-1234-123456789abc_0123456789abcdef0123456789abcdef";
+    let task = "dottask_0123456789abcdef0123456789abcdef";
+    assert_eq!(dot_status_miss(dot).unwrap()["cacheMiss"], "dot_status_unavailable");
+    assert_eq!(dot_status_miss(task).unwrap()["cacheMiss"], "dot_status_unavailable");
+    assert!(dot_status_miss("chat-ordinary-123").is_none());
+    assert!(dot_status_miss("dot_bad_with_underscore").is_none());
+}
