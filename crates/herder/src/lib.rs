@@ -150,6 +150,8 @@ pub mod application {
     pub mod deferred;
     pub mod deferred_storage;
     pub mod delivery_keys;
+    pub mod found_keys;
+    pub mod found_keys_hook;
     pub mod fleet;
     pub mod harness_hook;
     pub mod human_request;
