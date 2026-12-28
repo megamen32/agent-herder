@@ -82,7 +82,8 @@ fn speak(row: &mut Value) {
 }
 
 fn payload_has_text(row: &Value) -> bool {
-    row["message"]["content"].as_str().is_some_and(|s| !s.trim().is_empty())
+    row["text"].as_str().is_some_and(|s| !s.trim().is_empty())
+        || row["message"]["content"].as_str().is_some_and(|s| !s.trim().is_empty())
         || row["message"]["content"].as_array().is_some_and(|parts| {
             parts.iter().any(|part| part["type"] == "text" && part["text"].as_str().is_some_and(|s| !s.trim().is_empty()))
         })
