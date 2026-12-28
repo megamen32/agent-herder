@@ -3,8 +3,8 @@ use herder::adapters::zcode::app_server::{
 };
 use serde_json::json;
 use std::fs;
-#[path = "support/cp_executable.rs"]
-mod cp_executable;
+#[path = "../src/bin/herder_native_stdio/test_support.rs"]
+mod test_support;
 
 fn app_server_fixture_script() -> &'static str {
     r##"#!/usr/bin/python3
@@ -77,7 +77,8 @@ def send_response(request_id, payload):
     sys.stdout.buffer.flush()
 
 print(json.dumps({"type": "zcode-hello", "version": "4.1.2"}), flush=True)
-ack = json.loads(sys.stdin.readline())
+# The text layer would read ahead and swallow a request sent right after the ack.
+ack = json.loads(sys.stdin.buffer.readline())
 if ack.get("type") != "zcode-hello-ack" or not ack.get("version") or not ack.get("clientId"):
     raise SystemExit(f"invalid hello ack: {ack}")
 
@@ -140,7 +141,7 @@ fn app_server_protocol_round_trip_keeps_request_and_session_identity() {
 async fn app_server_fixture_completes_handshake_initialize_and_lists_target_session() {
     let root = tempfile::tempdir().unwrap();
     let fixture = root.path().join("zcode-app-server-fixture");
-    cp_executable::write_executable(&fixture, app_server_fixture_script());
+    test_support::write_executable(&fixture, app_server_fixture_script());
     let mut client = ZcodeAppServer::spawn(&fixture, &[]).await.unwrap();
     let initialize = client.initialize("/fixture/workspace").await.unwrap();
     assert_eq!(
