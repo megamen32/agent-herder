@@ -84,7 +84,6 @@ pub(crate) async fn renew(cli: &Path, dir: &Path) {
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn only_a_known_past_or_near_expiry_is_renewed() {
@@ -112,13 +111,8 @@ mod tests {
         let credentials = dir.join(".credentials.json");
         std::fs::write(&credentials, r#"{"claudeAiOauth":{"accessToken":"old","expiresAt":1}}"#).unwrap();
         let cli = root.path().join("claude");
-        std::fs::write(
-            &cli,
-            "#!/bin/sh\necho \"$*\" >> \"$CLAUDE_CONFIG_DIR/calls\"\n\
-             echo '{\"claudeAiOauth\":{\"accessToken\":\"new\",\"expiresAt\":99999999999999}}' > \"$CLAUDE_CONFIG_DIR/.credentials.json\"\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+        crate::local_owner::test_support::write_executable(&cli, "#!/bin/sh\necho \"$*\" >> \"$CLAUDE_CONFIG_DIR/calls\"\n\
+             echo '{\"claudeAiOauth\":{\"accessToken\":\"new\",\"expiresAt\":99999999999999}}' > \"$CLAUDE_CONFIG_DIR/.credentials.json\"\n",);
         tokio::join!(renew(&cli, &dir), renew(&cli, &dir));
         let now: Value = serde_json::from_slice(&std::fs::read(&credentials).unwrap()).unwrap();
         assert_eq!(now["claudeAiOauth"]["accessToken"], "new");
