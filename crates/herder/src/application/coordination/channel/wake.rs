@@ -127,7 +127,8 @@ pub fn wakes_for(channel: &Channel, work: &Work, now_ms: i64) -> Vec<Wake> {
             let waits = waits(channel, me, &letters);
             let waiting = |post: &Post| can_wait(channel, me, post);
             let mut asks = askable(channel, &letters, waiting);
-            if asks.is_empty() {
+            // Without work in hand it would never come to what waits for it.
+            if asks.is_empty() && finished.is_none() {
                 asks = judged(channel, &letters, waiting);
             }
             Some(Wake {

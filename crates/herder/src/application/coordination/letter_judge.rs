@@ -9,7 +9,6 @@ use super::{
     channel::{Channel, Entry, Outcome, Post, Tag, render_entry},
     channel_store::ChannelStore,
     first_facts::short,
-    handover,
     mailbox::Context,
 };
 use std::time::Duration;
@@ -44,7 +43,6 @@ pub fn judged(channel: &Channel, letters: &[&Post], can_wait: impl Fn(&Post) -> 
     let plain = |post: &Post| {
         post.tag == Some(Tag::Important)
             && !HERDER.contains(&post.from.as_str())
-            && post.via.as_deref() != Some(handover::VIA)
             && !answers(post)
             && !insists(channel, post)
     };
@@ -120,7 +118,7 @@ mod tests {
             (vec![one, later, one], vec![2]),
             (vec![one, later, answer], vec![]),
             (vec![r#"{"from":"herder-queue","text":"your turn","to":["b"],"tag":"important"}"#], vec![]),
-            (vec![r#"{"from":"a","text":"x","to":["b"],"tag":"important","via":"lead"}"#], vec![]),
+            (vec![r#"{"from":"a","text":"x","to":["b"],"tag":"important","via":"lead"}"#], vec![1]),
         ] {
             assert_eq!(asks(&lines), judged, "{lines:?}");
         }
