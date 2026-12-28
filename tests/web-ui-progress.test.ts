@@ -1,0 +1,34 @@
+import { describe, expect, it } from "vitest";
+import { boardContext, boardRequest, boardStep, failureText } from "../src/web-ui/progress-screen.js";
+
+const context = boardContext("light", (name) => ` ${name}-value `);
+const step = (method: string, params: Record<string, unknown> = {}, id?: number) => boardStep({ jsonrpc: "2.0", id, method, params }, context);
+
+describe("the progress board inside herder", () => {
+  it("gets herder's theme and colours under its own names", () => {
+    expect(context.theme).toBe("light");
+    expect(context.styles.variables).toMatchObject({ "--ink": "--text-value", "--hot": "--accent-value" });
+    expect(boardContext(undefined, () => "")).toEqual({ theme: "dark", styles: { variables: {} } });
+    expect(step("ui/initialize", { protocolVersion: "2026-01-26" }, 1)).toMatchObject({ kind: "reply", id: 1, result: { protocolVersion: "2026-01-26", hostContext: context } });
+  });
+  it("reads with GET and sends only the owner's answer with POST", () => {
+    const read = boardRequest("workflow_runs", { state: "waiting" });
+    expect(read.init.method).toBeUndefined();
+    expect(new URL(read.url, "https://h").searchParams.get("arguments")).toBe('{"state":"waiting"}');
+    const said = boardRequest("goal_set", { id: "x" });
+    expect([said.url, said.init.method, said.init.body]).toEqual(["/api/progress", "POST", '{"id":"x"}']);
+    expect(step("tools/call", { name: "goal_list", arguments: {} }, 2)).toMatchObject({ kind: "call", id: 2 });
+  });
+  it("opens only web links, follows the height and refuses the rest", () => {
+    expect(step("ui/open-link", { url: "https://github.com/o/r/pull/1" }, 3)).toEqual({ kind: "open", id: 3, url: "https://github.com/o/r/pull/1" });
+    expect(step("ui/open-link", { url: "javascript:alert(1)" }, 4).kind).toBe("refuse");
+    expect(step("ui/notifications/size-changed", { height: 512.4 })).toEqual({ kind: "height", height: 513 });
+    expect(step("ui/notifications/size-changed", { height: "x" }).kind).toBe("none");
+    expect(step("ui/message", {}, 5).kind).toBe("refuse");
+    expect(boardStep({ method: "ui/initialize", id: 1 }, context).kind).toBe("none");
+  });
+  it("says when a sign-in is needed", () => {
+    expect(failureText(401)).toContain("вход владельца");
+    expect(failureText(502)).toBe("ошибка 502");
+  });
+});

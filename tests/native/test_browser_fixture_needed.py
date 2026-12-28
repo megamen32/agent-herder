@@ -53,7 +53,7 @@ class Needed(unittest.TestCase):
         self.assertEqual(workflow.count("npm run build:core"),1)
 
     def test_unfinished_coverage_fixture_uses_same_static_browser_lane(self):
-        for f in ("src/web-ui/session-metadata.tsx", "tests/native/web_ui_unfinished_empty.mjs", "tests/web-ui-unfinished.test.ts"):
+        for f in ("src/web-ui/unfinished-work.tsx", "src/web-ui/progress-screen.tsx", "tests/native/web_ui_unfinished_empty.mjs", "tests/web-ui-unfinished.test.ts"):
             self.assertTrue(m.permission_needed([f], []), f)
         self.assertFalse(m.needed(["src/web-ui/session-metadata.tsx"], []))
         workflow=(ROOT / ".github/workflows/fleet-session-browser.yml").read_text()

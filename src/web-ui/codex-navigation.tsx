@@ -1,6 +1,5 @@
 import * as React from "react";
 import { LOGS_PAGE_HREF, LOGS_NEW_TAB_LABEL, LogsPage } from "./logs-console.js";
-import { UNFINISHED_PAGE_HREF, UnfinishedPage } from "./session-metadata.js";
 
 export { LOGS_PAGE_HREF, LOGS_NEW_TAB_LABEL } from "./logs-console.js";
 
@@ -8,13 +7,12 @@ export { LOGS_PAGE_HREF, LOGS_NEW_TAB_LABEL } from "./logs-console.js";
 export function standalonePage(search: string): React.ReactElement | null {
   switch (new URLSearchParams(search).get("page")) {
     case "logs": return <LogsPage />;
-    case "unfinished": return <UnfinishedPage />;
     default: return null;
   }
 }
 
 type NavigationProps = {
-  active: "chat" | "jobs" | "workflows" | "statistics" | "machines" | "search" | "projects" | "settings" | "logs";
+  active: "chat" | "jobs" | "workflows" | "unfinished" | "statistics" | "machines" | "search" | "projects" | "settings" | "logs";
   chatsOpen: boolean;
   menuOpen: boolean;
   onSettings: () => void;
@@ -22,6 +20,7 @@ type NavigationProps = {
   onNew: () => void;
   onJobs: () => void;
   onWorkflows: () => void;
+  onUnfinished: () => void;
   onStatistics: () => void;
   onMachines: () => void;
   onSearch: () => void;
@@ -46,7 +45,7 @@ const paths = {
 
 // Каждому разделу — свой адрес (?page=<раздел>): ссылку можно открыть в новой
 // вкладке или в отдельном окне, а адресная строка всегда отражает экран.
-const pageHref = (page: "chat" | "projects" | "machines" | "search" | "jobs" | "workflows" | "statistics" | "logs" | "settings"): string => {
+const pageHref = (page: "chat" | "projects" | "machines" | "search" | "jobs" | "workflows" | "unfinished" | "statistics" | "logs" | "settings"): string => {
   const url = new URL(window.location.href);
   if (page === "chat") url.searchParams.delete("page"); else url.searchParams.set("page", page);
   url.hash = "";
@@ -62,7 +61,7 @@ export function CodexNavigation(props: NavigationProps) {
     { id: "search", label: "Поиск", action: props.onSearch, href: pageHref("search") },
     { id: "jobs", label: "Запланированные задачи", shortLabel: "Задачи", action: props.onJobs, href: pageHref("jobs") },
     { id: "workflows", label: "Рабочие процессы", shortLabel: "Процессы", action: props.onWorkflows, href: pageHref("workflows") },
-    { id: "unfinished", label: "Общий список дел", shortLabel: "Дела", action: () => window.location.assign(UNFINISHED_PAGE_HREF), href: UNFINISHED_PAGE_HREF },
+    { id: "unfinished", label: "Общий список дел", shortLabel: "Дела", action: props.onUnfinished, href: pageHref("unfinished") },
     { id: "statistics", label: "Статистика", action: props.onStatistics, href: pageHref("statistics") },
     { id: "logs", label: LOGS_NEW_TAB_LABEL, shortLabel: "Логи", action: () => window.open(LOGS_PAGE_HREF, "_blank", "noopener"), href: LOGS_PAGE_HREF },
     { id: "settings", label: "Настройки", action: props.onSettings, href: pageHref("settings") },

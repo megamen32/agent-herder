@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 pub const TOOL: &str = "progress_show";
 /// Clients may cache the page by its address: change the number with a page they must reload.
-pub const URI: &str = "ui://agent-herder/progress-1.html";
+pub const URI: &str = "ui://agent-herder/progress-2.html";
 pub const MIME: &str = "text/html;profile=mcp-app";
 pub const PAGE: &str = include_str!("progress.html");
 

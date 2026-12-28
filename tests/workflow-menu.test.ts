@@ -41,11 +41,11 @@ function menuHandler(target: "autopilot" | "jobs" | "quota"): string {
 
 function fixture(target: "autopilot" | "jobs" | "quota") {
   const values: Record<string, unknown> = {
-    showWorkflows: true, showJobs: false, showQuota: false, automationSettings: undefined,
+    workSection: "workflows", showJobs: false, showQuota: false, automationSettings: undefined,
   };
   let mutations = 0;
   let prevented = 0;
-  const setters = ["ShowWorkflows", "ShowLogs", "ShowSearch", "ShowFleet", "ShowProjects",
+  const setters = ["WorkSection", "ShowLogs", "ShowSearch", "ShowFleet", "ShowProjects",
     "ShowJobs", "ShowStatistics", "ShowQuota", "AutomationSettings", "ChatMenuOpen"];
   const names = setters.map(name => "set" + name);
   const functions = setters.map(name => (value: unknown) => {
@@ -68,9 +68,9 @@ describe("More menu exits Workflows", () => {
   it.each(["autopilot", "jobs", "quota"] as const)("shows only the selected %s screen", target => {
     const fake = fixture(target);
     fake.click();
-    expect(fake.values.showWorkflows).toBe(false);
+    expect(fake.values.workSection).toBeUndefined();
     const visible = [
-      fake.values.showWorkflows && "workflows", fake.values.showJobs && "jobs",
+      fake.values.workSection, fake.values.showJobs && "jobs",
       fake.values.showQuota && "quota", fake.values.automationSettings,
     ].filter(Boolean);
     expect(visible).toEqual([target]);
@@ -79,7 +79,7 @@ describe("More menu exits Workflows", () => {
   it.each(["autopilot", "quota"] as const)("leaves modified-click navigation to the browser for %s", target => {
     const fake = fixture(target);
     fake.click(true);
-    expect(fake.values.showWorkflows).toBe(true);
+    expect(fake.values.workSection).toBe("workflows");
     expect(fake.counts()).toEqual({ mutations: 0, prevented: 0 });
   });
 });

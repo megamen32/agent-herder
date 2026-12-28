@@ -401,3 +401,27 @@ async fn a_machine_with_a_mail_home_keeps_its_mail_there() {
     assert_eq!(sent["structuredContent"]["effect"], "none", "{sent}");
     assert!(!b.path(topic).exists(), "a post that failed writes nothing on B");
 }
+
+/// The progress board of the web UI goes through the same door as the window in a chat.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_progress_board_reads_for_the_owner_and_passes_only_an_answer() {
+    let mut machine = Machine::new("machine-a");
+    machine.start(&sso().await, &"b".repeat(64), &[]);
+    let question = json!({"text":"Удалить?","options":["Да","Нет"]});
+    machine.tool("goal_set", json!({"topic":"t","me":"a","id":"i","text":"Goal: x","needsOwner":true,"question":question})).await;
+
+    let (status, list) = machine.get("/api/progress?tool=goal_list").await;
+    assert_eq!((status, &list["structuredContent"]["tasks"][0]["question"]["text"]), (200, &json!("Удалить?")), "{list}");
+    let (_, asked) = machine.call_tool("workflow_runs", json!({"state":"waiting"})).await;
+    let (_, runs) = machine.get("/api/progress?tool=workflow_runs&arguments=%7B%22state%22:%22waiting%22%7D").await;
+    assert_eq!(runs["structuredContent"], asked["structuredContent"]);
+    assert_eq!(machine.get("/api/progress?tool=goal_set").await.0, 400);
+
+    let (status, said) = machine.post("/api/progress", json!({"topic":"t","id":"i","choice":{"answer":"Нет","question":"Удалить?"}})).await;
+    assert_eq!((status, &said["isError"]), (200, &json!(false)), "{said}");
+    let (_, list) = machine.get("/api/progress?tool=goal_list").await;
+    assert_ne!(list["structuredContent"]["tasks"][0]["needsOwner"], true, "{list}");
+
+    let unsigned = reqwest::Client::new().get(format!("{}/api/progress?tool=goal_list", machine.url)).send().await.unwrap();
+    assert_eq!(unsigned.status(), 401);
+}

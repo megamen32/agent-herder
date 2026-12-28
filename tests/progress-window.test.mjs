@@ -38,7 +38,17 @@ test("queue, stuck items and the project filter", () => {
   assert.deepEqual(seen.asks.map(r => [r.id, r.question, r.options]), [["owner", "Удалить?", ["Да", "Нет"]]]);
   assert.deepEqual(seen.stuck.map(r => [r.id, r.why]), [["unclear", "разбирает координатор проекта"], ["back", "вернулось без результата"]]);
   assert.equal(page.headline(seen), "1 решение за вами, 0 дел в работе, 2 в очереди, 2 застряли");
+  assert.deepEqual(seen.rest.map(r => [r.id, r.why]), [["chat", "исполнителя нет"]]);
   assert.deepEqual(seen.topics, ["t", "u"]);
+});
+
+test("items that agents lead without a hand-out are named apart, and a stuck one is stuck", () => {
+  const tasks = [task("mine", { state: "active", assignee: "dot" }), task("offered", { assignee: "dot" }),
+    task("put-off", { assignee: "dot", standing: "later" }), task("broken", { state: "blocked", assignee: "dot" })];
+  const seen = page.view(tasks, [], [], [], now, "");
+  assert.deepEqual(seen.rest.map(r => [r.id, r.why]), [["mine", "делает dot"], ["offered", "предложено dot"], ["put-off", "отложил dot"]]);
+  assert.deepEqual(seen.stuck.map(r => r.id), ["broken"]);
+  assert.equal(page.headline(seen), "0 дел в работе, 1 застряло");
 });
 
 test("only what was finished today is listed, the newest first", () => {
