@@ -33,7 +33,9 @@ One line per topic. Read the linked page before you do that kind of work. Whoeve
 
 - Never compile or test Rust on server-100: GitHub Checks or another machine does it. Flaky tests, binaries and live checks: [checking Rust](docs/agents/delivery.md#checking-rust).
 - `main` is the integration branch and channel `dev`; `stable` is the `vX.Y.Z` tags. Short CI on a PR, full on `main` and at release: [release-channels](docs/release-channels.md).
-- Merge ready green PRs in a batch, after one joint `cargo check --lib --tests`; an urgent fix doesn't wait. [Details](docs/agents/delivery.md#merging-in-a-batch)
+- Every PR begins with whose request it is: the owner's words or the item (`topic/id`, who filed it), a link to the thread or session, and one line on what the user gets.
+- The workflow `merge-green` merges finished PRs; keep an unfinished one a draft. Never close a PR as useless yourself: propose it with proof as an item in the topic `pr-second-look`, where Sonnet decides.
+- If you merge by hand, merge ready green PRs in a batch, after one joint `cargo check --lib --tests`; an urgent fix doesn't wait. [Details](docs/agents/delivery.md#merging-in-a-batch)
 - Done means accepted live on the user's real path; PR, CI, artifact and deploy alone are not. Only the owner's explicit exception allows skipping merge or deploy. Multi-step delivery: [workflow](docs/agents/delivery.md#multi-step-delivery).
 - Add an MCP tool only if no existing one covers the need. Give deprecated things a removal date: a tool in `flat_rows_retired.rs`, other code by a comment `REMOVE_AFTER(YYYY-MM-DD): what to delete and what replaces it`. Overdue turns PRs red: delete it, don't extend without a reason.
 - Repeated wake-ups belong to the [workflow recipe](docs/cadence-scheduler.md). The old file is only for migration and rollback; never run two owners at once.

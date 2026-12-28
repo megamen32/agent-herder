@@ -9,9 +9,9 @@ use super::take;
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-/// Ten minutes to take an item, then 90 without
+/// Twenty minutes to take an item, then 90 without
 /// any movement. A run may pass shorter ones (tests).
-pub const TAKE_MS: i64 = 10 * 60_000;
+pub const TAKE_MS: i64 = 20 * 60_000;
 pub const QUIET_MS: i64 = 90 * 60_000;
 
 /// What herder knows of one member of a place.
@@ -48,7 +48,7 @@ pub fn seen(members: &[String], channels: &[(String, Channel)], rooms: &Map<Stri
         let bound = bound_in(false).or_else(|| bound_in(true));
         let holds = channels.iter().any(|(_, channel)| channel.tasks.values().any(|task| {
             task.assignee.as_deref() == Some(id.as_str())
-                && matches!(standing(channel, task, now_ms), Standing::Asked | Standing::Held | Standing::Free)
+                && matches!(standing(channel, task, now_ms), Standing::Asked | Standing::Held)
         }));
         let taken = rooms.get(id).is_some_and(|page| take::taken(page, now_ms.max(0) as u64));
         let why = match (&bound, holds, taken) {

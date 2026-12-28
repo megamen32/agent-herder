@@ -119,7 +119,6 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
     const taken = await call("goal_set", { ...item, state: "active" });
     if (taken.heldBy) return { id: start.id, heldBy: taken.heldBy };
     let asked = 0;
-    let reminded = false;
     const run = (prompt: string, places: any[]) => {
       asked += 1;
       const route = places.map((place: any) => ({ ...place, cwd: start.folder, retries: 2 }));
@@ -141,6 +140,7 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
       await call("goal_set", { topic, me: member, id: start.id, state: "open", assignee: member });
       const givenMs = await now();
       const nonce = `${start.me}-${start.id}-${givenMs}`;
+      let reminded = false;
       const sent = await call("mailbox_post", { topic: chosen.pick.topic, me: start.me, to: [member], tag: "important", text: chosen.letter, nonce });
       const watch = { topic, id: start.id, member, givenMs, letterTopic: chosen.pick.topic, letterSeq: sent.post?.seq, takeMs: args.takeMs, quietMs: args.quietMs };
       for (;;) {

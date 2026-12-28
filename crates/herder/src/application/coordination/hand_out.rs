@@ -130,6 +130,7 @@ fn prompt(channel: &Channel, topic: &str, task: &Task, follows_checks: bool, adv
         part("Said about this item earlier: ", task.goal.note.as_deref()),
         part("Learned from earlier items, where it fits this one:", Some(advice)),
         Some(format!("{WORK_PART} Do only this item. Other agents work beside you: use your own git worktree and branch for changes. One check of the result is enough. Do not ask the owner{LIST_PART}.")),
+        Some(format!("A PR begins its description with whose request it is: `Requested: item {topic}/{}, filed by {}`, then the owner's own words if the item quotes them, and one line on what the user gets.", task.id, task.goal.from)),
         follows_checks.then(|| "If the item ends in a PR, answer as soon as it is open and pushed, with its address (https://github.com/OWNER/REPO/pull/N) in pr. Do not wait for CI. Herder follows the checks and comes back if a check fails.".to_string()),
         Some(ANSWER_PART.into()),
     ];
@@ -315,7 +316,7 @@ mod tests {
             + &item("ui", r#","size":"S","after":["API"],"check":"page opens""#);
         let start = &startable(configured, &fold(&file), "p", &models(), 1, 0, "r1", false, &[])[0];
         assert_eq!((start.me.as_str(), start.folder.as_str()), ("herder-hands-r1", "/srv/p"));
-        for part in ["do ui", "Done when: page opens", "- api: PR 7"] {
+        for part in ["do ui", "Done when: page opens", "- api: PR 7", "`Requested: item p/ui, filed by lead`"] {
             assert!(start.prompt.contains(part), "{part}: {}", start.prompt);
         }
         assert!(!start.prompt.contains("not yours"));
