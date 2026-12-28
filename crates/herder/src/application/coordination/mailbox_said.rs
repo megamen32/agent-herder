@@ -347,6 +347,7 @@ mod tests {
         assert!(has_new_words(&status("idle", 11), 10, None, false, false));
         assert!(has_new_words(&Value::Null, 10, Some(11), false, false), "missing activity fails open");
         assert!(has_new_words(&status("running", 11), 10, Some(11), false, false));
+        assert!(!has_new_words(&status("running", 11), 10, Some(11), true, false));
         assert!(has_new_words(&status("idle", 11), 10, Some(11), true, false), "running then over must be read");
         assert!(has_new_words(&status("idle", 11), 10, Some(11), false, true), "failed send retries");
     }
