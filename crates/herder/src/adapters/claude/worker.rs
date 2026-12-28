@@ -50,16 +50,40 @@ fn lock(dir: &Path) -> io::Result<File> {
         .write(true)
         .open(dir.join("lock"))
 }
+fn create_dir_with(dir: &Path, write: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<()> {
+    fs::create_dir(dir)?;
+    write(&dir.join("session")).inspect_err(|_| {
+        let _ = fs::remove_dir_all(dir);
+    })
+}
+
+fn reconcile(dir: &Path, _guard: &File) -> io::Result<Value> {
+    let mut row = read(dir)?;
+    if row["info"]["status"] == "running" {
+        row["info"]["status"] = json!("unknown");
+        row["info"]["nativeLastTurn"] = Value::Null;
+        mark_unknown(&mut row);
+        atomic(&dir.join("session"), &row)?;
+    }
+    Ok(row)
+}
+
+fn mark_unknown(row: &mut Value) {
+    let turn = row["turn"].clone();
+    if let Some(message) = row["messages"]
+        .as_array_mut()
+        .and_then(|ms| ms.iter_mut().find(|m| m["id"] == turn))
+    {
+        message["unknown"] = json!(true);
+    }
+}
+
 fn snapshot(dir: &Path) -> io::Result<Value> {
     let mut row = read(dir)?;
     if row["info"]["status"] == "running" {
         let guard = lock(dir)?;
         if guard.try_lock().is_ok() {
-            row = read(dir)?;
-            if row["info"]["status"] == "running" {
-                row["info"]["status"] = json!("unknown");
-                row["info"]["nativeLastTurn"] = Value::Null;
-            }
+            row = reconcile(dir, &guard)?;
         }
     }
     Ok(row)
@@ -129,9 +153,10 @@ fn invoke(root: &Path, call: &Call) -> io::Result<Value> {
             }
             let id = uuid()?;
             let dir = root.join(&id);
-            fs::create_dir(&dir)?;
             let info = json!({"id":id,"harness":"claude","hostId":env::var("HERDER_HOST_ID").unwrap_or_else(|_|"local".into()),"title":opts["name"],"cwd":opts["cwd"],"model":model,"status":"idle","needsPermission":false,"lastActivity":now()});
-            atomic(&dir.join("session"), &json!({"info":info,"messages":[]}))?;
+            create_dir_with(&dir, |path| {
+                atomic(path, &json!({"info":info,"messages":[]}))
+            })?;
             return Ok(info);
         }
         "listSessions" => {
@@ -139,7 +164,9 @@ fn invoke(root: &Path, call: &Call) -> io::Result<Value> {
             for entry in fs::read_dir(root)? {
                 let entry = entry?;
                 if valid_id(&entry.file_name().to_string_lossy()) {
-                    let row = snapshot(&entry.path())?;
+                    let Ok(row) = snapshot(&entry.path()) else {
+                        continue;
+                    };
                     if opts["cwd"].is_null() || row["info"]["cwd"] == opts["cwd"] {
                         rows.push(row["info"].clone());
                     }
@@ -176,15 +203,24 @@ fn invoke(root: &Path, call: &Call) -> io::Result<Value> {
             )?;
             Ok(json!({"ok":true}))
         }
-        "sendMessage" => send(&dir, id, opts),
+        "sendMessage" => send_with(&dir, id, opts, env::current_exe),
         _ => Ok(json!({"ok":false,"error":"No running turn"})),
     }
 }
 
-fn send(dir: &Path, id: &str, opts: &Value) -> io::Result<Value> {
+fn send_with(
+    dir: &Path,
+    id: &str,
+    opts: &Value,
+    executable: impl FnOnce() -> io::Result<PathBuf>,
+) -> io::Result<Value> {
     let guard = lock(dir)?;
     let acquired = guard.try_lock().is_ok();
-    let mut row = read(dir)?;
+    let mut row = if acquired {
+        reconcile(dir, &guard)?
+    } else {
+        read(dir)?
+    };
     let receipt = |mid: &Value| json!({"ok":true,"admitted":true,"nativeInputMessageId":mid,"sessionId":id,"harness":"claude"});
     if opts["inputId"].is_string()
         && let Some(previous) = row["messages"]
@@ -193,14 +229,31 @@ fn send(dir: &Path, id: &str, opts: &Value) -> io::Result<Value> {
             .iter()
             .find(|m| m["inputId"] == opts["inputId"])
     {
+        if previous["unknown"] == true
+            || (row["info"]["status"] == "unknown" && previous["id"] == row["turn"])
+        {
+            return Ok(json!({"ok":false,"error":"Turn outcome unknown"}));
+        }
         if previous["text"] != opts["message"] {
             return Ok(json!({"ok":false,"notSubmitted":true}));
         }
         return Ok(receipt(&previous["id"]));
     }
-    if !acquired || row["info"]["status"] != "idle" {
+    if !acquired
+        || !matches!(
+            row["info"]["status"].as_str(),
+            Some("idle" | "failed" | "stopped" | "unknown")
+        )
+        || (row["info"]["status"] == "unknown"
+            && opts["inputId"].as_str().is_none_or(str::is_empty))
+    {
         return Ok(json!({"ok":false,"notSubmitted":true,"error":"Worker not idle"}));
     }
+    let original = row.clone();
+    if row["info"]["status"] == "unknown" {
+        mark_unknown(&mut row);
+    }
+    row["info"]["failure"] = Value::Null;
     let mid = json!(uuid()?);
     let at = now();
     row["messages"].as_array_mut().unwrap().push(json!({
@@ -212,22 +265,50 @@ fn send(dir: &Path, id: &str, opts: &Value) -> io::Result<Value> {
     row["info"]["status"] = json!("running");
     row["info"]["event"] = Value::Null;
     row["info"]["lastActivity"] = json!(at);
-    atomic(&dir.join("session"), &row)?;
     // The helper inherits the locked file on stdin. No pipes to the runner survive exec.
-    let mut cmd = Command::new(env::current_exe()?);
+    let mut cmd = Command::new(executable()?);
     crate::child_env::strip_owner_credentials(&mut cmd);
-    let mut child = cmd
-        .args(env::args_os().skip(1))
+    cmd.args(env::args_os().skip(1))
         .env(TASK, id)
         .process_group(0)
-        .stdin(guard)
+        .stdin(guard.try_clone()?)
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
+        .stderr(Stdio::null());
+    let path = dir.join("session");
+    atomic(&path, &row)?;
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            atomic(&path, &original)?;
+            return Err(error);
+        }
+    };
     thread::spawn(move || {
         let _ = child.wait();
     });
     Ok(receipt(&mid))
+}
+
+#[test]
+fn failed_writes_and_launches_leave_no_admission() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("worker");
+    assert!(create_dir_with(&dir, |_| Err(io::ErrorKind::Other.into())).is_err());
+    assert!(!dir.exists());
+    let original = json!({"info":{"status":"idle"},"messages":[]});
+    create_dir_with(&dir, |path| atomic(path, &original)).unwrap();
+    for _ in 0..2 {
+        assert!(
+            send_with(
+                &dir,
+                "test",
+                &json!({"message":"test","inputId":"once"}),
+                || Ok(dir.join("missing"))
+            )
+            .is_err()
+        );
+        assert_eq!(read(&dir).unwrap(), original);
+    }
 }
 
 #[test]

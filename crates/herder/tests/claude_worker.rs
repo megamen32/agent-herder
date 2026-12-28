@@ -59,6 +59,7 @@ case "$prompt" in
  limit) echo '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"five_hour","resetsAt":1900000000}}'; exit 1;;
  crash) echo '{"type":"assistant"}'; exit 2;;
  hold) exec /bin/sleep 20;;
+ inherited) /bin/sleep 20 & ;;
 esac
 echo '{"type":"result","subtype":"success","is_error":false,"result":"{\"ok\":true}"}'
 "#).unwrap();
@@ -66,7 +67,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"{\"ok\":tr
 }
 
 #[test]
-fn worker_survives_runner_restart_and_resumes_only_completed_turns() {
+fn worker_survives_runner_restart_and_recovers_with_fresh_inputs() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     fixture(root);
@@ -81,12 +82,17 @@ fn worker_survives_runner_restart_and_resumes_only_completed_turns() {
     assert_eq!(rpc("getSession", key.clone())["status"], "running");
     rpc("sendMessage", send("wait"));
     fs::write(root.join("release"), "").unwrap();
-    for msg in ["wait", "correct", "limit", "crash", "hold"] {
-        let current = if matches!(msg, "crash" | "hold") {
-            rpc("createSession", create.clone())["id"].clone()
-        } else {
-            id.clone()
-        };
+    for msg in [
+        "wait",
+        "correct",
+        "limit",
+        "inherited",
+        "crash",
+        "repair",
+        "hold",
+        "again",
+    ] {
+        let current = id.clone();
         let k = json!({"id":current});
         if msg != "wait" {
             let mut p = send(msg);
@@ -106,9 +112,21 @@ fn worker_survives_runner_restart_and_resumes_only_completed_turns() {
         }
         match msg {
             "limit" => assert!(row["failure"].as_str().unwrap().contains("quota exhausted")),
-            "crash" => assert_eq!(row["status"], "unknown"),
-            "hold" => assert_eq!(row["status"], "stopped"),
+            "crash" => {
+                assert_eq!(row["status"], "unknown");
+                assert_ne!(rpc("sendMessage", send(msg))["admitted"], true);
+            }
+            "hold" => {
+                assert_eq!(row["status"], "stopped");
+                assert!(
+                    remote_answer(&row, &Value::Null, None, None)
+                        .unwrap_err()
+                        .contains("stopped")
+                );
+            }
             _ => {
+                assert_eq!(row["status"], "idle");
+                assert!(row["failure"].is_null());
                 let messages = rpc("getSessionMessages", k);
                 assert_eq!(
                     messages.as_array().unwrap().last().unwrap()["text"],
@@ -124,13 +142,45 @@ fn worker_survives_runner_restart_and_resumes_only_completed_turns() {
             .count(),
         1
     );
-    assert_eq!(
-        calls
-            .matches(&format!("--resume {}", id.as_str().unwrap()))
-            .count(),
-        2
+    // Stop may arrive before the helper launches the CLI.
+    assert!(
+        (6..=7).contains(
+            &calls
+                .matches(&format!("--resume {}", id.as_str().unwrap()))
+                .count()
+        )
     );
     assert!(calls.contains("--model opus"));
+}
+
+#[test]
+fn orphan_is_durable_and_broken_sibling_does_not_hide_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mut rpc = runner(root);
+    let id = rpc(
+        "createSession",
+        json!({"options":{"cwd":root,"model":"opus","name":"test"}}),
+    )["id"]
+        .clone();
+    let workers = root.join("herder-workers");
+    let path = workers.join(id.as_str().unwrap()).join("session");
+    let mut row: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    row["info"]["status"] = json!("running");
+    row["turn"] = json!("lost");
+    row["messages"] = json!([{"id":"lost","inputId":"once","text":"hello"}]);
+    fs::write(&path, row.to_string()).unwrap();
+    let reply = rpc(
+        "sendMessage",
+        json!({"id":id,"options":{"inputId":"once","message":"hello"}}),
+    );
+    assert_ne!(reply["admitted"], true);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap()["info"]["status"],
+        "unknown"
+    );
+    fs::create_dir(workers.join("00000000-0000-0000-0000-000000000000")).unwrap();
+    assert_eq!(rpc("listSessions", json!({"options":{}}))[0]["id"], id);
 }
 
 #[test]

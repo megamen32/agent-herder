@@ -8,7 +8,14 @@ fn cache() -> Option<PathBuf> {
     Some(PathBuf::from(env::var_os("HOME")?).join(".cache/agent-herder/claude-limit.json"))
 }
 pub(in crate::adapters) fn cached_plan() -> Option<Value> {
-    serde_json::from_reader(File::open(cache()?).ok()?).ok()
+    let plan = serde_json::from_reader(File::open(cache()?).ok()?).ok()?;
+    fresh_plan(plan, chrono::Utc::now().timestamp())
+}
+
+fn fresh_plan(mut plan: Value, now: i64) -> Option<Value> {
+    let windows = plan["windows"].as_array_mut()?;
+    windows.retain(|w| w["reset_at"].as_i64().is_none_or(|reset| reset > now));
+    (!windows.is_empty()).then_some(plan)
 }
 
 fn plan(line: &str) -> Option<Value> {
@@ -52,6 +59,23 @@ fn event(previous: Outcome, v: &Value, id: &str) -> Outcome {
             .map_or(Outcome::Unknown, |s| Outcome::Answer(s.into())),
         Some("result") => Outcome::Unknown,
         _ => previous,
+    }
+}
+
+// Keep the leader's PID reserved until its shell tools have been signalled.
+fn exited(pid: u32) -> io::Result<bool> {
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        if libc::waitid(
+            libc::P_PID,
+            pid,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        ) == -1
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(info.si_pid() != 0)
     }
 }
 
@@ -120,6 +144,9 @@ fn execute(dir: &Path, row: &Value, mode: &str) -> io::Result<Outcome> {
                 let _ = publish(&line);
             }
             outcome = event(outcome, &v, &session);
+            if v["type"] == "result" && v["session_id"].as_str().is_none_or(|s| s == session) {
+                break;
+            }
         }
         outcome
     });
@@ -131,25 +158,30 @@ fn execute(dir: &Path, row: &Value, mode: &str) -> io::Result<Outcome> {
     thread::spawn(move || {
         let _ = input.write_all(prompt.as_bytes());
     });
-    loop {
-        if let Some(status) = child.try_wait()? {
-            let result = reader.join().unwrap_or_default();
-            return Ok(if status.success() || matches!(result, Outcome::Quota(_)) {
-                result
-            } else {
-                Outcome::Unknown
-            });
-        }
-        if stop.exists() {
-            // This unreaped child owns its own process group, including shell tools.
-            unsafe {
-                libc::kill(-(child.id() as i32), libc::SIGKILL);
-            }
-            child.wait()?;
-            return Ok(Outcome::Stopped);
-        }
+    while !stop.exists() && !exited(child.id())? {
         thread::sleep(Duration::from_millis(50));
     }
+    unsafe {
+        libc::kill(-(child.id() as i32), libc::SIGKILL);
+    }
+    let status = child.wait()?;
+    // A detached descendant may still hold the pipe after a crash.
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    while !reader.is_finished() && !stop.exists() {
+        if std::time::Instant::now() >= deadline {
+            return Ok(Outcome::Unknown);
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    if stop.exists() {
+        return Ok(Outcome::Stopped);
+    }
+    let result = reader.join().unwrap_or_default();
+    Ok(if status.success() || matches!(result, Outcome::Quota(_)) {
+        result
+    } else {
+        Outcome::Unknown
+    })
 }
 
 pub(super) fn run(dir: &Path, mode: &str) -> io::Result<()> {
@@ -171,7 +203,10 @@ pub(super) fn run(dir: &Path, mode: &str) -> io::Result<()> {
                 json!(json!({"message":"quota exhausted","resetsAt":reset}).to_string());
             "failed"
         }
-        Outcome::Unknown => "unknown",
+        Outcome::Unknown => {
+            mark_unknown(&mut row);
+            "unknown"
+        }
         Outcome::Stopped => "stopped",
     };
     row["info"]["lastActivity"] = json!(at);
@@ -182,6 +217,19 @@ pub(super) fn run(dir: &Path, mode: &str) -> io::Result<()> {
     });
     row["info"]["status"] = json!(status);
     atomic(&dir.join("session"), &row)
+}
+
+#[test]
+fn expired_windows_are_unknown() {
+    let plan = json!({"windows":[{"reset_at":10},{"reset_at":20}]});
+    for (now, count) in [(9, 2), (10, 1), (21, 0)] {
+        let current = fresh_plan(plan.clone(), now);
+        assert_eq!(
+            current.map_or(0, |p| p["windows"].as_array().unwrap().len()),
+            count
+        );
+    }
+    assert!(fresh_plan(plan, 20).is_none());
 }
 
 #[test]

@@ -67,6 +67,7 @@ fn remote_answer_bound(
             .unwrap_or_else(|| failure.to_string()));
     }
     let state = status["status"].as_str().unwrap_or_default();
+    if state == "stopped" { return Err("child turn stopped".into()); }
     if matches!(state, "failed" | "error" | "systemError") {
         if observed_prompt.is_some() { return Ok(None); }
         return Err(format!("child session reported {state}"));
