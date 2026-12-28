@@ -102,3 +102,18 @@
 .herder-hooks .herder-settings-button-danger:hover:not(:disabled) {
   background: color-mix(in srgb, var(--status-error) 22%, transparent);
 }
+.herder-settings-page .herder-settings-block > .rows {
+  margin-block: 12px;
+  border: 0;
+  background: none;
+}
+.herder-settings-page .rows > .row-top + .row-top { border-top: 1px solid var(--border); }
+.herder-settings-page .rows .row-top:has(> [role=switch]) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 12px;
+}
+.herder-settings-page .rows [role=switch][aria-checked=true] {
+  background: var(--accent-soft);
+  color: var(--text);
+}
