@@ -108,8 +108,9 @@ fn rollouts(dir: &Path, since_ms: i64, out: &mut BTreeMap<String, Rolled>) -> io
         let name = entry.file_name().to_string_lossy().into_owned();
         let packed = name.ends_with(".jsonl.zst");
         let Some(id) = name.strip_suffix(".zst").unwrap_or(&name).strip_suffix(".jsonl") else { continue };
-        // The file may be packed between the listing and here.
-        let Ok(meta) = entry.metadata() else { continue };
+        // The time of the file itself: an archive may be links, made later, to a slow disk.
+        // The file may be packed or gone between the listing and here.
+        let Ok(meta) = fs::metadata(&path) else { continue };
         let changed = meta.modified()?.duration_since(UNIX_EPOCH).map_or(0, |age| age.as_millis() as i64);
         if changed >= since_ms && !(packed && out.contains_key(id)) {
             out.insert(id.to_owned(), Rolled { path, stamp: format!("{}:{changed}", meta.len()) });
