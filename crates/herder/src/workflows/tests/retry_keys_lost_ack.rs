@@ -86,7 +86,7 @@ fn workflow_parallel_ask_retry_keys_survive_replay_order() {
 async fn workflow_remote_message_cursor_falls_back_only_if_unsupported() {
     for code in ["unsupported_cursor", "unauthorized"] {
         let calls = Mutex::new(Vec::new());
-        let messages = read_remote_workflow_messages(
+        let (messages, cursor_refused) = read_remote_workflow_messages(
             |request| {
                 let catalog::Request::Session(catalog::Session::Messages { cursor, .. }) =
                     request
@@ -104,13 +104,16 @@ async fn workflow_remote_message_cursor_falls_back_only_if_unsupported() {
             },
             "child",
             "workflow-turn:original".into(),
+            true,
         )
         .await;
         let mut expected = vec![Some("workflow-turn:original".into())];
         if code == "unsupported_cursor" {
             expected.push(None);
+            assert!(cursor_refused);
             assert_eq!(messages, json!({"messages":[]}));
         } else {
+            assert!(!cursor_refused);
             assert_eq!(messages["code"], "unauthorized");
         }
         assert_eq!(calls.into_inner().unwrap(), expected);
