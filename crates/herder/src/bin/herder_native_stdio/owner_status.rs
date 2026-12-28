@@ -78,7 +78,8 @@ pub(super) fn session_snapshot(provider: &str, owner: &str, id: &str, read: Resu
         return ReadFailure::Protocol.diagnostic(owner);
     };
     json!({"status":status, "runtimeStatus":status, "provider":provider, "model":value["model"],
-        "lastActivityAt":value["lastActivity"], "source":"session", "complete":false,
+        "lastActivityAt":value["lastActivity"], "currentTask":value["currentTask"],
+        "source":"session", "complete":false,
         "status_authoritative":status != "unknown",
         "limitations":["Status only: this adapter exports no transcript. Read session_messages for the answer."]})
 }
