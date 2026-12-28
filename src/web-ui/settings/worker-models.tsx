@@ -16,7 +16,7 @@ type Models = {
   sizes: Lists; off?: string[]; parallel?: number;
   projects: Record<string, Project>; places: Record<string, Place>;
 };
-type Limit = { remainingPercent: number; window: string; resetAt?: number; itemPercent?: number; estimated?: boolean; accounts?: Record<string, { name?: string; reported: boolean; options: string[] }> };
+type Limit = { remainingPercent: number; window: string; resetAt?: number; itemPercent?: number; estimated?: boolean; weekEstimated?: boolean; accounts?: Record<string, { name?: string; reported: boolean; options: string[] }> };
 type KnownProjects = Record<string, { folder?: string | null; openSized: number }>;
 type Props = { knownProjects?: KnownProjects; models: Models; limits: Record<string, Limit>; change: (next: Models) => void };
 
@@ -42,6 +42,7 @@ export function limitText(limit?: Limit) {
   const share = limit.itemPercent?.toLocaleString("ru", { maximumSignificantDigits: 2 });
   const unknown = Object.values(limit.accounts ?? {}).some(account => !account.name);
   return `осталось ${limit.remainingPercent.toLocaleString("ru", { maximumFractionDigits: 2 })} %${period}` +
+    (limit.weekEstimated ? " · недельный остаток примерный" : "") +
     (unknown ? " · тариф неизвестен" : "") +
     (share ? ` · одно дело ≈ ${share} % недели${limit.estimated ? " (по цене)" : ""}` : "");
 }
@@ -66,7 +67,15 @@ export function Cards({ models, limits, change, project }: Props & { project?: s
     }
     function reorder(from: number, to: number) {
       const moved = move(list, from, to);
-      if (moved !== list) update(pack(groups.map((_, i) => moved.filter((_, j) => positions[j] === i))));
+      if (moved === list) return;
+      const ids = positions.filter((_, index) => index !== from);
+      ids.splice(to, 0, to > 0 && ids[to - 1] === ids[to] ? ids[to] : -1);
+      const next: string[][] = [];
+      moved.forEach((name, index) => {
+        if (ids[index] !== ids[index - 1]) next.push([]);
+        next[next.length - 1].push(name);
+      });
+      update(pack(next));
     }
     const choices = available(models, list);
     function update(next?: Levels) {

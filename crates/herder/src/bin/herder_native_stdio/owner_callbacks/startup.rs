@@ -32,7 +32,11 @@ pub(super) fn enable_wal<'a>(owners: impl Iterator<Item = &'a BoundOwner>) {
         .filter(|p| databases.insert(&p.db))
     {
         if ScopedAuthority::new(p.db.clone(), p.gate.clone(), p.generation.clone())
-            .and_then(|authority| authority.enable_wal())
+            .and_then(|authority| {
+                authority.enable_wal()?;
+                authority.start_receipt_index();
+                Ok(())
+            })
             .is_err()
         {
             herder::application::log_queue::line(format!("authority: WAL unavailable; retaining current journal mode"));

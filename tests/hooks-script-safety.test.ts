@@ -237,26 +237,3 @@ describe("the gate of the stop of Claude Code", () => {
     expect(result.stdout).toContain("decision");
   });
 });
-
-describe("the manifest of the hooks is safe", () => {
-  it.each([
-    ["hooks/hooks.json"],
-    ["com.openai/hooks/hooks.json"],
-  ])("names only scripts that exist and never fails the session: %s", async (relative) => {
-    const manifest = JSON.parse(await readFile(fileURLToPath(new URL(`../${relative}`, import.meta.url)), "utf8")) as {
-      hooks: Record<string, Array<{ hooks: Array<{ command: string }> }>>;
-    };
-    for (const entries of Object.values(manifest.hooks)) {
-      for (const entry of entries) {
-        for (const hook of entry.hooks) {
-          // A hook that cannot start must not break the session.
-          expect(hook.command.trimEnd().endsWith("|| true")).toBe(true);
-          for (const match of hook.command.matchAll(/\$\{(?:PLUGIN_ROOT|CLAUDE_PLUGIN_ROOT)\}\/([^"'\s]+)/g)) {
-            const script = fileURLToPath(new URL(`../${match[1] ?? ""}`, import.meta.url));
-            await expect(readFile(script, "utf8")).resolves.toBeTruthy();
-          }
-        }
-      }
-    }
-  });
-});

@@ -29,6 +29,10 @@ fn tightest_plan_window_by_model() {
     );
     assert!(model_limit("unknown/dot", &plans).is_none());
     assert!(model_limit("zai/glm", &short).is_none());
+    let claude = json!([{"provider":"claude","windows":[{"window":"weekly","used_percent":75,"reset_at":42}]}]);
+    for model in ["opus", "haiku", "sonnet", "claude-opus-4-6"] {
+        assert_eq!(model_limit(model, &claude).unwrap(), json!({"remainingPercent":25.0,"window":"weekly","resetAt":42}));
+    }
 }
 
 use super::{
@@ -76,7 +80,7 @@ fn measurement(model: &str, prices: &Value, rows: &[Usage], used: f64) -> Option
     let target = inputs::price(prices, model)?;
     let mut total = 0.;
     let mut items = BTreeMap::<&str, (usize, Tokens)>::new();
-    let wanted = inputs::model_id(model)?;
+    let wanted = inputs::model_id(prices, model)?;
     for row in rows {
         if row.tokens.iter().all(|n| *n == 0.) {
             continue;
@@ -84,7 +88,7 @@ fn measurement(model: &str, prices: &Value, rows: &[Usage], used: f64) -> Option
         let price = inputs::price(prices, &row.model)?;
         total += cost(row.tokens, price);
         if row.item {
-            let group = items.entry(inputs::model_id(&row.model)?).or_default();
+            let group = items.entry(inputs::model_id(prices, &row.model)?).or_default();
             group.0 += 1;
             for (sum, n) in group.1.iter_mut().zip(row.tokens) {
                 *sum += n;
@@ -141,6 +145,7 @@ fn kind(w: &Value) -> Option<&str> {
 
 #[derive(Default)]
 struct Pool {
+    estimated: bool,
     left: f64,
     size: f64,
     resets: Vec<i64>,
@@ -215,6 +220,7 @@ fn pools(
             let pool = pools.entry(name.to_string()).or_default();
             pool.left += (100. - used).max(0.) * weight;
             pool.size += weight;
+            pool.estimated |= w["estimated"] == true;
             if let Some(reset) = w["reset_at"].as_i64() {
                 pool.resets.push(reset);
             }
@@ -242,6 +248,8 @@ fn model_limit(model: &str, plans: &Value) -> Option<Value> {
 fn include_share(limit: &mut Value, week: &Pool, old: &Value, measured: Option<(f64, bool)>) {
     let reset = week.resets.iter().min().copied();
     limit["weekReset"] = json!(reset);
+    limit["weekLeft"] = json!(week.left);
+    limit["weekEstimated"] = json!(week.estimated);
     limit["weekSize"] = json!(week.size);
     let previous = old["baseItemPercent"].as_f64().filter(|_| {
         reset.is_some()
@@ -292,15 +300,11 @@ pub async fn snapshot(root: &Path, models: &WorkerModels) -> Value {
     if inputs::fresh(&file, TTL) || lock.as_ref().is_some_and(|file| file.try_lock().is_err()) {
         return old;
     }
-    let (mut plans, extra, prices, reported) = tokio::join!(
+    let (plans, prices, reported) = tokio::join!(
         read_plans(Duration::from_secs(10)),
-        inputs::extra_plan(),
         inputs::prices(root),
         inputs::router_plans()
     );
-    if let (Some(array), Some(plan)) = (plans.as_array_mut(), extra) {
-        array.push(plan);
-    }
     let root = root.to_owned();
     let models = models.clone();
     let result = tokio::task::spawn_blocking(move || {

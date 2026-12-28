@@ -30,6 +30,7 @@ mod cancel_native_poll;
 mod builtin_git_diff;
 mod builtin_lead_reads;
 mod effort_review_schema;
+mod activity_writes;
 mod retry_keys_lost_ack;
 mod retry_catalog_fallback;
 mod timeouts_failures;

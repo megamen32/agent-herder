@@ -3,9 +3,9 @@ mod codex;
 mod routes;
 use super::quota_providers::model_plan;
 use crate::application::router_quota::{backend_id, path};
-pub(crate) use routes::{Routes, tier};
+pub(crate) use routes::{tier, Routes};
 use rusqlite::{Connection, OpenFlags};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
     fs,
@@ -30,13 +30,46 @@ pub(crate) fn defaults(provider: &str) -> Value {
     }
 }
 
-pub(crate) fn model_id(model: &str) -> Option<&str> {
-    let (_, id) = model.split_once('/')?;
-    id.split('#').next()
+#[test]
+fn bare_models_follow_release_dates() {
+    for family in ["opus", "sonnet", "haiku"] {
+        let mut prices = json!({"models":{}});
+        for (version, date) in [("9", "2025-01-01"), ("5-6", "2026-01-01")] {
+            prices["models"][format!("anthropic/claude-{family}-{version}")] =
+                json!({"models_dev":{"model":{"release_date":date,"cost":{"input":1,"output":2}}}});
+        }
+        let full = format!("claude-{family}-5-6");
+        for model in [family, full.as_str()] {
+            assert_eq!(model_id(&prices, model), Some(full.as_str()));
+            assert_eq!(price(&prices, model), Some([1., 2., 1., 1.]));
+        }
+    }
+}
+
+pub(crate) fn model_id<'a>(prices: &'a Value, model: &'a str) -> Option<&'a str> {
+    let id = model
+        .split_once('/')
+        .map_or(model, |(_, id)| id)
+        .split('#')
+        .next()?;
+    if !matches!(id, "opus" | "sonnet" | "haiku") || model_plan(model) != "claude" {
+        return Some(id);
+    }
+    let prefix = format!("anthropic/claude-{id}-");
+    prices["models"]
+        .as_object()?
+        .iter()
+        .filter(|(key, _)| key.starts_with(&prefix))
+        .filter_map(|(key, entry)| {
+            let date = entry["models_dev"]["model"]["release_date"].as_str()?;
+            Some((date, key.strip_prefix("anthropic/")?))
+        })
+        .max()
+        .map(|(_, name)| name)
 }
 
 pub(crate) fn price(prices: &Value, model: &str) -> Option<Tokens> {
-    let id = model_id(model)?;
+    let id = model_id(prices, model)?;
     let vendor = match model_plan(model) {
         "codex" => "openai",
         "glm" => "zhipuai",
@@ -248,8 +281,4 @@ fn only_new_messages_of_old_sessions_contribute() {
     let rows = opencode(&db, 1).unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].tokens[0], 2.);
-}
-
-pub(crate) async fn extra_plan() -> Option<Value> {
-    crate::application::plan_accounts::read("claude").await
 }

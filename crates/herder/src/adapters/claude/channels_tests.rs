@@ -130,6 +130,8 @@ fn reply(path: &str) -> Option<Value> {
         _ if path.starts_with("/v1/sessions/session_01") => json!({"data":[]}),
         _ if path == "/v1/sessions/?limit=100" => json!({"data":[{"id":"session_01Own","title":"own","created_at":"2026-12-12T07:00:00Z"}],"has_more":false}),
         _ if path == "/v1/code/sessions/cse_01Long/events?limit=100&sort_order=desc" => json!({"next_cursor":"7","data":[
+            {"sequence_num":"11","payload":{"type":"result","is_error":false}},
+            {"sequence_num":"10","payload":{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"sent"}]}}},
             {"sequence_num":"9","created_at":"2026-12-13T09:00:00Z","payload":{"type":"assistant","uuid":"u9","message":{"role":"assistant","content":"last"}}},
             {"sequence_num":"8","payload":{"type":"system"}}]}),
         _ if path == "/v1/code/sessions/cse_01Long/events?limit=100&sort_order=desc&cursor=7" => json!({"next_cursor":"1","data":[
@@ -203,5 +205,7 @@ async fn everything_an_account_holds_is_listed_and_read() {
     let tail = ask("getSessionMessages", json!({"id":"session_01Long","limit":2})).await.unwrap();
     let times: Vec<_> = tail.as_array().unwrap().iter().map(|row| row["timestamp"].clone()).collect();
     assert_eq!(times, ["2026-12-13T08:00:00Z", "2026-12-13T09:00:00Z"], "a search by day needs the time of a message");
+    let ends: Vec<_> = tail.as_array().unwrap().iter().map(|row| [&row["endTurn"], &row["completionStatus"]]).collect();
+    assert_eq!(json!(ends), json!([[null, null], [true, "finished_successfully"]]), "a tool result after the last words does not hide the end");
     assert_eq!(texts(tail), ["ask", "last"]);
 }

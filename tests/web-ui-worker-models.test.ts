@@ -24,6 +24,20 @@ function find(tree: React.ReactNode, label: string): any {
   }
 }
 
+test.each([
+  { name: 'A', y: 125, expected: ['B', 'C', 'A'] },
+  { name: 'C', y: 75, expected: [['A', 'C', 'B']] },
+])('drag $name preserves unrelated levels', ({ name, y, expected }) => {
+  const change = vi.fn();
+  const draft = { ...models, sizes: { S: [['A', 'B'], 'C'] } };
+  const handle = find(Cards({ models: draft, change, limits: {} }), `Переместить ${name}`);
+  const currentTarget = { setPointerCapture: vi.fn(), hasPointerCapture: () => true,
+    closest: () => ({ children: [50, 100, 150].map(bottom => ({ getBoundingClientRect: () => ({ bottom }) })) }) };
+  handle.onPointerDown({ currentTarget, pointerId: 1, button: 0 });
+  handle.onPointerUp({ currentTarget, pointerId: 1, clientY: y });
+  expect(change.mock.calls[0][0].sizes.S).toEqual(expected);
+});
+
 test("join and split adjacent models", () => {
   const change = vi.fn();
   const click = (draft: typeof models) => find(Cards({ models: draft, change, limits: {} }), "B наравне с предыдущей").onChange();
