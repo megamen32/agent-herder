@@ -13,6 +13,7 @@ pub(super) struct Live {
     pub(super) methods: HashSet<String>,
     pub(super) capabilities: Arc<Value>,
     pub(super) concurrent_reads: bool,
+    pub(super) listing_state: Arc<std::sync::atomic::AtomicU8>,
     pub(super) side: Arc<Side>,
 }
 

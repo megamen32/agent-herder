@@ -93,6 +93,7 @@ struct State {
     eof: Arc<AtomicBool>,
     timeout_reaped: bool,
     init_pending: bool,
+    listing_state: Arc<AtomicU8>,
     instance: String,
     #[cfg(test)]
     timeout_exited_before_poison: Option<bool>,
@@ -425,6 +426,7 @@ impl AhapClient {
             pump_side.output_ended();
         });
         thread::spawn(move || writer::writes(input, write_rx));
+        let listing_state = Arc::new(AtomicU8::new(0));
         let mut state = State {
             #[cfg(unix)]
             process_group: Some(i32::try_from(child.id()).map_err(|_| AhapError::BeforeSend)?),
@@ -439,6 +441,7 @@ impl AhapClient {
             eof,
             timeout_reaped: false,
             init_pending: false,
+            listing_state: listing_state.clone(),
             instance: config.instance_id.clone(),
             #[cfg(test)]
             timeout_exited_before_poison: None,
@@ -488,6 +491,7 @@ impl AhapClient {
         let live = Live {
             concurrent_reads: init.pointer("/capabilities/concurrentReads")
                 == Some(&Value::Bool(true)),
+            listing_state,
             capabilities: Arc::new(init["capabilities"].clone()),
             methods,
             side,
