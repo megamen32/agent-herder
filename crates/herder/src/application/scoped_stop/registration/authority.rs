@@ -4,6 +4,8 @@ use crate::application::target_gate::PinnedTargetGateGuard;
 use crate::store::{Writer, authority::Wait};
 
 impl ScopedAuthority {
+    /// The write gate for one registration: queues behind a short writer for `wait`,
+    /// a zero wait refuses at once. Store faults keep their SQLite class.
     fn registration_lock(&self, wait: std::time::Duration) -> Result<(PinnedTargetGateGuard, Writer), RegistrationError> {
         if wait.is_zero() {
             return self.lock_inner(false, RegistrationError::from);
@@ -19,8 +21,6 @@ impl ScopedAuthority {
             }
         }
     }
-}
-impl ScopedAuthority {
     /// Observe once through the configured adapter, then atomically retain one
     /// distinct registration proof with immutable route and sealed stop scopes.
     /// An existing valid create/registration route is reused verbatim.
@@ -69,13 +69,16 @@ impl ScopedAuthority {
             instance: instance.clone(),
             native_session_id: request.native_session_id.into(),
         };
-        let (_gate, mut writer) = self.registration_lock(request.wait)?;
-        if let Some((payload, raw)) = previous_result(
-            writer.connection(),
-            &principal.id.0,
-            &target,
-            request.request_key,
-        )? {
+        let recorded = |writer: &Writer| {
+            let Some((payload, raw)) = previous_result(
+                writer.connection(),
+                &principal.id.0,
+                &target,
+                request.request_key,
+            )?
+            else {
+                return Ok(None);
+            };
             if payload != format!("register-v1:{hash}")
                 && payload != format!("register-replay-v1:{hash}")
             {
@@ -97,13 +100,24 @@ impl ScopedAuthority {
                 return Err(RegistrationError::UnverifiedExistingSession);
             }
             result.replayed = true;
+            Ok(Some(result))
+        };
+        let (gate, writer) = self.registration_lock(request.wait)?;
+        if let Some(result) = recorded(&writer)? {
             return Ok(result);
         }
+        // The harness may take half a second to answer. Nobody else waits for that:
+        // the gate is let go and the record is read again once it is held.
+        drop((writer, gate));
         let observed = probe
             .probe_session(request.native_session_id)
             .map_err(|_| RegistrationError::ProbeUnavailable)?;
         if observed.address != address {
             return Err(RegistrationError::IdentityMismatch);
+        }
+        let (_gate, mut writer) = self.registration_lock(request.wait)?;
+        if let Some(result) = recorded(&writer)? {
+            return Ok(result);
         }
         let tx = writer
             .connection_mut()
