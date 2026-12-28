@@ -434,7 +434,7 @@ describe("workflow code and inspection", () => {
     expect(css).toContain("grid-template-columns: 1fr");
     expect(css).toContain(":focus-visible");
     expect(css).toContain("prefers-reduced-motion: reduce");
-    expect(main).toContain("{workSection === \"workflows\" && <WorkflowScreen />}");
+    expect(main).toContain('{workSection === "unfinished" ? <ProgressScreen /> : workSection && <WorkflowScreen />}');
     expect(navigation).toContain('label: "Рабочие процессы"');
     const workspaceCss = readFileSync(new URL("../src/web-ui/workspace.css", import.meta.url), "utf8");
     const mobile = workspaceCss.slice(workspaceCss.lastIndexOf("@media(max-width:900px)"));

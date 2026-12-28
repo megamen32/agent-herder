@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { boardContext, boardRequest, boardStep, failureText } from "../src/web-ui/progress-screen.js";
+import { boardContext, boardRequest, boardStep, failureText } from "../src/web-ui/session-metadata.js";
 
 const context = boardContext("light", (name) => ` ${name}-value `);
 const step = (method: string, params: Record<string, unknown> = {}, id?: number) => boardStep({ jsonrpc: "2.0", id, method, params }, context);

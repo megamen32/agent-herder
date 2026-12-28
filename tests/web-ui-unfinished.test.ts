@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 import {
   NO_PROJECT, UnfinishedList, countBy, degradedText, filterItems, progressText, readUnfinished, sessionHref, stateLabel,
   type UnfinishedAnswer, type UnfinishedItem,
-} from "../src/web-ui/unfinished-work.js";
+} from "../src/web-ui/session-metadata.js";
 import { standalonePage } from "../src/web-ui/codex-navigation.js";
 
 const item = (patch: Partial<UnfinishedItem> = {}): UnfinishedItem => ({

@@ -1,5 +1,6 @@
 import * as React from "react";
 import { LOGS_PAGE_HREF, LOGS_NEW_TAB_LABEL, LogsPage } from "./logs-console.js";
+import type { WorkSection } from "./session-metadata.js";
 
 export { LOGS_PAGE_HREF, LOGS_NEW_TAB_LABEL } from "./logs-console.js";
 
@@ -19,8 +20,7 @@ type NavigationProps = {
   onChat: () => void;
   onNew: () => void;
   onJobs: () => void;
-  onWorkflows: () => void;
-  onUnfinished: () => void;
+  onWorkSection: (section: WorkSection) => void;
   onStatistics: () => void;
   onMachines: () => void;
   onSearch: () => void;
@@ -60,8 +60,8 @@ export function CodexNavigation(props: NavigationProps) {
     { id: "machines", label: "Машины", action: props.onMachines, href: pageHref("machines") },
     { id: "search", label: "Поиск", action: props.onSearch, href: pageHref("search") },
     { id: "jobs", label: "Запланированные задачи", shortLabel: "Задачи", action: props.onJobs, href: pageHref("jobs") },
-    { id: "workflows", label: "Рабочие процессы", shortLabel: "Процессы", action: props.onWorkflows, href: pageHref("workflows") },
-    { id: "unfinished", label: "Общий список дел", shortLabel: "Дела", action: props.onUnfinished, href: pageHref("unfinished") },
+    { id: "workflows", label: "Рабочие процессы", shortLabel: "Процессы", action: () => props.onWorkSection("workflows"), href: pageHref("workflows") },
+    { id: "unfinished", label: "Общий список дел", shortLabel: "Дела", action: () => props.onWorkSection("unfinished"), href: pageHref("unfinished") },
     { id: "statistics", label: "Статистика", action: props.onStatistics, href: pageHref("statistics") },
     { id: "logs", label: LOGS_NEW_TAB_LABEL, shortLabel: "Логи", action: () => window.open(LOGS_PAGE_HREF, "_blank", "noopener"), href: LOGS_PAGE_HREF },
     { id: "settings", label: "Настройки", action: props.onSettings, href: pageHref("settings") },
