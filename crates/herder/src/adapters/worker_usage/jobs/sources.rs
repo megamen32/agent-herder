@@ -166,7 +166,7 @@ pub(super) fn update(
     cache: &mut BTreeMap<String, Cursor>,
     today: i64,
 ) -> (usize, Vec<&'static str>) {
-    let start = (today - 6) * 86400;
+    let start = (today - 7) * 86400;
     let mut count = 0;
     let mut bytes = 0;
     let mut issues = vec![];

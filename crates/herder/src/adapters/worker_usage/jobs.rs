@@ -2,14 +2,14 @@
 mod claude;
 mod edges;
 mod sources;
-use super::{Routes, Tokens, load, price, save};
+use super::{load, price, save, Routes, Tokens};
 use crate::application::{
     coordination::{channel_store::ChannelStore, worker_limits::cost},
     model_quotas::model_plan,
 };
 pub(crate) use edges::record_child;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -19,6 +19,7 @@ use std::{
 #[derive(Default, Serialize, Deserialize, Clone)]
 #[serde(default)]
 struct Sum {
+    outputs: Vec<u64>,
     subagent_calls: u64,
     usd: Option<f64>,
     calls: u64,
@@ -43,12 +44,13 @@ impl Cursor {
             .entry(model)
             .or_default();
         sum.calls += 1;
+        sum.outputs.push(tokens[1] as u64);
         for (a, b) in sum.tokens.iter_mut().zip(tokens) {
             *a += b;
         }
     }
 }
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Node {
     parent: Option<String>,
     title: String,
@@ -86,6 +88,9 @@ fn roots(nodes: &Nodes) -> BTreeMap<String, String> {
 #[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Amount {
+    #[serde(skip)]
+    outputs: Vec<u64>,
+    median_output_tokens: Option<f64>,
     tokens: Tokens,
     subagent_calls: u64,
     calls: u64,
@@ -97,6 +102,7 @@ fn merge(a: &mut Amount, b: &Amount) {
         *x += y;
     }
     a.calls += b.calls;
+    a.outputs.extend_from_slice(&b.outputs);
     a.subagent_calls += b.subagent_calls;
     a.api_usd += b.api_usd;
     a.unpriced |= b.unpriced;
@@ -156,6 +162,8 @@ fn summarize(nodes: &Nodes, prices: &Value, rates: &Value) -> Vec<Job> {
                 .usd
                 .or_else(|| price(prices, model).map(|p| cost(sum.tokens, p)));
             let a = Amount {
+                outputs: sum.outputs.clone(),
+                median_output_tokens: None,
                 calls: sum.calls,
                 tokens: sum.tokens,
                 subagent_calls: sum.subagent_calls,
@@ -182,6 +190,14 @@ fn summarize(nodes: &Nodes, prices: &Value, rates: &Value) -> Vec<Job> {
         .filter(|j| !j.models.is_empty() || !j.missing.is_empty())
         .collect();
     for j in &mut result {
+        for a in j.models.values_mut() {
+            let n = a.outputs.len();
+            if n > 0 && n as u64 == a.calls {
+                a.outputs.sort_unstable();
+                a.median_output_tokens =
+                    Some((a.outputs[(n - 1) / 2] as f64 + a.outputs[n / 2] as f64) / 2.);
+            }
+        }
         j.line = line(j);
     }
     result.sort_by(|a, b| b.api_usd.total_cmp(&a.api_usd));
@@ -220,7 +236,7 @@ pub fn report_with_events(
     let mut cache: BTreeMap<String, Cursor> =
         serde_json::from_value(old.clone()).unwrap_or_default();
     for cursor in cache.values_mut() {
-        cursor.days.retain(|d, _| *d >= today - 6);
+        cursor.days.retain(|d, _| *d >= today - 7);
     }
     let (mut count, mut issues) = sources::update(home, &mut nodes, &mut cache, today);
     claude::update(
@@ -236,29 +252,34 @@ pub fn report_with_events(
     );
     let routes = Routes::read();
     let visible: BTreeSet<_> = nodes.keys().cloned().collect();
-    for (id, c) in &cache {
-        let Some(n) = nodes.get_mut(id) else { continue };
-        if c.parent
-            .as_ref()
-            .is_some_and(|parent| visible.contains(parent))
-            || n.parent.is_none()
-        {
-            n.parent = c.parent.clone();
-        }
-        for (_, models) in c.days.range(first..=today) {
-            for (m, s) in models {
-                let sum = n.models.entry(routes.resolve(m).1).or_default();
-                sum.calls += s.calls;
-                sum.subagent_calls += s.subagent_calls;
-                if let Some(usd) = s.usd {
-                    *sum.usd.get_or_insert(0.) += usd;
-                }
-                for (x, y) in sum.tokens.iter_mut().zip(s.tokens) {
-                    *x += y;
+    let project = |start, end| {
+        let mut nodes = nodes.clone();
+        for (id, c) in &cache {
+            let Some(n) = nodes.get_mut(id) else { continue };
+            if c.parent
+                .as_ref()
+                .is_some_and(|parent| visible.contains(parent))
+                || n.parent.is_none()
+            {
+                n.parent = c.parent.clone();
+            }
+            for (_, models) in c.days.range(start..=end) {
+                for (m, s) in models {
+                    let sum = n.models.entry(routes.resolve(m).1).or_default();
+                    sum.calls += s.calls;
+                    sum.outputs.extend_from_slice(&s.outputs);
+                    sum.subagent_calls += s.subagent_calls;
+                    if let Some(usd) = s.usd {
+                        *sum.usd.get_or_insert(0.) += usd;
+                    }
+                    for (x, y) in sum.tokens.iter_mut().zip(s.tokens) {
+                        *x += y;
+                    }
                 }
             }
         }
-    }
+        nodes
+    };
     let next = json!(cache);
     if old != next {
         save(&file, &next);
@@ -273,7 +294,22 @@ pub fn report_with_events(
             rates[rate_key(&prices, &routes.resolve(model).1)] = v["percentPerUsd"].clone();
         }
     }
-    json!({"jobs":summarize(&nodes,&prices,&rates),"newRecords":count,"issues":issues,"fromUtc":first*86400,"throughUtc":now})
+    let mut report = json!({"jobs":summarize(&project(first,today),&prices,&rates),"newRecords":count,"issues":issues,"fromUtc":first*86400,"throughUtc":now});
+    if days == 7 {
+        let week = summarize(&project(today - 7, today - 1), &prices, &rates);
+        report["weekCosts"] = json!(week
+            .iter()
+            .filter(|j| !j.models.is_empty() && !j.models.values().any(|m| m.unpriced))
+            .map(|j| j.api_usd)
+            .collect::<Vec<_>>());
+        let mut yesterday = summarize(&project(today - 1, today - 1), &prices, &rates);
+        yesterday.retain(|j| !j.models.is_empty());
+        for job in &mut yesterday {
+            job.branches.clear();
+        }
+        report["yesterday"] = json!(yesterday);
+    }
+    report
 }
 
 pub fn attach(value: &mut Value, rows: &[Value], days: u8) {

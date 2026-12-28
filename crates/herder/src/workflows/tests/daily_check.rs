@@ -74,6 +74,10 @@ fn morning(at: i64, tasks: &Value, refused: bool) -> (Value, Value, String) {
                     assert_eq!(call.args["args"]["query"], "nightly-live-path.ts");
                     json!({"state": "done", "host_status": [{"host_id": "archive", "ok": true, "state": "ok"}]})
                 }
+                ("herder", Some("session_list")) if call.args["args"]["cost_days"].is_number() => {
+                    assert_eq!(call.args["args"]["cost_days"], 7);
+                    json!({"jobCosts":{"weekCosts":[1,2,12],"yesterday":[{"title":"buttons","apiUsd":12,"models":{"opus":{"calls":40,"apiUsd":10,"medianOutputTokens":90},"minimax":{"calls":20,"apiUsd":2}}}]}})
+                }
                 ("herder", Some("workflow_list")) => json!({"workflows": [{"name": "daily-check"}, {"name": "hand-out"}]}),
                 ("herder", Some("search_sessions")) if refused => {
                     journal.insert(call.key.clone(), JournalValue::Err { ok: false, error: "refused: source_unavailable".into(), rev: 0, issued_rev: 0 });
@@ -117,6 +121,7 @@ fn a_good_morning_runs_in_the_engine_and_is_filed_under_its_moscow_day() {
         assert_eq!(result["faults"], json!({}), "{result}");
         assert_eq!((result["date"].as_str(), saved.as_str()), (Some(day), day));
         assert_eq!(letter["nonce"], format!("daily-check:{}", iso(at)));
+        assert!(letter["text"].as_str().unwrap().contains("let the cheap model press the buttons itself"));
     }
 }
 

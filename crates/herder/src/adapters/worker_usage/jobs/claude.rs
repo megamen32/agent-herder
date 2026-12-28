@@ -57,6 +57,12 @@ fn consume(c: &mut Cursor, v: &Value, start: i64) {
             .map(|k| n(u, k))
         };
         c.add(t, name.clone(), tokens);
+        // Worker totals are billed at result time; only message usage gives a call median.
+        let sum = c.days.get_mut(&day).unwrap().get_mut(&name).unwrap();
+        sum.outputs.pop();
+        if let Some(output) = u["output_tokens"].as_u64() {
+            sum.outputs.push(output);
+        }
         if side {
             c.days
                 .get_mut(&day)
@@ -170,7 +176,7 @@ pub(super) fn update(
             *c = Cursor::default();
             c.claude.worker = workers.contains_key(id);
         }
-        if append(path, c, (today - 6) * 86400, count, &mut bytes, consume).is_err()
+        if append(path, c, (today - 7) * 86400, count, &mut bytes, consume).is_err()
             || path.metadata().is_ok_and(|m| m.len() > c.offset)
         {
             issues.push("Claude: часть записей ещё не прочитана");
@@ -192,7 +198,7 @@ pub(super) fn update(
                 if side.metadata().is_ok_and(|m| m.len() < offset) {
                     c.offset = 0;
                 }
-                if append(&side, c, (today - 6) * 86400, count, &mut bytes, consume).is_err()
+                if append(&side, c, (today - 7) * 86400, count, &mut bytes, consume).is_err()
                     || side.metadata().is_ok_and(|m| m.len() > c.offset)
                 {
                     issues.push("Claude: журнал подагента прочитан не полностью");
@@ -245,7 +251,7 @@ pub(super) fn update(
                 if seq <= c.claude.seq {
                     continue;
                 }
-                consume(c, &v, (today - 6) * 86400);
+                consume(c, &v, (today - 7) * 86400);
                 c.claude.seq = seq;
                 *count += 1;
             }

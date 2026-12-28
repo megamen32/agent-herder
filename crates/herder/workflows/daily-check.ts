@@ -77,27 +77,35 @@ export const documentedWait = (task: any, time: number) => {
       && task.due.replace(/Z$/,task.due.length === 20 ? '.000Z' : 'Z') > iso(time);
 };
 
-export function jobCostLines(jobs: any[], settings: any): string[] {
-  if (!Array.isArray(jobs) || !settings || !Object.values(settings).every(Number.isFinite)) return [];
+const costDefaults = {manyCalls:30,smallOutputMedian:300,dearShare:.5,outlierMultiplier:5,planWeekShare:1,maxJobs:3};
+const invisible = 'Job cost usage not visible; no outliers assessed.';
+export function jobCostLines(jobs: any[], overrides?: any, weekCosts?: number[]): string[] {
+  const settings = {...costDefaults,...overrides};
+  if (!Array.isArray(jobs) || (overrides != null && !Object.keys(overrides).length)
+    || !Object.values(settings).every(v => Number.isFinite(v) && Number(v) >= 0)) return [invisible];
   const median = (values: number[]) => {
     const sorted = values.filter(Number.isFinite).sort((a,b) => a-b);
     return sorted.length ? (sorted[Math.floor((sorted.length-1)/2)] + sorted[Math.ceil((sorted.length-1)/2)]) / 2 : NaN;
   };
-  const baseline = median(jobs.map(j => j.apiUsd));
-  return jobs.filter(j => Number.isFinite(j.apiUsd)).filter(j => {
-    const models = Object.values(j.models ?? {}) as any[];
-    const costlySmallCalls = models.some(m => m.calls >= settings.manyCalls
+  const baseline = median(weekCosts ?? jobs.map(j => j.apiUsd));
+  return jobs.flatMap(j => {
+    const entries = Object.entries<any>(j.models ?? {});
+    const title = j.title || j.root || 'unnamed job';
+    if (!Number.isFinite(j.apiUsd) || entries.some(([,m]) => m.unpriced))
+      return [{cost:-1,line:`${title}: API value or usage not visible.`}];
+    const dear = entries.find(([,m]) => m.calls >= settings.manyCalls
       && m.apiUsd > j.apiUsd * settings.dearShare
-      && models.some(other => other !== m && other.calls > 0 && m.apiUsd / m.calls > other.apiUsd / other.calls));
-    const planWeekPercent = Object.values(j.weekPercent ?? {}).reduce((a:any,b:any) => a + (Number(b) || 0), 0);
-    return costlySmallCalls || (baseline > 0 && j.apiUsd > baseline * settings.outlierMultiplier && planWeekPercent > settings.planWeekShare);
-  }).sort((a,b) => b.apiUsd-a.apiUsd).slice(0,settings.maxJobs).map(j => {
-    const models = Object.entries(j.models ?? {}).map(([name,m]:any) => `${name} ${m.calls} calls, $${Number(m.apiUsd ?? 0).toFixed(2)}`).join('; ');
-    const remedy = Object.values(j.models ?? {}).some((m:any) => m.calls >= settings.manyCalls && Number.isFinite(m.medianOutputTokens) && m.medianOutputTokens < settings.smallOutputMedian)
-      ? 'let the cheap model press the buttons itself' : 'review the job scope and plan usage';
-    const buttonPressing = Object.values(j.models ?? {}).some((m:any) => m.calls >= settings.manyCalls && m.apiUsd > j.apiUsd * settings.dearShare);
-    return `${j.title ?? j.root ?? 'unnamed job'}: $${Number(j.apiUsd).toFixed(2)} (reported period); ${models || 'model usage not visible'}; ${buttonPressing ? 'output-token median usage not visible; ' : ''}likely remedy: ${buttonPressing ? 'let the cheap model press the buttons itself' : remedy}`;
-  });
+      && entries.some(([,other]) => other.calls > 0 && m.apiUsd / m.calls > other.apiUsd / other.calls))?.[1];
+    const buttons = dear && Number.isFinite(dear.medianOutputTokens) && dear.medianOutputTokens < settings.smallOutputMedian;
+    const plans = Object.values<number>(j.weekPercent ?? {});
+    const high = j.apiUsd > baseline * settings.outlierMultiplier;
+    const outlier = high && plans.some(p => p > settings.planWeekShare);
+    const missing = (dear && !Number.isFinite(dear.medianOutputTokens)) || (high && !plans.length) || j.missing?.length;
+    if (!buttons && !outlier && !(dear && missing) && !(high && !plans.length)) return [];
+    const models = entries.map(([name,m]) => `${name} ${m.calls} calls, $${m.apiUsd.toFixed(2)}${buttons && m===dear ? `, median ${m.medianOutputTokens} output tokens` : ''}`).join('; ');
+    const remedy = buttons ? 'let the cheap model press the buttons itself' : 'review the job scope and plan usage';
+    return [{cost:buttons || outlier ? j.apiUsd : -1,line:`${title}: $${j.apiUsd.toFixed(2)} yesterday UTC; ${models || 'model usage not visible'}; ${missing ? 'some usage not visible; ' : ''}likely remedy: ${remedy}`}];
+  }).sort((a,b) => b.cost-a.cost).slice(0,Math.min(costDefaults.maxJobs,settings.maxJobs)).map(r => r.line.replace(/[\r\n]+/g,' '));
 }
 
 export default async function main() {
@@ -127,29 +135,12 @@ export default async function main() {
     const n = metrics.tools = Number(await python(tools));
     if (!n || n < previous?.tools) faults.tools = `tools: ${n}, yesterday ${previous?.tools ?? 'unknown'}`;
   });
-  for (const [name,args] of Object.entries({session_list:{cost_days:7}, mailbox_list:{me}, goal_list:{topic}, search_sessions:{query:me}})) {
+  for (const [name,args] of Object.entries({session_list:{}, mailbox_list:{me}, goal_list:{topic}, search_sessions:{query:me}})) {
     await probe(name, `herder ${name} ${JSON.stringify(args)}`, async (faults, told) => {
       const start = Number(await now());
       const result = parsed(await herder(name,args));
       const ms = metrics[name+'Ms'] = Number(await now()) - start;
       if (ms > 5000) faults[name] = `${name}: ${ms} ms (>5000)`;
-      if (name === 'session_list') {
-        const settings = await state.get('jobCostSettings');
-        let page = result, cursor = page.next_cursor, complete = !cursor;
-        const pages = [page];
-        for (let i = 0; cursor && i < 20; i++) {
-          page = parsed(await herder(name,{...args,cursor}));
-          pages.push(page);
-          cursor = page.next_cursor;
-          complete = !cursor;
-        }
-        const jobs = pages.flatMap((p:any) => p.jobCosts?.jobs ?? p.job_costs?.jobs ?? []);
-        if (!Array.isArray(jobs) || !settings) told.push('Job cost usage not visible; no outliers assessed.');
-        else {
-          costLines = jobCostLines(jobs,settings);
-          if (!complete) costLines.push('Job cost session list remains partial after 20 pages; some jobs may be missing.');
-        }
-      }
       if (name === 'goal_list') {
         tasks = result.tasks.filter((t:any) => !['done','cancelled'].includes(t.state));
         const old = tasks!.filter(t => t.at <= iso(since));
@@ -161,6 +152,13 @@ export default async function main() {
       }
     });
   }
+  // The first page projects all authorized rows. Cost failures never file repairs.
+  try {
+    const report = parsed(await herder('session_list',{cost_days:7})).jobCosts;
+    costLines = Array.isArray(report?.weekCosts)
+      ? jobCostLines(report.yesterday,await state.get('jobCostSettings'),report.weekCosts) : [invisible];
+    if (!costLines.length && report.issues?.length) costLines = ['Some job cost usage not visible.'];
+  } catch { costLines = [invisible]; }
   await probe('process', 'ps -C herder-http', async () => {
     const values = (await local(['ps','-C','herder-http','-o','pcpu=,rss=,etimes=','--sort=-etimes'])).split('\n')[0].split(/\s+/).map(Number);
     if (values.length !== 3 || !values.every(Number.isFinite)) throw Error('invalid ps');

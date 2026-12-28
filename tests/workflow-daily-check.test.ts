@@ -171,14 +171,14 @@ test('scope Linux, preserve all peers, poll original pending job, and flag parti
 test('job cost pure choice uses the real report shape and leaves ordinary and tiny jobs out', () => {
   const settings = {manyCalls:30,smallOutputMedian:300,dearShare:.5,outlierMultiplier:5,planWeekShare:1,maxJobs:3};
   const jobs = [
-    {root:'owner-case',title:'owner-case',calls:100,apiUsd:12,weekPercent:{plan:2},models:{opus:{calls:40,apiUsd:8},minimax:{calls:60,apiUsd:4}},branches:[],missing:[]},
+    {root:'owner-case',title:'owner-case',calls:100,apiUsd:12,weekPercent:{plan:2},models:{opus:{calls:40,apiUsd:8,medianOutputTokens:120},minimax:{calls:60,apiUsd:4}},branches:[],missing:[]},
     {root:'dear-normal',title:'dear-normal',calls:35,apiUsd:2,weekPercent:{plan:.2},models:{opus:{calls:35,apiUsd:2}},branches:[],missing:[]},
     ...Array.from({length:10},(_,i)=>({root:`small-${i}`,title:`small-${i}`,calls:2,apiUsd:.01,weekPercent:{plan:.01},models:{minimax:{calls:2,apiUsd:.01}},branches:[],missing:[]})),
   ];
   const lines = jobCostLines(jobs,settings);
   expect(lines).toHaveLength(1);
   expect(lines[0]).toContain('owner-case');
-  expect(lines[0]).toContain('usage not visible');
+  expect(lines[0]).toContain('120');
   expect(lines[0]).toContain('let the cheap model press the buttons itself');
   expect(jobCostLines([jobs[1]],settings)).toEqual([]);
 });
@@ -186,7 +186,7 @@ test('job cost pure choice uses the real report shape and leaves ordinary and ti
 test('daily letter includes the standout job-cost line and omits ordinary jobs', async () => {
   const settings = {manyCalls:30,smallOutputMedian:300,dearShare:.5,outlierMultiplier:5,planWeekShare:1,maxJobs:3};
   const jobs = [
-    {title:'owner case',apiUsd:12,models:{opus:{calls:40,apiUsd:8},minimax:{calls:60,apiUsd:4}},weekPercent:{plan:2}},
+    {title:'owner case',apiUsd:12,models:{opus:{calls:40,apiUsd:8,medianOutputTokens:120},minimax:{calls:60,apiUsd:4}},weekPercent:{plan:.2}},
     {title:'dear normal',apiUsd:2,models:{opus:{calls:35,apiUsd:2}},weekPercent:{plan:.2}},
     ...Array.from({length:10},(_,i)=>({title:`small ${i}`,apiUsd:.01,models:{minimax:{calls:2,apiUsd:.01}},weekPercent:{plan:.01}})),
   ];
@@ -195,6 +195,20 @@ test('daily letter includes the standout job-cost line and omits ordinary jobs',
   expect(letters[0]).toContain('let the cheap model press the buttons itself');
   expect(letters[0]).not.toContain('small 0');
   expect(letters[0]).not.toContain('dear normal');
+  const ordinary = await regressionMorning({costJobs:jobs.slice(1)});
+  expect(ordinary.letters[0]).not.toMatch(/likely remedy|usage not visible/);
+});
+
+test.each([[30,299,8,true],[29,299,8,false],[30,300,8,false],[30,100,5,false]])('short calls: %i, median %i, cost %i', (calls,medianOutputTokens,apiUsd,expected)=>{
+  const job = {title:'buttons',apiUsd:10,models:{opus:{calls,medianOutputTokens,apiUsd},minimax:{calls:60,apiUsd:10-apiUsd}}};
+  expect(jobCostLines([job]).length).toBe(expected?1:0);
+});
+
+test.each([[5,2,false],[6,1,false],[6,1.1,true]])('weekly comparison: $%i, plan %f', (apiUsd,share,expected)=>{
+  const job = {title:'large',apiUsd,models:{cheap:{calls:40,apiUsd:1,medianOutputTokens:20},opus:{calls:1,apiUsd:apiUsd-1}},weekPercent:{first:share,second:.8}};
+  const lines = jobCostLines([job],undefined,[1,1,10]);
+  expect(lines.length).toBe(expected?1:0);
+  expect(lines.join()).not.toContain('press the buttons');
 });
 
 // Calls the real workflow entry point; all I/O, sleeps and writes are synthetic.
@@ -213,7 +227,7 @@ async function regressionMorning({at=1800000000000,items=[],failed=[],recovery=[
     return {exitCode:0,stdout:execFileSync('python3',['-c',script,argv[6]],{input:lines.join('\n'),encoding:'utf8'})};
   });
   vi.stubGlobal('herder',async (name:string,args:any)=>{
-    if (name==='session_list') return {jobCosts:{jobs:costJobs??[]}};
+    if (name==='session_list') return {jobCosts:{jobs:[],yesterday:costJobs??[],weekCosts:(costJobs??[]).map(j=>j.apiUsd)}};
     if (name==='goal_list') return {tasks:items};
     if (name==='workflow_list') return {workflows:[{name:'daily-check'}]};
     if (name==='workflow_runs') {
