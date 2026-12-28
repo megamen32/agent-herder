@@ -2,7 +2,7 @@
 <html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Прогресс пастуха</title>
 <style>
-:root{color-scheme:light dark;--panel:light-dark(#fff,#24211e);--ink:light-dark(#171513,#f1ede7);--dim:light-dark(#625c54,#aca49a);--line:light-dark(#d3cec6,#3d3833);--hot:light-dark(#c8371e,#ff7358)}
+:root{color-scheme:light dark;--panel:light-dark(#fff,#24211e);--ink:light-dark(#171513,#f1ede7);--dim:light-dark(#625c54,#aca49a);--line:light-dark(#d3cec6,#3d3833);--hot:light-dark(#c8371e,#ff7358);--bad:var(--hot)}
 :root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
 *{box-sizing:border-box;min-width:0}
 body{margin:0;background:transparent;color:var(--ink);font:16px/1.45 var(--font-sans,system-ui),sans-serif;overflow-x:clip}
@@ -25,7 +25,7 @@ ol li::after{content:"";position:absolute;top:0;left:0;width:10px;height:10px;bo
 ol .past::before,ol .past::after{background:var(--ink)}
 ol .now{color:var(--ink);font-weight:600}ol .now::after{background:var(--hot);box-shadow:0 0 0 4px color-mix(in srgb,var(--hot) 25%,transparent)}
 ol li:last-child::before{display:none}
-.warn{color:var(--hot);font-weight:600}a{color:inherit}
+.warn{color:var(--bad);font-weight:600}a{color:inherit}
 .ask{font-weight:600;font-size:17px;overflow-wrap:anywhere}.answers,form{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}form input{flex:1 1 180px;font:inherit;min-height:44px;padding:0 12px;border:1px solid var(--line);border-radius:6px;background:transparent;color:var(--ink)}
 #done{margin-top:26px}details{margin-top:18px}summary{font-size:18px;font-weight:700;min-height:44px;padding:9px 0;cursor:pointer}
 </style></head><body><main>
@@ -78,14 +78,16 @@ function view(tasks, waiting, running, failed, now, project) {
   if (arr(running).some(r => workflowOf(r) === "hand-out")) following++;
   const all = arr(tasks), open = new Set(all.map(t => t.topic + "/" + t.id));
   const row = t => ({ id: t.id, topic: t.topic, what: firstLine(t.text), note: firstLine(t.note), age: ago(now - Date.parse(t.at)) });
-  const out = { asks: [], work: [], queue: [], stuck: [], others: [...others.values()], failed: [], topics: [] };
+  const out = { asks: [], work: [], queue: [], stuck: [], others: [...others.values()], rest: [], failed: [], topics: [] };
   for (const t of all) {
     const held = t.state === "active" && String(t.assignee || "").startsWith(HANDS);
     const dealt = held || t.size || arr(t.models).length || arr(t.after).length || t.needsOwner;
-    if (!dealt) continue;
     if (!out.topics.includes(t.topic)) out.topics.push(t.topic);
     if (project && t.topic !== project) continue;
-    if (held && !t.needsOwner) {
+    if (!dealt && t.state !== "blocked") {
+      const who = t.assignee, why = !who ? "исполнителя нет" : t.standing === "later" ? "отложил " + who : t.state === "active" ? "делает " + who : "предложено " + who;
+      if (t.state === "active" || t.state === "open") out.rest.push({ ...row(t), why });
+    } else if (held && !t.needsOwner) {
       const ask = asks.get(t.topic + "/" + t.id);
       const fresh = now - Date.parse(t.at) < 5 * 60000;
       const [step, said, warn] = ask ? [1, ask.repair ? "чинит замечания к PR" : ask.again ? "вторая попытка" : "", false]
@@ -150,8 +152,11 @@ const ask = (method, params) => new Promise((resolve, reject) => {
 });
 const paint = context => {
   if (context?.theme) document.documentElement.dataset.theme = context.theme;
-  const font = context?.styles?.variables?.["--font-sans"];
-  if (font) document.documentElement.style.setProperty("--font-sans", font);
+  /* Шрифт даёт любой чат, цвета доски только веб-форма пастуха. */
+  for (const name of ["--font-sans", "--panel", "--ink", "--dim", "--line", "--hot", "--bad"]) {
+    const value = context?.styles?.variables?.[name];
+    if (value) document.documentElement.style.setProperty(name, value);
+  }
 };
 const HEARD = {
   "ui/notifications/tool-input": p => { project = String(p.arguments?.topic || ""); draw(); },
@@ -225,11 +230,11 @@ const decide = r => {
   forms.set(key, li);
   return li;
 };
-let queueOpen = false;
+const opened = new Set();
 const folded = (box, title, rows, draw) => {
   if (!rows.length) return;
-  const d = el("details"), ul = el("ul"); d.open = queueOpen; d.id = "queue";
-  d.addEventListener("toggle", () => { queueOpen = d.open; });
+  const d = el("details"), ul = el("ul"); d.open = opened.has(title);
+  d.addEventListener("toggle", () => { if (d.open) opened.add(title); else opened.delete(title); });
   rows.forEach(r => ul.append(draw(r)));
   d.append(el("summary", "", title + ": " + rows.length), ul); box.append(d);
 };
@@ -257,7 +262,9 @@ function draw() {
     return li;
   });
   section(box, "Застряло", v.stuck, r => { const li = line(r, r.topic + " · " + r.age); li.append(el("p", "warn", r.why)); if (r.note) li.append(el("p", "what", r.note)); return li; });
-  folded(box, "В очереди", v.queue, r => { const li = line(r, r.topic); li.append(el("p", "dim", r.why)); return li; });
+  const waiting = r => { const li = line(r, r.topic); li.append(el("p", "dim", r.why)); return li; };
+  folded(box, "В очереди", v.queue, waiting);
+  folded(box, "Агенты ведут сами", v.rest, waiting);
   section(box, "Другие рабочие процессы", v.others, r => line(r, "идёт " + r.age));
   section(box, "Сбои за сутки", v.failed, r => { const li = line(r, r.age + " назад"); if (r.error) li.append(el("p", "what", r.error)); return li; });
   $("board").replaceChildren(box);

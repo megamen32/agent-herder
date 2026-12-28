@@ -1,0 +1,2 @@
+.progress-page { min-height: 0; flex: 1; overflow: auto; background: var(--bg); color: var(--text); }
+.progress-page > iframe { display: block; width: 100%; border: 0; background: transparent; }
