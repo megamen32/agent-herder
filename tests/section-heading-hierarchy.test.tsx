@@ -3,7 +3,7 @@ import * as React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { ScheduledTasksPanel, JobsView } from "../src/web-ui/scheduled-tasks.js";
-import { PageFrame } from "../src/web-ui/page-head.js";
+import { PageFrame } from "../src/web-ui/codex-navigation.js";
 import { SettingsScreen } from "../src/web-ui/settings/settings-screen.js";
 
 const noOp = () => {};

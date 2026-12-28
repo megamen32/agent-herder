@@ -6,8 +6,7 @@ Every page of the web UI (`src/web-ui`) uses the same parts. Read this before yo
 
 - `tokens.css`: the only file with theme colours, text sizes, corners and widths, for both themes. Never write a colour of your own.
 - `design.css`: the shared parts listed below. If a page needs something new, first look whether a shared part does it.
-- `sections.ts`: the names, menu order and one-line leads of all pages.
-- `page-head.tsx`: `PageHead` is the only page title. `PageFrame` in `main.tsx` already puts it on every section page, so a page component must not draw a second title.
+- `codex-navigation.tsx`: the menu, and in `SECTIONS` the names, order and one-line leads of all pages. `PageHead` is the only page title. `PageFrame` already puts it on every section page, so a page component must not draw a second title.
 
 ## Shared parts
 
