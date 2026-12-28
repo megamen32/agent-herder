@@ -104,11 +104,12 @@ const WEIGHTS = { 3: "мешает", 2: "раздражает", 1: "мелочь
 
 export function report(args: Args, results: Result[], problems: Problem[], said: Said[], dir: string): string {
   const of = (id: number) => said.find(c => c.id === id)!;
-  const list = problems.map((p, i) => `${i + 1}. **${p.title}** (${WEIGHTS[p.weight]}; ${[...new Set(p.from.map(id => of(id).by))].join(", ")})\n   ${[p.why, p.fix && `Как надо: ${p.fix}`, `Снимки: ${[...new Set(p.from.map(id => of(id).shot.split("/").pop()))].join(", ")}`].filter(Boolean).join("\n   ")}`);
-  const who = results.map(r => `- **${r.by}**: ${r.task || "задачу не придумал"}. ${r.failed ? `Прервано: ${r.failed}` : STATE[r.state]}. ${r.opinion}`);
+  const list = problems.map((p, i) => `${i + 1}. **${p.title}** (${WEIGHTS[p.weight]}; ${[...new Set(p.from.map(id => of(id).by))].join(", ")})\n   ${[p.why, p.fix && `Как надо: ${p.fix}`, `Снимки: ${[...new Set(p.from.map(id => of(id).shot))].join(", ")}`].filter(Boolean).join("\n   ")}`);
+  const who = results.map(r => `- **${r.by}**: ${(r.task || "задачу не придумал").replace(/\.$/, "")}. ${r.failed ? `Прервано: ${r.failed}` : STATE[r.state]}. ${r.opinion}`);
   return `# Фокус-группа: ${args.url}\n\nСнимки: \`${dir}\`\n\n## Кто что пробовал\n\n${who.join("\n")}\n\n## Что не понравилось\n\n${list.join("\n") || "Жалоб нет."}\n`;
 }
 
+const named = (path: string) => path.split("/").pop()!;
 const reason = (error: unknown) => String((error as Error)?.message ?? error).slice(0, 300);
 
 async function shell(run: typeof exec, script: string, args: string[], stdin?: string) {
@@ -116,6 +117,12 @@ async function shell(run: typeof exec, script: string, args: string[], stdin?: s
   if (r.exitCode !== 0 || r.timedOut) throw Error(`exit ${r.exitCode}: ${(r.stderr.trim() || r.stdout.trim()).split("\n").pop()}`);
   return r.stdout;
 }
+
+// A busy ChatGPT account ends an ask at once instead of passing it down the route, so Luna is asked again here.
+const answer = <T>(run: typeof ask, person: Person, prompt: string, schema: object): Promise<T> => {
+  const options = { schema, maxMs: 6 * minute, questions: false };
+  return run<T>(prompt, { ...options, route: person.route }).catch(() => run<T>(prompt, { ...options, route: [luna] }));
+};
 
 const start = `cd "$1" || exit 1
 git -C ../agent-herder fetch -q origin "$2" && git -C ../agent-herder show FETCH_HEAD:crates/herder/workflows/focus-group-browser.mjs >"$3/browser.mjs" || exit 1
@@ -153,11 +160,11 @@ export default async function main(args: Args) {
       shots.push(view.shot);
       const past: { turn: Turn; did: string[] }[] = [];
       for (let left = turns; left > 0; left--) {
-        const turn = await s.ask<Turn>(turnPrompt(person, args, view, past, left), { route: person.route, schema: TURN, maxMs: 6 * minute, questions: false });
+        const turn = await answer<Turn>(s.ask, person, turnPrompt(person, args, view, past, left), TURN);
         result.task ||= turn.task;
         result.opinion = turn.opinion;
         result.state = turn.state;
-        result.complaints.push(...turn.complaints.map(c => ({ ...c, shot: view.shot })));
+        result.complaints.push(...turn.complaints.map(c => ({ ...c, shot: named(view.shot) })));
         if (turn.state !== "going" || left === 1) break;
         view = await use<View>(s.exec, "act", { id: person.name, actions: turn.actions });
         shots.push(view.shot);
@@ -166,8 +173,8 @@ export default async function main(args: Args) {
     } catch (error) { result.failed = reason(error); }
     if (person.sees && shots.length) try {
       const some = [...new Set([shots[0], shots[Math.floor(shots.length / 2)], shots[shots.length - 1]])];
-      const look = await s.ask<{ complaints: Complaint[]; opinion: string }>(lookPrompt(person, some), { route: person.route, schema: LOOK, maxMs: 6 * minute, questions: false });
-      result.complaints.push(...look.complaints.map(c => ({ ...c, shot: some[0] })));
+      const look = await answer<{ complaints: Complaint[]; opinion: string }>(s.ask, person, lookPrompt(person, some), LOOK);
+      result.complaints.push(...look.complaints.map(c => ({ ...c, shot: some.map(named).join(", ") })));
       result.opinion += ` Вид: ${look.opinion}`;
     } catch (error) { result.opinion += ` Вид не оценён: ${reason(error)}`; }
     return result;
