@@ -17,7 +17,7 @@ type Models = {
   accountPlans?: Record<string, string>; planSizes?: Record<string, Record<string, number>>;
   projects: Record<string, Project>; places: Record<string, Place>;
 };
-type Limit = { remainingPercent: number; window: string; resetAt?: number; itemPercent?: number; itemCostUsd?: number; estimated?: boolean; weekEstimated?: boolean; accounts?: Record<string, { name?: string; reported: boolean; options: string[] }> };
+type Limit = { remainingPercent: number; window: string; resetAt?: number; itemPercent?: number; estimated?: boolean; weekEstimated?: boolean; accounts?: Record<string, { name?: string; reported: boolean; options: string[] }> };
 type KnownProjects = Record<string, { folder?: string | null; openSized: number }>;
 type Props = { knownProjects?: KnownProjects; models: Models; limits: Record<string, Limit>; change: (next: Models) => void };
 
@@ -45,7 +45,7 @@ export function limitText(limit?: Limit) {
   return `осталось ${limit.remainingPercent.toLocaleString("ru", { maximumFractionDigits: 2 })} %${period}` +
     (limit.weekEstimated ? " · недельный остаток примерный" : "") +
     (unknown ? " · тариф неизвестен" : "") +
-    (share ? ` · одно дело ≈ ${share} % недели${limit.estimated ? " (по цене)" : ""}` : limit.itemCostUsd !== undefined ? ` · дело ≈ ${limit.itemCostUsd.toLocaleString("ru", { maximumFractionDigits: 2 })} $ по ценам API` : "");
+    (share ? ` · одно дело ≈ ${share} % недели${limit.estimated ? " (по цене)" : ""}` : "");
 }
 
 export function Cards({ models, limits, change, project }: Props & { project?: string }) {

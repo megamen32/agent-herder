@@ -66,30 +66,8 @@ fn plan(line: &str) -> Option<Value> {
 fn publish(line: &str) -> io::Result<()> {
     if let (Some(path), Some(value)) = (cache(), plan(line)) {
         let mut value = value;
-        if let Ok(file) = File::open(&path) {
-            if let Ok(previous) = serde_json::from_reader::<_, Value>(file) {
-                for key in ["item_cost_model", "item_cost_usd"] {
-                    if !previous[key].is_null() { value[key] = previous[key].clone(); }
-                }
-            }
-        }
         fs::create_dir_all(path.parent().unwrap())?;
         atomic(&path, &value)?;
-    }
-    Ok(())
-}
-
-fn publish_cost(model: &str, cost: f64) -> io::Result<()> {
-    if let Some(path) = cache() {
-        let mut plan = File::open(&path)
-            .ok()
-            .and_then(|file| serde_json::from_reader(file).ok())
-            .unwrap_or_else(|| json!({"provider":"claude","windows":[]}));
-        plan["item_cost_model"] = json!(model);
-        plan["item_cost_usd"] = json!(cost);
-        plan["observed_ms"] = json!(chrono::Utc::now().timestamp_millis());
-        fs::create_dir_all(path.parent().unwrap())?;
-        atomic(&path, &plan)?;
     }
     Ok(())
 }
@@ -118,16 +96,6 @@ fn event(previous: Outcome, v: &Value, id: &str) -> Outcome {
         Some("result") => Outcome::Unknown,
         _ => previous,
     }
-}
-
-#[test]
-fn finished_turn_cost_is_taken_from_model_usage() {
-    let result = json!({"type":"result","subtype":"success","result":"ok","modelUsage":{"claude-opus":{"costUSD":0.42}}});
-    assert_eq!(turn_cost(&result, "claude-opus"), Some(0.42));
-}
-
-fn turn_cost(result: &Value, model: &str) -> Option<f64> {
-    result["modelUsage"][model]["costUSD"].as_f64().filter(|cost| cost.is_finite() && *cost >= 0.0)
 }
 
 // Keep the leader's PID reserved until its shell tools have been signalled.
@@ -202,7 +170,6 @@ fn execute(dir: &Path, row: &Value, mode: &str) -> io::Result<Outcome> {
         .spawn()?;
     let stdout = child.stdout.take().unwrap();
     let session = id.to_owned();
-    let model = info["model"].as_str().unwrap().to_owned();
     let reader = thread::spawn(move || {
         let mut outcome = Outcome::Unknown;
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
@@ -211,11 +178,6 @@ fn execute(dir: &Path, row: &Value, mode: &str) -> io::Result<Outcome> {
             };
             if v["type"] == "rate_limit_event" {
                 let _ = publish(&line);
-            }
-            if v["type"] == "result" && v["subtype"] == "success" {
-                if let Some(cost) = turn_cost(&v, &model) {
-                    let _ = publish_cost(&model, cost);
-                }
             }
             outcome = event(outcome, &v, &session);
             if v["type"] == "result" && v["session_id"].as_str().is_none_or(|s| s == session) {
