@@ -47,7 +47,7 @@ regex = "1"
 rusqlite = { version = "0.39", features = ["cache", "fallible_uint", "bundled", "functions", "hooks"] }
 rmcp = { version = "=3.9.0", default-features = false, features = ["server", "transport-io"] }
 schemars = "1.2.3"
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 jsonschema = { version = "0.60.2", default-features = false }
 jsonc-parser = { version = "0.34.2", features = ["cst", "serde_json"] }

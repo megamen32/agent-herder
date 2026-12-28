@@ -11,6 +11,7 @@ use std::{
     fs::{File, OpenOptions},
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 /// A finished job stays in the live store this long. Whoever asks for it later
@@ -34,7 +35,7 @@ fn cold(job: &JobRecord, now: u64, archivable: Archivable) -> bool {
 }
 
 /// `(live, finished)` when enough jobs are finished to move them.
-pub(super) fn split(jobs: &[JobRecord], now: u64, archivable: Archivable) -> Option<(Vec<JobRecord>, Vec<JobRecord>)> {
+pub(super) fn split(jobs: &[Arc<JobRecord>], now: u64, archivable: Archivable) -> Option<(Vec<Arc<JobRecord>>, Vec<Arc<JobRecord>>)> {
     if jobs.iter().filter(|job| cold(job, now, archivable)).count() < BATCH {
         return None;
     }
@@ -53,7 +54,7 @@ pub(super) fn merge(archived: Vec<JobRecord>, live: Vec<JobRecord>) -> Vec<JobRe
 
 /// The caller holds the store lock, drops the jobs from the live store only
 /// after this returned, and syncs this file once the lock is free.
-pub(super) fn append(store: &Path, jobs: &[JobRecord]) -> io::Result<()> {
+pub(super) fn append(store: &Path, jobs: &[Arc<JobRecord>]) -> io::Result<()> {
     let mut options = OpenOptions::new();
     options.read(true).append(true).create(true);
     #[cfg(unix)]
@@ -306,10 +307,10 @@ mod tests {
 
     #[test]
     fn jobs_move_in_batches() {
-        let mut jobs: Vec<_> = (1..BATCH).map(|n| job(&n.to_string(), JobState::Completed, 0)).collect();
-        jobs.push(job("live", JobState::Waiting, 0));
+        let mut jobs: Vec<_> = (1..BATCH).map(|n| Arc::new(job(&n.to_string(), JobState::Completed, 0))).collect();
+        jobs.push(Arc::new(job("live", JobState::Waiting, 0)));
         assert!(split(&jobs, 2 * KEEP_MS, |_| true).is_none());
-        jobs.push(job("last", JobState::Completed, 0));
+        jobs.push(Arc::new(job("last", JobState::Completed, 0)));
         let (live, finished) = split(&jobs, 2 * KEEP_MS, |_| true).unwrap();
         assert_eq!(live.len(), 1);
         assert_eq!(finished.len(), BATCH);
