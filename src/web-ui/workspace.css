@@ -149,6 +149,7 @@ body {
 
 .sessions-pane .chat-filter-summary { display:flex; align-items:center; justify-content:space-between; gap:8px; overflow-wrap:anywhere; }
 .sessions-pane .chat-filter-summary span { min-width:0; font-size:.85rem; }
+.sessions-pane .chat-filter-summary button { flex:none; white-space:nowrap; }
 @media (max-width: 900px) {
   .sessions-pane :is(button,select,input:not([type="checkbox"])), .sessions-pane .session-toggle { min-height:44px; }
   .sessions-pane button {min-width:44px;}

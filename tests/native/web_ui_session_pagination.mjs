@@ -88,6 +88,12 @@ const origin = 'http://bezharness-fixture.test';
     await pagination.getByRole('button',{name:/Фильтры/}).click();
     await pagination.locator('.session-settings').getByRole('textbox',{name:'Поиск'}).fill('Filtered');
     await pagination.locator('.session-row').filter({hasText:'Filtered new query'}).waitFor();
+    const summaryButtons=await pagination.locator('.chat-filter-summary button').evaluateAll(buttons=>buttons.map(button=>{
+      const style=getComputedStyle(button), rect=button.getBoundingClientRect();
+      const lineHeight=style.lineHeight==='normal'?parseFloat(style.fontSize)*1.2:parseFloat(style.lineHeight);
+      return {height:rect.height,lineHeight};
+    }));
+    assert.ok(summaryButtons.every(({height})=>height<=32),`filter summary buttons wrapped: ${JSON.stringify(summaryButtons)}`);
     releasePage();await pagination.waitForTimeout(100);
     assert.equal(await pagination.locator('.session-row').count(),1,'late old-query page never publishes');
     assert.equal(await pagination.locator('.session-row').filter({hasText:'Filtered new query'}).count(),1);
