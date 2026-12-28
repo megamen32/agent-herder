@@ -49,6 +49,14 @@ fn only_the_two_known_refusals_are_read_from_the_cli_text() {
             said("cloud session session_1 is archived and cannot accept new messages"),
             Some(CLOUD_SESSION_ARCHIVED),
         ),
+        (
+            said("Claude can't run in this project on the current plan. (HTTP 400)"),
+            Some(CLOUD_MESSAGE_NOT_ACCEPTED),
+        ),
+        (
+            said("OAuth access token has been revoked. (HTTP 401)"),
+            Some(CLOUD_PROFILE_UNAUTHENTICATED),
+        ),
         (said("forbidden (HTTP 403)"), None),
         (said("socket hang up"), None),
         (String::new(), None),
