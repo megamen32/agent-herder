@@ -53,6 +53,8 @@ def meta_of(row: dict) -> dict:
 
 def month_of(meta: dict, mtime: float) -> str:
     ms = meta.get("time_created") or meta.get("created_at_ms") or mtime * 1000
+    if ms > 1e14:  # Codex wrote microseconds for some threads
+        ms /= 1000
     return dt.datetime.fromtimestamp(ms / 1000, dt.timezone.utc).strftime("%Y-%m")
 
 
