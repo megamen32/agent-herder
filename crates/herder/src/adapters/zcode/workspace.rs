@@ -169,7 +169,7 @@ mod tests {
         snapshot["runtime"]["pendingRequestIds"] = json!([]);
         snapshot["runtime"]["activeTurnId"] = Value::Null;
         snapshot["session"]["status"] = json!("completed");
-        assert_eq!(observe(&snapshot)["liveStatus"], "idle");
+        assert_eq!(observe(&snapshot)["liveStatus"], "completed");
         snapshot["runtime"]["activeTurnId"] = json!("turn");
         assert_eq!(observe(&snapshot)["liveStatus"], "running");
         // ZCode repeats the registered root, which may end with a slash.
