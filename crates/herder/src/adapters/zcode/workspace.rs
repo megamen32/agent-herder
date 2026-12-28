@@ -55,13 +55,15 @@ fn project_runtime(id: &str, cwd: &str, snapshot: Option<&Value>) -> Value {
                     .get("activeTurnId")
                     .is_none_or(|v| v.is_null() || v.as_str().is_some_and(valid_id))
             {
-                observation["liveStatus"] = json!(crate::adapters::zcode::cold_continuation::live_status(value));
+                let live = crate::adapters::zcode::cold_continuation::live_status(value);
+                observation["liveStatus"] = json!(live);
                 observation["available"] = true.into();
                 observation["eventSeq"] = seq.into();
                 observation["stateRevision"] = revision.into();
                 observation["pendingRequestCount"] = pending.len().into();
                 if let Some(status) = value.pointer("/session/status").and_then(Value::as_str)
                     && !status.is_empty()
+                    && !matches!(live, Some("running" | "needs_input"))
                 {
                     observation["liveStatus"] = status.into();
                 }
