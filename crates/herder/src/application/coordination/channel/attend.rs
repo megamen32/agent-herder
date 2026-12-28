@@ -24,7 +24,7 @@ const CHECKS_MS: i64 = 6 * 60 * 60 * 1000;
 struct Signs {
     /// The last move of an open item in its hands, or filed by it.
     holds: Option<i64>,
-    /// Its last letter; one that is no question counts an hour earlier.
+    /// Its last letter; one that needs no answer counts an hour earlier.
     said: Option<i64>,
     /// The last item it closed, and the topic of that item.
     closed: Option<(i64, String)>,
@@ -69,9 +69,12 @@ pub struct Work {
 pub struct Finished {
     /// The coordinator of the project it worked for last, as a mail address.
     pub lead: Option<String>,
+    /// The session of that coordinator, or its member id where none is known.
+    pub lead_is: Option<String>,
 }
 
-fn key(channel: &Channel, id: &str) -> String {
+/// The session of a member, or its id where the topic knows no session.
+pub fn key(channel: &Channel, id: &str) -> String {
     let session = channel.members.get(id).and_then(|member| member.session.as_deref());
     session.filter(|session| !session.is_empty()).map_or_else(|| id.to_owned(), canonical)
 }
@@ -115,7 +118,8 @@ impl Work {
         }
         for post in &channel.posts {
             let at = post.at.as_deref().and_then(parse_due);
-            let early = if post.tag == Some(Tag::Question) { 0 } else { AFTERWORD_MS };
+            // The letter herder sends about a closed item has the time of the closing.
+            let early = if matches!(post.tag, Some(Tag::Question | Tag::Important)) { 0 } else { AFTERWORD_MS };
             sign(&post.from, Signs { said: at.map(|at| at - early), ..Signs::default() });
         }
         for member in channel.members.values() {
@@ -158,9 +162,10 @@ impl Work {
         }
         let lead = signs.closed.and_then(|(_, topic)| {
             let (holder, until) = self.leads.get(&topic)?;
-            (*holder != me && now_ms < *until).then(|| format!("{COORDINATOR}@{topic}"))
+            (*holder != me && now_ms < *until).then(|| (format!("{COORDINATOR}@{topic}"), holder.clone()))
         });
-        Some(Finished { lead })
+        let (lead, lead_is) = lead.unzip();
+        Some(Finished { lead, lead_is })
     }
 }
 

@@ -41,6 +41,7 @@ fn work_in_hand_or_a_letter_of_the_last_day_keeps_a_session_at_work() {
         (vec![item("i", "done", 95), item("k", "active", 90)], false),
         (vec![item("i", "done", 95), says("report", 95)], true),
         (vec![item("i", "done", 95), says("question", 96)], false),
+        (vec![item("i", "done", 95), says("important", 96)], false),
         (vec![item("i", "done", 95), says("report", 97)], false),
         (vec![says("report", 90)], false),
         (vec![says("report", 70)], true),
@@ -116,4 +117,7 @@ fn the_lead_is_the_coordinator_of_the_project_of_the_last_item() {
     let of = |line: String| finished(&[joined(10)], &[joined(10), item("i", "done", 95), line]).unwrap().lead;
     assert_eq!(of(lead("boss", NOW + 1)).as_deref(), Some("coordinator@other"));
     assert_eq!(of(lead("boss", NOW)), None);
+    let boss = r#"{"type":"join","from":"boss","session":"session:boss"}"#;
+    let known = finished(&[joined(10)], &[joined(10), boss.into(), item("i", "done", 95), lead("boss", NOW + 1)]).unwrap();
+    assert_eq!(known.lead_is.as_deref(), Some("session:boss"));
 }

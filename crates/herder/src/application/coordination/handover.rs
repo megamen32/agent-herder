@@ -6,7 +6,7 @@
 
 use super::{
     channel::{
-        Channel, GoalState, Kind, Outcome, Post, PostDecision, PostInput, Wake, can_wait, coordinator, decide_post,
+        Channel, GoalState, Kind, Outcome, Post, PostDecision, PostInput, Wake, can_wait, coordinator, decide_post, session_key,
         session::canonical,
     },
     channel_store::ChannelStore,
@@ -51,7 +51,11 @@ fn lead(channel: &Channel, wake: &Wake, post: &Post, now_ms: i64) -> Option<Stri
     let mut items = channel.tasks.values().filter(|task| task.goal.state == GoalState::Active && names(&post.text, &task.id));
     let worker = items.find_map(|task| task.assignee.clone().filter(|id| other(id)));
     let here = || coordinator(channel, now_ms).filter(|id| other(id));
-    let there = || wake.finished.as_ref().and_then(|finished| finished.lead.clone());
+    let there = || {
+        let finished = wake.finished.as_ref()?;
+        let writer = |lead: &String| *lead == post.from || *lead == session_key(channel, &post.from);
+        finished.lead.clone().filter(|_| !finished.lead_is.as_ref().is_some_and(writer))
+    };
     worker.or_else(here).or_else(there)
 }
 
@@ -128,7 +132,7 @@ mod tests {
     /// Who gets the letters to `old`, and whether that is all of them.
     fn handed_over(channel: &Channel, lead: Option<&str>) -> (Vec<Post>, bool) {
         let letters = channel.posts.iter().filter(|post| post.to == ["old"]).cloned().collect();
-        let finished = Some(Finished { lead: lead.map(Into::into) });
+        let finished = Some(Finished { lead: lead.map(Into::into), lead_is: lead.map(|_| "session:far".into()) });
         let wake = Wake { member: "old".into(), session: "session:old".into(), up_to: 9, letters, lapsed: vec![], roles: vec![], waits: None, asks: vec![], finished };
         let ctx = Context {
             now_ms: NOW, at: "T".into(), new_id: "id".into(), new_key: String::new(), via: "t".into(),
@@ -152,6 +156,19 @@ mod tests {
             assert_eq!(posts.first().map(|post| post.to[0].as_str()), to, "{lines:?}");
             assert_eq!(all, to.is_some(), "{lines:?}");
         }
+    }
+
+    /// Live 28.12, bezhands letter 615: the coordinator answered a session that
+    /// had closed its item, and the copy went to the coordinator itself.
+    #[test]
+    fn a_lead_does_not_get_its_own_letter() {
+        let far = json!({"type":"join","from":"far","session":"session:far"});
+        let letters = [far, letter("far", "important", "x")];
+        assert_eq!(handed_over(&topic(&letters), Some("coordinator@p")), (vec![], false));
+        // The other project knows no session of its coordinator, only the id.
+        let far = json!({"type":"join","from":"session:far","session":"s:1"});
+        let letters = [far, letter("session:far", "important", "x")];
+        assert_eq!(handed_over(&topic(&letters), Some("coordinator@p")), (vec![], false));
     }
 
     #[test]
