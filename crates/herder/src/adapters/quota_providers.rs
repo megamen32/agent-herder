@@ -30,7 +30,8 @@ pub fn adapter(provider: &str, base_url: Option<&str>) -> &'static str {
         {
             "codex"
         }
-        "zai" | "glm" | "z-ai" => "glm",
+        "glm" | "z-ai" => "glm",
+        alias if super::opencode_auth::aliases("glm").contains(&alias) => "glm",
         "minimax" | "minimax-coding-plan" => "minimax",
         _ => "unknown",
     }
@@ -366,30 +367,65 @@ pub async fn read() -> Value {
     };
     slot.get_or_init(read_uncached).await.clone()
 }
-async fn read_uncached() -> Value {
+/// The Codex plan pool includes OpenCodex's ChatGPT accounts (plan_pool::read).
+pub fn model_plan(model: &str) -> &'static str {
+    match adapter(model.split('/').next().unwrap_or_default(), None) {
+        "ocx" => "codex",
+        plan => plan,
+    }
+}
+
+pub async fn read_plans(budget: Duration) -> Value {
     use crate::application::interface_quota::bounded_with;
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as i64;
     // Every reader runs in parallel under its own bounded budget, so a slow or
     // unreachable provider answers with a named reason instead of stalling.
     // GLM and Codex read every account the local stores hold; MiniMax stays a
     // single-key reading.
     let one = |provider: &'static str| async move {
-        bounded_with(READ_BUDGET, move || async move {
+        bounded_with(budget, move || async move {
             Ok(super::plan_pool::read(provider, None).await)
         })
         .await
         .unwrap_or_else(|reason| unavailable(provider, reason))
     };
     let minimax_one = |provider: &'static str| async move {
-        bounded_with(READ_BUDGET, move || async move {
+        bounded_with(budget, move || async move {
             Ok(read_provider(provider, None).await)
         })
         .await
         .unwrap_or_else(|reason| unavailable(provider, reason))
     };
+    // The router's per-account windows join each plan reading; an absent
+    // router store adds nothing.
+    let pool = |provider: &'static str| async move {
+        bounded_with(budget, move || async move {
+            Ok(crate::application::plan_accounts::read(provider).await)
+        })
+        .await
+        .ok()
+        .flatten()
+    };
+    let ((glm, glm_pool), (minimax, minimax_pool), codex) = tokio::join!(
+        async { tokio::join!(one("glm"), pool("glm")) },
+        async { tokio::join!(minimax_one("minimax"), pool("minimax")) },
+        one("codex"),
+    );
+    let joined = |direct: Value, pool: Option<Value>, provider: &str| {
+        let mut row = crate::application::plan_accounts::merge(direct, pool);
+        row["call_count_exhausted"] = json!(exhausted(provider, &row));
+        row
+    };
+    let glm = joined(glm, glm_pool, "glm");
+    let minimax = joined(minimax, minimax_pool, "minimax");
+    json!([glm, minimax, codex])
+}
+
+async fn read_uncached() -> Value {
+    use crate::application::interface_quota::bounded_with;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64;
     let ocx = || async move {
         bounded_with(READ_BUDGET, move || async move {
             Ok(crate::application::router_quota::ocx_capacity().await)
@@ -398,16 +434,6 @@ async fn read_uncached() -> Value {
         .unwrap_or_else(|reason| {
             json!({"provider":"opencodex","state":"unknown","error_class":reason,"model_windows":"unavailable","windows":[]})
         })
-    };
-    // The router's per-account windows join each plan reading; an absent
-    // router store adds nothing.
-    let pool = |provider: &'static str| async move {
-        bounded_with(READ_BUDGET, move || async move {
-            Ok(crate::application::plan_accounts::read(provider).await)
-        })
-        .await
-        .ok()
-        .flatten()
     };
     let openrouter = || async move {
         bounded_with(READ_BUDGET, move || async move {
@@ -418,10 +444,8 @@ async fn read_uncached() -> Value {
             |reason| json!({"provider":"openrouter","state":"unknown","error_class":reason}),
         )
     };
-    let ((glm, glm_pool), (minimax, minimax_pool), codex, opencodex, (or_direct, or_pool, or_live)) = tokio::join!(
-        async { tokio::join!(one("glm"), pool("glm")) },
-        async { tokio::join!(minimax_one("minimax"), pool("minimax")) },
-        one("codex"),
+    let (providers, opencodex, (or_direct, or_pool, or_live)) = tokio::join!(
+        read_plans(READ_BUDGET),
         ocx(),
         async {
             tokio::join!(openrouter(), pool("openrouter"), async {
@@ -434,13 +458,6 @@ async fn read_uncached() -> Value {
             })
         },
     );
-    let joined = |direct: Value, pool: Option<Value>, provider: &str| {
-        let mut row = crate::application::plan_accounts::merge(direct, pool);
-        row["call_count_exhausted"] = json!(exhausted(provider, &row));
-        row
-    };
-    let glm = joined(glm, glm_pool, "glm");
-    let minimax = joined(minimax, minimax_pool, "minimax");
     let mut openrouter = or_direct;
     if let Some(mut pool) = or_pool {
         openrouter["accounts"] = pool["accounts"].take();
@@ -449,7 +466,7 @@ async fn read_uncached() -> Value {
     let openrouter = super::omniroute_credits::merge(openrouter, or_live);
     // `providers` keeps its published three-plan contract; the account-pool
     // facts and the dollar-balance provider are sibling fields.
-    json!({"checkedAt":chrono::DateTime::from_timestamp_millis(now).map(|t|t.to_rfc3339()),"providers":[glm,minimax,codex],"opencodex":opencodex,"openrouter":openrouter,
+    json!({"checkedAt":chrono::DateTime::from_timestamp_millis(now).map(|t|t.to_rfc3339()),"providers":providers,"opencodex":opencodex,"openrouter":openrouter,
         "limit_resets":crate::application::limit_resets::reading()})
 }
 #[cfg(test)]

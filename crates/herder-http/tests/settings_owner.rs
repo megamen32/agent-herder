@@ -113,7 +113,8 @@ async fn mounted_owner_settings() {
     }
 
     let endpoint = format!("{origin}/api/settings/worker-models");
-    let wanted = json!({"sizes":{"S":["Dot"]},"projects":{"x":{"without":["GPT"]}}});
+    let wanted = json!({"sizes":{"S":["Dot"]},"projects":{"x":{"without":["GPT"]}},
+        "places":{"Dot":{"instance":"oc","model":"unknown/dot"}}});
     let put = || client.put(&endpoint).json(&wanted);
     assert_eq!(put().send().await.unwrap().status(), 403);
     let response = put().header("Origin", &origin).send().await.unwrap();
@@ -122,6 +123,14 @@ async fn mounted_owner_settings() {
     assert_eq!(read["models"]["sizes"]["S"], json!(["Dot"]));
     assert_eq!(read["models"]["projects"]["x"]["without"], json!(["GPT"]));
     assert!(root.path().join(".local/state/agent-herder/channels/worker-models.json").is_file());
+
+    let limits = format!("{endpoint}/limits");
+    let response = client.get(&limits).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    let snapshot = response.json::<serde_json::Value>().await.unwrap();
+    assert_eq!(snapshot["limits"], json!({}));
+    assert!(snapshot["checkedAt"].is_string());
+    assert_eq!(client.get(&limits).send().await.unwrap().json::<serde_json::Value>().await.unwrap(), snapshot);
 
     let endpoint = format!("{origin}/api/settings");
     let view = client
