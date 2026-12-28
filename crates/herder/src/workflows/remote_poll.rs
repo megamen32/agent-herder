@@ -67,6 +67,14 @@ fn remote_answer_bound(
             .unwrap_or_else(|| failure.to_string()));
     }
     let state = status["status"].as_str().unwrap_or_default();
+    let marked_reply = messages["page"]["messages"]
+        .as_array()
+        .or_else(|| messages["messages"].as_array())
+        .is_some_and(|rows| rows.iter().any(|row| {
+            row["role"] == "assistant"
+                && row["endTurn"] == true
+                && row["completionStatus"].is_string()
+        }));
     if matches!(state, "failed" | "error" | "systemError") {
         if observed_prompt.is_some() { return Ok(None); }
         return Err(format!("child session reported {state}"));
@@ -80,6 +88,7 @@ fn remote_answer_bound(
     let unmounted = state == "unknown" && status["cacheMiss"] == "no_mounted_tab";
     if !(matches!(state, "completed" | "finished")
         || state == "idle" && (status["event"] == "completed" || chat_turn_ended)
+        || state == "running" && marked_reply
         || unmounted)
     {
         return Ok(None);
@@ -314,6 +323,22 @@ mod chatgpt_turn_tests {
 
     fn receipt(id: &str) -> String {
         format!("ahap-receipt:v1:{}", json!({"kind": "message", "native_id": id}))
+    }
+
+    #[test]
+    fn marked_claude_reply_answers_idle_or_running_but_unmarked_does_not() {
+        let messages = json!({"page":{"messages":[
+            {"role":"user","id":"prompt","text":"prompt"},
+            {"role":"assistant","id":"answer","text":"done","endTurn":true,"completionStatus":"finished_successfully"}
+        ]}});
+        for status in [json!({"status":"idle"}), json!({"status":"running"})] {
+            assert_eq!(remote_answer(&status, &messages, None, Some(&receipt("prompt"))).unwrap().unwrap().text, "done");
+        }
+        let unmarked = json!({"page":{"messages":[
+            {"role":"user","id":"prompt","text":"prompt"},
+            {"role":"assistant","id":"answer","text":"done"}
+        ]}});
+        assert_eq!(remote_answer(&json!({"status":"idle"}), &unmarked, None, Some(&receipt("prompt"))), Ok(None));
     }
 
     #[test]

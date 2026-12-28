@@ -81,6 +81,39 @@ fn speak(row: &mut Value) {
     }
 }
 
+fn payload_has_text(row: &Value) -> bool {
+    row["message"]["content"].as_str().is_some_and(|s| !s.trim().is_empty())
+        || row["message"]["content"].as_array().is_some_and(|parts| {
+            parts.iter().any(|part| part["type"] == "text" && part["text"].as_str().is_some_and(|s| !s.trim().is_empty()))
+        })
+}
+
+fn mark_result_events_in_place(events: &mut [Value], pending: &mut Option<bool>) {
+    for event in events {
+        let payload = &mut event["payload"];
+        if payload["type"] == "result" {
+            *pending = Some(payload["is_error"] == true);
+            continue;
+        }
+        if payload["type"] == "user" || payload["message"]["role"] == "user" {
+            *pending = None;
+            continue;
+        }
+        if payload["type"] == "assistant" && pending.is_some() && payload_has_text(payload) {
+            let failed = pending.take().unwrap_or(false);
+            payload["endTurn"] = json!(true);
+            payload["completionStatus"] = json!(if failed { "failed" } else { "finished_successfully" });
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) fn mark_result_events(mut events: Vec<Value>) -> Vec<Value> {
+    let mut pending = None;
+    mark_result_events_in_place(&mut events, &mut pending);
+    events
+}
+
 pub(super) fn message(mut row: Value, id: &str, index: usize) -> Option<Value> {
     if row["type"] == "human" {
         row["type"] = json!("user");
@@ -88,7 +121,13 @@ pub(super) fn message(mut row: Value, id: &str, index: usize) -> Option<Value> {
     if row["type"] == "assistant" {
         speak(&mut row);
     }
-    QoderReader::message(&row, id, index)
+    let mut output = QoderReader::message(&row, id, index)?;
+    for key in ["endTurn", "completionStatus"] {
+        if !row[key].is_null() {
+            output[key] = row[key].clone();
+        }
+    }
+    Some(output)
 }
 
 pub(in crate::adapters) fn project(

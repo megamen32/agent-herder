@@ -22,6 +22,7 @@ pub(super) fn session(row: &Value, now: &str) -> Option<Value> {
     // A session without a live container still accepts messages: nobody stopped it.
     let status = if row["connection_status"] == "connected" { "running" } else { "idle" };
     let mut value = json!({"id":id,"harness":"claude","hostId":"claude-web","status":status,
+        "turn": if status == "idle" { "ended" } else { "running" },
         "needsPermission":false,"cwd":row["session_context"]["cwd"].as_str().unwrap_or_default(),
         "title":row["title"].as_str().filter(|s| !s.is_empty()).unwrap_or("Untitled session"),
         "lastActivity":row["updated_at"].as_str().or(row["created_at"].as_str()).unwrap_or(now),
@@ -143,13 +144,16 @@ impl Web {
         let path = format!("../code/sessions/{}/events", id.replacen("session_", "cse_", 1));
         let started = tokio::time::Instant::now();
         let (mut found, mut cursor) = (vec![], None::<String>);
+        let mut result_pending = None;
         for _ in 0..pages {
             let mut query = vec![("limit", "100"), ("sort_order", "desc")];
             if let Some(cursor) = cursor.as_deref() {
                 query.push(("cursor", cursor));
             }
             let mut page = self.fetch(&path, &query, false).await?;
-            for mut event in page["data"].as_array_mut().ok_or(ERROR)?.drain(..) {
+            let events = page["data"].as_array_mut().ok_or(ERROR)?;
+            super::native::mark_result_events_in_place(events, &mut result_pending);
+            for mut event in events.drain(..) {
                 let at = event["sequence_num"].as_str().and_then(|n| n.parse().ok()).unwrap_or(0);
                 let time = said_at(&event);
                 found.extend(message(event["payload"].take(), id, at).map(|said| timed(said, time)));

@@ -39,6 +39,16 @@ fn native_history_preserves_identity_and_bytes() {
 }
 
 #[test]
+fn idle_web_session_is_an_ended_turn_but_connected_is_running() {
+    let idle = session(&json!({"id":"session_idle","connection_status":"disconnected"}), "now").unwrap();
+    assert_eq!(idle["status"], "idle");
+    assert_eq!(idle["turn"], "ended");
+    let running = session(&json!({"id":"session_running","connection_status":"connected"}), "now").unwrap();
+    assert_eq!(running["status"], "running");
+    assert_eq!(running["turn"], "running");
+}
+
+#[test]
 fn event_mentions_need_parent_confirmation() {
     assert!(!web_id("session_/interrupt"));
     let child = json!({"id":"session_B","parent_session_id":"session_A","connection_status":"connected"});
@@ -75,4 +85,29 @@ fn a_project_thread_answer_is_read_from_the_tool_it_speaks_through() {
         let read = message(row(content), "session_A", 0);
         assert_eq!(read.as_ref().and_then(|m| m["text"].as_str()), expected);
     }
+}
+
+#[test]
+fn result_events_mark_only_their_next_assistant_before_a_user() {
+    let marked = mark_result_events(vec![
+        json!({"payload":{"type":"result","is_error":false}}),
+        json!({"payload":{"type":"assistant","message":{"content":"A2"}}}),
+        json!({"payload":{"type":"tool_result"}}),
+        json!({"payload":{"type":"user","message":{"role":"user","content":"U2"}}}),
+        json!({"payload":{"type":"result","is_error":true}}),
+        json!({"payload":{"type":"assistant","message":{"content":"A1"}}}),
+        json!({"payload":{"type":"user","message":{"role":"user","content":"U1"}}}),
+    ]);
+    assert_eq!(marked[1]["payload"]["completionStatus"], "finished_successfully");
+    assert_eq!(marked[5]["payload"]["completionStatus"], "failed");
+}
+
+#[test]
+fn result_marker_does_not_cross_a_user_row() {
+    let marked = mark_result_events(vec![
+        json!({"payload":{"type":"result","is_error":false}}),
+        json!({"payload":{"type":"user","message":{"role":"user","content":"U"}}}),
+        json!({"payload":{"type":"assistant","message":{"content":"old"}}}),
+    ]);
+    assert!(marked[2]["payload"]["endTurn"].is_null());
 }
