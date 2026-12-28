@@ -28,10 +28,31 @@ export function atHome(url, home) {
   return hostname === base || hostname === own || hostname.endsWith(`.${own}`);
 }
 
-// Pure: the page as text, without marks a tester has no use for.
-export function readable(snapshot, longest = LONGEST) {
-  const text = snapshot.replace(/ \[(cursor=pointer|active)\]/g, "").split("\n")
-    .filter(line => !/^\s*- (generic|img)( \[ref=\w+\])?$/.test(line)).join("\n");
+// Pure: the page as text, short enough to read whole: a control is told once by its name, a long list by its
+// first rows, and marks a tester has no use for are gone.
+export function readable(snapshot, longest = LONGEST, rows = 12) {
+  const out = [], seen = new Map(); // rows seen so far, by the depth of the list
+  let named = Infinity, hidden = Infinity;
+  const more = depth => { if (seen.get(depth) > rows) out.push(`${" ".repeat(depth)}… ${seen.get(depth) - rows} more rows like these`); seen.delete(depth); };
+  for (const line of snapshot.replace(/ \[(cursor=pointer|active)\]/g, "").split("\n")) {
+    const depth = line.search(/\S/), own = line.trim().replace(/^- '?/, "");
+    if (depth < 0) continue;
+    const row = own.startsWith("listitem") || own.startsWith("row");
+    for (const list of [...seen.keys()].sort((a, b) => b - a)) if (depth < list || (depth === list && !row)) more(list);
+    if (depth <= hidden) hidden = Infinity;
+    if (depth <= named) named = Infinity;
+    if (hidden < Infinity) continue;
+    if (row) {
+      seen.set(depth, (seen.get(depth) ?? 0) + 1);
+      if (seen.get(depth) > rows) { hidden = depth; continue; }
+    }
+    const control = /^(button|link|menuitem|tab|option|checkbox|radio|switch|textbox|combobox|searchbox|slider)\b/.test(own);
+    if (named < Infinity && !control) continue;
+    if (control && /^\w+ "/.test(own)) named = depth;
+    if (!/^(generic|img|listitem)( \[ref=\w+\])?:?$/.test(own)) out.push(line.length > 400 ? `${line.slice(0, 400)}…` : line);
+  }
+  for (const list of [...seen.keys()].sort((a, b) => b - a)) more(list);
+  const text = out.join("\n");
   return text.length <= longest ? text : `${text.slice(0, longest)}\n… the page goes on, ${text.length - longest} more characters`;
 }
 
