@@ -85,6 +85,7 @@ impl<F: Fn() -> u64> CompletionCore<F> {
             item,
             created_at: Some((self.clock)()),
             attempts: 0,
+            resends: 0,
             ready_at: 0,
             finished: false,
             parent_busy: false,
