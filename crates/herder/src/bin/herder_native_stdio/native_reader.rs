@@ -388,7 +388,6 @@ for line in sys.stdin:
 
     #[tokio::test]
     async fn running_turn_with_user_item_confirms_without_waiting_for_completion() {
-        use std::os::unix::fs::PermissionsExt;
         for (status, with_user, expected) in [("inProgress", true, true), ("inProgress", false, false)] {
             let dir = std::env::temp_dir().join(format!(
                 "herder-running-reader-{}-{:?}-{}",
@@ -398,8 +397,7 @@ for line in sys.stdin:
             ));
             std::fs::create_dir(&dir).unwrap();
             let script = dir.join("codex");
-            std::fs::write(&script, receipt_server(status, with_user)).unwrap();
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+            super::test_support::write_executable(&script, &receipt_server(status, with_user));
             let r = receipt();
             let process = CodexInstance {
                 instance_id: "i".into(),
@@ -425,8 +423,7 @@ for line in sys.stdin:
         ));
         std::fs::create_dir(&dir).unwrap();
         let script = dir.join("codex");
-        std::fs::write(&script, receipt_server("completed", true)).unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        super::test_support::write_executable(&script, &receipt_server("completed", true));
         let r = receipt();
         let process = CodexInstance {
             instance_id: "i".into(),
