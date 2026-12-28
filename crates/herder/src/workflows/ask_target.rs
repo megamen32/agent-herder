@@ -67,9 +67,8 @@ pub fn created_child(continued: &Value, given: &Target) -> bool {
     }
 }
 
-/// Pure: how to put away the child of an answered ask. Only a session the ask created itself, and
-/// only where a finished session goes on spending. It can still be read, messaged and restored.
-pub fn archive_answered(dispatch: &Value, caps: &HarnessCaps, ask: &str) -> Option<catalog::Request> {
+/// Only the creating workflow can put away a child on an archive-capable route.
+pub fn archive_child(dispatch: &Value, caps: &HarnessCaps, ask: &str) -> Option<catalog::Request> {
     let session_ref = dispatch["session_ref"].as_str()?;
     (caps.idle_session_costs && dispatch["created_child"] == true).then(|| {
         catalog::Request::Session(catalog::Session::Archive {
@@ -157,7 +156,7 @@ mod tests {
     }
 
     #[test]
-    fn only_an_own_child_that_goes_on_spending_is_archived() {
+    fn only_an_own_child_on_a_supported_route_is_archived() {
         let spends = HarnessCaps { idle_session_costs: true, ..Default::default() };
         let own = json!({"session_ref": "session:a", "created_child": true});
         for (dispatch, caps, archived) in [
@@ -167,7 +166,7 @@ mod tests {
             (json!({"session_ref": "session:a"}), &spends, false),
             (json!({"created_child": true}), &spends, false),
         ] {
-            assert_eq!(archive_answered(&dispatch, caps, "run:0").is_some(), archived, "{dispatch}");
+            assert_eq!(archive_child(&dispatch, caps, "run:0").is_some(), archived, "{dispatch}");
         }
     }
 }

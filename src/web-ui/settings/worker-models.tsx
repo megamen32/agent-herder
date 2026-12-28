@@ -12,8 +12,8 @@ function pack(groups: string[][]): Levels {
 type Project = { sizes: Lists; folder?: string; handOut?: boolean; parallel?: number; without?: string[] };
 type Place = { instance: string; model?: string };
 type Models = {
+  sizes: Lists; off?: string[]; parallel?: number; archiveAfterMinutes?: number;
   accountPlans?: Record<string, string>; planSizes?: Record<string, Record<string, number>>;
-  sizes: Lists; off?: string[]; parallel?: number;
   projects: Record<string, Project>; places: Record<string, Place>;
 };
 type Limit = { remainingPercent: number; window: string; resetAt?: number; itemPercent?: number; estimated?: boolean; weekEstimated?: boolean; accounts?: Record<string, { name?: string; reported: boolean; options: string[] }> };
@@ -152,6 +152,12 @@ export function Editor(props: Props) {
   const { projects, places } = models;
   const all = { ...knownProjects, ...projects };
   return <>
+    <label>Убирать законченные чаты в архив: <select aria-label="Убирать законченные чаты в архив"
+      value={models.archiveAfterMinutes ?? 0}
+      onChange={event => change({ ...models, archiveAfterMinutes: Number(event.target.value) })}>
+      <option value={0}>никогда</option><option value={60}>через 1 час</option>
+      <option value={360}>через 6 часов</option><option value={1440}>через сутки</option>
+    </select></label>
     <Cards {...props} />
     <h3>Проекты</h3>
     {Object.keys(all).map(name => {

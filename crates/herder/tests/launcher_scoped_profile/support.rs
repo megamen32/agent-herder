@@ -217,6 +217,7 @@ pub(super) fn launch_owners(
     let mut child = command
         .env("HOME", &f.root)
         .env("AGENT_HERDER_CHANNEL_DIR", f.root.join("channels"))
+        .env("HERDER_TEST_FAST_ARCHIVE", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
