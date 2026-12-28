@@ -49,7 +49,7 @@ for line in sys.stdin:
   if harness=='claude':v['capabilities']['statusFromSession']=True
  elif m=='init':v=None
  elif m=='createSession':v={'id':'sesABC','harness':harness}
- elif m=='getSession':v={'id':'sesABC','harness':harness,'status':'idle','cwd':home,'currentTask':'fixture-task','lastActivity':'2026-12-28T00:00:00Z'}
+ elif m=='getSession':v={'id':'sesABC','harness':harness,'status':'idle','cwd':home,'currentTask':'fixture-task','lastActivity':1798416000000}
  elif m=='listSessions':v=[{'id':'sesABC','harness':harness,'status':'idle','cwd':home}]
  elif m=='sendMessage':
   assert p['id']=='sesABC' and p['options']['queue'] is (harness!='opencode') and p['options']['activeTurnOnly'] is False and p['options']['inputId']
@@ -86,9 +86,6 @@ for line in sys.stdin:
   with open(os.path.join(home,'archived'),'a') as out:out.write('1')
   v={'ok':True,'sessionId':p['id']}
  elif m=='getRawTranscript':
-  if harness=='claude' and not os.path.exists(os.path.join(home,'raw_status_probe')):
-   open(os.path.join(home,'raw_status_probe'),'w').write('1')
-   print(json.dumps({'jsonrpc':'2.0','id':r['id'],'error':{'code':-32000,'message':'raw transcript must not be used for status'}}),flush=True); continue
   if harness=='claude':
    with open(os.path.join(home,'raw_calls'),'a') as out:out.write('1')
   v={'bytes_base64':base64.b64encode(json.dumps(messages()).encode()).decode(),'complete':True,'source':{'kind':'native-api','location':'fixture-session','format':'json'},'timestampCoverage':'none'}
@@ -163,7 +160,8 @@ for line in sys.stdin:
         );
         assert_eq!(status["result"]["structuredContent"]["status"], "idle", "{status}");
         assert_eq!(status["result"]["structuredContent"]["currentTask"], "fixture-task", "{status}");
-        assert_eq!(status["result"]["structuredContent"]["lastActivityAt"], "2026-12-28T00:00:00Z", "{status}");
+        assert_eq!(status["result"]["structuredContent"]["lastActivityAt"], 1798416000000u64, "{status}");
+        assert!(!f.root.join("raw_calls").exists(), "observation-only status must not call getRawTranscript: {status}");
     }
     let read = call(
         &mut input,
