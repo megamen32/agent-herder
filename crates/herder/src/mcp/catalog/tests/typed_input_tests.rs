@@ -229,7 +229,7 @@ use super::*;
             "inputId":"stable-input-1",
             "message":"bounded work delta"
         });
-        let parsed = dispatch("deliver", input.clone()).expect("exact envelope dispatches");
+        let parsed = dispatch("deliver_envelope", input.clone()).expect("exact envelope dispatches");
         assert_eq!(parsed.access, Access::Mutate);
         match parsed.request {
             Request::Deliver(Deliver::Envelope {

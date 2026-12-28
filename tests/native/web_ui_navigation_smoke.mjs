@@ -27,7 +27,7 @@ const origin = 'http://bezharness-fixture.test';
     navOverflow:list.scrollWidth>list.clientWidth,
     links:[...list.children].filter(e=>e.getClientRects().length).map(e=>{
      const span=e.querySelector('.nav-label');
-     return {id:e.className.split(' ')[0],label:span.textContent,visible:!!span.getClientRects().length,
+     return {left:e.getBoundingClientRect().left,label:span.textContent,visible:!!span.getClientRects().length,
       fits:span.getBoundingClientRect().right<=e.getBoundingClientRect().right&&span.scrollWidth<=span.clientWidth+1};
     })
    }));
@@ -35,12 +35,12 @@ const origin = 'http://bezharness-fixture.test';
     assert.equal(metrics.navOverflow,false);
     assert.ok(metrics.links.every(l=>l.visible&&l.fits));
     if(width>900){
-     assert.equal(metrics.links.length,11);
-     assert.equal(metrics.links.find(l=>l.id==='nav-item-logs').label,'Логи');
+     assert.equal(metrics.links.length,13);
     } else {
-     assert.deepEqual(metrics.links.map(l=>l.label),['Чаты','Новый чат','Поиск','Задачи','Процессы','Ещё']);
+     assert.deepEqual(metrics.links.sort((a,b)=>a.left-b.left).map(l=>l.label),['Чаты','Дела','Новый чат','Процессы','Ещё']);
      await page.getByRole('button',{name:'Ещё',exact:true}).click();
-     await page.locator('.chat-menu').getByRole('link',{name:/Логи/}).waitFor();
+     await page.locator('.chat-menu').getByRole('link',{name:'Журнал'}).click();
+     await page.getByRole('heading',{name:'Журнал',level:1}).waitFor();
     }
     console.log(width+'px: labeled navigation fits');
    } catch(e){failures.push(width+'px: '+JSON.stringify(metrics)+' '+e.message);}

@@ -22,6 +22,8 @@ pub use listing::{Source, Sources, matches_owner};
 pub use listing::fixed_sources;
 mod events;
 mod inspect;
+mod progress;
+pub use progress::routes as progress_routes;
 mod rag;
 mod readiness;
 mod transcript;
