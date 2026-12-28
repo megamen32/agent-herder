@@ -153,6 +153,8 @@ fn claude_turns_reset_and_share_one_job() {
         assert_eq!(job["models"]["claude/sonnet"]["subagentCalls"], 2);
         assert_eq!(job["calls"], 6);
         assert_eq!(job["models"]["claude/sonnet"]["tokens"][1], 12.0);
+        assert_eq!(job["models"]["claude/sonnet"]["averageOutputTokens"], 4.0);
+        assert!(job["models"]["claude/sonnet"]["medianOutputTokens"].is_null());
         assert_eq!(job["models"]["claude/opus"]["apiUsd"], 4.0);
         assert_eq!(job["models"]["minimax-coding-plan/m"]["apiUsd"], 1.0);
         assert_eq!(job["apiUsd"], 17.0);

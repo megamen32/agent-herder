@@ -77,6 +77,38 @@ export const documentedWait = (task: any, time: number) => {
       && task.due.replace(/Z$/,task.due.length === 20 ? '.000Z' : 'Z') > iso(time);
 };
 
+const costDefaults = {manyCalls:30,smallOutputMedian:300,dearShare:.5,outlierMultiplier:5,planWeekShare:1,maxJobs:3};
+const invisible = 'Job cost usage not visible; no outliers assessed.';
+export function jobCostLines(jobs: any[], overrides?: any, weekCosts?: number[]): string[] {
+  const settings = {...costDefaults,...overrides};
+  if (!Array.isArray(jobs) || (overrides != null && !Object.keys(overrides).length)
+    || !Object.values(settings).every(v => Number.isFinite(v) && Number(v) >= 0)) return [invisible];
+  const median = (values: number[]) => {
+    const sorted = values.filter(Number.isFinite).sort((a,b) => a-b);
+    return sorted.length ? (sorted[Math.floor((sorted.length-1)/2)] + sorted[Math.ceil((sorted.length-1)/2)]) / 2 : NaN;
+  };
+  const baseline = median(weekCosts ?? jobs.map(j => j.apiUsd));
+  return jobs.flatMap(j => {
+    const entries = Object.entries<any>(j.models ?? {});
+    const title = j.title || j.root || 'unnamed job';
+    if (!Number.isFinite(j.apiUsd) || entries.some(([,m]) => m.unpriced))
+      return [{cost:-1,line:`${title}: API value or usage not visible.`}];
+    const dear = entries.find(([,m]) => m.calls >= settings.manyCalls
+      && m.apiUsd > j.apiUsd * settings.dearShare
+      && entries.some(([,other]) => other.calls > 0 && m.apiUsd / m.calls > other.apiUsd / other.calls))?.[1];
+    const output = dear?.medianOutputTokens ?? dear?.averageOutputTokens;
+    const buttons = Number.isFinite(output) && output < settings.smallOutputMedian;
+    const plans = Object.values<number>(j.weekPercent ?? {});
+    const high = j.apiUsd > baseline * settings.outlierMultiplier;
+    const outlier = high && plans.some(p => p > settings.planWeekShare);
+    const missing = (dear && !Number.isFinite(output)) || (high && !plans.length) || j.missing?.length;
+    if (!buttons && !outlier && !(dear && missing) && !(high && !plans.length)) return [];
+    const models = entries.map(([name,m]) => `${name} ${m.calls} calls, $${m.apiUsd.toFixed(2)}${buttons && m===dear ? `, ${m.medianOutputTokens == null ? 'average' : 'median'} ${Math.round(output)} output tokens` : ''}`).join('; ');
+    const remedy = buttons ? 'let the cheap model press the buttons itself' : 'review the job scope and plan usage';
+    return [{cost:buttons || outlier ? j.apiUsd : -1,line:`${title}: $${j.apiUsd.toFixed(2)} yesterday UTC; ${models || 'model usage not visible'}; ${missing ? 'some usage not visible; ' : ''}likely remedy: ${remedy}`}];
+  }).sort((a,b) => b.cost-a.cost).slice(0,Math.min(costDefaults.maxJobs,settings.maxJobs)).map(r => r.line.replace(/[\r\n]+/g,' '));
+}
+
 export default async function main() {
   const time = Number(await now()), since = time - day;
   const date = moscowDay(time);
@@ -98,13 +130,14 @@ export default async function main() {
     notes.push(...last.told);
   };
   let previous: any, tasks: any[] | undefined, waiting: any[] = [];
+  let costLines: string[] = [];
   await probe('baseline', 'state.get', async () => { previous = await state.get(yesterday); });
   await probe('tools', 'tools/list over the MCP address of ~/.codex/config.toml', async (faults) => {
     const n = metrics.tools = Number(await python(tools));
     if (!n || n < previous?.tools) faults.tools = `tools: ${n}, yesterday ${previous?.tools ?? 'unknown'}`;
   });
   for (const [name,args] of Object.entries({session_list:{}, mailbox_list:{me}, goal_list:{topic}, search_sessions:{query:me}})) {
-    await probe(name, `herder ${name} ${JSON.stringify(args)}`, async (faults) => {
+    await probe(name, `herder ${name} ${JSON.stringify(args)}`, async (faults, told) => {
       const start = Number(await now());
       const result = parsed(await herder(name,args));
       const ms = metrics[name+'Ms'] = Number(await now()) - start;
@@ -120,6 +153,20 @@ export default async function main() {
       }
     });
   }
+  // The first page projects all authorized rows. Cost failures never file repairs.
+  try {
+    const pending = (reason:string) => /partial: more records pending|не полностью|ещё не прочитан|расход предварительный/.test(reason);
+    costLines = ['Job cost usage still partial after 20 reads; no outliers assessed.'];
+    for (let read=0; read<20; read++) {
+      const report = parsed(await herder('session_list',{cost_days:7})).jobCosts;
+      if (report?.issues?.some(pending) || [report?.jobs,report?.yesterday].some(rows =>
+        rows?.some((job:any) => job.missing?.some(pending)))) continue;
+      costLines = Array.isArray(report?.weekCosts)
+        ? jobCostLines(report.yesterday,await state.get('jobCostSettings'),report.weekCosts) : [invisible];
+      if (!costLines.length && report.issues?.length) costLines = ['Some job cost usage not visible.'];
+      break;
+    }
+  } catch { costLines = [invisible]; }
   await probe('process', 'ps -C herder-http', async () => {
     const values = (await local(['ps','-C','herder-http','-o','pcpu=,rss=,etimes=','--sort=-etimes'])).split('\n')[0].split(/\s+/).map(Number);
     if (values.length !== 3 || !values.every(Number.isFinite)) throw Error('invalid ps');
@@ -230,6 +277,7 @@ export default async function main() {
   const told = waiting.slice(0,20).map(t => `${t.id} (${t.note.trim().slice(0,120)})`);
   if (waiting.length > told.length) told.push(`${waiting.length - told.length} more`);
   if (told.length) lines.push(`waiting: ${told.join('; ')}`);
+  lines.push(...costLines);
   // If the list failed, defer writes until open items can be checked again.
   if (!tasks) notes.push('Open items unavailable; filing deferred.');
   else for (const [key,detail] of Object.entries(faults)) {

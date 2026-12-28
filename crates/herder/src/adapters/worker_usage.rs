@@ -120,10 +120,12 @@ pub(crate) fn fresh(path: &Path, seconds: u64) -> bool {
         .is_some_and(|age| age.as_secs() < seconds)
 }
 
+const PRICE_AGE: u64 = 86400;
+
 pub(crate) async fn prices(root: &Path) -> Value {
     let file = root.join("worker-prices.json");
     let attempt = root.join("worker-prices.checked");
-    if !fresh(&attempt, 86400) {
+    if !fresh(&file, PRICE_AGE) && !fresh(&attempt, 60) {
         save(&attempt, &json!(true));
         if let Ok(response) = reqwest::Client::new()
             .get("https://megamen32.github.io/models-supplement/supplement.json")

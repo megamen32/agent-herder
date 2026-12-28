@@ -171,7 +171,7 @@ pub(super) fn update(
             *c = Cursor::default();
             c.claude.worker = workers.contains_key(id);
         }
-        if append(path, c, (today - 6) * 86400, count, &mut bytes, consume).is_err()
+        if append(path, c, (today - 7) * 86400, count, &mut bytes, consume).is_err()
             || path.metadata().is_ok_and(|m| m.len() > c.offset)
         {
             issues.push("Claude: часть записей ещё не прочитана");
@@ -193,7 +193,7 @@ pub(super) fn update(
                 if side.metadata().is_ok_and(|m| m.len() < offset) {
                     c.offset = 0;
                 }
-                if append(&side, c, (today - 6) * 86400, count, &mut bytes, consume).is_err()
+                if append(&side, c, (today - 7) * 86400, count, &mut bytes, consume).is_err()
                     || side.metadata().is_ok_and(|m| m.len() > c.offset)
                 {
                     issues.push("Claude: журнал подагента прочитан не полностью");

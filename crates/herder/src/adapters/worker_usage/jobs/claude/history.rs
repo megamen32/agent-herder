@@ -168,7 +168,7 @@ pub(super) fn read(
         None
     };
     if *count != before || (changed && !initialized) {
-        rebuild(c, h, (today - 6) * 86400);
+        rebuild(c, h, (today - 7) * 86400);
     } else if changed || initialized {
         c.claude.history = Some(h);
     }
