@@ -98,9 +98,38 @@ fn bounded(text: &str) -> String {
 
 /// Whether the session has ended a turn after it was woken, by its
 /// `session_status`: then all it had to say is said.
+fn activity_ms(status: &Value) -> Option<i64> {
+    crate::application::session_children::activity_ms(&status["lastActivityAt"])
+        .and_then(|at| i64::try_from(at).ok())
+}
+
+/// Whether a status can contain words not seen by the last successful read.
+/// Missing or malformed activity is read again: this gate fails open.
+pub fn has_new_words(
+    status: &Value,
+    woken_at_ms: i64,
+    last_activity_ms: Option<i64>,
+    was_running: bool,
+    needs_retry: bool,
+) -> bool {
+    if needs_retry {
+        return true;
+    }
+    let Some(activity) = activity_ms(status) else {
+        return true;
+    };
+    if activity <= woken_at_ms {
+        return false;
+    }
+    if !is_over(status, woken_at_ms) {
+        return true;
+    }
+    last_activity_ms.is_none_or(|previous| activity > previous || was_running)
+}
+
 pub fn is_over(status: &Value, woken_at_ms: i64) -> bool {
-    let last = crate::application::session_children::activity_ms(&status["lastActivityAt"]);
-    super::mailbox_cold::is_quiet(status) && last.is_some_and(|at| i64::try_from(at).is_ok_and(|at| at > woken_at_ms))
+    super::mailbox_cold::is_quiet(status)
+        && activity_ms(status).is_some_and(|at| at > woken_at_ms)
 }
 
 /// The finished words of the agent on a `session_messages` page. While it still
@@ -169,12 +198,25 @@ pub struct Heard {
     tries: usize,
     /// `None` when its turn is over and read.
     next_ms: Option<i64>,
+    /// Last activity successfully read from the session status.
+    last_activity_ms: Option<i64>,
+    /// The previous successful read saw the turn still running.
+    was_running: bool,
+    /// A send failed; do not suppress the next read.
+    needs_retry: bool,
 }
 
 impl Heard {
     /// What is known about the member; a newer wake begins anew.
     pub fn of(known: Option<Self>, listen: &Listen) -> Self {
-        let first = Self { woken_at_ms: listen.woken_at_ms, tries: 1, next_ms: Some(next_try(0, listen.woken_at_ms)) };
+        let first = Self {
+            woken_at_ms: listen.woken_at_ms,
+            tries: 1,
+            next_ms: Some(next_try(0, listen.woken_at_ms)),
+            last_activity_ms: None,
+            was_running: false,
+            needs_retry: false,
+        };
         known.filter(|known| known.woken_at_ms == listen.woken_at_ms).unwrap_or(first)
     }
 
@@ -182,11 +224,19 @@ impl Heard {
         self.next_ms.is_some_and(|at| at <= now_ms)
     }
 
-    /// After a reading: `over` when the whole turn was read, `failed` when an
-    /// answer in it could not be sent.
-    pub fn after(self, over: bool, failed: bool, now_ms: i64) -> Self {
+    /// Record a successful status read. A failed send preserves the old
+    /// activity so the next due round reads the session again.
+    pub fn after(self, status: &Value, failed: bool, now_ms: i64) -> Self {
+        let over = is_over(status, self.woken_at_ms);
         let next_ms = (!over || failed).then(|| next_try(self.tries, now_ms));
-        Self { tries: self.tries + 1, next_ms, ..self }
+        Self {
+            tries: self.tries + 1,
+            next_ms,
+            last_activity_ms: if failed { self.last_activity_ms } else { activity_ms(status) },
+            was_running: if failed { self.was_running } else { !over },
+            needs_retry: failed,
+            ..self
+        }
     }
 }
 
