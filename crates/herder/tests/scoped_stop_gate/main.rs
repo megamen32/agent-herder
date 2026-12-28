@@ -43,6 +43,7 @@ mod mcp_wire;
 mod native_receipts;
 mod reconcile_policy;
 mod restricted_create;
+mod running_turn_refusal;
 mod support;
 mod task_wire;
 
