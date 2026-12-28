@@ -117,6 +117,43 @@ fn private_fixture() -> Fixture {
 /// ZCode 4.1.2 took 1.5 to 4.4 seconds to turn an accepted input into a message.
 const STORED_AFTER: Duration = Duration::from_secs(3);
 
+#[test]
+fn running_app_session_overrides_completed_index_and_accepts_one_queue_input() {
+    let fixture = private_fixture();
+    let cwd = &fixture.cwd;
+    let fake = Fake::spawn(&fixture.server_root(), Scenario {
+        running: true, store_inputs_after: Some(Duration::from_millis(100)), ..Scenario::default()
+    });
+    register_projects(&fixture.server_root(), &[("p-work", cwd.to_str().unwrap())]);
+    index_task(&fixture.home, FREE, cwd);
+    rusqlite::Connection::open(fixture.home.join(".zcode/v2/tasks-index.sqlite")).unwrap()
+        .execute_batch("ALTER TABLE tasks ADD workspace_identity;
+            ALTER TABLE tasks ADD cli_deleted DEFAULT 0;
+            ALTER TABLE tasks ADD cli_title;
+            ALTER TABLE tasks ADD cli_updated_at;
+            ALTER TABLE tasks ADD cli_last_outcome;
+            UPDATE tasks SET task_status='completed';").unwrap();
+    let mut owner = Owner::start(&profile(&fixture, cwd), &fixture.stops);
+    let registered = owner.tool(false, "session_register", json!({
+        "instance_ref":"zcode-fixture", "native_session_id":FREE, "request_key":"register-app"
+    }));
+    let session = &registered["structuredContent"]["session_ref"];
+    assert!(session.is_string(), "{registered}");
+    let status = owner.tool(false, "session_status", json!({"session_ref":session}));
+    assert_eq!(status["structuredContent"]["status"], "running", "{status}");
+    assert_eq!(fake.subscribes(), 0);
+    let input = json!({"session_ref":session,"message":"follow up","mode":"queue","request_key":"app-input"});
+    let sent = owner.tool(true, "deliver_message", input.clone());
+    assert_eq!(sent["status"], "working", "{sent}");
+    let replay = owner.tool(true, "deliver_message", input);
+    assert_eq!(replay["taskId"], sent["taskId"], "{replay}");
+    let task = owner.finished(&sent["taskId"]);
+    drop(owner);
+    assert_eq!(fake.creates(), 0);
+    assert_eq!(fake.sends(), 1, "{task}");
+    assert_eq!(fake.sent()[0]["payload"]["text"], "follow up");
+}
+
 /// The first turn fails (as with a refused provider key), which must not close the session.
 #[test]
 fn the_first_prompt_and_a_queued_message_reach_the_native_server_once() {
