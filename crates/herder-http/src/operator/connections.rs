@@ -111,8 +111,6 @@ pub fn routes(home: PathBuf, host: String, server: Primary) -> Router {
     Router::new()
         .route("/api/harness-runtime", get(runtime::get).put(runtime::set))
         .route("/api/adapters", get(adapters))
-        .route("/api/adapters/{id}", post(unavailable))
-        .route("/api/automation/project-launch", post(unavailable))
         .route("/api/sessions/{harness}/projects", get(projects))
         .route(
             "/api/sessions/{harness}/{id}/move-to-project",
@@ -148,7 +146,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retired_adapter_events_get_preserves_dynamic_post_route() {
+    async fn retired_adapter_events_get_and_retired_posts_are_not_served() {
         let dir = tempfile::tempdir().unwrap();
         let authority = Arc::new(ScopedAuthority::new(dir.path().join("db"),dir.path().join("gate"),"fixture".into()).unwrap());
         let fixture = Arc::new(NoIndexOwner(AtomicUsize::new(0)));
@@ -159,10 +157,11 @@ mod tests {
         let server = tokio::spawn(async move {axum::serve(listener,router).await.unwrap()});
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let retired_get = client.get(format!("{base}/api/adapters/events")).send().await.unwrap().status();
-        let existing_post = client.post(format!("{base}/api/adapters/fixture-adapter")).send().await.unwrap().status();
+        let retired_adapter_post = client.post(format!("{base}/api/adapters/fixture-adapter")).send().await.unwrap().status();
+        let retired_project_launch = client.post(format!("{base}/api/automation/project-launch")).send().await.unwrap().status();
         assert_eq!(fixture.0.load(Ordering::SeqCst),0);
-        assert_eq!(existing_post,reqwest::StatusCode::SERVICE_UNAVAILABLE);
-        // The dynamic POST /api/adapters/{id} remains; GET falls through to 405, not an event handler.
+        assert_eq!(retired_adapter_post,reqwest::StatusCode::NOT_FOUND);
+        assert_eq!(retired_project_launch,reqwest::StatusCode::NOT_FOUND);
         assert_eq!(retired_get,reqwest::StatusCode::METHOD_NOT_ALLOWED);
         server.abort();
     }
