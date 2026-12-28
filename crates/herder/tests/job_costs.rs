@@ -91,7 +91,12 @@ fn claude_turns_reset_and_share_one_job() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path();
     use sha2::{Digest, Sha256};
-    let hash = |id: &str| format!("{:x}", Sha256::digest(id.as_bytes()));
+    let hash = |id: &str| {
+        Sha256::digest(id.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    };
     let edges = home.join("cost-parents");
     fs::create_dir(&edges).unwrap();
     for (child, parent) in [
