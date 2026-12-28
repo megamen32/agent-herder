@@ -1,7 +1,6 @@
 use super::*;
 use std::{
     fs,
-    os::unix::fs::PermissionsExt,
     sync::mpsc::RecvTimeoutError,
     time::{SystemTime, UNIX_EPOCH},
 };
