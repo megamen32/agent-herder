@@ -113,13 +113,17 @@ export default async function main() {
   await probe('grepmesh', async () => {
     const call = async (tool:string,args:any) => parsed(await mcp('mcp:shell:server-100:grepmesh',tool,args));
     let r = await call('search',{query:'nightly-live-path.ts',hosts:'*',mode:'literal',max_matches:3,wait_ms:3000});
-    if (r.state === 'running') r = await call('search_status',{job_id:r.job_id});
+    const job_id = r.job_id;
+    for (let attempt = 0; r.state === 'running' && job_id && attempt < 6; attempt++) {
+      await sleep(5000);
+      r = await call('search_status',{job_id});
+    }
     const hosts = Object.entries(r.host_status);
     if (!hosts.length || r.state === 'running' || r.error) throw Error('incomplete');
     metrics.hosts = hosts.length;
     const bad = hosts.filter(([,v]:any) => v.ok === false || v.error);
     count('meshFailures',bad.length);
-    if (bad.length) faults.meshFailures += ` hosts: ${bad.map(([host])=>host).join(', ')}`;
+    if (bad.length) faults.meshFailures += ` hosts: ${bad.map(([host,v]:any)=>v.host_id ?? host).join(', ')}`;
   });
   const lines = Object.entries(metrics).map(([key,n]) => `${key}: ${n} (yesterday ${previous?.[key] ?? '—'})`);
   // If the list failed, defer writes until open items can be checked again.

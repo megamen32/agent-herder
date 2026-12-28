@@ -11,6 +11,7 @@ test('one item per open fault, independent probes and a letter even on recovery'
   vi.stubGlobal('exec', async ({argv}: any) => ({exitCode:0, stdout:argv[0] === 'ps' ? '2 1024 3600' : argv.length === 7 ? '0' : '100'}));
   const mesh = vi.fn(async () => ({host_status:{local:{state:'done'}}}));
   vi.stubGlobal('mcp', mesh);
+  vi.stubGlobal('sleep', async () => {});
   vi.stubGlobal('herder', async (name: string, args: any) => {
     if (name === 'session_list' && broken) throw Error('timeout');
     if (name === 'goal_list') return {tasks};
@@ -26,10 +27,14 @@ test('one item per open fault, independent probes and a letter even on recovery'
   expect(tasks).toHaveLength(1);
   tasks.length = 0;
   broken = false;
+  const pending = {state:'running', job_id:'job-search'};
+  mesh.mockResolvedValueOnce({...pending,host_status:{local:{state:'running'}}})
+    .mockResolvedValueOnce({...pending,host_status:{local:{state:'running'}}});
   time += 86400000;
   await main();
   expect(tasks).toHaveLength(0);
-  expect(mesh).toHaveBeenCalledTimes(3);
+  expect(mesh).toHaveBeenCalledTimes(5);
+  expect(mesh).toHaveBeenLastCalledWith('mcp:shell:server-100:grepmesh','search_status',{job_id:'job-search'});
   expect(letters).toHaveLength(3);
   expect(letters[2]).toMatchObject({tag:'question',to:['coordinator@agent-herder'],text:expect.stringContaining('faults: none')});
 });
