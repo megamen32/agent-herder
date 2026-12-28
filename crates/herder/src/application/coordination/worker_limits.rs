@@ -31,7 +31,7 @@ fn tightest_plan_window_by_model() {
     assert!(model_limit("zai/glm", &short).is_none());
     let claude = json!([{"provider":"claude","windows":[{"window":"weekly","used_percent":75,"reset_at":42}]}]);
     for model in ["opus", "haiku", "sonnet", "claude-opus-4-6"] {
-        assert_eq!(model_limit(model, &claude).unwrap(), json!({"remainingPercent":25.0,"window":"weekly","resetAt":42}));
+        assert_eq!(model_limit(model, &claude).unwrap(), json!({"remainingPercent":25.0,"window":"weekly","windowSize":1.0,"resetAt":42}));
     }
 }
 
@@ -330,8 +330,7 @@ pub async fn snapshot(root: &Path, models: &WorkerModels) -> Value {
                 let Some(mut reading) = tightest(&pools) else {
                     continue;
                 };
-                if plan["provider"] == "claude"
-                    && plan["item_cost_model"].as_str().is_some_and(|name| name == model)
+                if plan["item_cost_model"].as_str().is_some_and(|name| name == model)
                     && plan["item_cost_usd"].as_f64().is_some()
                 {
                     reading["itemCostUsd"] = plan["item_cost_usd"].clone();
