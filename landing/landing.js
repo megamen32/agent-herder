@@ -1,9 +1,8 @@
 const shots = {
-  sessions: {src: 'assets/live-sessions.png', alt: "BezHarness: Список рабочих сессий и история диалога с агентом.", caption: "Список рабочих сессий и история диалога с агентом. Снято в работающем BezHarness 12.10.2026.", label: "Увеличить: Сессии и переписка"},
-  controls: {src: 'assets/live-controls.png', alt: "BezHarness: Модель, рабочая папка, автопродолжение и настройки отправки для выбранной сессии.", caption: "Модель, рабочая папка, автопродолжение и настройки отправки для выбранной сессии. Снято в работающем BezHarness 12.10.2026.", label: "Увеличить: Управление сессией"},
-  statistics: {src: 'assets/live-statistics.png', alt: "BezHarness: Сводка по реальным сессиям: среды, модели и работа с файлами.", caption: "Сводка по реальным сессиям: среды, модели и работа с файлами. Снято в работающем BezHarness 12.10.2026.", label: "Увеличить: Статистика"},
-  activity: {src: 'assets/live-activity.png', alt: "BezHarness: Сессии по дням, активные интервалы и возвращения к проектам.", caption: "Сессии по дням, активные интервалы и возвращения к проектам. Снято в работающем BezHarness 12.10.2026.", label: "Увеличить: Графики активности"},
-  tasks: {src: 'assets/live-tasks.png', alt: "BezHarness: История длительных операций: результаты доставки, прогресс и сохранённый ввод.", caption: "История длительных операций: результаты доставки, прогресс и сохранённый ввод. Снято в работающем BezHarness 12.10.2026.", label: "Увеличить: Фоновые задачи"}
+  progress: {src: 'assets/screen-progress.png', width: 1800, height: 870, alt: "BezHarness: Ход розданных дел. Страница обновляется раз в минуту и не тратит модель.", caption: "Ход розданных дел. Страница обновляется раз в минуту и не тратит модель. Снято 28.12.2026.", label: "Увеличить: Раздача дел"},
+  schedule: {src: 'assets/screen-schedule.png', width: 2225, height: 1255, alt: "BezHarness: Девять сценариев, которые работают по расписанию. Каждый можно выключить.", caption: "Девять сценариев, которые работают по расписанию. Каждый можно выключить. Снято 28.12.2026.", label: "Увеличить: Расписание"},
+  statistics: {src: 'assets/screen-statistics.png', width: 2150, height: 535, alt: "BezHarness: Сессии за 30 дней: какие программы и модели работали. Claude и ChatGPT здесь пока не считаются.", caption: "Сессии за 30 дней: какие программы и модели работали. Claude и ChatGPT здесь пока не считаются. Снято 28.12.2026.", label: "Увеличить: Статистика"},
+  workflow: {src: 'assets/screen-workflow.png', width: 2250, height: 1490, alt: "BezHarness: Сценарий ci-repair: справа код на TypeScript, слева схема, построенная по этому коду.", caption: "Сценарий ci-repair: справа код на TypeScript, слева схема, построенная по этому коду. Снято 28.12.2026.", label: "Увеличить: Сценарии"}
 };
 const tabs = [...document.querySelectorAll('[data-shot]')];
 const screenshot = document.getElementById('product-screenshot');
@@ -12,7 +11,7 @@ const expand = document.getElementById('expand-screenshot');
 function selectShot(tab) {
   const shot = shots[tab.dataset.shot];
   for (const item of tabs) {item.setAttribute('aria-selected', String(item === tab)); item.tabIndex = item === tab ? 0 : -1;}
-  screenshot.src = shot.src; screenshot.alt = shot.alt;
+  screenshot.src = shot.src; screenshot.width = shot.width; screenshot.height = shot.height; screenshot.alt = shot.alt;
   document.getElementById('screenshot-caption').textContent = shot.caption;
   panel.setAttribute('aria-labelledby', tab.id);
   expand.setAttribute('aria-label', shot.label);
