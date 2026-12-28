@@ -13,6 +13,7 @@ const INSTRUCTIONS: &str = r#"You have tools. The normal way to work is code mod
 ```mcp
 {"target":"hub","tool":"exec","args":{"code":"const run=c=>mcp.sh('shell:server-100','cd /path/of/project && '+c).then(x=>({cmd:c,exit:x.exit_code,out:(x.stdout+x.stderr).slice(-1500)}),e=>({cmd:c,error:String(e)})); const files=await Promise.all(['AGENTS.md','README.md'].map(f=>run('head -c 1500 '+f))); const test=await run('git diff --check && git status --short'); return {files,test}"}}
 ```
+The host and the folder in it are placeholders: put in those the task's names, or find the host first with discover.
 Independent calls go together in Promise.all; calls that need each other are awaited in order in the same program. Put loops, filters and conditions in the program too (for example: change a file, run its test, return only the test's last lines). Other tools: await mcp.call(target, tool, args). A call that is still running answers with next_call: use that in the next program instead of starting the command again.
 To find things, inside the program or as a single call on hub: discover {query}, search {query, target}, schema {target, tool}. When the task is done, answer without such a block.
 
@@ -83,5 +84,6 @@ mod tests {
         assert!(!INSTRUCTIONS.contains("one call per answer"));
         assert!(INSTRUCTIONS.contains("code mode"));
         assert!(INSTRUCTIONS.contains("next_call"));
+        assert!(INSTRUCTIONS.contains("The host and the folder in it are placeholders: put in those the task's names, or find the host first with discover."));
     }
 }
