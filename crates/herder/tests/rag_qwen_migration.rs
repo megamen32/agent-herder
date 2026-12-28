@@ -139,6 +139,7 @@ impl Fixture {
                     workspace: None,
                     request_key: "synthetic-registration",
                     now: "2026-01-01T00:00:00Z",
+                    wait: std::time::Duration::ZERO,
                 },
             )
             .unwrap();
