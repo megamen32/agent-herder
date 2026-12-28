@@ -78,6 +78,7 @@ struct State {
     readers: Lane,
     writer: Lane,
     stats: Stats,
+    writer_try_busy_by_site: HashMap<String, u64>,
 }
 impl State {
     fn lane(&mut self, role: Role) -> &mut Lane {
@@ -140,6 +141,19 @@ pub(crate) fn store(
 
 fn busy() -> Error {
     Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY), None)
+}
+
+fn refusal_sites(by_site: &mut HashMap<String, u64>) -> String {
+    let mut rows: Vec<_> = by_site.iter().collect();
+    rows.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+    let line = rows
+        .into_iter()
+        .take(3)
+        .map(|(site, count)| format!("{site}={count}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    by_site.clear();
+    line
 }
 
 #[derive(Debug, PartialEq)]
@@ -239,6 +253,12 @@ impl Sqlite {
                 Admission::Reject => {
                     if role == Role::Writer {
                         state.stats.writer_try_busy += 1;
+                        let site = format!(
+                            "{}:{}",
+                            site.file().rsplit('/').next().unwrap_or(""),
+                            site.line()
+                        );
+                        *state.writer_try_busy_by_site.entry(site).or_default() += 1;
                         let count = state.stats.writer_try_busy;
                         if count.is_power_of_two() || count.is_multiple_of(1024) {
                             drop(state);
@@ -334,16 +354,25 @@ impl Reservation {
                 state.stats.writer_opens += 1;
             }
             let s = state.stats;
+            let refusal_site_line = if (s.reader_opens + s.writer_opens + s.reuses).is_multiple_of(1024) {
+                refusal_sites(&mut state.writer_try_busy_by_site)
+            } else {
+                String::new()
+            };
             if (s.reader_opens + s.writer_opens + s.reuses).is_multiple_of(1024) {
                 drop(state);
+                let sites = (!refusal_site_line.is_empty())
+                    .then(|| format!(" writer_try_busy_sites={refusal_site_line}"))
+                    .unwrap_or_default();
                 crate::application::log_queue::line(format!(
-                    "authority operation=pool reader_opens={} writer_opens={} reuses={} waits={} timeouts={} writer_try_busy={}",
+                    "authority operation=pool reader_opens={} writer_opens={} reuses={} waits={} timeouts={} writer_try_busy={}{}",
                     s.reader_opens,
                     s.writer_opens,
                     s.reuses,
                     s.waits,
                     s.timeouts,
-                    s.writer_try_busy
+                    s.writer_try_busy,
+                    sites
                 ));
             }
             db
@@ -534,6 +563,16 @@ fn observe_transactions(db: &Connection) {
             slow("transaction_rollback", Role::Writer, t, None);
         }
     })).ok();
+}
+
+#[test]
+fn refusal_report_orders_sites_and_starts_over() {
+    let mut sites = HashMap::from([
+        ("a.rs:1".to_string(), 1),
+        ("b.rs:2".to_string(), 3),
+    ]);
+    assert_eq!(refusal_sites(&mut sites), "b.rs:2=3 a.rs:1=1");
+    assert!(sites.is_empty());
 }
 
 #[test]
