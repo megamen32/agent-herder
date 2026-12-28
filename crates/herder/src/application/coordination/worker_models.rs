@@ -7,6 +7,9 @@ use super::channel::{Size, topic_for_workspace};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+#[cfg(unix)]
+mod newer;
+
 type Lists = BTreeMap<Size, Vec<Level>>;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -253,30 +256,55 @@ pub fn for_item(models: &WorkerModels, topic: &str, size: Size) -> Vec<String> {
 
 #[cfg(unix)]
 pub mod file {
-    use super::{WorkerModels, tidy};
+    use super::{WorkerModels, newer, tidy};
     use crate::application::coordination::channel_store::ChannelStore;
     use std::{
         fs::{self, DirBuilder, OpenOptions},
         io::{self, Write},
         os::unix::fs::{DirBuilderExt, OpenOptionsExt},
         path::PathBuf,
-        sync::atomic::{AtomicU64, Ordering},
+        sync::{
+            Mutex,
+            atomic::{AtomicU64, Ordering},
+        },
     };
 
     fn path(store: &ChannelStore) -> PathBuf {
         store.root().join("worker-models.json")
     }
 
+    fn parse(bytes: &[u8]) -> serde_json::Result<(WorkerModels, newer::Kept)> {
+        let (readable, kept) = newer::split(serde_json::from_slice(bytes)?);
+        Ok((tidy(serde_json::from_value(readable)?), kept))
+    }
+
+    /// One journal line for each new finding, not one for every reading.
+    fn tell(kept: &newer::Kept) {
+        static TOLD: Mutex<String> = Mutex::new(String::new());
+        let places: Vec<_> = kept.iter().map(|(path, _)| path.join(".")).collect();
+        let places = places.join(", ");
+        let mut told = TOLD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *told != places {
+            if !places.is_empty() {
+                eprintln!("worker-models.json: this herder cannot read {places}; the usual setting stands in, the file keeps them");
+            }
+            *told = places;
+        }
+    }
+
     /// The setting, and what is wrong with the file when the usual lists had
-    /// to stand in for it.
+    /// to stand in for all of it. Entries of a newer herder are no such fault.
     pub fn read(store: &ChannelStore) -> (WorkerModels, Option<String>) {
         let parsed = match fs::read(path(store)) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Default::default(),
             Err(error) => Err(error.to_string()),
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| error.to_string()),
+            Ok(bytes) => parse(&bytes).map_err(|error| error.to_string()),
         };
         match parsed {
-            Ok(models) => (tidy(models), None),
+            Ok((models, kept)) => {
+                tell(&kept);
+                (models, None)
+            }
             Err(error) => (WorkerModels::default(), Some(error)),
         }
     }
@@ -285,10 +313,15 @@ pub mod file {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let models = tidy(models);
         DirBuilder::new().recursive(true).mode(0o700).create(store.root())?;
+        let mut value = serde_json::to_value(&models).map_err(io::Error::other)?;
+        if let Some((before, kept)) = fs::read(path(store)).ok().and_then(|bytes| parse(&bytes).ok()) {
+            let before = serde_json::to_value(before).map_err(io::Error::other)?;
+            value = newer::put_back(&before, value, kept);
+        }
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let fresh = store.root().join(format!(".worker-models-{}-{n}.tmp", std::process::id()));
         let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&fresh)?;
-        let text = serde_json::to_string_pretty(&models).map_err(io::Error::other)?;
+        let text = serde_json::to_string_pretty(&value).map_err(io::Error::other)?;
         let done = writeln!(file, "{text}").and_then(|()| fs::rename(&fresh, path(store)));
         if done.is_err() {
             let _ = fs::remove_file(&fresh);
@@ -420,5 +453,44 @@ mod tests {
         assert_eq!(set.sizes[&Size::S], WorkerModels::default().sizes[&Size::S]);
         assert_eq!(json!(set.sizes[&Size::M]), json!(["a b"]));
         assert!(set.projects.is_empty());
+    }
+
+    #[test]
+    fn a_file_of_a_newer_herder_is_read_and_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::application::coordination::channel_store::ChannelStore::new(root.path());
+        let path = root.path().join("worker-models.json");
+        let file = json!({"parallel":7,"futureTop":{"x":1},
+            "projects":{"p":{"futureProject":true,"without":["GPT"]},"q":{"futureProject":1}},
+            "places":{"a":{"instance":"i","futurePlace":2}},
+            "sizes":{"S":["kept"],"M":[[["b"]]],"L":[{"new":"form"}]}});
+        std::fs::write(&path, file.to_string()).unwrap();
+
+        let (mut set, problem) = file::read(&store);
+        assert_eq!((set.parallel, problem), (7, None));
+        assert_eq!(for_item(&set, "p", Size::S), ["kept"]);
+        assert_eq!(set.sizes[&Size::M], WorkerModels::default().sizes[&Size::M]);
+        assert_eq!(set.places["a"].instance, "i");
+
+        set.parallel = 8;
+        set.sizes.insert(Size::L, vec![Level::One("mine".into())]);
+        file::write(&store, set).unwrap();
+        let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for (at, expected) in [
+            ("/parallel", json!(8)),
+            ("/futureTop", json!({"x":1})),
+            ("/projects/p/futureProject", json!(true)),
+            ("/projects/p/without", json!(["GPT"])),
+            ("/projects/q/futureProject", json!(1)),
+            ("/places/a/futurePlace", json!(2)),
+            ("/sizes/S", json!(["kept"])),
+            ("/sizes/M", json!([[["b"]]])),
+            ("/sizes/L", json!(["mine"])),
+        ] {
+            assert_eq!(saved.pointer(at), Some(&expected), "{at}");
+        }
+
+        std::fs::write(&path, "[1]").unwrap();
+        assert!(file::read(&store).1.is_some(), "a broken file is still named");
     }
 }
