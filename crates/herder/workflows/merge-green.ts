@@ -7,7 +7,9 @@
 export const on = { cron: "*/5 * * * *" };
 
 const topic = "ci-repair", me = "merge-green", owner = "megamen32";
-const offByDefault = [`${owner}/ServersAdministartion`]; // a merge there changes live services
+// Merging stays with the agents of these: a merge changes live services, or the checks of a PR prove too
+// little (the full check of bezhands runs once per set of PRs, and its releases install themselves).
+const offByDefault = ["ServersAdministartion", "bezhands", "gptadmin", "mesh-core"].map(name => `${owner}/${name}`);
 const minute = 60000, day = 1440 * minute;
 const settle = 10 * minute;  // reviewers answer a few minutes after the checks
 const quiet = 60 * minute;   // whoever opened it may be repairing it
