@@ -2,7 +2,9 @@ use herder::adapters::zcode::app_server::{
     HelloAck, InitializeResult, ZcodeAppServer, decode_frame, decode_hello_ack, encode_request,
 };
 use serde_json::json;
-use std::{fs, os::unix::fs::PermissionsExt};
+use std::fs;
+#[path = "support/cp_executable.rs"]
+mod cp_executable;
 
 fn app_server_fixture_script() -> &'static str {
     r##"#!/usr/bin/python3
@@ -138,8 +140,7 @@ fn app_server_protocol_round_trip_keeps_request_and_session_identity() {
 async fn app_server_fixture_completes_handshake_initialize_and_lists_target_session() {
     let root = tempfile::tempdir().unwrap();
     let fixture = root.path().join("zcode-app-server-fixture");
-    fs::write(&fixture, app_server_fixture_script()).unwrap();
-    fs::set_permissions(&fixture, fs::Permissions::from_mode(0o700)).unwrap();
+    cp_executable::write_executable(&fixture, app_server_fixture_script());
     let mut client = ZcodeAppServer::spawn(&fixture, &[]).await.unwrap();
     let initialize = client.initialize("/fixture/workspace").await.unwrap();
     assert_eq!(
