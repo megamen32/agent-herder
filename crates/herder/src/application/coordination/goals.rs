@@ -9,7 +9,7 @@ use super::harness_lists::lists_text;
 use crate::domain::unfinished::Listing;
 #[cfg(unix)]
 use super::channel::{
-    Clock, Code, Gain, GoalLine, Outcome, OwnerAsk, Size, TaskLine, Todo, decide_goal, decide_task, follow_hint, owner_hint, topic_for_workspace,
+    Choice, Clock, Code, Gain, GoalLine, Outcome, OwnerAsk, Size, TaskLine, Todo, decide_goal, decide_task, follow_hint, owner_hint, topic_for_workspace,
     validate_topic,
 };
 #[cfg(unix)]
@@ -64,7 +64,7 @@ struct SetArgs {
     assignee: Option<String>,
     needs_owner: Option<bool>,
     question: Option<OwnerAsk>,
-    choice: Option<String>,
+    choice: Option<Choice>,
     due: Option<String>,
     after: Option<Vec<String>>,
     size: Option<Size>,
@@ -332,6 +332,8 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
                 let _ = super::newcomers::introduce(store, &path, &named, &ctx.at);
                 let me = args.me.trim().to_owned();
                 let follows = args.follow == Some(true);
+                // The answer of the owner has to find whoever asks.
+                let waits = follows || args.question.is_some();
                 // The caller knows its session better than the connection does.
                 let caller = Context { session: own_session.or(ctx.session.clone()), ..ctx.clone() };
                 let line = TaskLine {
@@ -340,7 +342,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
                     assignee: args.assignee,
                     needs_owner: args.needs_owner,
                     question: args.question,
-                    choice: args.choice.filter(|choice| !choice.trim().is_empty()),
+                    choice: args.choice.filter(|choice| !choice.answer.trim().is_empty()),
                     due: args.due,
                     after: args.after,
                     cwd: args.cwd.filter(|path| std::path::Path::new(path).is_absolute()),
@@ -373,7 +375,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
                     })
                     .map_err(io)??;
                 let unbound = |channel: Channel| channel.members.get(&me).is_none_or(|member| member.session.is_none());
-                if follows && store.read(&path).is_ok_and(unbound) {
+                if waits && store.read(&path).is_ok_and(unbound) {
                     // News is worth nothing to a session that herder cannot
                     // find. An address that is known already stays.
                     let _ = super::mailbox::bind_caller(store, &path, &me, &caller, true);

@@ -13,6 +13,10 @@ fn asks(from: &str) -> TaskLine {
     TaskLine { question: Some(question), ..line(from, "x") }
 }
 
+fn said(answer: &str, question: Option<&str>) -> Option<Choice> {
+    Some(Choice { answer: answer.into(), question: question.map(Into::into) })
+}
+
 /// The file after a change, as the store would write it.
 fn after(content: &str, line: TaskLine) -> (String, TaskDecision) {
     let decision = decide_task(&fold(content), "vpn", line, &CLOCK).unwrap();
@@ -42,7 +46,7 @@ fn a_question_goes_to_the_coordinator_once_and_the_answer_wakes_whoever_asked() 
     let (same, _) = after(&file, asks("worker"));
     assert_eq!(letters(&fold(&same)).len(), 1, "asked again, told once");
 
-    let (file, answered) = after(&file, TaskLine { choice: Some("Да".into()), ..line("owner", "x") });
+    let (file, answered) = after(&file, TaskLine { choice: said("Да", None), ..line("owner", "x") });
     let now = item(&file);
     assert_eq!(now, answered.task);
     assert_eq!((now.needs_owner, &now.question, now.goal.state), (false, &None, GoalState::Active));
@@ -52,7 +56,7 @@ fn a_question_goes_to_the_coordinator_once_and_the_answer_wakes_whoever_asked() 
     assert_eq!(sent[1].0, ["worker"]);
     assert!(sent[1].1.contains("Удалить старую сборку?") && sent[1].1.contains("Да"), "{}", sent[1].1);
 
-    let (twice, _) = after(&file, TaskLine { choice: Some("Нет".into()), ..line("owner", "x") });
+    let (twice, _) = after(&file, TaskLine { choice: said("Нет", None), ..line("owner", "x") });
     assert_eq!(twice, file, "a second answer changes nothing");
 }
 
@@ -76,7 +80,7 @@ fn a_stuck_item_moves_on_with_the_answer() {
     for (size, assignee) in [(None, Some("worker")), (Some(Size::M), None)] {
         let stuck = TaskLine { size, goal: GoalLine { state: Some(GoalState::Blocked), ..asks("worker").goal }, ..asks("worker") };
         let (file, _) = after(HELD, stuck);
-        let (_, answered) = after(&file, TaskLine { choice: Some("Нет".into()), ..line("owner", "x") });
+        let (_, answered) = after(&file, TaskLine { choice: said("Нет", None), ..line("owner", "x") });
         assert_eq!(answered.task.goal.state, GoalState::Open);
         assert_eq!(answered.task.assignee.as_deref(), assignee, "{size:?}: a sized item is handed out again");
     }
@@ -98,6 +102,38 @@ fn a_question_needs_words_and_short_options() {
 fn an_answer_has_the_limit_of_any_other_text() {
     let (file, _) = after(HELD, asks("worker"));
     let long = "я".repeat(super::super::MAX_TEXT_BYTES);
-    let line = TaskLine { choice: Some(long), ..line("owner", "x") };
+    let line = TaskLine { choice: said(&long, None), ..line("owner", "x") };
     assert!(decide_task(&fold(&file), "vpn", line, &CLOCK).is_err());
+}
+
+#[test]
+fn an_answer_to_an_older_question_changes_nothing() {
+    let (file, _) = after(HELD, asks("worker"));
+    let answer = |question| after(&file, TaskLine { choice: said("Да", Some(question)), ..line("owner", "x") });
+    assert_eq!(answer("Прежний вопрос?").0, file);
+    assert!(!answer("Удалить старую сборку?").1.task.needs_owner);
+}
+
+#[test]
+fn following_an_item_does_not_swallow_its_question_or_answer() {
+    let (file, asked) = after(HELD, TaskLine { follow: Some(true), ..asks("lead") });
+    assert!(asked.task.question.is_some());
+    assert_eq!(asked.task.followers, ["lead"]);
+    let answer = TaskLine { choice: said("Да", None), follow: Some(true), ..line("boss", "x") };
+    assert!(!after(&file, answer).1.task.needs_owner);
+}
+
+#[test]
+fn only_a_mark_without_a_question_gets_the_hint() {
+    let task = |needs_owner, question| Task { needs_owner, question, ..Task::default() };
+    let ask = || asks("a").question;
+    for (task, hinted) in [(task(false, None), false), (task(true, ask()), false), (task(true, None), true)] {
+        assert_eq!(owner_hint(&task).is_some(), hinted);
+    }
+}
+
+#[test]
+fn options_may_be_null() {
+    let ask: OwnerAsk = serde_json::from_str(r#"{"text":"Какой адрес?","options":null}"#).unwrap();
+    assert_eq!(ask.options, Vec::<String>::new());
 }

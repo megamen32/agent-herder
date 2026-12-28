@@ -195,10 +195,10 @@ const section = (box, title, rows, draw) => {
   const ul = el("ul"); rows.forEach(r => ul.append(draw(r)));
   box.append(el("h2", "", title), ul);
 };
-/* Ответ владельца: кнопки и своё слово. Пока он пишет, строка не перерисовывается. */
+/* Ответ владельца: кнопки и своё слово. */
 const forms = new Map();
 const decide = r => {
-  const key = r.topic + "/" + r.id + "/" + r.question;
+  const key = JSON.stringify([r.topic, r.id, r.question, r.options]);
   if (forms.has(key)) return forms.get(key);
   const li = el("li"), box = el("div", "answers"), own = el("form"), text = el("input"), said = el("p", "dim");
   li.append(el("p", "ask", r.question), el("p", "dim", r.topic + ": " + (r.what || r.id) + " · ждёт " + r.age));
@@ -207,9 +207,9 @@ const decide = r => {
     parts.forEach(p => { p.disabled = true; });
     said.className = "dim"; said.textContent = "Передаю: " + choice;
     try {
-      const { failed, data } = await call("goal_set", { topic: r.topic, me: "owner", id: r.id, choice });
+      const { failed, data } = await call("goal_set", { topic: r.topic, me: "owner", id: r.id, choice: { answer: choice, question: r.question } });
       if (failed) throw new Error(data?.message || data?.code || "отказ");
-      said.textContent = data?.changed === false ? "На этот вопрос уже ответили." : "Ответ передан: " + choice;
+      said.textContent = data?.changed === false ? "На этот вопрос уже ответили, или его изменили." : "Ответ передан: " + choice;
       setTimeout(() => { forms.delete(key); refresh(); }, 2500);
     } catch (e) {
       said.className = "warn"; said.textContent = "Ответ не дошёл: " + e.message + ". Нажмите ещё раз.";
@@ -234,7 +234,8 @@ const folded = (box, title, rows, draw) => {
   d.append(el("summary", "", title + ": " + rows.length), ul); box.append(d);
 };
 function draw() {
-  if (!got.tasks) return;
+  /* Пока владелец пишет ответ, доска стоит: иначе поле потеряет курсор. */
+  if (!got.tasks || ($("board").contains(document.activeElement) && document.activeElement.tagName === "INPUT")) return;
   const v = view(got.tasks, got.waiting, got.running, got.failed, Date.now(), project);
   $("head").textContent = headline(v);
   const pick = $("project"), names = [...new Set([...v.topics, ...(project ? [project] : [])])].sort();
@@ -259,7 +260,7 @@ function draw() {
   folded(box, "В очереди", v.queue, r => { const li = line(r, r.topic); li.append(el("p", "dim", r.why)); return li; });
   section(box, "Другие рабочие процессы", v.others, r => line(r, "идёт " + r.age));
   section(box, "Сбои за сутки", v.failed, r => { const li = line(r, r.age + " назад"); if (r.error) li.append(el("p", "what", r.error)); return li; });
-  if (!$("board").contains(document.activeElement) || document.activeElement.tagName !== "INPUT") $("board").replaceChildren(box);
+  $("board").replaceChildren(box);
   $("fresh").textContent = "Данные на " + new Date(stamp).toLocaleTimeString("ru", { hour: "2-digit", minute: "2-digit" }) + ". Обновляется само раз в минуту, модель не тратится.";
 }
 async function read(name, tool, input, take) {

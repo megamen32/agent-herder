@@ -7,7 +7,7 @@ use super::deferred::{ANSWER_MS, Standing, parse_due, quiet_for, standing};
 use super::decide::{Code, PostDecision, PostInput, decide_post, validate_member};
 use super::follow;
 use super::goal::{Goal, GoalLine, GoalState, check_goal_line, next_goal};
-use super::owner_ask::{self, OwnerAsk};
+use super::owner_ask::{self, Choice, OwnerAsk};
 use super::model::{Channel, Entry, Kind};
 use super::parse::{line_id, render_entry};
 use super::plan::{Gain, Size, released, results, starter, waited_for};
@@ -40,7 +40,7 @@ pub struct TaskLine {
     pub question: Option<OwnerAsk>,
     /// The owner's answer. It is written as the note, never as itself.
     #[serde(skip)]
-    pub choice: Option<String>,
+    pub choice: Option<Choice>,
     /// Not before this time: until then nobody is asked to do it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub due: Option<String>,
@@ -313,7 +313,12 @@ pub fn decide_task(
     check_task_line(&line)?;
     let current = channel.tasks.get(&task_key(&line.id));
     let late = owner_ask::too_late(current, &line);
-    let mut line = follow::as_follower(current, owner_ask::settled(current, line));
+    // A follower's call changes nothing else, but one that asks or answers does.
+    let mut line = if line.question.is_some() || line.choice.is_some() {
+        owner_ask::settled(current, line)
+    } else {
+        follow::as_follower(current, line)
+    };
     // An answer became the note, which has the limit of any other text.
     check_goal_line(&line.goal)?;
     let unchanged = |held_by: Option<&str>| {

@@ -22,11 +22,24 @@ const FALLBACK: &str = "coordinator@agent-herder";
 #[serde(rename_all = "camelCase")]
 pub struct OwnerAsk {
     pub text: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, deserialize_with = "none_is_empty", skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<String>,
     /// Who asks, and so who is woken by the answer; herder fills it in.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub by: String,
+}
+
+/// What the owner said, and to which question: an old window must not answer a new one.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Choice {
+    pub answer: String,
+    #[serde(default)]
+    pub question: Option<String>,
+}
+
+fn none_is_empty<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Vec<String>, D::Error> {
+    Option::deserialize(input).map(Option::unwrap_or_default)
 }
 
 pub(super) fn check_ask(ask: &OwnerAsk) -> Result<(), Code> {
@@ -37,9 +50,12 @@ pub(super) fn check_ask(ask: &OwnerAsk) -> Result<(), Code> {
     if fine { Ok(()) } else { Err("invalid_question") }
 }
 
-/// An answer to an item that waits for none, for example the second press of a button.
+/// An answer that nothing waits for: the second press of a button, or the
+/// question has changed since.
 pub(super) fn too_late(current: Option<&Task>, line: &TaskLine) -> bool {
-    line.choice.is_some() && current.is_some_and(|task| !task.needs_owner)
+    let Some((choice, task)) = line.choice.as_ref().zip(current) else { return false };
+    let asked = task.question.as_ref().map(|ask| ask.text.as_str());
+    !task.needs_owner || choice.question.as_deref().is_some_and(|said| Some(said) != asked)
 }
 
 /// The line as it is written: a question marks the item, and an answer becomes
@@ -59,7 +75,7 @@ pub(super) fn settled(current: Option<&Task>, line: TaskLine) -> TaskLine {
         assignee: stuck.then(|| task.assignee.clone().filter(|_| task.size.is_none()).unwrap_or_default()),
         goal: GoalLine {
             state: stuck.then_some(GoalState::Open),
-            note: Some(format!("The owner's answer: {}{asked}", choice.trim())),
+            note: Some(format!("The owner's answer: {}{asked}", choice.answer.trim())),
             ..line.goal
         },
         ..line
@@ -85,7 +101,7 @@ fn to_coordinator(topic: &str, task: &Task, to: &str) -> String {
     };
     let options = if ask.options.is_empty() { String::new() } else { format!("\nOptions: {}", ask.options.join(" | ")) };
     format!(
-        "{} asks the owner about \"{id}\" in the shared list \"{topic}\".\nQuestion: {}{options}\n\n{settle} Otherwise tell the owner once, with a notification on the phone: this question and its options. They answer in the progress window (progress_show) or to you; then pass their own words on: goal_set {{\"topic\":\"{topic}\",\"me\":\"{to}\",\"id\":\"{id}\",\"choice\":\"…\"}}.",
+        "{} asks the owner about \"{id}\" in the shared list \"{topic}\".\nQuestion: {}{options}\n\n{settle} Otherwise tell the owner once, with a notification on the phone: this question and its options. They answer in the progress window (progress_show) or to you; then pass their own words on: goal_set {{\"topic\":\"{topic}\",\"me\":\"{to}\",\"id\":\"{id}\",\"choice\":{{\"answer\":\"…\"}}}}.",
         ask.by, ask.text,
     )
 }

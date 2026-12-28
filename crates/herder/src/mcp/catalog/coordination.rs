@@ -371,9 +371,9 @@ pub(super) struct GoalSet {
     /// Shared item: asks the owner and marks it as waiting. Only what your
     /// rules, the project's coordinator and you cannot settle.
     question: Option<OwnerQuestion>,
-    /// Shared item: the owner's own answer to its question, word for word, never
-    /// your guess. It becomes the note and wakes whoever asked.
-    choice: Option<String>,
+    /// Shared item: the owner's own answer to its question, never your guess.
+    /// It becomes the note and wakes whoever asked.
+    choice: Option<OwnerChoice>,
     /// Shared item to do later, e.g. `2026-12-25T09:00:00+03:00` or a date. At
     /// that time herder asks you first; without an answer within an hour any
     /// agent of the project may take it. Empty string: no time.
@@ -406,6 +406,15 @@ pub(super) struct OwnerQuestion {
     text: String,
     /// Up to six short answers in Russian, the one you advise first.
     options: Option<Vec<String>>,
+}
+#[derive(JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+pub(super) struct OwnerChoice {
+    /// Word for word.
+    answer: String,
+    /// The text of the question it answers; when that has changed, nothing is written.
+    question: Option<String>,
 }
 #[derive(JsonSchema)]
 #[serde(deny_unknown_fields)]
