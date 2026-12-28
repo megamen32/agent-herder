@@ -155,3 +155,14 @@ fn only_a_breakage_a_question_and_its_answer_wake() {
         }
     }
 }
+
+
+#[test]
+fn refusal_alert_tells_only_on_the_fourth_retry() {
+    for failures in 1..=3 {
+        assert!(!tell_unreachable(&Step::Retry(Pending { failures, retry_at_ms: 0 })));
+    }
+    assert!(tell_unreachable(&Step::Retry(Pending { failures: 4, retry_at_ms: 0 })));
+    assert!(!tell_unreachable(&Step::Retry(Pending { failures: 5, retry_at_ms: 0 })));
+    assert!(!tell_unreachable(&Step::Record(Some("adapter_refused".into()))));
+}
