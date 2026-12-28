@@ -44,8 +44,12 @@ fn sift(path: &[String], value: Value, kept: &mut Kept) -> Option<Value> {
     Some(Value::Object(good))
 }
 
-/// The readable part of the file, and the rest with its places.
+/// The readable part of the file, and the rest with its places. A file that is
+/// no object at all comes back as it is: it is broken, not newer.
 pub fn split(file: Value) -> (Value, Kept) {
+    if !file.is_object() {
+        return (file, vec![]);
+    }
     let mut kept = Kept::new();
     let readable = sift(&[], file, &mut kept).unwrap_or_else(|| json!({}));
     (readable, kept)
@@ -97,7 +101,7 @@ mod tests {
                 json!({"places":{"a":{"instance":"i","model":"m"}}}),
                 vec!["places.a.account", "places.b"],
             ),
-            (json!([1]), json!({}), vec![""]),
+            (json!([1]), json!([1]), vec![]),
         ] {
             let (value, kept) = split(file.clone());
             assert_eq!(value, readable, "{file}");

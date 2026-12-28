@@ -465,5 +465,8 @@ mod tests {
         ] {
             assert_eq!(saved.pointer(at), Some(&expected), "{at}");
         }
+
+        std::fs::write(&path, "[1]").unwrap();
+        assert!(file::read(&store).1.is_some(), "a broken file is still named");
     }
 }
