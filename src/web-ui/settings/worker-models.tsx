@@ -1,0 +1,229 @@
+import React from "react";
+
+const endpoint = "/api/settings/worker-models";
+const titles = { S: "Рутина", M: "Понятная работа", L: "Сложная работа" };
+type Size = keyof typeof titles;
+type Lists = Partial<Record<Size, string[]>>;
+type Project = { sizes: Lists; folder?: string; handOut?: boolean; without?: string[] };
+type Place = { instance: string; model?: string };
+type Models = {
+  sizes: Lists; off?: string[]; parallel?: number;
+  projects: Record<string, Project>; places: Record<string, Place>;
+};
+type Limit = { remainingPercent: number; window: string; resetAt?: number };
+type Props = { models: Models; limits: Record<string, Limit>; change: (next: Models) => void };
+
+export function move(list: string[], from: number, to: number) {
+  if (from === to || from < 0 || from >= list.length || to < 0 || to >= list.length) return list;
+  const next = list.slice();
+  next.splice(to, 0, ...next.splice(from, 1));
+  return next;
+}
+export const add = (list: string[], name: string) => list.includes(name) ? list : [...list, name];
+export const remove = (list: string[], name: string) => list.filter(item => item !== name);
+export const toggle = (list: string[], name: string) => list.includes(name) ? remove(list, name) : add(list, name);
+
+export function available(models: Models, list: string[]) {
+  const sets = [models, ...Object.values(models.projects)];
+  const names = sets.flatMap(({ sizes }) => Object.values(sizes).flat());
+  return [...new Set([...Object.keys(models.places), ...names])].filter(name => !list.includes(name)).sort();
+}
+
+export function limitText(limit?: Limit) {
+  if (!limit || !Number.isFinite(limit.remainingPercent)) return "лимит неизвестен";
+  const period = limit.window === "weekly" ? " на неделю" : limit.window === "session" ? " на сессию" : "";
+  return `осталось ${limit.remainingPercent} %${period}`;
+}
+
+export function Cards({ models, limits, change, project }: Props & { project?: string }) {
+  const own = project === undefined ? undefined : models.projects[project];
+  const off = models.off ?? [];
+  return <div className="worker-models-grid">{(Object.keys(titles) as Size[]).map(size => {
+    const override = own?.sizes[size];
+    const list = override ?? models.sizes[size] ?? [];
+    const choices = available(models, list);
+    function update(next?: string[]) {
+      if (next === list) return;
+      const sizes = { ...(own ?? models).sizes };
+      if (next?.length) sizes[size] = next;
+      else delete sizes[size];
+      change(own && project !== undefined
+        ? { ...models, projects: { ...models.projects, [project]: { ...own, sizes } } }
+        : { ...models, sizes });
+    }
+    return <div className="worker-card" key={size}>
+      <strong><small>{size}</small> {titles[size]}</strong>
+      {own && (override ? <button type="button" onClick={() => update()}>Вернуть общий список</button> : <small>как у всех</small>)}
+      <ol>{list.map((name, index) => <li key={name} className={off.includes(name) ? "worker-off" : undefined}>
+        <button type="button" className="worker-grip" aria-label={`Переместить ${name}`} title="Перетащите или нажмите ↑ либо ↓"
+          onKeyDown={event => {
+            if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+            event.preventDefault();
+            update(move(list, index, index + (event.key === "ArrowUp" ? -1 : 1)));
+          }}
+          onPointerDown={event => {
+            if (event.button === 0) event.currentTarget.setPointerCapture(event.pointerId);
+          }}
+          onPointerMove={event => {
+            const grip = event.currentTarget;
+            if (!grip.hasPointerCapture(event.pointerId)) return;
+            for (const row of grip.closest("ol")!.children) {
+              const rect = row.getBoundingClientRect();
+              row.toggleAttribute("data-drop", event.clientY >= rect.top && event.clientY < rect.bottom);
+            }
+          }}
+          onLostPointerCapture={event => {
+            for (const row of event.currentTarget.closest("ol")!.children) row.removeAttribute("data-drop");
+          }}
+          onPointerUp={event => {
+            const grip = event.currentTarget;
+            if (!grip.hasPointerCapture(event.pointerId)) return;
+            const rows = Array.from(grip.closest("ol")!.children);
+            const target = rows.findIndex(row => event.clientY < row.getBoundingClientRect().bottom);
+            update(move(list, index, target < 0 ? rows.length - 1 : target));
+          }}>⠿</button>
+        <span>{index + 1}. {name}<small>{limitText(limits[name])}</small>
+          {!Object.hasOwn(models.places, name) && <small>herder сам не запускает</small>}
+        </span>
+        <input type="checkbox" role="switch" aria-label={`${name} во всех списках`} title="Во всех списках"
+          checked={!off.includes(name)} onChange={() => change({ ...models, off: toggle(off, name) })} />
+        <button type="button" aria-label={`Убрать ${name}`} onClick={() => update(remove(list, name))}>×</button>
+      </li>)}</ol>
+      <select aria-label={`Добавить модель: ${titles[size]}`} value="" disabled={!choices.length}
+        onChange={event => update(add(list, event.target.value))}>
+        <option value="" disabled>Добавить модель</option>
+        {choices.map(name => <option key={name}>{name}</option>)}
+      </select>
+    </div>;
+  })}</div>;
+}
+
+function AddName({ label, taken, create }: { label: string; taken: object; create: (name: string) => void }) {
+  const [value, setValue] = React.useState("");
+  const name = value.trim();
+  return <div className="worker-line">
+    <input aria-label={label} placeholder="Название" value={value} onChange={event => setValue(event.target.value)} />
+    <button type="button" disabled={!name || Object.hasOwn(taken, name)} onClick={() => { create(name); setValue(""); }}>{label}</button>
+  </div>;
+}
+
+export function Editor(props: Props) {
+  const { models, change } = props;
+  const { projects, places } = models;
+  return <>
+    <Cards {...props} />
+    <h3>Проекты</h3>
+    {Object.entries(projects).map(([name, project]) => {
+      const update = (patch: Partial<Project>) => change({ ...models, projects: { ...projects, [name]: { ...project, ...patch } } });
+      const ready = Boolean(project.folder?.trim());
+      return <div className="worker-card" key={name}>
+        <div className="worker-line"><strong>{name}</strong>
+          <label><input type="checkbox" role="switch" aria-label={`Раздавать дела: ${name}`} disabled={!ready}
+            checked={ready && !!project.handOut} onChange={event => update({ handOut: event.target.checked })} /> Раздавать дела</label>
+          {!ready && <small>Укажите папку в разделе «Свои модели»</small>}
+        </div>
+        <details><summary>Свои модели</summary>
+          <div className="worker-line">
+            <label>Папка<input value={project.folder ?? ""} onChange={event => {
+              const folder = event.target.value;
+              update(folder.trim() ? { folder } : { folder, handOut: false });
+            }} /></label>
+            <label>Не использовать<input placeholder="Названия через запятую" defaultValue={project.without?.join(", ") ?? ""}
+              onChange={event => update({ without: event.target.value.split(",").map(item => item.trim()).filter(Boolean) })} /></label>
+          </div>
+          <Cards {...props} project={name} />
+        </details>
+      </div>;
+    })}
+    <AddName label="Добавить проект" taken={projects} create={name => change({ ...models, projects: { ...projects, [name]: { sizes: {} } } })} />
+    <label>Одновременно дел в проекте <input type="number" min="1" defaultValue={models.parallel ?? 5}
+      onChange={event => { if (event.target.validity.valid && event.target.value) change({ ...models, parallel: event.target.valueAsNumber }); }}
+      onBlur={event => { event.target.value = String(models.parallel ?? 5); }} /></label>
+    <details><summary>Где запускать</summary>
+      {Object.entries(places).map(([name, place]) => <div key={name} className="worker-line">
+        <strong>{name}</strong>
+        {(["instance", "model"] as const).map(field => <label key={field}>{field === "instance" ? "Экземпляр" : "Модель"}
+          <input value={place[field] ?? ""} onChange={event => change({ ...models, places: {
+            ...places, [name]: { ...place, [field]: event.target.value },
+          } })} />
+        </label>)}
+        <button type="button" aria-label={`Удалить место запуска ${name}`} onClick={() => {
+          const next = { ...places };
+          delete next[name];
+          change({ ...models, places: next });
+        }}>×</button>
+      </div>)}
+      <AddName label="Добавить место запуска" taken={places} create={name => change({ ...models, places: { ...places, [name]: { instance: "" } } })} />
+    </details>
+  </>;
+}
+
+type State = "idle" | "saving" | "saved" | "failed";
+
+// Serialize writes so a slow response cannot overwrite a newer edit.
+export function autosave(put: (draft: Models) => Promise<void>, status: (state: State) => void) {
+  let timer: ReturnType<typeof setTimeout>;
+  let sequence = 0;
+  let pending = Promise.resolve();
+  return (draft: Models) => {
+    const version = ++sequence;
+    clearTimeout(timer);
+    status("saving");
+    timer = setTimeout(() => {
+      pending = pending.then(async () => {
+        if (version !== sequence) return;
+        try {
+          await put(draft);
+          if (version === sequence) status("saved");
+        } catch {
+          if (version === sequence) status("failed");
+        }
+      });
+    }, 400);
+  };
+}
+
+export function SaveStatus({ state, retry }: { state: State; retry: () => void }) {
+  return <div role="status">{state === "failed" ? <>Не удалось сохранить. <button type="button" onClick={retry}>Повторить</button></>
+    : state === "saved" ? "Сохранено" : state === "saving" ? "Сохраняю…" : null}</div>;
+}
+
+async function request(init?: RequestInit): Promise<{ models: Models; problem?: string }> {
+  const response = await fetch(endpoint, init);
+  const answer = await response.json();
+  if (!response.ok || !answer.models || (init && answer.problem)) throw new Error("Настройка моделей недоступна.");
+  return answer;
+}
+
+export function WorkerModelsSection() {
+  const [models, setModels] = React.useState<Models>();
+  const [limits, setLimits] = React.useState<Props["limits"]>({});
+  const [problem, setProblem] = React.useState<string>();
+  const [state, setState] = React.useState<State>("idle");
+  const [save] = React.useState(() => autosave(async draft => {
+    await request({ method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(draft) });
+  }, setState));
+  React.useEffect(() => {
+    let active = true;
+    void request().then(answer => {
+      if (active) { setModels(answer.models); setProblem(answer.problem); }
+    }).catch(() => { if (active) setProblem("Не удалось загрузить модели."); });
+    return () => { active = false; };
+  }, []);
+  const loaded = !!models;
+  React.useEffect(() => {
+    if (!loaded) return;
+    void fetch(`${endpoint}/limits`).then(async response => {
+      if (response.ok) setLimits((await response.json()).limits ?? {});
+    }).catch(() => {});
+  }, [loaded]);
+  return <section className="worker-models" aria-label="Кому раздавать дела">
+    <h2>Кому раздавать дела</h2>
+    <p>Первую модель пробуем первой. Переключатель включает или выключает модель во всех списках.</p>
+    {problem && state === "idle" && <p role="alert">{problem}</p>}
+    {models && <>
+      <SaveStatus state={state} retry={() => save(models)} />
+      <Editor models={models} limits={limits} change={next => { setModels(next); save(next); }} />
+    </>}
+  </section>;
+}
