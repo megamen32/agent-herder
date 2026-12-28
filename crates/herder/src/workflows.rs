@@ -1065,12 +1065,22 @@ pub fn attach_fleet(port: Arc<dyn ApplicationPort>) -> bool {
 
 /// How often a step on another instance is polled for its answer.
 const REMOTE_POLL_MS: u64 = 5_000;
+const REMOTE_POLL_MAX_MS: u64 = 30_000;
+
+fn remote_poll_pause_ms(previous_ms: u64, activity_changed: bool) -> u64 {
+    if activity_changed || previous_ms < REMOTE_POLL_MS {
+        REMOTE_POLL_MS
+    } else {
+        previous_ms.saturating_mul(2).min(REMOTE_POLL_MAX_MS)
+    }
+}
 pub const WORKFLOW_TURN_CURSOR: &str = "workflow-turn";
 
 async fn read_remote_workflow_messages<F>(
     read: impl Fn(catalog::Request) -> F,
     session_ref: &str,
     cursor: String,
+    cursor_supported: bool,
 ) -> Value
 where
     F: Future<Output = Value>,
@@ -1081,6 +1091,9 @@ where
             cursor,
         })
     };
+    if !cursor_supported {
+        return read(request(None)).await;
+    }
     let messages = read(request(Some(cursor))).await;
     if messages["code"] == "unsupported_cursor" {
         read(request(None)).await
@@ -5443,6 +5456,9 @@ impl WorkflowApplication {
         let Some(session_ref) = dispatch["session_ref"].as_str().map(str::to_owned) else {
             return;
         };
+        if dispatch["read_retry_at"].as_u64().is_some_and(|next| next > unix_ms()) {
+            return;
+        }
         let inflight_key = format!("poll:{id}:{}", call.key);
         if !self.claim_ask_task(&inflight_key, id) {
             return;
@@ -5473,7 +5489,15 @@ impl WorkflowApplication {
                 || WORKFLOW_TURN_CURSOR.into(),
                 |turn| format!("{WORKFLOW_TURN_CURSOR}:{turn}"),
             );
-            let messages = read_remote_workflow_messages(&read, &session_ref, cursor).await;
+            let cursor_supported = dispatch["workflow_cursor_unsupported"] != true;
+            let messages = read_remote_workflow_messages(
+                &read,
+                &session_ref,
+                cursor,
+                cursor_supported,
+            )
+            .await;
+            let cursor_unsupported = cursor_supported && messages["code"] == "unsupported_cursor";
             let status = if messages.get("observation").is_some() || messages.get("code").is_some()
             {
                 Value::Null
@@ -5530,6 +5554,24 @@ impl WorkflowApplication {
                     observed.outcome = Ok(None);
                 }
             }
+            let previous_activity = dispatch["remote_activity"].as_str();
+            let activity_changed = observed.activity.as_deref() != previous_activity;
+            let previous_pause = dispatch["remote_poll_pause_ms"].as_u64().unwrap_or(0);
+            let pause = remote_poll_pause_ms(previous_pause, activity_changed);
+            let _ = application.jobs.update(&id, |job| {
+                if !poll_matches(job, &call.key, &dispatch) {
+                    return;
+                }
+                if let Some(result) = job.result.as_mut().filter(|result| result.is_object()) {
+                    let current = &mut result["dispatch"][&call.key];
+                    if cursor_unsupported {
+                        current["workflow_cursor_unsupported"] = json!(true);
+                    }
+                    current["remote_activity"] = json!(observed.activity.clone());
+                    current["remote_poll_pause_ms"] = json!(pause);
+                    current["read_retry_at"] = json!(unix_ms().saturating_add(pause));
+                }
+            });
             application
                 .apply_ask_observation(&id, &source, &journal, &call, &dispatch, observed, host)
                 .await;
@@ -15774,6 +15816,7 @@ mod tests {
                 },
                 "child",
                 "workflow-turn:original".into(),
+                true,
             )
             .await;
             let mut expected = vec![Some("workflow-turn:original".into())];
@@ -15785,6 +15828,45 @@ mod tests {
             }
             assert_eq!(calls.into_inner().unwrap(), expected);
         }
+    }
+
+    #[test]
+    fn remote_poll_pause_grows_while_silent_and_resets_on_activity() {
+        assert_eq!(remote_poll_pause_ms(0, false), 5_000);
+        assert_eq!(remote_poll_pause_ms(5_000, false), 10_000);
+        assert_eq!(remote_poll_pause_ms(10_000, false), 20_000);
+        assert_eq!(remote_poll_pause_ms(20_000, false), 30_000);
+        assert_eq!(remote_poll_pause_ms(30_000, false), 30_000);
+        assert_eq!(remote_poll_pause_ms(30_000, true), 5_000);
+    }
+
+    #[tokio::test]
+    async fn silent_remote_ask_uses_one_read_after_cursor_refusal() {
+        let calls = Mutex::new(Vec::new());
+        let read = |request| {
+            let catalog::Request::Session(catalog::Session::Messages { cursor, .. }) = request
+            else {
+                unreachable!()
+            };
+            calls.lock().unwrap().push(cursor);
+            std::future::ready(json!({"messages": []}))
+        };
+        let mut now = 0;
+        let mut pause = 0;
+        while now < 60_000 {
+            let _ = read_remote_workflow_messages(
+                &read,
+                "child",
+                "workflow-turn:ask".into(),
+                false,
+            )
+            .await;
+            pause = remote_poll_pause_ms(pause, false);
+            now += pause;
+        }
+        let calls = calls.into_inner().unwrap();
+        assert_eq!(calls.len(), 4);
+        assert!(calls.iter().all(Option::is_none));
     }
 
     #[test]
