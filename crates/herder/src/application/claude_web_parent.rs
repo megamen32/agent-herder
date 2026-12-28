@@ -22,6 +22,7 @@ const CLOUD_SESSION_NOT_FOUND: &str = "cloud_session_not_found";
 const CLOUD_SESSION_ARCHIVED: &str = "cloud_session_archived";
 const CLOUD_SESSION_LOCKED: &str = "cloud_session_needs_trusted_device";
 const CLOUD_PROFILE_UNAUTHENTICATED: &str = "cloud_profile_unauthenticated";
+pub const CLOUD_MESSAGE_NOT_ACCEPTED: &str = "cloud_message_not_accepted";
 static SESSION_PROFILE_CACHE: OnceLock<Mutex<HashMap<(String, String), PathBuf>>> = OnceLock::new();
 
 fn now_ms() -> u64 {
@@ -54,6 +55,14 @@ pub fn session_refused(code: &str) -> bool {
 /// whether the message arrived.
 fn cli_refusal(stderr: &str) -> Option<&'static str> {
     [
+        (
+            "Claude can't run in this project on the current plan. (HTTP 400)",
+            CLOUD_MESSAGE_NOT_ACCEPTED,
+        ),
+        (
+            "OAuth access token has been revoked. (HTTP 401)",
+            CLOUD_PROFILE_UNAUTHENTICATED,
+        ),
         ("is archived and cannot accept new messages", CLOUD_SESSION_ARCHIVED),
         ("elevated session requires a trusted device", CLOUD_SESSION_LOCKED),
     ]
