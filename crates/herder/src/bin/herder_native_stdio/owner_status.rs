@@ -1,5 +1,6 @@
 use herder::adapters::ahap::ReadFailure;
 use herder::application::scoped_stop::watchlist::excerpt;
+use herder::application::session_children::activity_ms;
 use serde_json::{Value, json};
 
 pub(super) async fn with_quota(mut value: Value) -> Value {
@@ -77,11 +78,15 @@ pub(super) fn session_snapshot(provider: &str, owner: &str, id: &str, read: Resu
     let Some(status) = value["status"].as_str() else {
         return ReadFailure::Protocol.diagnostic(owner);
     };
-    json!({"status":status, "runtimeStatus":status, "provider":provider, "model":value["model"],
-        "lastActivityAt":value["lastActivity"], "currentTask":value["currentTask"],
-        "source":"session", "complete":false,
-        "status_authoritative":status != "unknown",
-        "limitations":["Status only. Read session_messages for the answer."]})
+    let known = status != "unknown";
+    let mut out = json!({"status":status, "runtimeStatus":status, "provider":provider, "model":value["model"],
+        "lastActivityAt":activity_ms(&value["lastActivity"]), "currentTask":value["currentTask"],
+        "source":"session", "status_authoritative":known,
+        "limitations":["Status only. Read session_messages for the answer."]});
+    if !known {
+        out["complete"] = json!(false);
+    }
+    out
 }
 
 #[test]
@@ -102,6 +107,18 @@ fn a_session_without_a_transcript_still_has_a_status() {
         assert_eq!(seen["owner"], "a");
         assert!(seen.get("status").is_none());
     }
+}
+
+/// Readers of a status (a message kept until the session is idle, a wait for its turn) take the time as milliseconds and
+/// refuse a snapshot marked incomplete.
+#[test]
+fn a_known_status_without_a_transcript_is_whole_and_tells_its_time_in_ms() {
+    for (at, ms) in [(json!("1970-01-01T00:00:00.010Z"), json!(10)), (json!(10), json!(10)), (json!("?"), Value::Null), (Value::Null, Value::Null)] {
+        let seen = session_snapshot("claude", "a", "x", Ok(json!({"id":"x","status":"idle","lastActivity":at})));
+        assert_eq!((&seen["lastActivityAt"], seen.get("complete")), (&ms, None), "{at}");
+    }
+    let unsure = session_snapshot("claude", "a", "x", Ok(json!({"id":"x","status":"unknown"})));
+    assert_eq!(unsure["complete"], false);
 }
 
 #[test]
