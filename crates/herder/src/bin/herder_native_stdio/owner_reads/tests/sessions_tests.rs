@@ -219,7 +219,7 @@ fn unavailable_native_list_keeps_only_authorized_registry_rows_and_typed_reason(
             None,
             Some("mine"),
             None,
-            CODEX_CORPUS_LIMIT,
+            REGISTRY_LIMIT,
             |corpus| {
                 assert_eq!(corpus.sessions.len(), 1);
                 let (reference, _) = &corpus.sessions[0];
@@ -271,7 +271,7 @@ fn unavailable_native_list_keeps_only_authorized_registry_rows_and_typed_reason(
             None,
             Some("mine"),
             None,
-            CODEX_CORPUS_LIMIT,
+            REGISTRY_LIMIT,
             |_| Ok(BTreeMap::new()),
         );
         assert_eq!(invalid.unwrap_err(), "invalid_attribution_store");
@@ -341,7 +341,7 @@ fn unavailable_native_list_keeps_only_authorized_registry_rows_and_typed_reason(
                 None,
                 Some("mine"),
                 None,
-                CODEX_CORPUS_LIMIT,
+                REGISTRY_LIMIT,
                 |corpus| {
                     assert_eq!(corpus.sessions.len(), 1);
                     let (reference, _) = &corpus.sessions[0];

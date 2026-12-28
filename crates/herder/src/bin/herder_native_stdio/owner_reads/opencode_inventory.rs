@@ -49,7 +49,7 @@ pub(in super::super) async fn native_opencode_registered_list(
         } else { None };
         let mut observed = BTreeMap::new();
         if !corpus.sessions.is_empty() {
-            let recent = reader.list_recent_sessions("herder-owner-registered-list", None, CORPUS_LIMIT as u32).await;
+            let recent = reader.list_recent_sessions("herder-owner-registered-list", None, NATIVE_PAGE.max(corpus.sessions.len()) as u32).await;
             let sessions = match recent {
                 Ok(page) => page.sessions,
                 Err(_) if active.is_some() => Vec::new(),
