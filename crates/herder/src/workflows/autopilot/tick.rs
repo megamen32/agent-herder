@@ -2,7 +2,7 @@
 //! Pending intents are for reconciliation by key, never a request to resend.
 use super::{
     Active, ChatRecord, NormalizedMessage, Role, apply_complete_snapshot, backoff, baseline::{self, with_entry}, declared::{Brief, claims_end, refresh},
-    detect_commands, finish, prompts,
+    detect_commands, finish, idle_turn::{self, Next}, prompts,
     roles::{self, Reservation},
 };
 use crate::adapters::chatgpt::{
@@ -465,8 +465,14 @@ fn observe_turn(
             text_fingerprint: fingerprint,
         } => {
             let answer = source.iter().find(|m| m.id == id).unwrap();
-            if super::idle_turn::repeats(chat.runtime.app, answer.tools, claims_end(run), run.state.idle_turns) {
-                return apply(chat, Event::TurnWithoutCall { id, at });
+            match idle_turn::next(run, start, chat.runtime.app, answer, at) {
+                Next::Restart => {
+                    let open = super::new_chat::anew(chat);
+                    return stop(chat, autopilot_loop::MOVED.into()).into_iter().chain(open).collect();
+                }
+                Next::Later => return vec![],
+                Next::CallNow => return apply(chat, Event::TurnWithoutCall { id, at }),
+                Next::Review => {}
             }
             if answer.tools != Some(false) { run.state.idle_turns = 0; }
             run.result = answer.text.clone();
