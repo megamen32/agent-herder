@@ -2,6 +2,7 @@ export type FleetSessionSnapshot<T> = {
  hostId:string;
  sessions:T[];
  complete:boolean;
+ limited?:boolean;
  stale:boolean;
  hasPrevious:boolean;
 };

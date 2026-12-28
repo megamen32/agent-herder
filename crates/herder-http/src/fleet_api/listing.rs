@@ -63,6 +63,7 @@ pub(super) async fn directory(
         live: bool,
         reason: Option<&'static str>,
         create: Vec<String>,
+        unavailable: Vec<String>,
         sessions: BTreeMap<(String, String), Value>,
         partial: bool,
     }
@@ -75,6 +76,7 @@ pub(super) async fn directory(
             Ok(v) => v,
             Err(reason) => {
                 host.reason = Some(reason);
+                host.unavailable.push(peer.instance.clone());
                 host.partial = true;
                 continue;
             }
@@ -95,6 +97,7 @@ pub(super) async fn directory(
                 Ok(v) => v,
                 Err(reason) => {
                     host.reason = Some(reason);
+                    host.unavailable.push(peer.instance.clone());
                     host.partial = true;
                     continue;
                 }
@@ -104,7 +107,7 @@ pub(super) async fn directory(
                 host.partial = true;
                 continue;
             };
-            host.partial |= value["complete"] != true || value["native_coverage_complete"] == false;
+            host.partial |= (value["complete"] != true && value["next_cursor"].is_null()) || value["native_coverage_complete"] == false;
             for row in rows {
                 if let Some((id, session)) =
                     project_session(&peer.host, &peer.instance, &peer.harness, row)
@@ -131,11 +134,14 @@ pub(super) async fn directory(
     let mut pages = Vec::new();
     let mut complete = true;
     for (id, host) in groups {
-        complete &= !host.partial;
-        let mut row = json!({"hostId":id,"label":id,"state":if !host.live{"unavailable"}else if host.create.is_empty(){"metadata_only"}else{"ready"},
+        complete &= host.live;
+        let mut row = json!({"hostId":id,"label":id,"state":if !host.live{"unavailable"}else{"ready"},
             "createHarnesses":host.create,"fetchedAt":host.live.then_some(now),"expiresAt":host.live.then_some(now+60000),"generation":null});
         if let Some(reason) = host.reason {
             row["reason"] = json!(reason);
+        }
+        if !host.unavailable.is_empty() {
+            row["unavailableInstances"] = json!(host.unavailable);
         }
         hosts.push(row);
         if inventory {

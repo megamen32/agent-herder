@@ -427,6 +427,7 @@ async fn serve_http<S: ServerHandler + 'static>(
         principal,
         sender,
         peers,
+        local_peers: Some({ let readers = readers.clone(); Arc::new(move || preflight::local_peers(readers())) }),
     });
     #[cfg(unix)]
     let wake_owners = herder_http::mailbox::Owners::new((&node, &fleet.profile, &harness, server.clone()), readers.clone());

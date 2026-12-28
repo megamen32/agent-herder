@@ -72,6 +72,6 @@ pub(super) async fn sessions(
     }
     let limited = total > sessions.len();
     Ok(Json(
-        json!({"hosts":directory["hosts"],"sessions":sessions,"limited":limited,"complete":complete&&!limited}),
+        json!({"hosts":directory["hosts"],"sessions":sessions,"limited":limited,"complete":complete}),
     ))
 }
