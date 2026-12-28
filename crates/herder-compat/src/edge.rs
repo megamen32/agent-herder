@@ -37,9 +37,15 @@ impl LegacyEdge {
         self.upstream.peer_info().map(|info| info.capabilities.clone())
     }
 
+    fn upstream_is_herder(&self) -> bool {
+        self.upstream.peer_info().is_some_and(|info| {
+            info.server_info.as_ref().is_some_and(|server| server.name == "agent-herder")
+        })
+    }
+
     fn helper_available(&self, name: &str) -> bool {
         // Herder's static guide is already readable through resources/read.
-        if name != "compat_task" && self.upstream.peer_info().is_some_and(|info| info.server_info.name == "agent-herder") {
+        if name != "compat_task" && self.upstream_is_herder() {
             return false;
         }
         self.upstream_capabilities().is_some_and(|capabilities| match name {
@@ -91,7 +97,7 @@ impl ServerHandler for LegacyEdge {
             .with_protocol_version(ProtocolVersion::V_2025_06_18)
             .with_server_info(Implementation::new("herder-compat", env!("CARGO_PKG_VERSION")))
             .with_instructions(self.upstream.peer_info()
-                .filter(|info| info.server_info.name == "agent-herder")
+                .filter(|_| self.upstream_is_herder())
                 .and_then(|info| info.instructions.clone())
                 .unwrap_or_else(|| "Legacy compatibility endpoint. Native clients should connect to Herder directly.".into()))
     }
