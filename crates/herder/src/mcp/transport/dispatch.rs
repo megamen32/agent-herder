@@ -146,7 +146,8 @@ impl NativeServer {
             });
         }
         let read = request.access == catalog::Access::Read;
-        let failure = |code, delay| read_failure::reply(self.owner_label.as_deref(), code, delay);
+        let operation = internal_operation(&request.request);
+        let failure = |code, delay| read_failure::reply(self.owner_label.as_deref(), code, delay, operation);
         if read && let Some(delay) = isolation.retry_after.lock().unwrap()
             .and_then(|until| until.checked_duration_since(std::time::Instant::now())) {
             return Some(failure("owner_read_cooling_down", delay));
