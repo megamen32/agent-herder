@@ -4,7 +4,7 @@ use super::tag::Tag;
 use super::task::{Task, TaskLine};
 use super::memory::{Memory, MemoryLine};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Longest letter text accepted from any path (MCP, HTTP, file).
 pub const MAX_TEXT_BYTES: usize = 16 * 1024;
@@ -62,6 +62,17 @@ pub enum Entry {
         /// Letters the notice carried in full.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         given: Vec<u64>,
+    },
+    /// A free model found that this letter need not wake `from` (`letter_judge`).
+    Later {
+        from: String,
+        seq: u64,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        by: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        why: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<String>,
     },
     Share {
         #[serde(rename = "keyHash", default, skip_serializing_if = "Option::is_none")]
@@ -222,6 +233,9 @@ pub struct Channel {
     /// notice surely arrived.
     #[serde(skip)]
     pub given: BTreeMap<String, BTreeMap<u64, bool>>,
+    /// Important letters that can wait all the same, by reader.
+    #[serde(skip)]
+    pub later: BTreeMap<String, BTreeSet<u64>>,
     pub questions: BTreeMap<String, Question>,
     /// The current goal of each member that set one.
     pub goals: BTreeMap<String, Goal>,
