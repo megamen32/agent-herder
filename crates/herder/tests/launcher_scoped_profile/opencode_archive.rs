@@ -168,7 +168,7 @@ fn a_closed_quiet_child_can_be_repaired_and_archived_again() {
 }
 
 #[test]
-fn closing_the_item_is_enough_after_a_lost_answer() {
+fn incomplete_registry_archives_only_the_listed_child_after_a_lost_answer() {
     archive_scenario(true, false);
 }
 
@@ -189,12 +189,15 @@ fn archive_scenario(lost: bool, mine: bool) {
     let seen = archives.clone();
     let phase = Arc::new(Mutex::new("new"));
     let current = phase.clone();
+    let mut created = false;
     let mut sent = false;
     let mut archived = false;
     let mut repaired = false;
     let mut prompted = 0;
     let lists = Arc::new(Mutex::new(0));
     let observed = lists.clone();
+    let reached_end = Arc::new(Mutex::new(false));
+    let last_page = reached_end.clone();
     let port = fake_opencode::start(move |request| {
         let mode = *current.lock().unwrap();
         if mode == "active" && request.method == "GET" && request.target.split('?').next() == Some("/api/session") {
@@ -216,7 +219,15 @@ fn archive_scenario(lost: bool, mine: bool) {
             child["time"]["busy"] = json!(at);
         }
         match (request.method.as_str(), request.target.split('?').next().unwrap()) {
-            ("POST", "/api/session") => Some((200, json!({"data":{"id":"ses_Child"}}))),
+            ("POST", "/api/session") => {
+                let id = if lost && created { "ses_Missing" } else { "ses_Child" };
+                created = true;
+                Some((200, json!({"data":{"id":id}})))
+            }
+            ("POST", "/api/session/ses_Missing/prompt") => Some((
+                200,
+                json!({"data":{"id":"msg_Missing","sessionID":"ses_Missing","delivery":"queue"}}),
+            )),
             ("POST", "/api/session/ses_Child/prompt") => {
                 prompted = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
                 repaired = sent;
@@ -227,6 +238,9 @@ fn archive_scenario(lost: bool, mine: bool) {
                     json!({"data":{"id":id,"sessionID":"ses_Child","delivery":"queue"}}),
                 ))
             }
+            ("GET", "/api/session") if lost && mode != "new" => {
+                Some((200, json!({"data":[child],"cursor":{"next":null}})))
+            }
             ("GET", "/api/session") if sent => Some((
                 200,
                 json!({"data":[child, fake_opencode::session(fake_opencode::SESSION)],"cursor":{"next":null}}),
@@ -236,6 +250,25 @@ fn archive_scenario(lost: bool, mine: bool) {
             }
             ("GET", "/api/session/ses_Child") if sent => Some((200, json!({"data":child}))),
             ("GET", "/api/session/ses_Child/message") if sent => {
+                if matches!(mode, "quiet" | "mine") && !lost && !repaired {
+                    // Force native pagination when the stable export is unavailable.
+                    if request.target.contains("limit=200") {
+                        return Some((500, json!({})));
+                    }
+                    let page = request
+                        .target
+                        .split_once("cursor=p")
+                        .and_then(|(_, n)| n.split('&').next()?.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    if page < 11 {
+                        let rows: Vec<_> = (0..30).map(|i| {
+                            let n = 330 - page * 30 - i;
+                            json!({"type":"assistant","id":format!("msg_Long{n}"),"content":[{"type":"text","text":"work"}],"finish":"stop","time":{"created":at+n+2,"completed":at+n+2}})
+                        }).collect();
+                        return Some((200, json!({"data":rows,"cursor":{"next":format!("p{}",page+1)}})));
+                    }
+                    *last_page.lock().unwrap() = true;
+                }
                 let mut rows = vec![json!({"type":"user","id":"msg_Prompt","text":"work","time":{"created":at}})];
                 if !lost {
                     rows.insert(0, json!({"type":"assistant","id":"msg_Answer","content":[{"type":"text","text":"child answer"}],"finish":"stop","time":{"created":at+1,"completed":at+1}}));
@@ -261,7 +294,7 @@ fn archive_scenario(lost: bool, mine: bool) {
     call_opencode_fixture(&mut owner.0, "goal_set", task);
     let ask = r#"ask('one: you do this one item of the shared list "plan".\n\nwork')"#;
     if lost {
-        start_ask(&mut owner.0, ask);
+        start_ask(&mut owner.0, &format!("Promise.all([{ask}, {ask}])"));
     } else {
         assert!(archived_by_ask(&mut owner.0, ask, &archives).is_empty());
     }
@@ -280,10 +313,23 @@ fn archive_scenario(lost: bool, mine: bool) {
     if mine {
         *phase.lock().unwrap() = "mine";
         thread::sleep(Duration::from_secs(12));
+        assert!(*reached_end.lock().unwrap(), "owner input on the last page was read");
         assert!(archives.lock().unwrap().is_empty());
         return;
     }
     *phase.lock().unwrap() = "quiet";
+    if lost {
+        let listed = call_opencode_fixture(&mut owner.0, "session_list", json!({"instance_ref":ENGINE}));
+        assert_eq!(listed["native_coverage_complete"], false, "{listed}");
+        assert!(
+            listed["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["id"] == "ses_Missing" && s["status"] == "unknown"),
+            "{listed}"
+        );
+    }
     let wait = |count| {
         let deadline = Instant::now() + Duration::from_secs(25);
         while Instant::now() < deadline && archives.lock().unwrap().len() < count {
@@ -294,6 +340,7 @@ fn archive_scenario(lost: bool, mine: bool) {
     wait(1);
     assert_eq!(archives.lock().unwrap()[0], r#"ses_Child {"archived":true}"#);
     if !lost {
+        assert!(*reached_end.lock().unwrap(), "archive checked all twelve pages");
         let listed = call_opencode_fixture(&mut owner.0, "session_list", json!({"instance_ref":ENGINE}));
         let session = listed["sessions"]
             .as_array()

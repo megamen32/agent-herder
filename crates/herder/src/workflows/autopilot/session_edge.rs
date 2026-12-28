@@ -147,6 +147,38 @@ pub async fn read_session(
     }
 }
 
+/// Archive needs every page to rule out owner input. Native fallback pages may be much
+/// smaller than the 100-message snapshots. Merge once and check status after the last read.
+pub async fn read_archive_session(
+    port: &dyn ApplicationPort,
+    identity: &ConnectionIdentity,
+    session_ref: &str,
+) -> Option<(Value, Value)> {
+    let mut pages = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut cursor = None::<String>;
+    for _ in 0..100 {
+        let request = messages_request(session_ref, cursor.as_deref());
+        let result = port.call(identity, request).await?;
+        let answer = answer_of(Some(&result));
+        if result.is_error == Some(true) || answer["code"].is_string() {
+            return None;
+        }
+        let page = answer.get("page").unwrap_or(&answer);
+        page["messages"].as_array()?;
+        pages.push(page.clone());
+        match &page["next_cursor"] {
+            Value::String(next) if !next.is_empty() && seen.insert(next.clone()) => cursor = Some(next.clone()),
+            Value::Null if page["complete"] != false => {
+                let status = answer_of(port.call(identity, status_request(session_ref)).await.as_ref());
+                return Some((status, session_pages::merge_pages(&pages)));
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 /// Effect: one delivery into a session, in the mode of an autopilot send.
 pub async fn send(port: &dyn ApplicationPort, identity: &ConnectionIdentity, session_ref: &str, key: &str, text: &str, model: Option<&str>) -> Result<Option<String>, String> {
     let mode = ask_run::send_mode(true, false);
