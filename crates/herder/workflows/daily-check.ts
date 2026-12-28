@@ -94,10 +94,13 @@ export default async function main() {
     const failed = recent.filter((r:any) => r.state === 'failed');
     const stuck = recent.filter((r:any) => ['running','queued'].includes(r.state) && r.updated_at_ms <= time-3600000);
     metrics.failed = failed.length;
+    const [recovery] = failed.some(r => (r.metadata.workflow_name ?? r.metadata.workflow) === me)
+      ? await runs({name:me,state:'completed',limit:1}) : [];
     metrics.stuck = stuck.length;
     for (const r of [...failed,...stuck]) {
       const name = r.metadata.workflow_name ?? r.metadata.workflow;
       if (name === 'nightly-live-path') continue;
+      if (name === me && r.state === 'failed' && recovery?.created_at_ms > r.updated_at_ms) continue;
       const kind = r.state === 'failed' ? 'failed' : 'stuck';
       faults[`${kind}-${name}`] = `${name}: ${kind}, run ${r.id}, inactive ${Math.floor((time-r.updated_at_ms)/60000)} min`;
     }

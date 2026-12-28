@@ -16,6 +16,8 @@ test('one item per open fault, independent probes and a letter even on recovery'
     if (name === 'goal_list') return {tasks};
     if (name === 'goal_set') tasks.push({...args,from:args.me,at:new Date(time).toISOString()});
     if (name === 'mailbox_post') letters.push(args);
+    if (name === 'workflow_runs' && args.state === 'failed') return {runs:[{state:'failed',updated_at_ms:time-100,metadata:{workflow_name:'daily-check'}}]};
+    if (name === 'workflow_runs' && args.name === 'daily-check') return {runs:[{state:'completed',created_at_ms:time-50}]};
     if (name === 'workflow_runs') return {runs:[{state:'completed',created_at_ms:time,updated_at_ms:time,metadata:{workflow:'nightly-live-path'},result:{check:{kind:'ok'}}}]};
     return {};
   });
