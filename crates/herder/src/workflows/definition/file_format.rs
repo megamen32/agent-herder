@@ -10,7 +10,7 @@ pub(in crate::workflows) fn decode(bytes: &[u8]) -> io::Result<(WorkflowFile, bo
                     .map_err(invalid_data)?.timestamp_millis();
                 Ok(WorkflowDefinition {
                     name: row.name, source: row.source, triggers: None, revision: 1,
-                    updated_at_ms: u64::try_from(updated_at_ms).map_err(invalid_data)?, builtin: false,
+                    updated_at_ms: u64::try_from(updated_at_ms).map_err(invalid_data)?, builtin: false, keep_days: None, used_at_ms: None,
                 })
             }).collect::<io::Result<_>>()?;
             (WorkflowFile { workflows, ..WorkflowFile::default() }, true)

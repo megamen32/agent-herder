@@ -13,6 +13,7 @@ struct SaveWorkflow {
     name: String,
     source: String,
     expected_revision: Option<u64>,
+    keep_days: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -20,6 +21,20 @@ struct SaveWorkflow {
 struct UpdateWorkflow {
     source: String,
     expected_revision: u64,
+    keep_days: Option<u64>,
+}
+
+/// Changes only the kind: 0 = permanent, 1..=365 = temporary days.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SetKind {
+    keep_days: u64,
+    expected_revision: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct ListFilter {
+    archived: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -65,8 +80,27 @@ struct SetState {
     request_key: Option<String>,
 }
 
-async fn list(State(panel): State<Panel>) -> Result<Json<Value>, Error> {
-    panel.call("workflow_list", json!({})).await.map(Json)
+async fn list(State(panel): State<Panel>, Query(filter): Query<ListFilter>) -> Result<Json<Value>, Error> {
+    panel.call("workflow_list", list_arguments(filter.archived)).await.map(Json)
+}
+
+fn list_arguments(archived: Option<bool>) -> Value {
+    archived.map_or_else(|| json!({}), |archived| json!({"archived": archived}))
+}
+
+async fn set_kind(
+    State(panel): State<Panel>,
+    Path(name): Path<String>,
+    Json(input): Json<SetKind>,
+) -> Result<Json<Value>, Error> {
+    require_addressable_name(&name)?;
+    panel
+        .call(
+            "workflow_save",
+            json!({"name":name, "keep_days":input.keep_days, "expected_revision":input.expected_revision}),
+        )
+        .await
+        .map(Json)
 }
 
 fn require_addressable_name(name: &str) -> Result<(), Error> {
@@ -88,6 +122,7 @@ async fn create(
                 "name":input.name,
                 "source":input.source,
                 "expected_revision":input.expected_revision.unwrap_or(0),
+                "keep_days":input.keep_days,
             }),
         )
         .await
@@ -117,6 +152,7 @@ async fn update(
                 "name":name,
                 "source":input.source,
                 "expected_revision":input.expected_revision,
+                "keep_days":input.keep_days,
             }),
         )
         .await
@@ -290,7 +326,7 @@ pub fn routes() -> Router<Panel> {
         .route("/api/workflows", get(list).post(create))
         .route(
             "/api/workflows/{name}",
-            get(get_one).put(update).delete(remove),
+            get(get_one).put(update).patch(set_kind).delete(remove),
         )
         .route("/api/workflows/{name}/revisions", get(revisions))
         .route("/api/workflows/{name}/runs", post(run))
@@ -384,6 +420,12 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(save.expected_revision, Some(3));
+        let kind: SetKind = serde_json::from_value(json!({"keepDays":0,"expectedRevision":2})).unwrap();
+        assert_eq!((kind.keep_days, kind.expected_revision), (0, Some(2)));
+        let update: UpdateWorkflow = serde_json::from_value(json!({"source":"s","expectedRevision":1,"keepDays":14})).unwrap();
+        assert_eq!(update.keep_days, Some(14));
+        assert_eq!(list_arguments(None), json!({}));
+        assert_eq!(list_arguments(Some(true)), json!({"archived": true}));
         let state: SetState = serde_json::from_value(json!({
             "value":"secret",
             "secret":true,

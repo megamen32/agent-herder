@@ -130,6 +130,12 @@ impl Sessions {
         limit: usize,
     ) -> Result<Value, RpcError> {
         let read = self.read_messages_for_remote(config, (remote, remote), session, limit).await;
+        if let Some(wait) = config.session_wait(remote) {
+            return read.map(|mut rows| {
+                if let Some(last) = rows.as_array_mut().and_then(|rows| rows.last_mut()) { last["wait"] = wait; }
+                rows
+            });
+        }
         if !matches!(read, Err(RpcError::RateLimited(_) | RpcError::Paused(..) | RpcError::Unavailable)) || config.provider != Provider::ChatGpt {
             return read;
         }

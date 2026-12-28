@@ -33,9 +33,10 @@ async fn run_args_and_trigger_events_reach_main() {
             catalog::Request::Workflow(catalog::Workflow::Save {
                 instance_ref: None,
                 name: "hooked".into(),
-                source: "export const on = { webhook: { source: \"test\" } };\nexport default async function main(event: { payload: { id: number } }) {\n  const t = await now();\n  return { id: event.payload.id, t };\n}".into(),
+                source: Some("export const on = { webhook: { source: \"test\" } };\nexport default async function main(event: { payload: { id: number } }) {\n  const t = await now();\n  return { id: event.payload.id, t };\n}".into()),
                 triggers: None,
                 expected_revision: None,
+                keep_days: None,
             }),
         )
         .await

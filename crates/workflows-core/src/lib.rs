@@ -17,6 +17,7 @@ pub mod exec_receipt;
 pub mod journal;
 pub mod resume;
 pub mod store_model;
+pub mod lifetime;
 pub mod graph;
 pub mod schedule;
 pub mod state_write;

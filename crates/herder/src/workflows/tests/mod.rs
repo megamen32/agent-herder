@@ -16,6 +16,7 @@ mod cron_state_receipts;
 mod immediate_effects;
 mod handover;
 mod daily_check;
+mod release_sync;
 mod nightly_live_path;
 mod http_repository_blocks;
 mod resource_waits;
@@ -38,6 +39,7 @@ mod expired_ask_ends;
 mod native_exec_access;
 mod review_effect_barriers;
 mod stopped_runtime;
+mod workflow_kinds;
 use support::*;
 use support_fakes::*;
 

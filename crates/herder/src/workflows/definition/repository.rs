@@ -59,6 +59,7 @@ impl WorkflowRepository {
         let repository = Self {
             path,
             lock: Arc::new(Mutex::new(())),
+            clock: WorkflowClock::system(),
         };
         repository.migrate()?;
         Ok(repository)
@@ -79,7 +80,7 @@ impl WorkflowRepository {
         source: &str,
         expected_revision: Option<u64>,
     ) -> io::Result<WorkflowDefinition> {
-        self.save_source_with_triggers(name, source, expected_revision, None)
+        self.save_source_with_triggers(name, source, expected_revision, None, None)
     }
 
     pub(in crate::workflows) fn save_source_with_triggers(
@@ -88,6 +89,7 @@ impl WorkflowRepository {
         source: &str,
         expected_revision: Option<u64>,
         triggers: Option<Vec<crate::mcp::catalog::WorkflowTrigger>>,
+        keep_days: Option<u32>,
     ) -> io::Result<WorkflowDefinition> {
         let explicit = triggers.is_some();
         let mut definition = WorkflowDefinition {
@@ -97,6 +99,8 @@ impl WorkflowRepository {
             revision: 0,
             updated_at_ms: 0,
             builtin: false,
+            keep_days: None,
+            used_at_ms: None,
         };
         validate_definition(&definition)?;
         if Self::is_builtin_name(name) {
@@ -108,20 +112,38 @@ impl WorkflowRepository {
         let _guard = self.lock.lock().map_err(lock_error)?;
         let _file_guard = self.lock_file()?;
         let mut file = self.read()?;
-        let current = file.workflows.iter().find(|item| item.name == name);
+        let now = self.now();
+        let current = file.workflows.iter().find(|item| item.name == name).cloned();
         let marked_explicit = file.explicit_triggers.contains(name);
         // Older stores only distinguish explicit triggers when they differ from the source.
-        let retain_explicit = marked_explicit || current.is_some_and(|item| {
+        let retain_explicit = marked_explicit || current.as_ref().is_some_and(|item| {
             item.triggers != workflow_triggers_from_source(&item.source)
         });
         if !explicit && retain_explicit {
-            definition.triggers = current.and_then(|item| item.triggers.clone());
+            definition.triggers = current.as_ref().and_then(|item| item.triggers.clone());
         }
-        let current_revision = current.map_or(0, |item| item.revision.max(1));
-        let same = current.is_some_and(|current| current.source == source
+        let requested_kind = keep_days.is_some();
+        let keep_days = workflows_core::lifetime::saved_keep_days(
+            keep_days,
+            current.as_ref().map(|item| item.keep_days),
+            definition.triggers.as_ref().is_some_and(|triggers| !triggers.is_empty()),
+        );
+        let current_revision = current.as_ref().map_or(0, |item| item.revision.max(1));
+        let same = current.as_ref().is_some_and(|current| current.source == source
             && current.triggers == definition.triggers && (!explicit || marked_explicit));
         match save_decision(same, expected_revision, current_revision) {
-            SaveDecision::Replay => return Ok(current.expect("matching definition exists").clone()),
+            SaveDecision::Replay => {
+                let current = current.expect("matching definition exists");
+                // Setting a kind on an archived workflow brings it back, even the same kind.
+                if current.keep_days == keep_days && !(requested_kind && current.is_archived(now)) {
+                    return Ok(current);
+                }
+                // The same source and triggers with another kind change only the kind.
+                let index = file.workflows.iter().position(|item| item.name == name).expect("matching definition exists");
+                let changed = super::kinds::apply_kind(&mut file, index, keep_days, now);
+                self.write(&file)?;
+                return Ok(changed);
+            }
             SaveDecision::Conflict => return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "workflow revision conflict",
@@ -131,11 +153,13 @@ impl WorkflowRepository {
         if explicit || retain_explicit {
             file.explicit_triggers.insert(name.to_owned());
         }
-        let now = unix_ms();
+        let was_archived = current.as_ref().is_some_and(|item| item.is_archived(now));
         let last_revision = file.revisions.iter().filter(|item| item.name == name).map(|item| item.revision).max().unwrap_or(0);
         let definition = WorkflowDefinition {
             revision: current_revision.max(last_revision) + 1,
             updated_at_ms: now,
+            keep_days,
+            used_at_ms: current.as_ref().and_then(|item| item.used_at_ms),
             ..definition
         };
         if let Some(existing) = file.workflows.iter_mut().find(|item| item.name == name) {
@@ -151,6 +175,9 @@ impl WorkflowRepository {
             created_at_ms: now,
         });
         sync_automations(&mut file, &definition, now, false)?;
+        if was_archived {
+            workflows_core::lifetime::reschedule_missed_cron(&mut file.automations, name, now, &next_workflow_cron);
+        }
         file.workflows
             .sort_by(|left, right| left.name.cmp(&right.name));
         self.write(&file)?;
@@ -237,7 +264,7 @@ impl WorkflowRepository {
         if automation.enabled != enabled
             || (enabled && automation.trigger.cron.is_some() && automation.next_fire_at_ms.is_none())
         {
-            let now = unix_ms();
+            let now = self.now();
             let next_fire = if enabled {
                 next_workflow_cron(&automation.trigger, now).map_err(|error| error.to_string())
             } else {
@@ -298,7 +325,11 @@ impl WorkflowRepository {
     pub(in crate::workflows) fn webhook_workflows(&self, event: &Value) -> io::Result<Vec<WorkflowDefinition>> {
         let _guard = self.lock.lock().map_err(lock_error)?;
         let file = self.read()?;
-        Ok(file.workflows.into_iter().filter(|workflow| has_enabled_webhook(&file.automations, &workflow.name, event)).collect())
+        let now = self.now();
+        // An archived workflow keeps its automations, but its webhooks do not fire.
+        Ok(file.workflows.into_iter().filter(|workflow| {
+            !workflow.is_archived(now) && has_enabled_webhook(&file.automations, &workflow.name, event)
+        }).collect())
     }
 
     pub fn get(&self, name: &str) -> io::Result<Option<WorkflowDefinition>> {

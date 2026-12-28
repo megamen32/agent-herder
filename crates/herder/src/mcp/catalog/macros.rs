@@ -19,7 +19,6 @@ macro_rules! catalog {
                     let schema = serde_json::to_value(schemars::schema_for!($ty)).expect("schema serializes");
                     if $name == "deliver" { delivery_schema(schema) } else if $name == "export" { export_schema(schema) } else { schema }
                 }),*
-                "agent_herder_search" => serde_json::to_value(schemars::schema_for!(IndexedSearch)).expect("schema serializes"),
                 _ => return None,
             })
         }
@@ -57,8 +56,9 @@ macro_rules! catalog {
                 fields.retain(|key, value| !(value.is_null() && matches!(key.as_str(), "session_ref" | "around")));
             }
             name = narrowed(name, &input);
-            let flat_request = flat(name).is_some();
-            if let Some(row) = flat(name) {
+            let flat_row = flat(name);
+            let flat_envelope = flat_row.is_some_and(|row| row.tool == "deliver" && row.action.is_none());
+            if let Some(row) = flat_row {
                 let fields = input.as_object_mut().ok_or(DispatchError::UnclassifiedAction)?;
                 if fields.contains_key("action") {
                     return Err(DispatchError::InvalidArguments(format!("tool {} does not accept action", row.name)));
@@ -68,8 +68,9 @@ macro_rules! catalog {
                 }
                 name = row.tool;
             }
-            if name == "deliver"
-                && input.get("action").is_none()
+            if flat_envelope
+                && name == "deliver"
+                && input.is_object()
                 && ["target", "sender", "inputId", "message"].iter().any(|key| input.get(*key).is_some())
             {
                 let envelope = serde_json::from_value::<DeliveryEnvelope>(input)
@@ -92,30 +93,6 @@ macro_rules! catalog {
                 }
                 let access = if coordination_is_read(name, &input) { Access::Read } else { Access::Mutate };
                 return Ok(Dispatched { request: Request::Coordination { name, arguments: input }, access });
-            }
-            if !flat_request && (name == "agent_herder_search" || (name == "search" && input.get("scope").and_then(|s| s.as_str()) == Some("indexed"))) {
-                let fields = input.as_object_mut().ok_or(DispatchError::UnclassifiedAction)?;
-                fields.remove("scope");
-                let filters = serde_json::from_value(input).map_err(DispatchError::InvalidInput)?;
-                return Ok(Dispatched { request: Request::Search(Search::Indexed(filters)), access: Access::Read });
-            }
-            let name = match name {
-                "session_queue" => {
-                    if input.get("action").is_none() || !input.is_object() { return Err(DispatchError::UnclassifiedAction); }
-                    input["action"] = serde_json::json!(if input["action"] == "get" {"queue_get"} else if input["action"] == "resume" {"queue_resume"} else {return Err(DispatchError::UnclassifiedAction)});
-                    "session"
-                }
-                "session_queue_processing_get" | "session_queue_processing_resume" => {
-                    if input.get("action").is_some() || !input.is_object() { return Err(DispatchError::UnclassifiedAction); }
-                    input["action"] = serde_json::json!(if name.ends_with("_get") {"queue_get"} else {"queue_resume"});
-                    "session"
-                }
-                other => other,
-            };
-            if name == "export" && input.get("action").is_none() && (input.get("sessionId").is_some() || input.get("session_ref").is_some()) { input["action"] = serde_json::json!("export"); }
-            if !flat_request && name == "search" && input["action"] == "search" && input.get("mode").is_some() {
-                input["action"] = serde_json::json!("indexed");
-                if let Some(project) = input.as_object_mut().unwrap().remove("project_ref") { input["project"] = project; }
             }
             let action = match name {
                 "job_list" => Some("list"),
