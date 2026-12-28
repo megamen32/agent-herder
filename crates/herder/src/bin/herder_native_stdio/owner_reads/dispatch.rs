@@ -116,6 +116,7 @@ pub(in super::super) fn native_search(
                 let corpus = registered_corpus(identity, policy, &policy.instance)
                     .map_err(|code| ReadError(code.into()))?;
                 let mut rows = Vec::new();
+                let mut unavailable = None;
                 for (session, address) in corpus.sessions {
                     if authorize(identity, policy, &policy.instance, &session)
                         .ok()
@@ -124,11 +125,21 @@ pub(in super::super) fn native_search(
                     {
                         continue;
                     }
-                    let row = metadata(&address)?;
+                    // Missing observations already make search coverage partial.
+                    let row = match metadata(&address) {
+                        Ok(row) => row,
+                        Err(error) => {
+                            unavailable = Some(error);
+                            continue;
+                        }
+                    };
                     if row["id"] != address.native_session_id {
                         return Err(ReadError("native metadata identity mismatch".into()));
                     }
                     rows.push(row);
+                }
+                if rows.is_empty() && let Some(error) = unavailable {
+                    return Err(error);
                 }
                 return Ok(json!(rows));
             }
