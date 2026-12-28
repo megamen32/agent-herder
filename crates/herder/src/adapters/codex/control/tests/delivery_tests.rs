@@ -232,3 +232,40 @@ use super::*;
             ["initialize", "thread/start", "turn/start"]
         );
     }
+
+    fn attached(name: &str, mime_type: &str) -> [crate::domain::attachment::InlineAttachment; 1] {
+        [crate::domain::attachment::InlineAttachment { name: name.into(), mime_type: mime_type.into(), data_base64: "iVBORw0KGgo=".into() }]
+    }
+
+    /// Submits through the same port as a delivery; the server answers only the exact `input`.
+    fn send_payload(input: &str, mode: SendMode, files: &[crate::domain::attachment::InlineAttachment]) -> Result<String, SubmitError> {
+        use crate::application::scoped_stop::BoundedNativeHandoff;
+        let _fixture = fixture_lock();
+        let fixture = fake_control(&fixture_server(&format!("if m in ('turn/start','turn/steer'): assert p['input'] == {input}")), Duration::from_secs(2));
+        let target = fixture.control.start_thread("/tmp").unwrap();
+        let expected_turn = (mode == SendMode::Current).then(|| "turn-1".to_owned());
+        fixture.control
+            .submit_bounded_payload(DispatchPlan { target, mode, expected_turn }, crate::domain::adapter::SendPayload::new("look", files).unwrap(), &RequestKey("request-1".into()))
+            .map(|admission| admission.receipt.native_id)
+    }
+
+    #[test]
+    fn a_picture_reaches_codex_in_a_new_and_in_a_running_turn() {
+        let input = "[{'type':'text','text':'look'},{'type':'image','url':'data:image/png;base64,iVBORw0KGgo='}]";
+        for mode in [SendMode::Start, SendMode::Current] {
+            assert_eq!(send_payload(input, mode, &attached("shot.png", "image/png")).unwrap(), "turn-1");
+        }
+    }
+
+    #[test]
+    fn a_send_without_files_is_the_same_request_as_before() {
+        assert_eq!(send_payload("[{'type':'text','text':'look'}]", SendMode::Start, &[]).unwrap(), "turn-1");
+    }
+
+    #[test]
+    fn what_codex_cannot_look_at_is_refused_before_the_send() {
+        for (name, mime) in [("notes.txt", "text/plain"), ("photo.heic", "image/heic")] {
+            let refused = send_payload("'nothing is sent'", SendMode::Start, &attached(name, mime)).unwrap_err();
+            assert!(matches!(refused, SubmitError::DefinitelyNotSent { reason } if reason == "Codex accepts PNG, JPEG, WebP and GIF pictures only"), "{name}");
+        }
+    }
