@@ -4,7 +4,7 @@ use super::{AhapClient, AhapConfig, side::Side};
 use serde_json::Value;
 use std::{
     collections::HashSet,
-    sync::{Arc, PoisonError},
+    sync::{Arc, PoisonError, atomic::AtomicBool},
 };
 
 #[derive(Clone)]
@@ -13,8 +13,9 @@ pub(super) struct Live {
     pub(super) methods: HashSet<String>,
     pub(super) capabilities: Arc<Value>,
     pub(super) concurrent_reads: bool,
-    pub(super) listing_state: Arc<std::sync::atomic::AtomicU8>,
     pub(super) side: Arc<Side>,
+    /// Whether this runner was asked for its public list before. A new runner starts with a new mark.
+    pub(super) listed: Arc<AtomicBool>,
 }
 
 impl AhapClient {
